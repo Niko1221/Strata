@@ -8298,7 +8298,8 @@ int main(int argc, char** argv) {
     // every window as before unless STRATA_BATCH_MTP_SLOTS is set.
     const char* bm_slots_env = std::getenv("STRATA_BATCH_MTP_SLOTS");
     const bool batch_mtp_asked = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
-    const bool batch_mtp_default = !batch_mtp_asked && !(batch_mtp_env != nullptr && batch_mtp_env[0] == '0') && !batch_df2_wanted &&
+    const bool bm_slots_zero = bm_slots_env != nullptr && bm_slots_env[0] != '\0' && std::atoi(bm_slots_env) <= 0;   // (=0: no adaptive form, so no default)
+    const bool batch_mtp_default = !batch_mtp_asked && !(batch_mtp_env != nullptr && batch_mtp_env[0] == '0') && !batch_df2_wanted && !bm_slots_zero &&
                                    cards_sm86 && strata::core::q4_opt_enabled() && o.batch >= 2 && o.serve && !o.mtp.empty() &&
                                    o.spec >= 2 && o.layer_split.empty() && o.draft != "dflash2";
     const int batch_mtp_slots = bm_slots_env != nullptr && bm_slots_env[0] != '\0' ? std::max(0, std::atoi(bm_slots_env))
@@ -17554,26 +17555,22 @@ int main(int argc, char** argv) {
         // adaptive slot drafts (batch_mtp_slots, above): one card, the serial windows, the MTP layer's own drafts
         const bool bm_adapt = batch_mtp && !batch_df2 && batch_mtp_slots > 0 && stages.empty();
         const size_t bm_stride = (size_t) g.hc * (size_t) g.n_embd;
-        // the last kBmWin plain windows' final residual rows (pinned, written by one copy a window on bm_cs): a slot's drafter catches up
-        // its last kBmWin rows at most (its older cells stay as they were: they shape the proposals only, never what is emitted)
+        // the last kBmWin low windows' final residual rows (pinned, written by one copy a window on the verifier's stream): a slot's drafter
+        // catches up its last kBmWin rows at most (its older cells stay as they were: they shape the proposals only, never what is emitted)
         constexpr int64_t kBmWin = 64;
         const int64_t bm_w = (int64_t) batch_max_t();
         float* bm_ring = nullptr;
-        cudaStream_t bm_cs = nullptr;
-        cudaEvent_t bm_ev = nullptr;   // the last read-back: the next window waits for it before it overwrites the rows
-        bool bm_ev_live = false;
         int64_t bm_seq = 0;   // adaptive windows so far
         int bm_low = 0;       // windows in a row with at most batch_mtp_slots slots active (drafting starts after kBmEnter of them)
         constexpr int kBmEnter = 4;
         struct BmFree {
-            float*& r; cudaStream_t& c; cudaEvent_t& e;
-            ~BmFree() { if (c) { (void) cudaStreamSynchronize(c); (void) cudaStreamDestroy(c); } if (e) (void) cudaEventDestroy(e); if (r) (void) cudaFreeHost(r); }
-        } bm_free{bm_ring, bm_cs, bm_ev};
-        if (bm_adapt && (cudaMallocHost((void**) &bm_ring, (size_t) (kBmWin * bm_w) * bm_stride * sizeof(float)) != cudaSuccess ||
-                         cudaStreamCreateWithFlags(&bm_cs, cudaStreamNonBlocking) != cudaSuccess ||
-                         cudaEventCreateWithFlags(&bm_ev, cudaEventDisableTiming) != cudaSuccess)) {
-            std::fprintf(stderr, "strata serve: slot drafts: no room for their row ring\n");
-            return 1;
+            float*& r;
+            ~BmFree() { if (r) (void) cudaFreeHost(r); }   // (cudaFreeHost waits for the device)
+        } bm_free{bm_ring};
+        if (bm_adapt && cudaMallocHost((void**) &bm_ring, (size_t) (kBmWin * bm_w) * bm_stride * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            bm_ring = nullptr;   // (then no window drafts: the plain windows, as without the slot drafts)
+            std::fprintf(stderr, "strata serve: slot drafts: no pinned memory for their row ring: the slots decode without drafts\n");
         }
         if (bm_adapt)
             std::fprintf(stderr, "strata serve: slot drafts: one MTP proposal a slot while at most %d slots are active, plain rows above "
@@ -17904,8 +17901,8 @@ int main(int argc, char** argv) {
                 int nact = 0;
                 for (const BSlot& q : bs) nact += q.active ? 1 : 0;
                 bm_low = nact <= batch_mtp_slots ? bm_low + 1 : 0;
-                bm_draft = bm_low > kBmEnter;   // (hysteresis: a slot that ends or joins does not flip the windows back and forth)
-                bm_keep = bm_low > 0;
+                bm_draft = bm_ring != nullptr && bm_low > kBmEnter;   // (hysteresis: a slot that ends or joins does not flip the windows back and forth)
+                bm_keep = bm_ring != nullptr && bm_low > 0;
                 if (!bm_keep)   // (more slots than draft: their drafters will start again from the rows after this, not from the history)
                     for (BSlot& q : bs) {
                         if (q.bm_tok.empty()) continue;
@@ -17928,7 +17925,7 @@ int main(int argc, char** argv) {
                     const int64_t n = (int64_t) (q.bm_tok.size() - from);
                     const int32_t* toks = q.bm_tok.data() + from;
                     const int64_t chunk = std::max(1, pm_drafter_rows());
-                    bool ok = n > 0 && cudaStreamSynchronize(bm_cs) == cudaSuccess;
+                    bool ok = n > 0 && cudaStreamSynchronize(ver.stream()) == cudaSuccess;
                     for (int64_t i = 0; ok && i < n; i += chunk) {
                         const int64_t m = std::min(chunk, n - i);
                         for (int64_t j = 0; ok && j < m; ++j) {
@@ -18106,25 +18103,19 @@ int main(int argc, char** argv) {
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
-            if (bm_ev_live) {   // the last plain window's rows are read back before this window writes its own
-                if (cudaStreamWaitEvent(ver.stream(), bm_ev, 0) != cudaSuccess) {
-                    std::printf("ERR batch MTP: the row read-back could not be ordered\n");
-                    return false;
-                }
-                bm_ev_live = false;
-            }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
-            if (bm_adapt && bm_keep) {   // (the window's work is done: run_slot_rows waited for it)
+            if (bm_adapt && bm_keep) {
+                // on the verifier's own stream: whatever writes the rows next (the next window, or a prompt read between windows, which
+                // uses the same verifier) runs after the copy.  (Only windows of at most batch_mtp_slots slots copy: 2 rows, ~64 KB.)
                 if (cudaMemcpyAsync(bm_ring + (size_t) (bm_seq % kBmWin * bm_w) * bm_stride, ver.final_R_all(), (size_t) S * bm_stride * sizeof(float),
-                                    cudaMemcpyDeviceToHost, bm_cs) != cudaSuccess || cudaEventRecord(bm_ev, bm_cs) != cudaSuccess) {
+                                    cudaMemcpyDeviceToHost, ver.stream()) != cudaSuccess) {
                     std::printf("ERR batch MTP: the plain window's rows could not be read back\n");
                     return false;
                 }
-                bm_ev_live = true;
             }
             const Clock::time_point w1 = Clock::now();
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
