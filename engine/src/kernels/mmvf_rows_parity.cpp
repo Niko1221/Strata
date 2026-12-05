@@ -1,5 +1,6 @@
 // Exact multi-row BF16/F32 GEMV checks against independent single-row calls.
-// Run with STRATA_MMVF_ROWS=1; synthetic data, no model or private prompts.
+// Run with STRATA_MMVF_ROWS=1; also run with STRATA_MMVF_ROWS1_256=1.
+// Synthetic data, no model or private prompts.
 #include "strata/kernels/bf16_gemv.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -21,7 +22,7 @@ int main() {
     if (!flag || flag[0] != '1') { std::fprintf(stderr, "set STRATA_MMVF_ROWS=1\n"); return 2; }
     cudaStream_t s; ck(cudaStreamCreate(&s));
     const int shapes[][2] = {{64,64},{192,67},{512,65},{640,128},{2560,48},
-                             {2560,128},{2560,512},{2560,2560},{10240,320}};
+                             {2048,256},{2560,128},{2560,512},{2560,2560},{10240,320}};
     size_t cases = 0, values = 0, mismatches = 0;
     for (const auto& shape : shapes) for (int nt = 1; nt <= 8; ++nt)
     for (int pad : {0,2}) for (int range : {0,1,2}) {

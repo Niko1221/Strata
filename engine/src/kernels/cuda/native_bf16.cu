@@ -347,10 +347,18 @@ __global__ void bf16_f32_mmvf_rows_kernel(const float* __restrict__ x, int64_t l
                     if (k < n_tok) y[(size_t) k * ldy + o0 + r] = acc[r][k];
 }
 
-template <int B>
+template <int B, int RPB = 4>
 void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int n_in, int n_out, int n_tok,
                  cudaStream_t st, const uint16_t* w_aux = nullptr, float* y_aux = nullptr, int64_t ldy_aux = 0) {
-    constexpr int RPB = 4;
+#if !defined(__HIPCC__)
+    if constexpr (RPB == 4) {
+        static const bool rows1 = [] { const char* v = std::getenv("STRATA_MMVF_ROWS1_256"); return v && v[0] == '1'; }();
+        if (rows1 && n_in == 2048 && n_out == 256) {
+            launch_rows<B, 1>(x, ldx, w, y, ldy, n_in, n_out, n_tok, st, w_aux, y_aux, ldy_aux);
+            return;
+        }
+    }
+#endif
     const unsigned nb = (unsigned) ((n_out + RPB - 1) / RPB);
     static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
     if (w_aux != nullptr) {   // S26 STRATA_LFUSE: + one aux row block
