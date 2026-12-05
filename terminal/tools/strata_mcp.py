@@ -3144,7 +3144,7 @@ class Tools:
     # ---- strata_reset_model
     def strata_reset_model(self, model=None, confirm=False) -> dict:
         """The model back to Strata's current defaults (strata_control/model_reset.py): the run config and what an older version or the person added to it go, the files stay."""
-        from strata_control import model_reset, presets, profiles
+        from strata_control import model_reset, paths, presets, profiles
         s = self.s
         config = s.find_config(model)
         setup_module = s.setup_module()
@@ -3161,7 +3161,7 @@ class Tools:
             if tracked and not tracked.get("ended") and tracked.get("model") == config.stem[len("strata-"):]:
                 raise ToolError("this model is running: stop it first")
             try:
-                result = model_reset.apply(config, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+                result = model_reset.apply(config, setup_module=setup_module, presets_module=presets, profiles_module=profiles, launch_dir=paths.state_base() / "launch")
             except OSError as e:
                 raise ToolError(str(e)) from None
         return {"summary": model_reset.words(result, True), "result": result}
