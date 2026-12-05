@@ -62,6 +62,17 @@ int main() {
     CHECK(pick(pro5000, 61430, E).ww == 2 && pick(pro5000, 81910, E).ww == 2 && pick(pro5000, 81910, E).why == Why::kS120Large);
     CHECK(pick(Card{true, false, 99}, 61430, E).ww == 4 && pick(Card{true, false, 100}, 61430, E).ww == 2);   // 99 / 100 SMs
     CHECK(pick(Card{true, false, 149}, 61430, E).ww == 2 && pick(Card{true, false, 150}, 61430, E).ww == 4);  // 149 / 150 SMs
+    // ---- mid_all (STRATA_PF_S120_MID_ALL): the 150+ SM cards (RTX 5090 170, RTX PRO 6000 188) take the 100-149 SM mid rule too, for the wide K-quant pairs only (the wide argument); off (the default Card) = as above
+    for (const int sms : {150, 170, 188}) {
+        const Card on{true, false, sms, false, true};
+        CHECK(pick(on, 57344, E, false, true).ww == 2 && pick(on, 57344, E, false, true).why == Why::kBand && pick(on, 57345, E, false, true).ww == 2 && pick(on, 57345, E, false, true).why == Why::kS120Mid);   // the old band to 112 rows, the mid rule above it: no gap
+        CHECK(pick(on, 61430, E, false, true).ww == 2 && pick(on, 81868, E, false, true).ww == 2 && pick(on, 81910, E, false, true).why == Why::kS120Large);
+        CHECK(pick(on, 61430, E).ww == 4 && pick(on, 57345, E, true, false).ww == 4);   // not a wide pair: the rule as it was
+        CHECK(pick(Card{true, false, sms}, 61430, E, false, true).ww == 4 && pick(Card{true, false, sms}, 57345, E, false, true).ww == 4);   // flag off
+    }
+    CHECK(pick(Card{true, false, 99, false, true}, 61430, E, false, true).ww == 4);   // under 100 SMs the flag changes nothing
+    // Qwen4 (256 experts, top 8): a 4,096-token prompt = 127.97 an expert
+    CHECK(pick(Card{true, false, 170, false, true}, 4095 * 8, 256, false, true).ww == 2 && pick(Card{true, false, 170}, 4095 * 8, 256, false, true).ww == 4);
 
     // ---- sm_86 (A6000 84 SMs, A4000 48 SMs: not sm_120, so the SM count does not matter), HIP builds: the old band only
     for (const Card& c : {a6000, a4000, hip}) {

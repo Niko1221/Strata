@@ -33,8 +33,9 @@ function ensureEnglish():Promise<void>{
   import('../locales/guic-en.json').then(m=>m.default),
   import('../locales/fixa-en.json').then(m=>m.default),
   import('../locales/gtui-en.json').then(m=>m.default),
- ]).then(([en,tune_en,tools_en,fix_en,gh_en,ui_en,engine_en,pick_en,df2_en,upd_en,r3_en,pic_en,gui_en,sav_en,net_en,dmg_en,guic_en,fixa_en,gtui_en])=>{
-  const merged:Catalog={...en,...tune_en,...tools_en,...fix_en,...gh_en,...ui_en,...engine_en,...pick_en,...df2_en,...upd_en,...r3_en,...pic_en,...gui_en,...sav_en,...net_en,...dmg_en,...guic_en,...fixa_en,...gtui_en};
+  import('../locales/files-en.json').then(m=>m.default),
+ ]).then(([en,tune_en,tools_en,fix_en,gh_en,ui_en,engine_en,pick_en,df2_en,upd_en,r3_en,pic_en,gui_en,sav_en,net_en,dmg_en,guic_en,fixa_en,gtui_en,files_en])=>{
+  const merged:Catalog={...en,...tune_en,...tools_en,...fix_en,...gh_en,...ui_en,...engine_en,...pick_en,...df2_en,...upd_en,...r3_en,...pic_en,...gui_en,...sav_en,...net_en,...dmg_en,...guic_en,...fixa_en,...gtui_en,...files_en};
   english=merged;
   ids=new Map(Object.entries(merged).map(([id,value])=>[decode(value),id]));
   for(const legacy of ["Qwen3.6 has no tested prompt-cache isolation. Private cache flags were not removed to force a start.","This Qwen3.6 engine has no tested private-cache support. Install the matching private-cache component. Private cache flags were not removed to force a start."])ids.set(legacy,'gf12');

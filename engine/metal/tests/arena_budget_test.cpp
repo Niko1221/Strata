@@ -28,13 +28,19 @@ int main() {
     // the M4 Mac mini, 32 GB: the 7 GB floor (15% would be 5.16 GB)
     ArenaMem m4{34.4 * kGB, 26.8 * kGB, 3.3 * kGB, 17.8 * kGB};
     check(std::fabs(arena_keep(m4) - 7.0 * kGB) < 1e6, "M4 32 GB: macOS keeps the 7 GB floor", arena_keep(m4));
-    check(std::fabs(arena_budget(m4) - (17.8 - 7.0 - 0.5) * kGB) < 1e6, "M4 32 GB: available - 7 - 0.5", arena_budget(m4));
+    {   // a Mac under 64 GB plans from the footprint cap (#7849); the free-memory rule is STRATA_METAL_ARENA_FROM_AVAIL=1
+        ArenaMem old = m4;
+        old.from_avail = true;
+        check(std::fabs(arena_budget(old) - (17.8 - 7.0 - 0.5) * kGB) < 1e6, "M4 32 GB, FROM_AVAIL: available - 7 - 0.5 (the old rule)", arena_budget(old));
+        check(std::fabs(arena_budget(m4) - (26.8 - 3.3 - 1.0) * kGB) < 1e6, "M4 32 GB: the cap and the working set bound it (22.5 GB), not the free memory", arena_budget(m4));
+    }
     ArenaMem m16{17.2 * kGB, 11 * kGB, 3 * kGB, 9 * kGB};
     check(std::fabs(arena_keep(m16) - 7.0 * kGB) < 1e6, "a 16 GB Mac: the 7 GB floor", arena_keep(m16));
     // the overrides
     ArenaMem o = m4;
     o.keep_gb = 12.0;
-    check(std::fabs(arena_budget(o) - (17.8 - 12.0 - 0.5) * kGB) < 1e6, "STRATA_METAL_KEEP_FREE_GB=12", arena_budget(o));
+    o.from_avail = true;
+    check(std::fabs(arena_budget(o) - (17.8 - 12.0 - 0.5) * kGB) < 1e6, "STRATA_METAL_KEEP_FREE_GB=12 (FROM_AVAIL)", arena_budget(o));
     o.arena_gb = 10.0;
     check(std::fabs(arena_budget(o) - 10.0 * kGB) < 1e6, "STRATA_METAL_ARENA_GB=10 wins", arena_budget(o));
     check(std::fabs(arena_shrink(o, 10.0 * kGB, 1.0 * kGB) - 10.0 * kGB) < 1e6, "an explicit arena is not shrunk", 10.0 * kGB);
@@ -105,6 +111,7 @@ int main() {
     // the stepped fill (arena_grow / arena_fill_plan): 1.5 GB steps of 1.75 MB experts on the M4 (7 GB kept + 0.5)
     ArenaMem s4 = m4;
     s4.available = 17.8 * kGB;
+    s4.from_avail = true;   // the 7.5 GB rule (STRATA_METAL_ARENA_FROM_AVAIL=1; a Mac of 64 GB or more)
     check(arena_grow(s4, 17.8 * kGB, 1.5 * kGB), "a step with room: it fills", 17.8 * kGB);
     check(!arena_grow(s4, 8.9 * kGB, 1.5 * kGB), "a step that would leave < 7.5 GB: it stops", 8.9 * kGB);
     check(arena_grow(s4, 9.0 * kGB, 1.5 * kGB), "a step that leaves exactly 7.5 GB: it fills", 9.0 * kGB);
@@ -130,6 +137,29 @@ int main() {
           "inactive file cache counts", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 14.1 * kGB));
     check(std::fabs(arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB) - 8.37 * kGB) < 1e6,
           "inactive anonymous memory does not (only 2 GB file-backed)", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB));
+    // #7849: a 32 GB M1 Max, Qwen4 UD-Q4_K_XL (24.7 GB of experts): 34.4 GB RAM, 26.8 GB working set, 6.58 GB held before the arena
+    {
+        ArenaMem m1{34.4 * kGB, 26.8 * kGB, 3.23 * kGB, 12.3 * kGB};
+        m1.proc_footprint = 6.58 * kGB;
+        ArenaMem was = m1;
+        was.from_avail = true;
+        check(std::fabs(arena_budget(was) - 4.8 * kGB) < 0.1 * kGB, "M1 Max 32 GB, the old plan from 12.3 GB available: 4.8 GB (the report's 4.84)", arena_budget(was));
+        check(std::fabs(arena_budget(m1) - 19.2 * kGB) < 0.05 * kGB, "M1 Max 32 GB, the cap plan: 19.2 GB whatever the free memory was", arena_budget(m1));
+        ArenaMem lo = m1;
+        lo.available = 5.0 * kGB;
+        check(std::fabs(arena_budget(lo) - 19.2 * kGB) < 0.05 * kGB, "M1 Max 32 GB, 5 GB available at the plan: still 19.2 GB", arena_budget(lo));
+        // the fill: 1.6 GB steps of 19.2 GB; wrapping the chunks took 19.2 GB of the 22.06 GB macOS could give (2.86 GB left), nothing else changes
+        std::vector<double> c2(12000, 1.6e6);   // 19.2 GB of experts
+        const auto avail = [](double) { return 2.86 * kGB; };
+        const size_t old_fill = arena_fill_plan(was, c2.data(), c2.size(), 1.6 * kGB, avail);   // (no add-back: the engine before the fix)
+        check(old_fill == 0, "the old rule: the chunk buffers read as external pressure, nothing is filled", old_fill * 1.6e6);
+        const size_t new_fill = arena_fill_plan(m1, c2.data(), c2.size(), 1.6 * kGB, avail, 19.2 * kGB);
+        check(new_fill == c2.size(), "chunk buffers not counted as pressure: the whole 19.2 GB arena is filled", new_fill * 1.6e6);
+        // another program takes 5 GB after 8 GB are filled: the fill stops before the free memory is gone
+        const size_t ext = arena_fill_plan(m1, c2.data(), c2.size(), 1.6 * kGB,
+                                           [](double f) { return 2.86 * kGB - (f >= 8.0 * kGB ? 5.0 * kGB : 0.0); }, 19.2 * kGB);
+        check(ext < c2.size() && ext * 1.6e6 >= 8.0 * kGB && ext * 1.6e6 < 11.0 * kGB, "another program takes the memory meanwhile: the fill stops a step later", ext * 1.6e6);
+    }
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }

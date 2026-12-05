@@ -235,7 +235,7 @@ Every object has `"schema_version": 1` and an `"event"`:
 | `step` | `n`, `title` | a numbered step starts (`=== Step N: ... ===` in the text) |
 | `ok` | `message` | a check passed or a part is ready (an `[ok]` line) |
 | `warning` | `message` | setup goes on but says something (a `[!]` line) |
-| `progress` | `label`, `done_bytes`, `total_bytes` | during a download: at most once a second per file, and once at the end |
+| `progress` | `label`, `done_bytes`, `total_bytes` | during a download: at most once a second per file, and once at the end. The SHA-256 check of a finished file of 1 GiB or more sends the same event with the label `Verifying <file name>` (bytes hashed of the file's size, every 2 s, the last one at the whole size) |
 | `error` | `message`, `hint` (or null), `exit_code`; `kind` for some stops | setup stops, just before it exits with `exit_code`. `kind` is `no_space` (with `path`, `free_bytes`, `needed_bytes`) when the disk is too full, `refused` when the install would need a download it may not make, `interrupted` after Ctrl+C |
 | `done` | `exit_code`, `run_config` | the last line of a run that ends by itself: `run_config` is the absolute path of the `strata-<model>.json` setup wrote (null if it wrote none) |
 
