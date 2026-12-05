@@ -241,9 +241,13 @@ int main() {
         source = pathlib.Path(tmp) / "prompt_workspace.mm"
         binary = pathlib.Path(tmp) / "prompt_workspace"
         source.write_text(harness, encoding="utf-8")
+        rt_libs = [str(args.runtime.resolve())]
+        core_lib = args.runtime.resolve().with_name("libmtl_rt_core.a")
+        if core_lib.is_file():
+            rt_libs.append(str(core_lib))
         subprocess.run([
             args.cxx, "-std=c++20", "-O1", "-fobjc-arc",
-            "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source), str(args.runtime.resolve()),
+            "-I", str(root / "metal/src"), "-I", str(root / "include"), str(source), *rt_libs,
             "-framework", "Metal", "-framework", "Foundation", "-o", str(binary),
         ], check=True)
         return subprocess.run([str(binary)]).returncode
