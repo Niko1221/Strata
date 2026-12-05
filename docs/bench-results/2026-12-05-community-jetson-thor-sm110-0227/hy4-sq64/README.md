@@ -12,7 +12,22 @@ Same machine and code as [the December report](../README.md). The model is the o
 The engine is `strata-hy4` built on the machine for `sm_110` (`-DSTRATA_BUILD_HY4=ON`, the bundled
 `third_party/zstd-dec` rather than `libzstd.so.1`, `RUNPATH $ORIGIN`) and packaged as a shape component:
 `id strata-hy4`, `shape hy4`, `platform linux-aarch64`, `variant cuda13`, `archs sm_121, sm_110, compute_110`,
-`min_driver nvidia 580.00`. The tokenizer is Tencent's (`tencent/Hy4-flash`: `tokenizer.json`,
+`min_driver nvidia 580.00`. The arch list has to be `121-real;110-real;110-virtual` — an ordinary `121;110`
+configure builds cubins for both but **no PTX**, so the first package this run made advertised `compute_110` (and
+`sm_121`) in its manifest while carrying `sm_110` code only. Rebuilt with the fat list and re-checked on the
+packaged file:
+
+```sh
+/usr/local/cuda/bin/cuobjdump --list-elf  <package>/strata-hy4   # 2 sm_110 + 2 sm_121 cubins
+/usr/local/cuda/bin/cuobjdump --list-ptx <package>/strata-hy4   # 2 compute_110 PTX
+python3 tools/packaging/package_engine.py --verify <package>     # ok
+```
+
+and it serves the same as the arm-by-arm baseline: `fat-base` **17.1 tok/s serial, 16.2 four-up, TTFT 0.64 s**
+(the controlled baseline below is 17.1-17.3), so the arch-consistent package is what the numbers stand on.
+`strata-hy4 --version` prints `0.1.67` — `HY4_VERSION` in `engine/src/hy4flash/run/hy4_main.hip.cpp` defaults to the
+0.2.21-era engine numbering and nothing in the build passes it; the package version is the engine release. Nothing
+compares them, and the same mismatch exists in today's x86 packages. The tokenizer is Tencent's (`tencent/Hy4-flash`: `tokenizer.json`,
 `chat_template.jinja`), and the run config carries `"arch": "hy4flash"` - Hy4's own tokenizer declares
 `"pre": "deepseek3"`, so a config without an arch is read as a retired DeepSeek config and the server stops
 before the engine starts (the Terminal writes that key; a hand-written config has to as well).
@@ -32,6 +47,7 @@ effects are the real ones:
 | arm | serial tok/s (rounds) | median | four-up tok/s | median | serial TTFT s | vs baseline |
 | --- | --- | ---: | --- | ---: | ---: | --- |
 | baseline (`chunk 1024`, `dfly2`, no Engram, experts 40/48) | 17.3 17.1 | **17.2** | 16.9 16.1 | **16.5** | 0.62 | - |
+| same arm, the arch-consistent fat package (`sm_121`+`sm_110`+PTX) | 17.1 | 17.1 | 16.2 | 16.2 | 0.64 | −0.6 % serial (a rounding step) |
 | `--max-context 131072` | 17.2 17.4 | 17.3 | 17.0 16.9 | 16.9 | 0.62 | +0.7 % serial, +2.8 % four-up (2/2) |
 | `--engram Hy4-Flash-Engram-Q8.strata` | 15.0 13.6 | 14.3 | 14.3 15.2 | 14.8 | 0.61 | **−16.9 % serial, −10.4 % four-up (0/4)** |
 | `--vram-experts-gb 24` | 12.5 12.5 | 12.5 | 12.5 12.3 | 12.4 | 1.02 | **−27.2 % serial, −24.6 % four-up (0/4)** |

@@ -141,12 +141,25 @@ on the Thor yet; `docs/COMMUNITY_BENCHMARKS.md` explains how to add a run.
    (driver floor too high).
 3. The Hy4-Flash shape engine on ARM64: `-DSTRATA_BUILD_HY4=ON` builds `strata-hy4` for `sm_110`, and
    `package_engine.py --shape hy4` packages it as `linux-aarch64` / `id strata-hy4` / `archs sm_121, sm_110,
-   compute_110` / floor 580.00. Two build notes the packaging checks forced, both worth knowing when packaging it
-   elsewhere: the binary must be linked with `-DCMAKE_INSTALL_RPATH='$ORIGIN'` (an RPATH of the build machine is
-   refused), and with `STRATA_HY4_ZSTD_INCLUDE_DIR=`/`STRATA_HY4_ZSTD_LIBRARY=` empty so it uses the bundled
-   `third_party/zstd-dec` instead of `libzstd.so.1`, which is not a driver library and so cannot ship unbundled.
-   Upstream releases build the hy4 shape package for x86 only (`tools/docker/Dockerfile.src`); there is no
-   aarch64 `strata-hy4` in the feed, which is why hy4-flash on a Thor is otherwise a source build.
+   compute_110` / floor 580.00. Three build notes the packaging checks forced, all worth knowing when packaging it
+   elsewhere:
+   - the arch list must be `121-real;110-real;110-virtual`, the same shape `engine/spark/build_engine.sh` uses, or the
+     binary carries only `sm_110` machine code while the manifest advertises `sm_121` too (an `ARCHS="121;110"`
+     configure without the `-virtual` half produces cubins and **no PTX** — checked here with
+     `cuobjdump --list-elf` / `--list-ptx` on the packaged file: 2 `sm_110` + 2 `sm_121` cubins, 2 `compute_110` PTX);
+   - the binary must be linked with `-DCMAKE_INSTALL_RPATH='$ORIGIN'` (an RPATH of the build machine is refused);
+   - and with `STRATA_HY4_ZSTD_INCLUDE_DIR=`/`STRATA_HY4_ZSTD_LIBRARY=` empty so it uses the bundled
+     `third_party/zstd-dec` instead of `libzstd.so.1`, which is not a driver library and so cannot ship unbundled.
+   `package_engine.py --verify` passes on the machine for that package, and it serves (`17.1 tok/s serial, 16.2
+   four-up`, the December arms' baseline within a rounding step). One thing to leave to the maintainers: `strata-hy4
+   --version` prints **`0.1.67`**, because `HY4_VERSION` in `engine/src/hy4flash/run/hy4_main.hip.cpp` defaults to
+   the 0.2.21-era engine numbering and nothing in the build passes it, while the package's version is the engine
+   release (0.1.74.2 here). Nothing compares the two (`shape_engine._test_start` only wants the first line to start
+   with `strata-hy4`), so this is cosmetic — and it is cosmetic on x86 today too.
+
+   Upstream releases the hy4 shape package for x86 only (`tools/docker/Dockerfile.src`); there is no aarch64
+   `strata-hy4` in the feed, which is why hy4-flash on a Thor is otherwise a source build — this branch makes the
+   package buildable here, and whether it is *released* for aarch64 is the maintainers' call.
 4. `ctest` on the Thor with the machine's architectures: **419 of 423**. The four failures are named, with what each
    one needs; they were **not** re-baselined against unmodified `main` in this pass (a second full test build on this
    machine was not run), so they are listed as findings, not as claims that `main` fails the same way here:
