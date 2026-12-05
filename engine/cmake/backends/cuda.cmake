@@ -21,6 +21,11 @@ macro(strata_cuda_toolchain)
     set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures")
     set(_strata_cuda_arch_defaulted ON)
   endif()
+  if(NOT DEFINED CMAKE_CUDA_STANDARD AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 10.0)
+    # GCC < 10 does not support -std=c++20 with nvcc (which falls back to C++14 if ignored); use C++17 instead.
+    set(CMAKE_CUDA_STANDARD 17 CACHE STRING "CUDA C++ standard")
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+  endif()
   enable_language(CUDA)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.

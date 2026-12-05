@@ -40,7 +40,8 @@ inline bool release_free_heap() {
 struct ConversationImageKey {
     int64_t start = 0;
     uint64_t hash = 0;
-    bool operator==(const ConversationImageKey&) const = default;
+    bool operator==(const ConversationImageKey& o) const { return start == o.start && hash == o.hash; }
+    bool operator!=(const ConversationImageKey& o) const { return !(*this == o); }
 };
 
 struct ConversationCheckpoint {

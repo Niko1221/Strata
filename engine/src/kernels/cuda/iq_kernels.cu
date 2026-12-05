@@ -4001,6 +4001,40 @@ __global__ void __launch_bounds__(256) s26_gu_l_kernel(const unsigned long long*
 
 constexpr int S26_HMAX = 640 / 32;    // q8_1 blocks of one SwiGLU row (n_ff 640)
 
+template<int NI, int RPW, bool SL, int G0, int... J>
+__device__ __forceinline__ void s26_bal_group(int lane, int n, const uint8_t* const (&wr)[RPW],
+                                              const block_q8_1* hbase, const int (&off)[GRP_NC],
+                                              float (&s)[RPW][GRP_NC], std::integer_sequence<int, J...>) {
+    Split<20>::W w[sizeof...(J)];
+    int kk[sizeof...(J)];
+    bool hh[sizeof...(J)];
+    ([&] {
+        using B = S26Bal<G0 + J, NI, RPW>;
+        hh[J] = B::QB != B::QA && lane >= B::THR;
+        kk[J] = B::P0 + lane - (hh[J] ? B::QB : B::QA) * NI;
+        const uint8_t* rp = hh[J] ? wr[B::QB] : wr[B::QA];
+        if constexpr (SL) w[J] = S26Split<20, false>::load(rp, kk[J] / 2, 2 * (kk[J] % 2));
+        else w[J] = Split<20>::load(rp, kk[J] / 2, 2 * (kk[J] % 2));
+    }(), ...);
+    ([&] {
+        using B = S26Bal<G0 + J, NI, RPW>;
+#pragma unroll
+        for (int c = 0; c < GRP_NC; ++c)
+            if (c < n) {
+                const float v = Split<20>::apply(w[J], hbase + off[c] + kk[J] / 2, 2 * (kk[J] % 2));
+                if (hh[J]) s[B::QB][c] += v; else s[B::QA][c] += v;
+            }
+    }(), ...);
+}
+
+template<int NI, int RPW, bool SL, int IT, int G, int... Q>
+__device__ __forceinline__ void s26_bal_run(int lane, int n, const uint8_t* const (&wr)[RPW],
+                                            const block_q8_1* hbase, const int (&off)[GRP_NC],
+                                            float (&s)[RPW][GRP_NC], std::integer_sequence<int, Q...>) {
+    (s26_bal_group<NI, RPW, SL, Q * G>(lane, n, wr, hbase, off, s,
+        std::make_integer_sequence<int, (IT - Q * G < G ? IT - Q * G : G)>{}), ...);
+}
+
 template<bool LX, int RPW, bool SL = false, bool TS = false, int BAL = 0>
 __global__ void __launch_bounds__(256) s26_down_l_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                          const int32_t* __restrict__ grp_start,
@@ -4047,32 +4081,8 @@ __global__ void __launch_bounds__(256) s26_down_l_kernel(const unsigned long lon
         if constexpr (BAL > 0) {   // S26: 5 items per lane instead of 8 / 4, in BAL groups (loads first)
             constexpr int NI = 2 * S26_HMAX, IT = RPW * NI / 32;
             static_assert(RPW * NI % 32 == 0, "whole steps");
-            auto group = [&]<int G0, int... J>(std::integer_sequence<int, J...>) {
-                Split<20>::W w[sizeof...(J)];
-                int kk[sizeof...(J)];
-                bool hh[sizeof...(J)];
-                ([&] {
-                    using B = S26Bal<G0 + J, NI, RPW>;
-                    hh[J] = B::QB != B::QA && lane >= B::THR;
-                    kk[J] = B::P0 + lane - (hh[J] ? B::QB : B::QA) * NI;
-                    const uint8_t* rp = hh[J] ? wr[B::QB] : wr[B::QA];
-                    if constexpr (SL) w[J] = S26Split<20, false>::load(rp, kk[J] / 2, 2 * (kk[J] % 2));
-                    else w[J] = Split<20>::load(rp, kk[J] / 2, 2 * (kk[J] % 2));
-                }(), ...);
-                ([&] {
-                    using B = S26Bal<G0 + J, NI, RPW>;
-#pragma unroll
-                    for (int c = 0; c < GRP_NC; ++c)
-                        if (c < n) {
-                            const float v = Split<20>::apply(w[J], hbase + off[c] + kk[J] / 2, 2 * (kk[J] % 2));
-                            if (hh[J]) s[B::QB][c] += v; else s[B::QA][c] += v;
-                        }
-                }(), ...);
-            };
             constexpr int G = (IT + BAL - 1) / BAL;
-            [&]<int... Q>(std::integer_sequence<int, Q...>) {
-                (group.template operator()<Q * G>(std::make_integer_sequence<int, (IT - Q * G < G ? IT - Q * G : G)>{}), ...);
-            }(std::make_integer_sequence<int, BAL>{});
+            s26_bal_run<NI, RPW, SL, IT, G>(lane, n, wr, hbase, off, s, std::make_integer_sequence<int, BAL>{});
         } else
         for (int k = lane; k < nb * 2; k += 32) {
             const int kbx = k / 2, iqs = 2 * (k % 2);
@@ -6706,14 +6716,14 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                 const int i0 = p * (2 * kWarps) + warp, i1 = i0 + kWarps;
                 const uint8_t* w0 = wrow(i0);
                 const uint8_t* w1 = wrow(i1);
-                auto pass = [&](auto ntc) {
-                    constexpr int NTC = decltype(ntc)::value;
-                    float s0[NTC], s1[NTC];
+                if constexpr (kSplit<TG>) {
+                    auto pass = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s0[NTC], s1[NTC];
 #pragma unroll
-                    for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
-                    for (int k = lane; k < nb * F::ipb; k += 32) {
-                        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
-                        if constexpr (kSplit<TG>) {
+                        for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                        for (int k = lane; k < nb * F::ipb; k += 32) {
+                            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
                             const auto rw0 = Split<TG>::template load<kStageSplit>(w0, kbx, iqs, (const uint32_t*) sgrid);
                             const auto rw1 = Split<TG>::template load<kStageSplit>(w1, kbx, iqs, (const uint32_t*) sgrid);
 #pragma unroll
@@ -6722,7 +6732,27 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                                 s0[j] += Split<TG>::apply(rw0, xk, iqs);
                                 s1[j] += Split<TG>::apply(rw1, xk, iqs);
                             }
-                        } else {
+                        }
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) {
+                            const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                            if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                        }
+                    };
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
+                } else {
+                    auto pass = [&](auto ntc) {
+                        constexpr int NTC = decltype(ntc)::value;
+                        float s0[NTC], s1[NTC];
+#pragma unroll
+                        for (int j = 0; j < NTC; ++j) { s0[j] = 0.0f; s1[j] = 0.0f; }
+                        for (int k = lane; k < nb * F::ipb; k += 32) {
+                            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) {
                                 const block_q8_1* xk = sx + (size_t) j * xb + kbx * (F::qk / 32);
@@ -6732,18 +6762,18 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                                 s1[j] += b;
                             }
                         }
-                    }
 #pragma unroll
-                    for (int j = 0; j < NTC; ++j) {
-                        const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
-                        if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                        for (int j = 0; j < NTC; ++j) {
+                            const float a = warp_sum(s0[j]), b = warp_sum(s1[j]);
+                            if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
+                        }
+                    };
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
                     }
-                };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
                 }
             }
         }
