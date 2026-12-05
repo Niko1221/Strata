@@ -28,8 +28,28 @@ Standard suite medians (ranges in the per-form sub-reports):
 | 3 cards, engine AUTO split (K=3,11) | 94.6* | 99.8* | ~2 400* | - | 95 % residency* |
 
 \* the AUTO row comes from a separate probe harness (thinking **on**, temperature 0.3, short
-prompts), not the suite, so treat it as directional only. Sub-folders `bench-dualpg500/` and
-`bench-even3/` hold the tool-generated reports and the full `results.json` of the two suite runs.
+prompts), not the suite, so treat it as directional only. Sub-folders `bench-dualpg500/`,
+`bench-even3/` and `bench-1m-spec2minp/` hold the tool-generated reports and the full
+`results.json` of the three suite runs.
+
+## Follow-up: the MTP confidence gate is the make-or-break knob (suite 1, 2026-12-04 later)
+
+After the runs above, the thread (thanks @zhujiammy) flagged that `--spec-min-p 0.5` is what makes
+the MTP drafter pay. Confirmed on this machine - all suite 1, thinking off, 2x PG500 form:
+
+| Config | chat decode | 16K prompt | agent decode | drafts accepted |
+| --- | ---: | ---: | ---: | ---: |
+| `--spec 4`, no min-p (the runs above) | 104.5 | 3 620.6 | 112.5 | 33-51 % |
+| `--spec 2 --spec-min-p 0.5`, **1 048 576 ctx (native, final config)** | **121.5** (120.0-135.9) | 3 368.5 | **118.1** (109.3-122.3) | 72 % (clean-window suite) |
+
+The naive bring-up config (`--spec 4` bare) leaves the drafter roughly break-even; the confidence
+gate turns it clearly positive (+16 % chat, +5 % agent over the runs above). Depth 2 is the better
+setting once the gate is on (probe medians, thinking on, temperature 0.3: 127.4 / 115.5 tok/s
+short / long, against 127.0 / 110.7 for `--spec 4 --spec-min-p 0.5`). The native 1 048 576-token
+context costs ~3 GiB of pinned-RAM KV. There is no clean suite run with the gate at 262144 on this
+machine (the one attempt shared the server with live traffic: chat first token at a median of
+74.6 s), so the two context sizes are not compared here. Sub-folder `bench-1m-spec2minp/` holds
+that run.
 
 Observations:
 
@@ -48,7 +68,8 @@ Observations:
   instances cannot each lock the 20.3 GiB PLE table in RAM - Windows working-set quota refuses it
   (error 1453); `STRATA_PLE_AUTO_RAM=0` + `--ple-io direct` to NVMe is the workaround.
 - **MTP**: the published sidecar converts with `mtp_qwen4_rt.py` and drafts on sm_70; observed
-  acceptance 33-51 % across the probes and the suite runs.
+  acceptance 33-51 % across the probes and the suite runs (see the spec-min-p follow-up above for
+  the gate that turns this into +16 % chat decode).
 - **For scale**: llama.cpp b12973 (first mainstream build with `qwen4` support) on the same three
   cards runs the same Q8 GGUF at 51 tok/s decode / 1 123 tok/s 16 K prompt - its per-layer
   n-gram table stays RAM-resident - so this engine is more than 2x on this machine.
