@@ -1,12 +1,18 @@
-# Hakua / Strata 0.11.4
+# Hakua / Strata 0.11.5
 
 Hakua is the **Windows-native CUDA edition** of [Strata](https://github.com/Niko1221/Strata): upstream's implementation, kept current, running on Windows without WSL or a container, and built for the NVIDIA cards this platform actually uses. One engine binary carries SASS for both GPU generations on this PC — Ampere (`sm_86`, RTX 3080) and Blackwell (`sm_120`, RTX 5060 Ti). On Blackwell it can use the hardware NVFP4/MXFP4 kernels; Ampere runs its own tuned kernels. Use supported local models for chat, file analysis and agent tasks. The desktop app and the Terminal share the model library, and you control when an agent reads your memory documents.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.4) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.5) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
 
-## What changed in 0.11.4
+## What changed in 0.11.5
 
-This release takes in **official Strata 0.2.28**, keeps every Hakua feature, and rebuilds all three Hakua engines for both GPUs.
+Two fixes to the desktop app, both about starting a model from files that are not in Strata's own folder.
+
+**Inkling-2-Mini now starts from any folder you choose.** When your Inkling-2-Mini weights sit outside the model directory — on another drive, in a folder of your own — the app refused to start them: "Strata runs models on its own engine. Choose a verified llama-server adapter explicitly for this imported model." A `.gguf` file was pushed onto the PrismML llama-server instead of Strata's own `strata-inkling` engine. The same file started fine from the folder Strata manages, so where the file sits decided whether it ran at all. The app now asks Strata Control to read the file, names the family and the closest published build, and starts `strata-inkling` on the file exactly where it is. Nothing is copied and your folder is never written to. A custom build (a fine-tune, a merge, another maker's quantisation) keeps the name you gave it.
+
+**A refused load says 409, not 500.** A load this machine cannot take — not enough free memory for the model — used to escape into the request handler's catch-all and answer **500 Internal Server Error**, so a clear, actionable message ("Close applications or disable memory mapping, then try again") looked like a broken server. It now answers **409 Conflict** with the engine's own words, like every other refusal of the same route.
+
+**What this release does not change.** The memory guard's allowance itself is untouched: an 11.6 GB Inkling model still needs its stated staging allowance before it loads, and the guard refuses rather than starting something the machine cannot finish. The live Playwright end-to-end run against a real engine load has not been performed on this PC (the machine's memory guard refuses the available model), so the fix is covered by unit regressions only — 10 tests, including the route wiring that fails without the fix.
 
 **Upstream intake.** The upstream release is tag `v0.2.28` at `ea6895db0`, 221 commits past the 0.2.27 already taken in (345 files, +36,943/−3,733). The Python one-way merge tool (`tools/oneway_upstream_merge.py`, base `781d7d55a`, upstream `v0.2.28`) processed **9,433 paths with 0 errors**: 197 upstream paths adopted, 555 three-way merges, 8,676 fork paths retained, 2 incorrect delete decisions rejected, and 3 binary test fixtures kept with the fork's bytes. The engine source version line moves `0.1.74.2` → `0.1.75.0` and 98 engine paths changed. 0.2.28's main themes are a Downloads panel with a background download service (queue, pause/resume/cancel, verifying), a "Use model files I have" picker, Qwen4 drafting on a Mac's Metal layer, engine-version gating of Qwen4 engine-head features, and HIP one-stream speculative rounds for `q4_lite`.
 
@@ -28,12 +34,12 @@ Each installed binary was re-hashed from disk and its component manifest regener
 
 ## Install or update on Windows
 
-**What this release publishes is an engine archive, not an app installer.** The asset is `strata-engine-0.11.4-windows-x86_64-cuda-cuda13.tar.gz`, holding the mixed `strata.exe` and the six CUDA 13 / MSVC runtime libraries it loads — the same binary installed on this PC, with code for both GPUs. 0.11.4 changes the engine and the Terminal; no `Strata-0.11.4-windows-x64-setup.exe` was built, and the link above deliberately does not offer one. Keep the desktop installer you already ran; your profile, models and settings stay where they are.
+**What this release publishes is an engine archive, not an app installer.** The asset is `strata-engine-0.11.5-windows-x86_64-cuda-cuda13.tar.gz`, holding the mixed `strata.exe` and the six CUDA 13 / MSVC runtime libraries it loads — the same binary installed on this PC, with code for both GPUs. 0.11.5 changes the engine and the Terminal; no `Strata-0.11.5-windows-x64-setup.exe` was built, and the link above deliberately does not offer one. Keep the desktop installer you already ran; your profile, models and settings stay where they are.
 
 1. Finish active requests and quit Strata from the system tray.
 2. Check the archive's SHA-256 against the release's `SHA256SUMS.txt` before unpacking it.
 3. Install the engine component for your model and GPU through the app's own update path, or unpack the archive into an engine component folder by hand. The [installation guide](docs/HAKUA_INSTALL.md) covers offline setup and engine files. Obtain model weights separately from their publishers.
-4. The app and the Terminal report 0.11.4. The engine answers `strata 0.1.75.0`, which is upstream's engine version, not the product number. The [release record](docs/HAKUA_RELEASE.md) keeps the two apart on purpose.
+4. The app and the Terminal report 0.11.5. The engine answers `strata 0.1.75.0`, which is upstream's engine version, not the product number. The [release record](docs/HAKUA_RELEASE.md) keeps the two apart on purpose.
 
 ## Trying Qwen4-35B-A3B (Uncensored) on the command line
 
