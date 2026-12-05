@@ -9,11 +9,18 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "strata/core/geometry.hpp"
+
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
-constexpr int kDf2Kv = 8;              ///< K/V heads
-constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
+/// the drafter's n_embd is the target's (its taps are the target's rows): Flash-Next 2560 (32 query heads, 8 K/V heads), Qwen4
+/// 2048 (16 query heads, 2 K/V heads; the pack repeats each K/V head twice, `dflash2_pack.py --kv-repeat 2`, so the kernels see
+/// 4 K/V heads of 4 query heads each and attend exactly as the 8-way grouped original)
+constexpr int kDf2N = strata::core::kCompiledGeometry.n_embd;
+constexpr int kDf2Kv = kDf2N == 2048 ? 4 : 8;   ///< K/V heads as packed
+constexpr int kDf2Gqa = 4;             ///< query heads per (packed) K/V head
+constexpr int kDf2Qh = kDf2Kv * kDf2Gqa;   ///< query heads: 32 (Flash-Next), 16 (Qwen4)
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)

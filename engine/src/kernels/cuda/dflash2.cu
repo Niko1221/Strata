@@ -212,7 +212,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * kDf2Qh + kvh * kDf2Gqa + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
         *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
     }
@@ -402,7 +402,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     for (int i = tid; i < 32 * HD / 4; i += 128) {
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * kDf2Qh + kvh * kDf2Gqa + g) * HD + d4 * 4);
         _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale), (_Float16) (v.w * scale)};
         *reinterpret_cast<uint2*>(&Qs[a * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
     }
@@ -629,7 +629,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     for (int i = tid; i < 32 * (HD / 4); i += 128) {
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, gq = a & 3;
-        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + gq) * HD + d4 * 4);
+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * kDf2Qh + kvh * kDf2Gqa + gq) * HD + d4 * 4);
         const uint32_t p0 = f2bf16x2(v.x * scale, v.y * scale);
         const uint32_t p1 = f2bf16x2(v.z * scale, v.w * scale);
         *reinterpret_cast<uint2*>(&Qs[a * AS16 + d4 * 4]) = make_uint2(p0, p1);
@@ -820,7 +820,7 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __rest
     }
     const int row = qi >> 2, g = qi & 3;
     // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
-    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
+    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, kDf2Qh * HD, xq, xd);
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)

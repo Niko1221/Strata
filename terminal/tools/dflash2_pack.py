@@ -20,6 +20,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import json
+import os
 import struct
 import sys
 
@@ -118,9 +119,20 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         tensors.append({"name": name, "dtype": dtype, "shape": list(shape), "bytes": len(data)})
         blobs.append(data)
 
+    # The engine's attention runs 4 query heads per K/V head (kernels/dflash2.hpp kDf2Gqa).  A drafter with more query heads per K/V
+    # head (Qwen4: 16 / 2 = 8) is packed with each K/V head repeated (here 2x: 4 K/V heads of 4): query head h still attends with K/V
+    # head h // 8 (repeat_interleave order), the same arithmetic as the grouped original.
+    gqa = cfg["num_attention_heads"] // cfg["num_key_value_heads"]
+    if gqa % 4:
+        raise SystemExit("dflash2_pack: %d query heads per K/V head; the engine needs a multiple of 4" % gqa)
+    kv_repeat = gqa // 4
+
     def mat(name, new=None):
         w = load_tensor(f, name)
         assert w.ndim == 2
+        if kv_repeat > 1 and (name.endswith("self_attn.k_proj.weight") or name.endswith("self_attn.v_proj.weight")):
+            hd = cfg["head_dim"]
+            w = np.repeat(w.reshape(-1, hd, w.shape[1]), kv_repeat, axis=0).reshape(-1, w.shape[1])
         if q4:
             add(new or name, "q4_0", w.shape, quant_q4_0(w))
         else:
@@ -153,11 +165,11 @@ def pack(st_path, cfg_path, out_path, say=print, q4=False, q4_selector=False):
         add("candidate_selector." + n, "bf16", a.shape, a.tobytes())
 
     meta = {
-        "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"],
+        "hidden": cfg["hidden_size"], "layers": L, "heads": cfg["num_attention_heads"], "kv_heads": cfg["num_key_value_heads"] * kv_repeat,
         "head_dim": cfg["head_dim"], "inter": cfg["intermediate_size"], "window": cfg["sliding_window"], "rope_theta": cfg["rope_parameters"]["rope_theta"],
         "eps": cfg["rms_norm_eps"], "block": dc["block_size"], "conv_group": dc["conv_group_size"], "conv_kernel": dc["conv_kernel_size"],
         "mask_token": dc["mask_token_id"], "rank": dc["selector_rank"], "top_k": dc["selector_top_k"], "taps": dc["target_layer_ids"],
-        "vocab": cfg["vocab_size"], "source": "incoai/Qwen3.8-Flash-Next-DFlash2 a22a1744",
+        "vocab": cfg["vocab_size"], "source": cfg.get("_name_or_path") or os.path.basename(os.path.dirname(os.path.abspath(st_path))),
     }
     # offsets: relative to the end of the (padded) index; 256-byte aligned
     off = 0
