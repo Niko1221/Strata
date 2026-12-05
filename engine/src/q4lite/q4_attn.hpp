@@ -70,6 +70,11 @@ struct KvPoolSpec { uint64_t per_cell = 0, full = 0; };
 int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]);   // the count, in the order attn_state_assign_ext takes the pools
 bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
+// q4dev (conversation cache): the state of positions [0, pos) of one attention layer as a host blob and back.  light: the indexer's tail, dead key, block position
+// and the pooled entry of the open block (enough to go back to pos while the KV pages of [0, pos) are still in place); full: also the KV pages of [0, pos) and every
+// pooled entry up to the open block (a parked conversation).  attn_blob_io enqueues async copies on `stream` (host must be pinned for speed); the caller synchronises.
+size_t attn_blob_bytes(const AttnShape& s, const AttnState& st, int pos, bool full);
+bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream);
 
 // per-call scratch for up to max_n tokens
 struct AttnScratch {

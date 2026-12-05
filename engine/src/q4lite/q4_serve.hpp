@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <mutex>
@@ -53,6 +54,8 @@ struct ServeCfg {
     double h2d_mb_per_tok = 0.0;                      // expert bytes the kernels read from host memory per decoded token (tier B), reported in STAT
     Q4Mtp* mtp = nullptr;                             // the MTP drafter (--mtp): speculative decoding, `spec=mtp` in INFO
     int spec_k = 2;                                   // drafts per round
+    // q4dev: called once after the warm-up requests (every CUDA graph and lazily allocated workspace exists then): the caller fills the card with experts
+    std::function<void()> after_warmup;
 };
 
 namespace serve_detail {
@@ -61,7 +64,9 @@ namespace serve_detail {
 inline void proto(const char* fmt, ...) __attribute__((format(printf, 1, 2)));
 #endif
 inline FILE* g_out = nullptr;   // the protocol stream (a dup of the original stdout: every other printf of the process is moved to stderr in serve mode)
+inline bool g_quiet = false;    // q4dev: the warm-up requests before READY print nothing
 inline void proto(const char* fmt, ...) {
+    if (g_quiet) return;
     char buf[2048];
     va_list ap;
     va_start(ap, fmt);
@@ -72,6 +77,33 @@ inline void proto(const char* fmt, ...) {
     fputc('\n', o);
     fflush(o);
 }
+
+// q4dev conversation cache: pinned host blobs (fast DMA), snapshots of the forward state and parked conversations
+struct Pinned {
+    uint8_t* p = nullptr;
+    size_t n = 0;
+    Pinned() = default;
+    explicit Pinned(size_t bytes) {
+        if (bytes && cudaHostAlloc(reinterpret_cast<void**>(&p), bytes, cudaHostAllocDefault) == cudaSuccess) n = bytes;
+        else { (void)cudaGetLastError(); p = nullptr; }
+    }
+    ~Pinned() { if (p) cudaFreeHost(p); }
+    Pinned(Pinned&& o) noexcept : p(o.p), n(o.n) { o.p = nullptr; o.n = 0; }
+    Pinned& operator=(Pinned&& o) noexcept { if (this != &o) { if (p) cudaFreeHost(p); p = o.p; n = o.n; o.p = nullptr; o.n = 0; } return *this; }
+    Pinned(const Pinned&) = delete;
+    Pinned& operator=(const Pinned&) = delete;
+};
+struct Snap { int pos = 0; Pinned b; };                       // Q4Engine::snap at pos (needs the KV of [0, pos) in place)
+struct Parked {                                               // a conversation set aside: its KV (and the drafter's) up to kv_pos and its snapshots
+    std::vector<int> tok;
+    int kv_pos = 0;
+    Pinned kv, mtp;
+    std::vector<Snap> snaps;
+    uint64_t stamp = 0;
+    size_t bytes() const { size_t b = kv.n + mtp.n; for (const Snap& x : snaps) b += x.b.n; return b; }
+};
+inline int env_or(const char* k, int d) { const char* v = std::getenv(k); return v ? std::atoi(v) : d; }
+inline int lcp(const std::vector<int>& a, const std::vector<int>& b) { const size_t m = std::min(a.size(), b.size()); size_t i = 0; while (i < m && a[i] == b[i]) ++i; return static_cast<int>(i); }
 
 inline double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
@@ -263,14 +295,9 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=%d%s%s",
-          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.loop_passes >= 2 ? 1 : 0,
-          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
-    proto("READY %d stop", max_ctx);
 
     LineInput in;
-    in.start();
-    std::string line, err;
+    std::string err;
     bool res_bypass = false;   // the Loop mode the resident state was built in (a request of the other mode reads its prompt again)
     std::vector<int> tok;      // the tokens of the resident state (the last request's prompt and what it generated)
     int fed = 0;               // positions of tok whose KV / state is resident (== E.pos() when valid)
@@ -279,32 +306,99 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     std::unique_ptr<SpecDecoder> spec;
     if (cfg.mtp) spec.reset(new SpecDecoder(E, *cfg.mtp, cfg.spec_k));
     auto is_eos = [&](int t) { return std::find(cfg.eos.begin(), cfg.eos.end(), t) != cfg.eos.end(); };
-    while (in.next(line)) {
-        if (line == "QUIT") break;
-        if (line.empty()) continue;
-        GenReq q;
-        std::string perr;
-        if (!parse_gen(line, q, perr)) {
-            proto("ERR %s", perr.c_str());
-            continue;
+
+    // ---- q4dev conversation cache (see Snap / Parked).  STRATA_Q4_CONV_CACHE_MIB (16384; 0 = off: the stock single-conversation reuse), STRATA_Q4_CKPT_EVERY (4096 tokens),
+    // STRATA_Q4_CONV_MIN (1024: shorter prompts take no snapshots and are not parked), STRATA_Q4_CONV_SLOTS (4 parked conversations)
+    const uint64_t cc_budget = static_cast<uint64_t>(std::max(0, env_or("STRATA_Q4_CONV_CACHE_MIB", 16384))) << 20;
+    const int cc_every = std::max(256, env_or("STRATA_Q4_CKPT_EVERY", 4096)), cc_min = std::max(16, env_or("STRATA_Q4_CONV_MIN", 1024)), cc_slots = std::max(0, env_or("STRATA_Q4_CONV_SLOTS", 4));
+    bool cc_on = cc_budget > 0 && cfg.loop_passes < 2;
+    std::vector<Snap> rs;            // snapshots of the resident conversation, ascending pos
+    std::vector<Parked> parked;
+    uint64_t cc_tick = 0;
+    auto cc_used = [&]() { size_t b = 0; for (const Snap& x : rs) b += x.b.n; for (const Parked& P : parked) b += P.bytes(); return static_cast<uint64_t>(b); };
+    auto cc_log = [&](const char* what, int tokens, uint64_t bytes) {
+        std::fprintf(stderr, "strata serve: conversation cache: %s %d tokens (%.0f MiB) parked=%zu bytes=%llu\n", what, tokens, bytes / 1048576.0, parked.size(), static_cast<unsigned long long>(cc_used()));
+    };
+    auto cc_room = [&](uint64_t need) -> bool {   // evict parked conversations (least recently used first), then thin the resident snapshots (keep the first and the last)
+        if (cc_used() + need > cc_budget) { std::string se; E.sync(se); }   // q4dev: no queued snapshot copy may still write into a buffer freed here
+        while (cc_used() + need > cc_budget && !parked.empty()) {
+            size_t lru = 0;
+            for (size_t i = 1; i < parked.size(); ++i) if (parked[i].stamp < parked[lru].stamp) lru = i;
+            std::fprintf(stderr, "strata serve: conversation cache: dropped 1 superseded conversation of %d tokens parked=%zu\n", parked[lru].kv_pos, parked.size() - 1);
+            parked.erase(parked.begin() + static_cast<long>(lru));
         }
+        while (cc_used() + need > cc_budget && rs.size() > 2) rs.erase(rs.begin() + 1);
+        return cc_used() + need <= cc_budget;
+    };
+    auto cc_snap = [&]() {   // a snapshot of the resident state at E.pos()
+        const int at = E.pos();
+        if (!rs.empty() && rs.back().pos >= at) { std::string se; E.sync(se); }
+        while (!rs.empty() && rs.back().pos >= at) rs.pop_back();
+        const size_t need = E.snap_bytes();
+        if (!cc_room(need)) { std::fprintf(stderr, "strata serve: conversation cache: skip parking (no room for a snapshot at %d)\n", at); return; }
+        Snap sn;
+        sn.pos = at;
+        sn.b = Pinned(need);
+        std::string e2;
+        if (!sn.b.p) { std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n"); return; }
+        if (!E.snap_save(sn.b.p, e2)) { std::fprintf(stderr, "q4dev cache: snapshot at %d failed: %s\n", at, e2.c_str()); return; }
+        rs.push_back(std::move(sn));
+    };
+    // the resident conversation into a parked slot (its KV up to its last snapshot); false: not worth it / no room
+    auto cc_park = [&]() -> bool {
+        if (rs.empty() || rs.back().pos < cc_min || cc_slots == 0) return false;
+        const int R = rs.back().pos;
+        const size_t kvb = E.kv_bytes(R), mb = cfg.mtp ? cfg.mtp->kv_bytes(R) : 0;
+        Parked P;
+        P.snaps = std::move(rs);
+        rs.clear();
+        parked.push_back(std::move(P));   // counted while room is made (its snapshots are already in the budget)
+        Parked* pp = &parked.back();
+        pp->stamp = ~0ull;                // not evicted by the room it needs itself
+        if (!cc_room(kvb + mb)) { parked.pop_back(); std::fprintf(stderr, "strata serve: conversation cache: skip parking (no room for %d tokens)\n", R); return false; }
+        pp = nullptr;
+        for (Parked& x : parked) if (x.stamp == ~0ull) pp = &x;
+        if (!pp) return false;
+        pp->tok.assign(tok.begin(), tok.begin() + std::min<size_t>(tok.size(), static_cast<size_t>(R)));
+        pp->kv_pos = R;
+        pp->kv = Pinned(kvb);
+        if (mb) pp->mtp = Pinned(mb);
+        std::string e2;
+        bool ok = pp->kv.p && (!mb || pp->mtp.p) && E.kv_save(R, pp->kv.p, e2) && (!mb || cfg.mtp->kv_io(R, pp->mtp.p, true, e2));
+        if (!ok) {
+            std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking (%s)\n", e2.c_str());
+            for (size_t i = 0; i < parked.size(); ++i) if (parked[i].stamp == ~0ull) { parked.erase(parked.begin() + static_cast<long>(i)); break; }
+            return false;
+        }
+        pp->stamp = ++cc_tick;
+        while (static_cast<int>(parked.size()) > cc_slots) {
+            size_t lru = 0;
+            for (size_t i = 1; i < parked.size(); ++i) if (parked[i].stamp < parked[lru].stamp) lru = i;
+            std::fprintf(stderr, "strata serve: conversation cache: dropped 1 superseded conversation of %d tokens parked=%zu\n", parked[lru].kv_pos, parked.size() - 1);
+            parked.erase(parked.begin() + static_cast<long>(lru));
+        }
+        cc_log("parked", R, kvb + mb);
+        return true;
+    };
+
+    // one request: 0 = answered (or refused with ERR), 1 = fatal (the engine exits)
+    auto handle = [&](GenReq& q) -> int {
         in.stop.store(false);
-        if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); continue; }
+        if (q.has_image) { proto("ERR image: this engine has no picture reader yet (--vision is not built)"); return 0; }
         bool bypass = false;   // the owner's Loop: loop_passes=1 = the stock single pass, loop_passes=T (or none) = the loop
         if (q.loop_passes != 0) {
             if (q.loop_passes == 1) bypass = cfg.loop_passes >= 2;
-            else if (q.loop_passes != cfg.loop_passes) { proto("ERR loop_passes: 1 or %d (the loaded --loop), got %d", cfg.loop_passes >= 2 ? cfg.loop_passes : 1, q.loop_passes); continue; }
+            else if (q.loop_passes != cfg.loop_passes) { proto("ERR loop_passes: 1 or %d (the loaded --loop), got %d", cfg.loop_passes >= 2 ? cfg.loop_passes : 1, q.loop_passes); return 0; }
         }
         const int T0 = static_cast<int>(q.ids.size());
-        if (T0 == 0) { proto("ERR empty prompt"); continue; }
-        if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); continue; }
+        if (T0 == 0) { proto("ERR empty prompt"); return 0; }
+        if (T0 >= max_ctx) { proto("ERR prompt exceeds context (%d of %d)", T0, max_ctx); return 0; }
         bool bad_id = false;
         for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
-        if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
+        if (bad_id) { proto("ERR token id out of range (vocab %d)", V); return 0; }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
-        const double t_req = now_s();
 
         // ---- prefix reuse
         int common = 0;
@@ -315,10 +409,86 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt
         if (start > 0 && bypass != res_bypass) start = 0;
+        bool cc_restored = false;
+        if (cc_on && start == 0) {
+            const int lim = std::min(common, T0 - 1);
+            int bpos = 0;                                       // the best snapshot of the resident conversation inside the common prefix
+            for (const Snap& x : rs) if (x.pos <= lim && x.pos > bpos) bpos = x.pos;
+            if (bypass != res_bypass) bpos = 0;
+            int cpos = 0, ci = -1;                              // ... and of the parked ones
+            for (size_t i = 0; i < parked.size(); ++i) {
+                const int li = std::min(lcp(parked[i].tok, q.ids), T0 - 1);
+                for (const Snap& x : parked[i].snaps) if (x.pos <= li && x.pos <= parked[i].kv_pos && x.pos > cpos) { cpos = x.pos; ci = static_cast<int>(i); }
+            }
+            std::string e2;
+            if (bpos > 0 && bpos >= cpos) {
+                // back to a snapshot of this conversation.  When the resident goes much further (another branch of a shared prefix: a sub-agent, a retry), park it first.
+                const int R = rs.empty() ? 0 : rs.back().pos;
+                int p_loaded = 0;
+                if (R >= bpos + cc_min && cc_park()) {
+                    Parked& P = parked.back();
+                    for (const Snap& x : P.snaps) if (x.pos == bpos && E.snap_load(x.b.p, p_loaded, e2)) break;
+                } else {
+                    for (const Snap& x : rs) if (x.pos == bpos && E.snap_load(x.b.p, p_loaded, e2)) break;
+                    while (!rs.empty() && rs.back().pos > bpos) rs.pop_back();
+                }
+                if (p_loaded == bpos) {
+                    start = bpos;
+                    cc_restored = true;
+                    if (rs.empty()) cc_snap();   // the new branch starts with its fork point
+                    std::fprintf(stderr, "q4dev cache: back to the snapshot at %d of the resident conversation (common prefix %d of %d)\n", bpos, common, T0);
+                }
+            } else if (cpos > 0 && cpos < parked[static_cast<size_t>(ci)].snaps.back().pos) {
+                // a fork inside a parked conversation (a shared prefix): load a copy, the parked conversation stays as it is
+                const uint64_t kKeep = ~0ull - 1;
+                parked[static_cast<size_t>(ci)].stamp = kKeep;
+                cc_park();
+                size_t k = 0;
+                while (k < parked.size() && parked[k].stamp != kKeep) ++k;
+                Parked& P = parked[k];
+                P.stamp = ++cc_tick;
+                int p_loaded = 0;
+                bool ok = E.kv_load(P.kv_pos, P.kv.p, e2) && (!cfg.mtp || !P.mtp.p || cfg.mtp->kv_io(P.kv_pos, P.mtp.p, false, e2));
+                if (ok) { ok = false; for (const Snap& x : P.snaps) if (x.pos == cpos && E.snap_load(x.b.p, p_loaded, e2)) { ok = p_loaded == cpos; break; } }
+                rs.clear();
+                if (ok) {
+                    start = cpos;
+                    cc_restored = true;
+                    cc_snap();   // the fork point, the new resident conversation's first snapshot
+                    cc_log("restored", cpos, P.kv.n + P.mtp.n);
+                } else std::fprintf(stderr, "q4dev cache: restore failed (%s): reading the prompt from the start\n", e2.c_str());
+            } else if (cpos > 0) {
+                // the new prompt continues a whole parked conversation: it becomes the resident one
+                const uint64_t kKeep = ~0ull - 1;                       // the chosen slot: never the least recently used while the resident one is parked
+                parked[static_cast<size_t>(ci)].stamp = kKeep;
+                cc_park();
+                size_t k = 0;
+                while (k < parked.size() && parked[k].stamp != kKeep) ++k;
+                Parked P = std::move(parked[k]);
+                parked.erase(parked.begin() + static_cast<long>(k));
+                int p_loaded = 0;
+                bool ok = E.kv_load(P.kv_pos, P.kv.p, e2) && (!cfg.mtp || !P.mtp.p || cfg.mtp->kv_io(P.kv_pos, P.mtp.p, false, e2));
+                if (ok) { ok = false; for (const Snap& x : P.snaps) if (x.pos == cpos && E.snap_load(x.b.p, p_loaded, e2)) { ok = p_loaded == cpos; break; } }
+                if (ok) {
+                    rs.clear();
+                    for (Snap& x : P.snaps) if (x.pos <= cpos) rs.push_back(std::move(x));
+                    start = cpos;
+                    cc_restored = true;
+                    cc_log("restored", cpos, P.kv.n + P.mtp.n);
+                } else {
+                    std::fprintf(stderr, "q4dev cache: restore failed (%s): reading the prompt from the start\n", e2.c_str());
+                    rs.clear();
+                }
+            } else if (fed > 0) {
+                cc_park();   // a different conversation: set the resident one aside
+                rs.clear();
+            }
+        }
         if (start == 0) {
             E.reset();
             fed = 0;
-        }
+            rs.clear();
+        } else if (cc_restored) fed = start;
         if (cfg.loop_passes >= 2) { E.set_loop_bypass(bypass); res_bypass = bypass; }
         if (spec) spec->resume_at(start);   // keeps the drafter only when it covers exactly the resident positions
         tok.assign(q.ids.begin(), q.ids.end());
@@ -330,32 +500,47 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool cancelled = false;
         int last_off = 0, last_n = 0;   // the last prefill chunk: the drafter's rows need it once the first token is known
         lg.clear();
+        const bool cc_take = cc_on && !g_quiet && T0 - 1 >= cc_min;
+        auto next_n = [&](int d) {   // the chunk at d: at most cfg.chunk, ending on a snapshot point (every cc_every tokens and T0 - 1) when the cache takes snapshots
+            int n = std::min(cfg.chunk, T0 - d);
+            if (cc_take) {
+                if (d < T0 - 1 && d + n > T0 - 1) n = T0 - 1 - d;
+                const int nb = (d / cc_every + 1) * cc_every;
+                if (nb < T0 - 1 && d + n > nb) n = nb - d;
+            }
+            return n;
+        };
         while (done < T0) {
-            const int n = std::min(cfg.chunk, T0 - done);
+            const int n = next_n(done);
             const bool last = done + n >= T0;
-            if (!last) E.hint_next(q.ids.data() + done + n, std::min(cfg.chunk, T0 - done - n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
+            if (!last) E.hint_next(q.ids.data() + done + n, next_n(done + n));   // the engine gathers the next chunk's PLE rows while the GPU runs this one
             if (!E.forward(q.ids.data() + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) {
                 proto("ERR forward: %s", err.c_str());
                 return 1;
             }
             if (spec) {
                 if (last) { last_off = done; last_n = n; }
-                else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) {
+                else if (!spec->chunk(q.ids.data() + done, n, done, q.ids[done + n], err)) {   // q4dev: queued on the last stage's thread
                     proto("ERR mtp: %s", err.c_str());
                     return 1;
                 }
             }
             done += n;
             fed = done;
+            if (cc_take && !last && done >= cc_min && (done == T0 - 1 || done % cc_every == 0)) cc_snap();
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             if (!last && in.stop.load()) { cancelled = true; break; }
+        }
+        if (!E.sync(err)) {   // q4dev: the stage threads are done with this prompt (a cancelled one too)
+            proto("ERR forward: %s", err.c_str());
+            return 1;
         }
         const double prompt_ms = (now_s() - t0) * 1000.0;
         if (cancelled) {
             proto("STAT prefetch_hit=0 h2d_mb_per_tok=0 ssd_mb_per_tok=0 decode_tps=0 prefill_tps=%.1f", (fed - start) / std::max(1e-9, prompt_ms / 1000.0));
             proto("DONE 0 %d %.1f 0.0 cancel 0 0 %d 0 0", T0, prompt_ms, start);
-            continue;
+            return 0;
         }
 
         // ---- decode
@@ -407,11 +592,70 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             fed = E.pos();
         }
         const double decode_ms = (now_s() - t1) * 1000.0;
-        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); }   // drop the cached state: the next request reads its prompt from the start
+        if (std::string(finish) == "nonfinite") { tok.clear(); fed = 0; E.reset(); if (spec) spec->reset(); rs.clear(); }   // drop the cached state: the next request reads its prompt from the start
         proto("STAT prefetch_hit=0 h2d_mb_per_tok=%.2f ssd_mb_per_tok=0 decode_tps=%.2f prefill_tps=%.1f", cfg.h2d_mb_per_tok, made > 1 ? (made - 1) / std::max(1e-9, decode_ms / 1000.0) : 0.0,
               T0 - start > 0 ? (T0 - start) / std::max(1e-9, prompt_ms / 1000.0) : 0.0);
         proto("DONE %d %d %.1f %.1f %s 0 0 %d 0 0", made, T0, prompt_ms, decode_ms, finish, start);
-        (void)t_req;
+        return 0;
+    };
+
+    // ---- q4dev warm-up: every CUDA graph (plain decode, the verify / commit windows greedy and sampled, each window size, the plain tail after the
+    // last window) and every lazily allocated workspace (a full prefill chunk) exists before READY, so nothing is allocated later on a full card.
+    // Then the caller fills the card with experts down to its floor.  STRATA_Q4_NO_WARMUP=1 skips it.
+    if (!std::getenv("STRATA_Q4_NO_WARMUP")) {
+        const double tw = now_s();
+        g_quiet = true;
+        std::mt19937_64 wr(12345);
+        auto prompt = [&](int n) {
+            std::vector<int> v(static_cast<size_t>(n));
+            for (int& x : v) x = 1000 + static_cast<int>(wr() % 90000);
+            return v;
+        };
+        int rc = 0;
+        for (int pass = 0; pass < 2 && rc == 0; ++pass) {          // twice: the first run of a window is eager, the second captures its graphs
+            GenReq big;
+            big.max_new = 12;
+            big.ids = prompt(std::min(cfg.chunk + 16, max_ctx / 2));   // one full prefill chunk and a short one
+            rc = handle(big);
+            for (int t = 0; t < 2 && rc == 0; ++t)                    // greedy and sampled windows
+                for (int n = 2; n <= 10 && rc == 0; ++n) {
+                    GenReq q;
+                    q.max_new = n;
+                    q.temperature = t ? 0.7f : 0.0f;
+                    q.ids = prompt(24);
+                    rc = handle(q);
+                }
+        }
+        g_quiet = false;
+        rs.clear();
+        parked.clear();
+        tok.clear();
+        fed = 0;
+        E.reset();
+        if (spec) spec->reset();
+        if (rc != 0) { proto("ERR warm-up: %s", err.c_str()); return 1; }
+        std::fprintf(stderr, "q4dev: warm-up %.1f s\n", now_s() - tw);
+    }
+    if (cfg.after_warmup) cfg.after_warmup();
+    if (cc_on) std::fprintf(stderr, "q4dev cache: on: %.0f MiB of pinned RAM, a snapshot every %d tokens and at each prompt's end, %d parked conversations, from %d tokens\n", cc_budget / 1048576.0, cc_every, cc_slots, cc_min);
+
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=0 loop=%d%s%s",
+          cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.loop_passes >= 2 ? 1 : 0,
+          cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
+    proto("READY %d stop", max_ctx);
+
+    in.start();
+    std::string line;
+    while (in.next(line)) {
+        if (line == "QUIT") break;
+        if (line.empty()) continue;
+        GenReq q;
+        std::string perr;
+        if (!parse_gen(line, q, perr)) {
+            proto("ERR %s", perr.c_str());
+            continue;
+        }
+        if (handle(q) != 0) return 1;
     }
     return 0;
 }

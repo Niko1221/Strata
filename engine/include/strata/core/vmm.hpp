@@ -50,6 +50,7 @@ private:
     /// chunk counts as mapped without access.
     bool commit_run(int64_t lo, int64_t hi);
     unsigned long long base_ = 0;
+    int dev_ = 0;                // q4dev: the device current at reserve() (a layer split maps ranges on several cards): its chunks and its access
     std::vector<VmmChunk> h_;   // per chunk: its physical chunk, 0 = unmapped
 };
 

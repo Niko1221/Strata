@@ -31,6 +31,8 @@ struct ElasticExperts::Impl {
     const uint8_t** h_tab = nullptr;           // its pinned host mirror
     // ---- the SSD tier: experts beyond the RAM budget stay in the file; a pinned ring holds the ones the current layers selected
     std::vector<uint8_t> is_ssd;
+    std::vector<uint8_t> absent;               // q4dev layer split: another stage's experts (no slot, no table entry)
+    int64_t n_present = 0;
     int n_ssd = 0, n_exp = 0;
     std::vector<uint64_t> file_off;            // per key: offset in Section 4 of the file
     uint64_t file_base = 0;
@@ -64,6 +66,7 @@ struct ElasticExperts::Impl {
         const uint8_t* vbase = range.base();
         for (int64_t k = 0; k < n_exp_total; ++k) {
             const size_t z = static_cast<size_t>(k);
+            if (!absent.empty() && absent[z]) { h_tab[z] = nullptr; continue; }
             if (end[z] <= prefix) h_tab[z] = vbase + off[z];
             else if (!is_ssd.empty() && is_ssd[z]) h_tab[z] = slot_of[z] >= 0 ? ring + static_cast<size_t>(slot_of[z]) * stride : nullptr;
             else h_tab[z] = ap(off[z]);
@@ -73,19 +76,19 @@ struct ElasticExperts::Impl {
         int nv = 0;
         uint64_t bv = 0;
         for (int64_t k = 0; k < n_exp_total; ++k) {
-            const bool in = end[static_cast<size_t>(k)] <= prefix;
+            const bool in = (absent.empty() || !absent[static_cast<size_t>(k)]) && end[static_cast<size_t>(k)] <= prefix;
             m->expert_in_vram[static_cast<size_t>(k)] = in ? 1 : 0;
             if (in) { ++nv; bv += m->experts[static_cast<size_t>(k)].body_bytes; }
         }
         m->experts_vram = nv;
-        m->experts_host = static_cast<int>(n_exp_total) - nv;
+        m->experts_host = static_cast<int>(n_present) - nv;
         m->expert_vram_bytes = bv;
         m->expert_host_bytes = total - bv;
         return true;
     }
     int64_t resident_count(uint64_t prefix) const {
         int64_t n = 0;
-        for (int64_t k = 0; k < n_exp_total; ++k) n += end[static_cast<size_t>(k)] <= prefix ? 1 : 0;
+        for (int64_t k = 0; k < n_exp_total; ++k) n += ((absent.empty() || !absent[static_cast<size_t>(k)]) && end[static_cast<size_t>(k)] <= prefix) ? 1 : 0;
         return n;
     }
 };
@@ -105,7 +108,7 @@ void ElasticExperts::release() {
     p_->df.close();
     if (p_->m) p_->m->stager = nullptr;
     if (p_->d_tab) { cudaFree(p_->d_tab); p_->d_tab = nullptr; }
-    if (p_->m) { p_->m->d_slab_ptrs = nullptr; p_->m->d_sec4 = nullptr; p_->m = nullptr; }
+    if (p_->m) { p_->m->h_slab_ptrs = nullptr; p_->m->d_slab_ptrs = nullptr; p_->m->d_sec4 = nullptr; p_->m = nullptr; }
     mapped_ = total_chunks_ = 0;
 }
 
@@ -158,6 +161,22 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     {
         std::vector<uint32_t> order = opt.order;
         if (order.size() != n) { order.resize(n); std::iota(order.begin(), order.end(), 0u); }
+        {   // q4dev layer split: this tier holds the experts of [layer_begin, layer_end) only
+            const int lb = opt.layer_begin, le = opt.layer_end < 0 ? cfg.n_layers : opt.layer_end;
+            I.absent.assign(n, 0);
+            I.n_present = 0;
+            uint64_t tot = 0;
+            for (size_t k = 0; k < n; ++k) {
+                const int il = static_cast<int>(k / static_cast<size_t>(cfg.n_exp));
+                if (il < lb || il >= le) I.absent[k] = 1;
+                else { ++I.n_present; tot += model.experts[k].body_bytes; }
+            }
+            std::vector<uint32_t> keep;
+            keep.reserve(static_cast<size_t>(I.n_present));
+            for (uint32_t k : order) if (!I.absent[k]) keep.push_back(k);
+            order.swap(keep);
+            I.total = tot;
+        }
         uint64_t at = 0;
         I.starts.clear();
         for (uint32_t k : order) {
@@ -204,8 +223,8 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         }
         if (want_R < I.total) {   // the last whole slab that ends within the budget
             R = P;
-            for (size_t z = 0; z < n; ++z) if (I.end[z] <= want_R && I.end[z] > R) R = I.end[z];
-            for (size_t z = 0; z < n; ++z) if (I.end[z] > R && I.end[z] > P) { I.is_ssd[z] = 1; ++I.n_ssd; }
+            for (size_t z = 0; z < n; ++z) if (!I.absent[z] && I.end[z] <= want_R && I.end[z] > R) R = I.end[z];
+            for (size_t z = 0; z < n; ++z) if (!I.absent[z] && I.end[z] > R && I.end[z] > P) { I.is_ssd[z] = 1; ++I.n_ssd; }
         }
     }
     I.arena_hi = R;
@@ -243,11 +262,11 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
         uint8_t* st = static_cast<uint8_t*>(stage);
         size_t i = 0;
         while (i < n) {
-            if (I.is_ssd[by_file[i]]) { ++i; continue; }
+            if (I.is_ssd[by_file[i]] || I.absent[by_file[i]]) { ++i; continue; }
             const uint64_t w0 = file_off[by_file[i]];
             size_t j = i;
             uint64_t w1 = w0;
-            while (j < n && !I.is_ssd[by_file[j]] && file_off[by_file[j]] == w1 && w1 + model.experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += model.experts[by_file[j]].body_bytes; ++j; }
+            while (j < n && !I.is_ssd[by_file[j]] && !I.absent[by_file[j]] && file_off[by_file[j]] == w1 && w1 + model.experts[by_file[j]].body_bytes - w0 <= kStage) { w1 += model.experts[by_file[j]].body_bytes; ++j; }
             if (j == i) { err = "slab larger than the staging window"; cudaFreeHost(stage); return false; }
             if (!f.reader().read_at(base + w0, st, static_cast<size_t>(w1 - w0), err)) { cudaFreeHost(stage); return false; }
             for (size_t a = i; a < j; ++a) {
@@ -267,6 +286,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     cudaFreeHost(stage);
     if (!I.publish(P, err)) return false;
     model.d_slab_ptrs = I.d_tab;
+    model.h_slab_ptrs = I.h_tab;
     model.d_sec4 = I.range.base();
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (!opt.quiet && I.n_ssd)
@@ -280,7 +300,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
 
 double ElasticExperts::resident_fraction() const {
     if (!p_ || p_->n_exp_total == 0) return 0.0;
-    return static_cast<double>(p_->resident_count(p_->prefix_bytes(mapped_, gran_))) / static_cast<double>(p_->n_exp_total);
+    return static_cast<double>(p_->resident_count(p_->prefix_bytes(mapped_, gran_))) / static_cast<double>(std::max<int64_t>(1, p_->n_present));
 }
 
 // the coldest chunks of the card prefix leave: their experts are copied to the pinned arena first, the table points there, then the chunks are unmapped
@@ -344,6 +364,30 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
     for (size_t i = used; i < chunks.size(); ++i) core::vmm_chunk_free(chunks[i]);
     std::string err;
     I.publish(I.prefix_bytes(mapped_, gran_), err);
+}
+
+int64_t ElasticExperts::fill_to_floor(uint64_t floor_bytes) {
+    Impl& I = *p_;
+    if (!I.arena || mapped_ >= total_chunks_) return 0;   // every expert is on the card already
+    if (cudaDeviceSynchronize() != cudaSuccess) return 0;
+    size_t fr = 0, tot = 0;
+    if (cudaMemGetInfo(&fr, &tot) != cudaSuccess || fr <= floor_bytes + gran_) return 0;
+    const int64_t want = std::min<int64_t>(static_cast<int64_t>((fr - floor_bytes) / gran_), total_chunks_ - mapped_);
+    std::vector<unsigned long long> h;
+    h.reserve(static_cast<size_t>(want));
+    for (int64_t i = 0; i < want; ++i) {
+        const unsigned long long c = core::vmm_chunk_new();
+        if (!c) break;
+        h.push_back(c);
+    }
+    const int64_t before = mapped_;
+    give(h);   // maps them at the end of the card prefix and copies the experts in from the pinned arena (the rest are freed)
+    if (mapped_ >= total_chunks_ && I.arena && I.n_ssd == 0) {   // q4dev: all on the card: the pinned copy goes (take() makes a new one if the KV ever needs chunks)
+        cudaFreeHost(I.arena);
+        I.arena = nullptr;
+        I.arena_lo = I.arena_hi = 0;
+    }
+    return mapped_ - before;
 }
 
 bool ElasticExperts::has_ssd() const { return p_ && p_->n_ssd > 0; }

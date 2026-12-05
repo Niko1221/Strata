@@ -34,8 +34,10 @@ constexpr int kTail = 3;   // ixb - 1
 
 inline size_t al16(size_t x) { return (x + 15) & ~size_t(15); }
 
-float* g_cos = nullptr;
-float* g_sin = nullptr;
+// q4dev: one table per device (a layer split runs attention layers on several cards; the rope registry K::rope_table_set is per device too)
+float* g_cos_dev[64] = {};
+float* g_sin_dev[64] = {};
+int attn_cur_dev() { int d = 0; if (cudaGetDevice(&d) != cudaSuccess || d < 0 || d >= 64) d = 0; return d; }
 
 bool shape_ok(const AttnShape& s, std::string& err) {
     const auto& g = strata::core::kCompiledGeometry;
@@ -192,7 +194,7 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
     } else {
         upload_steps(s, sc, N, p0, stream);
         for (int t = 0; t < N; ++t)
-            K::indexer_key_append(raw + (size_t) t * s.ixd, sc.steps + (size_t) t * K::kStepCount + K::kStepPos, 0, w.ixk_g, kEps, ib, q, g_cos, g_sin, stream);
+            K::indexer_key_append(raw + (size_t) t * s.ixd, sc.steps + (size_t) t * K::kStepCount + K::kStepPos, 0, w.ixk_g, kEps, ib, q, g_cos_dev[attn_cur_dev()], g_sin_dev[attn_cur_dev()], stream);
     }
 }
 
@@ -299,6 +301,53 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
     return cudaMemcpy(o.page_table, tab.data(), pg * 4, cudaMemcpyHostToDevice) == cudaSuccess;
 }
 
+namespace {
+struct BlobSeg { uint8_t* dev; size_t bytes; };
+int attn_blob_segs(const AttnShape& s, const AttnState& st, int pos, bool full, BlobSeg* out) {
+    int n = 0;
+    const size_t ixb = (size_t) s.ixd * 4, blk = (size_t) pos / 4;
+    out[n++] = {(uint8_t*) st.ix_tail, (size_t) kTail * ixb};
+    out[n++] = {(uint8_t*) st.ix_dead, ixb};
+    out[n++] = {(uint8_t*) st.ix_block_pos, 4};
+    if (full) out[n++] = {(uint8_t*) st.ix_pooled, (blk + 1) * ixb};
+    else out[n++] = {(uint8_t*) st.ix_pooled + blk * ixb, ixb};
+    if (full) {
+        KvPoolSpec sp[4];
+        const int np = attn_kv_pool_specs(s, st.max_ctx, sp);
+        uint8_t* pools[4] = {nullptr, nullptr, nullptr, nullptr};
+        if (st.kv_fmt == kKvFp16) { pools[0] = (uint8_t*) st.k_pool; pools[1] = (uint8_t*) st.v_pool; }
+        else if (st.kv_fmt == kKvInt8 || st.kv_fmt == kKvFp8) { pools[0] = (uint8_t*) st.k_q; pools[1] = (uint8_t*) st.v_q; pools[2] = (uint8_t*) st.k_scale; pools[3] = (uint8_t*) st.v_scale; }
+        else if (st.kv_fmt == kKvQ4) { pools[0] = st.k_q4; pools[1] = st.v_q4; }
+        else { pools[0] = (uint8_t*) st.k_q; pools[1] = (uint8_t*) st.k_scale; pools[2] = st.v_q4; }
+        const size_t cells = ((size_t) pos + 3) / 4 * 4;   // whole pages of 4 positions
+        for (int i = 0; i < np; ++i) out[n++] = {pools[i], (size_t) sp[i].per_cell * cells};
+    }
+    return n;
+}
+}  // namespace
+
+size_t attn_blob_bytes(const AttnShape& s, const AttnState& st, int pos, bool full) {
+    BlobSeg sg[8];
+    const int n = attn_blob_segs(s, st, pos, full, sg);
+    size_t b = 0;
+    for (int i = 0; i < n; ++i) b += (sg[i].bytes + 15) / 16 * 16;
+    return b;
+}
+
+bool attn_blob_io(const AttnShape& s, const AttnState& st, int pos, bool full, uint8_t* host, bool save, cudaStream_t stream) {
+    BlobSeg sg[8];
+    const int n = attn_blob_segs(s, st, pos, full, sg);
+    size_t off = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!sg[i].dev) return false;
+        const cudaError_t e = save ? cudaMemcpyAsync(host + off, sg[i].dev, sg[i].bytes, cudaMemcpyDeviceToHost, stream)
+                                   : cudaMemcpyAsync(sg[i].dev, host + off, sg[i].bytes, cudaMemcpyHostToDevice, stream);
+        if (e != cudaSuccess) return false;
+        off += (sg[i].bytes + 15) / 16 * 16;
+    }
+    return true;
+}
+
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream) {
     const size_t pages = (size_t) st.max_ctx / 4;
     cudaMemsetAsync(st.ix_tail, 0, (size_t) kTail * s.ixd * 4, stream);
@@ -359,25 +408,27 @@ bool attn_global_init(const AttnShape& s, int max_pos, std::string& err) {
         setenv("STRATA_ATTN_DAILY", "1", 1);
 #endif
     }
-    if (g_cos) attn_global_release();
+    const int dv = attn_cur_dev();
+    if (g_cos_dev[dv]) attn_global_release();
     const int pairs = s.n_rot / 2;
     std::vector<float> hc((size_t) max_pos * pairs), hs((size_t) max_pos * pairs);
     K::build_rope_table(s.n_rot, K::rope_scaling(), max_pos, hc.data(), hs.data());
-    if (cudaMalloc((void**) &g_cos, hc.size() * 4) != cudaSuccess || cudaMalloc((void**) &g_sin, hs.size() * 4) != cudaSuccess) {
+    if (cudaMalloc((void**) &g_cos_dev[dv], hc.size() * 4) != cudaSuccess || cudaMalloc((void**) &g_sin_dev[dv], hs.size() * 4) != cudaSuccess) {
         err = "attn_global_init: cudaMalloc failed";
         return false;
     }
-    cudaMemcpy(g_cos, hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(g_sin, hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
-    K::rope_table_set(g_cos, g_sin, max_pos, K::rope_scaling());
+    cudaMemcpy(g_cos_dev[dv], hc.data(), hc.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(g_sin_dev[dv], hs.data(), hs.size() * 4, cudaMemcpyHostToDevice);
+    K::rope_table_set(g_cos_dev[dv], g_sin_dev[dv], max_pos, K::rope_scaling());
     return true;
 }
 
-void attn_global_release() {
-    if (g_cos) K::rope_table_release(g_cos);
-    cudaFree(g_cos);
-    cudaFree(g_sin);
-    g_cos = g_sin = nullptr;
+void attn_global_release() {   // the current device's table
+    const int dv = attn_cur_dev();
+    if (g_cos_dev[dv]) K::rope_table_release(g_cos_dev[dv]);
+    cudaFree(g_cos_dev[dv]);
+    cudaFree(g_sin_dev[dv]);
+    g_cos_dev[dv] = g_sin_dev[dv] = nullptr;
 }
 
 size_t attn_verify_bytes(const AttnShape& s) { return al16((size_t) kTail * s.ixd * 4) + al16((size_t) kAttnVerifyMax * s.ixd * 4); }

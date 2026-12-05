@@ -44,6 +44,7 @@ struct ElasticOptions {
     int ring_slots = 0;                       // slots of the pinned ring of the SSD tier (0: 1024; each slot is one expert slab, up to 1.7 MB)
     uint64_t kv_reserve_bytes = 0;
     std::string path;                         // the model file (for the SSD reads)
+    int layer_begin = 0, layer_end = -1;      // q4dev layer split: only the experts of these layers ([begin, end); -1 = all) are in this tier
     bool quiet = false;
 };
 
@@ -62,6 +63,9 @@ public:
     uint64_t granularity() const override { return gran_; }
     bool take(int64_t n, std::vector<unsigned long long>& out) override;
     void give(const std::vector<unsigned long long>& chunks) override;
+    // q4dev: after the warm-up (every graph and workspace allocated), map new chunks while the card keeps more than floor_bytes free and promote the
+    // hottest host experts into them; returns the chunks added
+    int64_t fill_to_floor(uint64_t floor_bytes);
     // ExpertStager: the experts of layer il selected by d_ridx that live on the drive are read into the pinned ring and the slab table points at them (synchronises s)
     bool stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) override;
     bool has_ssd() const;

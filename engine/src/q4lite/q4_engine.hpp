@@ -11,10 +11,14 @@
 
 #include <cuda_runtime.h>
 
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace strata::kernels { class PleTable; }
@@ -44,16 +48,32 @@ struct EngineOptions {
     int moe_tc = -1;             // routed experts of prefill batches on the tensor-core grouped kernels (0 = scalar grouped kernels; -1 = STRATA_Q4_MOE_TC, else the default)
     int moe_tc_min_tokens = -1;  // ... from this many tokens per batch (-1 = STRATA_Q4_MOE_TC_MIN_N, else 64)
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
+    // q4dev layer split: a stage runs the layers [layer_begin, layer_end) (-1 = to the end).  The first stage embeds the tokens; a later one starts from the streams
+    // the previous stage left in its io_streams() buffer; only the last stage runs the final mixer, the head, the argmax and the accept kernel.
+    int layer_begin = 0, layer_end = -1;
 };
 
 class Mixers;   // q4_mixers.hpp
 
-class Q4Engine {
+// One device's part of the forward pass (all 40 layers without a split).  Q4Engine (below) runs one or more of them in layer order.
+class Q4Stage {
 public:
-    Q4Engine();
-    ~Q4Engine();
-    Q4Engine(const Q4Engine&) = delete;
-    Q4Engine& operator=(const Q4Engine&) = delete;
+    Q4Stage();
+    ~Q4Stage();
+    Q4Stage(const Q4Stage&) = delete;
+    Q4Stage& operator=(const Q4Stage&) = delete;
+
+    // ---- q4dev layer split: the stage's place in the chain
+    bool is_first() const { return opt.layer_begin == 0; }
+    bool is_last() const;
+    float* io_streams();                 // device [max_tokens][hc*D]: the streams this stage starts from (a later stage) and leaves after its last layer
+    int* keep_dev();                     // device int: the accepted count of the last window (written by the last stage's accept kernel, copied in for the others)
+    // a greedy window on a stage that is not the last: spec_launch ran only its verify; after keep_dev() holds the count, this launches its commit (graph)
+    bool commit_launch(std::string& err);
+    int device() const { return opt.device; }
+    void release_stager();               // q4dev: every expert is on the card: the prefill stager's buffers go back
+    bool defer_sync = false;             // q4dev: a prompt chunk without logits returns without waiting for the GPU (Q4Engine pipelines the stages)
+    const GpuModel& model() const { return *m_; }
 
     // ple: the opened PLE table (PLE-Q4.gguf / PLE-Q8_0.gguf), not owned; may be null only for a test that skips PLE layers (the PLE layer then adds nothing)
     bool init(GpuModel& model, const EngineOptions& opt, strata::kernels::PleTable* ple, std::string& err);
@@ -73,6 +93,16 @@ public:
     bool last_streams(std::vector<float>& out, int rows, std::string& err);
     // the ids of the NEXT forward() call (a prefill chunk): the engine gathers their PLE rows on the host while the GPU runs the current chunk.  Optional; one use (cleared by forward and reset).
     void hint_next(const int* ids, int n);
+
+    // ---- q4dev conversation cache.  snap: the state at pos() (position, PLE context and conv history, the mixers' GDN state and attention indexer tails) as a host
+    // blob; restoring it at a later time needs the KV of [0, pos) still in place (the same conversation) or loaded first with kv_load (a parked one).  kv: the KV
+    // pages and pooled index keys of [0, pos) of every attention layer.  All copies run on the engine's stream and are complete when the call returns.
+    size_t snap_bytes() const;
+    bool snap_save(uint8_t* host, std::string& err);
+    bool snap_load(const uint8_t* host, int& pos_out, std::string& err);
+    size_t kv_bytes(int pos) const;
+    bool kv_save(int pos, uint8_t* host, std::string& err);
+    bool kv_load(int pos, const uint8_t* host, std::string& err);
 
     // ---- speculative decoding (MTP): a verify window.  forward_spec runs ids[0..N) (N >= 2, <= 16; the last committed token's successor + the drafts) as ONE window at the
     // next positions with the mixers' checkpoint armed, and returns the greedy token of EVERY row in argmax_out[0..N).  The state is then provisional: spec_commit(n_keep) keeps
@@ -113,6 +143,98 @@ private:
     std::map<std::string, double> prof_ms_;
     int prof_calls_ = 0;
     friend class Mixers;
+};
+
+// q4dev: the forward pass over one or more stages (a layer split over several cards), with the API every caller (serve, the MTP drafter, the tests) uses.  With one
+// stage every call goes straight through.  With several: stage i's streams go to stage i + 1 through a pinned host buffer (no P2P on GeForce cards) on the two
+// streams, ordered by an event; a greedy window's accepted count goes from the last stage back to the others before their commit.  Every call returns with the
+// LAST stage's device current (the drafter, which lives there, launches right after it).
+class Q4Engine {
+public:
+    using SpecDev = Q4Stage::SpecDev;
+    Q4Engine() = default;
+    ~Q4Engine();
+    Q4Engine(const Q4Engine&) = delete;
+    Q4Engine& operator=(const Q4Engine&) = delete;
+
+    // the stages in layer order, each initialised on its device (not owned; they must outlive this object)
+    bool set_stages(const std::vector<Q4Stage*>& stages, std::string& err);
+    int n_stages() const { return static_cast<int>(st_.size()); }
+    Q4Stage& stage(int i) { std::string e; sync(e); return *st_[static_cast<size_t>(i)]; }
+    // q4dev stage threads (several stages, STRATA_Q4_STAGE_THREADS != 0): a prompt chunk without logits is queued on one host thread per stage and forward()
+    // returns at once; post_last() queues work for the last stage's thread after it (the drafter's chunk step); every other call waits for the queues first.
+    bool sync(std::string& err);
+    bool post_last(std::function<bool(std::string&)> fn, std::string& err);
+    bool threaded() const { return !wk_.empty(); }
+
+    void set_graphs(bool on);
+    void reset();
+    void set_loop_bypass(bool b);
+    bool loop_loaded() const;
+    int pos() const;
+    int vocab() const;
+    bool forward(const int* ids, int N, int n_logits, std::vector<float>* logits, std::string& err, int* argmax_out = nullptr);
+    bool last_streams(std::vector<float>& out, int rows, std::string& err);
+    void hint_next(const int* ids, int n);
+    size_t snap_bytes() const;
+    bool snap_save(uint8_t* host, std::string& err);
+    bool snap_load(const uint8_t* host, int& pos_out, std::string& err);
+    size_t kv_bytes(int pos) const;
+    bool kv_save(int pos, uint8_t* host, std::string& err);
+    bool kv_load(int pos, const uint8_t* host, std::string& err);
+    bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err);
+    bool spec_commit(int n_keep, std::string& err);
+    bool window_ok(int N) const;
+    bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
+    bool spec_logits(float* host, int N, std::string& err);
+    bool spec_commit_keep(int keep, int next_tok, std::string& err);
+    void spec_finish(int keep);
+    SpecDev spec_dev() const;
+    const float* streams_dev() const;
+    cudaStream_t stream() const;
+    const std::map<std::string, std::vector<float>>& captures() const;
+    std::string profile_report(bool reset = true);
+    EngineOptions opt;           // the last stage's (max_tokens, max_ctx, logits_rows are the same in every stage)
+    double last_forward_ms = 0;
+
+private:
+    struct Hop {                 // between stage i and i + 1: two pinned buffers in turn (prompt chunks overlap on the two cards)
+        float* h_pinned[2] = {nullptr, nullptr};
+        cudaEvent_t ev_h[2] = {nullptr, nullptr};      // recorded on stage i after its copy out of the card
+        cudaEvent_t ev_used[2] = {nullptr, nullptr};   // recorded on stage i + 1 after its copy in: the buffer may be written again
+        long seq = 0;            // hand-overs issued (main thread)
+        long h_cnt = 0;          // ev_h records issued (stage i's thread; under mu_)
+        long used_cnt = 0;       // ev_used records issued (stage i + 1's thread; under mu_)
+    };
+    struct Worker {
+        std::thread th;
+        std::deque<std::function<bool(std::string&)>> q;
+        bool busy = false;
+        long fwd_posted = 0, fwd_done = 0;
+    };
+    std::vector<Q4Stage*> st_;
+    std::vector<Hop> hops_;
+    std::vector<std::unique_ptr<Worker>> wk_;   // one per stage when threaded
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool quit_ = false, failed_ = false;
+    std::string werr_;
+    int lpos_ = 0;                              // the position after every queued chunk
+    std::vector<int> hint_;
+    void worker_main(int i);
+    void post(int i, std::function<bool(std::string&)> fn, bool is_fwd);
+    bool idle_locked() const;
+    void stop_threads();
+    bool hop_out(int i, long seq, int N, std::string& err);   // stage i: its streams into the pinned buffer of hand-over seq
+    bool hop_in(int i, long seq, int N, std::string& err);    // stage i + 1: from the pinned buffer onto its card
+    bool wait_cnt(const long Hop::*cnt, int hop, long need);  // until hops_[hop].*cnt >= need (false: a stage thread failed)
+    void bump(long Hop::*cnt, int hop);
+    int* k_pinned = nullptr;     // the last stage's accepted count on its way to the others
+    cudaEvent_t ev_k = nullptr;
+    size_t hd_ = 0;
+    bool pass_streams(int i, int N, std::string& err);   // stage i's streams (N rows) -> stage i + 1, async
+    bool pass_keep(std::string& err);                    // the last stage's keep -> every other stage, then their commits, async
+    void release();
 };
 
 }  // namespace strata::q4lite

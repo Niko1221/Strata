@@ -13,10 +13,20 @@
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace strata::q4lite {
+namespace gprof {   // q4dev: STRATA_Q4_GDN_PROF=1: the parts of gdn() for N > 16 (synchronising), printed at exit
+inline bool on() { static const bool b = std::getenv("STRATA_Q4_GDN_PROF") != nullptr; return b; }
+struct Acc { double ms[8] = {0}; long n = 0; ~Acc() { if (n) std::fprintf(stderr, "q4dev gdn prof (%ld calls, ms/call): qkv+z %.3f  a+b %.3f  run %.3f  out %.3f\n", n, ms[0] / n, ms[1] / n, ms[2] / n, ms[3] / n); } };
+inline Acc& acc() { static Acc a; return a; }
+struct T { std::chrono::steady_clock::time_point t; cudaStream_t s; bool on_; T(cudaStream_t st, bool o) : s(st), on_(o) { if (on_) { cudaStreamSynchronize(s); t = std::chrono::steady_clock::now(); } }
+    void lap(int k) { if (!on_) return; cudaStreamSynchronize(s); auto n = std::chrono::steady_clock::now(); acc().ms[k] += std::chrono::duration<double, std::milli>(n - t).count(); t = n; } };
+}
+
 namespace {
 
 #define MX_CK(x, err) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { (err) = std::string(#x) + ": " + cudaGetErrorString(e_); return false; } } while (0)
@@ -58,8 +68,12 @@ public:
         size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
         ke_ = opt.kv_elastic;
         size_t per_attn = al(ke_ ? attn_state_bytes_ext(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
+        // q4dev layer split: state for this stage's layers only (the others stay empty: every loop below skips a layer without state)
+        lb_ = opt.layer_begin;
+        le_ = opt.layer_end < 0 ? nl : opt.layer_end;
+        auto mine = [&](int il) { return il >= lb_ && il < le_; };
         int n_g = 0, n_a = 0;
-        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        for (int il = 0; il < nl; ++il) if (mine(il)) (c.is_full[il] ? n_a : n_g)++;
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
@@ -93,6 +107,7 @@ public:
             if (!ke_->init(pools, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
         }
         for (int il = 0; il < nl; ++il) {
+            if (!mine(il)) continue;
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
                 g.st.S = (float*) take(gdn_state_bytes(gs_));
@@ -145,7 +160,7 @@ public:
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
             int first = -1;
-            for (int il = 0; il < nl && first < 0; ++il) if (c.is_full[il]) first = il;
+            for (int il = lb_; il < le_ && first < 0; ++il) if (c.is_full[il]) first = il;
             if (first >= 0) {
                 cudaMemset(pj_q_, 0, (size_t) 2 * c.q_dim() * 4); cudaMemset(pj_k_, 0, (size_t) c.kv_dim() * 4); cudaMemset(pj_v_, 0, (size_t) c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) as_.ix_width() * 4);
@@ -160,7 +175,7 @@ public:
                 }
                 // the window kernels (n = 2..4), eagerly once: verify + commit of one GDN and one attention layer
                 int gfirst = -1;
-                for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
+                for (int il = lb_; il < le_ && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
                 const int32_t one = 1;
                 cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
                 cudaMemset(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4); cudaMemset(pj_z_, 0, (size_t) 4 * c.val_dim() * 4);
@@ -188,6 +203,7 @@ public:
         return true;
     }
 
+    int lb_ = 0, le_ = 0;   // q4dev: this stage's layers
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     void destroy() override {
@@ -222,13 +238,17 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
+        gprof::T gt(s, gprof::on() && N > 16);
+        if (gprof::on() && N > 16) ++gprof::acc().n;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        gt.lap(0);
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
             L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
         }
+        gt.lap(1);
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             g.pending = true;
@@ -238,8 +258,10 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
+        gt.lap(2);
         L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
         gemv_dense(W.out, pj_r_, N, y, D_, s);
+        gt.lap(3);
         return true;
     }
 
@@ -381,6 +403,36 @@ public:
     }
 
     size_t state_bytes() const override { return arena_bytes_; }
+    size_t snap_bytes(int pos, bool full) const override {
+        size_t b = 0;
+        for (int il = 0; il < nl_; ++il) {
+            if (gdn_[il].st.S) { if (!full) b += gdn_state_bytes(gs_) + gdn_hist_bytes(gs_); }   // full = the KV of a parked conversation: no recurrent state
+            else if (attn_state_present(attn_[il].st)) b += attn_blob_bytes(as_, attn_[il].st, pos, full);
+        }
+        return b;
+    }
+    bool snap_io(int pos, bool full, uint8_t* host, bool save, cudaStream_t s, std::string& err) override {
+        size_t off = 0;
+        for (int il = 0; il < nl_; ++il) {
+            if (gdn_[il].st.S) {
+                if (full) continue;
+                const size_t a = gdn_state_bytes(gs_), h = gdn_hist_bytes(gs_);
+                cudaError_t e1 = save ? cudaMemcpyAsync(host + off, gdn_[il].st.S, a, cudaMemcpyDeviceToHost, s) : cudaMemcpyAsync(gdn_[il].st.S, host + off, a, cudaMemcpyHostToDevice, s);
+                cudaError_t e2 = save ? cudaMemcpyAsync(host + off + a, gdn_[il].st.hist, h, cudaMemcpyDeviceToHost, s) : cudaMemcpyAsync(gdn_[il].st.hist, host + off + a, h, cudaMemcpyHostToDevice, s);
+                if (e1 != cudaSuccess || e2 != cudaSuccess) { err = std::string("snapshot copy (gdn): ") + cudaGetErrorString(e1 != cudaSuccess ? e1 : e2); return false; }
+                off += a + h;
+            } else if (attn_state_present(attn_[il].st)) {
+                if (!attn_blob_io(as_, attn_[il].st, pos, full, host + off, save, s)) { err = "snapshot copy (attention)"; return false; }
+                off += attn_blob_bytes(as_, attn_[il].st, pos, full);
+            }
+        }
+        if (!save && !full) {
+            for (size_t il = 0; il < gdn_.size(); ++il) { gdn_[il].pending = false; gdn_[il].vb.n = 0; attn_[il].pending = false; attn_[il].vb.n = 0; }
+            for (size_t il = 0; il < pos_.size(); ++il) pos_[il] = pos;
+            verify_mode_ = false;
+        }
+        return true;
+    }
     bool ensure_ctx(int cells, std::string& err) override { return !ke_ || ke_->ensure(cells, err); }
 
 private:

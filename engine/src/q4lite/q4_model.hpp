@@ -79,6 +79,11 @@ struct LoadOptions {
     int device = 0;
     uint64_t reserve_bytes = 0;      // VRAM to leave free (activations, KV, state)
     bool embed_on_host = false;      // keep embed_tokens in pinned host memory (12 GB cards; the lookup copies N rows)
+    // q4dev layer split: the layers this model holds ([layer_begin, layer_end); -1 = all), whether it has lm_head + the final hyper-connection mixer (the last
+    // stage) and embed_tokens (the first stage, and the last one for the MTP drafter)
+    int layer_begin = 0, layer_end = -1;
+    bool load_head = true;
+    bool load_embed = true;
 };
 
 // Which routed experts live in VRAM (GpuModel::load_experts, q4_tier.cu).  The rest are read in place from pinned host memory through the slab_ptrs table.
@@ -108,11 +113,13 @@ public:
     bool load_experts(const Q4File& f, const ExpertPlan& plan, std::string& err);
     uint64_t expert_vram_bytes = 0, expert_host_bytes = 0;
     int experts_vram = 0, experts_host = 0;
+    int layer_begin = 0, layer_end = 0;   // q4dev: the layers loaded (load() sets them; [0, n_layers) without a split)
     ExpertStager* stager = nullptr;        // set by the elastic tier when some experts live on the drive
     std::vector<uint8_t> expert_in_vram;   // [il * n_exp + eid]
     // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
+    uint64_t packed_need();   // q4dev: the bytes build_packed_s8 would allocate
     uint64_t packed_bytes = 0;
     void release();
 
@@ -125,6 +132,7 @@ public:
     std::vector<ExpertDesc> experts; // host copy, [il * n_exp + eid]
     ExpertDesc* d_experts = nullptr;
     const uint8_t* const* d_slab_ptrs = nullptr;
+    const uint8_t* const* h_slab_ptrs = nullptr;   // q4dev: the pinned host mirror of d_slab_ptrs (the elastic tier keeps it current): the prefill stager reads it
     int min_code = 8;                // smallest code among the experts
     bool has_code[16] = {false};     // which expert codes occur (gu or dn)
 

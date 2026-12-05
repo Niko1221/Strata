@@ -374,6 +374,16 @@ void Q4Mtp::reset() {
     I.last_n = 0;
 }
 
+size_t Q4Mtp::kv_bytes(int pos) const { return p_->arena ? attn_blob_bytes(p_->as, p_->ast, pos, true) : 0; }
+bool Q4Mtp::kv_io(int pos, uint8_t* host, bool save, std::string& err) {
+    Impl& I = *p_;
+    if (!I.arena) return true;
+    cudaStreamSynchronize(I.s);
+    if (!attn_blob_io(I.as, I.ast, pos, true, host, save, I.s)) { err = "drafter kv copy"; return false; }
+    if (cudaStreamSynchronize(I.s) != cudaSuccess) { err = "drafter kv copy (sync)"; return false; }
+    if (!save) I.last_n = 0;
+    return true;
+}
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
 std::string Q4Mtp::report() const {
     char b[200];
@@ -714,7 +724,10 @@ bool SpecDecoder::chunk(const int* ids, int n, int done, int next_tok, std::stri
     std::vector<int> nt(n);
     for (int i = 0; i + 1 < n; ++i) nt[i] = ids[i + 1];
     nt[n - 1] = next_tok;
-    if (!mtp_.step(eng_.streams_dev(), nt.data(), n, done, nullptr, err)) return false;
+    // q4dev: after the engine's queued chunk, on the last stage's thread (it reads the last stage's streams on that stage's stream)
+    Q4Mtp* m = &mtp_;
+    const Q4Engine* e = &eng_;
+    if (!eng_.post_last([m, e, nt = std::move(nt), n, done](std::string& er) { return m->step(e->streams_dev(), nt.data(), n, done, nullptr, er); }, err)) return false;
     mtp_pos_ = done + n;
     return true;
 }

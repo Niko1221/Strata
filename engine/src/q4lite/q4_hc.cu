@@ -138,8 +138,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const float* __restrict__ t_a
     }
 }
 
-#if defined(STRATA_USE_HIP)
-// HIP: the same arithmetic as k_hc_up_mix (bit-identical), DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
+// (q4dev: also built for CUDA, used there for N = 1) the same arithmetic as k_hc_up_mix (bit-identical), DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
 // 2-position block, 1024 times) and the DPB / 2 row loads of a warp are issued together.  grid (D / DPB, N), block 256.
 template <int DPB>
 __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
@@ -191,7 +190,6 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
         x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
     }
 }
-#endif
 
 template <int NT>
 void run_split2(const int8_t* q_down, const float* e_down, int rank, const int8_t* q_inj, const float* e_inj, int hc, int K, const float* rot, float* t, float* raw, cudaStream_t s) {
@@ -266,6 +264,16 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
         return;
     }
 #endif
+    static const int dpb = std::getenv("STRATA_Q4_HC_DPB") ? std::atoi(std::getenv("STRATA_Q4_HC_DPB")) : 8;   // q4dev: decode (N = 1) positions per block, 2 = the old kernel
+    if (N == 1 && dpb > 2 && D % dpb == 0) {
+        switch (dpb) {
+            case 4: k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+            case 8: k_hc_up_mix_m<8><<<dim3(D / 8, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+            case 16: k_hc_up_mix_m<16><<<dim3(D / 16, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+            case 32: k_hc_up_mix_m<32><<<dim3(D / 32, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+            default: break;
+        }
+    }
     switch (N) {   // CUDA: a window of 2..4 tokens in one block (the up weights are read once for all tokens)
         case 1: k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 2: k_hc_up_mix_n<2><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
