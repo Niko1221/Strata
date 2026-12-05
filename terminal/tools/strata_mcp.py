@@ -966,7 +966,7 @@ class Strata:
                 # the app's panel (app/host/src/lib/native.ts NativeSize.qwen4): the same facts in its own words
                 "expert_slots": qwen4_fit.gguf_expert_slots(None if unified else vram_gib) if qwen4_family.is_gguf_build(build) else None, "expert_slots_total": qwen4_fit.GGUF_EXPERT_SLOTS_TOTAL if qwen4_family.is_gguf_build(build) else None, "quant_hint": qwen4_family.GGUF_QUANTS[build]["hint"] if qwen4_family.is_gguf_build(build) else None,
                 "strata_floor_gib": qwen4_fit.strata_floor(build, backend), "kv": kv_eff, "kv_stepped": kv_stepped, "kv_note": qwen4_fit.kv_step_note(build, kv_want, kv_eff, ctx) if kv_stepped else None, "kv_choices": qwen4_family.kv_choices(build, backend), "kv_default": qwen4_family.kv_word(None, build, backend)[0], "kv_words": {k: qwen4_family.KV_WORDS[k] for k in qwen4_family.kv_choices(build, backend)},
-                "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name")), "mtp_available": qwen4_family.mtp_ready(build, backend),
+                "mtp_default": qwen4_fit.mtp_auto_on(None if unified else vram_gib, unified, build, (card or {}).get("name"), backend), "mtp_available": qwen4_family.mtp_ready(build, backend),
                 "recommended_ple": adv["recommended"]["ple"], "vram_need_gib": adv["vram_need_gib"], "ram_need_gib": adv["ram_need_gib"], "loop_available": qwen4_family.loop_ready(build, backend),
                 "contexts": qwen4_fit.contexts_for(build),      # this build's own context menu (UD GGUF: 8K to 1M, .strata: 8K to 512K): the app's table shows this one for Qwen4, not the global list
                 # parallel requests (the .strata builds on strata-q4-lite; READY-TO-FILL: parallel_ready stays False until Q4-CORE's batching is merged)
@@ -2377,6 +2377,8 @@ class Strata:
                 out["exit_code"] = res["exit_code"]
                 out["finished"] = res.get("ended")
                 out["result"] = "installed" if res["exit_code"] == 0 else "failed"
+            elif self.state("install-stopped").get("job") == j.get("job"):
+                out["result"] = "stopped"                       # Stop was pressed: what came in is kept and the next start continues
             else:
                 out["result"] = "ended unexpectedly (no exit code recorded)"
         else:
@@ -2982,6 +2984,8 @@ def tool_defs(models: dict, families: dict, contexts: list) -> list:
              "gguf_files": {"type": "object", "additionalProperties": {"type": "string", "maxLength": 520},
                             "description": "with gguf_dir (Qwen4 GGUF builds): files of the user's under names of their own, by role {shard1, shard2, mmproj, mtp: absolute path}, "
                                            "as strata_scan found them by content; used where they are"},
+             "progress_only": {"type": "boolean",
+                               "description": "only report the install job's progress: with no install job the answer says so (no plan is made); for a program that polls, never for a first call"},
              "prepared_beside": {"type": "boolean",
                                  "description": "with gguf_dir: write the prepared files (the model view for the engine, the expert table, the draft layer's runtime) next to the user's "
                                                 "files; default false: they go to one folder of Strata's own and the user's folder is not written to"},
@@ -3140,7 +3144,7 @@ class Tools:
     # ---- strata_reset_model
     def strata_reset_model(self, model=None, confirm=False) -> dict:
         """The model back to Strata's current defaults (strata_control/model_reset.py): the run config and what an older version or the person added to it go, the files stay."""
-        from strata_control import model_reset, presets, profiles
+        from strata_control import model_reset, paths, presets, profiles
         s = self.s
         config = s.find_config(model)
         setup_module = s.setup_module()
@@ -3157,7 +3161,7 @@ class Tools:
             if tracked and not tracked.get("ended") and tracked.get("model") == config.stem[len("strata-"):]:
                 raise ToolError("this model is running: stop it first")
             try:
-                result = model_reset.apply(config, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+                result = model_reset.apply(config, setup_module=setup_module, presets_module=presets, profiles_module=profiles, launch_dir=paths.state_base() / "launch")
             except OSError as e:
                 raise ToolError(str(e)) from None
         return {"summary": model_reset.words(result, True), "result": result}
@@ -3234,7 +3238,7 @@ class Tools:
     def strata_install(self, family=None, model=None, context=None, vision=None, kv=None, gpu=None, gpus=None,
                        backend=None, low_ram=None, port=None, data_dir=None, confirm=False, cancel=False,
                        gguf_dir=None, drafter=None, mtp=None, custom_label=None, tier=None, ple=None, effort=None, loop=None,
-                       gguf_files=None, prepared_beside=None) -> dict:
+                       gguf_files=None, prepared_beside=None, progress_only=False) -> dict:
         s = self.s
         asked = time.monotonic()                         # when this call came in (before it waits for the lock)
         asked_seq = next(_INSTALL_SEQ)
@@ -3263,6 +3267,7 @@ class Tools:
                 proc_kill_tree(j["pid"], j["ident"])
                 kill_snapshot(tree)
                 wait_gone(j["pid"], j["ident"], 15)
+                s.save_state("install-stopped", {"job": j.get("job"), "at": time.strftime("%Y-%m-%d %H:%M:%S")})        # the person pressed Stop: the job reads "stopped", not "ended unexpectedly"
                 return {"summary": "the install was stopped; calling strata_install again resumes it (downloads "
                                    "continue where they stopped)", "install": s.install_job()}
             if job and job["running"]:
@@ -3274,10 +3279,13 @@ class Tools:
             if confirm and (asked < getattr(s, "install_cancelled_at", 0)
                             or asked_seq < getattr(s, "install_cancelled_seq", 0)):
                 raise ToolError("the install was cancelled before it started")
+            if progress_only and not job and not confirm:      # the app's progress poll with no install job at all: there is NO plan to show (the call used to fall through to the default model's plan and the app waited for ever)
+                return {"summary": "no install is running", "running": False, "not_running": True,
+                        "next": "call strata_install with the family and model to get a plan, then again with confirm=true"}
             given = [x for x in (family, model, context, vision, kv, gpu, gpus, backend, low_ram, port, data_dir)
                      if x is not None]
             if job and not given and not confirm:
-                return {"summary": f"the last install {job['result']}" + (f": {job['error']}" if job.get("error") else ""),
+                return {"summary": ("Stopped. What came in is kept." if job["result"] == "stopped" else f"the last install {job['result']}" + (f": {job['error']}" if job.get("error") else "")),
                         "install": job,
                         "next": "strata_start" if job.get("exit_code") == 0 else
                                 "fix the problem above and call strata_install again with confirm=true (finished "
@@ -3559,6 +3567,7 @@ class Tools:
         spec_path = s.state_dir / "install-job.json"
         spec_path.write_text(json.dumps(spec, indent=1), encoding="utf-8")
         s.save_state("install-result", None)
+        s.save_state("install-stopped", None)
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
         p = spawn_detached([sys.executable, str(Path(__file__).resolve()), "--install-job", str(spec_path)],
                            s.root, log_path, env)

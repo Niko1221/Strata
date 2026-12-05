@@ -66,10 +66,12 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/platform/memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
   ${engine_root}/src/ngram/ple_reader.cpp
+  ${engine_root}/src/ling32/ling32_vision.cpp
   q4_file.cpp
   q4_ple.cpp
   q4_moe_cpu.cpp
-  q4_tier.cpp)
+  q4_tier.cpp q4_draft.cpp
+  ${engine_root}/src/spec/suffix_drafter.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
@@ -104,7 +106,7 @@ else()
 endif()
 add_library(q4lite_gpu STATIC
   # Ling's generic kernels (S_K GEMV / GEMM, FWHT, Q8_1, routed experts, grouped experts), compiled unchanged
-  ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu
+  ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu ${_ling}/ling32_vision_gpu.cu
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
   # Qwen4
   q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu
@@ -123,6 +125,18 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
     set_source_files_properties(${engine_root}/src/prefill/gdn_chunk.cu PROPERTIES COMPILE_OPTIONS "-include;${_hc_force_fp16}")
   else()
     set_source_files_properties(${Q4_MIXER_FASTMATH} PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+    # a package with an sm_70 image (the cuda12 one): the prompt attention's Volta kernels (m8n8k4) go into that one file; without them a V100 launched the
+    # sm_75+ MMA kernel, which is a trap below sm_75, on every prompt of about 40 tokens or more.  Every other file and the sm_75+ code are as before.
+    set(_q4_below75 OFF)
+    foreach(_a IN LISTS Q4LITE_CUDA_ARCH)
+      string(REGEX REPLACE "(a|-.*$)" "" _base "${_a}")
+      if(_base MATCHES "^[0-9]+$" AND _base GREATER_EQUAL 70 AND _base LESS 75)
+        set(_q4_below75 ON)
+      endif()
+    endforeach()
+    if(_q4_below75)
+      set_property(SOURCE ${engine_root}/src/kernels/cuda/qsa_prompt_attn.cu APPEND PROPERTY COMPILE_DEFINITIONS STRATA_PA_VOLTA_KERNELS=1)
+    endif()
   endif()
   target_include_directories(q4lite_gpu PRIVATE ${engine_root}/third_party/ggml)
 else()
@@ -145,3 +159,14 @@ target_link_libraries(strata-q4-lite PRIVATE q4lite_gpu)
 if(NOT Q4LITE_HIP)
   set_target_properties(strata-q4-lite PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
 endif()
+
+# the prompt side of pictures (placeholder expansion, M-RoPE layout): no GPU, no weights
+enable_testing()
+add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_prompt_test.cpp)
+target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
+add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)
+
+# the CUDA reserve of a start with the MTP drafter follows the chunk and the context (header only, no GPU)
+add_executable(q4_mtp_reserve_test ${engine_root}/tests/q4lite/q4_mtp_reserve_test.cpp)
+target_include_directories(q4_mtp_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)

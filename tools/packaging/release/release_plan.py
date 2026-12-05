@@ -91,6 +91,17 @@ def load_plan(path, manifest=None) -> dict:
         _need(isinstance(e, dict) and all(e.get(k) for k in ("label", "id", "shape", "key")), "every mac_engines entry needs label, id, shape and key: %r" % (e,))
     plan.setdefault("engine_base", "")
     _need(not plan["engine_base"] or re.match(r"^[0-9a-f]{12}$", plan["engine_base"]), "plan engine_base must be 12 hex (or empty)")
+    # mac_control_commit: the commit the notarised Mac Terminal / Control were built from when it is EARLIER than the release commit (the owner signs the Mac kit once; a later
+    # Control-only commit that cannot matter on a Mac, e.g. 0.1.75.1: ca1be5afc256 for the Mac, the release commit for Windows and Linux). 40 hex; empty = the release commit.
+    plan.setdefault("mac_control_commit", "")
+    _need(not plan["mac_control_commit"] or HEX40.match(str(plan["mac_control_commit"])), "plan mac_control_commit must be 40 lowercase hex (or empty)")
+    # manifest_engine_version: docs/data/release.json engine_version names the main engine family (strata-engine ... 0.1.74 on the 0.1.75.1 round); the plan's engine_version is the version
+    # of the packages the run UPLOADS (the strata-q4-lite shape engines 0.1.75.1). Empty = the same as engine_version. Only the manifest agreement uses it.
+    plan.setdefault("manifest_engine_version", "")
+    _need(not plan["manifest_engine_version"] or re.match(r"^\d+(\.\d+)*$", str(plan["manifest_engine_version"])), "plan manifest_engine_version must be a version (or empty)")
+    # retained_assets: flat file names an ATTACH to an existing release leaves on it (an attach never deletes): the complete folder may hold them next to the upload; no feed points at them.
+    plan.setdefault("retained_assets", [])
+    _need(isinstance(plan["retained_assets"], list) and all(isinstance(n, str) and n and "/" not in n for n in plan["retained_assets"]), "plan retained_assets must be a list of flat file names")
     plan.setdefault("extra_build_ids", [])
     plan.setdefault("carried_expect", None)
     base = path.parent
@@ -100,10 +111,16 @@ def load_plan(path, manifest=None) -> dict:
     if manifest:
         m = json.loads(Path(manifest).read_text(encoding="utf-8"))
         for pk, mk in (("app_version", "product_version"), ("control_version", "control_version"), ("engine_version", "engine_version"), ("tag", "tag")):
-            _need(plan[pk] == m.get(mk), "plan %s %s disagrees with %s %s of the manifest" % (pk, plan[pk], mk, m.get(mk)))
+            want = plan["manifest_engine_version"] if pk == "engine_version" and plan["manifest_engine_version"] else plan[pk]
+            _need(want == m.get(mk), "plan %s %s disagrees with %s %s of the manifest" % (pk, want, mk, m.get(mk)))
         missing = [f for f in m.get("planned_families", []) if f not in plan["planned_families"]]
         _need(not missing, "the manifest plans the families %s, the plan does not" % ", ".join(missing))
     return plan
+
+
+def mac_commit(plan: dict) -> str:
+    """The commit the notarised Mac Terminal and the Mac Control must carry in their COMMIT file: the plan's mac_control_commit, else the release commit."""
+    return plan.get("mac_control_commit") or plan["commit"]
 
 
 def fill(template: str, plan: dict) -> str:

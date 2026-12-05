@@ -12145,7 +12145,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
-           qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+           **qwen4_family.effort_keys(effort)}
     if backend != "cuda":
         cfg["backend"] = backend
     if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
@@ -12461,7 +12461,7 @@ def install_qwen4_metal(a, family, fam, gpu, port, adopted, *, model, ctx, tag, 
         warn("--kv is not used on a Mac: its engine keeps the K/V cache in int8 whatever is asked")
     cfg = {"exe": engine_exe(eng), "args": qwen4_family.metal_engine_args(mp, ple_path, ctx, vision_ok, loop_path, model), "cwd": str(ROOT), "tokenizer": str(mp["pack"] / "tokenizer"), "model_name": qwen4_family.model_key(model),
            "arch": fam["arch"], "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off", "backend": "metal", "env": dict(qwen4_family.METAL_ENV),
-           qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+           **qwen4_family.effort_keys(effort)}
     if mtp_ok:
         cfg[qwen4_family.MTP_CONFIG_KEY] = str(mp["mtp_rt"])
         cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_mode == "on" else "auto"
@@ -12535,9 +12535,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     kv, kv_note = qwen4_family.kv_word(getattr(a, "kv", None), model, backend)        # the K/V format: the GGUF build int8 by default, the .strata builds fp16 only (qwen4_family.KV_CHOICES)
     if kv_note:
         warn(kv_note)
-    if mtp_mode == "auto" and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name")):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*)
+    if mtp_mode == "auto" and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name"), backend):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*)
         mtp_mode = "off"
-        say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name")))
+        say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name"), model, backend))
     if model in qwen4_family.BUILDS and (vision or mtp_mode != "off") and not (qwen4_family.vision_ready(model, backend) and qwen4_family.mtp_ready(model, backend)):
         if not qwen4_family.vision_ready(model, backend):         # a .strata build on the standalone host: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
             vision = False
@@ -12645,7 +12645,7 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     args = qwen4_engine_args(model_path, paths.get(qwen4_family.ple_file(ple)), loop_path, vis_path, ctx, kv=kv, backend=backend)      # `--kv int8` once the host takes the flag (qwen4_family.KV_READY)
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
-           qwen4_family.EFFORT_CONFIG_KEY: effort, "thinking": "off" if effort == "off" else "on"}
+           **qwen4_family.effort_keys(effort)}
     if backend != "cuda":
         cfg["backend"] = backend
     if loop_path is not None:

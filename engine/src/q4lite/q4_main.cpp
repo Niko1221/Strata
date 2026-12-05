@@ -18,6 +18,7 @@
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
+#include "q4_vision.hpp"
 #include "q4_batch.hpp"
 #include "q4_serve_batch.hpp"
 #include "q4_elastic.hpp"
@@ -25,6 +26,7 @@
 #include "q4_kv_elastic.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "q4_mtp_reserve.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -39,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <numeric>
 #include <sstream>
@@ -56,8 +59,18 @@ struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
     int mtp_vocab = 65536;
+    int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
+    float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
+    int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
+    int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
+    // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
+    std::string vision, vision_device = "auto", encode_image;   // --vision FILE, --vision-device auto|gpu|cpu, --encode-image PICTURE --out FILE (SVE1 record, the reader's own output: the gate against strata-vision)
+    long long vision_max_pixels = 0;    // --vision-max-pixels N (the default budget is 1024 picture tokens = 1,048,576 pixels)
+    double vision_idle = 0.0;           // --vision-idle S: free the card's copy after S idle seconds (0: keep)
+    long long vision_reserve_mib = -1;  // --vision-reserve-mib N: VRAM kept free of experts for the picture reader (-1: its weights + one 1024-token picture)
+    bool features = false;              // --features: one line of what this build can do (the Control asks before it passes --vision)
 #if defined(STRATA_USE_HIP)
     int gen = 0, max_tokens = 1024, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;   // HIP: 1024-token prompt chunks (R9700 Compact: 4K prefill 4.7 s at 256, 3.6 s at 1024)
 #else
@@ -94,7 +107,7 @@ struct Opts {
 // flags the app / Control pass that this build does not use yet: value = how many arguments follow (Q4-APP's table ENGINE_FILE_FLAGS and the generic server flags)
 int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
-        {"--vision", 1}, {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
+        {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
         {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1},   // (--ple-io is a real flag since strp; --batch is --parallel's alias)
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
@@ -164,6 +177,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
+        else if (a == "--mtp-tail") o.mtp_tail = std::atoi(next());
+        else if (a == "--mtp-conf") o.mtp_conf = static_cast<float>(std::atof(next()));
+        else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
+        else if (a == "--lookup") o.lookup = std::atoi(next());
+        else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
+        else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = true;
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
@@ -185,6 +204,13 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
         else if (a == "--version") o.version = true;
+        else if (a == "--features") o.features = true;
+        else if (a == "--vision") { const char* v = (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) ? next() : ""; o.vision = v; if (o.vision.empty()) o.ignored.push_back("--vision (no file)"); }
+        else if (a == "--vision-device") o.vision_device = next();
+        else if (a == "--vision-max-pixels") o.vision_max_pixels = std::atoll(next());
+        else if (a == "--vision-idle") o.vision_idle = std::atof(next());
+        else if (a == "--vision-reserve-mib") o.vision_reserve_mib = std::atoll(next());
+        else if (a == "--encode-image") o.encode_image = next();
         else if (a == "--loop" || a == "--loop-passes") o.loop_passes = std::atoi(next());   // (--loop-passes / --loop-adapter: the names the other engines and the app use)
         else if (a == "--loop-file" || a == "--loop-adapter") o.loop_file = next();
         else if (a == "--loop-coda") o.loop_coda = next();
@@ -213,6 +239,30 @@ void topk_row(const float* lg, int V, int K, int* ids, float* vals, float& lse) 
     double s = 0.0;
     for (int i = 0; i < V; ++i) s += std::exp(static_cast<double>(lg[i]) - m);
     lse = static_cast<float>(m + std::log(s));
+}
+// --vision FILE --encode-image PICTURE --out FILE [--vision-device gpu|cpu]: the reader alone (no model, no engine): writes strata-vision's record (int32 'SVE1', n_tokens, nx, ny, n_embd, then
+// float32 [n_tokens][n_embd]) so the output can be compared with `strata-vision --mmproj` on the same picture
+int encode_image_mode(const Opts& o) {
+    if (o.vision.empty() || o.out.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --vision Vision.strata --encode-image PICTURE --out FILE [--vision-device gpu|cpu] [--vision-max-pixels N]\n"); return 2; }
+    VisionOpts vo;
+    vo.file = o.vision;
+    vo.backend = o.vision_device;
+    vo.device = o.device;
+    vo.max_pixels = o.vision_max_pixels;
+    Q4Vision v;
+    std::string err;
+    if (!v.init(vo, err)) { std::fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+    std::vector<float> rows;
+    int gh = 0, gw = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!v.encode_file(o.encode_image, rows, gh, gw, err)) { std::fprintf(stderr, "vision: %s\n", err.c_str()); return 1; }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const int32_t hdr[5] = {0x31455653, gh * gw, gw, gh, v.cfg().out_dim};   // nx = columns, ny = rows
+    std::ofstream f(o.out, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(hdr), sizeof hdr);
+    f.write(reinterpret_cast<const char*>(rows.data()), static_cast<std::streamsize>(rows.size() * sizeof(float)));
+    std::printf("encoded %s: %d x %d tokens (%d), %.0f ms (%s; first call includes the weight upload)\n", o.encode_image.c_str(), gw, gh, gh * gw, ms, v.backend().c_str());
+    return 0;
 }
 }  // namespace
 
@@ -248,6 +298,8 @@ int main(int argc, char** argv) {
     }
 #endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
+    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=%s\n", Q4LITE_VERSION); return 0; }
+    if (!o.encode_image.empty()) return encode_image_mode(o);
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
     if (o.serve) {   // only protocol lines on stdout: keep a dup of it for them, point the process's own stdout (reports) at stderr
         std::fflush(stdout);
@@ -289,6 +341,42 @@ int main(int argc, char** argv) {
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    if (!o.mtp.empty()) {   // CUDA and HIP
+        // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
+        // and the reserve of 1000 MiB above (measured with chunk 256 and a short context on a 12 GB RTX 3060) does not cover them once the chunk is 512 / 1024 or the context is 128K ("MTP init: cudaMalloc (MTP
+        // scratch + KV): out of memory" on a 24 GB card with Balanced and Ultra, "window graph instantiate: out of memory" on a 12 GB one).
+        // The reserve is computed from the settings chosen (q4_mtp_reserve.hpp); when the card cannot hold even that beside the trunk the ladder lowers the slots, then the chunk, then drops the drafter.
+        uint64_t tot_b = 0;
+        const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+        std::error_code fec;
+        const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+        std::string tier_lc = man.tier;
+        for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
+                                             tier_lc.find("ultra") != std::string::npos);
+        for (const std::string& n : plan_m.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
+        o.max_tokens = plan_m.chunk;
+        if (o.parallel > plan_m.slots) o.parallel = plan_m.slots;
+        if (plan_m.drop_mtp) o.mtp.clear();
+        else o.vram_reserve_mb = plan_m.reserve_mib;
+    }
+    // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
+    Q4Vision vision;
+    bool vision_on = false;
+    if (!o.vision.empty() && !o.info) {
+        std::string verr;
+        VisionOpts vo;
+        vo.file = o.vision; vo.backend = o.vision_device; vo.idle_s = o.vision_idle; vo.device = o.device; vo.max_pixels = o.vision_max_pixels;
+        if (!o.serve) std::fprintf(stderr, "[vision] pictures are served by --serve only; outside it --vision only sets the M-RoPE table (the golden and speed runs use it to show that text does not move)\n");
+        if (!vision.init(vo, verr)) std::fprintf(stderr, "[vision] pictures are off: %s\n", verr.c_str());
+        else {
+            vision_on = true;
+            const int toks = o.vision_max_pixels > 0 ? static_cast<int>(std::min<long long>(1024, std::max<long long>(1, o.vision_max_pixels / 1024))) : 1024;
+            const long long need_mib = o.vision_device == "cpu" ? 0 : (o.vision_reserve_mib >= 0 ? o.vision_reserve_mib : static_cast<long long>((Q4Vision::device_need_bytes(vision.cfg(), toks) + (1ull << 20) - 1) >> 20));
+            o.vram_reserve_mb += static_cast<uint64_t>(need_mib);
+            std::printf("vision: %s (%d blocks, out %d), %lld MiB of the card kept free for it\n", o.vision.c_str(), vision.cfg().depth, vision.cfg().out_dim, need_mib);
+        }
+    }
     if (o.info) {
         std::string derr;
         const bool dok = f.validate_directory(derr);
@@ -358,6 +446,7 @@ int main(int argc, char** argv) {
     }
     Q4Engine eng;
     if (!eng.init(model, eo, o.ple.empty() ? nullptr : &ple, err)) { std::fprintf(stderr, "engine: %s\n", err.c_str()); return 1; }
+    if (vision_on && !eng.enable_mm(err)) { std::fprintf(stderr, "[vision] pictures are off: %s\n", err.c_str()); vision_on = false; }   // before the first forward: the decode graphs capture the M-RoPE table's address
     std::printf("q4lite: mixers state arena %.1f MiB for %d slot(s)\n", eng.state_bytes() / 1048576.0, eng.slots());
     ElasticExperts el_experts;
     if (el_mode == 1) {
@@ -451,6 +540,7 @@ int main(int argc, char** argv) {
         if (!mtp.init(model, eo, eng.stream(), err)) { std::fprintf(stderr, "MTP init: %s\n", err.c_str()); return 1; }
         mtp.profile = eo.profile;
         mtp.set_head_rows(o.mtp_vocab);
+        if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
     }
@@ -536,10 +626,20 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
-        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(3, std::max(1, o.spec)); }
+        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(8, std::max(1, o.spec)); sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = o.mtp_conf; if (o.mtp_conf > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1); }
         sc.slots = eng.slots();
-        if (sc.slots > 1) return q4_serve_batch(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
-        return q4_serve(eng, sc);
+        sc.n_embd = model.cfg.D;
+        if (vision_on && eng.mm_enabled()) sc.vision = &vision;
+        // After an "ERR ..." line the serve loop returns 1, but the reader thread of LineInput is still blocked in getline(std::cin) on the Control's open pipe and holds the stdin lock; the libc exit() that
+        // follows a return from main takes that lock and never returns (glibc: the process sits in futex_wait for ever, GPU idle, no exit code).  Leave at once instead; the OS frees the card.
+        const int serve_rc = sc.slots > 1 ? q4_serve_batch(eng, sc) : q4_serve(eng, sc);   // --parallel N: continuous batching (q4_serve_batch.hpp)
+        if (serve_rc != 0) {
+            std::fflush(stdout);
+            std::fflush(stderr);
+            if (serve_detail::g_out) std::fflush(serve_detail::g_out);
+            std::_Exit(serve_rc);
+        }
+        return serve_rc;
     }
     if (o.par_test && !o.prompts.empty()) {   // --parallel P --par-test --prompts FILE --gen N: lone runs against the batch slots
         std::vector<std::vector<int>> pl;

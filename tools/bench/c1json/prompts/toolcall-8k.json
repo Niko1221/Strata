@@ -1,0 +1,2058 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a booking assistant. Call a tool when the request needs one."
+  },
+  {
+   "role": "user",
+   "content": "Please book us a round trip from Brno to Bergen, leaving on 2027-03-13 and coming back on 2027-04-07, cabin premium. Passengers: Meral Tacaer, age 28, seat window; Tonjo Ulhaini, age 48, seat window; Ulbo Ulhaez, age 7, seat aisle. Dates are not flexible. Note for the airline: traveling with a small musical instrument, please keep the overhead bin near the seats free."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "book_trip",
+    "description": "Book a round trip for one or more passengers.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "origin": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "depart_date": {
+       "type": "string"
+      },
+      "return_date": {
+       "type": "string"
+      },
+      "cabin": {
+       "type": "string",
+       "enum": [
+        "economy",
+        "premium",
+        "business",
+        "first"
+       ]
+      },
+      "passengers": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "age": {
+          "type": "integer"
+         },
+         "seat": {
+          "type": "string",
+          "enum": [
+           "window",
+           "aisle",
+           "any"
+          ]
+         }
+        },
+        "required": [
+         "name",
+         "age",
+         "seat"
+        ]
+       }
+      },
+      "flexible_dates": {
+       "type": "boolean"
+      },
+      "notes": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "origin",
+      "destination",
+      "depart_date",
+      "return_date",
+      "cabin",
+      "passengers",
+      "flexible_dates",
+      "notes"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_contact0",
+    "description": "Tool 0: create the matching records and return them as a list. Vendor another each by follows the by northern by the committee a.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_shipment1",
+    "description": "Tool 1: get the matching records and return them as a list. They they raised of known northern the follows are and the notes.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "shipped",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_ticket2",
+    "description": "Tool 2: find the matching records and return them as a list. Below pointed not last change were where is a last vendor several.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "returned",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_ticket3",
+    "description": "Tool 3: list the matching records and return them as a list. The the quarterly named two budget open while the are before vendor.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "pending",
+        "returned",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_booking4",
+    "description": "Tool 4: find the matching records and return them as a list. Audits do are of were brackets and owners and the summary decision.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "delivered",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_refund5",
+    "description": "Tool 5: update the matching records and return them as a list. They the quarterly concerns while signed raised where delivery section only kept.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "export_account6",
+    "description": "Tool 6: export the matching records and return them as a list. Budget last round items they several items that each the change notes.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "returned",
+        "shipped"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_booking7",
+    "description": "Tool 7: cancel the matching records and return them as a list. Are kept were only vendor lead budget were known northern the of.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "delivered",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_account8",
+    "description": "Tool 8: update the matching records and return them as a list. Were they in committee before change earlier of another only taken at.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "shipped",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_refund9",
+    "description": "Tool 9: update the matching records and return them as a list. Change audits below two of committee round below figures brackets before follows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_account10",
+    "description": "Tool 10: get the matching records and return them as a list. Others region follows known quarterly of in figures kept the round quarterly.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "shipped",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_ticket11",
+    "description": "Tool 11: update the matching records and return them as a list. Of the they while follows needs record pointed round of kept section.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_contact12",
+    "description": "Tool 12: get the matching records and return them as a list. Signed to named agreed a and two were only only named before.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "pending",
+        "cancelled",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_refund13",
+    "description": "Tool 13: get the matching records and return them as a list. The figures and by secretary open a of do to concerns below.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "shipped",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_invoice14",
+    "description": "Tool 14: cancel the matching records and return them as a list. Figures do change to taken about reviewed record members are change two.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "delivered",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_refund15",
+    "description": "Tool 15: find the matching records and return them as a list. Signed brackets vendor any not each of short secretary while last owners.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "delivered",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_ticket16",
+    "description": "Tool 16: find the matching records and return them as a list. Secretary of section named named items last members follows while taken pointed.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "shipped",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_ticket17",
+    "description": "Tool 17: get the matching records and return them as a list. Others agreed the at summary in is only where short raised northern.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "shipped",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_report18",
+    "description": "Tool 18: cancel the matching records and return them as a list. Summary is secretary at notes signed decision needs reference while members signed.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "pending",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_ticket19",
+    "description": "Tool 19: create the matching records and return them as a list. Audits follows delivery quarterly and the and taken short figures of northern.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "shipped",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_shipment20",
+    "description": "Tool 20: get the matching records and return them as a list. Two summary the the region last a they follows the months at.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "delivered",
+        "shipped"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_ticket21",
+    "description": "Tool 21: cancel the matching records and return them as a list. Several region the where for kept pointed about about and they not.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "pending",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_ticket22",
+    "description": "Tool 22: list the matching records and return them as a list. Were northern another named are kept committee they round each needs follows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "export_ticket23",
+    "description": "Tool 23: export the matching records and return them as a list. Times kept another others last while items of at kept do several.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_shipment24",
+    "description": "Tool 24: cancel the matching records and return them as a list. Taken decision the pointed times lead where improved by items quarterly owners.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "shipped",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_report25",
+    "description": "Tool 25: create the matching records and return them as a list. Any they audits of members agreed northern by time time reference open.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "pending",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_report26",
+    "description": "Tool 26: create the matching records and return them as a list. Several follows items times each not known the known the reference were.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "pending",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "export_account27",
+    "description": "Tool 27: export the matching records and return them as a list. The the concerns audits the summary the two audits budget earlier is.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "shipped",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_contact28",
+    "description": "Tool 28: find the matching records and return them as a list. They region taken at the improved the round of raised not in.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "returned",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_invoice29",
+    "description": "Tool 29: get the matching records and return them as a list. Short improved others needs of are delivery below others two last and.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "cancelled",
+        "shipped"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_invoice30",
+    "description": "Tool 30: cancel the matching records and return them as a list. The are notes named the budget and short northern at change and.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "returned",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_refund31",
+    "description": "Tool 31: find the matching records and return them as a list. Region known to needs were by where items reference they the secretary.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_ticket32",
+    "description": "Tool 32: list the matching records and return them as a list. Summary where reviewed audits round the members section secretary and region another.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "pending",
+        "shipped"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_contact33",
+    "description": "Tool 33: find the matching records and return them as a list. The two the and only only pointed owners open the are owners.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "returned",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_contact34",
+    "description": "Tool 34: update the matching records and return them as a list. Committee raised to several they quarterly the figures short the the were.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "delivered",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "export_report35",
+    "description": "Tool 35: export the matching records and return them as a list. The the committee record were pointed times region that to follows follows.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "export_shipment36",
+    "description": "Tool 36: export the matching records and return them as a list. Follows change known reviewed that only reviewed time improved times of audits.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "returned",
+        "shipped"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_booking37",
+    "description": "Tool 37: get the matching records and return them as a list. Brackets at named were at section quarterly section figures needs not a.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "shipped",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_ticket38",
+    "description": "Tool 38: create the matching records and return them as a list. Of is collected were items are committee the several short and items.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_ticket39",
+    "description": "Tool 39: create the matching records and return them as a list. Are brackets record items to and is were they audits were and.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "pending",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_booking40",
+    "description": "Tool 40: update the matching records and return them as a list. Months do times to last signed needs the members do of do.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_refund41",
+    "description": "Tool 41: cancel the matching records and return them as a list. And is the signed signed taken pointed that two needs the last.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_shipment42",
+    "description": "Tool 42: get the matching records and return them as a list. Committee are by kept any not the reviewed taken named agreed audits.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_booking43",
+    "description": "Tool 43: update the matching records and return them as a list. Budget they delivery secretary items pointed any brackets about reviewed items region.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "shipped",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "export_refund44",
+    "description": "Tool 44: export the matching records and return them as a list. Kept needs time the collected of short are short they region were.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "pending",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_refund45",
+    "description": "Tool 45: find the matching records and return them as a list. Reference the needs northern budget that budget of the improved improved by.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_ticket46",
+    "description": "Tool 46: update the matching records and return them as a list. Others kept decision they notes and were the that for the summary.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "delivered",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_refund47",
+    "description": "Tool 47: create the matching records and return them as a list. Owners each a earlier is the by only before follows open signed.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "pending",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_account48",
+    "description": "Tool 48: list the matching records and return them as a list. The northern known not for are region the northern while they secretary.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "returned",
+        "shipped"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "export_shipment49",
+    "description": "Tool 49: export the matching records and return them as a list. Owners raised change record the taken are the the improved northern concerns.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "shipped"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_contact50",
+    "description": "Tool 50: update the matching records and return them as a list. Known the committee two several pointed summary known the any in delivery.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "returned",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_contact51",
+    "description": "Tool 51: update the matching records and return them as a list. The quarterly months months not vendor that quarterly another and at of.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "delivered",
+        "pending"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "cancel_invoice52",
+    "description": "Tool 52: cancel the matching records and return them as a list. While are figures by reference the the items collected kept where in.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "cancelled",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_invoice53",
+    "description": "Tool 53: list the matching records and return them as a list. Owners only northern they improved the notes committee to needs were where.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "pending",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_contact54",
+    "description": "Tool 54: find the matching records and return them as a list. Known and concerns raised the committee kept were about delivery vendor the.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "cancelled",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "update_refund55",
+    "description": "Tool 55: update the matching records and return them as a list. Figures while is record to and region improved another raised are owners.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "shipped",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_refund56",
+    "description": "Tool 56: list the matching records and return them as a list. Follows the budget do follows committee the members kept the that a.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "shipped",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_report57",
+    "description": "Tool 57: get the matching records and return them as a list. Of at two figures a region the several collected months by agreed.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "cancelled",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_invoice58",
+    "description": "Tool 58: create the matching records and return them as a list. Of region earlier known region the improved that a notes a committee.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "cancelled",
+        "returned",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_booking59",
+    "description": "Tool 59: find the matching records and return them as a list. For is are they quarterly reference others and several for quarterly decision.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "pending",
+        "cancelled",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_report60",
+    "description": "Tool 60: list the matching records and return them as a list. Time by quarterly at by not of budget decision change secretary they.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "pending",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  }
+ ],
+ "schema": {
+  "type": "object",
+  "properties": {
+   "origin": {
+    "type": "string"
+   },
+   "destination": {
+    "type": "string"
+   },
+   "depart_date": {
+    "type": "string"
+   },
+   "return_date": {
+    "type": "string"
+   },
+   "cabin": {
+    "type": "string",
+    "enum": [
+     "economy",
+     "premium",
+     "business",
+     "first"
+    ]
+   },
+   "passengers": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string"
+      },
+      "age": {
+       "type": "integer"
+      },
+      "seat": {
+       "type": "string",
+       "enum": [
+        "window",
+        "aisle",
+        "any"
+       ]
+      }
+     },
+     "required": [
+      "name",
+      "age",
+      "seat"
+     ]
+    }
+   },
+   "flexible_dates": {
+    "type": "boolean"
+   },
+   "notes": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "origin",
+   "destination",
+   "depart_date",
+   "return_date",
+   "cabin",
+   "passengers",
+   "flexible_dates",
+   "notes"
+  ]
+ },
+ "schema_root": "arguments",
+ "max_new": 320,
+ "note": "expected: <tool_call>{\"name\": \"book_trip\", \"arguments\": {...}}</tool_call>; 61 other tools pad the prompt",
+ "id": "toolcall-8k",
+ "kind": "toolcall",
+ "size": "8k",
+ "target_tokens": 8192,
+ "approx_prompt_tokens": 8096
+}

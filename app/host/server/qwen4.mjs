@@ -211,6 +211,9 @@ export const qwen4EffortWord = level => {
 };
 /** The effort a saved Qwen4 run config says (key "effort"): one of the four ids, the default (high) when absent or unknown. */
 export const qwen4EffortChoice = config => qwen4EffortWord(config?.[QWEN4_EFFORT_KEY]);
+/** What saving the Effort setting writes into a run config: the level in `effort` and the plain switch beside it (setup and `strata launch` write the pair the same way). serve reads `thinking: "off"` as
+ *  stronger than any `effort`, so an Effort saved as High must not leave an earlier `thinking: "off"` behind. null (the setting cleared) removes both. */
+export const qwen4EffortPatch = level => level === null || level === undefined ? { [QWEN4_EFFORT_KEY]: null, thinking: null } : (word => ({ [QWEN4_EFFORT_KEY]: word, thinking: word === 'off' ? 'off' : 'on' }))(qwen4EffortWord(level));
 /** Parallel requests on the .strata builds (strata-q4-lite --parallel N; mirrors qwen4_family.PARALLEL_*, the host test pins them).  0.2.27: the engine takes it (QWEN4_STRATA_READY.parallel).  The menu goes to 64, the DEFAULT is capped
  *  at 16 (a speed choice); the default is Q4-CORE's measured rule N0 = clamp(1 + floor((V - W - 0.625) / S(C)), 1, 16) (qwen4ParallelDefault).  Loop on = one request at a time. */
 export const QWEN4_PARALLEL_CHOICES = Object.freeze([1, 2, 4, 8, 16, 32, 64]);

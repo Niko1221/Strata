@@ -249,8 +249,9 @@ PARALLEL_FLAGS = ("--parallel", "--batch", "--slots")      # the engine's spelli
 #: ENGINE FEATURES BY INSTALLED VERSION (0.2.28 ships with the released engines; the flags below are new in the engine head and the released strata-q4-lite "rejects any flag it does not know with exit 2").
 #: A feature is on when the table above says so (a development engine) OR the newest installed q4_lite component is this version or newer; an engine that cannot be read counts as the released one.
 #: When the feed delivers 0.1.75 engines the features switch on by themselves, with no Control update.
-ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "metal_q5_q8": "0.1.74.1"}
-#: parallel / ram_reserve / context_1m are the CUDA and HIP engines' (strata-q4-lite, 0.1.75 and newer; a 0.1.74.1 HIP engine is the released engine plus one fix and has none of them).  metal_q5_q8 is the Mac
+ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m": "0.1.75", "vision": "0.1.75", "metal_q5_q8": "0.1.74.1"}
+#: parallel / ram_reserve / context_1m / vision are the CUDA and HIP engines' (strata-q4-lite, 0.1.75 and newer; a 0.1.74.1 HIP engine is the released engine plus one fix and has none of them; `vision` = the
+#: picture reader of a .strata tier, `--vision Vision.strata`: the released engines exit 2 on it).  metal_q5_q8 is the Mac
 #: package's: 0.1.74.1 = the released 0.1.74 Metal engine + the hyper-connection kernel fix (UD-Q8_K_XL is NaN without it) + the 40-block streaming / arena plan fix (a UD quant that streams on a Mac stops
 #: with "metal stream: blk.40. has no routed experts" without it).  The version is the component manifest's (engine-component.json), never the binary's --version text, and compares part by part: 0.1.74.1 > 0.1.74, < 0.1.75.
 #: A Mac with the released engine under METAL_STREAM_FREE_GB of RAM beyond a quant's files is not offered that quant (it would stream): see metal_ud_hidden.
@@ -281,6 +282,12 @@ def strata_parallel_ready() -> bool:
     return bool(STRATA_BUILD_FLAG_READY.get("parallel")) or engine_has("parallel")
 
 
+def strata_vision_ready() -> bool:
+    """Does the standalone strata-q4-lite read pictures (`--vision Vision.strata`)?  The table's word (a development engine) or the installed engine's version (ENGINE_FEATURE_MIN["vision"]): the released
+    engines exit 2 on `--vision`, so they read none and a start passes none (the person is told once).  The host's tables stay False: the app learns it from the Control."""
+    return bool(STRATA_BUILD_FLAG_READY.get("vision")) or engine_has("vision")
+
+
 def parallel_offered(build=None, backend=None) -> bool:
     """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
     return uses_standalone_host(build, backend) and strata_parallel_ready()
@@ -298,6 +305,21 @@ def parallel_free_gib(vram_gib) -> float:
         if gb <= x1:
             return y0 + (y1 - y0) * (gb - x0) / (x1 - x0)
     return pts[-1][1] + (gb - pts[-1][0]) * 0.96
+
+
+UNIFIED_CARD_WORDS = ("gb10", "gb200", "thor", "tegra", "grace")      # NVIDIA cards that share the memory with the CPU: no discrete video memory to keep free
+
+
+def card_is_unified(device=None) -> bool:
+    """Is the NVIDIA device a shared-memory chip (GB10 and the like: nvidia-smi name)?  False when it cannot be read: a discrete card is what the fit rules assume."""
+    try:
+        from strata_control import engine_component
+        names = engine_component._smi_query("name")
+        index = int(device) if device is not None else 0
+        name = str(names[index] if 0 <= index < len(names) else names[0]).lower()
+        return any(w in name for w in UNIFIED_CARD_WORDS)
+    except Exception:                                         # noqa: BLE001
+        return False
 
 
 def card_vram_gib(device=None, *, models=None) -> float | None:
@@ -403,6 +425,15 @@ EFFORT_WORDS = {"off": "Off", "low": "Low", "high": "High", "xhigh": "X-High"}
 EFFORT_CONFIG_KEY = "effort"
 EFFORT_TEMPLATE_VALUE: dict = {"off": "off", "low": "low", "high": "high", "xhigh": "xhigh"}   # the template writes `Reasoning effort is set to <word>.`; off also means enable_thinking=false (serve/qwen4_dialect.py)
 EFFORT_FROM_THINKING = {"off": "off", "on": "high"}
+THINKING_WRITTEN_KEY = "ui_thinking_written"
+
+
+def effort_keys(effort: str) -> dict:
+    """The keys setup and `strata launch` write for a level: `effort`, the plain `thinking` switch beside it, and `ui_thinking_written`, the switch as it was written.  serve reads `thinking: off` as the
+    person's own word (stronger than `effort`) only when it differs from `ui_thinking_written`; a switch that is still the one setup wrote is only the level's shadow (an older app saves `effort` alone,
+    so after Off -> High the written `thinking: off` must not win)."""
+    switch = "off" if effort == "off" else "on"
+    return {EFFORT_CONFIG_KEY: effort, "thinking": switch, THINKING_WRITTEN_KEY: switch}
 
 
 def effort_of(word) -> str | None:
@@ -445,11 +476,14 @@ STRATA_LOOP_ALIASES = ("--loop", "--loop-file")  # the engine's own short spelli
 ALL_LOOP_FLAGS = ENGINE_LOOP_FLAGS + STRATA_LOOP_ALIASES        # every Loop flag of either spelling: stripped together when Loop is off or not ready
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_SERVE_FLAGS = {"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
+                      "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
                       "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1}      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
-STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots")
+STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels")
+#: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
+STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
-STRATA_SERVE_IGNORED = frozenset({"--vision", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
+STRATA_SERVE_IGNORED = frozenset({"--vision", "--vision-device", "--vision-max-pixels", "--loop-direct-t1", "--spec-min-p", "--conversation-cache-mib",
                                   "--ple-io", "--threads", "--logits-rows", "--kv-init", "--tail-role-token", "--session-save-reclaim", "--no-mmap", "--ple-ram"})
 #: the GEN keys the engine takes (a request sends nothing else; hold=, logprobs=, image= and the loop keys are answered ERR): serve/server.py StrataEngine.sampling_keys(q4s=True)
 STRATA_GEN_KEYS = ("temperature", "top_p", "top_k", "min_p", "seed", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "pen_from", "thinking")
@@ -482,10 +516,10 @@ def mtp_ready(build, backend=None) -> bool:
 
 def vision_ready(build, backend=None) -> bool:
     """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac: yes (Vision.strata converted to the mmproj, the Metal tower);
-    a .strata tier on the standalone host: STRATA_BUILD_FLAG_READY["vision"] (not yet)."""
+    a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
-    return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["vision"]) if build in BUILDS else False
+    return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
 
 
 def strata_serve_ready() -> bool:
@@ -993,7 +1027,7 @@ def engine_args(model: str | os.PathLike, *, ple: str | os.PathLike | None = Non
     out += strata_kv_args(kv, build_of_file(model), backend)            # `--kv int8` (the engine's own default is fp16): only once the host takes the flag (KV_READY), else nothing
     if loop and ready["loop"]:
         out += loop_engine_args(loop, build_of_file(model), backend)
-    if vision and ready["vision"]:
+    if vision and strata_vision_ready():
         out += [f["vision"], str(vision)]
     if mtp and ready["mtp"]:
         out += [f["mtp"], str(mtp), *STRATA_SPEC_ARGS]
@@ -1179,6 +1213,9 @@ RAM_RESERVE_DEFAULT_PROFILE = "work"               # the app's own default of th
 STRATA_BUILD_FLAG_READY["ram_reserve"] = False
 STRATA_SERVE_FLAGS["--ram-reserve-mib"] = 1
 STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, "--ram-reserve-mib")
+VISION_RESERVE_FLAG = "--vision-reserve-mib"           # 0.1.75 and newer (ENGINE_FEATURE_MIN["vision"]): VRAM kept free of experts for the picture reader (-1 auto: its weights + one picture; 0 nothing, the reader goes to the card at the first picture if it fits, else the CPU encoder)
+STRATA_SERVE_FLAGS[VISION_RESERVE_FLAG] = 1
+STRATA_SERVE_GATED = (*STRATA_SERVE_GATED, VISION_RESERVE_FLAG)         # passed only on CUDA, with pictures usable and an engine that has them (qwen4_kind.strata_engine_args); on a Mac it stays what it was: unknown to the table
 #: the small text of the two Computer use buttons for a Qwen4 model (every other family keeps its own words)
 RAM_RESERVE_WORK_HINT = "Keeps 20% of memory free for other programs."
 RAM_RESERVE_PERFORMANCE_HINT = "Keeps 2 GB of memory free for the system."
