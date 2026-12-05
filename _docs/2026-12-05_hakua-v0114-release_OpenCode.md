@@ -140,6 +140,20 @@ behaviour and source-shape assertions for upstream's drafter-offer flow ("mtp: a
 the installer for a drafter", the `autoDrafterFor` regex, the `native-drafter-offer` JSX regex),
 i.e. the fork's drafter implementation differs from upstream's by design, not a stale stub.
 
+Per-file failure counts of the 15 newly failing upstream files in the full run (before the latest
+fixes; `drafter-offer-7918` measured again alone at 12/1/11):
+
+| failures | file |
+| ---: | --- |
+| 11 | drafter-offer-7918 |
+| 7 | app-update-stuck |
+| 7 | files-downloads (now 8/9 after the control-runtime methods) |
+| 5 | pictures-requested-no-refusal |
+| 4 | qwen4-loop-ui-sync |
+| 3 | qwen4-card-controls |
+| 2 | df2ux-0213 |
+| 1 | applin-0214-drafter, computer-use-reserve, engine-update-model, fixapp-0216-a7-update-after-failed-load, pictures-status, qwen4-loop-off, qwen4-ram-reserve, run-config-check |
+
 Fixes made from the triage: the Composer API rewrite (`ux-chat-handoff` 4 pass / 2 skipped), the
 cleanup-guard repairs (5 files), the `--kv` RAM-mode fixture (10/10), the language catalogs, and
 the `control-runtime.mjs` scan/downloads methods. Representative remaining signatures are stale
