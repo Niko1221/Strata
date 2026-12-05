@@ -257,6 +257,18 @@ class RealChild(Base):
         self.assertIn("No download source", done.stdout)
 
 
+class Speed(unittest.TestCase):
+    def test_the_speed_shows_early_and_the_time_left_waits_for_enough_samples(self):
+        sp = svc._Speed()
+        sp.add(0, now=0.0)
+        self.assertEqual(sp.add(1_000_000, now=1.0), 1_000_000)          # a speed after one second
+        self.assertLess(sp.span(), svc.ETA_AFTER_S)                      # but not yet a time left: a slow start reads like 26 hours
+        for t in range(2, 10):
+            sp.add(t * 1_000_000, now=float(t))
+        self.assertGreaterEqual(sp.span(), svc.ETA_AFTER_S)
+        self.assertEqual(svc._Speed().span(), 0.0)
+
+
 class Events(unittest.TestCase):
     def item(self):
         return {"files": [{"name": "a.gguf", "state": "queued", "done_bytes": 0, "total_bytes": 100, "bytes": 100, "verify_done": 0}], "current": None}

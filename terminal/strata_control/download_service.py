@@ -30,6 +30,7 @@ from typing import Callable
 
 SCHEMA = 1
 FINISHED = ("done", "failed", "cancelled")
+ETA_AFTER_S = 8.0                                     # seconds of speed samples before eta_s is given (the speed itself shows earlier)
 VERIFY_PREFIX = "Verifying "
 WIN = os.name == "nt"
 
@@ -364,7 +365,7 @@ def child_command(item: dict, spec: Path) -> list:
 class _Speed:
     """Bytes per second over the last few seconds (a stall or a burst does not swing the time left)."""
 
-    def __init__(self, window: float = 8.0):
+    def __init__(self, window: float = 12.0):
         self.window, self.samples = window, deque()
 
     def add(self, total_done: int, now: float | None = None) -> float:
@@ -374,6 +375,10 @@ class _Speed:
             self.samples.popleft()
         (t0, d0), (t1, d1) = self.samples[0], self.samples[-1]
         return max(0.0, (d1 - d0) / (t1 - t0)) if t1 - t0 >= 0.5 else 0.0
+
+    def span(self) -> float:
+        """Seconds of speed samples held: the time left is said only once there are enough (ETA_AFTER_S), so a slow first seconds never reads "26 hours"."""
+        return self.samples[-1][0] - self.samples[0][0] if len(self.samples) >= 2 else 0.0
 
 
 def _apply_event(item: dict, ev: dict) -> bool:
@@ -461,7 +466,7 @@ def run_item(item_id: str, *, child: Callable[[dict, Path], list] | None = None,
             _summarize(cur)
             cur["speed_bps"] = int(speed.add(cur["done_bytes"]))
             left = max(0, cur["total_bytes"] - cur["done_bytes"])
-            cur["eta_s"] = int(left / cur["speed_bps"]) if cur["speed_bps"] > 50_000 else None
+            cur["eta_s"] = int(left / cur["speed_bps"]) if cur["speed_bps"] > 50_000 and speed.span() >= ETA_AFTER_S else None
             _save(data)
             return want
 
