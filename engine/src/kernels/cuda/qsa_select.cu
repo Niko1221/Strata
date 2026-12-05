@@ -1316,7 +1316,7 @@ int qsa_halo_mode() {
         int integ = 0;
         const bool got = cudaGetDeviceProperties(&p, dev) == cudaSuccess && cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) == cudaSuccess;
         cudaGetLastError();
-        ok[dev] = got && gfx_arch_is_gfx1151(p.gcnArchName) && p.multiProcessorCount == 40 && integ == 1 ? 1 : 2;
+        ok[dev] = got && gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1 ? 1 : 2;
     }
     return ok[dev] == 1 ? env : 0;
 }

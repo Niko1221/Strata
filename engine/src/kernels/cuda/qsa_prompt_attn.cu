@@ -2300,7 +2300,7 @@ int pa_halo_mode(int dev) {
         int integ = 0;
         const bool got = hipGetDeviceProperties(&p, dev) == hipSuccess && hipDeviceGetAttribute(&integ, hipDeviceAttributeIntegrated, dev) == hipSuccess;
         (void) hipGetLastError();
-        ok[dev] = got && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && p.multiProcessorCount == 40 && integ == 1 ? 1 : 2;
+        ok[dev] = got && strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && integ == 1 ? 1 : 2;
         if (ok[dev] == 1 && env == 2)
             std::fprintf(stderr, "strata: STRATA_HALO_Q4: the prompt attention on matrix cores (int8 K/V) on the Strix Halo (%s, fast form)\n", p.gcnArchName);
     }

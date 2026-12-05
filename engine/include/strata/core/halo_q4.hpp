@@ -39,7 +39,8 @@ inline bool halo_q4_requested() {
 inline bool halo_q4_card(int dev) {
     cudaDeviceProp p{};
     if (cudaGetDeviceProperties(&p, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    return strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && p.multiProcessorCount == 40 && p.integrated != 0;
+    // Windows HIP reports RDNA 3.5 WGPs (20 WGPs = 40 CUs on Radeon 8060S); Linux ROCm reports 40 CUs (8050S is 16 WGPs / 32 CUs).
+    return strata::kernels::gfx_arch_is_gfx1151(p.gcnArchName) && (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) && p.integrated != 0;
 }
 #endif
 
