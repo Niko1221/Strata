@@ -18,7 +18,7 @@ This release takes in **official Strata 0.2.27** on top of 0.2.26, keeps every H
 | --- | ---: | --- | --- | --- |
 | Main (`flash_next`) | 85,761,536 B | `1bc7b01878b9` | 56 `sm_86` + 56 `sm_120` | 9/9 component folders |
 | Qwen4 (`q4_lite`) | 86,620,160 B | `ab59b822b413` | 57 `sm_86` + 57 `sm_120` | 1/1 `q4_lite` folder |
-| Inkling-2-Mini | 14,109,696 B | `1e93f8e39967` | 1 `sm_86` + 1 `sm_120` | 7/7 component folders |
+| Inkling-2-Mini | 14,109,696 B | `1e93f8e39967` | 1 `sm_86` + 1 `sm_120` | 6/6 component folders |
 
 Each installed binary was re-hashed from disk and its component manifest regenerated; the previous binary was kept as a `.bak`. The app, Control (0.8.0), profiles, models and settings were left alone.
 

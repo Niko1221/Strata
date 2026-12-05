@@ -1,4 +1,6 @@
-# Hakua / Strata 0.11.2
+# Hakua / Strata 0.11.3
+
+> This translation describes an earlier release. See the [English README](README.md) for 0.11.3 changes.
 
 适用于 Windows 的 Strata 分支，支持本地聊天、文件分析和智能体工具。
 
@@ -8,4 +10,4 @@
 
 请先结束正在运行的请求，通过系统托盘退出 Strata。核对发布页的 SHA-256 后，使用平时的 Windows 账户运行安装程序。模型权重与部分引擎另行提供。
 
-[发布文件](https://github.com/zapabob/Strata/releases/tag/v0.11.2) · [安装指南](docs/HAKUA_INSTALL.md) · [English](README.md) · [日本語](README.ja.md)
+[发布文件](https://github.com/zapabob/Strata/releases/tag/v0.11.3a) · [安装指南](docs/HAKUA_INSTALL.md) · [English](README.md) · [日本語](README.ja.md)

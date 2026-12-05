@@ -80,8 +80,11 @@ tar -czf D:\Strata\builds\strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz
   `b3afde88694d40aac3edf5576b1acc78d18b9308b66975446c86ba78caaf3c8c`, matching the published
   checksum, and its seven entries are the expected bare file names.
 - Installed engines re-hashed from `%LOCALAPPDATA%\Strata` this round: main **9/9** at 85,761,536 B,
-  q4_lite **1/1** at 86,620,160 B, inkling2 **7/7** at 14,109,696 B, all matching the three SHAs
-  above.
+  q4_lite **1/1** at 86,620,160 B, inkling2 **6/6** at 14,109,696 B, all matching the three SHAs
+  above. An earlier overwriting script reported 7 folders; a fresh recursive re-scan found six
+  component folders holding the mixed `strata-inkling.exe` (0.6.9, 0.8.12–0.8.15, 0.9.0) plus two
+  unrelated older binaries in non-component locations. The published release notes still say
+  7/7 and cannot be changed: GitHub made the release immutable.
 - Version sources read back: `VERSION`, host/desktop `package.json`, `PRODUCT_VERSION` and
   `release.json` tag all 0.11.3 / v0.11.3.
 - `py-tests`: **FAILED by timeout**, not by an assertion. The run started 13:48 and the checker

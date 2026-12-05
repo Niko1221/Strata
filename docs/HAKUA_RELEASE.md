@@ -21,7 +21,7 @@ upstream's new API functions were added, and the merged engine builds clean
 | --- | ---: | --- | --- | --- |
 | Main, `flash_next` | 85,761,536 B | `1bc7b01878b9d5bb5d69e6aae02227b39e9873a41d1aa481aa6ad849714ef472` | 56 `sm_86` + 56 `sm_120` | 9/9 folders |
 | `q4_lite` | 86,620,160 B | `ab59b822b413ee2e0f6b2fdf33ac29c3998cd9de3902c8167d90128765f1490a` | 57 `sm_86` + 57 `sm_120` | 1/1 folder |
-| `strata-inkling` (Inkling-2-Mini) | 14,109,696 B | `1e93f8e39967cf53565af17cc1b9efa2e72bf486fdd91f3395d73ef4700e85ac` | 1 `sm_86` + 1 `sm_120` | 7/7 folders |
+| `strata-inkling` (Inkling-2-Mini) | 14,109,696 B | `1e93f8e39967cf53565af17cc1b9efa2e72bf486fdd91f3395d73ef4700e85ac` | 1 `sm_86` + 1 `sm_120` | 6/6 folders |
 
 The `qwen4exp`/`qwen35moe` families (Qwen3.8 / Qwen3.6) are covered by the main engine in all nine
 folders. Only the engine binaries changed; the CUDA 13.5.37 and MSVC 14.44.35207 runtime libraries
