@@ -54,15 +54,19 @@ is there so a front end can say that before the launch instead of after.
 ## Measured on the M5 16 GB (Qwen4-35B-A3B)
 
 Qwen4-35B-A3B (UD-Q2_K_XL, 27.7 GB across two shards) runs through the q4_lite
-Metal window with its experts streamed from the GGUF — no 28 GB rewrite — using
-a 7.0 GB arena, `--spec 2` and `STRATA_METAL_PREFETCH=10`:
+Metal window with its experts streamed from the GGUF — no 28 GB rewrite —
+using `--spec 2` and `STRATA_METAL_PREFETCH=10`.  A 64-token greedy
+continuation, repeated runs:
 
-| context | decode | planned footprint |
-| --- | --- | --- |
-| 32k | 16.2 tok/s | 11.9 GB |
-| 128k | 18.1 tok/s | 13.1 GB (over the 12.0 GB cap) |
+| context | arena | decode | planned footprint |
+| --- | --- | --- | --- |
+| 32k | 7.0 GB | 16.2 tok/s | 11.9 GB |
+| 64k | 6.6 GB | 15.7–17.1 tok/s | 11.9 GB |
+| 128k | 6.0 GB | 14.8–15.3 tok/s | 12.1 GB (at the cap) |
 
-The 128k run is fast but does not fit the cap on this machine, so 32k is the
-overnight-safe setting.  The engine needs `--expert-profile` (a 40×256 ranking)
-for `--spec`, and the pack is built with `tools/iq_pack.py --compat-bf16`,
-which skips the four fused Qwen4exp tensors and the in-file MTP block.
+64k at 6.6 GB is the balance: twice the context of the 32k preset, still under
+the 12.0 GB cap.  128k sits on the cap and drops to ~15 tok/s, so it is usable
+but not the overnight default.  The engine needs `--expert-profile` (a 40×256
+ranking) for `--spec`, and the pack is built with `tools/iq_pack.py
+--compat-bf16`, which skips the four fused Qwen4exp tensors and the in-file MTP
+block.
