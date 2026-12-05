@@ -24874,7 +24874,20 @@ int main(int argc, char** argv) {
             // each chunk and a refill after the prompt (8K on a 3090: 1,833 slots, ~130 ms refill + the unhidden part of 5 GiB of
             // copies).  The chunk is decided above and does not change, so the prompt's arithmetic is the same: bit-identical.
             static const int64_t lend_free_mib = [] { const char* e = std::getenv("STRATA_PREFILL_LEND_FREE"); return e != nullptr && e[0] != '\0' ? (int64_t) std::atoll(e) : (int64_t) -1; }();
-            if (k > 0 && lend_free_mib >= 0 && !multi_gpu && !peer.valid()) {
+            // Measured only in the q4_lite CUDA build (strata/core/q4_opt.hpp, STRATA_Q4_OPT on) on an sm_86 card (RTX 3090): anywhere else the switch is
+            // ignored with one line, and the loan is today's (unset: the same path, byte for byte).
+            static const bool lend_free_ok = [] {
+                if (lend_free_mib < 0) return false;
+                int dev = -1, major = 0, minor = 0;
+                const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                                  cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
+                (void) cudaGetLastError();
+                const bool ok = sm86 && strata::core::q4_opt_enabled();
+                if (!ok)
+                    std::fprintf(stderr, "strata generate: STRATA_PREFILL_LEND_FREE is measured only in the q4_lite build (STRATA_Q4_OPT on) on an sm_86 card: ignored here\n");
+                return ok;
+            }();
+            if (k > 0 && lend_free_ok && !multi_gpu && !peer.valid()) {
                 size_t fb = 0, tb = 0;
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess) {
                     const uint64_t keep = (uint64_t) lend_free_mib << 20;

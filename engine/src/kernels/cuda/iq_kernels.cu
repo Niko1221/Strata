@@ -7015,6 +7015,38 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
     return cudaGetLastError() == cudaSuccess;
 }
 
+// tile 6 (i8t_ampere.cuh): STRATA_I8_MMA (1 on, 0 off, unset: the default below) and the device's compute capability (8.0+), per device
+int i8t_mode() {
+    static const int m = [] {
+        const char* v = std::getenv("STRATA_I8_MMA");
+        return v == nullptr || v[0] == '\0' ? -1 : v[0] == '1' ? 1 : 0;
+    }();
+    return m;
+}
+// per device: 0 unknown, 1 sm_80+ other than sm_86, 2 sm_86, 3 below sm_80
+int i8t_cc_kind() {
+#if defined(__HIPCC__)
+    return 3;
+#else
+    static int per[64];
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 3; }
+    if (per[dev] == 0) {
+        int major = 0, minor = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
+        per[dev] = strata::cc_major_of(major) < 8 ? 3 : (major == 8 && minor == 6) ? 2 : 1;
+        cudaGetLastError();
+    }
+    return per[dev];
+#endif
+}
+bool i8t_on() { return i8t_cc_kind() != 3; }
+// tile 6 is gated to its measured configuration (i8_expert_rule.hpp, i8t_allowed: sm_86, IQ4_XS / Q4_K, 2048 x 512, the q4_lite build with STRATA_Q4_OPT on)
+bool i8t_allowed(const NativeExpertLayout& L) {
+    return strata::kernels::i8t_allowed(i8t_cc_kind() == 2, L.gu_type, L.d_type, L.n_embd, L.n_ff, strata::core::q4_opt_enabled());
+}
+
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream) {
@@ -7047,7 +7079,25 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
-    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
+    // tile 6: the sm_80+ int8 tensor-core form (i8t_ampere.cuh; bit-identical output), in its measured configuration only (i8t_allowed), default and switches
+    // alike: there from kI8tMinAvg entries an expert, STRATA_I8_TM=6 forces it, STRATA_I8_MMA=0 never.  Elsewhere the stock tile (one log line if a switch asked).
+#if defined(__HIPCC__)
+    const bool t_ok = false;
+#else
+    const bool t_ok = i8t_on() && i8t_type(L.gu_type) && (i8t_type(L.d_type) || !strata::kernels::i8t_down_takes(L.gu_type, L.d_type)) && L.n_ff % 32 == 0 &&
+                      L.n_embd % 64 == 0;
+#endif
+    const bool t_allowed = t_ok && i8t_allowed(L);
+    const bool t_takes = strata::kernels::i8t_takes(t_allowed, i8t_mode(), tm_set ? tm : 0, avg);
+    if ((tm == 6 || i8t_mode() == 1) && !t_allowed) {   // a switch asked for tile 6 outside its measured configuration: the stock tile, said once
+        static std::atomic<bool> said_no{false};
+        if (!said_no.exchange(true))
+            std::fprintf(stderr, "strata i8: tile 6 runs only in its measured configuration (sm_86, IQ4_XS / Q4_K or Q4_K / Q4_K or Q4_K / Q6_K experts at 2048 x 512, the q4_lite build with "
+                                 "STRATA_Q4_OPT on); here gate/up %d, down %d at %lld x %lld take the stock tile\n", L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff);
+    }
+    if (tm == 6 && !t_takes) tm = 4;
+    if (!tm_set && t_takes) tm = 6;
+    if (tm != 5 && tm != 6) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type) ? 8 : 4;   // (the K-quants and Q5_1 have no tile 8)
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     bool gg = vo.on && i8_gg_type(L.gu_type);
@@ -7058,7 +7108,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const auto fitting_tile = [&](bool global_grid) {
         int t = tm;
         while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
-            t = t == 8 || t == 5 ? 4 : t - 1;
+            t = t == 8 || t == 5 || t == 6 ? 4 : t - 1;
         return t;
     };
     const int stock_tile = fitting_tile(gg);
@@ -7074,7 +7124,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     } else {
         tm = stock_tile;
     }
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
+    const int bm = tm == 8 ? 128 : tm == 5 || tm == 6 ? 64 : 16 * tm;
+    if (tm == 6) {   // once per process: the log names the form (the gates read it)
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "strata i8: prompt experts on the sm_80+ int8 tensor-core form (tile 6; bit-identical to the dp4a tiles; STRATA_I8_MMA=0 turns it off)\n");
+    }
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
@@ -7093,6 +7147,9 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
         default: i8_launch<22, true>(tm, a, s); break;
     }
     check("native_expert_i8/gu");
+#if !defined(__HIPCC__)
+    if (tm == 6 && !strata::kernels::i8t_down_takes(L.gu_type, L.d_type)) tm = 4;   // a down format without a tile-6 form: the stock tile 4 (the same 64-entry tile table)
+#endif
     if (L.d_type == 20) i8_launch<20, false>(tm, a, s);
     else if (L.d_type == 6) i8_launch<6, false>(tm, a, s);
     else if (L.d_type == 8) i8_launch<8, false>(tm, a, s);
