@@ -1,0 +1,45 @@
+[strata] 2026-12-04 21:18:24 engine started: <data>\strata-pr7774\build-q4lite\strata.exe --serve --pack <data>\strata-pr7774\model\pack-trunk40 --native <data>\strata-pr7774\model\qwen4-35b-a3b-trunk40.gguf --native-dense-gguf <data>\strata-pr7774\model\qwen4-35b-a3b-trunk40.gguf --ple-gguf <data>\models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf --expert-profile <data>\strata-pr7774\model\expert-profile.bin --expert-cache auto --prefill auto --max-context 262144 --kv int8 --kv-resident 32768 --spec 4 --vram-reserve-mib 700 --mtp <data>\strata-pr7774\model\mtp-rt --spec-min-p 0.5
+strata: sm_120 (Blackwell): 12 speed switches on by default (STRATA_SM120_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept; ADAPT_FETCH is on because this card has 16 GiB of memory or less, it does not give bit-for-bit the same text, STRATA_ADAPT_FETCH=0 turns it off): HC_UPMIX Q80_ROWS1 EXP_MODE SIDE_MIXER DEQUANT_SIDE QFUSE LFUSE PLE_COMPACT PLE_COPY_STREAM PREFILL_CPU_SHARE_NT PREFILL_NVFP4 ADAPT_FETCH
+strata generate: NVIDIA (15.9 GiB): --prefill auto stays at 8192 so prompt loans do not cannibalize hot expert slots (#5199; STRATA_NV_CHUNK=16 or 1 raises it)
+strata generate: memory guard: limit 63.8 GiB (source: meminfo), current 17.1 GiB, reclaimable cache credited 0.0 GiB; available 46.7 GiB (MemAvailable 46.7 GiB), floor 2560 MiB
+strata: a model with K-quant experts (Unsloth UD-Q4/Q5/Q6_K_XL) reads its prompt on Strata's own kernels (Q4_K and Q5_K gate/up with a Q5_1 or Q8_0 down); the 'prompt kernels' line below gives the counts
+strata generate: PCIe probe: 13.5 GB/s host->device (best of 13.5 13.3 13.4 13.4) -> pcie_frac 0.37 (default 0.55)
+strata generate: CPU expert kernels: AVX-2
+strata generate: native pack: <data>\strata-pr7774\model\pack-trunk40 experts (largest blob 2.30 MB), token embedding Q5_K in mapped host memory (333 MiB, 0.9 s)
+strata generate: 132 MiB of weights loaded from <data>\strata-pr7774\model\pack-trunk40 in 0.1 s (412 canonical tensors skipped: served natively)
+strata: STRATA_HC_Q8=1: 0.34 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: 496 native projection matrices, 1770.66 MiB of weights, in 4.6 s
+strata generate: --ple-io ram chosen by the residency policy (the table is 10.7 GiB, the expert arena still to fill 18.8 GiB and 46.1 GiB of RAM is available; STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 28.5 s
+strata generate: profile <data>\strata-pr7774\model\expert-profile.bin: 10240 ranked pairs, built for 10240 slots
+strata generate: KV streaming: 32768 of 262144 cells per QSA layer in VRAM, the K/V in 2.58 GiB of pinned RAM
+strata generate: PLE on, table 160003584 rows of <data>\models\qwen4\Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 1957 MiB of VRAM (experts 816, dense 580), files read in 0.91 s (1528 MiB/s)
+strata generate: experimental native Q8_0 head, 540344320 bytes, in 1.3 s
+strata generate: GPU 0: NVIDIA GeForce RTX 5060 Ti, compute capability 12.0
+strata: pinned-memory headroom: holding 800 MiB for the buffers allocated after the expert arena (released after it: 640 MiB; kept until needed: 160 MiB; STRATA_PIN_RESERVE_MIB changes it)
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 0 in 6285 ms (STRATA_PREFILL_WARM=0 skips)
+strata generate: expert arena read unbuffered (0 of 16 probe reads from the file cache; 11.7 GiB available, 21.5 GiB of files)
+strata: pinned-memory headroom: 640 MiB handed back after the expert arena
+strata generate: expert arena: cudaHostRegister PORTABLE ok; large pages refused for 20153630720 B (GetLargePageMinimum=2097152, VirtualAlloc error 1314); using 4 KB pages
+strata generate: loaded 18.77 GiB at 0.51 GiB/s
+strata generate: CPU pool tasks/phase: 18 (automatic), participating threads: 6
+strata generate: CPU pool: 5 workers by default (6 physical cores, 12 logical processors; bounded by every physical core but the host's)
+strata generate: 5 pool workers on logical processors 2,4,6,8,10, the host thread on 0 (draining too) (--host-core first)
+strata generate: CPU workers on logical processors 2,4,...,10 (5 workers, one per physical core; host on 0)
+strata aux cpus: not available on this system
+strata generate: expert cache auto: 8.86 GiB free, 700 MiB reserved (+7 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 4353 slots
+strata generate: only 705 MiB free once the slots are written (need 899 MiB: reserve 700 MiB + 199 MiB post-cache); shrinking the expert cache
+strata generate: expert cache 4216 slots, 7.72 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: pre-filled 4216 of 4216 slots from the profile in 0.7 s (12195 MB/s); slot 0 verified
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 5 expert-pool workers + the host thread
+strata generate: session is up (engine 0.1.73)
+strata generate: token graph hit path: 4216 resident experts, decided on the device
+prefill: CPU share rule: the card's link reads 13.5 GB/s and 6024 of 10240 experts are not on it (11.9 GB, a stream floor of 880 ms), 5 pool workers: chunks up to 3072 tokens take the share, experts of up to 8 tokens go to the CPU. STRATA_PREFILL_CPU_SHARE_AUTO=0 keeps 3,072 and 8; STRATA_PREFILL_CPU_SHARE_MAX / _NT set them by hand.
+prefill: the CPU share is ON by default for prompt chunks up to 3072 tokens (the idle CPU takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, mean KL ~0.004 below 1024 tokens, ~0.011 at 1-3K). STRATA_PREFILL_CPU_SHARE=0 turns it off, STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps the old limit.
+strata: prompt kernels: every chunk runs 40 of 40 layers on the int8 kernels.
