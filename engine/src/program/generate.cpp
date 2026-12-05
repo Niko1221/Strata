@@ -17331,6 +17331,11 @@ int main(int argc, char** argv) {
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
+            bool pad_ready = false;         ///< idle slot's sampler has been reset to plain greedy, with no bias
+            bool pad_bias_free = false;     ///< verifier slot has no allocated logit bias; safe to reset on host
+            bool co_pending = false;        ///< a co-read follower still waiting for its BGEN
+            int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
+            Clock::time_point co_until_time{};
             bool cvec = true;              ///< the control vector setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
@@ -17414,7 +17419,26 @@ int main(int argc, char** argv) {
         // says a slot holds its prompt; a declined or failed co-read says nothing and costs nothing.
         struct CoReq { int slot = -1; std::vector<int64_t> ids; };
         std::vector<CoReq> co_pending, co_set;
+        // A cancelled server-side reservation may never send BGEN. Bound the hold by both completed
+        // windows and wall time: a stalled pipeline cannot count windows to expire its own hold.
+        int64_t co_windows = 0;
+        auto co_held = [&](int b) {
+            BSlot& sl = bs[(size_t) b];
+            if (sl.co_pending && (!sl.cached || co_windows >= sl.co_until_window || Clock::now() >= sl.co_until_time))
+                sl.co_pending = false;
+            return sl.co_pending;
+        };
         auto batch_on = [&] { for (const BSlot& b : bs) if (b.active) return true; return false; };
+        // Fixed graph padding is opt-in and only applies to self-committing, one-row-per-slot windows.
+        const int fixed_graph_min = [] {
+            const char* v = std::getenv("STRATA_BATCH_FIXED_GRAPH");
+            if (!v || !*v) return 0;
+            char* end = nullptr;
+            const long n = std::strtol(v, &end, 10);
+            return end != v && *end == '\0' && n > 0 ? (int) std::min<long>(n, std::numeric_limits<int>::max()) : 0;
+        }();
+        const char* self_commit_env = std::getenv("STRATA_BATCH_SELF_COMMIT");
+        const bool fixed_graph = fixed_graph_min > 0 && self_commit_env && *self_commit_env && *self_commit_env != '0';
         auto try_next_line = [&](std::string& out) -> bool {
             std::lock_guard<std::mutex> lk(in_mu);
             if (in_lines.empty()) return false;
@@ -17672,6 +17696,35 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        // Only call while no pipeline work is in flight: clearing a previous bias may synchronize the device.
+        auto prepare_pad = [&](int b) -> bool {
+            strata::kernels::SamplerParams greedy{};
+            greedy.temperature = 0.0f;
+            ver.set_slot_sampling(b, greedy);
+            if (!ver.set_slot_logit_bias(b, {}, err)) return false;
+            bs[(size_t) b].pen_n = 0;
+            bs[(size_t) b].pad_ready = true;
+            bs[(size_t) b].pad_bias_free = true;
+            return true;
+        };
+        // init_slots copied the default sampling before any request. Make the idle rows explicitly greedy before
+        // either a pipeline or a concurrent prompt can start (the slot bias pointers are initially null).
+        if (fixed_graph && !batch_mtp)
+            for (int b = 0; b < (int) bs.size(); ++b)
+                if (!prepare_pad(b)) { std::fprintf(stderr, "strata batch: %s\n", err.c_str()); return 1; }
+        auto prepare_finished_pad = [&](int b) {
+            BSlot& sl = bs[(size_t) b];
+            if (!fixed_graph || batch_mtp || sl.partial || !sl.pad_bias_free) return;
+            // A short conversation may still be reused in the live slot. Fixed graph mode opts to evict it when
+            // the conversation cache would not park it; cache-eligible conversations keep their normal fallback.
+            if (sl.cached && conversations.enabled() && conversations.wants((int64_t) sl.ids.size())) return;
+            sl.cached = false;
+            strata::kernels::SamplerParams greedy{};
+            greedy.temperature = 0.0f;
+            ver.set_slot_sampling(b, greedy);  // host-only; no bias allocation/free and no synchronization
+            sl.pen_n = 0;
+            sl.pad_ready = true;
+        };
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -17763,6 +17816,42 @@ int main(int argc, char** argv) {
             }
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
+            bool fixed = fixed_graph && !batch_mtp && A >= fixed_graph_min &&
+                         bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
+            if (fixed) {
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& sl = bs[b];
+                    if (!sl.active && (co_held((int) b) || sl.partial ||
+                                       (in_prompt_read && (sl.cached || !sl.pad_ready)))) {
+                        fixed = false;
+                        break;
+                    }
+                }
+            }
+            // An idle cache is deliberately evicted just as on admission; park is best-effort there too.
+            if (fixed) {
+                for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                    if (bs[b].cached) { park_slot((int) b); bs[b].cached = false; }
+                    if (!bs[b].pad_ready && !prepare_pad((int) b)) return false;
+                }
+                S = (int) bs.size();
+                for (int b = 0; b < S; ++b) {
+                    rows[b] = b;
+                    tok[b] = bs[(size_t) b].active ? bs[(size_t) b].x : 0;
+                    pos[b] = bs[(size_t) b].active ? bs[(size_t) b].p : 0;
+                }
+                for (int a = 0; a < A; ++a) first[a] = active[a];
+            }
+            // The verifier's commit updates the host PLE hash for every row. Keep the idle slots' hash unchanged.
+            std::vector<std::array<int32_t, 2>> idle_prev;
+            if (fixed) {
+                idle_prev.resize(bslot_ss.size() * bs.size());
+                for (size_t k = 0; k < bslot_ss.size(); ++k)
+                    for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                        const auto& p = bslot_ss[k][b]->ple_prev;
+                        idle_prev[k * bs.size() + b] = {p[0], p[1]};
+                    }
+            }
             const bool was_busy = strata::core::progress().busy.load();
             strata::core::progress().busy.store(true);
             drive.d.layers = 0;
@@ -17840,11 +17929,18 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
+            if (fixed) for (size_t k = 0; k < bslot_ss.size(); ++k)
+                for (size_t b = 0; b < bs.size(); ++b) if (!bs[b].active) {
+                    auto& p = bslot_ss[k][b]->ple_prev;
+                    p[0] = idle_prev[k * bs.size() + b][0];
+                    p[1] = idle_prev[k * bs.size() + b][1];
+                }
             const Clock::time_point w2 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);
             bt_commit += msd(w1, w2);
             ++bt_windows;
+            ++co_windows;
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
@@ -17900,6 +17996,7 @@ int main(int argc, char** argv) {
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        prepare_finished_pad(b);
                         break;
                     }
                     sl.x = y;
@@ -18156,6 +18253,7 @@ int main(int argc, char** argv) {
             int64_t since = 0;              ///< tick it started waiting (fairness)
             int S = 0;                      ///< slots in its window: up to its last active one (idle ones cost rows)
             int active = 0;                  ///< live slots at launch; S can also include idle padding rows
+            bool fixed = false;             ///< padded fixed-layout window
             Clock::time_point started;       ///< the group window's first stage launch
             // STRATA_PIPED_MTP (pmtp): S counts ROWS - each of the group's slots' token, then that slot's proposals - at
             // hand-off rows [hbase, hbase + S).  forced: prompt rows only (STRATA_SLOT_READ_AHEAD), committed by every
@@ -18598,6 +18696,14 @@ int main(int argc, char** argv) {
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
+            // Bias cleanup can synchronize, so never do it while the pipeline or a concurrent prompt is running.
+            if (fixed_graph && !batch_mtp && !pipe_inflight() && !in_prompt_read && !conc_serving) {
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    const BSlot& sl = bs[b];
+                    if (!sl.active && !sl.cached && !sl.partial && !sl.pad_ready)
+                        if (!prepare_pad((int) b)) return false;
+                }
+            }
             const strata::program::PipeProbe::PumpScope p4_scope(p4);
             if (p4.timing()) {
                 int nb = 0, nf = 0;
@@ -18671,6 +18777,7 @@ int main(int argc, char** argv) {
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        prepare_finished_pad(gi * GS + t);
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -18683,6 +18790,7 @@ int main(int argc, char** argv) {
                     rows_wait = nullptr;
                 }
                 ++bt_windows;
+                ++co_windows;
                 ++pa_windows;
                 G.inflight = false;
                 report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
@@ -18705,6 +18813,17 @@ int main(int argc, char** argv) {
                     for (int j = 0; j < (int) pg.size() && pick < 0; ++j) {
                         const int gi = (int) ((rr + j) % (int64_t) pg.size());
                         if (pg[(size_t) gi].inflight || !group_active(gi)) continue;
+                        // A normal non-MTP pipeline launch pads every interior hole up to its last active slot.
+                        // Do not launch that group while an interior co-read follower is protected.
+                        // The wall-time deadline also releases the group if no group can complete a window.
+                        if (!pmtp) {
+                            int last = -1;
+                            for (int t = 0; t < GS; ++t) if (bs[(size_t) (gi * GS + t)].active) last = t;
+                            bool held = false;
+                            for (int t = 0; t < last; ++t)
+                                if (!bs[(size_t) (gi * GS + t)].active && co_held(gi * GS + t)) held = true;
+                            if (held) continue;
+                        }
                         if (pmtp) {   // a slot's proposal chain still running and no lookup for it: another group goes first
                             bool ready = true;
                             for (int t = 0; t < GS; ++t) {
@@ -18745,6 +18864,7 @@ int main(int argc, char** argv) {
                     if (ahead_b < 0) rr = pick + 1;
                     PGroup& G = pg[(size_t) pick];
                     G.S = 0;
+                    G.fixed = false;
                     if (pmtp) {   // the group's slots: each its token, then its own proposals - as many as could be emitted
                         G.hbase = pmtp_group_cap * pick;
                         G.S = 0;
@@ -18821,6 +18941,15 @@ int main(int argc, char** argv) {
                             G.S = t + 1;
                             ++G.active;
                         }
+                        if (fixed_graph && !batch_mtp && G.active >= fixed_graph_min) {
+                            bool safe = true;
+                            for (int t = 0; t < GS; ++t) {
+                                const int b = pick * GS + t;
+                                const BSlot& sl = bs[(size_t) b];
+                                if (!sl.active && (co_held(b) || sl.cached || sl.partial || !sl.pad_ready)) safe = false;
+                            }
+                            if (safe) { G.S = GS; G.fixed = true; }
+                        }
                         for (int t = 0; t < G.S; ++t) {
                             BSlot& sl = bs[(size_t) (pick * GS + t)];
                             G.tok[t] = sl.active ? sl.x : 0;
@@ -18856,10 +18985,26 @@ int main(int argc, char** argv) {
                     }
                 }
                 const auto p4_l0 = p4.now();
+                std::array<std::array<int32_t, 2>, strata::kernels::kVerifyMaxT> idle_prev{};
+                if (G.fixed) for (int t = 0; t < G.S; ++t) {
+                    const int b = pick * GS + t;
+                    if (!bs[(size_t) b].active) {
+                        const auto& p = bslot_ss[(size_t) k][(size_t) b]->ple_prev;
+                        idle_prev[(size_t) t] = {p[0], p[1]};
+                    }
+                }
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     std::printf("ERR %s\n", err.c_str());
                     return false;
+                }
+                if (G.fixed) for (int t = 0; t < G.S; ++t) {
+                    const int b = pick * GS + t;
+                    if (!bs[(size_t) b].active) {
+                        auto& p = bslot_ss[(size_t) k][(size_t) b]->ple_prev;
+                        p[0] = idle_prev[(size_t) t][0];
+                        p[1] = idle_prev[(size_t) t][1];
+                    }
                 }
                 if (pmtp && G.forced) {   // STRATA_SLOT_READ_AHEAD: prompt rows, all kept - this stage's commit follows its window
                     std::fill(pm_all_kept.begin(), pm_all_kept.end(), 0);
@@ -19058,6 +19203,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 admit_slot = (int) b;
+                bs[(size_t) b].co_pending = false; // this BGEN consumes the protected co-read, if any
                 admit_max_new = mn;
                 adm_drain_ms = line_drain_ms;
                 co_set = std::move(co_pending);
@@ -20055,6 +20201,7 @@ int main(int argc, char** argv) {
                         slot_mtp[(size_t) b]->set_prompt_len(n);
                     }
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
+                    bs[(size_t) b].pad_ready = false;
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
                     if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
@@ -20071,6 +20218,7 @@ int main(int argc, char** argv) {
                     held.resize((size_t) rd_from);
                     const bool held_cvec = sl.cvec;
                     sl = BSlot{};
+                    sl.pad_bias_free = req_bias.empty();
                     sl.ids = std::move(held);
                     sl.checks = std::move(kept);
                     sl.cvec = held_cvec;
@@ -21574,6 +21722,9 @@ int main(int argc, char** argv) {
                         sl = BSlot{};
                         sl.ids.assign(c->ids.begin(), c->ids.end() - 1);
                         sl.cached = true;
+                        sl.co_pending = true;
+                        sl.co_until_window = co_windows + 256;
+                        sl.co_until_time = Clock::now() + std::chrono::seconds(5);
                         sl.cvec = want_cvec;
                         std::printf("BCOK %d %lld\n", c->slot, (long long) sl.ids.size());
                     }
@@ -21616,7 +21767,9 @@ int main(int argc, char** argv) {
                 }();
                 auto run_conc = [&](int64_t q, int64_t r) -> bool {
                     if (!conc1 || piped || !stages.empty() || o.batch <= 0 || !o.no_prefill_borrow || !batch_on() ||
-                        !req_imgs.empty() || kvg.on)
+                        !req_imgs.empty() || kvg.on || (!co_set.empty() && !co_tried && admit_slot >= 0))
+                        // co_run mutates follower slot sessions and may synchronize the device; do it before
+                        // starting a reader alongside batch windows (which may also pad those idle slots).
                         return run(q, r);
                     std::atomic<bool> done{false};
                     bool read_ok = false;
@@ -24322,6 +24475,7 @@ int main(int argc, char** argv) {
                 }
                 const auto tc1 = Clock::now();
                 if (cont) {
+                    bs[(size_t) admit_slot].pad_ready = false;
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
                     if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
@@ -24331,6 +24485,7 @@ int main(int argc, char** argv) {
                     if (ckpt_pool.on())
                         for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                     sl = BSlot{};
+                    sl.pad_bias_free = req_bias.empty();
                     const auto tc2 = Clock::now();   // (the slot's old checkpoints freed)
                     sl.active = true;
                     sl.x = x;
