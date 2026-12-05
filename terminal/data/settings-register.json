@@ -129,6 +129,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_ACROSS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 2444,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1283",
+    "docs/DETAILS.md:1285",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:65"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "serve, one GPU, the arena, no --adapt-async, peer or helper GPUs or --expert-cache-per-layer, every layer's blob the same size and every slot room for it (across_slots_fit, basalt's rule): one ranking over all layers that never takes a layer's last resident (basalt rank_swaps(across)); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_ALL_ON_GPUS",
    "backends": [
     "sycl"
@@ -950,6 +987,185 @@
    "status": "default",
    "owner": "program",
    "note": "[auto] tunable with a built-in default 1 (src/program/generate.cpp:13299)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SATBOOST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 2450,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1286",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:65"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "serve, no --adapt-async: after a round whose ranking had 2x --adapt-swaps swaps or more, the next takes up to 4x (at most 1024 and, in the resident RAM mode, the exchange buffers; never below --adapt-swaps; basalt kSatBoost); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 2438,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1284",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:65",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:154",
+    "docs/bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md:163"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "serve, one GPU, serial windows, the adaptive tier on, no --adapt-async: the routing of the prompt's batched pieces (not the windows' pieces, not a reused prefix) seeds the tier's counts (basalt seed_usage_from_prompt) and one round's swaps are queued before the first window (with STRATA_ADAPT_NOWAIT=1 or STRATA_ADAPT_LAG > 1 a later window may be the first to use them), not for a stopped request; the host-grouping prompt paths hand on the ids they download, the GPU-grouping one reads them back (a sync per layer and chunk); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED_KEEP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16123,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1284"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_ADAPT_SEED: what is left of each earlier count (default 0.3, 0..1; read whole by strict::strtod, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1284"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_ADAPT_SEED: the prompt counts as this many decode tokens of routing (default 64, > 0 and <= 1e6; read whole by strict::strtod, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED_TOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16124,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1284"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_ADAPT_SEED: the experts not in VRAM that are seeded, over all layers together, most prompt entries first (default 32, >= 0; read whole by strict::strtoll, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -12010,7 +12226,7 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:326",
     "docs/AMD_HIP.md:336",
-    "docs/DETAILS.md:1286",
+    "docs/DETAILS.md:1289",
     "docs/DETAILS.md:1765",
     "docs/GDN_CONTRACT.md:66",
     "docs/bench-results/2026-10-09-community-rtx5090-9800x3d-swift-1m/README.md:73"
@@ -50483,7 +50699,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1285",
+    "docs/DETAILS.md:1288",
     "docs/DETAILS.md:1518",
     "docs/DETAILS.md:1770"
    ],
@@ -72726,7 +72942,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1284",
+    "docs/DETAILS.md:1287",
     "docs/DETAILS.md:1767"
    ],
    "first_commit": "4058aa782b",
