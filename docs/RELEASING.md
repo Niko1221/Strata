@@ -17,8 +17,18 @@ old Strata's files).
   harness resources are arm64 Mach-O, so a universal shell binary alone
   would still not run on Intel — staging per-arch resources is the remaining
   work for Intel support, together with the `x86_64-apple-darwin` Rust target.
-- English-only UI. Auto-update is off (`createUpdaterArtifacts: false`, no
-  signing key configured); it needs the same Developer ID as notarization.
+- English-only UI.
+- **Auto-update is configured for the fork**: `plugins.updater` checks this
+  fork's `latest.json` first and upstream Strata's second, verified against
+  the fork's own updater pubkey (in `tauri.conf.json`). The private key
+  lives **outside the repo** at `~/.tauri/strats-updater.key` (no password)
+  — back it up somewhere safe; losing it means no signed update can ever be
+  published for this pubkey. Caveat, honestly: upstream's releases are
+  signed with upstream's key, which this pubkey cannot verify, so in
+  practice updates install from this fork; the upstream endpoint is listed
+  second and simply yields no verified update. Accepting upstream-signed
+  updates would require upstream's pubkey instead — the two cannot both
+  verify under one key.
 
 ## Staging the bundled components (reproducible, verified 2026-12-05)
 
@@ -56,6 +66,22 @@ rsync -a --delete dist/ ../host/dist/      # stage UI where the host serves it
 cd ../desktop && CARGO_PROFILE_RELEASE_STRIP=none npm run build:app
 ```
 
+Version source of truth is `app/desktop/src-tauri/Cargo.toml` (bump it and
+`app/desktop/package.json` together; 0.1.0 was the first fork release).
+
+For a release with updater artifacts signed by the fork key:
+
+```sh
+TAURI_SIGNING_PRIVATE_KEY=$HOME/.tauri/strats-updater.key \
+CARGO_PROFILE_RELEASE_STRIP=none npx tauri build --bundles app,dmg \
+  --config '{"bundle":{"createUpdaterArtifacts":true}}'
+```
+
+This emits `The Strats.app.tar.gz` + `.sig` beside the `.app`. Tauri does
+not write `latest.json` in this setup — generate it for the release
+(binary search path `download/v<version>/The%20Strats.app.tar.gz`, the
+`.sig` file's contents as `signature`, platform key `darwin-aarch64`).
+
 `CARGO_PROFILE_RELEASE_STRIP=none` is required on this toolchain (stripping
 breaks the proc-macro dylibs, E0463).
 
@@ -90,10 +116,12 @@ Checksums: `shasum -a 256 <dmg>` into `SHA256SUMS.txt` beside the DMG
 3. Notarize:
    `xcrun notarytool submit <dmg> --apple-id <id> --team-id <team> --password <app-specific-password> --wait`
    then `xcrun stapler staple <dmg>` and verify with `spctl -a -t open --context context:primary-signature <dmg>`.
-4. Publish: `gh release create v<version> <dmg> SHA256SUMS.txt` on the fork
-   with release notes. Auto-update (`latest.json` + updater signing key)
-   can be enabled in the same pass — it needs its own Tauri updater keypair,
-   separate from the Developer ID.
+4. Publish: `gh release create v<version> <dmg> SHA256SUMS.txt <tar.gz>
+   <tar.gz.sig> latest.json` on the fork with release notes. The updater
+   keypair is separate from the Developer ID and already configured (see
+   "Current state"); notarization (step 3) only removes the Gatekeeper
+   warning for DMG downloads — updater installs are signature-checked by
+   the app itself either way.
 
 ## Verification done for 0.2.23 (2026-12-05)
 

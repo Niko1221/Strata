@@ -7,6 +7,7 @@ import { Field } from '../../ui/Field';
 import { Icon } from '../../ui/Icon';
 import { Segmented } from '../../ui/Segmented';
 import { MachineModeControl } from '../machineguard/MachineModeControl';
+import { CapControl } from '../machineguard/CapControl';
 import { useMachineGuardState } from '../machineguard/useMachineGuardState';
 import { useTelemetry } from '../../core/telemetry';
 import { setMachineGuardSettings } from '../../core/host';
@@ -97,18 +98,7 @@ export function SettingsScreen() {
             </button>
           </div>
           {guard?.powerError ? <p className="fine">{guard.powerError}</p> : null}
-          <Field label={`Process cap · ${fmt(settings.capGb, 1)} GB`} hint="7.9 GB leaves macOS room on a 16 GB Mac. 12.0 GB is the engine plan used by the measured runs.">
-            <input
-              className="range"
-              type="range"
-              min={7.9}
-              max={12}
-              step={0.1}
-              value={settings.capGb}
-              aria-label="Process memory cap"
-              onChange={(event) => updateSettings({ capGb: Number(event.target.value) })}
-            />
-          </Field>
+          <CapControl />
           <Field label={`Thermal guard · ${settings.thermalLimitC} °C`} hint={settings.mode === 'sport' ? 'Off in Sport+: the guard is disregarded in this mode.' : 'Back off first, pause if it stays hot, resume five degrees under. The fanless Air still throttles; the guard just makes it graceful.'}>
             <input
               className="range"

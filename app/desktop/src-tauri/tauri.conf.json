@@ -69,8 +69,9 @@
   },
   "plugins": {
     "updater": {
-      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IEI2QjA5OTk5MDU1MjFGNUUKUldSZUgxSUZtWm13dHNGRU40N2xOUjdZZGpvcGl0NTB2WGxnS3VTc2RlakpSbnBxUkxndHNFY0oK",
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDBGRjJCN0RGN0I3RDM1QTEKUldTaE5YMTczN2Z5RCt2QTE5bmJaTDFjVXc0c01hWGtmQk9BNmRXejZGWGJINW9wUjJ3ais3ZmIK",
       "endpoints": [
+        "https://github.com/Giathinh1234/Strata/releases/latest/download/latest.json",
         "https://github.com/Niko1221/Strata/releases/latest/download/latest.json"
       ],
       "windows": {

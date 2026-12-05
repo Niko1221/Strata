@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useApp } from '../../core/store';
+import { useTelemetry } from '../../core/telemetry';
+import { autoCapGb } from './autoCap';
 import { setMachineGuardSettings, type MachineGuardState } from '../../core/host';
 import { Button } from '../../ui/Button';
 import { Field } from '../../ui/Field';
@@ -23,6 +25,8 @@ export const MODE_PRESETS: Record<MachineMode, { capGb: number; thermalLimitC: n
  */
 export function MachineModeControl({ onGuardState }: { onGuardState?: (state: MachineGuardState) => void }) {
   const { settings, updateSettings, toast } = useApp();
+  const { telemetry } = useTelemetry();
+  const capForMode = (mode: MachineMode) => (settings.capAuto ? autoCapGb(mode, telemetry.memoryTotalGb) : MODE_PRESETS[mode].capGb);
   const [sportOpen, setSportOpen] = useState(false);
   const [sportWait, setSportWait] = useState(5);
   const guardStateRef = useRef(onGuardState);
@@ -52,11 +56,11 @@ export function MachineModeControl({ onGuardState }: { onGuardState?: (state: Ma
       setSportOpen(true);
       return;
     }
-    updateSettings({ mode, ...MODE_PRESETS[mode] });
+    updateSettings({ mode, capGb: capForMode(mode), thermalLimitC: MODE_PRESETS[mode].thermalLimitC });
   };
 
   const confirmSport = () => {
-    updateSettings({ mode: 'sport', capGb: MODE_PRESETS.sport.capGb, thermalLimitC: MODE_PRESETS.sport.thermalLimitC });
+    updateSettings({ mode: 'sport', capGb: capForMode('sport'), thermalLimitC: MODE_PRESETS.sport.thermalLimitC });
     setSportOpen(false);
     toast('Sport+ is on. The thermal guard and swap/power back-down are off.', 'warn');
   };

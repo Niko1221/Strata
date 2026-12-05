@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { hostApi, thermalApi, type HostMonitor } from './api';
-import { nativeState, type HostNativeState } from './host';
+import { nativeState, qwen4Status, type HostNativeState, type Qwen4Status } from './host';
 import { initialTelemetry, nextTelemetry } from './demo';
 import { useApp } from './store';
 import type { Telemetry, ThermalState } from './types';
@@ -32,7 +32,7 @@ function prettifyVariant(id: string): string {
  * this the demo seed identity (Qwen4…) would stick forever via the spread
  * below — that was the "default max speed of qwen 4" bug.
  */
-function liveIdentity(monitor: HostMonitor, native: HostNativeState | null, previous: Telemetry): Pick<Telemetry, 'model' | 'quant' | 'contextMax'> {
+function liveIdentity(monitor: HostMonitor, native: HostNativeState | null, previous: Telemetry, qwen4: Qwen4Status | null): Pick<Telemetry, 'model' | 'quant' | 'contextMax'> {
   const instance = native?.instances?.find((i) => i.status === 'ready' || i.status === 'loading') ?? native?.instances?.[0];
   if (instance) {
     const installed = native?.installed?.models?.find((m) => m.model === instance.model);
@@ -42,6 +42,11 @@ function liveIdentity(monitor: HostMonitor, native: HostNativeState | null, prev
       contextMax: instance.context?.maxTokens ?? installed?.context ?? monitor.context?.maxTokens ?? previous.contextMax,
     };
   }
+  // The custom Qwen4 engine runs outside Control; while its process is
+  // alive it is the model the numbers belong to (when no native one is).
+  if (qwen4?.running) {
+    return { model: 'Qwen4-35B-A3B', quant: 'UD-Q2_K_XL', contextMax: qwen4.running.contextMax ?? previous.contextMax };
+  }
   if (monitor.variantId) {
     return { model: prettifyVariant(monitor.variantId), quant: '', contextMax: monitor.context?.maxTokens ?? previous.contextMax };
   }
@@ -49,9 +54,9 @@ function liveIdentity(monitor: HostMonitor, native: HostNativeState | null, prev
   return { model: previous.model, quant: previous.quant, contextMax: monitor.context?.maxTokens ?? previous.contextMax };
 }
 
-function mapHost(monitor: HostMonitor, previous: Telemetry, native: HostNativeState | null): Telemetry {
+function mapHost(monitor: HostMonitor, previous: Telemetry, native: HostNativeState | null, qwen4: Qwen4Status | null): Telemetry {
   const contextUsed = monitor.context?.usedTokens ?? previous.contextUsed;
-  const identity = liveIdentity(monitor, native, previous);
+  const identity = liveIdentity(monitor, native, previous, qwen4);
   const contextMax = identity.contextMax;
   // While a turn runs, outputTps is live. Between turns the host reports the
   // last answer's average (totals.avgTps), which is the honest "decode" number.
@@ -113,6 +118,7 @@ export function TelemetryProvider({ children }: { children: ReactNode }) {
   const [readingDie, setReadingDie] = useState(false);
   const busy = useRef(false);
   const nativeRef = useRef<HostNativeState | null>(null);
+  const qwen4Ref = useRef<Qwen4Status | null>(null);
   const tickRef = useRef(0);
 
   const refresh = useCallback(async () => {
@@ -123,16 +129,18 @@ export function TelemetryProvider({ children }: { children: ReactNode }) {
       // Native state names the loaded model, but asking Control every 2 s is
       // churn; refresh it on the first tick and then every fifth (~10 s).
       const wantNative = tickRef.current === 1 || tickRef.current % 5 === 0;
-      const [thermalState, monitor, native] = await Promise.all([
+      const [thermalState, monitor, native, qwen4] = await Promise.all([
         thermalApi.state(),
         hostApi.monitor(),
         wantNative ? nativeState() : Promise.resolve(nativeRef.current),
+        wantNative ? qwen4Status() : Promise.resolve(qwen4Ref.current),
       ]);
       if (native) nativeRef.current = native;
+      if (qwen4) qwen4Ref.current = qwen4;
       if (thermalState) setThermal(thermalState);
       if (monitor) {
         setLive(true);
-        setTelemetry((previous) => mapHost(monitor, previous, nativeRef.current));
+        setTelemetry((previous) => mapHost(monitor, previous, nativeRef.current, qwen4Ref.current));
       } else {
         setLive(false);
         setTelemetry((previous) => {

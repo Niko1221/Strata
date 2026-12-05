@@ -47,7 +47,7 @@ export function initialTelemetry(): Telemetry {
     decodeTps: 18.4,
     prefillTps: 241,
     memoryUsedGb: 11.9,
-    memoryTotalGb: 17.18,
+    memoryTotalGb: 16,
     memoryCapGb: 12.0,
     arenaGb: 7.0,
     weightsGb: 2.8,

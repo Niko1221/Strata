@@ -110,6 +110,8 @@ export type MachineMode = 'normal' | 'performance' | 'sport';
 export interface Settings {
   theme: Theme;
   capGb: number;
+  /** Cap follows the mode/RAM rule in features/machineguard/autoCap.ts. */
+  capAuto: boolean;
   thermalLimitC: number;
   mode: MachineMode;
   demoWhenOffline: boolean;
@@ -119,6 +121,7 @@ export interface Settings {
 export const DEFAULT_SETTINGS: Settings = {
   theme: 'system',
   capGb: 7.9,
+  capAuto: false,
   thermalLimitC: 95,
   mode: 'normal',
   demoWhenOffline: true,

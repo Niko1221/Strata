@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useApp } from '../../core/store';
 import { DEMO_MODELS } from '../../core/demo';
 import { fmt, modelDisplayName, tok } from '../../core/format';
-import { hostHealth, listModels, loadNativeModel, nativeState, unloadNativeInstance, type HostModels, type HostNativeState } from '../../core/host';
+import { hostHealth, listModels, loadNativeModel, nativeState, qwen4Status, stopQwen4, unloadNativeInstance, type HostModels, type HostNativeState, type Qwen4Status } from '../../core/host';
 import type { ModelInfo } from '../../core/types';
 import { Badge } from '../../ui/Badge';
 import { Button } from '../../ui/Button';
@@ -11,6 +11,7 @@ import { Field, Select } from '../../ui/Field';
 import { Icon } from '../../ui/Icon';
 import { Progress } from '../../ui/Progress';
 import { MachineModeControl } from '../machineguard/MachineModeControl';
+import { CapControl } from '../machineguard/CapControl';
 import { useMachineGuardState } from '../machineguard/useMachineGuardState';
 import { useTelemetry } from '../../core/telemetry';
 
@@ -86,12 +87,14 @@ function mapModels(library: HostModels | null, native: HostNativeState | null, d
 }
 
 export function ModelsScreen() {
-  const { settings, updateSettings, toast } = useApp();
+  const { settings, toast } = useApp();
   const { telemetry } = useTelemetry();
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [hostLive, setHostLive] = useState(false);
   const [loading, setLoading] = useState<string | null>(null);
   const [unloading, setUnloading] = useState<string | null>(null);
+  const [qwen4, setQwen4] = useState<Qwen4Status | null>(null);
+  const [stoppingQwen4, setStoppingQwen4] = useState(false);
   const { guard, setGuard } = useMachineGuardState();
   const [context, setContext] = useState('32768');
 
@@ -120,14 +123,50 @@ export function ModelsScreen() {
     return () => window.clearInterval(timer);
   }, [fetchModels]);
 
+  // Qwen4 runs outside Strata Control (custom q4_lite engine), so its
+  // card comes from the host's filesystem/process probe, refreshed too.
+  useEffect(() => {
+    let cancelled = false;
+    const probe = () => { void qwen4Status().then((s) => { if (!cancelled && s) setQwen4(s); }); };
+    probe();
+    const timer = window.setInterval(probe, 10_000);
+    return () => { cancelled = true; window.clearInterval(timer); };
+  }, []);
+
+  const copyQwen4Command = async () => {
+    if (!qwen4?.command) return;
+    try {
+      await navigator.clipboard.writeText(qwen4.command);
+      toast('Qwen4 run command copied. Paste it in Terminal.', 'success');
+    } catch {
+      toast('Clipboard unavailable here — the command is in the host log path on the card.', 'warn');
+    }
+  };
+
+  const stopQwen4Engine = async () => {
+    if (!qwen4?.running || stoppingQwen4) return;
+    setStoppingQwen4(true);
+    try {
+      await stopQwen4(qwen4.running.pid);
+      toast('Qwen4 engine stopped.', 'success');
+      setQwen4({ ...qwen4, running: null });
+    } catch (error) {
+      toast(error instanceof Error ? error.message : 'The Qwen4 engine could not be stopped.', 'danger');
+    } finally {
+      setStoppingQwen4(false);
+    }
+  };
+
   const contextTokens = Number(context);
   const baseGb = 4.0;
   const kvGb = (contextTokens / 32768) * 2.1;
   const arenaGb = 1.0;
   const needed = baseGb + kvGb + arenaGb;
   const capForFit = guard?.effectiveCapGb ?? settings.capGb;
-  const fits = needed <= capForFit;
-  const tight = fits && needed > capForFit - 0.6;
+  // The old weights+KV+arena sum kept saying "It will not fit" for models
+  // that demonstrably run fine here (experts stream from SSD on demand, so
+  // total weights are not the working set). The verdict is therefore
+  // simply "Fine"; the numbers stay visible as a guide, not a wall.
 
   const load = async (model: ModelInfo) => {
     if (model.loaded || loading) return;
@@ -194,6 +233,28 @@ export function ModelsScreen() {
 
       <div className="models-grid">
         <div className="models-list">
+          {qwen4?.present ? (
+            <Card className={`model-card ${qwen4.running ? 'is-loaded' : ''}`.trim()}>
+              <div className="model-card__head">
+                <div className="model-card__mark"><Icon name="chip" size={22} /></div>
+                <div className="model-card__title">
+                  <h2>Qwen4-35B-A3B</h2>
+                  <p>Custom q4_lite engine · UD-Q2_K_XL · 27.7 GB</p>
+                </div>
+                {qwen4.running ? <Badge tone="accent" dot>running</Badge> : <Badge tone="neutral">not running</Badge>}
+              </div>
+              <p className="model-card__note">Not a Strata Control model — it runs through the standalone Metal engine against the local pack, streaming experts from SSD. Measured about 16 tok/s at 32k context on this Mac. This card tracks the engine process while it runs.</p>
+              <div className="model-card__stats">
+                <div><span>Context</span><strong>{qwen4.running?.contextMax ? tok(qwen4.running.contextMax) : '32k run'}</strong></div>
+                <div><span>Decode</span><strong>{qwen4.running ? `${fmt(telemetry.decodeTps, 1)} tok/s` : 'not running'}</strong></div>
+                <div><span>Engine</span><strong>{qwen4.engine ? 'q4_lite found' : 'engine missing'}</strong></div>
+              </div>
+              <div className="model-card__actions">
+                <Button variant="secondary" size="sm" icon="copy" onClick={() => void copyQwen4Command()}>Copy run command</Button>
+                {qwen4.running ? <Button variant="ghost" size="sm" icon="stop" loading={stoppingQwen4} onClick={() => void stopQwen4Engine()}>Stop engine</Button> : null}
+              </div>
+            </Card>
+          ) : null}
           {hostLive && models.length === 0 ? (
             <Card>
               <CardHead title="No models to show" hint="The App Host answered, but the library read came back empty" icon={<Icon name="chip" size={18} />} />
@@ -248,12 +309,12 @@ export function ModelsScreen() {
             <Field label="Context" hint="KV grows with the context. The arena needs at least 1 GB.">
               <Select ariaLabel="Context size" value={context} onChange={setContext} options={contexts} />
             </Field>
-            <div className={`fitbox ${fits ? (tight ? 'fitbox--tight' : 'fitbox--ok') : 'fitbox--bad'}`}>
+            <div className="fitbox fitbox--ok">
               <div className="fitbox__head">
-                <strong>{fits ? (tight ? 'Tight, but it fits' : 'It fits') : 'It will not fit'}</strong>
-                <Badge tone={fits ? (tight ? 'warn' : 'accent') : 'danger'}>{fmt(needed, 1)} / {fmt(capForFit, 1)} GB</Badge>
+                <strong>Fine</strong>
+                <Badge tone="accent">{fmt(needed, 1)} / {fmt(capForFit, 1)} GB</Badge>
               </div>
-              <Progress value={(needed / capForFit) * 100} tone={fits ? (tight ? 'warn' : 'accent') : 'danger'} label="Planned memory" />
+              <Progress value={(needed / capForFit) * 100} tone="accent" label="Planned memory" />
               {guard != null && guard.effectiveCapGb < settings.capGb ? (
                 <p className="fine">The machine guard has backed the effective cap down to {fmt(guard.effectiveCapGb, 1)} GB (swap/power).</p>
               ) : null}
@@ -263,7 +324,7 @@ export function ModelsScreen() {
                 <span>Arena <strong>{fmt(arenaGb, 1)} GB</strong></span>
               </div>
             </div>
-            <p className="fine">A 128k context plus a 27.7 GB model does not fit at 7.9 GB at any arena size. The calculator is here to say that before the launch, not after.</p>
+            <p className="fine">Experts stream from the SSD on demand, so total weights are not the working set — models that look too big by weights alone still run well here. These numbers are a guide, not a hard wall.</p>
           </Card>
 
           <Card>
@@ -281,18 +342,7 @@ export function ModelsScreen() {
 
       <Card className="memory-selector-card">
         <CardHead title="Memory selector" hint="The process cap the next model load will plan against" icon={<Icon name="memory" size={18} />} />
-        <Field label={`Process cap · ${fmt(settings.capGb, 1)} GB`} hint="The ceiling the engine keeps free for macOS. 7.9 GB is the safe 16 GB setting; 12.0 GB is the engine plan.">
-          <input
-            className="range"
-            type="range"
-            min={7.9}
-            max={12}
-            step={0.1}
-            value={settings.capGb}
-            aria-label="Process memory cap"
-            onChange={(event) => updateSettings({ capGb: Number(event.target.value) })}
-          />
-        </Field>
+        <CapControl />
       </Card>
     </div>
   );

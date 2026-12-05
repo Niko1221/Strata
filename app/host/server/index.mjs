@@ -79,6 +79,7 @@ import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { createMachineGuard } from './machine-guard.mjs';
+import { qwen4Status, stopQwen4Process } from './qwen4-status.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
 import { installBundledEngine, cleanupAfterInstall } from './bundled-engine.mjs';
 import { systemLocale } from './region.mjs';
@@ -1488,6 +1489,15 @@ async function api(req, res, path, method, url) {
 
   if (path === '/api/setup' && method === 'GET') return json(res, 200, setupState());
   if (path === '/api/setup/link-state' && method === 'GET') return json(res, 200, store.linkStateView());
+  if (path === '/api/qwen4/status' && method === 'GET') {
+    try { return json(res, 200, await qwen4Status()); }
+    catch { return json(res, 200, { present: false, pack: false, shards: [], profile: false, engine: false, running: null, command: '' }); }
+  }
+  if (path === '/api/qwen4/stop' && method === 'POST') {
+    const body = await readBody(req);
+    try { return json(res, 200, await stopQwen4Process(body?.pid)); }
+    catch (err) { return error(res, 400, err.message); }
+  }
   if (path === '/api/machine-guard/state' && method === 'GET') return json(res, 200, machineGuard.snapshot());
   if (path === '/api/machine-guard/settings' && method === 'POST') {
     const body = await readBody(req);
