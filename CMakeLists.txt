@@ -1237,6 +1237,21 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
 
+  # MiMo-V2.6-Flash (mimo2): the fifth engine path (MIMO-PORT-PLAN.md).  W1 is the weights' side only: the GGUF
+  # read in place (the shards through strata_artifact's GgufModel), the tensors classified into the ds4_gguf lanes,
+  # the device/CPU placement planned by the type_on_device semantics, and the MXFP4 rows' BF16 conversion.  No CUDA
+  # yet (the W2 attention graph and the W3 expert path bring the kernels); OFF by default, like the other paths.
+  option(STRATA_BUILD_MIMO2 "Build the MiMo-V2.6-Flash path skeleton (strata_mimo2_impl)" OFF)
+  if(STRATA_BUILD_MIMO2)
+    add_library(strata_mimo2_impl STATIC src/mimo2/mimo2_gguf.cpp)
+    target_include_directories(strata_mimo2_impl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                               ${CMAKE_CURRENT_SOURCE_DIR}/src/mimo2)
+    target_link_libraries(strata_mimo2_impl PUBLIC strata_artifact)
+    # the W1 gate: opens a real model's shards, checks the inventory and the layouts, dequant-samples every type
+    add_executable(mimo2_load_test EXCLUDE_FROM_ALL src/mimo2/mimo2_load_test.cpp)
+    target_link_libraries(mimo2_load_test PRIVATE strata_mimo2_impl)
+  endif()
+
   if(STRATA_ENABLE_HIP)
     enable_testing()
     set(_strata_hip_tests)

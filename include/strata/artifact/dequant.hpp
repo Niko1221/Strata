@@ -294,6 +294,28 @@ inline void dequantize_iq4_xs(const uint8_t* block, float* out) {
         qs += 16;
     }
 }
+// ---- MXFP4: 32 elements from a 17-byte block: one E8M0 scale byte e, then 16 bytes of 4-bit codes (element j
+// takes byte j's low nibble, element j+16 its high). A code's value is kvalues_mxfp4[code] * 2^(e-128) - the E2M1
+// values doubled times half the scale, exactly as ds4_gguf.cuh's header comment spells them and ds4_gguf.cu's
+// e8m0_half/lut_init decode them (the negative codes come from the table, not a sign bit). Source of truth:
+// ggml's block_mxfp4 (ggml-common.h: { uint8_t e; uint8_t qs[16]; }) and dequantize_row_mxfp4.
+static const int8_t kvalues_mxfp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+// 2^(e-128), the device's e8m0_half (exact: a power of two, subnormals included; e < 2 lands below FP32's smallest
+// normal, which ldexp handles and a shift would not).
+inline float e8m0_to_fp32_half(uint8_t e) {
+    return std::ldexp(1.0f, (int)e - 128);
+}
+
+inline void dequantize_mxfp4(const uint8_t* block, float* out) {
+    const float d = e8m0_to_fp32_half(block[0]);
+    const uint8_t* qs = block + 1;
+    for (int j = 0; j < 16; ++j) {
+        out[j] = (float)kvalues_mxfp4[qs[j] & 0x0F] * d;
+        out[j + 16] = (float)kvalues_mxfp4[qs[j] >> 4] * d;
+    }
+}
+
 // ---- element types
 inline void dequantize_f32(const uint8_t* p, float* out, int n) {
     std::memcpy(out, p, (size_t)n * 4);
