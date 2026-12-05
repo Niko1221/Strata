@@ -32,6 +32,11 @@ TUNE_MODES = ("quick", "thorough", "skip")
 SPEED_MODES = ("faster", "full")
 VISION_MODES = ("off", "on", "gpu", "cpu")
 MTP_MODES = ("on", "off", "auto")             # auto: Ling-3.2-Air only (the engine decides at start; the default there); the other models take it as nothing said
+#: The Loop (2 steps) adapter setting: --loop on|off
+LOOP_MODES = ("on", "off")
+#: Qwen4-35B-A3B (strata_control/qwen4_family.py PLE_KINDS; tests/terminal/test_qwen4_launch.py keeps them the same): the PLE n-gram table, Q4 (the default) or Q8_0 (when the RAM holds it)
+PLE_MODES = ("q4", "q8")
+QWEN4_FAMILY = "qwen4-35b-a3b"
 #: strata_control/split_engine.py MODES: the all-cards split engine on NVIDIA and AMD gfx1201 cards (auto = by itself where it is supported, the default)
 SPLIT_MODES = ("auto", "on", "off")
 #: Ling-3.2-Air (strata_control/ling32_family.py THINKING, TIERS; tests/terminal/test_ling32_launch.py keeps them the same)
