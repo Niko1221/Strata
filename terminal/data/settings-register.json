@@ -21279,6 +21279,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_I8TC_RINGW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2308,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: 0 = the dense int8 tensor-core matvec of 17..64 columns of Q8_0 / Q5_K back on the passes of <= 32 columns (default: dense_i8_tc_ringw_kernel, the whole window in one pass, persistent, cp.async ring; 32 / 64-row builds, q4_lite, CUDA sm_86); RT*10+STG forces a variant (12, 13, 22, 23, 42); bitwise either way (dense_i8_tc_wide_parity, 1272 comparisons)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8TC_W4",
    "backends": [
     "cuda-hip"
@@ -39203,6 +39231,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_LOOKUP_REAL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/draft_policy.cpp",
+     "line": 593,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "dec2: 1 = a lookup window width's expected tokens are capped by the running mean its lookups committed (after 4 of them); the per-token survival model alone over-promised 16-row lookups on code edits once the capture cost no longer hid it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MANIFEST",
    "backends": [
     "cuda-hip"
@@ -42778,6 +42834,34 @@
    "retired_in": "0.2.16"
   },
   {
+   "name": "STRATA_MMVF_CG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 683,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "cuda: 0 = bf16 matvecs of 17..64 activation rows back in pieces of 16 (default: the whole groups of 16 rows in one launch; 32 / 64-row q4_opt builds, CUDA; skipped under the STRATA_MMVF_ROWS=1 / STRATA_TSUM=1 opt-ins); bitwise either way (mmvf_cg_wide_parity)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVF_CHECK",
    "backends": [
     "cuda-hip"
@@ -43027,6 +43111,34 @@
    "status": "rollback",
    "owner": "sycl/kernels",
    "note": "[auto] described as on by default (code); rollback wording at docs/INTEL.md:395; name first appears in v0.1.40.1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MMVQ_CG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 3933,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "cuda: 0 = Q8_0 / Q4_0 / Q5_0 matvecs of 17..64 columns back in pieces of 16 (default: the whole groups of 8 columns in one launch; 32 / 64-row builds, CUDA, not HIP, not a STRATA_Q8_PACKED tensor); bitwise either way (mmvq_cg_wide_parity)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53036,6 +53148,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PLAN_GCAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/resident_plan_parity.cpp",
+     "line": 71,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 2667,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "dec2: the resident plan of a window with more than 16 x k expert entries (32 / 64-row builds) splits an expert's entries into groups of at most N (default 4; 0 = one group per expert, as before); every row's result is unchanged (resident_plan_parity; the window-identity gate)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PLE_AUTO_MMAP",
    "backends": [
     "cuda-hip",
@@ -53844,6 +53990,34 @@
    "status": "research",
    "owner": "kernels/cpu",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PRECAPTURE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26459,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "dec2: 1 = the verify graphs of every window size the run's policy can pick (1..--spec, or the lookup size mask) captured before the decode instead of on first use inside it; the output is unchanged per window, the load takes ~75-105 ms more (3090, 64-row build, 9 sizes)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64483,6 +64657,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SHEXP_PIECES16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/shared_expert.cu",
+     "line": 235,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "cuda: 1 = the shared expert of a 17+ row window in pieces of 16 (the contract's reference) instead of one pass (32 / 64-row builds; a STRATA_WITH_LOOP adapter pass keeps the pieces too); bitwise either way",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SH_FORK_LATE",
    "backends": [
     "cuda-hip",
@@ -73688,6 +73890,62 @@
    "status": "default",
    "owner": "program",
    "note": "Windows WDDM discrete GPUs: enforces tiered free-VRAM safety floor (1280/960/640/448 MiB) after all late allocations so driver 595+/621.01 never pages VRAM to host RAM (#6128/#5915). Set =0 to disable.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WIDE_BACKOFF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/draft_policy.cpp",
+     "line": 587,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "spec",
+   "note": "dec2: 0 = no back-off from wide lookup windows (default on in 32 / 64-row builds: two wide windows that commit fewer than 16 x cost(t) / cost(16) tokens hold lookups at 16 rows for 32 rounds, doubling up to 512)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_WINDOW_HASH_ROWS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26320,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "program",
+   "note": "dec2: 1 = --window-hashes also writes one hash per verified row ('rows' lines): the window-identity gate of the exact wide windows (a row's bits do not depend on the width of the window it was verified in)",
    "retire_after": "",
    "retired_in": ""
   },
