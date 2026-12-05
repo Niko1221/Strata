@@ -59299,6 +59299,44 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q8_WAVE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 3780,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/q8_wave_parity.cpp",
+     "line": 77
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "4f119fc427",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "4f119fc427",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "The dense Q8_0 matrix-vector kernel (native_q8_0_mmvq) for 1 to 4 columns, with 512, 2048, 2560, 4096 or 6144 inputs and at most 65536 outputs, as one wave32 per output row instead of the default block (native_q8_0_wave_mmvq). The same Q8_0 weights, the same q8_1 activations and the same sums, so each output is bitwise the default kernel's (q8_wave_parity). With 4096 inputs and 2 or more columns a wave takes two rows. Other shapes keep the default kernel. 1 turns it on, unset or anything else is the default. Measured on gfx1201 (RX 9070 XT) with Qwen4-35B-A3B only.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QFUSE",
    "backends": [
     "cuda-hip",
