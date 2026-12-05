@@ -226,8 +226,19 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #endif
 #if STRATA_VERIFY_MAX_T > 16
     // dec2 (exact wide windows, a 32 / 64-row build): 17+ rows in pieces of 16 - the reference of the contract (every
-    // buffer is per row; the scratch nw.q8_1 / q8_1_il is reused in stream order)
-    if (n_tok > 16 && n_tok <= kVerifyMaxT) {
+    // buffer is per row; the scratch nw.q8_1 / q8_1_il is reused in stream order).
+    // cuda (wide64): by default the rows in ONE pass instead - every step below is the pieces' bit for bit at 17..64
+    // rows: the q8_1 quantizers and SwiGLU are per row; gate / up / down take native_mmvq (the il and pair forms take
+    // <= 8 columns, so a piece of 16 never took them either), whose 17..64-column calls are every column's
+    // 16-column bits (the INT8 TC wide path, or the small_mmvq groups of 8: mmvq_cg_wide_parity); the gate gemv cuts
+    // its own pieces.  STRATA_SHEXP_PIECES16=1 keeps the pieces; so does a STRATA_WITH_LOOP build's adapter pass.
+    static const bool pieces16 = [] { const char* v = std::getenv("STRATA_SHEXP_PIECES16"); return v != nullptr && v[0] == '1'; }();
+#ifdef STRATA_WITH_LOOP
+    const bool keep_pieces = pieces16 || loop_pass >= 0;
+#else
+    const bool keep_pieces = pieces16;
+#endif
+    if (n_tok > 16 && n_tok <= kVerifyMaxT && keep_pieces) {
         for (int t0 = 0; t0 < n_tok; t0 += 16) {
             const int nt = n_tok - t0 < 16 ? n_tok - t0 : 16;
             const size_t e = (size_t) t0 * (size_t) n_embd, f = (size_t) t0 * (size_t) n_ff;
