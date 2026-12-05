@@ -4901,6 +4901,7 @@ void fused_gr_v3_print_resources() {
 // Avoids 2x-4x repeated reads of w_down & w_up at T=16..32 by running 1 norm+quant pass, 1 dense_i8_tc_mmvq(Q8_0)
 // pass for w_down, 1 dense_i8_tc_mmvq(Q8_0) pass for w_up, and 1 fused mix+Q8_1 pass! (STRATA_HC_WIDE=0 disables.)
 namespace {
+#if !defined(__HIPCC__)
 struct WideGrQ81Block {
     __half2 ds;
     int8_t qs[32];
@@ -5160,6 +5161,7 @@ __global__ void __launch_bounds__(256) gr_wide_norm_q8_kernel(
 __global__ void __launch_bounds__(256) gr_wide_inject_kernel(
     const float* __restrict__ xn_base, const uint8_t* __restrict__ q8_inj, const uint16_t* __restrict__ bf_inj,
     float* __restrict__ out_base, int n_tok) {
+    (void) n_tok;
     // grid = dim3(HC, n_tok), block = 256 (8 warps)
     const int row = (int) blockIdx.x;
     const int t = (int) blockIdx.y;
@@ -5266,6 +5268,8 @@ __global__ void __launch_bounds__(256) gr_wide_mix_q8_kernel(
         if (lane == 0) dst.ds = q8_1_ds(d, sum);
     }
 }
+
+#endif  // !defined(__HIPCC__)
 
 static bool fused_gr_q8_wide(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                              unsigned long long* stamp_buf, int stamp_i0, bool* out_q8) {
@@ -5794,7 +5798,12 @@ int fused_gr_variant() {
 }
 
 void fused_gr_check() {
-    { int _d = 0; if (cudaGetDevice(&_d) == cudaSuccess) wide_gr_ensure_scratch(_d); }
+#if !defined(__HIPCC__)
+    if (kFusedGrWideT > kFusedGrMaxT && dense_i8_tc_supported() && dense_i8_tc_type_ok(8)) {
+        int _d = 0;
+        if (cudaGetDevice(&_d) == cudaSuccess) wide_gr_ensure_scratch(_d);
+    }
+#endif
     int dev = 0;
     cudaGetDevice(&dev);
     (void) gr_v3_default_on(dev);   // decided here, before any graph capture asks

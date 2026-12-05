@@ -229,7 +229,7 @@ void graph(const std::filesystem::path& dir, Shape s) {
         const int col = (i * 31) % s.hidden;
         const size_t at = i * rowbytes + (col / 32) * 34;
         head[at + 1] = 0x38;
-        head[at + 2 + col % 32] = 1 + i % 7;
+        head[at + 2 + col % 32] = (uint8_t) (1 + i % 7);
     }
     Device<uint8_t> weights(head);
     Dflash2Drafter d;

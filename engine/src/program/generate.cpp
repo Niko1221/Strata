@@ -23509,8 +23509,12 @@ int main(int argc, char** argv) {
                 return true;
             };
             static const bool solo_df2_defer = [] {
+#if defined(STRATA_GPU_METAL)
+                return false;
+#else
                 const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
                 return !(e != nullptr && e[0] == '0');
+#endif
             }();
             int64_t solo_dfr_cnt = 0;
             df2.clear_deferred();
