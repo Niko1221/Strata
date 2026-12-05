@@ -62,13 +62,14 @@ class OfferedBuilds(unittest.TestCase):
             self.assertEqual(F.default_build_for(backend), "Compact", backend)
 
     def test_the_tiers_appear_by_themselves_once_the_package_or_the_installed_engine_holds_the_program(self):
-        UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)          # (the GSQ-RCO builds never show on Intel Arc)
-        with mock.patch.dict(F.PACKAGE_PROGRAMS, {"sycl": (F.GGUF_PROGRAM, F.STRATA_PROGRAM)}):          # a SYCL strata-q4-lite ships: the table says so
-            self.assertEqual(F.offered_builds("sycl"), tuple(F.BUILDS) + UD)
-            self.assertEqual(F.default_build_for("sycl"), "Compact")
-        with mock.patch.object(F, "engine_has_program", return_value=True):                              # or the installed engine holds it
-            self.assertEqual(F.offered_builds("sycl"), tuple(F.BUILDS) + UD)
-        with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):          # an old engine without it on cuda keeps the tiers listed (the page says it needs a newer engine)
+        UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)          # (the GSQ-RCO builds never show on Intel Arc until enabled)
+        with mock.patch.dict(F.PACKAGE_PROGRAMS, {"sycl": (F.GGUF_PROGRAM, F.STRATA_PROGRAM)}):          # a SYCL strata-q4-lite ships: the table says so; on Intel the UD builds stay first and recommended
+            self.assertEqual(F.offered_builds("sycl"), UD + tuple(F.BUILDS))
+            self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")
+        with mock.patch.object(F, "engine_has_program", return_value=True), mock.patch.object(F, "installed_engine_version", lambda components=None: None):   # an installed engine that holds it: on cuda / hip as before; on Intel only with the capability flag, on Windows (test_qwen4_intel_tiers)
+            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
+            self.assertEqual(F.offered_builds("sycl"), UD)
+        with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):  # an old engine without it on cuda keeps the tiers listed (the page says it needs a newer engine)
             self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
 
     def test_the_table_is_what_the_packaging_scripts_build(self):

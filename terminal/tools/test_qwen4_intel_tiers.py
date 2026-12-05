@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from strata_control import qwen4_family as F, qwen4_fit  # noqa: E402
 
 TIERS = tuple(F.BUILDS)
-GGUFS = tuple(F.GGUF_BUILDS)
+GGUFS = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)
 FLAG = F.ENGINE_CAPABILITY_FLAGS["sycl_tiers"]
 
 
