@@ -12,6 +12,7 @@ from pathlib import Path
 
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, Service, Vision
+from serve.vision_cache import PictureCache
 from serve.test_vision_elastic import ElasticVision
 from serve.test_vram import VramEngine
 
@@ -63,7 +64,7 @@ class ToolImage(unittest.TestCase):
 
     def test_encode_without_a_running_reader_is_a_clear_value_error(self):
         v = Vision.__new__(Vision)
-        v.dir, v.cache, v.proc = Path(tempfile.mkdtemp()), {}, None
+        v.dir, v.cache, v.proc = Path(tempfile.mkdtemp()), PictureCache(), None
         import threading
         v.lock = threading.Lock()
         with mock.patch.object(Vision, "normalize", return_value=b"png"), self.assertRaises(ValueError) as cm:

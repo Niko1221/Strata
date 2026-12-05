@@ -22,6 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate, literal_tags, mark_think_literals, unmark_think_literals  # noqa: E402
+from serve.vision_cache import PictureCache  # noqa: E402
 from serve.server import (ANSWER_RESERVE_MIN, CTX_SLACK, ByteTokenizer, EngineDied, EngineNonFinite, GpuBusy, MockEngine,  # noqa: E402
                           PP_DONE_TAIL, Service,
                           StrataEngine, Vision, api_key_of, engine_args, key_matches, layer_split_value, prompt_progress,
@@ -36,20 +37,29 @@ ANSWER = "xy" * 1000                             # longer than the old 1024 fall
 
 
 class VisionDecode(unittest.TestCase):
+    class Reader(io.StringIO):
+        """The reader's stdin: the record an ENC line names is there when the reader answers OK."""
+        def __init__(self, root):
+            super().__init__()
+            self.root = root
+
+        def write(self, line):
+            (self.root / line.split()[2]).write_bytes(b'fake encoder output')
+            return super().write(line)
+
     def test_native_decoder_failure_uses_existing_normalization_once(self):
         for reply, expected_calls in (("ERR cannot read the image crop\nOK 450\n", 2),
                                       ("ERR the vision encoder failed\n", 1)):
             with self.subTest(reply=reply), tempfile.TemporaryDirectory() as temp:
                 vision = Vision.__new__(Vision)
-                vision.dir, vision.lock, vision.cache = Path(temp), threading.RLock(), {}
+                vision.dir, vision.lock, vision.cache = Path(temp), threading.RLock(), PictureCache()
                 vision.cache_batches = 0
-                vision.proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO(reply))
+                vision.proc = SimpleNamespace(stdin=self.Reader(Path(temp)), stdout=io.StringIO(reply))
                 with mock.patch.object(Vision, 'load', return_value=b'original'), \
                         mock.patch.object(Vision, 'normalize', side_effect=lambda data, force=False:
                                      b'converted' if force else data) as normalize:
                     if expected_calls == 2:
                         encoded, tokens = vision.encode('crop')
-                        encoded.write_bytes(b'fake encoder output')
                         self.assertEqual(tokens, 450)
                         self.assertEqual(vision.encode('crop')[1], 450)
                         self.assertEqual(vision.proc.stdin.getvalue().count('ENC '), 2)
@@ -63,7 +73,7 @@ class VisionDecode(unittest.TestCase):
     def test_failed_conversion_removes_temporary_image(self):
         with tempfile.TemporaryDirectory() as temp:
             vision = Vision.__new__(Vision)
-            vision.dir, vision.lock, vision.cache = Path(temp), threading.RLock(), {}
+            vision.dir, vision.lock, vision.cache = Path(temp), threading.RLock(), PictureCache()
             vision.cache_batches = 0
             vision.proc = SimpleNamespace(stdin=io.StringIO(), stdout=io.StringIO('ERR cannot read the image crop\n'))
             with mock.patch.object(Vision, 'load', return_value=b'original'), \
@@ -617,13 +627,14 @@ class VisionTempFiles(unittest.TestCase):
 
             def write(self, s):
                 self.lines.append(s)
+                (v.dir / s.split()[2]).write_bytes(b"sve")
 
             def flush(self):
                 pass
 
         pipe = Pipe()
         v = Vision.__new__(Vision)
-        v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
+        v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), PictureCache()
         v.cache_batches = 0
         v.proc = mock.Mock(stdin=pipe, stdout=mock.Mock(readline=lambda: "OK 7 1 1 1\n"))
         try:
@@ -1684,7 +1695,7 @@ class ClientShapes(unittest.TestCase):
                 raise BrokenPipeError("the encoder is gone")
 
         v = Vision.__new__(Vision)
-        v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
+        v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), PictureCache()
         v.proc = mock.Mock(stdin=Gone())
         with mock.patch.object(Vision, "load", return_value=b""), mock.patch.object(Vision, "normalize",
                                                                                    return_value=b"png"):
@@ -6998,7 +7009,7 @@ class VisionCacheEviction(unittest.TestCase):
     def make(self, d):
         import serve.server as server
         v = server.Vision.__new__(server.Vision)
-        v.dir, v.cache, v.lock = d, {}, threading.RLock()
+        v.dir, v.cache, v.lock = d, PictureCache(), threading.RLock()
         v.cache_batches = 0
         v.load = lambda src: src
 
@@ -7029,7 +7040,7 @@ class VisionCacheEviction(unittest.TestCase):
             self.assertTrue(all(p.exists() for p, _ in done))
             # the next request's image shrinks the cache back to 64, oldest first
             p, _ = v.encode(b"another one")
-            self.assertEqual(len(v.cache), 64)
+            self.assertEqual(len(v.cache.entries), 64)
             self.assertTrue(p.exists())
             self.assertEqual(len(list(d.glob("*.sve"))), 64)
 
@@ -7040,7 +7051,7 @@ class VisionCacheEviction(unittest.TestCase):
             first, _ = v.encode(b"first")
             for i in range(64):
                 v.encode(f"image {i}".encode())
-            self.assertEqual(len(v.cache), 64)
+            self.assertEqual(len(v.cache.entries), 64)
             self.assertFalse(first.exists())
 
 
@@ -7150,7 +7161,7 @@ class VisionShutdown(unittest.TestCase):
             d.mkdir()
             (d / "k.sve").write_bytes(b"x")
             v = server.Vision.__new__(server.Vision)
-            v.dir = d
+            v.dir, v.cache = d, PictureCache()
 
             class Proc:
                 stdin = io.StringIO()
@@ -7322,7 +7333,7 @@ class UntimedReads(unittest.TestCase):
         import serve.server as server
         silent = self.Silent()
         v = server.Vision.__new__(server.Vision)
-        v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), {}
+        v.dir, v.lock, v.cache = Path(tempfile.mkdtemp(prefix="strata-vision-test-")), threading.Lock(), PictureCache()
         v.stopped = False
         v.proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: 1 if silent.killed else None)
         try:
@@ -7546,6 +7557,7 @@ class PrepareCancelled(unittest.TestCase):
         from serve.server import ClientGone, Vision
         cancel, seen = threading.Event(), []
         v = Vision.__new__(Vision)
+        v.cache = PictureCache()
 
         def encode(src, keep=()):
             seen.append(src)

@@ -132,6 +132,7 @@
 #include "strata/program/batch_read.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
+#include "strata/program/picture_records.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/stage_reserve.hpp"
 #include "strata/program/split_walk.hpp"
@@ -16954,7 +16955,7 @@ int main(int argc, char** argv) {
             }
         }
         g_gpu_pause_idle.idle(gpu_pause_now());   // AMD on Linux: the gap before the first request starts here (the start-up's own pauses are not a "between")
-        std::printf("READY %lld stop hold holdb\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold)
+        std::printf("READY %lld stop hold holdb svem\n", (long long) o.max_context);   // "stop": this engine honours STOP; "hold": GEN hold=N:ID; "holdb": the --batch slots end at the hold too (BDONE hold); "svem": GENI takes a picture manifest
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
@@ -17089,13 +17090,16 @@ int main(int argc, char** argv) {
             return 1;
         };
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
-        // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
+        // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order,
+        // or a manifest that names them (SVEM, strata/program/picture_records.hpp);
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
         // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
+        std::vector<strata::program::PictureRecord> pic_files;   // SVEM: the request's pictures, read once its read start is known
+        std::vector<int64_t> pic_cells;                          // ... and the cell each one starts at
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
         // until that much VRAM is free for other programs (a game, a CAD session), or grows it back towards its full
         // size when more than that is free.  Never on its own: only this command (the server's POST /v1/vram) moves
@@ -19618,6 +19622,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             req_imgs.clear();
+            pic_files.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
             if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
@@ -19645,9 +19650,15 @@ int main(int argc, char** argv) {
                     struct Img { int64_t n, nx, ny; size_t off; };
                     std::vector<Img> imgs;
                     img_rows.clear();
+                    pic_cells.clear();
                     std::FILE* f = std::fopen(emb_path.c_str(), "rb");
                     if (!f) ve = "cannot open " + emb_path;
-                    while (f && ve.empty()) {
+                    const bool manifest = f && strata::program::read_picture_manifest(f, pic_files, ve);
+                    // the server's keys stand for the pictures' rows (the conversation cache's match), which are not read here
+                    if (manifest && ve.empty() && req_img_keys.size() != pic_files.size())
+                        ve = "a picture manifest needs img_keys= for each of its pictures";
+                    for (const strata::program::PictureRecord& r : pic_files) imgs.push_back({r.n, r.nx, r.ny, 0});
+                    while (f && !manifest && ve.empty()) {
                         int32_t hdr[5];
                         const size_t got = std::fread(hdr, sizeof(int32_t), 5, f);
                         if (got == 0) break;
@@ -19685,8 +19696,9 @@ int main(int argc, char** argv) {
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j) {
                             const int64_t y = j / im.nx, x = j % im.nx;
                             put(i + j, p, p + y, p + x);
-                            row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                            if (!manifest) row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
                         }
+                        if (manifest) pic_cells.push_back(i);
                         i += im.n;
                         p += std::max(im.nx, im.ny);
                     }
@@ -20865,6 +20877,28 @@ int main(int argc, char** argv) {
             }
 #endif
             const int64_t read_from = reread_to > 0 ? 0 : resume;
+            if (!pic_files.empty()) {
+                // SVEM: the rows of the pictures this request reads; the ones inside the reused prefix stay on disk
+                size_t floats = 0, off = 0;
+                for (size_t k = 0; k < pic_files.size(); ++k)
+                    if (pic_cells[k] + pic_files[k].n > read_from) floats += (size_t) pic_files[k].n * (size_t) g.n_embd;
+                img_rows.resize(floats);
+                std::string re;
+                for (size_t k = 0; k < pic_files.size() && re.empty(); ++k) {
+                    if (pic_cells[k] + pic_files[k].n <= read_from) continue;
+                    if (!strata::program::read_picture_rows(pic_files[k], g.n_embd, img_rows.data() + off, re)) break;
+                    for (int64_t j = 0; j < pic_files[k].n; ++j)
+                        row_ptr[(size_t) (pic_cells[k] + j)] = img_rows.data() + off + (size_t) j * (size_t) g.n_embd;
+                    off += (size_t) pic_files[k].n * (size_t) g.n_embd;
+                }
+                tr("pictures read", (long long) off);
+                pic_files.clear();
+                if (!re.empty()) {   // (the session is not live until a request ends: nothing continues from it)
+                    std::printf("ERR %s\n", re.c_str());
+                    std::fflush(stdout);
+                    continue;
+                }
+            }
             // STRATA_MTP_ROOM_MIN: opened here, once the reused prefix is known - the threshold counts the tokens this
             // request reads (an agent turn on a long conversation reads a few hundred and gains nothing from the room).
             // Before `lend()` below, so a relayout re-carves with the room (its slots are the drafter's own bytes).
