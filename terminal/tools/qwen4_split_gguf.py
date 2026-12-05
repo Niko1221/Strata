@@ -36,43 +36,12 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
+from qwen4_fused import fused_parts  # noqa: E402
 
 
 def merged_splits(meta: dict) -> dict:
     """source name -> [(target name, first row, end row)], the output-dimension ranges llama.cpp fuses."""
-    p = "qwen4exp."
-    block_count = int(meta[p + "block_count"])
-    n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
-    trunk = block_count - n_mtp
-    n_embd = int(meta[p + "embedding_length"])
-    state = int(meta[p + "ssm.state_size"])
-    group = int(meta[p + "ssm.group_count"])
-    inner = int(meta[p + "ssm.inner_size"])
-    hc = int(meta[p + "hyper_connection.count"])
-    lr = int(meta[p + "hyper_connection.low_rank"])
-    qkv_w = 2 * state * group + inner
-    gate_w = inner
-    beta_w = inner // state
-    out = {}
-    for l in range(trunk):
-        b = "blk.%d." % l
-        out[b + "attn_qkv_gate.weight"] = [
-            (b + "attn_qkv.weight", 0, qkv_w),
-            (b + "attn_gate.weight", qkv_w, qkv_w + gate_w),
-        ]
-        out[b + "ssm_beta_alpha.weight"] = [
-            (b + "ssm_beta.weight", 0, beta_w),
-            (b + "ssm_alpha.weight", beta_w, 2 * beta_w),
-        ]
-        out[b + "hc_attn_down_inject.weight"] = [
-            (b + "hc_attn_down.weight", 0, lr),
-            (b + "hc_attn_inject.weight", lr, lr + hc),
-        ]
-        out[b + "hc_ffn_down_inject.weight"] = [
-            (b + "hc_ffn_down.weight", 0, lr),
-            (b + "hc_ffn_inject.weight", lr, lr + hc),
-        ]
-    return out
+    return fused_parts(meta)
 
 
 def main() -> int:
