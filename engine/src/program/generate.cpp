@@ -26479,6 +26479,31 @@ int main(int argc, char** argv) {
             return mtp.draft_long(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p,
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
+        // dec2 (STRATA_PRECAPTURE=1, opt-in): the verify graphs of every size this run's policy can pick (1..--spec, or the
+        // lookup size mask), captured here, before the decode - each size is otherwise captured on its first use inside the
+        // timed decode (rename, 1024 tokens: 5 sizes, ~60 ms).  The same graphs (prepare = the capture run() does), nothing
+        // executed; a size that finds no VRAM is left to the runtime rule.  The time is printed (load, not decode).
+        {
+            static const bool precap = [] { const char* v = std::getenv("STRATA_PRECAPTURE"); return v != nullptr && v[0] == '1'; }();
+            if (precap && o.spec >= 2) {
+                const Clock::time_point pc0 = Clock::now();
+                const strata::spec::SizeMask pm = lookup_size_mask(o);
+                const bool any = o.lookup_max_t > 0;
+                std::string plist, perr;
+                for (int t = 1; t <= std::min<int>(o.spec, (int) strata::kernels::kVerifyLongT); ++t) {
+                    if (any && !pm.test(t)) continue;
+                    bool no_vram = false;
+                    if (!ver.prepare(t, no_vram, perr)) {
+                        if (no_vram) continue;
+                        std::fprintf(stderr, "strata generate: %s\n", perr.c_str());
+                        return 1;
+                    }
+                    plist += (plist.empty() ? "" : ",") + std::to_string(t);
+                }
+                std::fprintf(stderr, "strata generate: verify windows %s captured before the decode in %.0f ms (STRATA_PRECAPTURE)\n",
+                             plist.c_str(), std::chrono::duration<double, std::milli>(Clock::now() - pc0).count());
+            }
+        }
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
