@@ -9,6 +9,7 @@ line in --record FILE and replays the token ids of --script FILE (a JSON list of
 
 The stdout lines are the engine's: INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite ..., READY <ctx> stop, [RESUME n], PP, T, STAT, DONE (11 fields), ERR (the engine stays up).
 Environment: Q4S_MOCK_END_IDS ("248046,248044"), Q4S_MOCK_STAT, and for the flags serve does not pass the real engine: Q4S_MOCK_SCRIPT, Q4S_MOCK_RECORD, Q4S_MOCK_DELAY, Q4S_MOCK_ERR_ID.
+Q4S_MOCK_FORWARD_ONCE simulates one failed forward and an engine exit; --record is required to remember it across restarts.
 """
 from __future__ import annotations
 
@@ -131,6 +132,13 @@ def main(argv=None) -> int:
         if record:
             record.write(line)
             record.flush()
+        if os.environ.get("Q4S_MOCK_FORWARD_ONCE") and "--record" in opts:
+            marker = opts["--record"] + ".forward-failed"
+            if not os.path.exists(marker):
+                with open(marker, "w", encoding="utf-8") as f:
+                    f.write("failed")
+                say("ERR forward: logits D2H: an illegal memory access was encountered")
+                return 1
         parts = line.split()
         try:
             max_new = int(parts[1])
