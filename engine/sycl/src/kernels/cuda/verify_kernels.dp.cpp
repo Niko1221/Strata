@@ -1770,13 +1770,13 @@ runtimes. You may need to adjust the code.
         dpct::experimental::permute_sub_group_by_xor(
             0xffffffffu, sycl::ext::oneapi::this_work_item::get_sub_group(), s,
             o);
-    if ((item_ct1.get_local_id(2) & 31) == 0) parts[vt >> 5] = s;
-    /*
-    DPCT1078: Consider replacing memory_order::acq_rel with
-    memory_order::seq_cst for correctness if strong memory order restrictions
-    are needed.
-    */
-    sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+    // Work-item 0 writes this work-group's parts, then fences and counts, as in argmax_rows: its release before the
+    // count covers its own writes, so parts written by the other sub-groups would not be guaranteed to reach the last
+    // work-group. The sub-groups' sums go to work-item 0 through local memory.
+    constexpr int kSubs = 1024 / kTopBlocks / 32;   // sub-groups per work-group
+    auto &sub = *sycl::ext::oneapi::group_local_memory_for_overwrite<float[kSubs]>(
+        sycl::ext::oneapi::this_work_item::get_work_group<3>());
+    if ((item_ct1.get_local_id(2) & 31) == 0) sub[item_ct1.get_local_id(2) >> 5] = s;
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
     sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
@@ -1785,10 +1785,13 @@ runtimes. You may need to adjust the code.
     item_ct1.barrier();
     auto &last = *sycl::ext::oneapi::group_local_memory_for_overwrite<bool>(
         sycl::ext::oneapi::this_work_item::get_work_group<3>());
-    if (item_ct1.get_local_id(2) == 0) last =
-        dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(
-            &rows[row].counter, 1u) ==
-        (unsigned)(item_ct1.get_group_range(2) - 1);
+    if (item_ct1.get_local_id(2) == 0) {
+        const int first = (int) item_ct1.get_group(2) * kSubs;   // vt >> 5 of this work-group's work-item 0
+        for (int w = 0; w < kSubs; ++w) parts[first + w] = sub[w];
+        sycl::atomic_fence(sycl::memory_order::acq_rel, sycl::memory_scope::device);
+        last = dpct::atomic_fetch_add<sycl::access::address_space::generic_space>(&rows[row].counter, 1u) ==
+               (unsigned)(item_ct1.get_group_range(2) - 1);
+    }
     /*
     DPCT1065: Consider replacing sycl::nd_item::barrier() with
     sycl::nd_item::barrier(sycl::access::fence_space::local_space) for better
