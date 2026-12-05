@@ -4619,6 +4619,7 @@ bool is_eos(int t) { return t == 248044 || t == 248046; }
 
 // ------------------------------------------------------------------------------------------------ pictures
 constexpr int32_t kImagePad = 248056;   // <|image_pad|>
+constexpr int32_t kVideoPad = 248057;   // <|video_pad|>
 
 uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
     const uint8_t* b = (const uint8_t*) p;
@@ -4673,21 +4674,22 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
     int64_t p = 0, i = 0;
     size_t k = 0;
     while (i < n) {
-        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
+        const int32_t pad_id = ids[(size_t) i];
+        if (pad_id != kImagePad && pad_id != kVideoPad) { put(i, p, p, p); ++p; ++i; continue; }
         if (k >= imgs.size()) return "the prompt has more images than the embeddings file";
         const Img& im = imgs[k++];
         uint64_t h;
-        {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
-            const int64_t grid[3] = {im.n, im.nx, im.ny};
+        {   // what the conversation cache compares: a picture/video pair is its grid, pad kind and key (or embeddings)
+            const int64_t grid[4] = {im.n, im.nx, im.ny, (int64_t) pad_id};
             h = fnv1a(grid, sizeof grid);
             if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
             else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
         }
         r.imgs.push_back({i, im.n, h});
         for (int64_t j = 0; j < im.n; ++j)
-            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
+            if (i + j >= n || ids[(size_t) (i + j)] != pad_id)
                 return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
-                       " rows but fewer <|image_pad|> tokens";
+                       (pad_id == kVideoPad ? " rows but fewer <|video_pad|> tokens" : " rows but fewer <|image_pad|> tokens");
         for (int64_t j = 0; j < im.n; ++j) {
             const int64_t y = j / im.nx, x = j % im.nx;
             put(i + j, p, p + y, p + x);
@@ -4697,7 +4699,7 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
         p += std::max(im.nx, im.ny);
     }
     if (k != imgs.size()) return "the embeddings file has more images than the prompt";
-    if (n > 0 && ids[(size_t) (n - 1)] == kImagePad) return "the prompt cannot end in an image";
+    if (n > 0 && (ids[(size_t) (n - 1)] == kImagePad || ids[(size_t) (n - 1)] == kVideoPad)) return "the prompt cannot end in an image";
     r.delta = (int32_t) (p - n);
     return "";
 }

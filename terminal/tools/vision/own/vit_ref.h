@@ -28,9 +28,13 @@ public:
     // threads <= 0: all hardware threads.
     bool encode(const PreparedImage& img, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
 
+    // Native video temporal pair: jointly encodes (img0, img1) through the 2-tap temporal Conv3D patch embedding.
+    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
+
     const VitGeometry& geometry() const { return g_; }
 
 private:
+    bool encode_impl(const PreparedImage& img, const PreparedImage* img1, int threads, std::vector<float>& rows, int& nx, int& ny, std::string& err) const;
     struct Layer {
         std::vector<float> ln1_w, ln1_b, ln2_w, ln2_b, qkv_w, qkv_b, o_w, o_b, up_w, up_b, down_w, down_b;
     };
@@ -39,6 +43,7 @@ private:
     // and CUDA backends do; it shows how much of a difference to mtmd is that rounding and how much is the maths.  0: no rounding (the reference).
     int act_round_ = 0;               // 0 none, 1 BF16, 2 F16
     std::vector<float> patch_w_;      // [width][3 * patch * patch], the taps summed
+    std::vector<float> patch_w0_, patch_w1_;  // separate temporal taps for native video pairs (when patch_taps == 2)
     std::vector<float> patch_b_, pos_, post_w_, post_b_, mm0_w_, mm0_b_, mm2_w_, mm2_b_;
     std::vector<Layer> layers_;
 };

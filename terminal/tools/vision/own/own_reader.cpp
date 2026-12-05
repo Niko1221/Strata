@@ -32,6 +32,20 @@ bool parse_enc(const std::string& line, std::string& img, std::string& out) {
     return !img.empty() && !out.empty();
 }
 
+// "ENCV <frame0> <frame1> <out>": two temporal frames jointly encoded through the 2-tap Conv3D patch embedding
+bool parse_encv(const std::string& line, std::string& img0, std::string& img1, std::string& out) {
+    if (line.rfind("ENCV ", 0) != 0) return false;
+    const std::string rest = line.substr(5);
+    const size_t sp1 = rest.find(' ');
+    if (sp1 == std::string::npos || sp1 == 0) return false;
+    const size_t sp2 = rest.find(' ', sp1 + 1);
+    if (sp2 == std::string::npos || sp2 == sp1 + 1) return false;
+    img0 = rest.substr(0, sp1);
+    img1 = rest.substr(sp1 + 1, sp2 - sp1 - 1);
+    out = rest.substr(sp2 + 1);
+    return !img0.empty() && !img1.empty() && !out.empty();
+}
+
 }  // namespace
 
 bool own_reader_inject_failure(const char* point) {
@@ -99,6 +113,17 @@ int own_reader_run(const OwnReaderOptions& o) {
         if (fast) return fast->encode(prep, threads, rows, nx, ny, e);
         return cpu->encode(prep, threads, rows, nx, ny, e);
     };
+    auto encode_pair = [&](const PreparedImage& p0, const PreparedImage& p1, std::vector<float>& rows, int& nx, int& ny, std::string& e) {
+#ifdef STRATA_VIT_GPU
+        if (gpu) return gpu->encode_pair(p0, p1, rows, nx, ny, e);
+#endif
+        if (fast) return fast->encode_pair(p0, p1, threads, rows, nx, ny, e);
+        return cpu->encode_pair(p0, p1, threads, rows, nx, ny, e);
+    };
+    bool video_pair_ok = (fast != nullptr) || (cpu != nullptr);
+#ifdef STRATA_VIT_GPU
+    if (gpu) video_pair_ok = gpu->supports_encode_pair();
+#endif
 #ifdef STRATA_VIT_GPU
     if (gpu) {   // warm up at the largest picture before READY: the work buffers are taken now, not at the first real picture
         const auto w0 = clock::now();
@@ -117,21 +142,29 @@ int own_reader_run(const OwnReaderOptions& o) {
             return fail("the vision encoder failed its warm-up (" + err + ")", 1);
     }
 #endif
-    std::printf("READY %d own\n", geo.out_dim);   // the third word names the reader (a server reads only the start: "READY")
+    if (video_pair_ok)
+        std::printf("READY %d own VIDEO_PAIR1\n", geo.out_dim);   // the third word names the reader; VIDEO_PAIR1 advertises ENCV support
+    else
+        std::printf("READY %d own\n", geo.out_dim);
     std::fflush(stdout);
 
     std::string line;
     while (std::getline(std::cin, line)) {
         while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
         if (line == "QUIT") break;
-        std::string img, out;
-        if (!parse_enc(line, img, out)) { std::printf("ERR expected: ENC <image> <output>\n"); std::fflush(stdout); continue; }
+        std::string img0, img1, out;
+        const bool is_pair = parse_encv(line, img0, img1, out);
+        if (!is_pair && !parse_enc(line, img0, out)) {
+            std::printf("ERR expected: ENC <image> <output> or ENCV <frame0> <frame1> <output>\n");
+            std::fflush(stdout);
+            continue;
+        }
         const auto t0 = clock::now();
-        ImageU8 src;
-        PreparedImage prep;
-        if (!image_load_file(img, src, err)) { std::printf("ERR cannot read the image %s\n", img.c_str()); std::fflush(stdout); continue; }
-        if (!prepare_image(src, geo, o.min_tokens, o.max_tokens, prep, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
-        const int n_expect = (prep.w / geo.align()) * (prep.h / geo.align());
+        ImageU8 src0;
+        PreparedImage prep0;
+        if (!image_load_file(img0, src0, err)) { std::printf("ERR cannot read the image %s\n", img0.c_str()); std::fflush(stdout); continue; }
+        if (!prepare_image(src0, geo, o.min_tokens, o.max_tokens, prep0, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        const int n_expect = (prep0.w / geo.align()) * (prep0.h / geo.align());
         // never silently produce many times the budget (I7, #3690): over the limit (a rounding margin of an eighth) the picture is refused
         if (o.max_tokens > 0 && n_expect > o.max_tokens + o.max_tokens / 8) {
             std::printf("ERR the picture became %d image tokens, over the limit of %d (vision.max_tokens); send a smaller picture or raise the limit\n", n_expect,
@@ -141,9 +174,23 @@ int own_reader_run(const OwnReaderOptions& o) {
         }
         std::vector<float> rows;
         int nx = 0, ny = 0;
-        if (std::getenv("STRATA_VIT_PROF"))
-            std::fprintf(stderr, "vit-prof: read + decode + prepare %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
-        if (!encode(prep, rows, nx, ny, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        if (is_pair) {
+            if (!video_pair_ok) { std::printf("ERR native video pairs (ENCV) are not supported on this backend\n"); std::fflush(stdout); continue; }
+            ImageU8 src1;
+            PreparedImage prep1;
+            if (!image_load_file(img1, src1, err)) { std::printf("ERR cannot read the image %s\n", img1.c_str()); std::fflush(stdout); continue; }
+            if (!prepare_image(src1, geo, o.min_tokens, o.max_tokens, prep1, err)) { std::printf("ERR the image could not be preprocessed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+            if (prep0.w != prep1.w || prep0.h != prep1.h) {
+                std::printf("ERR video pair frames resized to different dimensions (%dx%d vs %dx%d)\n", prep0.w, prep0.h, prep1.w, prep1.h);
+                std::fflush(stdout);
+                continue;
+            }
+            if (!encode_pair(prep0, prep1, rows, nx, ny, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        } else {
+            if (std::getenv("STRATA_VIT_PROF"))
+                std::fprintf(stderr, "vit-prof: read + decode + prepare %.2f ms\n", std::chrono::duration<double, std::milli>(clock::now() - t0).count());
+            if (!encode(prep0, rows, nx, ny, err)) { std::printf("ERR the vision encoder failed (%s)\n", err.c_str()); std::fflush(stdout); continue; }
+        }
         const int n = nx * ny;
         FILE* f = std::fopen(out.c_str(), "wb");
         if (!f) { std::printf("ERR cannot write %s\n", out.c_str()); std::fflush(stdout); continue; }
