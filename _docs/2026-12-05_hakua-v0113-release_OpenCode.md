@@ -85,6 +85,16 @@ tar -czf D:\Strata\builds\strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz
 - Playwright E2E: **not re-run** in this round. The two delegated runs failed with provider
   HTTP 429; no bounded E2E evidence exists.
 
+## Publication note
+
+`gh release create` failed a CLI scope check, so the release was created through the REST API. The
+first create published an empty release immediately; GitHub immutable releases then refused asset
+uploads, and deleting it permanently reserved the tag name `v0.11.3` (confirmed in GitHub's
+[immutable releases documentation](https://docs.github.com/en/code-security/concepts/supply-chain-security/understanding-your-software-supply-chain/immutable-releases)).
+The git tag `v0.11.3` stays on the release commit; the GitHub release carrying both assets is
+published as `v0.11.3a` on the same commit, and the README, release record and manifest links were
+updated to it in a follow-up commit.
+
 ## Residual risks
 
 - No chat turn on real weights. The nextn guard still refuses locally split `trunk40.gguf` files

@@ -27,7 +27,10 @@ The `qwen4exp`/`qwen35moe` families (Qwen3.8 / Qwen3.6) are covered by the main 
 folders. Only the engine binaries changed; the CUDA 13.5.37 and MSVC 14.44.35207 runtime libraries
 are byte-identical to what was already installed. The app, Control and profiles were untouched.
 
-**Published.** The tag `v0.11.3` carries
+**Published.** The commit is tagged `v0.11.3` and `v0.11.3a`; the GitHub release is at
+[`v0.11.3a`](https://github.com/zapabob/Strata/releases/tag/v0.11.3a), because GitHub permanently
+reserves the tag name of a release that was deleted, and an initial empty release at `v0.11.3` had
+to be removed before the assets were uploaded. The release carries
 `strata-engine-0.11.3-windows-x86_64-cuda-cuda13.tar.gz` (467,484,202 bytes, SHA-256
 `b3afde88694d40aac3edf5576b1acc78d18b9308b66975446c86ba78caaf3c8c`) and `SHA256SUMS.txt`. The
 archive holds seven files: the mixed `strata.exe` (85,761,536 bytes,
