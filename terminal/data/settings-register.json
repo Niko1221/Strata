@@ -15191,7 +15191,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -15204,9 +15204,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "2026-12-05",
-   "status": "default",
+   "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "[reviewed] Wide-window LM head GEMM dispatch path on sm_80+; set =0 to disable. [engine/src/kernels/cuda/dense_i8_tc.cu:2240]",
+   "note": "[reviewed] Opt-in wide-window LM head GEMM dispatch path on sm_80+; set =1 to enable. [engine/src/kernels/cuda/dense_i8_tc.cu:2191]",
    "retire_after": "",
    "retired_in": ""
   },
