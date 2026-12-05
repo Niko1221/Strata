@@ -366,7 +366,7 @@ class RunConfig(unittest.TestCase):
         # (c) `strata launch --thinking off` (or --effort off), then `strata launch --effort high`: the level the launch names wins over what was carried.
         from serve import qwen4_kind
         off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="off"), bool_flags=frozenset())
-        self.assertEqual((off["effort"], off["thinking"], off["thinking_written"]), ("off", "off", "off"))
+        self.assertEqual((off["effort"], off["thinking"], off["ui_thinking_written"]), ("off", "off", "off"))
         self.assertEqual(qwen4_kind.effort_default(off), "none")
         bare = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
         self.assertEqual(qwen4_kind.effort_default(bare), "none")                         # a bare launch keeps Off (the carry-over)
@@ -376,7 +376,7 @@ class RunConfig(unittest.TestCase):
         # (b) the app's Load starts from the INSTALLED config (native-control.mjs recordFile), which `strata launch` never writes: the carried Off is not in it.
         self.assertEqual(qwen4_kind.effort_default(self.Q4_BASE), "high")
         # a hand-edited switch in the carried launch config still wins over the level setup wrote
-        edited = {**off, "effort": "high", "thinking": "off", "thinking_written": "on"}
+        edited = {**off, "effort": "high", "thinking": "off", "ui_thinking_written": "on"}
         self.assertEqual(qwen4_kind.effort_default(derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=edited)), "none")
 
     def test_a_config_reasoning_effort_of_the_earlier_start_is_kept(self):

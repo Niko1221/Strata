@@ -215,7 +215,7 @@ class Effort(unittest.TestCase):
 
     def test_thinking_off_beats_a_leftover_effort(self):
         # the 0.2.28 check "run D": effort "high" (the install's) + thinking "off" (the person's edit) thought on every request that named nothing.
-        # The person's edit is told from the install's own pair by `thinking_written` (what setup wrote): it was "on" and the switch is off now.
+        # The person's edit is told from the install's own pair by `ui_thinking_written` (what setup wrote): it was "on" and the switch is off now.
         W = F.THINKING_WRITTEN_KEY
         self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", W: "on"}), "none")
         self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "off", W: "on"}), "none")
@@ -229,14 +229,14 @@ class Effort(unittest.TestCase):
         self.assertIsNone(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", "reasoning_effort": "low"}))      # reasoning_effort still wins over both
 
     def test_an_app_that_saves_effort_alone_cannot_leave_thinking_stuck_off(self):
-        # 0.2.28's app host saves `effort` only.  A config whose `thinking: "off"` is the one setup wrote (or an older install's, with no `thinking_written`) must follow the effort chosen later.
+        # 0.2.28's app host saves `effort` only.  A config whose `thinking: "off"` is the one setup wrote (or an older install's, with no `ui_thinking_written`) must follow the effort chosen later.
         W = F.THINKING_WRITTEN_KEY
         off_install = F.effort_keys("off")                                                    # `strata install --effort off`, or an install of 0.2.26 / 0.2.27 (the default was Off then)
         self.assertEqual(off_install, {"effort": "off", "thinking": "off", W: "off"})
         self.assertEqual(K.effort_default(off_install), "none")
         for picked in ("low", "high", "xhigh"):
             self.assertEqual(K.effort_default({**off_install, "effort": picked}), picked, picked)    # the app's menu saves the new level only
-        legacy = {"effort": "off", "thinking": "off"}                                         # no thinking_written: an install older than the marker
+        legacy = {"effort": "off", "thinking": "off"}                                         # no ui_thinking_written: an install older than the marker
         for picked in ("low", "high", "xhigh"):
             self.assertEqual(K.effort_default({**legacy, "effort": picked}), picked, picked)
         on_install = F.effort_keys("high")                                                    # an app-only user: Off, then High again

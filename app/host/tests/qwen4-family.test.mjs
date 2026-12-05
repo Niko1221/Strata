@@ -746,12 +746,14 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
   assert.equal(JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8')).q437, note);
 });
 
-// setup and `strata launch` write `thinking_written` beside effort and thinking (qwen4_family.effort_keys): the run-config check must know it, not call it an ignored setting.
-test('thinking_written (what setup wrote for the thinking switch) is a known run-config key', async () => {
-  const { KNOWN_KEYS } = await import('../server/run-config-check.mjs');
-  assert.ok(KNOWN_KEYS.has('thinking_written'));
+// setup and `strata launch` write `ui_thinking_written` beside effort and thinking (qwen4_family.effort_keys). The name starts with ui_ on purpose: the run-config check of a released app
+// (0.2.28 included) takes ui_* for the app's own notes and does not warn "not a setting Strata reads" about it.
+test('ui_thinking_written is a ui_* note: the run-config check says nothing about it', async () => {
   const py = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'qwen4_family.py'), 'utf8');
-  assert.match(py, /THINKING_WRITTEN_KEY = "thinking_written"/);
+  const key = /THINKING_WRITTEN_KEY = "([a-z_]+)"/.exec(py)?.[1];
+  assert.equal(key, 'ui_thinking_written');
+  const result = checkRunConfig(JSON.stringify({ effort: 'off', thinking: 'off', [key]: 'off' }));
+  assert.deepEqual(result.issues.filter(i => i.key === key), []);
 });
 
 // 0.2.28 thinking-off report: saving Effort writes the pair serve reads (serve treats `thinking: "off"` as stronger than any `effort`), so High saved after an Off is High.

@@ -449,8 +449,8 @@ def serve_blocked(cfg: dict, exe: str | None = None) -> str | None:
 def _config_level(cfg: dict) -> str | None:
     """The level the config's `effort` and `thinking` keys say, as one of qwen4_family.EFFORTS: `effort`, else `thinking` (on = high, off).  The one exception is the person's own `thinking` off (or false)
     beside an `effort` that is not off: it wins (a leftover `effort: "high"` must not keep a model that was switched off thinking).  It counts as the person's own only when it is not the switch setup
-    wrote (`thinking_written`, qwen4_family.effort_keys): a `thinking: "off"` that setup wrote with `effort: "off"` and that an app saving `effort` alone (0.2.28) left behind is only the level's shadow,
-    and the effort chosen after it wins; so does a config with no `thinking_written` (an install older than this rule: the pair cannot be told from the person's edit, and `effort` was always read first).
+    wrote (`ui_thinking_written`, qwen4_family.effort_keys): a `thinking: "off"` that setup wrote with `effort: "off"` and that an app saving `effort` alone (0.2.28) left behind is only the level's shadow,
+    and the effort chosen after it wins; so does a config with no `ui_thinking_written` (an install older than this rule: the pair cannot be told from the person's edit, and `effort` was always read first).
     None when neither key is set."""
     from strata_control import qwen4_family
     effort = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY))
@@ -461,7 +461,7 @@ def _config_level(cfg: dict) -> str | None:
 
 
 def _thinking_is_the_persons(cfg: dict) -> bool:
-    """`thinking` off differs from the switch setup / `strata launch` wrote (thinking_written was on), so someone changed it since."""
+    """`thinking` off differs from the switch setup / `strata launch` wrote (ui_thinking_written was on), so someone changed it since."""
     from strata_control import qwen4_family
     written = qwen4_family.effort_of(cfg.get(qwen4_family.THINKING_WRITTEN_KEY))
     return written is not None and written != "off"
