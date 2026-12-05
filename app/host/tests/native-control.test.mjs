@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync,readdirSync,mkdirSync,writeFileSync} from 'node:fs';
-import {join} from 'node:path';
+import {join,dirname} from 'node:path';
 import {nativeFixture,finishJob} from './helpers/native-fixture.mjs';
 test('native instances isolate devices, ports, IDs and private keys; default loading switches one model',async()=>{
  const f=nativeFixture();try{
@@ -42,4 +42,22 @@ test('a model the person pointed at their own GGUF folder keeps that folder for 
  await f.control.refresh(true);await f.control.plan({family:'qwen',model:'IQ2_XS',context:131072});
  const call=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(call.arguments.gguf_dir,own);assert.equal(call.arguments.data_dir,undefined,'the person\'s folder is not the data folder');
  await f.control.plan({family:'qwen',model:'IQ3_S',context:131072});const other=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(other.arguments.gguf_dir,undefined,'a model Strata downloaded itself keeps its normal folders');
+}finally{await f.cleanup();}});
+
+test('a model in Strata\'s own folders is never handed to setup as the person\'s folder, however deep its files are (#7981)',async()=>{const f=nativeFixture();try{
+ const data=f.installed.data_folder,put=p=>{mkdirSync(dirname(p),{recursive:true});writeFileSync(p,'x');return p;};
+ const path=join(f.repo,'strata-iq2_xs.json'),config=JSON.parse(readFileSync(path));
+ const layouts={
+  'Flash-Next on a Mac: the repacked file in <data>/metal':['--pack',join(data,'packs','iq2_xs'),'--native',put(join(data,'metal','iq2_xs-metal.gguf')),'--ple-gguf',put(join(data,'models','iq2_xs','Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf'))],
+  'a Mac tier: the converted file in models/<tag>/metal/<tier>':['--pack',join(data,'models','iq2_xs','metal','balanced','pack'),'--native',put(join(data,'models','iq2_xs','metal','balanced','Balanced.gguf'))],
+  'a data folder spelled Models':['--native',put(join(data,'Models','iq2_xs','prepared','dense.gguf'))],
+ };
+ for(const [name,files] of Object.entries(layouts)){
+  config.args=[...files,'--max-context','32768'];writeFileSync(path,JSON.stringify(config));
+  await f.control.refresh(true);await f.control.plan({family:'qwen',model:'IQ2_XS',context:131072});
+  const call=f.rpcCalls.filter(c=>c.name==='strata_install').pop();assert.equal(call.arguments.gguf_dir,undefined,name);
+ }
+ const own=join(f.directory,'my ggufs');config.args=[...layouts['Flash-Next on a Mac: the repacked file in <data>/metal'].slice(0,4),'--ple-gguf',put(join(own,'Qwen3.8-Flash-Next-UD-IQ2_XS-00003-of-00003.gguf')),'--max-context','32768'];writeFileSync(path,JSON.stringify(config));
+ await f.control.refresh(true);await f.control.plan({family:'qwen',model:'IQ2_XS',context:131072});
+ assert.equal(f.rpcCalls.filter(c=>c.name==='strata_install').pop().arguments.gguf_dir,own,'a Mac install from the person\'s folder still names it: the shard it reads in place is there');
 }finally{await f.cleanup();}});
