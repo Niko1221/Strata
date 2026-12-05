@@ -1177,7 +1177,14 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
     // and dropped: all 64 V values loaded before the scores (NC 8 / 2: 20.0 / 18.5 us against 12.8 for 1, rental 3090)
     // (the parity harness names them as kernel 2, 3, 4)
     if (kv_mode == 1 && ((kernel < 0 && pre && attn_pf_mode() > 0) || kernel >= 2)) {
-        const int m = kernel >= 2 ? kernel - 1 : attn_pf_mode();
+        int m = kernel >= 2 ? kernel - 1 : attn_pf_mode();
+#if STRATA_VERIFY_MAX_T > 16
+        // cuda (wide64): a window of 17..kWindowMaxT queries takes form 2 (NC 2, VC 16) when STRATA_ATTN_PF is unset - form
+        // 1's 8-cell score step lost there (4x the blocks: rent3090b codeedit, 64-row decode 704 -> 696 ms a 512-token run,
+        // output md5 identical; all forms are the same expressions in the same order)
+        static const bool pf_env = std::getenv("STRATA_ATTN_PF") != nullptr;
+        if (kernel < 0 && m == 1 && !pf_env && n_q > 16 && n_q <= STRATA_VERIFY_MAX_T) m = 2;
+#endif
         if (m == 1) attn_chunk_kernel_pre75<1, 8, false, 16><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
             (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         else if (m == 2) attn_chunk_kernel_pre75<1, 2, false, 16><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
