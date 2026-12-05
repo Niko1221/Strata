@@ -558,6 +558,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
 
   add_executable(strata src/program/generate.cpp)
   strata_utf8_manifest(strata)
+  if(MSVC)
+    # Match Linux's 8 MiB default thread stack so wide-window builds never approach the 1 MiB MSVC default.
+    target_link_options(strata PRIVATE "LINKER:/STACK:8388608")
+  endif()
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
   if(WIN32 AND STRATA_ENABLE_HIP)
