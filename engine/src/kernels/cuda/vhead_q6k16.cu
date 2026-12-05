@@ -301,11 +301,12 @@ void launch_r(const Q6KBlock* w, const int* xq, const float* xd, float* y, int n
 
 }  // namespace
 
-// a kernel's machine code is sm_86's (the build has 86-real: not a PTX JIT or another architecture's code)
+// a kernel was compiled for sm_86 itself: machine code from compute_86 (a compute_80 PTX JIT on a 3090 also reports
+// binaryVersion 86, with the empty body: ptxVersion says which body it is)
 static bool sm86_binary(const void* fn) {
     cudaFuncAttributes fa{};
     if (cudaFuncGetAttributes(&fa, fn) != cudaSuccess) { (void) cudaGetLastError(); return false; }
-    return fa.binaryVersion == 86;
+    return fa.binaryVersion == 86 && fa.ptxVersion == 86;
 }
 
 bool vhead_q6k16_supported() {
