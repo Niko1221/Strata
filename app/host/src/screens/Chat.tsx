@@ -18,7 +18,7 @@ import { useImeKeys } from '../lib/ime-keys';
 import { allCodePreviews, mainCodePreview, setSelectedPreviewId } from '../lib/code-preview';
 import { ArtifactPanel } from '../components/ArtifactPanel';
 import { LiveBrowserPanel } from '../components/LiveBrowserPanel';
-import { browserTabId, closeBrowserSession, useBrowserView } from '../lib/browser-view';
+import { browserTabId, useBrowserView } from '../lib/browser-view';
 import { PreviewResizeHandle } from '../components/PreviewResizeHandle';
 import { DEFAULT_PREVIEW_FRACTION, PREVIEW_SPLIT_KEY, previewWidth } from '../lib/preview-layout';
 import { ComposerControls } from '../components/ComposerControls';
@@ -261,7 +261,13 @@ export function ChatScreen() {
     useEffect(() => { setSelectedPreviewId(setupVisible ? null : resolvedPreview); return () => setSelectedPreviewId(null); }, [resolvedPreview, setupVisible]);
     function closeTab(id: string) {
         if (session && id === liveBrowserId) {
-            void closeBrowserSession(session.id);
+            // The live Browser stays available from Open previews.
+            if (selectedPreview === id) {
+                setSelectedPreview(null);
+                setExpanded(false);
+                closePreviewPanel();
+            }
+            return;
         }
         const closing = previews.find(p => p.id === id);
         if (closing?.url?.startsWith('blob:')) {

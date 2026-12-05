@@ -1707,7 +1707,6 @@ export function setPreviewTabClosed(sessionId:string|undefined, artifactId:strin
  * stay, and picking one opens and remembers it as before. */
 export function setPreviewPanelClosed(sessionId: string | undefined) {
   if (!sessionId) return;
-  if (hasActiveBrowserView(sessionId)) void closeBrowserSession(sessionId);
   patchSession(sessionId, s => s.previewOpen === undefined ? s : { ...s, previewOpen: undefined }, false);
 }
 export function createChatShowcase() {
