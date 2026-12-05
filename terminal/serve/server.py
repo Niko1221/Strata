@@ -324,7 +324,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
                             Hy4OutputParser, InklingOutputParser, JsonOutputParser, OutputParser,
                             parser_for_template, anthropic_to_messages, anthropic_tools,
                             forced_call, images_of, literal_tags, mark_think_literals, openai_to_messages, require_messages,
-                            tool_choice_of, unmark_think_literals, thinking_enabled)
+                            tool_choice_of, unmark_think_literals, thinking_enabled, continuation_of, CONTINUE_KEY)
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
@@ -5947,6 +5947,33 @@ class Service:
         tail = "" if off else EFFORT_TURN.format(EFFORT_TEXT.get(effort, EFFORT_TEXT["medium"]))
         return history + tail + full[len(mine):]
 
+    CONTINUE_MARK = "\u2060strata-continue-here\u2060"     # never in a request (checked): where the open reply stops
+
+    def render_continuation(self, messages, tools, kwargs) -> str:
+        """continue_final_message: the prompt ends at the last character of the unfinished reply.  The reply is
+        rendered as a finished one with a mark after its last character, by render_prompt (every family's own path,
+        unchanged), and the prompt is cut at the mark: what the template writes after it (the end of the turn, a
+        new reply) is dropped.  The answer goes on after the template's closed thinking; the thinking goes on inside
+        the template's open thinking block.  A template that does not write the part to continue is a 400."""
+        mode = continuation_of(messages)
+        last = {k: v for k, v in messages[-1].items() if k != CONTINUE_KEY}
+        if any(self.CONTINUE_MARK in str(m.get("content", "")) + str(m.get("reasoning_content", "")) for m in messages):
+            raise ValueError("continue_final_message: a message holds the server's continuation mark")
+        if mode == "reasoning":
+            if not thinking_enabled(kwargs):
+                raise ValueError("continue_final_message: the last message has only reasoning_content, and thinking is off")
+            last["reasoning_content"] = last["reasoning_content"] + self.CONTINUE_MARK
+            last["content"] = ""
+        else:
+            text = last.get("content")
+            last["content"] = (text if isinstance(text, str) else "".join(
+                p.get("text", "") for p in text if isinstance(p, dict))) + self.CONTINUE_MARK
+        rendered = self.render_prompt(messages[:-1] + [last], tools, kwargs)
+        if rendered.count(self.CONTINUE_MARK) != 1:
+            raise ValueError(f"continue_final_message: this model's chat template does not write the {mode} of the last "
+                             "message, so it cannot be continued")
+        return rendered[:rendered.index(self.CONTINUE_MARK)]
+
     def encode_prompt(self, messages, tools, kwargs, store: bool = True) -> list[int]:
         """The request's prompt: the template rendered and tokenized.  #537: a <think> / </think> written inside a
         message's text is encoded as the text it is, not as the model's reasoning markers (the template's own are).
@@ -5954,7 +5981,8 @@ class Service:
         the control tokens the template writes are control tokens.  `store=False` (a token count) reuses the kept
         prompts without adding or replacing one."""
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
-        prompt = self.render_prompt(marked, marked_tools, kwargs)
+        prompt = (self.render_continuation(marked, marked_tools, kwargs) if continuation_of(messages)
+                  else self.render_prompt(marked, marked_tools, kwargs))
         plain = ()
         if changed:
             prompt, plain = unmark_think_literals(prompt, self.literals)
@@ -6243,8 +6271,9 @@ class Service:
             word, level = inkling_dialect.effort_of(kwargs)
             if isinstance(req, dict):
                 req["strata_effort"] = word      # (the default budget of this level: reasoning_budget)
-            return ids, level > 0.0 and not force, max_new
-        return ids, thinking_enabled(kwargs), max_new
+            return ids, level > 0.0 and not force and continuation_of(messages) != "answer", max_new
+        # continue_final_message: going on with the answer, the thinking is over (the parser starts in the answer)
+        return ids, thinking_enabled(kwargs) and continuation_of(messages) != "answer", max_new
 
     PREFIX_END = "\u0001strata-prefix-end\u0001"          # marks where a message's shared part ends in the rendered prompt
 
