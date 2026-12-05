@@ -66,10 +66,15 @@ public:
     // Same contract as VitRef::encode.
     bool encode(const PreparedImage& img, std::vector<float>& rows, int& nx, int& ny, std::string& err);
 
+    // Native video temporal pair: jointly encodes (img0, img1) through the 2-tap temporal Conv3D patch embedding.
+    bool supports_encode_pair() const;
+    bool encode_pair(const PreparedImage& img0, const PreparedImage& img1, std::vector<float>& rows, int& nx, int& ny, std::string& err);
+
     // Bytes of device memory held now (weights + work buffers).
     size_t device_bytes() const;
 
 private:
+    bool encode_impl(const PreparedImage& img, const PreparedImage* img1, std::vector<float>& rows, int& nx, int& ny, std::string& err);
     std::unique_ptr<VitGpuImpl> impl_;
 };
 
