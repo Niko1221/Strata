@@ -385,9 +385,25 @@ class ImageGen:
         self.totals = {"images": 0, "jobs": 0, "seconds": 0.0, "failed": 0}
         self.last = None                           # the last job's figures (/v1/status)
         self.progress = None                       # (step, steps) of the running job
+        self._build_cache = None                   # (mtime_ns, size, parsed BUILD.json); a rebuild is the only writer
 
     def missing(self) -> list[str]:
         return [self.cfg[k] for k in ("exe", "diffusion_model", "vae", "llm") if not Path(self.cfg[k]).exists()]
+
+    def _build_meta(self):
+        """The sd-cli's BUILD.json stamp, re-read only when its mtime or size changes: both problem checks ask for it
+        on every image request, and setup rebuilding the sd-cli is the only thing that writes it."""
+        path = Path(self.cfg["exe"]).with_name("BUILD.json")
+        try:
+            st = path.stat()
+            key = (st.st_mtime_ns, st.st_size)
+            if self._build_cache is not None and self._build_cache[0] == key:
+                return self._build_cache[1]
+            meta = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        self._build_cache = (key, meta)
+        return meta
 
     def noise_problem(self) -> str | None:
         """NOISE_MISSING when the config says "noise": "strata" and the sd-cli it runs was not built with Strata's noise
@@ -395,10 +411,7 @@ class ImageGen:
         ignored and the picture would quietly get stable-diffusion.cpp's noise."""
         if self.cfg.get("noise") != "strata":
             return None
-        try:
-            meta = json.loads(Path(self.cfg["exe"]).with_name("BUILD.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return NOISE_MISSING
+        meta = self._build_meta()
         return None if isinstance(meta, dict) and meta.get("noise") else NOISE_MISSING
 
     def vae_problem(self) -> str | None:
@@ -409,10 +422,7 @@ class ImageGen:
             return None
         if self.cfg.get("backend") not in VAE_DECODER_BACKENDS:
             return VAE_BACKEND.format(backend=self.cfg.get("backend") or "another backend")
-        try:
-            meta = json.loads(Path(self.cfg["exe"]).with_name("BUILD.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return VAE_MISSING
+        meta = self._build_meta()
         return None if isinstance(meta, dict) and meta.get("vae_decoder") else VAE_MISSING
 
     def _say(self, text: str) -> None:
