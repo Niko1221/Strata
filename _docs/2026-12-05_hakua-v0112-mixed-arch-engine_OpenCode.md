@@ -108,7 +108,37 @@ Blackwell gets `PREFILL_NVFP4` (NVFP4 prefill) and `QFUSE`; Ampere gets `ATTN_DA
 `QSA_ROWS`, `B6_MMVQ_ROWS` and `ADAPT_LAG`. Both names are real switches the engine enables per
 card, and neither list is a claim about measured throughput.
 
-## 5. Not verified
+## 5. The download the model run needed, and how it was verified
+
+The Qwen4-35B-A3B-Uncensored GGUF on this PC is a **`q4_lite`-geometry** model, so it runs on the
+`strata-q4-lite` shape component, not on the Flash-Next engine above. The recipe for it
+(`docs/bench-results/2026-12-04-community-rtx-2080-ti-qwen4-35b-a3b-q4km/README.md`) needs one
+thing this PC did not have: the MTP drafter.
+
+`H:\Strata\models\MTP\mtp-Qwen4-35B-A3B-Q8_0.gguf` was downloaded from
+`unsloth/Qwen4-35B-A3B-GGUF` at the pinned revision
+`85a51187d937d87d799be9a10fa30732ee31432c`, and **verified against the repository's own LFS oid**:
+
+```
+size   2,006,805,984 bytes   (the API reports the same)
+sha256 397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89
+lfs    oid 397b01d27efe1fc0f3f53bafb33f9d4f065cb1c22d7e4b5d042823e03b571f89  -> MATCH
+```
+
+**A defect in the download path, found and avoided.** The first attempt used the
+`resolve/main/...` URL and its SHA-256 (`00a7e41e…`) matched neither the API's `lfs.oid` nor the
+bytes served later from the pinned revision (`397b01d2…`). The file also appeared to change under
+me: an early hash read `75b16231…`, the same file moments later read `00a7e41e…`, and its mtime
+(`09:41:09`) was *after* the first reading — the copy was still being written while I measured it,
+so both early readings were of an incomplete file. The download was removed and redone once, from
+the pinned revision, and only that copy is on disk. A second download from the same pinned
+revision is what the hash above was taken from, after curl reported completion and the file was
+unlocked.
+
+Everything else the run needs was already local: the model GGUF
+(`H:\Strata\models\Qwen4-35B-A3B-Uncensored-v2-AD-Q4_K_M.gguf`, 38,576,714,016 bytes).
+
+## 6. Not verified
 
 - **No tokens/s on either card.** The engine needs a pack and a `--ple-gguf`/`--native` model, and
   this PC had no model file until one was supplied; the run above stops at device selection. The
