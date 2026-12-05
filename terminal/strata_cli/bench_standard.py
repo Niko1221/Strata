@@ -706,6 +706,18 @@ def start_engine(ref: str, target: Target, log_path: Path, log, timeout_s: float
     return proc
 
 
+def loaded_dflash2_pack(engine_log: Path | None, engine_run_log: tuple[Path | None, int] | None) -> str | None:
+    """The pack named in this engine's startup log, when it identifies exactly one."""
+    from serve.server_parts.engines import start_log_text
+
+    path, offset = engine_run_log or (None, 0)
+    text = start_log_text(str(path), offset) if path is not None else ""
+    if not text.strip() and engine_log is not None:
+        text = start_log_text(str(engine_log), 0)
+    packs = set(re.findall(r"DFlash2 drafter on \(([^\r\n]+?\.pack)(?:, |\))", text))
+    return next(iter(packs)) if len(packs) == 1 else None
+
+
 def engine_log_since(console_log: Path, run_log: Path | None, offset: int) -> Path:
     """The log to keep with a result when the runner started the engine. `strata serve --quiet` prints nothing, so the
     console capture is empty; the engine's own lines are in the run config's `log` file, from `offset` (its size before
@@ -871,8 +883,18 @@ def run(target: Target, out: Path | None, *, out_root: Path | None = None, optio
                       or (str(props.get("build_info", "")).replace("Strata ", "") or None))
 
     plan = plan or {}
-    options = facts.parse_options(plan["engine_argv"]) if plan.get("engine_argv") else None
-    model_paths = [str(props.get("model_path") or "")] + [str(v) for v in (plan.get("engine_argv") or [])]
+    engine_argv = plan.get("engine_argv") or []
+    actual_draft = loaded_dflash2_pack(engine_log, engine_run_log) if started_engine else None
+    if actual_draft is not None:
+        from strata_control.tune_knobs import apply_to_argv
+
+        # The launcher can choose a different pack after the plan was made.
+        engine_argv = apply_to_argv(
+            [arg for arg in engine_argv if not str(arg).startswith("--draft-model=")],
+            {"--draft-model": actual_draft},
+        )
+    options = facts.parse_options(engine_argv) if engine_argv else None
+    model_paths = [str(props.get("model_path") or "")] + [str(v) for v in engine_argv]
     files = facts.model_files_from([p for p in model_paths if p]) if hash_model else []
     model_dir = files[0].parent if files else None
     selected = facts.gpu_selection(plan.get("config"), plan.get("engine_argv"))
