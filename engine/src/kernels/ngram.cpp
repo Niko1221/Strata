@@ -17,8 +17,11 @@
 #include <fstream>
 #include <limits>
 #if !defined(_WIN32)
+#include <chrono>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -291,6 +294,10 @@ struct PleTable::Impl {
     bool pending = false;
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+#if !defined(_WIN32)
+    uint8_t* anon_buf = nullptr;   // opt-in STRATA_PLE_ANON_RAM=1 MAP_ANONYMOUS (+MADV_HUGEPAGE) backing
+    size_t anon_len = 0;
+#endif
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -490,6 +497,81 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
             (void) sink;
         }
 #else
+        // Opt-in STRATA_PLE_ANON_RAM=1: when RLIMIT_MEMLOCK prevents mlock() (e.g. 8 MiB container/systemd
+        // default), copy the table into MAP_ANONYMOUS (+MADV_HUGEPAGE) RAM via parallel pread() and drop the
+        // file mapping + file cache so pages cannot be reclaimed back to storage on swapless hosts.
+        // Unset / 0 keeps the existing mmap + mlock path byte-identical.
+        const char* anon_env = std::getenv("STRATA_PLE_ANON_RAM");
+        const bool want_anon = (anon_env != nullptr && anon_env[0] == '1');
+        bool loaded_anon = false;
+        if (want_anon && need > 0 && impl_->file != nullptr) {
+            struct rlimit rl0 {};
+            const bool low_memlock = (getrlimit(RLIMIT_MEMLOCK, &rl0) == 0 && rl0.rlim_max != RLIM_INFINITY &&
+                                      (uint64_t) rl0.rlim_max < need);
+            const uint64_t table_offset = impl_->file->data_start() + t->offset;
+            const int fd = ::open(gguf_path.c_str(), O_RDONLY);
+            if (fd >= 0) {
+                void* anon = mmap(nullptr, (size_t) need, PROT_READ | PROT_WRITE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (anon != MAP_FAILED) {
+#if defined(MADV_HUGEPAGE)
+                    (void) madvise(anon, (size_t) need, MADV_HUGEPAGE);
+#endif
+                    // Release the file-backed mapping before reading so peak RAM stays 1x rather than 2x.
+                    delete impl_->file;
+                    impl_->file = nullptr;
+                    impl_->data = nullptr;
+                    const auto t_start = std::chrono::steady_clock::now();
+                    constexpr uint64_t kChunk = 64ull << 20;
+                    const uint64_t n_chunks = (need + kChunk - 1) / kChunk;
+                    const unsigned threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency()));
+                    std::atomic<uint64_t> next{0};
+                    std::atomic<bool> io_ok{true};
+                    auto worker = [&] {
+                        for (uint64_t ci; (ci = next.fetch_add(1)) < n_chunks;) {
+                            if (!io_ok.load(std::memory_order_relaxed)) break;
+                            const uint64_t off = ci * kChunk;
+                            const uint64_t len = std::min<uint64_t>(kChunk, need - off);
+                            uint8_t* dst = static_cast<uint8_t*>(anon) + off;
+                            uint64_t done = 0;
+                            while (done < len) {
+                                const ssize_t r = ::pread(fd, dst + done, (size_t) (len - done),
+                                                          (off_t) (table_offset + off + done));
+                                if (r < 0) { if (errno == EINTR) continue; io_ok.store(false); break; }
+                                if (r == 0) { io_ok.store(false); break; }
+                                done += (uint64_t) r;
+                            }
+#if defined(POSIX_FADV_DONTNEED)
+                            (void) posix_fadvise(fd, (off_t) (table_offset + off), (off_t) len, POSIX_FADV_DONTNEED);
+#endif
+                        }
+                    };
+                    std::vector<std::thread> pool;
+                    for (unsigned th = 0; th < threads; ++th) pool.emplace_back(worker);
+                    for (auto& th : pool) th.join();
+                    ::close(fd);
+                    if (io_ok.load()) {
+                        impl_->anon_buf = static_cast<uint8_t*>(anon);
+                        impl_->anon_len = (size_t) need;
+                        impl_->data = impl_->anon_buf;
+                        impl_->faulted = true;
+                        loaded_anon = true;
+                        const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+                        std::fprintf(stderr, "strata: PLE table (%.2f GiB) loaded into anonymous RAM (STRATA_PLE_ANON_RAM=1) in %.2f s (%.2f GiB/s%s)\n",
+                                     (double) need / (1ull << 30), sec, (double) need / (1ull << 30) / std::max(1e-6, sec),
+                                     low_memlock ? "; RLIMIT_MEMLOCK < table" : "");
+                    } else {
+                        munmap(anon, (size_t) need);
+                        err = "PLE anonymous RAM pread failed for " + gguf_path;
+                        close();
+                        return false;
+                    }
+                } else {
+                    ::close(fd);
+                }
+            }
+        }
+        if (!loaded_anon) {
         const uint64_t page = 4096;
         const uintptr_t a0 = (uintptr_t) impl_->data & ~(uintptr_t) (page - 1);
         const uintptr_t a1 = (uintptr_t) impl_->data + (uintptr_t) need;
@@ -540,6 +622,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
                 std::fprintf(stderr, "strata: PLE table mlock failed (%s; raise `ulimit -l`): its pages stay faulted in "
                                      "but may be reclaimed\n", std::strerror(why));
         }
+        }
 #endif
         impl_->faulted = true;
     }
@@ -588,6 +671,13 @@ void PleTable::close() {
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
     impl_->mode = PleIo::Mmap;
+#if !defined(_WIN32)
+    if (impl_->anon_buf != nullptr) {
+        munmap(impl_->anon_buf, impl_->anon_len);
+        impl_->anon_buf = nullptr;
+        impl_->anon_len = 0;
+    }
+#endif
     delete impl_->file;
     impl_->file = nullptr;
     impl_->data = nullptr;
