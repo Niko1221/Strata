@@ -24,6 +24,18 @@ float f16_to_f32(uint16_t h) {
     else v = std::ldexp(static_cast<float>(m | 0x400u), static_cast<int>(e) - 25);
     return s ? -v : v;
 }
+// A tensor's offset and byte count are the manifest's numbers: they are checked against the section before anything is read or sized
+// for them.  off + bytes can wrap, so the test is against what is left after off.
+bool in_section(const artifact::StrataHeader& h, const TensorInfo& t, int section, std::string& err) {
+    if (section != 1 && section != 2) { err = "tensor section must be 1 or 2"; return false; }
+    const uint64_t len = h.sections[section].byte_length;
+    if (t.off > len || t.bytes > len - t.off) {
+        err = "tensor " + t.name + " runs past its section (offset " + std::to_string(t.off) + ", " + std::to_string(t.bytes) + " bytes; Section " +
+              std::to_string(section) + " holds " + std::to_string(len) + ")";
+        return false;
+    }
+    return true;
+}
 }  // namespace
 
 bool Q4File::open(const std::string& path, std::string& err, bool keep_text) {
@@ -43,38 +55,42 @@ bool Q4File::open(const std::string& path, std::string& err, bool keep_text) {
 }
 
 bool Q4File::read_tensor(const TensorInfo& t, int section, std::vector<uint8_t>& out, std::string& err) const {
+    if (!in_section(rd_.header(), t, section, err)) return false;   // before the buffer is sized: the size is the file's
     out.resize(static_cast<size_t>(t.bytes));
     return read_tensor(t, section, out.data(), err);
 }
 
 bool Q4File::read_tensor(const TensorInfo& t, int section, void* dst, std::string& err) const {
-    if (section != 1 && section != 2) { err = "tensor section must be 1 or 2"; return false; }
-    const auto& s = rd_.header().sections[section];
-    if (t.off + t.bytes > s.byte_length) { err = "tensor " + t.name + " runs past its section"; return false; }
-    return rd_.read_at(s.file_offset + t.off, dst, static_cast<size_t>(t.bytes), err);
+    if (!in_section(rd_.header(), t, section, err)) return false;
+    return rd_.read_at(rd_.header().sections[section].file_offset + t.off, dst, static_cast<size_t>(t.bytes), err);
 }
 
 bool Q4File::read_float(const TensorInfo& t, int section, std::vector<float>& out, std::string& err) const {
     std::vector<uint8_t> raw;
     if (!read_tensor(t, section, raw, err)) return false;
+    // numel() is the manifest's shape: the bytes must hold it before `out` is sized for it (divisions, so n * 4 cannot wrap)
     const size_t n = static_cast<size_t>(t.numel());
-    out.resize(n);
     switch (t.fmt) {
     case Fmt::F32:
-        if (raw.size() != n * 4) { err = t.name + ": byte count"; return false; }
+        if (raw.size() % 4 != 0 || raw.size() / 4 != n) { err = t.name + ": byte count"; return false; }
+        out.resize(n);
         std::memcpy(out.data(), raw.data(), n * 4);
         return true;
     case Fmt::BF16:
-        if (raw.size() != n * 2) { err = t.name + ": byte count"; return false; }
+        if (raw.size() % 2 != 0 || raw.size() / 2 != n) { err = t.name + ": byte count"; return false; }
+        out.resize(n);
         for (size_t i = 0; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = bf16_to_f32(b); }
         return true;
     case Fmt::F16:
-        if (raw.size() != n * 2) { err = t.name + ": byte count"; return false; }
+        if (raw.size() % 2 != 0 || raw.size() / 2 != n) { err = t.name + ": byte count"; return false; }
+        out.resize(n);
         for (size_t i = 0; i < n; ++i) { uint16_t b; std::memcpy(&b, raw.data() + 2 * i, 2); out[i] = f16_to_f32(b); }
         return true;
     case Fmt::S4_K: case Fmt::S5_K: case Fmt::S6_K: case Fmt::S8_K: {
         const int code = ling32::fmt_sk_code(t.fmt);
-        if (n % 256 != 0 || raw.size() != n / 256 * sk_bytes(code)) { err = t.name + ": S_K byte count"; return false; }
+        const size_t sb = static_cast<size_t>(sk_bytes(code));
+        if (n % 256 != 0 || raw.size() % sb != 0 || raw.size() / sb != n / 256) { err = t.name + ": S_K byte count"; return false; }
+        out.resize(n);
         quant::sk::dequant_sk_row(raw.data(), static_cast<quant::sk::SkCode>(code), out.data(), n);
         return true;
     }
