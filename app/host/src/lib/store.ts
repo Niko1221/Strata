@@ -2374,7 +2374,8 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     .filter(m => !m.timeSkipId && !m.local)
     .filter((m) => m.role === 'user' || m.role === 'assistant')
     .filter((m) => m.content.trim())
-    .map((m) => ({ role: m.role, content: m.content,photos:m.photos }))
+    // A local answer's reasoning goes back with it and the model that wrote it: that model then reads the same tokens it wrote and continues the chat from them
+    .map((m) => ({ role: m.role, content: m.content,photos:m.photos,...(m.role==='assistant'&&m.reasoning&&m.model&&!m.remoteModel?{reasoning:m.reasoning,model:m.model}:{}) }))
     // Bounded so a long conversation cannot send an unbounded body.
     .slice(-40);
   const provisionalTitle = shortTitle(body);
@@ -2436,7 +2437,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         history:await (async()=>{
           /* A picture the browser no longer has (storage cleared, another browser) is left out and named; it used to stop every later message of the chat (GUI-TUI 0.2.17). */
           let missing=false;
-          const built=await Promise.all(prior.map(async(m,index)=>{const included=pictureCheck.ok?(m.photos??[]).filter((_,p)=>imageSlots.has(`${index}:${p}`)):[];const omitted=(m.photos??[]).filter(p=>!included.includes(p));const {found,lost}=await readHistoryPictures(included,photoData);if(lost.length)missing=true;const text=m.content+(omitted.length?`\n[Earlier pictures: ${omitted.map(p=>p.name).join(', ')}. Their pixels are outside this model's image context; ask to reattach them if needed.]`:'')+lostPicturesNote(lost);return {role:m.role,content:found.length?[{type:'text',text},...found.map(f=>({type:'image_url',image_url:{url:f.url}}))]:text};}));
+          const built=await Promise.all(prior.map(async(m,index)=>{const included=pictureCheck.ok?(m.photos??[]).filter((_,p)=>imageSlots.has(`${index}:${p}`)):[];const omitted=(m.photos??[]).filter(p=>!included.includes(p));const {found,lost}=await readHistoryPictures(included,photoData);if(lost.length)missing=true;const text=m.content+(omitted.length?`\n[Earlier pictures: ${omitted.map(p=>p.name).join(', ')}. Their pixels are outside this model's image context; ask to reattach them if needed.]`:'')+lostPicturesNote(lost);return {role:m.role,content:found.length?[{type:'text',text},...found.map(f=>({type:'image_url',image_url:{url:f.url}}))]:text,...(m.reasoning?{reasoning:m.reasoning,model:m.model}:{})};}));
           if(missing)pushToast('warn','Some earlier pictures are missing','Pictures from earlier messages are no longer stored in this browser, so the model does not see them in this answer. Attach them again if they matter.');
           return built;
         })(),

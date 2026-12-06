@@ -248,12 +248,17 @@ export async function streamChat({ message, history = [], systemPrompt = '', mod
 
 /* --------------------------------------------------------- real engine path --- */
 
-export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={} }) {
+export async function proxyCompletion({ baseUrl, message, history = [], systemPrompt = '', onFrame, signal, supervised = false, engine,modelId='local',authorization,images=[],extra={},reasoningOf }) {
   const started = Date.now();
   engine?.beginReading(0, engine.variantId);
   const messages = [
     ...(systemPrompt ? [{ role: 'system', content: systemPrompt }] : []),
-    ...history.filter((m) => ['system', 'user', 'assistant'].includes(m.role)).map((m) => ({ role: m.role, content: m.content })),
+    /* An earlier answer of the model named by `reasoningOf` goes back with its reasoning (`reasoning_content`, as the server returned
+       it): the history then renders to the tokens the engine generated and the next turn continues from them. Without it a thinking
+       model's chat was read again from token 0 on every message (a hybrid engine cannot rewind to the shorter history). Another model's
+       reasoning (an API connection, a different local model) is never replayed. */
+    ...history.filter((m) => ['system', 'user', 'assistant'].includes(m.role)).map((m) => ({ role: m.role, content: m.content,
+      ...(reasoningOf && m.role === 'assistant' && m.model === reasoningOf && !m.remoteModel && typeof m.reasoning === 'string' && m.reasoning ? { reasoning_content: m.reasoning } : {}) })),
     { role: 'user', content:images.length?[{type:'text',text:message},...images.map(i=>({type:'image_url',image_url:{url:i.url}}))]:message },
   ];
 
