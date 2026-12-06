@@ -79,7 +79,7 @@ inline bool g_win_gemv = false;   // set by the engine while it builds / runs a 
 inline int g_win_dev = -1;        // active CUDA device during verify window (used by Blackwell m16n8k32 verify dispatch)
 inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
 inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (g_win_gemv && N >= 2 && N <= 16 && g_win_dev >= 0 &&
+    if (g_win_gemv && N >= 2 && N <= 64 && g_win_dev >= 0 &&
         gpu::bw_verify_dense(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, g_win_dev, s)) return;
     if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
     else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);

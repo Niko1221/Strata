@@ -926,20 +926,36 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #else
         const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
 #endif
-        const bool sh_win_tc = I.win_mode && N >= 2 && N <= 16 && bw::win_tc_on(opt.device) &&
-                               gpu::bw_verify_dense_prequant(I.xr, N, D, opt.device, s2) &&
-                               gpu::bw_verify_dense_use_x(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, N, I.sh_a, c.I_shared, opt.device, s2) &&
-                               gpu::bw_verify_dense_use_x(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, N, I.shr, c.I_shared, opt.device, s2);
+        bool sh_win_tc = false;
+#if !defined(STRATA_USE_HIP)
+        if (I.win_mode && N >= 2 && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
+            sh_win_tc = true;
+            for (int off = 0; off < N && sh_win_tc; off += 16) {
+                const int nb = std::min(16, N - off);
+                sh_win_tc = gpu::bw_verify_dense_prequant(I.xr + static_cast<size_t>(off) * D, nb, D, opt.device, s2) &&
+                            gpu::bw_verify_dense_use_x(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, nb, I.sh_a + static_cast<size_t>(off) * c.I_shared, c.I_shared, opt.device, s2) &&
+                            gpu::bw_verify_dense_use_x(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, nb, I.shr + static_cast<size_t>(off) * c.I_shared, c.I_shared, opt.device, s2);
+            }
+        }
+#endif
         const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
         if (sh_win_tc || sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // verify & prefill batches: tensor-core GEMMs + SwiGLU
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
-        const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16));   // 5..16 rows only in a verify window (prompt chunks, wide windows, and batched steps keep their path)
+        const bool fused_router_wide = I.win_mode && N > 16 && N <= 64 && bw::exact_mode(opt.device) && !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, 16);
+        const bool fused_router = fused_router_wide || (!std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16)));
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
-        if (fused_router) {
+        if (fused_router_wide) {
+            for (int off = 0; off < N; off += 16) {
+                const int nb = std::min(16, N - off);
+                gpu::router_fused(e.gate, I.x + static_cast<size_t>(off) * D, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, nb,
+                                  I.rlog + static_cast<size_t>(off) * c.n_exp, I.sg + off,
+                                  I.ridx + static_cast<size_t>(off) * c.top_k, I.rw + static_cast<size_t>(off) * c.top_k, I.rctr, st);
+            }
+        } else if (fused_router) {
             gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
         } else {
             L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
@@ -969,7 +985,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
         bool moe_win_tc_done = false;
 #if !defined(STRATA_USE_HIP)
-        if (I.win_mode && N >= 2 && N <= 16 && bw::win_tc_on(opt.device)) {
+        if (I.win_mode && N >= 2 && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
             unsigned gu_mask = (il < 64) ? I.layer_gu_mask[il] : 0u;
             unsigned dn_mask = (il < 64) ? I.layer_dn_mask[il] : 0u;
             if (gu_mask == 0u) {
@@ -1288,7 +1304,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.h_p0 = pos_;
         if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
-        I.win_mode = true; g_win_gemv = (N <= 16); g_win_dev = opt.device;
+        I.win_mode = true; g_win_gemv = (N <= 16 || bw::exact_mode(opt.device)); g_win_dev = opt.device;
         auto body_verify = [&](cudaStream_t st) -> bool {
             f_embed(st);
             if (opt.profile) sec("embed");
@@ -1810,7 +1826,7 @@ bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample)
     I.win_sample = sample;
     static const bool tc_env = std::getenv("STRATA_Q4_MOE_TC_MIN_N") != nullptr;
     const int tc_saved = I.moe.tc_min_n;
-    if (!tc_env && N > 16) I.moe.tc_min_n = std::min(tc_saved, 8);
+    if (!tc_env && N > 16 && !bw::exact_mode(opt.device)) I.moe.tc_min_n = std::min(tc_saved, 8);
     const bool ok = forward(ids, N, N, nullptr, err, nullptr);
     I.moe.tc_min_n = tc_saved;
     I.win_sample = false;

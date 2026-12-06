@@ -1027,8 +1027,17 @@ bool bw_verify_dense(const uint8_t* W, int code, int rows, int K,
                      const int8_t* qp, const float* ep,
                      const float* x, int N, float* out, int out_stride,
                      int device, cudaStream_t s) {
-    if (!bw_verify_dense_prequant(x, N, K, device, s)) return false;
-    return bw_verify_dense_use_x(W, code, rows, K, qp, ep, N, out, out_stride, device, s);
+    if (N < 2 || N > 64) return false;
+    if (N <= kVerMaxN) {
+        if (!bw_verify_dense_prequant(x, N, K, device, s)) return false;
+        return bw_verify_dense_use_x(W, code, rows, K, qp, ep, N, out, out_stride, device, s);
+    }
+    for (int off = 0; off < N; off += kVerMaxN) {
+        const int nb = std::min(kVerMaxN, N - off);
+        if (!bw_verify_dense_prequant(x + static_cast<size_t>(off) * K, nb, K, device, s)) return false;
+        if (!bw_verify_dense_use_x(W, code, rows, K, qp, ep, nb, out + static_cast<size_t>(off) * out_stride, out_stride, device, s)) return false;
+    }
+    return true;
 }
 
 bool bw_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
@@ -1045,6 +1054,22 @@ bool bw_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
     return false;
 #else
     if (device < 0 || device >= 64) return false;
+    if (N > kVerMaxN && N <= 64) {
+        for (int off = 0; off < N; off += kVerMaxN) {
+            const int nb = std::min(kVerMaxN, N - off);
+            if (!bw_verify_moe(sec4, desc, layer_base, slab_ptrs,
+                               d_idx + static_cast<size_t>(off) * top_k,
+                               nb, top_k, n_exp, D, I_moe, gu_code_mask,
+                               d_xr + static_cast<size_t>(off) * D,
+                               d_gu + static_cast<size_t>(off) * top_k * 2 * I_moe,
+                               d_act + static_cast<size_t>(off) * top_k * I_moe,
+                               d_ye + static_cast<size_t>(off) * top_k * D,
+                               device, s, dn_code_mask)) {
+                return false;
+            }
+        }
+        return true;
+    }
     const int P = N * top_k;
     if (N < 2 || N > kVerMaxN || P > kVerMaxP || n_exp > kVerMaxExp || D > 2048 || I_moe > 2048) return false;
     if ((D & 255) != 0 || (I_moe & 255) != 0) return false;
