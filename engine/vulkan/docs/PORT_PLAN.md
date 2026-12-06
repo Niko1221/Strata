@@ -118,3 +118,15 @@ mla/router attention, sampling — mostly covered by the shared `kernels/` set.
   hardcode `[[threads_per_simdgroup]]`=32 translate 1:1.
 - No fused barrier semantics difference: Metal `concurrent` encoder ==
   Vulkan selective `vkCmdPipelineBarrier`; verified pattern in omarchy-mlx.
+
+## Phase 2 status (2026-12-06, w9D)
+
+**DONE.** 44/44 decode `.comp` files compile (`glslangValidator -V100`, vk1.1 target) on both hosts; all committed on `w9d-vulkan-scaffold`.
+
+- ops family: 25 ported (embed/norm/ctrl/sconv/kv/attn/router/argmax/add/copy)
+- codecs family: 19 ported (linear bf16/q8row/f32/sk mv, unembed argmax + reduce, moe plan/gu_situ/dn/reduce8); gguf_decode_8 (FMT 20) deferred — SQ-15/SQ-10 assets ship SF4/MX8/S_K
+- vk_rt: SPIR-V-reflected descriptor layouts, Arg bind-pinning + BArr arrayed bindings (sec4[4]), push constants, compile_cat prelude path, .spv fallback
+- Verified on llvmpipe AND jw16 asahi (Apple M1 Max, honeykrisp): xprep, ink_copy_f32 byte-exact; ink_linear_bf16_mv1 worst-err 1.9e-6 (subgroups + 16-bit storage + bf16 decode all working)
+- Note: coopmat reports 0 — local Vulkan headers lack the KHR name (NV-only); Phase 3 prefill needs header bump
+
+**Phase 3 next**: InkBackend::forward_batch port (the 48-visit runner = ~300 dispatches/step over the 44 shaders), K/V + shortconv state buffers, single-slot greedy.
