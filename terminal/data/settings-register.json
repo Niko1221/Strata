@@ -6912,6 +6912,39 @@
    "retired_in": "0.2.13"
   },
   {
+   "name": "STRATA_DF2_SHADOW_SKIP",
+   "backends": [
+    "all"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/spec/window_rule.hpp",
+     "line": 61,
+     "backend": "all",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "8",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "spec",
+   "note": "[reviewed] Match-length threshold (default 8, 0 off, >0 json+diff shadow source>=3, <0 json-only source==3) to defer DFlash2 draft on ShadowSam matches while preserving DFlash2 veto on raw suffix matches (last_source == 1).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_SHARE_HEAD_OFF",
    "backends": [
     "cuda-hip"
