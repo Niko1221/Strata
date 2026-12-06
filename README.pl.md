@@ -10,4 +10,4 @@ Wydanie zawiera zmiany ze Straty 0.2.25 oraz obsługę Ling-3.2-Air w katalogu i
 
 Zakończ aktywne zadania i zamknij Stratę w obszarze powiadomień. Sprawdź sumę SHA-256 i uruchom instalator na swoim zwykłym koncie Windows. Modele i dodatkowe silniki pobiera się oddzielnie.
 
-[Pliki wydania](https://github.com/zapabob/Strata/releases/tag/v0.11.8) · [Instrukcja instalacji](docs/HAKUA_INSTALL.md) · [English](README.md) · [日本語](README.ja.md)
+[Pliki wydania](https://github.com/zapabob/Strata/releases/tag/v0.11.8a) · [Instrukcja instalacji](docs/HAKUA_INSTALL.md) · [English](README.md) · [日本語](README.ja.md)
