@@ -5,6 +5,8 @@
 
 #include <cstdint>
 
+#include "ling32_kernels.hpp"
+
 namespace strata::q4lite::gpu {
 
 // the fused read supports hc = 4, D = 2048, rank = 256, K = hc * D (Qwen4-35B-A3B) and 1..4 tokens
@@ -24,5 +26,24 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
 bool hc_fused_ok_halo(int hc, int D, int rank, int K, int N);
 void hc_read_fused_fn(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn, float* rot,
                       float* t, float* raw, float* x, cudaStream_t s);
+
+// STRATA_HALO_Q4 fast form: Q8_1 + v_dot4 fused HC read for N = 1..64 (fuses Q8 quantization into hc_norm_rot; reuses rot as Q8Blk scratch, zero extra VRAM).
+void hc_read_fused_fn_q8(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn, float* rot,
+                         float* t, float* raw, float* x, cudaStream_t s);
+
+// STRATA_HALO_Q4 fast form (HIP gfx11/gfx12): fused prefill HC read for N >= 128 using 1-slice INT8 WMMA.
+// Eliminates I.hn [N, 8192], FP32 I.rot [N, 8192], I.u [N, 8192], and redundant inject passes (~112 GB -> ~31 GB DRAM per 4K chunk; zero extra VRAM, reuses rot/u/trot scratch).
+// Returns false on non-HIP or unsupported shapes (caller falls back cleanly).
+bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
+                          float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s);
+
+// STRATA_HALO_Q4 fast form: barrier-free WPR=1 (K <= 2048) Q8_1 + v_dot4 dense S8_K GEMVs and fused SwiGLU (N = 1..16).
+void halo_dense_q8_init(int max_n, int max_k);
+void halo_dense_q8_free();
+bool halo_dense_q8_ready();
+strata::ling32::gpu::Q8Blk* halo_dense_q8_buf();
+void gemv_s8f_q8_pre_halo(const uint8_t* W, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv_s8f_q8_halo(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+void gemv2_swiglu_s8_q8_halo(const uint8_t* Wg, const uint8_t* Wu, int rows, int K, const strata::ling32::gpu::Q8Blk* q8x, int N, float* out, int out_stride, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu
