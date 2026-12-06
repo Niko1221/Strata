@@ -65,6 +65,10 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
             // exponent's top bits in the last: 0x1 / 0x2 there (0x9 / 0xA negative) keeps it in 2^-11 .. 2^-3
             const uint8_t nib = (uint8_t) ((sgn(rng) ? 0x8 : 0x0) | (1 + (byte(rng) & 1)));
             w[o + 55] = (uint8_t) ((w[o + 55] & 0x0F) | (nib << 4));
+        } else if (t == 14) {   // Q6_K: fp16 d is at the end of the 210-byte block (bytes 208..209); int8 scales multiply it by up to 127
+            const int e = 1 + ex(rng) % 4;
+            const uint16_t h = (uint16_t) ((sgn(rng) ? 0x8000 : 0) | (e << 10) | man(rng));
+            std::memcpy(&w[o + bs - 2], &h, 2);
         } else {   // the other formats start their block with the fp16 scale: 2^-13 .. 2^-6
             // (Q4_K / Q5_K: 2^-14 .. 2^-11, their 6-bit sub-scales multiply it by up to 63)
             const int e = (t == 12 || t == 13) ? 1 + ex(rng) % 4 : ex(rng);
@@ -141,7 +145,7 @@ int run(int ty, int n_out, int K, std::mt19937& rng) {
                 scale = std::max(scale, std::fabs(s));
                 worst = std::max(worst, std::fabs(s - (double) y[(size_t) r * n_out + n]));
             }
-    const bool ok = worst <= 2e-3 * scale + 1e-6;
+    const bool ok = std::isfinite(scale) && std::isfinite(worst) && worst <= 2e-3 * scale + 1e-6;
     std::printf("%-8s %5d x %4d, %d rows in %d experts: max |err| %.3g of max |ref| %.3g  %s\n", name_of(ty), n_out, K,
                 total - base, E, worst, scale, ok ? "ok" : "FAIL");
     cudaFree(dw); cudaFree(dx); cudaFree(db); cudaFree(dy); cudaFree(dq);
@@ -166,6 +170,13 @@ int main() {
         fails += run(42, 2560, 640, rng);
         for (int ty : {20, 21, 23}) fails += run(ty, 1280, 2560, rng);   // this pack's gate/up formats, generic WK=256 path
         fails += run(20, 2560, 640, rng);                                // the IQ4_NL down, the new WK=128 lane
+        // Qwen4 q4_lite expert shapes (gate/up 1024 x 2048, down 2048 x 512, K % 256 == 0)
+        for (int ty : {12, 13}) fails += run(ty, 1024, 2048, rng);
+        for (int ty : {12, 13, 21, 23}) fails += run(ty, 2048, 512, rng);
+#ifdef STRATA_Q6K_EXPERTS
+        fails += run(14, 1024, 2048, rng);
+        fails += run(14, 2048, 512, rng);
+#endif
     }
     if (!ran) { std::printf("pf_wmma_parity: needs sm_70+, skipped\n"); return 77; }
     std::printf("pf_wmma_parity: %d failures on %d devices\n", fails, ran);
