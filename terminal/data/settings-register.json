@@ -42469,6 +42469,39 @@
    "retired_in": "0.2.13"
   },
   {
+   "name": "STRATA_MMVQ_RDNA2_IL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4265,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "HIP, gfx1030 (RDNA2, Wave32) only, 1: the dense decode projections of IQ4_XS, Q4_K, Q5_K, Q6_K and Q3_K weights take native_mmvq_il's interleaved kernels with gfx1030's own row tables (kIlRows_1030, kIlRows58_1030, kIl1Rows_1030; the Q6_K 5-8 column row measured at q4_lite's n_in 2048), bitwise native_mmvq's output (mmvq_il_parity with this switch on an RX 6900 XT: every case, T 1-8, rows 1/2/4 and the table). STRATA_MMVQ_IL_WIDE=0 keeps 5-8 columns on native_mmvq; with STRATA_RDNA_Q6K on, projections of 32768+ rows keep native_mmvq. Every other AMD card keeps native_mmvq's kernels. Its speed alone was not measured (2026-12-06). Only a HIP build reads it: docs/SETTINGS.md says NVIDIA and AMD because the scan finds it in the shared CUDA/HIP source. Related: #5476 (another gfx103x decode MMVQ choice, not bitwise), #7519 (W8A8 dense prompt GEMMs, a separate path)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_RPW",
    "backends": [
     "sycl"
@@ -58859,6 +58892,39 @@
    "status": "default",
    "owner": "kernels/cpu",
    "note": "[auto] tunable with a built-in default 2 (src/kernels/cpu/native_expert.cpp:658)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q6K_RDNA2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 3376,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "HIP, gfx1030 (RDNA2, Wave32) only: the decode expert kernels of a Q6_K gate/up + Q6_K down expert at n_embd 2048, n_ff 512 (Qwen4-35B-A3B's Q6_K GGUF) read the GGUF's blocks in place (no repack); 1 = a group's q8_1 activations staged in LDS, 2 = a one-token group reads them from global memory. The same Split<14> sums and reduction order as the CUDA layout (STRATA_EXP_MODE 0, gfx1030's default), so the output is bitwise mode 0's (native_expert_parity with Q4KQ_PARITY_EMBD=2048 Q4KQ_PARITY_FF=512 --synthetic q6_K/q6_K on an RX 6900 XT: hq and down bitwise, max_abs 0). Any other card, shape, type or STRATA_EXP_MODE keeps the existing kernels. Its speed alone was not measured (2026-12-06). Values 0 (off, as unset), 1 and 2; only a HIP build with STRATA_Q6K_EXPERTS (not gfx906) reads it. docs/SETTINGS.md shows on / off for NVIDIA and AMD because the scan reads it as a flag in the shared CUDA/HIP source. Related: #5476 (gfx103x decode MMVQ and a per-format expert layout table), #7519 (W8A8 dense prompt GEMMs, a separate path)",
    "retire_after": "",
    "retired_in": ""
   },

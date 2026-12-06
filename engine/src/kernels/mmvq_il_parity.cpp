@@ -85,7 +85,7 @@ double time_us(F fn, int reps, cudaStream_t s, G gap) {
 }
 // --persist: the matrix `w` (wbytes) persisting in L2 for every kernel on `s`; off: the window cleared
 void persist_window(cudaStream_t s, void* w, std::size_t wbytes, bool on) {
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     cudaStreamAttrValue v{};
     v.accessPolicyWindow.base_ptr = on ? w : nullptr;
     v.accessPolicyWindow.num_bytes = on ? wbytes : 0;
@@ -133,6 +133,11 @@ const Case CASES[] = {
     {"Q5_K 2560x512", 13, 2560, 512, 256, 176, {0, 2}},
     {"Q6_K 2560x6144", 14, 2560, 6144, 256, 210, {208, -1}},
     {"Q6_K 2560x640", 14, 2560, 640, 256, 210, {208, -1}},
+    {"Q6_K q4 2048x8192", 14, 2048, 8192, 256, 210, {208, -1}},
+    {"Q6_K q4 2048x4096", 14, 2048, 4096, 256, 210, {208, -1}},
+    {"Q6_K q4 4096x2048", 14, 4096, 2048, 256, 210, {208, -1}},
+    {"Q6_K q4 2048x512", 14, 2048, 512, 256, 210, {208, -1}},
+    {"Q6_K q4 512x2048", 14, 512, 2048, 256, 210, {208, -1}},
     {"Q3_K 2560x10240", 11, 2560, 10240, 256, 110, {108, -1}},
     {"Q3_K 2560x12288", 11, 2560, 12288, 256, 110, {108, -1}},
     {"Q3_K 2560x6144", 11, 2560, 6144, 256, 110, {108, -1}},
@@ -490,7 +495,7 @@ int main(int argc, char** argv) {
     }
     cudaStream_t s;
     cudaStreamCreate(&s);
-#if !defined(STRATA_HIP_GFX906)
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (g_persist || g_ab) {
         int dev = 0, l2 = 0, maxp = 0, maxw = 0;
         cudaGetDevice(&dev);
