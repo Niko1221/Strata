@@ -1,6 +1,53 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
+    <img src="app/host/public/brand/strata-lockup-light.svg" alt="The Strats" width="340">
+  </picture>
+</p>
+
+<h3 align="center">The Strats</h3>
+<p align="center">An actively developed fork of <a href="https://github.com/Niko1221/Strata">Strata</a> — with a rebuilt native macOS app, a modular interface, and a Rust safety guard that keeps your machine yours.</p>
+
+<p align="center">
+  <a href="https://github.com/Giathinh1234/Strata/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/status-v0.1.0%20pre--release-0ab887" alt="v0.1.0 pre-release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Giathinh1234/Strata" alt="MIT license"></a>
+</p>
+
+<p align="center"><img src="app/thestats/docs/shots/01-stats.png" alt="The Strats — Stats screen" width="860"></p>
+
+## What The Strats adds
+
+- **A real native app.** `The Strats.app` is its own macOS app (own bundle ID, own port, own settings) — it never touches an upstream Strata install's server, config, or system settings. On first run it asks once: start fresh, or import your Strata settings *into The Strats only* (nothing moves, the original files stay byte-identical).
+- **A modular, rebuilt UI.** Stats, Chat (wired to the real host API), Models, and Settings as clean feature modules with a shared design system — dark/light/system themes, ⌘K command palette, responsive down to phone width.
+- **A Rust machine guard.** A tiny native daemon (`app/machine-guard/rust`) watches RAM pressure, swap, and power draw, and steps the memory cap down before the machine thrashes. Three modes: **Normal** (7.9 GB ceiling, backs down automatically), **Performance** (12 GB), and **Sport+** (whole machine, safety guard off after a timed warning). Auto cap sizes itself to your RAM.
+- **Honest temperatures.** Thermal pressure and battery temperature need no permission. CPU/GPU die temperatures ask once, with your explicit consent — and if macOS doesn't expose them, the app says so instead of inventing a number.
+- **Qwen4-35B-A3B in the GUI.** Launch/stop Qwen4 straight from the Models screen on a 16 GB Mac (measured ~19 tok/s locally) — no terminal copy-paste.
+- **OpenCode linking.** One toggle in Settings publishes your installed models into OpenCode's config (`strata/*`), with a backup taken first.
+- **Updates from this fork.** The app checks this repo's releases (versions before 1.0 are shipped as pre-releases).
+
+## Install
+
+Download **v0.1.0 (pre-release)** from [Releases](https://github.com/Giathinh1234/Strata/releases/tag/v0.1.0) — `Strats_0.1.0.dmg`. The build is ad-hoc signed, not yet notarized, so first launch is right-click → Open. Signing/notarization steps live in `docs/RELEASING.md`.
+
+Run from source instead:
+
+```sh
+cd app/thestats && npm install && npm run dev   # UI + thermal helper + host
+```
+
+App internals are documented in `app/thestats/README.md`; the portable guard library in `app/machine-guard/README.md`.
+
+## Status
+
+Actively developed. Engine tuning (Qwen4 on 16 GB Macs), the native app, and the machine guard all landed on the `feat/mac-tune-arena` branch; the upstream shared-settings work (app ↔ CLI, PRs #7470/#7471) is included. Original engine work remains upstream's — credited below.
+
+---
+
+<sub>Below: the original Strata README, kept as-is for the upstream project this fork builds on.</sub>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
     <img src="app/host/public/brand/strata-lockup-light.svg" alt="Strata" width="340">
   </picture>
 </p>
