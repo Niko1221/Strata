@@ -45,6 +45,14 @@ export interface HostNativeState {
     context?: { maxTokens?: number; usedTokens?: number };
   }>;
   defaultId?: string | null;
+  jobs?: Array<{
+    id?: string;
+    kind?: string;
+    state?: string;
+    summary?: string | null;
+    error?: string | null;
+    model?: string;
+  }>;
   catalog?: unknown;
   installed?: {
     models?: Array<{

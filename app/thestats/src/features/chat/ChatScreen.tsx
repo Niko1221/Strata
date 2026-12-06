@@ -120,12 +120,33 @@ export function ChatScreen() {
   const input = useRef<HTMLTextAreaElement>(null);
   const abort = useRef<AbortController | null>(null);
   const hostLiveRef = useRef(false);
+  // Synchronous mirror of `sessions`: stream frames patch it immediately, so
+  // the save in send()'s finally sees the final text/error, not a stale
+  // render. (The saved copy of a failed turn used to lose its error.)
+  const sessionsRef = useRef<ChatSession[]>([]);
+  // Loading bar while the model loads or the first answer is on its way:
+  // a stage label plus a percent that creeps from the stage's base until
+  // the next stage (or the answer) takes over.
+  const [wait, setWait] = useState<{ label: string; base: number; since: number } | null>(null);
+  const [waitTick, setWaitTick] = useState(Date.now());
+  const setStage = useCallback((label: string, base: number) => {
+    setWait((current) => current && current.label === label ? current : { label, base, since: current?.since ?? Date.now() });
+  }, []);
   const activeRef = useRef<ChatSession | undefined>(undefined);
   const active = sessions.find((session) => session.id === activeId) ?? sessions[0];
   activeRef.current = active;
+  sessionsRef.current = sessions;
+
+  useEffect(() => {
+    if (!wait) return;
+    const timer = window.setInterval(() => setWaitTick(Date.now()), 250);
+    return () => window.clearInterval(timer);
+  }, [wait !== null]);
 
   const patchSession = useCallback((sessionId: string, change: (session: ChatSession) => ChatSession) => {
-    setSessions((current) => current.map((session) => session.id === sessionId ? change(session) : session));
+    const next = sessionsRef.current.map((session) => session.id === sessionId ? change(session) : session);
+    sessionsRef.current = next;
+    setSessions(next);
   }, []);
 
   const updateMessage = useCallback((sessionId: string, messageId: string, patch: Partial<ChatMessage>) => {
@@ -201,7 +222,9 @@ export function ChatScreen() {
     if (node) node.scrollTop = node.scrollHeight;
   }, [active?.messages, streaming]);
 
-  useEffect(() => () => abort.current?.abort(), []);
+  // No abort-on-unmount: leaving Chat mid-answer used to kill the turn
+  // silently (empty assistant bubble, nothing saved). The stream keeps
+  // running and saves when it lands; the Stop button ends a turn on purpose.
 
   const stop = () => {
     const session = activeRef.current;
@@ -247,20 +270,68 @@ export function ChatScreen() {
 
     const controller = new AbortController();
     abort.current = controller;
+    setWait({ label: 'Starting…', base: 8, since: Date.now() });
     try {
+      // The health check that decides demo-vs-host runs once at mount and
+      // can latch "offline" if the host was busy then. Retry once here so a
+      // loaded model is never missed because of that first race.
+      if (!hostLiveRef.current) {
+        const health = await hostHealth();
+        if (health) {
+          hostLiveRef.current = true;
+          setHostLive(true);
+        }
+      }
       let nativeModelId: string | undefined;
       if (hostLiveRef.current) {
-        const native = await nativeState();
-        nativeModelId = native?.defaultId ?? native?.instances?.[0]?.id;
+        // Wait for a ready instance instead of firing a turn at a model
+        // that is still loading (or not loaded at all): the idle-looking
+        // failure this replaces read as "chat is broken" in the app.
+        const readyInstance = (native: Awaited<ReturnType<typeof nativeState>>) =>
+          native?.instances?.find((instance) => instance.status === 'ready' && instance.id === native.defaultId)
+          ?? native?.instances?.find((instance) => instance.status === 'ready');
+        let native = await nativeState();
+        let ready = readyInstance(native);
+        if (!ready) {
+          const loadingInstance = native?.instances?.find((instance) => instance.status === 'loading');
+          const runningJob = [...(native?.jobs ?? [])].reverse().find((job) => job.kind === 'load' && job.state === 'running');
+          if (loadingInstance || runningJob) {
+            setStage(`Loading ${loadingInstance?.label ?? runningJob?.model ?? 'the model'}…`, 30);
+            const deadline = Date.now() + 120_000;
+            while (!ready && Date.now() < deadline && !controller.signal.aborted) {
+              await new Promise((resolve) => window.setTimeout(resolve, 2000));
+              native = await nativeState();
+              ready = readyInstance(native);
+            }
+          }
+        }
+        if (!ready) {
+          const failedJob = [...(native?.jobs ?? [])].reverse().find((job) => job.kind === 'load' && job.state === 'error');
+          const message = failedJob
+            ? `The model could not be loaded: ${failedJob.error ?? failedJob.summary ?? 'the load failed'}. You can retry from Models.`
+            : 'No model is loaded yet. Load one in Models (or with the strata CLI), then send again.';
+          updateMessage(session.id, assistantId, { streaming: false, error: message });
+          toast(message, 'danger');
+          return;
+        }
+        nativeModelId = ready.id;
       }
       await streamChat({ sessionId: session.id, message: text, history, nativeModelId, thinking: 'Medium' }, (frame: ChatFrame) => {
         const type = String(frame.type ?? '');
-        if (type === 'delta') {
+        if (type === 'queued') {
+          setStage('Queued…', 10);
+        } else if (type === 'start') {
+          const model = typeof frame.model === 'string' && frame.model ? frame.model : 'the model';
+          setStage(`Starting ${model}…`, 18);
+        } else if (type === 'delta') {
           const addition = String(frame.text ?? '');
-          if (addition) patchSession(session.id, (current) => ({
+          if (addition) {
+            setStage('Writing the answer…', 80);
+            patchSession(session.id, (current) => ({
             ...current,
             messages: current.messages.map((message) => message.id === assistantId ? { ...message, content: message.content + addition } : message),
           }));
+          }
         } else if (type === 'reasoning') {
           const addition = String(frame.text ?? '');
           if (addition) patchSession(session.id, (current) => ({
@@ -269,6 +340,10 @@ export function ChatScreen() {
           }));
         } else if (type === 'status') {
           const text = String(frame.text ?? '').trim();
+          const phase = String(frame.phase ?? frame.code ?? '');
+          if (phase.includes('reading')) setStage('Reading your message…', 34);
+          else if (phase.includes('thinking') || phase.includes('reason')) setStage(text || 'Thinking…', 55);
+          else if (text) setStage(text, 68);
           if (text) updateMessage(session.id, assistantId, { activity: [...(activeRef.current?.messages.find((message) => message.id === assistantId)?.activity ?? []), text].slice(-12) });
         } else if (type === 'stats') {
           updateMessage(session.id, assistantId, {
@@ -301,7 +376,8 @@ export function ChatScreen() {
     } finally {
       abort.current = null;
       setStreaming(null);
-      const saved = activeRef.current?.id === session.id ? activeRef.current : nextSession;
+      setWait(null);
+      const saved = sessionsRef.current.find((item) => item.id === session.id) ?? nextSession;
       if (saved) void persist(saved);
     }
   };
@@ -362,6 +438,17 @@ export function ChatScreen() {
             <Button variant="secondary" size="sm" icon="plus" onClick={newChat}>New chat</Button>
           </div>
         </div>
+
+        {wait ? (() => {
+          const elapsed = Math.max(0, Math.floor((waitTick - wait.since) / 1000));
+          const pct = Math.min(92, wait.base + elapsed * 0.5);
+          return (
+            <div className="chat-progress" role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label={wait.label}>
+              <div className="chat-progress__track"><div className="chat-progress__fill" style={{ width: `${pct}%` }} /></div>
+              <span className="chat-progress__label">{wait.label} · {elapsed}s</span>
+            </div>
+          );
+        })() : null}
 
         <div className="chat__mobile-sessions">
           <select className="select" value={active?.id ?? ''} aria-label="Conversation" onChange={(event) => setActiveId(event.target.value)}>

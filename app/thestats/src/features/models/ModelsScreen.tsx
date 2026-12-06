@@ -92,6 +92,7 @@ export function ModelsScreen() {
   const [models, setModels] = useState<ModelInfo[]>([]);
   const [hostLive, setHostLive] = useState(false);
   const [loading, setLoading] = useState<string | null>(null);
+  const [loadLabel, setLoadLabel] = useState('');
   const [unloading, setUnloading] = useState<string | null>(null);
   const [qwen4, setQwen4] = useState<Qwen4Status | null>(null);
   const [stoppingQwen4, setStoppingQwen4] = useState(false);
@@ -202,15 +203,38 @@ export function ModelsScreen() {
       return;
     }
     setLoading(model.id);
+    setLoadLabel(`Starting ${model.name}…`);
     try {
-      await loadNativeModel(model.id);
-      toast(`Load started for ${model.name}. Follow it in Stats or Models.`, 'success');
+      const job = await loadNativeModel(model.id) as { id?: string } | null;
+      // Follow the load job to its end so the card says what is happening
+      // (and the user learns the model is usable) instead of a spinner
+      // that stops the moment the job merely starts.
+      const started = Date.now();
+      for (;;) {
+        await new Promise((resolve) => window.setTimeout(resolve, 3000));
+        if (Date.now() - started > 180_000) break;
+        const native = await nativeState();
+        if (!native) continue;
+        const instance = native.instances?.find((item) => item.model === model.id);
+        const current = job?.id ? native.jobs?.find((item) => item.id === job.id) : undefined;
+        const elapsed = Math.round((Date.now() - started) / 1000);
+        setLoadLabel(current?.summary ? `${current.summary} · ${elapsed}s` : `Loading ${model.name}… · ${elapsed}s`);
+        if (instance?.status === 'ready') {
+          toast(`${model.name} is ready. Open Chat to use it.`, 'success');
+          break;
+        }
+        if (current?.state === 'error') {
+          toast(`Load failed: ${current.error ?? current.summary ?? 'the load failed'}`, 'danger');
+          break;
+        }
+      }
       const [library, native] = await Promise.all([listModels(), nativeState()]);
       setModels(mapModels(library, native, telemetry.decodeTps));
     } catch (error) {
       toast(error instanceof Error ? error.message : 'The model could not be loaded.', 'danger');
     } finally {
       setLoading(null);
+      setLoadLabel('');
     }
   };
 
@@ -316,6 +340,7 @@ export function ModelsScreen() {
                 ) : (
                   <Button variant="primary" size="sm" icon="play" loading={loading === model.id} onClick={() => void load(model)}>Load</Button>
                 )}
+                {loading === model.id && loadLabel ? <p className="fine model-card__loadlabel">{loadLabel}</p> : null}
               </div>
             </Card>
           ))}
