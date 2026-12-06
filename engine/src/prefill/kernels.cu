@@ -3240,15 +3240,25 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               uint16_t* __restrict__ mixed_h,
                                                               int64_t T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
     union UpSmem {
         struct {
-            __align__(16) uint16_t sA[2][UC_BM][UC_LD];
-            __align__(16) uint16_t sB[2][HC * UC_BD][UC_LD];
-        } g;
-        __align__(16) uint16_t sO[2][UC_BM][UC_BD];   // coalesced uint4 staging for mixed16 / mixed_h (0 extra SMEM)
+            __align__(16) uint16_t sA[UC_BM][UC_LD];       // 10,240 B
+            __align__(16) uint16_t sB[HC * UC_BD][UC_LD];  // 10,240 B
+        } g[2];                                            // 40,960 B
+        struct {
+            __align__(16) float sR[UC_BM][UC_BD];          // 16,384 B (XOR-swizzled float4: q ^ (r & 7))
+            __align__(16) float sRs[UC_BM][HC];            //  2,048 B
+            __align__(16) float sW[HC][UC_BD];             //    512 B
+            __align__(16) uint8_t pad_[1536];              // pad to 20,480 B to match g[buf]
+        } ep[2];                                           // 40,960 B
+        struct {
+            __align__(16) float sF[UC_BM][UC_BD];          // 16,384 B (XOR-swizzled float4: q ^ (r & 7))
+            __align__(16) uint16_t sO[2][UC_BM][UC_BD];    // 16,384 B (XOR-swizzled uint4: q ^ (r & 3))
+        } out;                                             // 32,768 B <= 40,960 B
     };
     static_assert(sizeof(UpSmem) == sizeof(uint16_t) * 2 * (UC_BM + HC * UC_BD) * UC_LD,
-                  "sO must fit inside sA+sB with zero extra SMEM");
+                  "ep/out must fit inside g[2] with zero extra SMEM");
     __shared__ UpSmem sm;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
     // blocks column-tile fastest: the blocks in flight share a token tile (its lo16 rows stay in L2, the epilogue's R
@@ -3257,20 +3267,38 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     const int d0 = blockIdx.x * UC_BD;
     // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM
     for (int i = tid; i < UC_BM * HC; i += 256) {
-        const int64_t t = t0 + i / HC;
-        if (t < T) uc_pf_l2(R + t * D + (i % HC) * N + d0);
+        const int64_t t = t0 + (i >> 2);
+        if (t < T) uc_pf_l2(R + t * D + (i & 3) * N + d0);
     }
     auto stage = [&](int kc, int buf) {
-        for (int i = tid; i < UC_BM * (UC_KC / 8); i += 256) {
-            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 2, q = i & 3;
             const int64_t t = t0 + r < T ? t0 + r : T - 1;   // the last tile's missing rows read a real row, unused
-            uc_cp16(&sm.g.sA[buf][r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
-        }
-        for (int i = tid; i < HC * UC_BD * (UC_KC / 8); i += 256) {
-            const int r = i / (UC_KC / 8), q = i % (UC_KC / 8);
-            uc_cp16(&sm.g.sB[buf][r][q * 8], wu + ((int64_t) (r / UC_BD) * N + d0 + r % UC_BD) * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sm.g[buf].sA[r][q * 8], lo16 + t * LR + kc * UC_KC + q * 8);
+            uc_cp16(&sm.g[buf].sB[r][q * 8], wu + ((int64_t) (r >> 5) * N + d0 + (r & 31)) * LR + kc * UC_KC + q * 8);
         }
         asm volatile("cp.async.commit_group;\n" ::);
+    };
+    auto stage_R = [&](int c, int buf) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 3, q = i & 7;
+            const int64_t t = t0 + r < T ? t0 + r : T - 1;
+            uc_cp16(&sm.ep[buf].sR[r][(q ^ (r & 7)) << 2], R + t * D + c * N + d0 + (q << 2));
+        }
+    };
+    auto stage_rs_w = [&](int buf) {
+        if (tid < UC_BM) {
+            const int64_t t = t0 + tid < T ? t0 + tid : T - 1;
+            uc_cp16(&sm.ep[buf].sRs[tid][0], rs + t * HC);
+        } else if (tid < UC_BM + HC * (UC_BD / 4)) {
+            const int j = tid - UC_BM;
+            const int c = j >> 3, q = j & 7;
+            uc_cp16(&sm.ep[buf].sW[c][q << 2], w + c * N + d0 + (q << 2));
+        }
     };
     float acc[2][HC][2][4];
 #pragma unroll
@@ -3282,25 +3310,29 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
 #pragma unroll
                 for (int i = 0; i < 4; ++i) acc[mt][c][s][i] = 0.0f;
     constexpr int NK = LR / UC_KC;
+    constexpr int INIT_BUF = ((NK - 1) & 1) ^ 1;
     stage(0, 0);
     for (int kc = 0; kc < NK; ++kc) {
         const int buf = kc & 1;
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
         if (kc + 1 < NK) {
             stage(kc + 1, buf ^ 1);
-            asm volatile("cp.async.wait_group 1;\n" ::);
         } else {
-            asm volatile("cp.async.wait_group 0;\n" ::);
+            // Overlap coalesced cp.async of R[c=0], rs, and w into the free half-buffer with the final GEMM K-slice
+            stage_R(0, buf ^ 1);
+            stage_rs_w(buf ^ 1);
+            asm volatile("cp.async.commit_group;\n" ::);
         }
-        __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < UC_KC / 16; ++ks) {
             unsigned a[2][4];
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sm.g.sA[buf][wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
+            for (int mt = 0; mt < 2; ++mt) uc_ldm4(a[mt], &sm.g[buf].sA[wm * 32 + mt * 16 + (lane & 15)][ks * 16 + (lane >> 4) * 8]);
 #pragma unroll
             for (int c = 0; c < HC; ++c) {
                 unsigned b[4];   // b[0..1]: columns 0-7 of this warp's 16, b[2..3]: 8-15 (k 0-7, 8-15 each)
-                uc_ldm4(b, &sm.g.sB[buf][c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
+                uc_ldm4(b, &sm.g[buf].sB[c * UC_BD + wn * 16 + (lane & 7) + ((lane >> 4) << 3)][ks * 16 + ((lane >> 3) & 1) * 8]);
 #pragma unroll
                 for (int mt = 0; mt < 2; ++mt) {
                     uc_mma(acc[mt][c][0], a[mt], b[0], b[1]);
@@ -3308,55 +3340,101 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                 }
             }
         }
-        __syncthreads();   // every read of `buf` before stage(kc + 2) refills it (and before sm.sO reuse below)
     }
+    // Stream-pipelined epilogue: double-buffer R[c] via 128B-coalesced cp.async.cg, keeping exact gr_mix_r_kernel order
+    float smv[2][2][2][2];
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int s = 0; s < 2; ++s) { smv[mt][h][s][0] = 0.0f; smv[mt][h][s][1] = 0.0f; }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const int rbuf = INIT_BUF ^ (c & 1);
+        asm volatile("cp.async.wait_group 0;\n" ::);
+        __syncthreads();
+        if (c + 1 < HC) {
+            stage_R(c + 1, rbuf ^ 1);
+            asm volatile("cp.async.commit_group;\n" ::);
+        }
+        float2 w2_reg[2];
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            const int col = wn * 16 + s * 8 + (lane & 3) * 2;
+            w2_reg[s] = *reinterpret_cast<const float2*>(&sm.ep[INIT_BUF].sW[c][col]);
+        }
+#pragma unroll
+        for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const int r = wm * 32 + mt * 16 + (lane >> 2) + h * 8;
+                const float rsc = sm.ep[INIT_BUF].sRs[r][c];
+#pragma unroll
+                for (int s = 0; s < 2; ++s) {
+                    const int col = wn * 16 + s * 8 + (lane & 3) * 2;
+                    const int sw_col = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
+                    const float2 r2 = *reinterpret_cast<const float2*>(&sm.ep[rbuf].sR[r][sw_col]);
+                    const float x0 = r2.x * rsc * w2_reg[s].x, x1 = r2.y * rsc * w2_reg[s].y;   // gr_mix_r_kernel's order
+                    smv[mt][h][s][0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), smv[mt][h][s][0]);
+                    smv[mt][h][s][1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), smv[mt][h][s][1]);
+                }
+            }
+    }
+    __syncthreads();   // every read of ep[] before reusing SMEM for coalesced out[]
 #pragma unroll
     for (int mt = 0; mt < 2; ++mt)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int r = wm * 32 + mt * 16 + (lane >> 2) + h * 8;
-            const int64_t t = t0 + r;
-            if (t >= T) continue;
 #pragma unroll
             for (int s = 0; s < 2; ++s) {
                 const int col = wn * 16 + s * 8 + (lane & 3) * 2;
-                const int d = d0 + col;
-                float smv[2] = {0.0f, 0.0f};
-#pragma unroll
-                for (int c = 0; c < HC; ++c) {
-                    const float2 r2 = *reinterpret_cast<const float2*>(R + t * D + c * N + d);
-                    const float2 w2 = *reinterpret_cast<const float2*>(w + c * N + d);
-                    const float rsc = rs[t * HC + c];
-                    const float x0 = r2.x * rsc * w2.x, x1 = r2.y * rsc * w2.y;   // gr_mix_r_kernel's order
-                    smv[0] = fmaf(x0, sigm(acc[mt][c][s][h * 2 + 0]), smv[0]);
-                    smv[1] = fmaf(x1, sigm(acc[mt][c][s][h * 2 + 1]), smv[1]);
+                const float v0 = smv[mt][h][s][0] / (float) HC;
+                const float v1 = smv[mt][h][s][1] / (float) HC;
+                if (mixed) {
+                    const int sw_f = (((col >> 2) ^ (r & 7)) << 2) | (col & 3);
+                    *reinterpret_cast<float2*>(&sm.out.sF[r][sw_f]) = make_float2(v0, v1);
                 }
-                smv[0] /= (float) HC;
-                smv[1] /= (float) HC;
-                if (mixed) *reinterpret_cast<float2*>(mixed + t * N + d) = make_float2(smv[0], smv[1]);
-                if (mixed16)
-                    *reinterpret_cast<uint32_t*>(&sm.sO[0][r][col]) =
-                        (uint32_t) act16(smv[0]) | ((uint32_t) act16(smv[1]) << 16);
-                if (mixed_h)
-                    *reinterpret_cast<uint32_t*>(&sm.sO[1][r][col]) =
-                        (uint32_t) hf(smv[0]) | ((uint32_t) hf(smv[1]) << 16);
+                if (mixed16) {
+                    const int sw_o = (((col >> 3) ^ (r & 3)) << 3) | (col & 7);
+                    *reinterpret_cast<uint32_t*>(&sm.out.sO[0][r][sw_o]) =
+                        (uint32_t) act16(v0) | ((uint32_t) act16(v1) << 16);
+                }
+                if (mixed_h) {
+                    const int sw_o = (((col >> 3) ^ (r & 3)) << 3) | (col & 7);
+                    *reinterpret_cast<uint32_t*>(&sm.out.sO[1][r][sw_o]) =
+                        (uint32_t) hf(v0) | ((uint32_t) hf(v1) << 16);
+                }
             }
         }
-    if (mixed16 || mixed_h) {
-        __syncthreads();
-        constexpr int QPR = UC_BD / 8;
+    __syncthreads();
+    if (mixed) {
 #pragma unroll
-        for (int i = tid; i < UC_BM * QPR; i += 256) {
-            const int r = i / QPR;
-            const int q = i % QPR;
+        for (int k = 0; k < 4; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 3, q = i & 7;
             const int64_t t = t0 + r;
             if (t < T) {
+                *reinterpret_cast<float4*>(mixed + t * N + d0 + (q << 2)) =
+                    *reinterpret_cast<const float4*>(&sm.out.sF[r][(q ^ (r & 7)) << 2]);
+            }
+        }
+    }
+    if (mixed16 || mixed_h) {
+#pragma unroll
+        for (int k = 0; k < 2; ++k) {
+            const int i = tid + k * 256;
+            const int r = i >> 2, q = i & 3;
+            const int64_t t = t0 + r;
+            if (t < T) {
+                const int sw_o = (q ^ (r & 3)) << 3;
                 if (mixed16)
-                    *reinterpret_cast<uint4*>(mixed16 + t * N + d0 + q * 8) =
-                        *reinterpret_cast<const uint4*>(&sm.sO[0][r][q * 8]);
+                    *reinterpret_cast<uint4*>(mixed16 + t * N + d0 + (q << 3)) =
+                        *reinterpret_cast<const uint4*>(&sm.out.sO[0][r][sw_o]);
                 if (mixed_h)
-                    *reinterpret_cast<uint4*>(mixed_h + t * N + d0 + q * 8) =
-                        *reinterpret_cast<const uint4*>(&sm.sO[1][r][q * 8]);
+                    *reinterpret_cast<uint4*>(mixed_h + t * N + d0 + (q << 3)) =
+                        *reinterpret_cast<const uint4*>(&sm.out.sO[1][r][sw_o]);
             }
         }
     }
@@ -3498,7 +3576,7 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
     check("gr_upmix");
     return true;
 #else
-    if (T <= 0 || (((uintptr_t) mixed & 7u) != 0) || (((uintptr_t) mixed16 | (uintptr_t) mixed_h) & 15u) != 0) return false;
+    if (T <= 0 || (((uintptr_t) lo16 | (uintptr_t) w_up | (uintptr_t) R | (uintptr_t) rs | (uintptr_t) w_norm | (uintptr_t) mixed | (uintptr_t) mixed16 | (uintptr_t) mixed_h) & 15u) != 0) return false;
     static strata::core::PerDeviceFlag<> ok_dev;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
