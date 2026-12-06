@@ -1,0 +1,44 @@
+{
+ "taskId": "UPSTREAM-209BE8E61",
+ "report": "FAST_RUN_REPORT",
+ "window": "32k",
+ "profile": "qwen4-abiray IQ4_XS; ctx 32768; kv fp16; spec 2; chunk 2048; промпт 17 956 ток; ген 256",
+ "baseline": {
+  "window": "32k",
+  "profile": "тот же (старый exe G:/tmp/build-q4lite-df2/strata.exe)",
+  "pp_tok_s": 565.2,
+  "tg_tok_s": 57.7
+ },
+ "runs": [
+  {
+   "window": "32k",
+   "pp_tok_s": 550.0,
+   "tg_tok_s": 52.7,
+   "slots": 1920,
+   "drafts": "27/56",
+   "note": "merge-кандидат f0343f3d2, exe 04:53"
+  },
+  {
+   "window": "32k",
+   "pp_tok_s": 547.2,
+   "tg_tok_s": 68.4,
+   "slots": 1920,
+   "drafts": "166/191",
+   "note": "тот же exe"
+  },
+  {
+   "window": "32k",
+   "pp_tok_s": 536.4,
+   "tg_tok_s": 63.3,
+   "slots": 1920,
+   "drafts": "189/227",
+   "note": "тот же exe"
+  }
+ ],
+ "decision": "flag",
+ "decisionNote": "pp 536–550 против базы 565 (−2,7…−5,1 %), tg в норме (52,7–68,4 против 57,7); в пределах разброса прежних серий (532–560), но фиксируется как flag до паритета ответов.",
+ "evidence": [
+  "merge-028/fast/merge-fast{1,2,3}-engine.log",
+  "q4cmp/speed.jsonl (база abiray-32k)"
+ ]
+}

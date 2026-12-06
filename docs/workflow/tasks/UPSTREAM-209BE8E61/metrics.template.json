@@ -1,32 +1,74 @@
 {
-  "taskId": "UPSTREAM-209BE8E61",
-  "metrics": {
-    "32k": {
-      "profile": "",
-      "baseline": {
-        "window": "32k",
-        "profile": ""
-      },
-      "runs": [],
-      "decision": "pass"
+ "taskId": "UPSTREAM-209BE8E61",
+ "metrics": {
+  "32k": {
+   "profile": "qwen4-abiray IQ4_XS; ctx 32768; kv fp16; spec 2; chunk 2048; 17956 промпт / 256 ген",
+   "baseline": {
+    "window": "32k",
+    "profile": "тот же (старый exe q4lite-df2)",
+    "pp_tok_s": 565.2,
+    "tg_tok_s": 57.7
+   },
+   "runs": [
+    {
+     "window": "32k",
+     "pp_tok_s": 550.0,
+     "tg_tok_s": 52.7,
+     "slots": 1920,
+     "drafts": "27/56"
     },
-    "160k": {
-      "profile": "",
-      "baseline": {
-        "window": "160k",
-        "profile": ""
-      },
-      "runs": [],
-      "decision": "progress"
+    {
+     "window": "32k",
+     "pp_tok_s": 547.2,
+     "tg_tok_s": 68.4,
+     "slots": 1920,
+     "drafts": "166/191"
     },
-    "200k": {
-      "profile": "",
-      "baseline": {
-        "window": "200k",
-        "profile": ""
-      },
-      "runs": [],
-      "decision": "progress"
+    {
+     "window": "32k",
+     "pp_tok_s": 536.4,
+     "tg_tok_s": 63.3,
+     "slots": 1920,
+     "drafts": "189/227"
     }
+   ],
+   "decision": "flag"
+  },
+  "160k": {
+   "profile": "qwen4-abiray IQ4_XS; kv q4_0; spec 2; chunk 2048; 17956 промпт / 256 ген",
+   "baseline": {
+    "window": "160k",
+    "profile": "qwen4-abiray IQ4_XS; kv q4_0; spec 2; chunk 2048; 17956 промпт / 256 ген",
+    "pp_tok_s": 615.3,
+    "tg_tok_s": 57.5
+   },
+   "runs": [
+    {
+     "window": "160k",
+     "pp_tok_s": 666.0,
+     "tg_tok_s": 52.2,
+     "slots": 1635
+    }
+   ],
+   "decision": "progress"
+  },
+  "200k": {
+   "profile": "qwen4-abiray IQ4_XS; kv q4_0; spec 2; chunk 2048; 17956 промпт / 256 ген",
+   "baseline": {
+    "window": "200k",
+    "profile": "qwen4-abiray IQ4_XS; kv q4_0; spec 2; chunk 2048; 17956 промпт / 256 ген",
+    "pp_tok_s": 665.9,
+    "tg_tok_s": 34.5
+   },
+   "runs": [
+    {
+     "window": "200k",
+     "pp_tok_s": 633.1,
+     "tg_tok_s": 55.1,
+     "slots": 1456
+    }
+   ],
+   "decision": "no_change"
   }
+ }
 }
