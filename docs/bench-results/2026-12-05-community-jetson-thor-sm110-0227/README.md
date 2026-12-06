@@ -166,6 +166,56 @@ machine. Qwen4 decodes steadier with context (43 / 42 / 42 tok/s where Qwen3.6 f
 slower (853-903 against 1354-1508 tok/s). The suite's profile is `qwen3.8-flash-next-thinking` for both runs - the
 suite has no Qwen4 profile in 0.2.28.
 
+### The three `.strata` tiers, and the context that comes free
+
+Same component, same protocol, one server per arm, 4 slots, `standard-v1` (medians of 3) and `serving-smoke`:
+
+| tier (files on disk) | experts resident | load | short decode | 4K prompt / decode / TTFT | 16K prompt / decode / TTFT | sanity | run id |
+| --- | ---: | ---: | ---: | --- | --- | ---: | --- |
+| `Compact` 11.49 GB + PLE-Q8_0 21.76 GB | 8.00 GiB | 1.5 s | 43.3 | 903.0 / 41.5 / 4.5 | 853.2 / 42.3 / 19.2 | 9/12 | `20261205T161712Z-99eaff41` |
+| `Balanced` 22.64 GB | 18.20 GiB | 10.3 s | 44.0 | 889.7 / 44.3 / 4.6 | 850.1 / 40.1 / 19.3 | **10/12** | `20261205T225331Z-acd267de` |
+| `Ultra` 28.08 GB | 23.27 GiB | 23.1 s | **47.2** | 878.6 / 41.3 / 4.6 | 840.2 / 42.4 / 19.5 | **10/12** | `20261205T230323Z-64a0ec1e` |
+
+Three tiers within about 5 % of each other on speed on this pool: the bigger packs pay for themselves in load time
+(1.5 s → 23.1 s) and in the sanity cells (9/12 → 10/12, both bigger tiers), not much in tokens/s. `Ultra`'s 47.2 short
+decode against `Compact`'s 43.3 is the largest gap between them; at 16K it is the other way round (40.1 for Balanced
+against 42.4 for Ultra). Nothing here says a tier is wrong; it says the Thor's q4_lite speed is set by the memory
+system, not by how much of the model is resident.
+
+The context, measured with `serving-smoke` (serial / four-up / four-up TTFT), all with the same four slots:
+
+| context | serial tok/s | four-up tok/s | four-up TTFT s | mixers state arena for 4 slots | run id |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 32768 | 28.4 | 43.0 | 1.26 | 2121.6 MiB | `2f2806deecef469b9db3f96314ec25c8` |
+| 131072 | **29.4** | **43.7** | 1.32 | 6685.4 MiB | (in `qwen4-compact-128k-smoke/`) |
+| 262144 | 29.3 | 43.6 | 1.25 | 12770.4 MiB | (in `qwen4-compact-256k-smoke/`) |
+
+and the `standard-v1` cells at those contexts (medians of 3): 128K `920.6 / 42.1 / 4.4` at 4K and `871.1 / 42.8 / 18.8`
+at 16K (`20261205T230811Z-eef7d288`); `921.6 / 42.0 / 4.4` and `873.4 / 42.9 / 18.8` at 256K
+(`20261205T231249Z-a2f006a8`). **Allocating eight times the context costs nothing measurable** on this part: decode
+stays 42-43 tok/s, prefill at 16K is if anything slightly faster at the larger contexts, and four slots at 262144
+still fit (the arena grows 2.1 GiB → 12.8 GiB out of a 122.8 GiB pool, `MTP scratch + KV` 506 → 821 MiB). This is the
+q4_lite engine on one unified pool; the Qwen3.6 numbers in the first section of this report are a different model and
+a different pack, and the November branch's `q36` 128K refusal was that pack's KV sizing, not this machine's limit.
+
+Every one of these runs is stamped `nonconforming` by the suite for the same bookkeeping reason as the Compact row
+above: it wants a model file to hash and a `.strata` pack hands it none. The `serving-smoke` runs are `successful`.
+Commands:
+
+```sh
+STRATA_COMPONENTS_DIR=$HOME/q4comp-fat strata launch --family qwen4-35b-a3b --model {compact|balanced|ultra} \
+  --context {32k|128k|256k} --parallel 4 --no-api-key --no-tui --tune skip --yes --port 8090
+strata bench run --url http://127.0.0.1:8090 --suite standard-v1 --out <this folder>/qwen4-<arm>
+strata bench run --url http://127.0.0.1:8090 --suite serving-smoke --out <this folder>/qwen4-<arm>-smoke
+```
+
+The tiers are the three `.strata` builds of the family as published in the public Hugging Face repo
+`strata-engine/Qwen4-35B-A3B-Strata` (`Compact` 11,489,329,152 B, `Balanced` 22,636,199,936 B,
+`Ultra` 28,078,309,376 B, plus `PLE-Q4`/`PLE-Q8_0`, `MTP`, `Vision`, `Loop`); the Terminal fetched and hash-checked
+each against its pin in `terminal/strata_control/qwen4_family.py`. **Not** measured here: the `PLE-Q4` table against
+`PLE-Q8_0` (which is what the fit rule chose for these tiers), the Vision shard and the `Loop` adapter, and the
+family's GGUF builds.
+
 ## The spill guard on this build, measured
 
 `tools/check_cuda_spills.py` over the release libraries of this branch's fat ARM build - the same set the
