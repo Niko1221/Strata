@@ -190,7 +190,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--draft") o.draft_kind = next();
         else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
-        else if (a == "--draft-vocab") o.draft_vocab = next();
+        else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
         else if (a == "--draft-tap") o.draft_tap = next();
         else if (a == "--draft-conf") o.draft_conf = static_cast<float>(std::atof(next()));
         else if (a == "--draft-cap") o.draft_cap = std::atoi(next());
@@ -688,8 +688,11 @@ int main(int argc, char** argv) {
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
+        if (o.mtp_screen && !o.draft_vocab.empty()) { std::fprintf(stderr, "cannot combine --mtp-screen and --draft-vocab\n"); return 2; }
         if (o.mtp_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
+        } else if (!o.draft_vocab.empty()) {
+            if (!mtp.load_draft_vocab(o.draft_vocab, err)) { std::fprintf(stderr, "MTP draft-vocab: %s\n", err.c_str()); return 1; }
         } else if (halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
             std::string serr;
             if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());

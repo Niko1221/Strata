@@ -273,6 +273,151 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
     }
 }
 
+
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s8_split_idx(const int8_t* __restrict__ q, const float* __restrict__ ep, const int* __restrict__ row_ids, int n_rows, int K,
+                                                      const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int lrow = blockIdx.x * RPB + row_in_block;
+    const int nsb = K >> 8;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (lrow < n_rows) {
+        const int row = row_ids[lrow];
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const int8_t* qr = q + static_cast<size_t>(row) * K;
+        const float* er = ep + static_cast<size_t>(row) * (K >> 6);
+#pragma unroll UNR
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const float eff = er[sb * 4 + g];
+            const uint2 w = *reinterpret_cast<const uint2*>(qr + sb * 256 + idx0);
+            const uint32_t ww[2] = {w.x, w.y};
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float s = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                acc[t] += eff * s;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    if (WPR == 1) {
+        if (lane == 0 && lrow < n_rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + lrow] = acc[t];
+    } else {
+        __shared__ float part_sum[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (lane == 0) part_sum[warp][t] = acc[t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && lrow < n_rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float r = part_sum[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
+                out[static_cast<size_t>(t) * out_stride + lrow] = r;
+            }
+        }
+    }
+}
+
+template <int WPR, int UNR, int NT>
+__global__ void __launch_bounds__(128) k_s8f_split_idx(const uint8_t* __restrict__ W, const int* __restrict__ row_ids, int n_rows, int K,
+                                                       const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    constexpr int RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_block = warp / WPR, part = warp % WPR;
+    const int lrow = blockIdx.x * RPB + row_in_block;
+    const int nsb = K >> 8;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    if (lrow < n_rows) {
+        const int row = row_ids[lrow];
+        const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+        const uint8_t* wr = W + static_cast<size_t>(row) * nsb * 262;
+#pragma unroll UNR
+        for (int sb = part; sb < nsb; sb += WPR) {
+            const uint8_t* sbp = wr + static_cast<size_t>(sb) * 262;
+            const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
+            const float eff = Dh * (static_cast<float>(sbp[2 + g]) / 255.0f);
+            const uintptr_t a = reinterpret_cast<uintptr_t>(sbp + 6 + idx0);
+            const uint32_t* wp = reinterpret_cast<const uint32_t*>(a & ~static_cast<uintptr_t>(3));
+            uint32_t ww[2];
+            if (a & 2) {
+                const uint32_t w0 = wp[0], w1 = wp[1], w2 = wp[2];
+                ww[0] = __funnelshift_r(w0, w1, 16);
+                ww[1] = __funnelshift_r(w1, w2, 16);
+            } else {
+                ww[0] = wp[0];
+                ww[1] = wp[1];
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float s = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+                acc[t] += eff * s;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    if (WPR == 1) {
+        if (lane == 0 && lrow < n_rows)
+#pragma unroll
+            for (int t = 0; t < NT; ++t) out[static_cast<size_t>(t) * out_stride + lrow] = acc[t];
+    } else {
+        __shared__ float part_sum[4][NT];
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (lane == 0) part_sum[warp][t] = acc[t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && lrow < n_rows) {
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                float r = part_sum[warp][t];
+#pragma unroll
+                for (int p = 1; p < WPR; ++p) r += part_sum[warp + p][t];
+                out[static_cast<size_t>(t) * out_stride + lrow] = r;
+            }
+        }
+    }
+}
+
+template <int NT>
+void launch_idx(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_s8_split_idx<4, 8, NT><<<n_rows, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
+    else if (nsb >= 4) k_s8_split_idx<2, 8, NT><<<(n_rows + 1) / 2, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
+    else k_s8_split_idx<1, 4, NT><<<(n_rows + 3) / 4, 128, 0, s>>>(q, ep, row_ids, n_rows, K, x, out, out_stride);
+}
+
+template <int NT>
+void launch_f_idx(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, float* out, int out_stride, cudaStream_t s) {
+    const int nsb = K >> 8;
+    if (nsb >= 16) k_s8f_split_idx<4, 8, NT><<<n_rows, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
+    else if (nsb >= 4) k_s8f_split_idx<2, 8, NT><<<(n_rows + 1) / 2, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
+    else k_s8f_split_idx<1, 4, NT><<<(n_rows + 3) / 4, 128, 0, s>>>(W, row_ids, n_rows, K, x, out, out_stride);
+}
+
 }  // namespace
 
 void gemv_s8f(const uint8_t* W, int rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
@@ -316,6 +461,36 @@ void gemv_s8_split(const int8_t* q, const float* ep, int rows, int K, const floa
         case 15: launch<15>(q, ep, rows, K, x, out, out_stride, N, s); break;
         case 16: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
         default: launch<16>(q, ep, rows, K, x, out, out_stride, N, s); break;
+    }
+}
+
+void gemv_s8_split_indexed(const int8_t* q, const float* ep, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (n_rows <= 0 || N <= 0) return;
+    for (int t0 = 0; t0 < N; t0 += 4) {
+        const int nt = (N - t0) < 4 ? (N - t0) : 4;
+        const float* xt = x + static_cast<size_t>(t0) * K;
+        float* ot = out + static_cast<size_t>(t0) * out_stride;
+        switch (nt) {
+            case 1: launch_idx<1>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+            case 2: launch_idx<2>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+            case 3: launch_idx<3>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+            default: launch_idx<4>(q, ep, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+        }
+    }
+}
+
+void gemv_s8f_indexed(const uint8_t* W, const int* row_ids, int n_rows, int K, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+    if (n_rows <= 0 || N <= 0) return;
+    for (int t0 = 0; t0 < N; t0 += 4) {
+        const int nt = (N - t0) < 4 ? (N - t0) : 4;
+        const float* xt = x + static_cast<size_t>(t0) * K;
+        float* ot = out + static_cast<size_t>(t0) * out_stride;
+        switch (nt) {
+            case 1: launch_f_idx<1>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+            case 2: launch_f_idx<2>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+            case 3: launch_f_idx<3>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+            default: launch_f_idx<4>(W, row_ids, n_rows, K, xt, ot, out_stride, s); break;
+        }
     }
 }
 
