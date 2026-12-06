@@ -35,6 +35,7 @@
 #endif
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/gfx11_extra.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
@@ -4974,6 +4975,61 @@ int main(int argc, char** argv) {
         return n > 0 ? n : 0;
     }();
     strata::core::set_primary_device(primary_device);
+    if (strata::core::rdna23_enabled()) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const strata::core::Rdna23Card card = strata::core::rdna23_device_card(primary_device);
+        if (card == strata::core::Rdna23Card::None) {
+            strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
+        } else {
+            auto set_default_env = [](const char* name, const char* val) {
+                if (std::getenv(name) != nullptr) return;
+#if defined(_WIN32)
+                _putenv_s(name, val);
+#else
+                setenv(name, val, 0);
+#endif
+            };
+            // Bitwise-exact decode/prefill/verify defaults for both RX 7900 XT (gfx1100) and RX 6700 XT (gfx1031).
+            set_default_env("STRATA_PLE_COMPACT", "1");
+            set_default_env("STRATA_PLE_COPY_STREAM", "1");
+            set_default_env("STRATA_I8_DEFER", "1");
+            set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
+            if (card == strata::core::Rdna23Card::Rx6700Xt) {
+                const bool gdn_split_unset = std::getenv("STRATA_GDN_SPLIT") == nullptr;
+                static const char* const kRx6700XtExact[][2] = {
+                    {"STRATA_Q8_PACKED", "1"},
+                    {"STRATA_Q6_PACKED", "1"},
+                    {"STRATA_MMVF_ROWS", "1"},
+                    {"STRATA_ATTN_LANECELL", "1"},
+                    {"STRATA_ATTN_MERGE_V2", "1"},
+                    {"STRATA_EXPERT_V2", "1"},
+                    {"STRATA_EXPDEC", "1"},
+                    {"STRATA_TSUM", "1"},
+                    {"STRATA_LFUSE", "1"},
+                    {"STRATA_GDN_SPLIT", "1"},
+                    {"STRATA_QFUSE", "1"},
+                    {"STRATA_PLE_BATCH", "1"},
+                    {"STRATA_HEAD_MIX_MULTI", "1"},
+                    {"STRATA_SMALL_UNR", "3"},
+                    {"STRATA_GR_Q32_G", "2"},
+                    {"STRATA_GR_Q8_PFS", "1"},
+                    {"STRATA_GDN_HEAD", "1"},
+                    {"STRATA_GDN_PP", "2"},
+                    {"STRATA_GDN_CONVL2", "1"},
+                    {"STRATA_GDN_NOY", "1"},
+                    {"STRATA_CVEC_FUSE", "1"},
+                    {"STRATA_PF_PAD", "1"},
+                };
+                for (const auto& kv : kRx6700XtExact) set_default_env(kv[0], kv[1]);
+                if (gdn_split_unset && std::getenv("STRATA_GDN_SPLIT") != nullptr)
+                    strata::core::gdn_split_default_flag() = true;
+            }
+        }
+#else
+        strata::core::rdna23_warn_non_amd(primary_device);
+        strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
+#endif
+    }
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
@@ -6607,7 +6663,35 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            const bool rdna23_ram_guard = strata::core::rdna23_active_for(primary_device);
+#else
+            constexpr bool rdna23_ram_guard = false;
+#endif
+            if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
+                need + experts_ram + (16ull << 30) > *available) {
+                ple_table.close();
+                pio.mode = strata::kernels::PleIo::Mmap;
+                pio.lock = false;
+                pio.keepalive_ms = 0;
+                std::string ram_err;
+                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                    ple_auto_ram = true;
+                    ple_lock_by_policy = ple_table.locked();
+                    std::fprintf(stderr, "strata generate: --ple-io mmap (unlocked) chosen for 60 GiB host under STRATA_RDNA23=1 "
+                                         "(table %.1f GiB + experts %.1f GiB + 16.0 GiB headroom > %.1f GiB available; avoids mlock OOM)\n",
+                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                 (double) *available / (1ull << 30));
+                } else {
+                    std::fprintf(stderr, "strata generate: unlocked mmap PLE table failed (%s); keeping direct reads\n",
+                                 ram_err.c_str());
+                    pio = direct_pio;
+                    if (!ple_table.open(o.ple_gguf, err, pio)) {
+                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = true;

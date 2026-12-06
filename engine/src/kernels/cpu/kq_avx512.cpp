@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace strata::kernels::cpu {
 namespace {
@@ -145,6 +146,203 @@ inline void q4k_tile_n(int k, const Q4KExp* e, int nb, const void* const* act, c
         case 4: q4k_tile<4>(e, nb, act, q8s, res); break;
         case 5: q4k_tile<5>(e, nb, act, q8s, res); break;
         default: q4k_tile<6>(e, nb, act, q8s, res); break;
+    }
+}
+
+// ---- Q5_K x Q8_K: same block structure as Q4_K plus 1 high bit per element from qh[32], and scalar summs accumulator
+// matching dot_q5_K_q8_K_zmm / dot_q5_K_q8_K_opt bit-for-bit.
+struct alignas(64) Q5KExp {
+    __m512i w[4];
+    __m512i s[4];
+    __m128i mins;
+    float xd, xdmin;
+};
+
+inline __m512i q5k_hbit_mask_zmm(int j) {
+    const __m256i lo = _mm256_set1_epi8((char) (1u << (2 * j + 0)));
+    const __m256i hi = _mm256_set1_epi8((char) (1u << (2 * j + 1)));
+    return _mm512_inserti64x4(_mm512_castsi256_si512(lo), hi, 1);
+}
+
+inline void q5k_expand(const block_q5_K* x, int nb, Q5KExp* e) {
+    static constexpr uint32_t kmask1 = 0x3f3f3f3f, kmask2 = 0x0f0f0f0f, kmask3 = 0x03030303;
+    const __m256i m4 = _mm256_set1_epi8(0xF);
+    const __m512i m16 = _mm512_set1_epi8(16);
+    const __m512i hm[4] = {q5k_hbit_mask_zmm(0), q5k_hbit_mask_zmm(1), q5k_hbit_mask_zmm(2), q5k_hbit_mask_zmm(3)};
+    for (int i = 0; i < nb; ++i) {
+        e[i].xd = half_at(&x[i], 0);
+        e[i].xdmin = half_at(&x[i], 1);
+        uint32_t utmp[4];
+        std::memcpy(utmp, x[i].scales, 12);
+        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+        const uint32_t uaux = utmp[1] & kmask1;
+        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+        utmp[2] = uaux;
+        utmp[0] &= kmask1;
+        uint8_t sc[16];
+        std::memcpy(sc, utmp, 16);
+        e[i].mins = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*) (sc + 8)));
+        const __m512i hbits512 = _mm512_broadcast_i64x4(_mm256_loadu_si256((const __m256i*) x[i].qh));
+        for (int j = 0; j < 4; ++j) {
+            e[i].s[j] = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_set1_epi32(sc[2 * j])),
+                                           _mm256_set1_epi32(sc[2 * j + 1]), 1);
+            const __m256i q5bits = _mm256_loadu_si256((const __m256i*) (x[i].qs + 32 * j));
+            const __m512i q5_lo = _mm512_inserti64x4(
+                _mm512_castsi256_si512(_mm256_and_si256(q5bits, m4)),
+                _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4), 1);
+            const __mmask64 hb = _mm512_test_epi8_mask(hbits512, hm[j]);
+            e[i].w[j] = _mm512_mask_add_epi8(q5_lo, hb, q5_lo, m16);
+        }
+    }
+}
+
+template <int NT>
+inline void q5k_tile(const Q5KExp* e, int nb, const void* const* act, const __m128i* q8s_all, float* res) {
+    __m256 acc[NT];
+    float summs[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); summs[t] = 0.0f; }
+    const __m512i zero = _mm512_setzero_si512();
+    const __m128i mzero = _mm_setzero_si128();
+    for (int i = 0; i < nb; ++i) {
+        const Q5KExp& b = e[i];
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            const float d = y->d * b.xd;
+            const float dmin = -y->d * b.xdmin;
+            const __m128i q8s = q8s_all[(size_t) t * (size_t) nb + (size_t) i];
+            const __m128i prod = _mm_madd_epi16(b.mins, q8s);
+            const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
+            const int mtot = _mm_extract_epi32(hsum, 0);
+#if defined(_MSC_VER) && !defined(__clang__)
+            summs[t] = summs[t] + dmin * (float) mtot;
+#else
+            summs[t] = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(dmin), _mm_cvtsi32_ss(_mm_setzero_ps(), mtot), _mm_set_ss(summs[t])));
+#endif
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            __m512i sumi0 = _mm512_dpwssd_epi32(zero, b.s[0], _mm512_dpbusd_epi32(zero, b.w[0], y0));
+            __m512i sumi1 = _mm512_dpwssd_epi32(zero, b.s[1], _mm512_dpbusd_epi32(zero, b.w[1], y1));
+            sumi0 = _mm512_dpwssd_epi32(sumi0, b.s[2], _mm512_dpbusd_epi32(zero, b.w[2], y2));
+            sumi1 = _mm512_dpwssd_epi32(sumi1, b.s[3], _mm512_dpbusd_epi32(zero, b.w[3], y3));
+            const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+            const __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]) + summs[t];
+}
+
+inline void q5k_tile_n(int k, const Q5KExp* e, int nb, const void* const* act, const __m128i* q8s, float* res) {
+    switch (k) {
+        case 1: q5k_tile<1>(e, nb, act, q8s, res); break;
+        case 2: q5k_tile<2>(e, nb, act, q8s, res); break;
+        case 3: q5k_tile<3>(e, nb, act, q8s, res); break;
+        case 4: q5k_tile<4>(e, nb, act, q8s, res); break;
+        case 5: q5k_tile<5>(e, nb, act, q8s, res); break;
+        default: q5k_tile<6>(e, nb, act, q8s, res); break;
+    }
+}
+
+// ---- Q6_K x Q8_K: 4 x 64-byte decoded weight vectors [0..63], 4 x 512-bit int16 scale vectors, scales_16 for q8sclsub.
+struct alignas(64) Q6KExp {
+    __m512i w[4];
+    __m512i s[4];
+    __m256i scales_16;
+    float xd;
+};
+
+inline __m128i q6k_scale_shuffle(int i) {
+    static constexpr uint8_t k_shuffle[128] = {
+         0, 0, 0, 0, 0, 0, 0, 0,  1, 1, 1, 1, 1, 1, 1, 1,
+         2, 2, 2, 2, 2, 2, 2, 2,  3, 3, 3, 3, 3, 3, 3, 3,
+         4, 4, 4, 4, 4, 4, 4, 4,  5, 5, 5, 5, 5, 5, 5, 5,
+         6, 6, 6, 6, 6, 6, 6, 6,  7, 7, 7, 7, 7, 7, 7, 7,
+         8, 8, 8, 8, 8, 8, 8, 8,  9, 9, 9, 9, 9, 9, 9, 9,
+        10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
+        12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13,
+        14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15,
+    };
+    return _mm_loadu_si128((const __m128i*) k_shuffle + i);
+}
+
+inline void q6k_expand(const block_q6_K* x, int nb, Q6KExp* e) {
+    const __m512i m15 = _mm512_set1_epi8(15);
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i m12 = _mm256_set1_epi8(12);
+    const __m256i m48 = _mm256_set1_epi8(48);
+    const __m256i m192 = _mm256_set1_epi8((char) 0xC0);
+    for (int i = 0; i < nb; ++i) {
+        e[i].xd = h2f(x[i].d);
+        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
+        e[i].scales_16 = _mm256_cvtepi8_epi16(scales);
+        const uint8_t* q4 = x[i].ql;
+        const uint8_t* qh = x[i].qh;
+        int is = 0;
+        for (int j = 0; j < 2; ++j) {
+            const __m512i q4bits12 = _mm512_loadu_si512((const __m512i*) q4);
+            q4 += 64;
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) qh);
+            qh += 32;
+            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4);
+            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m12), 2);
+            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, m48);
+            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, m192), 2);
+            e[i].w[2 * j + 0] = _mm512_or_si512(_mm512_and_si512(q4bits12, m15),
+                                                _mm512_inserti64x4(_mm512_castsi256_si512(q4h_0), q4h_1, 1));
+            e[i].w[2 * j + 1] = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q4bits12, 4), m15),
+                                                _mm512_inserti64x4(_mm512_castsi256_si512(q4h_2), q4h_3, 1));
+            const __m256i sc_01 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(scales, q6k_scale_shuffle(is + 0))),
+                _mm_shuffle_epi8(scales, q6k_scale_shuffle(is + 1)), 1);
+            const __m256i sc_23 = _mm256_inserti128_si256(
+                _mm256_castsi128_si256(_mm_shuffle_epi8(scales, q6k_scale_shuffle(is + 2))),
+                _mm_shuffle_epi8(scales, q6k_scale_shuffle(is + 3)), 1);
+            is += 4;
+            e[i].s[2 * j + 0] = _mm512_cvtepi8_epi16(sc_01);
+            e[i].s[2 * j + 1] = _mm512_cvtepi8_epi16(sc_23);
+        }
+    }
+}
+
+template <int NT>
+inline void q6k_tile(const Q6KExp* e, int nb, const void* const* act, float* res) {
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    const __m512i zero = _mm512_setzero_si512();
+    for (int i = 0; i < nb; ++i) {
+        const Q6KExp& b = e[i];
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            const float d = y->d * b.xd;
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
+            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, b.scales_16), 5);
+            const __m512i y0 = _mm512_loadu_si512((const void*) (y->qs));
+            const __m512i y1 = _mm512_loadu_si512((const void*) (y->qs + 64));
+            const __m512i y2 = _mm512_loadu_si512((const void*) (y->qs + 128));
+            const __m512i y3 = _mm512_loadu_si512((const void*) (y->qs + 192));
+            __m512i sumi0 = _mm512_dpwssd_epi32(zero, b.s[0], _mm512_maddubs_epi16(b.w[0], y0));
+            __m512i sumi1 = _mm512_dpwssd_epi32(zero, b.s[1], _mm512_maddubs_epi16(b.w[1], y1));
+            sumi0 = _mm512_dpwssd_epi32(sumi0, b.s[2], _mm512_maddubs_epi16(b.w[2], y2));
+            sumi1 = _mm512_dpwssd_epi32(sumi1, b.s[3], _mm512_maddubs_epi16(b.w[3], y3));
+            const __m512i sumi512 = _mm512_add_epi32(sumi0, sumi1);
+            __m256i sumi = _mm256_add_epi32(_mm512_castsi512_si256(sumi512), _mm512_extracti64x4_epi64(sumi512, 1));
+            sumi = _mm256_sub_epi32(sumi, q8sclsub);
+            acc[t] = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
+}
+
+inline void q6k_tile_n(int k, const Q6KExp* e, int nb, const void* const* act, float* res) {
+    switch (k) {
+        case 1: q6k_tile<1>(e, nb, act, res); break;
+        case 2: q6k_tile<2>(e, nb, act, res); break;
+        case 3: q6k_tile<3>(e, nb, act, res); break;
+        case 4: q6k_tile<4>(e, nb, act, res); break;
+        case 5: q6k_tile<5>(e, nb, act, res); break;
+        default: q6k_tile<6>(e, nb, act, res); break;
     }
 }
 
@@ -277,29 +475,107 @@ inline void q80_prep(const void* const* act, int nt, int nb, float* yd) {
 
 void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1) {
-    const int nb = n / QK_K;
-    if (type != 12 || nb > kMaxNbK) {
-        kq256_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+    if (type == 8) {
+        const int nb = n / 32;
+        if (nb > kMaxNb32) {
+            kq256_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
+            return;
+        }
+        Q80Exp eg[kMaxNb32], eu[kMaxNb32];
+        float yd_stack[kYStack];
+        const size_t need = (size_t) nt * (size_t) nb;
+        float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
+        q80_prep(act, nt, nb, yd);
+        for (int r = r0; r < r1; ++r) {
+            q80_expand((const block_q8_0*) (blob + (size_t) r * gu_row), nb, eg);
+            q80_expand((const block_q8_0*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float g[kTile], u[kTile];
+                q80_tile_n(k, eg, nb, act + t0, yd + (size_t) t0 * (size_t) nb, g);
+                q80_tile_n(k, eu, nb, act + t0, yd + (size_t) t0 * (size_t) nb, u);
+                for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
+        }
+        if (yd != yd_stack) std::free(yd);
         return;
     }
-    Q4KExp eg[kMaxNbK], eu[kMaxNbK];
-    __m128i q8s_stack[kQ8sStack];
-    const size_t need = (size_t) nt * (size_t) nb;
-    __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
-    q8s_prep(act, nt, nb, q8s);
-    for (int r = r0; r < r1; ++r) {
-        q4k_expand((const block_q4_K*) (blob + (size_t) r * gu_row), nb, eg);
-        q4k_expand((const block_q4_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
-        for (int t0 = 0; t0 < nt; t0 += kTile) {
-            const int k = nt - t0 < kTile ? nt - t0 : kTile;
-            float g[kTile], u[kTile];
-            q4k_tile_n(k, eg, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, g);
-            q4k_tile_n(k, eu, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, u);
-            // native_gu_rows' own SwiGLU expression: the same bits as the per-token path
-            for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+    const int nb = n / QK_K;
+    if (type == 12 && nb <= kMaxNbK) {
+        Q4KExp eg[kMaxNbK], eu[kMaxNbK];
+        __m128i q8s_stack[kQ8sStack];
+        const size_t need = (size_t) nt * (size_t) nb;
+        __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
+        q8s_prep(act, nt, nb, q8s);
+        for (int r = r0; r < r1; ++r) {
+            q4k_expand((const block_q4_K*) (blob + (size_t) r * gu_row), nb, eg);
+            q4k_expand((const block_q4_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float g[kTile], u[kTile];
+                q4k_tile_n(k, eg, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, g);
+                q4k_tile_n(k, eu, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, u);
+                // native_gu_rows' own SwiGLU expression: the same bits as the per-token path
+                for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
         }
+        if (q8s != q8s_stack) std::free(q8s);
+        return;
     }
-    if (q8s != q8s_stack) std::free(q8s);
+    if (type == 13) {
+        Q5KExp eg_stack[kMaxNbK], eu_stack[kMaxNbK];
+        std::vector<Q5KExp> eg_heap, eu_heap;
+        Q5KExp* eg = eg_stack;
+        Q5KExp* eu = eu_stack;
+        if (nb > kMaxNbK) {
+            eg_heap.resize((size_t) nb);
+            eu_heap.resize((size_t) nb);
+            eg = eg_heap.data();
+            eu = eu_heap.data();
+        }
+        __m128i q8s_stack[kQ8sStack];
+        const size_t need = (size_t) nt * (size_t) nb;
+        __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
+        q8s_prep(act, nt, nb, q8s);
+        for (int r = r0; r < r1; ++r) {
+            q5k_expand((const block_q5_K*) (blob + (size_t) r * gu_row), nb, eg);
+            q5k_expand((const block_q5_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float g[kTile], u[kTile];
+                q5k_tile_n(k, eg, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, g);
+                q5k_tile_n(k, eu, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, u);
+                for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
+        }
+        if (q8s != q8s_stack) std::free(q8s);
+        return;
+    }
+    if (type == 14) {
+        Q6KExp eg_stack[kMaxNbK], eu_stack[kMaxNbK];
+        std::vector<Q6KExp> eg_heap, eu_heap;
+        Q6KExp* eg = eg_stack;
+        Q6KExp* eu = eu_stack;
+        if (nb > kMaxNbK) {
+            eg_heap.resize((size_t) nb);
+            eu_heap.resize((size_t) nb);
+            eg = eg_heap.data();
+            eu = eu_heap.data();
+        }
+        for (int r = r0; r < r1; ++r) {
+            q6k_expand((const block_q6_K*) (blob + (size_t) r * gu_row), nb, eg);
+            q6k_expand((const block_q6_K*) (blob + up_off + (size_t) r * gu_row), nb, eu);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float g[kTile], u[kTile];
+                q6k_tile_n(k, eg, nb, act + t0, g);
+                q6k_tile_n(k, eu, nb, act + t0, u);
+                for (int t = 0; t < k; ++t) ff[t0 + t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
+            }
+        }
+        return;
+    }
+    kq256_gu_rows(type, blob, gu_row, up_off, n, act, nt, ff, r0, r1);
 }
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
@@ -322,6 +598,51 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
             }
         }
         if (q8s != q8s_stack) std::free(q8s);
+        return;
+    }
+    if (type == 13) {
+        const int nb = n / QK_K;
+        Q5KExp e_stack[kMaxNbK];
+        std::vector<Q5KExp> e_heap;
+        Q5KExp* e = e_stack;
+        if (nb > kMaxNbK) {
+            e_heap.resize((size_t) nb);
+            e = e_heap.data();
+        }
+        __m128i q8s_stack[kQ8sStack];
+        const size_t need = (size_t) nt * (size_t) nb;
+        __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
+        q8s_prep(act, nt, nb, q8s);
+        for (int r = r0; r < r1; ++r) {
+            q5k_expand((const block_q5_K*) (w + (size_t) r * row_bytes), nb, e);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float s[kTile];
+                q5k_tile_n(k, e, nb, act + t0, q8s + (size_t) t0 * (size_t) nb, s);
+                for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
+            }
+        }
+        if (q8s != q8s_stack) std::free(q8s);
+        return;
+    }
+    if (type == 14) {
+        const int nb = n / QK_K;
+        Q6KExp e_stack[kMaxNbK];
+        std::vector<Q6KExp> e_heap;
+        Q6KExp* e = e_stack;
+        if (nb > kMaxNbK) {
+            e_heap.resize((size_t) nb);
+            e = e_heap.data();
+        }
+        for (int r = r0; r < r1; ++r) {
+            q6k_expand((const block_q6_K*) (w + (size_t) r * row_bytes), nb, e);
+            for (int t0 = 0; t0 < nt; t0 += kTile) {
+                const int k = nt - t0 < kTile ? nt - t0 : kTile;
+                float s[kTile];
+                q6k_tile_n(k, e, nb, act + t0, s);
+                for (int t = 0; t < k; ++t) out[t0 + t][r] = s[t];
+            }
+        }
         return;
     }
     const int nb = n / 32;

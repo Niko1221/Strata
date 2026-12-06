@@ -860,15 +860,33 @@ template <int T>
 struct I8BSmem {
     static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
-    static constexpr int SZ_W = 128 * I8B_LD, SZ_A = 128 * I8B_LD, SZ_R = 2 * 128 * 4, SZ_D = 2 * 128;
-    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_src = o_d + 2 * SZ_D,
+    static constexpr int SZ_W = 128 * I8B_LD, SZ_A = 128 * I8B_LD, SZ_R = 2 * 128 * 4, SZ_D = 2 * 128, SZ_S = i8_min_type(T) ? 2 * 128 : 0;
+    static constexpr int o_sg = GW, o_w = o_sg + SG, o_a = o_w + 2 * SZ_W, o_r = o_a + 2 * SZ_A, o_d = o_r + 2 * SZ_R, o_s = o_d + 2 * SZ_D, o_src = o_s + 2 * SZ_S,
                          total = (o_src + I8B_BM + 3) / 4 * 4;
     static constexpr size_t bytes = (size_t) total * 4;
 };
 // the raw pieces of sub-block `ib` of the block at bp (one load per piece, see i8_load for the stage-uniform form used by the other tiles)
 template <int T>
 __device__ __forceinline__ void i8_load_bp(I8P bp, int ib, uint32_t (&r)[I8NR<T>]) {
-    if constexpr (T == 23) {
+    if constexpr (T == 12 || T == 13) {
+        constexpr uint32_t QS = T == 12 ? 16 : 48;
+        I8P q = bp + QS + 32 * ((uint32_t) ib >> 1);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) r[k] = i8_ldw(q + 4 * k);
+        r[8] = i8_ldw(bp); r[9] = i8_ldw(bp + 4); r[10] = i8_ldw(bp + 8); r[11] = i8_ldw(bp + 12);
+        if constexpr (T == 13) {
+#pragma unroll
+            for (int k = 0; k < 8; ++k) r[12 + k] = i8_ldw(bp + 16 + 4 * k);
+        }
+    } else if constexpr (T == 14) {
+        const uint32_t h = (uint32_t) ib >> 2, k4 = (uint32_t) ib & 3u;
+        I8P ql = bp + 64 * h + 32 * (k4 & 1u), qh = bp + 128 + 32 * h;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) { r[k] = i8_ld32(ql + 4 * k); r[8 + k] = i8_ld32(qh + 4 * k); }
+        r[16] = i8_ld16(bp + 192 + 2 * ib); r[17] = i8_ld16(bp + 208);
+    } else if constexpr (T == 7) {
+        r[0] = i8_ldw(bp + 8); r[1] = i8_ldw(bp + 12); r[2] = i8_ldw(bp + 16); r[3] = i8_ldw(bp + 20); r[4] = i8_ldw(bp + 4); r[5] = i8_ldw(bp);
+    } else if constexpr (T == 23) {
         r[0] = i8_ld32(bp + 8 + 16 * ib); r[1] = i8_ld32(bp + 12 + 16 * ib); r[2] = i8_ld32(bp + 16 + 16 * ib); r[3] = i8_ld32(bp + 20 + 16 * ib);
         r[4] = i8_ld32(bp); r[5] = i8_ld32(bp + 4);
     } else if constexpr (T == 29) {
@@ -911,6 +929,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     uint32_t* const s_a = smem + SM::o_a;
     uint32_t* const s_r = smem + SM::o_r;
     float* const s_ad = (float*) (smem + SM::o_d);
+    float* const s_as = (float*) (smem + SM::o_s);
     int* const s_src = (int*) (smem + SM::o_src);
 
     const int ng = *n_groups;
@@ -982,13 +1001,14 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     auto store_w = [&](int b, int st, const uint32_t (&r)[I8NR<T>]) {
         uint32_t q[8], w[I8NW<T>];
         int m0, m1;
-        float base;
-        i8_pack<T>(r, (2 * st + wp) & 7, w);
-        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base);
+        float base, minv = 0.0f;
+        const int ibs = (2 * st + wp) & 7;
+        i8_pack<T>(r, ibs, w);
+        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
         uint4* dst = (uint4*) (s_w + b * SM::SZ_W + wr * I8B_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
-        *(uint4*) (s_r + b * SM::SZ_R + (wp * 128 + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), 0u);
+        *(uint4*) (s_r + b * SM::SZ_R + (wp * 128 + wr) * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), __float_as_uint(minv));
     };
     auto load_a = [&](int st, uint32_t (&ar)[9]) {
         I8P p = abase + (size_t) st * 72 + a_vo;
@@ -1000,6 +1020,12 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         d[0] = make_uint4(ar[1], ar[2], ar[3], ar[4]);
         d[1] = make_uint4(ar[5], ar[6], ar[7], ar[8]);
         s_ad[b * SM::SZ_D + ba * 128 + ea] = __uint_as_float(ar[0]);
+        if constexpr (i8_min_type(T)) {
+            int sum = ggml_cuda_dp4a((int) ar[1], 0x01010101, 0);
+#pragma unroll
+            for (int k = 2; k < 9; ++k) sum = ggml_cuda_dp4a((int) ar[k], 0x01010101, sum);
+            s_as[b * SM::SZ_D + ba * 128 + ea] = __uint_as_float(ar[0]) * (float) sum;
+        }
     };
 
     float acc[16][4];
@@ -1022,6 +1048,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         const uint32_t* const Ab = s_a + b * SM::SZ_A;
         const uint32_t* const Rb = s_r + b * SM::SZ_R;
         const float* const Db = s_ad + b * SM::SZ_D;
+        const float* const Sb = s_as + b * SM::SZ_D;
 #pragma unroll 1
         for (int blk = 0; blk < 2; ++blk) {
             uint4 rc[4], wv[4][2];
@@ -1062,6 +1089,7 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                         else t = __mul24(s0, (int) rc[i].x);
                     }
                     acc[j][i] = fmaf((float) t, __uint_as_float(rc[i].z) * ax, acc[j][i]);
+                    if constexpr (i8_min_type(T)) acc[j][i] = fmaf(__uint_as_float(rc[i].w), Sb[blk * 128 + e], acc[j][i]);
                 }
             }}
         }
@@ -1246,9 +1274,7 @@ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
     }
 #endif
-    if constexpr (i8_tile8_type(T)) {
-        if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
-    }
+    if (tm == 8) { i8b_launch<T, GU>(a, s); return; }
     if (tm <= 2) i8_launch_tm<T, GU, 2>(a, s);
     else if (tm == 3) i8_launch_tm<T, GU, 3>(a, s);
     else i8_launch_tm<T, GU, 4>(a, s);

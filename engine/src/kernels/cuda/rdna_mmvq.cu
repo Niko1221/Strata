@@ -7,6 +7,7 @@
 //   - rdna_q80_wmma_t8_kernel: T=8..16 Q8_0 x q8_1 direct Wave32 INT8 WMMA (__builtin_amdgcn_wmma_i32_16x16x16_iu8_w32)
 // Enabled via STRATA_RDNA_Q6K=1 or STRATA_HIP_FAST_DEC=1 on gfx1100..gfx1151 (zero rocWMMA dependency).
 #include "strata/kernels/gfx_arch.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
@@ -376,12 +377,14 @@ bool arch_is_gfx11_wmma() {
 
 bool rdna_q6k_enabled() {
     static const int env = [] {
-        if (const char* v = std::getenv("STRATA_RDNA_Q6K")) return v[0] == '1' ? 1 : 0;
-        if (const char* f = std::getenv("STRATA_HIP_FAST_DEC")) return f[0] == '1' ? 2 : 0;
-        return 0;
+        if (const char* v = std::getenv("STRATA_RDNA_Q6K"); v != nullptr && v[0] != '\0') return v[0] == '1' ? 1 : 0;
+        if (const char* f = std::getenv("STRATA_HIP_FAST_DEC"); f != nullptr && f[0] != '\0') return f[0] == '1' ? 2 : 0;
+        return -1;
     }();
     if (env == 0) return false;
-    return env == 1 ? true : arch_is_rdna3_or_4();
+    if (env == 1) return true;
+    if (env == 2) return arch_is_rdna3_or_4();
+    return strata::core::rdna23_active() && !strata::core::rdna23_exact();
 }
 
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
@@ -404,11 +407,13 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
         float* y2c = y2 ? (y2 + (size_t) c0 * n_out2) : nullptr;
         switch (type) {
             case 12:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr &&
+                    !(strata::core::rdna23_active() && !strata::core::rdna23_exact())) return false;
                 kq_launch_slice<12>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 13:
-                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr) return false;
+                if (ncols < 4 && std::getenv("STRATA_RDNA_KQ_ALL") == nullptr &&
+                    !(strata::core::rdna23_active() && !strata::core::rdna23_exact())) return false;
                 kq_launch_slice<13>(wb, xc, yc, n_in, n_out, nc, s, w2, y2c, n_out2);
                 break;
             case 23:

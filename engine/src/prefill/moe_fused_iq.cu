@@ -28,6 +28,7 @@
 #include "strata/prefill/fused_tq_hip.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 
@@ -3098,24 +3099,27 @@ const DevInfo& dev_info() {
 // opt-in on top of STRATA_PF_FUSED=1: STRATA_PF_FUSED_KQ=1 takes UD-Q4_K_XL's formats (the output differs from the FP16
 // expert path's at rounding level; KL-gated, see aurora_s23.md)
 bool kq_on() {
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("STRATA_PF_FUSED_KQ");
-        if (v != nullptr && v[0] != '\0') return v[0] == '1';
-#if defined(__HIPCC__) && defined(_WIN32)
-        // Round 0215 (STRIX-FIT): on a Strix Halo (gfx1151) under Windows the K-quant experts of UD-Q4_K_XL (Q4_K / Q5_K gate/up, Q5_1 / Q8_0 down)
-        // take the fused matrix-core kernels (the F16 ones with STRATA_PF_F16=1, which the gfx1151 prompt set turns on) by default.
-        // STRATA_PF_FUSED_KQ=0 or STRATA_GFX1151_DEFAULTS=0 keeps the earlier route.
-        const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
-        if (off != nullptr && off[0] == '0') return false;
-        int dev = 0;
-        cudaDeviceProp prop;
-        if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
-            return strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
-        cudaGetLastError();
-#endif
-        return false;
+        return (v != nullptr && v[0] != '\0') ? (v[0] == '1' ? 1 : 0) : -1;
     }();
-    return on;
+    if (env >= 0) return env == 1;
+#if defined(__HIPCC__)
+    if (strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact()) return true;
+#if defined(_WIN32)
+    // Round 0215 (STRIX-FIT): on a Strix Halo (gfx1151) under Windows the K-quant experts of UD-Q4_K_XL (Q4_K / Q5_K gate/up, Q5_1 / Q8_0 down)
+    // take the fused matrix-core kernels (the F16 ones with STRATA_PF_F16=1, which the gfx1151 prompt set turns on) by default.
+    // STRATA_PF_FUSED_KQ=0 or STRATA_GFX1151_DEFAULTS=0 keeps the earlier route.
+    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
+    if (off != nullptr && off[0] == '0') return false;
+    int dev = 0;
+    cudaDeviceProp prop;
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
+        return strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
+    cudaGetLastError();
+#endif
+#endif
+    return false;
 }
 // STRATA_PF_F16=1 (gfx11): the formats native_f16_kernel takes (the K-quants are moe_f16_kq.cu's)
 bool f16_gu(int t) {
@@ -3142,8 +3146,8 @@ bool gu_covered(int t) {
            || (t == T_Q2_0 && dev_info().w12)   // gfx12: the native Q2_0 pack's gate/up on native_w11_kernel (64-value blocks)
            || ((t == T_Q4_K || t == T_Q5_K) && kq_on())   // the gfx11 kernels only
            || ((t == T_TQK6 || t == T_TQ2_T) && tq_hip_device(dev_info()))   // STRATA_PF_FUSED_TQ=1 on gfx12; gfx1151 by fused_tq_hip.hpp
-           || (t == T_Q8_0 && dev_info().w12 && q8gu_hip_requested())   // STRATA_PF_FUSED_Q8GU=1 on gfx12
-           || (t == T_Q6_K && dev_info().w12 && q6k_hip_requested())    // STRATA_PF_FUSED_Q6K=1 on gfx12
+           || (t == T_Q8_0 && (dev_info().w12 || (dev_info().g11_wmma && strata::core::rdna23_rx7900xt())) && q8gu_hip_requested())   // STRATA_PF_FUSED_Q8GU=1
+           || (t == T_Q6_K && (dev_info().w12 || (dev_info().g11_wmma && strata::core::rdna23_rx7900xt())) && q6k_hip_requested())    // STRATA_PF_FUSED_Q6K=1
            || (t == T_NVFP4 && dev_info().g11_wmma && !dev_info().w12 && h11p_wanted())   // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4>
 #endif
         ;
@@ -3260,22 +3264,29 @@ static bool tq_hip_pair(const DevInfo& d, bool gyro_s, bool gyro_m) {
 // layer) take native_w11_kernel's Q8_0 gate/up instance instead of MMQ (32-value blocks, two a stage, like the Q8_0 down; the same decode as CUDA's).  The
 // same switch as CUDA's.  gfx11: not measured, keeps MMQ.
 bool q8gu_hip_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q8GU"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_Q8GU");
+        return (v != nullptr && v[0] != '\0') ? (v[0] == '1' ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env == 1;
+    return strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact();
 }
-// STRATA_PF_FUSED_Q6K on HIP (phase 4, opt-in, gfx12 only): "1" lets a Q6_K gate/up with a Q8_0 down (UD-Q6_K_XL's 47 layers, UD-Q5_K_XL's one) take
-// native_w11_kernel's Q6_K gate/up instance instead of MMQ (the K-quant library, STRATA_MMQ_KQ=1, on gfx12).  256-value superblocks, an int8 scale per
-// 16 values (native_w11's per-16 path), the same decode as CUDA's.  The same switch as CUDA's.  gfx11: not measured, keeps its route.
+// STRATA_PF_FUSED_Q6K on HIP: "1" lets a Q6_K gate/up take native_w11_kernel's Q6_K gate/up instance instead of MMQ.
 bool q6k_hip_requested() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_PF_FUSED_Q6K"); return v != nullptr && v[0] == '1'; }();
-    return on;
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_PF_FUSED_Q6K");
+        return (v != nullptr && v[0] != '\0') ? (v[0] == '1' ? 1 : 0) : -1;
+    }();
+    if (env >= 0) return env == 1;
+    return strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact();
 }
 #endif
 bool d_covered_on(int t, const DevInfo& d) {
 #if defined(__HIPCC__)
     if (t == T_Q5_0) return d.w12 ? q50_on(d) : q50_on(d) && f16::requested();   // gfx1151 has no int8 kernel for Q5_0 down (the F16 prompt set must be on); gfx12 has only the int8 one
-    if (t == T_Q8_0 && !d.w12 && (f16::requested() || q8d_f16_default(d))) return true;
+    if (t == T_Q8_0 && !d.w12 && (f16::requested() || q8d_f16_default(d) || (d.g11_wmma && strata::core::rdna23_rx7900xt() && (q8gu_hip_requested() || q6k_hip_requested())))) return true;
     if (t == T_Q8_0 && d.w12 && (q8d_hip_requested() || q8gu_hip_requested() || q6k_hip_requested())) return true;   // (behind an i-quant gate/up with Q8D, a Q8_0 one with Q8GU, a Q6_K one with Q6K: native_supported)
+    if (t == T_Q6_K && d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && strata::core::rdna23_rx7900xt() && q6k_hip_requested()) return true;
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
 #else
@@ -3623,21 +3634,29 @@ bool native_supported(int gu_type, int d_type) {
         // gfx1151 (fused_tq_hip.hpp): Gyro-S's pair by STRATA_PF_TQ_G1151 and its default, Gyro-M's only with STRATA_PF_TQ_G1151=1
         return geo_ok && d.ok && tq_hip_pair(d, gu_type == T_TQK6 && d_type == T_TQK7, gu_type == T_TQ2_T && d_type == T_TQ2_T);
     }
-    // A Q8_0 gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q8GU=1; gu_covered checked it above): with a Q8_0 down only.
+    // A Q8_0 gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q8GU=1) or RX 7900 XT fast mode: with a Q8_0 down only.
     if (gu_type == T_Q8_0) {
         const DevInfo& d = dev_info();
-        return d_type == T_Q8_0 && d.ok && d.w12 && q8gu_hip_requested();
+        const bool arch_ok = d.w12 || (d.g11_wmma && strata::core::rdna23_rx7900xt());
+        return d_type == T_Q8_0 && d.ok && arch_ok && q8gu_hip_requested();
     }
-    // A Q6_K gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q6K=1; gu_covered checked it above): with a Q8_0 down only.
+    // A Q6_K gate/up on gfx12 (opt-in STRATA_PF_FUSED_Q6K=1) or RX 7900 XT fast mode: with Q8_0 (or Q6_K on gfx1100 when D_ROWS_K % 256 == 0) down.
     if (gu_type == T_Q6_K) {
         const DevInfo& d = dev_info();
-        return d_type == T_Q8_0 && d.ok && d.w12 && q6k_hip_requested();
+        const bool arch_ok = d.w12 || (d.g11_wmma && strata::core::rdna23_rx7900xt());
+        const bool d_ok = d_type == T_Q8_0 || (d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && d_type == T_Q6_K);
+        return d_ok && d.ok && arch_ok && q6k_hip_requested();
     }
     // NVFP4 / NVFP4 pair on gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel<T_NVFP4> (applies per-expert s_gate/s_up/s_down tail in FP32 epilogue).
     if (gu_type == T_NVFP4 || d_type == T_NVFP4) {
         static const bool mode_ok = [] { const char* v = std::getenv("STRATA_PREFILL_NVFP4"); return v == nullptr || v[0] == '\0' || std::strcmp(v, "w4a8") == 0; }();
         const DevInfo& d = dev_info();
         return gu_type == T_NVFP4 && d_type == T_NVFP4 && mode_ok && d.ok && d.g11_wmma && !d.w12 && h11p_wanted();
+    }
+    // K-quant pairs on RX 7900 XT (gfx1100) fast mode (!STRATA_RDNA23_EXACT): opt into native_w11_kernel without needing STRATA_PF_FUSED=1.
+    if ((gu_type == T_Q4_K || gu_type == T_Q5_K) && strata::core::rdna23_rx7900xt() && !strata::core::rdna23_exact() && kq_on()) {
+        const DevInfo& d = dev_info();
+        return d.ok && d.g11_wmma && !d.w12 && d_covered_on(d_type, d);
     }
 #endif
     // default: only these three; the Q2_0 one (148-amd) is on Linux only: on Windows it is opt-in (STRATA_PF_FUSED=1) until tested there.

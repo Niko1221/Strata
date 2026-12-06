@@ -11,13 +11,13 @@
 
 namespace strata::kernels::cpu {
 
-/// Q4_K (12) gate/up, Q5_1 (7) and Q8_0 (8) down: the formats the AVX-512 rows cover.
+/// Q4_K (12), Q5_K (13), Q6_K (14), Q5_1 (7) and Q8_0 (8): the formats the AVX-512 rows cover.
 bool kq512_supported(int ggml_type) noexcept;
 
-/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.  Q4_K only; any `nt`.
+/// ff[t][r] = silu(gate_r . a[t]) * (up_r . a[t]), rows [r0, r1); gate rows at blob, up rows at blob + up_off.  Q4_K / Q5_K / Q6_K / Q8_0; any `nt`.
 void kq512_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
                    float* const* ff, int r0, int r1);
-/// out[t][r] = w_r . a[t], rows [r0, r1).  Q5_1 / Q8_0 (and Q4_K for the tests); any `nt`.
+/// out[t][r] = w_r . a[t], rows [r0, r1).  Q5_1 / Q8_0 / Q4_K / Q5_K / Q6_K; any `nt`.
 void kq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1);
 
