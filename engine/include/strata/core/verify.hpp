@@ -307,6 +307,11 @@ public:
     /// Commit an accepted prefix in each contiguous slot group of the last window. `keep` has
     /// one entry per slot (indexed by slot ID), each in 1..that slot's group length.
     bool commit_slot_prefixes(const int* keep, std::string& err);
+    /// Asynchronous split of commit_slot_prefixes: launches the batch commit graph on cs_ (and updates
+    /// host PLE history) without blocking the host so per-slot drafting (DFlash2/MTP) can overlap on its own stream.
+    /// Must be paired with commit_slot_prefixes_wait() before the next batch window or state read.
+    bool commit_slot_prefixes_async(const int* keep, std::string& err);
+    bool commit_slot_prefixes_wait(std::string& err);
     /// --batch-mtp: slot rotation makes many row layouts, so bound the captured batch graph pairs (LRU). 0 = unbounded.
     void set_batch_graph_limit(size_t n) { batch_graph_limit_ = n; }
     /// How many graphs every verifier of the process has instantiated so far (a window, a commit, a batch layout: each on
@@ -522,6 +527,9 @@ private:
     int row_base_ = 0;                     ///< ... its hand-off rows start here (a pipeline group's own rows)
     int brow_[strata::kernels::kWindowMaxT] = {};                     ///< ... and row t is slot brow_[t]
     bool last_batch_ = false;              ///< the last run was a batch window (set_plan_slot: one group)
+    bool batch_commit_pending_ = false;    ///< commit_slot_prefixes_async launched on cs_ awaiting wait
+    bool batch_commit_need_sync_ = false;  ///< true when commit_bm_ was actually launched (not self-committed)
+    std::chrono::steady_clock::time_point batch_commit_t0_{};
     std::map<std::vector<int>, cudaGraphExec_t> exec_bm_, commit_bm_;   ///< full row layout avoids slot-ID collisions
     std::map<std::vector<int>, uint64_t> bm_used_;   ///< last use of each captured layout (LRU)
     uint64_t bm_tick_ = 0;

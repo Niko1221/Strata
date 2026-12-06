@@ -17497,6 +17497,14 @@ int main(int argc, char** argv) {
             }
             return best - 1;
         };
+        // DFlash2 always produces all kDrafts=7 tokens in q.draft[]; ceil-snapping confident rows (extra >= 1) to {4, 8}
+        // preserves the tiny canonical graph count without dropping keep_n=1..2 to 0 (which caused defer/catch-up stalls)
+        // or truncating keep_n=4..6 down to 3.
+        auto snap_df2_extra = [&](int extra, int max_extra) -> int {
+            if (!batch_snap_on || extra <= 0 || max_extra <= 0) return std::min(extra, max_extra);
+            const int target = extra <= 3 ? 3 : 7;
+            return std::min(target, max_extra);
+        };
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -17857,7 +17865,7 @@ int main(int argc, char** argv) {
                         for (int j = 0; j < snapped; ++j) q.draft[(size_t) j] = sfx_tok[j];
                         if (b < 64) { df2_extra[b] = snapped; used_sfx[b] = true; }
                     } else {
-                        const int snapped = q.draft_ready ? snap_slot_extra(df2_want, std::min({share, (int) strata::core::Dflash2Drafter::kDrafts, room_cap, df2_cap})) : df2_want;
+                        const int snapped = q.draft_ready ? snap_df2_extra(df2_want, std::min({share, (int) strata::core::Dflash2Drafter::kDrafts, room_cap, df2_cap})) : df2_want;
                         if (b < 64) df2_extra[b] = snapped;
                     }
                 }
@@ -17887,7 +17895,7 @@ int main(int argc, char** argv) {
                         double chain = 1.0;
                         int keep_n = 0;
                         while (keep_n < df2_extra[b] && (chain *= (double) q.dprob[(size_t) keep_n]) >= df2_conf) ++keep_n;
-                        df2_extra[b] = snap_slot_extra(keep_n, df2_extra[b]);
+                        df2_extra[b] = snap_df2_extra(keep_n, df2_extra[b]);
                     }
                 }
 #endif
@@ -17993,10 +18001,27 @@ int main(int argc, char** argv) {
                     ++kp;
                 keep[b] = kp;
             }
-            if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
+            static const bool batch_async_commit = [] {
+#if defined(STRATA_GPU_METAL)
+                return false;
+#else
+                const char* v = std::getenv("STRATA_BATCH_ASYNC_COMMIT");
+                return !(v != nullptr && v[0] == '0');
+#endif
+            }();
+            const bool async_commit_active = batch_mtp && batch_async_commit;
+            if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
+                                      : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
+            struct BatchCommitGuard {
+                strata::core::Verifier& v;
+                bool pending;
+                ~BatchCommitGuard() {
+                    if (pending) { std::string ign; (void) v.commit_slot_prefixes_wait(ign); }
+                }
+            } batch_commit_guard{ver, async_commit_active};
             const Clock::time_point w2 = Clock::now();
             auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
             bt_run += msd(w0, w1);
@@ -18200,7 +18225,16 @@ int main(int argc, char** argv) {
             } else {
                 std::fflush(stdout);
             }
-            bt_emit += msd(w2, Clock::now());
+            const Clock::time_point w3 = Clock::now();
+            bt_emit += msd(w2, w3);
+            if (batch_commit_guard.pending) {
+                batch_commit_guard.pending = false;
+                if (!ver.commit_slot_prefixes_wait(err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return false;
+                }
+                bt_commit += msd(w3, Clock::now());
+            }
             if (adapt_run.th.joinable()) {
                 const Clock::time_point wa = Clock::now();
                 adapt_run.th.join();
