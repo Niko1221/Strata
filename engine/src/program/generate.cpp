@@ -5065,7 +5065,6 @@ int main(int argc, char** argv) {
             set_default_env("STRATA_ADAPT_OVERLAP", "1");
 #endif
             set_default_env("STRATA_ADAPT_OVERLAP_RESIDENT", "1");
-            set_default_env("STRATA_PREFILL_ROUTED_STREAM", "1");
             set_default_env("STRATA_PF_SHARE_OWN", "1");
             set_default_env("STRATA_Q80_ROWS1", "1");
             if (card == strata::core::Rdna23Card::Rx6700Xt) {
