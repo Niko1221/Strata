@@ -3275,6 +3275,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BGEN_SKIP_MTP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15303,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Opt-in: skip unused mtp.prefill() on BGEN admission chunks when --batch-mtp is off, preserving MTP on solo GEN.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BLOB_VERIFY",
    "backends": [
     "cuda-hip"
@@ -65660,7 +65693,7 @@
    "last_date": "2026-11-17",
    "status": "opt-in",
    "owner": "program",
-   "note": "[reviewed] \"prompt 32K +7.5% (10 of 10), decode flat\"; shipped as opt-in. [release-v0.1.42.md:73]",
+   "note": "[reviewed] \"prompt 32K +7.5% (10 of 10), decode flat\"; shipped as opt-in. [release-v0.1.42.md:73] Value 2 enables batched E-9 draft_kv on solo GEN only so STRATA_PIPED_CONCURRENT stays active for BGEN.",
    "retire_after": "",
    "retired_in": ""
   },

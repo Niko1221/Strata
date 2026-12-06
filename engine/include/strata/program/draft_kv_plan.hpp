@@ -17,6 +17,23 @@ namespace strata::program::draft_kv {
 /// that is not a number leave it off.
 inline bool split_env_on(const char* value) { return value != nullptr && std::atoi(value) != 0; }
 
+/// `STRATA_SPLIT_MTP_BATCH` mode:
+/// - `0`: off (default on a layer split: the drafter's own per-8-row pass runs)
+/// - `1`: on for all prompt reads (disables `STRATA_PIPED_CONCURRENT` because batched `draft_kv` allocates/frees)
+/// - `2`: on for solo `GEN` reads only (`!is_batch_admit`), keeping `STRATA_PIPED_CONCURRENT` active for `BGEN`
+inline int split_env_mode(const char* value) {
+    if (value == nullptr) return 0;
+    const int v = std::atoi(value);
+    if (v == 0) return 0;
+    return v == 2 ? 2 : 1;
+}
+
+inline bool split_env_allows(int mode, bool is_batch_admit) {
+    return mode == 1 || (mode == 2 && !is_batch_admit);
+}
+
+inline bool split_env_blocks_concurrent(int mode) { return mode == 1; }
+
 struct Plan {
     bool try_batched = false;      ///< call Prefill::draft_kv for this chunk
     const char* why = nullptr;     ///< when `try_batched` is false only because of a missing prerequisite: what is missing
