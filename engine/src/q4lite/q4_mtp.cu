@@ -18,6 +18,8 @@
 
 #include <cuda_fp16.h>
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -632,6 +634,141 @@ void gemv_mtp(const MtpMat& m, int rows, int K, const float* x, int N, float* ou
     }
     L::gemv_f32(m.f32, rows, K, x, N, out, s);
 }
+
+// Fused sh_g + sh_u + SwiGLU (split-K, 4 warps/row): reads x ONCE per row, writes sha[t][row] = silu(W_g . x) * (W_u . x) directly (1 launch instead of 3).
+template <int NT>
+__global__ void __launch_bounds__(128) k_gemv_i8_swiglu_w4(const int8_t* __restrict__ Wg, const float* __restrict__ scg, const int8_t* __restrict__ Wu, const float* __restrict__ scu,
+                                                           int rows, int K, const float* __restrict__ x, float* __restrict__ out) {
+    const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    float ag[NT], au[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) { ag[t] = 0.0f; au[t] = 0.0f; }
+    const int k8 = K >> 3;
+    const uint2* wgp = reinterpret_cast<const uint2*>(Wg + static_cast<size_t>(row) * K);
+    const uint2* wup = reinterpret_cast<const uint2*>(Wu + static_cast<size_t>(row) * K);
+    for (int c = warp * 32 + lane; c < k8; c += 128) {
+        const uint2 vg = wgp[c], vu = wup[c];
+        const uint32_t ug[2] = {vg.x, vg.y}, uu[2] = {vu.x, vu.y};
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + c * 8);
+            const float4 xa = xp[0], xb = xp[1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float sg = 0.0f, su = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                sg = fmaf(static_cast<float>(static_cast<int8_t>((ug[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], sg);
+                su = fmaf(static_cast<float>(static_cast<int8_t>((uu[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], su);
+            }
+            ag[t] += sg;
+            au[t] += su;
+        }
+    }
+    __shared__ float pg[4][NT], pu[4][NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        float vg = ag[t], vu = au[t];
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            vg += __shfl_xor_sync(0xFFFFFFFFu, vg, o);
+            vu += __shfl_xor_sync(0xFFFFFFFFu, vu, o);
+        }
+        if (lane == 0) { pg[warp][t] = vg; pu[warp][t] = vu; }
+    }
+    __syncthreads();
+    if (threadIdx.x < NT) {
+        const int t = threadIdx.x;
+        const float g = (((pg[0][t] + pg[1][t]) + pg[2][t]) + pg[3][t]) * scg[row];
+        const float u = (((pu[0][t] + pu[1][t]) + pu[2][t]) + pu[3][t]) * scu[row];
+        out[static_cast<size_t>(t) * rows + row] = (g / (1.0f + expf(-g))) * u;
+    }
+}
+
+void gemv_i8_swiglu(const I8Mat& Wg, const I8Mat& Wu, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+    for (int t0 = 0; t0 < N; ) {
+        const int rem = N - t0;
+        const int nt = rem >= 4 ? 4 : rem;
+        const float* xt = x + static_cast<size_t>(t0) * K;
+        float* ot = out + static_cast<size_t>(t0) * rows;
+        switch (nt) {
+        case 1: k_gemv_i8_swiglu_w4<1><<<rows, 128, 0, s>>>(Wg.q, Wg.sc, Wu.q, Wu.sc, rows, K, xt, ot); break;
+        case 2: k_gemv_i8_swiglu_w4<2><<<rows, 128, 0, s>>>(Wg.q, Wg.sc, Wu.q, Wu.sc, rows, K, xt, ot); break;
+        case 3: k_gemv_i8_swiglu_w4<3><<<rows, 128, 0, s>>>(Wg.q, Wg.sc, Wu.q, Wu.sc, rows, K, xt, ot); break;
+        default: k_gemv_i8_swiglu_w4<4><<<rows, 128, 0, s>>>(Wg.q, Wg.sc, Wu.q, Wu.sc, rows, K, xt, ot); break;
+        }
+        t0 += nt;
+    }
+}
+
+// Quantize packed S8_K lm_head rows [0..rows-1] into 4-bit symmetric Q4_0 per 64-group (8 nibbles biased by +8 in each uint32_t, fp16 group scale).
+// Grid: rows blocks, block: (K / 8) threads (256 for K = 2048): 8 lanes per 64-group.
+__global__ void __launch_bounds__(256) k_quant_q4_head(const int8_t* __restrict__ qp, const float* __restrict__ ep, int K, uint32_t* __restrict__ q4, __half* __restrict__ sc4) {
+    const int row = blockIdx.x, g = threadIdx.x >> 3, l = threadIdx.x & 7;
+    const int ng = K >> 6;
+    const uint2 w = *reinterpret_cast<const uint2*>(qp + static_cast<size_t>(row) * K + g * 64 + l * 8);
+    const uint32_t ww[2] = {w.x, w.y};
+    float v[8];
+    float am = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        v[j] = static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu));
+        am = fmaxf(am, fabsf(v[j]));
+    }
+#pragma unroll
+    for (int o = 4; o >= 1; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, o, 8));
+    const float inv = am > 0.0f ? 7.0f / am : 0.0f;
+    uint32_t packed = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int q = __float2int_rn(v[j] * inv);
+        q = max(-7, min(7, q)) + 8;
+        packed |= static_cast<uint32_t>(q) << (4 * j);
+    }
+    q4[static_cast<size_t>(row) * (K >> 3) + g * 8 + l] = packed;
+    if (l == 0) sc4[static_cast<size_t>(row) * ng + g] = __float2half(ep[static_cast<size_t>(row) * ng + g] * (am / 7.0f));
+}
+
+// Q4_0 draft-head GEMV (N = 1, RB = 2 rows/warp, 8 rows/block, zero LDS, zero barriers).
+__global__ void __launch_bounds__(128) k_gemv_q4_head(const uint32_t* __restrict__ q4, const __half* __restrict__ sc4, int rows, int K, const float* __restrict__ x, float* __restrict__ out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row0 = (blockIdx.x * 4 + warp) * 2;
+    if (row0 >= rows) return;
+    const int r1 = min(row0 + 1, rows - 1);
+    const int nsb = K >> 8, ng = K >> 6, k8 = K >> 3;
+    const int g_in = lane >> 3, idx0 = lane * 8;
+    const uint32_t* q0 = q4 + static_cast<size_t>(row0) * k8;
+    const uint32_t* q1 = q4 + static_cast<size_t>(r1) * k8;
+    const __half* s0 = sc4 + static_cast<size_t>(row0) * ng;
+    const __half* s1 = sc4 + static_cast<size_t>(r1) * ng;
+    float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float4* xp = reinterpret_cast<const float4*>(x + sb * 256 + idx0);
+        const float4 xa = xp[0], xb = xp[1];
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+        const float xsum8 = -8.0f * (((xs[0] + xs[1]) + (xs[2] + xs[3])) + ((xs[4] + xs[5]) + (xs[6] + xs[7])));
+        const uint32_t w0 = q0[sb * 32 + lane], w1 = q1[sb * 32 + lane];
+        const float sc0 = __half2float(s0[sb * 4 + g_in]), sc1 = __half2float(s1[sb * 4 + g_in]);
+        float d0 = xsum8, d1 = xsum8;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            d0 = fmaf(static_cast<float>((w0 >> (4 * j)) & 15u), xs[j], d0);
+            d1 = fmaf(static_cast<float>((w1 >> (4 * j)) & 15u), xs[j], d1);
+        }
+        a0 = fmaf(sc0, d0, a0);
+        a1 = fmaf(sc1, d1, a1);
+    }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        a0 += __shfl_xor_sync(0xFFFFFFFFu, a0, o);
+        a1 += __shfl_xor_sync(0xFFFFFFFFu, a1, o);
+    }
+    if (lane == 0) {
+        out[row0] = a0;
+        if (row0 + 1 < rows) out[row0 + 1] = a1;
+    }
+}
 }  // namespace
 
 // --mtp-q4-selftest (REVIEW-STRIX M1): the Q4_G64 GEMV with Q8_1 activations (launch_mtp_q4_q8, the draft head's kernel) against the float-activation kernel (launch_mtp_q4) and a host reference over the
@@ -756,6 +893,26 @@ struct Q4Mtp::Impl {
     int K = 2;
     bool use_graphs = true;
     int head_rows = 0;              // 0: the full vocabulary
+    uint32_t* head_q4_p = nullptr;    // Q4_0 quantized copy of the first head_q4_p_rows of tgt->head (68 MiB for 64K x 2048)
+    __half* head_q4_p_sc = nullptr;
+    int head_q4_p_rows = 0;
+    void ensure_head_q4_p() {
+        if (halo || !tgt || !tgt->head.qp || !tgt->head.ep || head_rows <= 0 || head_rows >= c.V || (tgt->head.cols & 255) != 0) return;
+        if (head_q4_p && head_q4_p_rows == head_rows) return;
+        if (head_q4_p) { cudaFree(head_q4_p); head_q4_p = nullptr; }
+        if (head_q4_p_sc) { cudaFree(head_q4_p_sc); head_q4_p_sc = nullptr; }
+        head_q4_p_rows = 0;
+        const size_t q_bytes = static_cast<size_t>(head_rows) * (tgt->head.cols >> 3) * sizeof(uint32_t);
+        const size_t s_bytes = static_cast<size_t>(head_rows) * (tgt->head.cols >> 6) * sizeof(__half);
+        if (cudaMalloc(&head_q4_p, q_bytes) != cudaSuccess || cudaMalloc(&head_q4_p_sc, s_bytes) != cudaSuccess) {
+            if (head_q4_p) { cudaFree(head_q4_p); head_q4_p = nullptr; }
+            if (head_q4_p_sc) { cudaFree(head_q4_p_sc); head_q4_p_sc = nullptr; }
+            return;
+        }
+        k_quant_q4_head<<<head_rows, tgt->head.cols >> 3, 0, s>>>(tgt->head.qp, tgt->head.ep, tgt->head.cols, head_q4_p, head_q4_p_sc);
+        cudaStreamSynchronize(s);
+        head_q4_p_rows = head_rows;
+    }
     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
     uint8_t* emb_dev = nullptr;
     int emb_rows = 0;
@@ -1129,6 +1286,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
     if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
     I.have_gw = true;
+    I.ensure_head_q4_p();
     reset();
     return cu_ok(cudaDeviceSynchronize(), "MTP init", err);
 }
@@ -1163,6 +1321,9 @@ void Q4Mtp::destroy() {
     I.emb_rows = 0;
     if (I.d_screen_ids) { cudaFree(I.d_screen_ids); I.d_screen_ids = nullptr; }
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
+    if (I.head_q4_p) { cudaFree(I.head_q4_p); I.head_q4_p = nullptr; }
+    if (I.head_q4_p_sc) { cudaFree(I.head_q4_p_sc); I.head_q4_p_sc = nullptr; }
+    I.head_q4_p_rows = 0;
     I.use_screen = false;
     I.screen_rows = 0;
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
@@ -1265,9 +1426,13 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     sec("hc_mlp");
     gemv_mtp(router, c.n_exp, D, x, n, rlog, s, q8tmp);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    gemv_mtp(sh_g, c.I_shared, D, x, n, shg, s, q8tmp);
-    gemv_mtp(sh_u, c.I_shared, D, x, n, shu, s, q8tmp);
-    swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
+    if (sh_g.bits == -8 && sh_u.bits == -8 && sh_g.i8.q && sh_u.i8.q) {
+        gemv_i8_swiglu(sh_g.i8, sh_u.i8, c.I_shared, D, x, n, sha, s);
+    } else {
+        gemv_mtp(sh_g, c.I_shared, D, x, n, shg, s, q8tmp);
+        gemv_mtp(sh_u, c.I_shared, D, x, n, shu, s, q8tmp);
+        swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
+    }
     gemv_mtp(sh_d, D, c.I_shared, sha, n, shy, s, q8tmp);
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
@@ -1310,8 +1475,9 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             if (conf_dst) gpu::top1_prob(lg, head_q4.rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_q4.rows, d_tok_out, 2048, s);
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
-            // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
-            gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+            // draft head over the first head_rows token ids only (Q4_0 copy when built, else packed S8_K)
+            if (head_q4_p && head_q4_p_rows == head_rows) k_gemv_q4_head<<<(head_rows + 7) / 8, 128, 0, s>>>(head_q4_p, head_q4_p_sc, head_rows, tgt->head.cols, xlast, lg);
+            else gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
         } else if (!conf_dst && tgt->vhead_bp.valid() && vhead_sc.arena != nullptr) {
@@ -1359,7 +1525,6 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
 
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
-
 void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_buf) { cudaFree(head_q4_buf); head_q4_buf = nullptr; }
     if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
@@ -1393,6 +1558,7 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
 void Q4Mtp::set_head_rows(int n) {
     p_->head_rows = n;
     p_->build_head_q4(n);
+    p_->ensure_head_q4_p();
 }
 void Q4Mtp::set_need_conf(bool on) { p_->need_conf = on; }
 
