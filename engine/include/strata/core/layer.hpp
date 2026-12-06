@@ -237,6 +237,11 @@ struct QsaState {
     /// pages at `block % n_slots`, with the host copy for a resume. The pool pointers above point at the slots.
     int kv_mode = 0;
     int64_t n_slots = 0;
+    /// STRATA_KV_SHORT_FAST: a streamed state that is still identity-resident (qsa_kv_short_keep).  Host bookkeeping
+    /// of device contents, like the pools a const state still lets every writer change; `kv_short_cells` is the
+    /// n_slots * page_size cells it covers.
+    mutable bool kv_short = false;
+    int64_t kv_short_cells = 0;
     /// The elastic K/V (qsa_set_kv_elastic): this state's pools are in a VMM range mapped only as far as the
     /// context needs - its index in layer.cpp's registry; -1: carved from the arena as before.
     int32_t kv_elastic = -1;
@@ -337,6 +342,17 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st);
 void qsa_kv_resolve(const QsaState& st, const ModelGeometry& g, const int32_t* ids, const int32_t* steps, int64_t n_q,
                     int64_t cap, void* stream);
+/// STRATA_KV_SHORT_FAST (opt-in, 1; unset or 0: a streamed state starts with nothing resident): a streamed state starts
+/// IDENTITY-RESIDENT - block b in slot b for the first n_slots blocks (kv_stream_identity) - when it is created or
+/// zeroed for a new sequence.  While every cell a window or a
+/// prompt chunk writes or reads lies in those blocks, every block it can name is in its slot with the current bytes (the
+/// writers write a resident block's slot and the host copy alike), so the prompt path appends to and attends over the
+/// decode pool without staging and the verify window needs no resolve.
+bool qsa_kv_short_fast();
+/// True while `st` is identity-resident and cells [0, end) lie in its identity blocks.  An `end` past them (a draft row
+/// counts) leaves for good: the map is a legal CLOCK state, so the resolve takes over with nothing stale.  Only a new
+/// sequence (qsa_state_zero) comes back; a rewind or a restored conversation image does not.
+bool qsa_kv_short_keep(const QsaState& st, int64_t end);
 /// Zeroes the pools AND the indexer, so a fresh sequence matches the reference's own `zeros()`.  The KV pool
 /// matters even for cells that are never attended, because `kv_gather` reads whatever the selection names.
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream);

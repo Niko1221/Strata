@@ -93,7 +93,9 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int epoch = m.ctl[0] + 1;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2).  Rows are
+    //    not separated by a barrier, so the only table write here is that CAS and the table is read volatile: a claim
+    //    past n_slots stays -2 until step 4.
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
@@ -102,12 +104,13 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
             ++lookups;
-            const int sl = m.page_table[b];
+            const int sl = ((volatile const int32_t*) m.page_table)[b];
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
                 m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                const int k = atomicAdd(&s_nmiss, 1);
+                if (k < m.n_slots) m.miss_block[k] = b;   // miss_block holds n_slots
             }
         }
     }
@@ -115,7 +118,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int n = (int) m.n_slots, claimed = s_nmiss, need = claimed < n ? claimed : n;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -143,7 +146,7 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: no free slot left (#7437)
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
         if (old >= 0) m.page_table[old] = -1;
@@ -152,11 +155,24 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
         m.slot_ref[sl] = 1;
         m.page_table[b] = sl;
     }
+    // 4. overflow: every claim past n_slots is still -2 (step 3 left none of its own); give it back
+    if (claimed > n) {
+        __syncthreads();
+        for (int q = 0; q < n_q; ++q) {
+            const int width = steps[q * kStepCount + kStepWidth];
+            const int32_t* qi = ids + (long long) q * cap;
+            for (int i = threadIdx.x; i < width; i += RT) {
+                const int b = qi[i] / page_size;
+                if (i > 0 && qi[i - 1] / page_size == b) continue;
+                atomicCAS(&m.page_table[b], -2, -1);
+            }
+        }
+    }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] += 1;
+        if (placed < claimed) m.ctl[3] += 1;
         unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
         c[0] += (unsigned long long) placed;
         c[1] += (unsigned long long) s_lookups;
@@ -242,6 +258,17 @@ __global__ void reset_kernel(KvStreamMap m) {
     if (i0 < kKvCtlInts) m.ctl[i0] = 0;
 }
 
+__global__ void identity_kernel(KvStreamMap m) {
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+    for (long long i = i0; i < m.n_blocks; i += st) m.page_table[i] = i < m.n_slots ? (int32_t) i : -1;
+    for (long long i = i0; i < m.n_slots; i += st) {
+        m.slot_block[i] = i < m.n_blocks ? (int32_t) i : -1;
+        m.slot_stamp[i] = -1;
+        m.slot_ref[i] = 0;
+    }
+    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+}
+
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n_blocks;
          i += (long long) gridDim.x * blockDim.x)
@@ -263,6 +290,11 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 void kv_stream_reset(const KvStreamMap& m, void* stream) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
     check("reset");
+}
+
+void kv_stream_identity(const KvStreamMap& m, void* stream) {
+    identity_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    check("identity");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
