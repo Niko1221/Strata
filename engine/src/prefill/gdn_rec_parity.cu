@@ -1711,13 +1711,235 @@ void fewer_sms(int64_t T) {
 
 }  // namespace
 
+__global__ void f32_to_f16_buf(const float* __restrict__ src, __half* __restrict__ dst, int64_t n) {
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        dst[i] = __float2half_rn(src[i]);
+}
+__global__ void count_diff16(const uint16_t* a, const uint16_t* b, int64_t n, unsigned long long* out) {
+    unsigned long long d = 0;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        d += a[i] != b[i];
+    if (d) atomicAdd(out, d);
+}
+template <bool H_F16>
+void launch_np1_cl2(float* state, const float* h, const GtcScratch& sc, float* y, int64_t t0, int nch, int64_t T,
+                    const float* z, const float* gamma, float eps, uint16_t* y16, int64_t ld16, cudaStream_t s) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+    cudaLaunchConfig_t cfg{};
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = 2;
+    at[0].val.clusterDim.y = 1;
+    at[0].val.clusterDim.z = 1;
+    cfg.gridDim = dim3((unsigned) (HV * 2), 1, 1);
+    cfg.blockDim = dim3((unsigned) ((GTC_CW / 2) * 32), 1, 1);
+    cfg.dynamicSmemBytes = kTcScanSmemNp1<true, H_F16, 2>;
+    cfg.stream = s;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    ck(cudaLaunchKernelEx(&cfg, gdn_tc_scan_np1_kernel<true, H_F16, 2>, state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y,
+                          t0, nch, T, z, gamma, eps, y16, ld16), "launch_np1_cl2");
+#else
+    (void) state; (void) h; (void) sc; (void) y; (void) t0; (void) nch; (void) T; (void) z; (void) gamma; (void) eps;
+    (void) y16; (void) ld16; (void) s;
+#endif
+}
+int check_and_bench_np1() {
+    int fails = 0;
+    int major = 0, smem = 0;
+    ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0), "major");
+    ck(cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0), "smem");
+    cudaFuncAttributes fa80{}, fa90{};
+    const bool ok80 = major >= 8 && cudaFuncGetAttributes(&fa80, gdn_tc_prep_np1_kernel<false>) == cudaSuccess && fa80.binaryVersion >= 80;
+    const bool ok90 = major >= 9 && cudaFuncGetAttributes(&fa90, gdn_tc_scan_np1_kernel<true, false, 2>) == cudaSuccess &&
+                      fa90.ptxVersion >= 90 && fa90.binaryVersion >= 90;
+    cudaGetLastError();
+    if (!ok80 || (size_t) smem < kTcScanSmemNp1<true, false, 1>) {
+        std::printf("  --np1: needs sm_80+ binary and >= %zu B opt-in SMEM (skipped)\n", kTcScanSmemNp1<true, false, 1>);
+        return 0;
+    }
+    ck(cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit), "attr split");
+    ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, false, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, false, 1>), "attr np1 001");
+    ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, false, 1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, false, 1>),  "attr np1 101");
+    ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, true, 1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, true, 1>),  "attr np1 011");
+    ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true, 1>,   cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true, 1>),   "attr np1 111");
+    ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, false, 2>), "attr np1 002");
+    ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, true, 2>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, true, 2>),  "attr np1 012");
+    if (ok90) {
+        ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, false, 2>), "attr np1 102");
+        ck(cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true, 2>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true, 2>),  "attr np1 112");
+    }
+    const GtcScratch sc_full = gdn_tc_scratch();
+    const GtcScratch sc_np1 = gdn_tc_scratch_slice(sc_full.ti, true);
+    auto run_split3_t2 = [&](float* st, const Inputs& in, float* oc, uint16_t* y16, bool norm) {
+        for (int64_t t0 = 0; t0 < in.T; t0 += GSB) {
+            const int nch = (int) ((std::min<int64_t>(GSB, in.T - t0) + GCH - 1) / GCH);
+            gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem>>>(in.h, in.gate, in.beta, sc_full.ti, sc_full.te, sc_full.sc, sc_full.kq, sc_full.pi, t0, in.T);
+            gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit>>>(st, in.h, sc_full.ti, sc_full.te, sc_full.sc, sc_full.kq, sc_full.pi, oc, t0, nch, in.T);
+        }
+        if (norm) gdn_out_norm_kernel<<<dim3((unsigned) in.T, HV), S>>>(in.z, in.gamma, 1e-6f, oc, y16);
+    };
+    auto run_np1 = [&](float* st, const float* h_ptr, const Inputs& in, float* oc, uint16_t* y16, int ntl, bool norm, bool hf16) {
+        const int64_t ld16 = (int64_t) HV * S;
+        for (int64_t t0 = 0; t0 < in.T; t0 += GSB) {
+            const int nch = (int) ((std::min<int64_t>(GSB, in.T - t0) + GCH - 1) / GCH);
+            if (hf16) {
+                gdn_tc_prep_np1_kernel<true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1>>>(h_ptr, in.gate, in.beta, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, t0, in.T);
+                if (ntl == 2 && norm) launch_np1_cl2<true>(st, h_ptr, sc_np1, oc, t0, nch, in.T, in.z, in.gamma, 1e-6f, y16, ld16, 0);
+                else if (ntl == 2) gdn_tc_scan_np1_kernel<false, true, 2><<<HV * 2, (GTC_CW / 2) * 32, kTcScanSmemNp1<false, true, 2> >>>(st, h_ptr, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, oc, t0, nch, in.T);
+                else if (norm) gdn_tc_scan_np1_kernel<true, true, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, true, 1> >>>(st, h_ptr, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, oc, t0, nch, in.T, in.z, in.gamma, 1e-6f, y16, ld16);
+                else gdn_tc_scan_np1_kernel<false, true, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<false, true, 1> >>>(st, h_ptr, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, oc, t0, nch, in.T);
+            } else {
+                gdn_tc_prep_np1_kernel<false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1>>>(h_ptr, in.gate, in.beta, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, t0, in.T);
+                if (ntl == 2 && norm) launch_np1_cl2<false>(st, h_ptr, sc_np1, oc, t0, nch, in.T, in.z, in.gamma, 1e-6f, y16, ld16, 0);
+                else if (ntl == 2) gdn_tc_scan_np1_kernel<false, false, 2><<<HV * 2, (GTC_CW / 2) * 32, kTcScanSmemNp1<false, false, 2> >>>(st, h_ptr, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, oc, t0, nch, in.T);
+                else if (norm) gdn_tc_scan_np1_kernel<true, false, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, false, 1> >>>(st, h_ptr, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, oc, t0, nch, in.T, in.z, in.gamma, 1e-6f, y16, ld16);
+                else gdn_tc_scan_np1_kernel<false, false, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<false, false, 1> >>>(st, h_ptr, sc_np1.ti, sc_np1.te, sc_np1.sc, sc_np1.kq, sc_np1.pi, oc, t0, nch, in.T);
+            }
+        }
+    };
+    auto diff32 = [](const float* a, const float* b, int64_t n) {
+        unsigned long long* d = dalloc<unsigned long long>(1), h = 0;
+        ck(cudaMemset(d, 0, 8), "zero");
+        count_diff<<<256, 256>>>(reinterpret_cast<const uint32_t*>(a), reinterpret_cast<const uint32_t*>(b), n, d);
+        ck(cudaMemcpy(&h, d, 8, cudaMemcpyDeviceToHost), "copy");
+        cudaFree(d);
+        return h;
+    };
+    auto diff16 = [](const uint16_t* a, const uint16_t* b, int64_t n) {
+        unsigned long long* d = dalloc<unsigned long long>(1), h = 0;
+        ck(cudaMemset(d, 0, 8), "zero");
+        count_diff16<<<256, 256>>>(a, b, n, d);
+        ck(cudaMemcpy(&h, d, 8, cudaMemcpyDeviceToHost), "copy");
+        cudaFree(d);
+        return h;
+    };
+    auto max_rel_f32 = [](const float* da, const float* db, size_t n) {
+        std::vector<float> a(n), b(n);
+        ck(cudaMemcpy(a.data(), da, n * 4, cudaMemcpyDeviceToHost), "cpy a");
+        ck(cudaMemcpy(b.data(), db, n * 4, cudaMemcpyDeviceToHost), "cpy b");
+        double md = 0.0, mv = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            md = std::max(md, std::fabs((double) a[i] - (double) b[i]));
+            mv = std::max(mv, std::fabs((double) b[i]));
+        }
+        return mv > 0.0 ? md / mv : md;
+    };
+    const size_t st_n = (size_t) S * HV * S;
+    std::printf("  --np1 parity (NP=1 vs NP=3 TILES=2, plus bitwise NTL=2 vs NTL=1):\n");
+    for (const int64_t T : {(int64_t) 257, (int64_t) 4099, (int64_t) 8192}) {
+        Inputs in(T, 0x51A0ULL + (uint64_t) T);
+        const size_t y_n = (size_t) T * HV * S;
+        float *s_ref = dalloc<float>(st_n), *s_a = dalloc<float>(st_n), *s_b = dalloc<float>(st_n);
+        float *o_ref = dalloc<float>(y_n), *o_a = dalloc<float>(y_n), *o_b = dalloc<float>(y_n);
+        uint16_t *y16_a = dalloc<uint16_t>(y_n), *y16_b = dalloc<uint16_t>(y_n);
+        float* h16_buf = dalloc<float>((size_t) T * C);
+        f32_to_f16_buf<<<512, 256>>>(in.h, reinterpret_cast<__half*>(h16_buf), (int64_t) T * C);
+        ck(cudaMemcpy(s_ref, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+        run_split3_t2(s_ref, in, o_ref, y16_a, false);
+        ck(cudaMemcpy(s_a, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+        run_np1(s_a, in.h, in, o_a, y16_a, 1, false, false);
+        ck(cudaMemcpy(s_b, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+        run_np1(s_b, in.h, in, o_b, y16_b, 2, false, false);
+        ck(cudaDeviceSynchronize(), "sync");
+        const double ey = max_rel_f32(o_a, o_ref, y_n), es = max_rel_f32(s_a, s_ref, st_n);
+        const unsigned long long dy12 = diff32(o_a, o_b, (int64_t) y_n), ds12 = diff32(s_a, s_b, (int64_t) st_n);
+        if (dy12 || ds12 || ey > 5e-2 || es > 5e-2) ++fails;
+        std::printf("    T=%5lld F32-h: NP1 vs NP3 rel(y=%.3e, s=%.3e) | NTL2 vs NTL1 unfused diff(y=%llu, s=%llu) %s\n",
+                    (long long) T, ey, es, dy12, ds12, (dy12 == 0 && ds12 == 0) ? "OK" : "FAIL");
+        // H_F16 unfused error & NTL=2 bitwise check
+        ck(cudaMemcpy(s_a, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+        run_np1(s_a, h16_buf, in, o_a, y16_a, 1, false, true);
+        ck(cudaMemcpy(s_b, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+        run_np1(s_b, h16_buf, in, o_b, y16_b, 2, false, true);
+        ck(cudaDeviceSynchronize(), "sync");
+        const double eyh = max_rel_f32(o_a, o_ref, y_n), esh = max_rel_f32(s_a, s_ref, st_n);
+        const unsigned long long dyh = diff32(o_a, o_b, (int64_t) y_n), dsh = diff32(s_a, s_b, (int64_t) st_n);
+        if (dyh || dsh || eyh > 5e-2 || esh > 5e-2) ++fails;
+        std::printf("    T=%5lld F16-h: NP1 vs NP3 rel(y=%.3e, s=%.3e) | NTL2 vs NTL1 unfused diff(y=%llu, s=%llu) %s\n",
+                    (long long) T, eyh, esh, dyh, dsh, (dyh == 0 && dsh == 0) ? "OK" : "FAIL");
+        if (ok90) {
+            for (int hf = 0; hf < 2; ++hf) {
+                const float* hp = hf ? h16_buf : in.h;
+                ck(cudaMemcpy(s_a, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+                run_np1(s_a, hp, in, o_a, y16_a, 1, true, hf != 0);
+                ck(cudaMemcpy(s_b, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+                run_np1(s_b, hp, in, o_b, y16_b, 2, true, hf != 0);
+                ck(cudaDeviceSynchronize(), "sync");
+                const unsigned long long dc_y = diff16(y16_a, y16_b, (int64_t) y_n);
+                const unsigned long long dc_s = diff32(s_a, s_b, (int64_t) st_n);
+                if (dc_y || dc_s) ++fails;
+                std::printf("    T=%5lld %s: NTL2 DSM-cluster fused vs NTL1 fused diff(y16=%llu, s=%llu) %s\n",
+                            (long long) T, hf ? "F16-h" : "F32-h", dc_y, dc_s, (dc_y == 0 && dc_s == 0) ? "BIT-EXACT OK" : "FAIL");
+            }
+        }
+        cudaFree(s_ref); cudaFree(s_a); cudaFree(s_b);
+        cudaFree(o_ref); cudaFree(o_a); cudaFree(o_b);
+        cudaFree(y16_a); cudaFree(y16_b); cudaFree(h16_buf);
+    }
+    std::printf("  --np1 microbench (one layer HV=%d, medians of 15 interleaved runs, incl. output norm -> y16):\n", HV);
+    cudaEvent_t e0, e1;
+    ck(cudaEventCreate(&e0), "e0");
+    ck(cudaEventCreate(&e1), "e1");
+    for (const int64_t T : {(int64_t) 8192, (int64_t) 16384, (int64_t) 32768}) {
+        Inputs in(T, 0x7777ULL + (uint64_t) T);
+        const size_t y_n = (size_t) T * HV * S;
+        float* st = dalloc<float>(st_n);
+        float* oc = dalloc<float>(y_n);
+        uint16_t* y16 = dalloc<uint16_t>(y_n);
+        float* h16_buf = dalloc<float>((size_t) T * C);
+        f32_to_f16_buf<<<512, 256>>>(in.h, reinterpret_cast<__half*>(h16_buf), (int64_t) T * C);
+        ck(cudaDeviceSynchronize(), "sync");
+        const int NV = ok90 ? 7 : 5;
+        const char* names[7] = {
+            "NP=3 TILES=2 + gdn_out_norm (base)",
+            "NP=1 TILES=1 fused (F32-h)        ",
+            "NP=1 TILES=1 fused (F16-h)        ",
+            "NP=1 TILES=2 + norm (F32-h)       ",
+            "NP=1 TILES=2 + norm (F16-h)       ",
+            "NP=1 TILES=2 DSM-fused (F32-h)    ",
+            "NP=1 TILES=2 DSM-fused (F16-h)    "
+        };
+        std::vector<float> times[7];
+        for (int r = 0; r < 3 + 15; ++r) {
+            for (int k = 0; k < NV; ++k) {
+                const int v = (r + k) % NV;
+                ck(cudaMemcpy(st, in.state0, st_n * 4, cudaMemcpyDeviceToDevice), "st");
+                ck(cudaEventRecord(e0), "e0");
+                if (v == 0) run_split3_t2(st, in, oc, y16, true);
+                else if (v == 1) run_np1(st, in.h, in, oc, y16, 1, true, false);
+                else if (v == 2) run_np1(st, h16_buf, in, oc, y16, 1, true, true);
+                else if (v == 3) { run_np1(st, in.h, in, oc, y16, 2, false, false); gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, oc, y16); }
+                else if (v == 4) { run_np1(st, h16_buf, in, oc, y16, 2, false, true); gdn_out_norm_kernel<<<dim3((unsigned) T, HV), S>>>(in.z, in.gamma, 1e-6f, oc, y16); }
+                else if (v == 5) run_np1(st, in.h, in, oc, y16, 2, true, false);
+                else if (v == 6) run_np1(st, h16_buf, in, oc, y16, 2, true, true);
+                ck(cudaEventRecord(e1), "e1");
+                ck(cudaEventSynchronize(e1), "sync");
+                float ms = 0.0f;
+                ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+                if (r >= 3) times[v].push_back(ms);
+            }
+        }
+        const float base_ms = median(times[0]);
+        std::printf("    T = %5lld (30L est in parens):\n", (long long) T);
+        for (int v = 0; v < NV; ++v) {
+            const float m = median(times[v]);
+            std::printf("      %s  %6.3f ms  (30L: %5.1f ms)  %.2fx\n", names[v], m, 30.0f * m, base_ms / m);
+        }
+        cudaFree(st); cudaFree(oc); cudaFree(y16); cudaFree(h16_buf);
+    }
+    cudaEventDestroy(e0); cudaEventDestroy(e1);
+    return fails;
+}
+
 int main(int argc, char** argv) {
-    bool do_bench = false, do_self = false, do_long = false, do_bench_tc = false;
+    bool do_bench = false, do_self = false, do_long = false, do_bench_tc = false, do_np1 = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--bench") == 0) do_bench = true;
         if (std::strcmp(argv[i], "--selftest-frag") == 0) do_self = true;
         if (std::strcmp(argv[i], "--long") == 0) do_long = true;
         if (std::strcmp(argv[i], "--bench-tc") == 0) do_bench_tc = true;
+        if (std::strcmp(argv[i], "--np1") == 0) do_np1 = true;
     }
     cudaDeviceProp p{};
     ck(cudaGetDeviceProperties(&p, 0), "device");
@@ -1732,6 +1954,11 @@ int main(int argc, char** argv) {
     if (do_bench_tc) {   // the tensor-core timings alone
         for (const int64_t T : {(int64_t) 2048, (int64_t) 8192, (int64_t) 32768}) bench(T, true);
         return 0;
+    }
+    if (do_np1) {
+        fails = check_and_bench_np1();
+        std::printf("gdn_rec_parity --np1: %d failures\n", fails);
+        return fails ? 1 : 0;
     }
     const int64_t Ts[] = {1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 33, 257, 1000, 4099};
     uint64_t seed = 11;

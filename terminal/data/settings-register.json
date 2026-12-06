@@ -10788,6 +10788,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_HBUF_F16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 1646,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool-int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md"
+   ],
+   "first_commit": "49bb9b99b",
+   "first_date": "2026-12-06",
+   "since": "v0.2.17",
+   "last_commit": "49bb9b99b",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Store gdn_conv output h in FP16 inside the existing float[T*C] buffer when STRATA_GDN_TC=1, STRATA_GDN_CONVL2>=2, and STRATA_GDN_TC_NP=1 are active (sm_80+, T>=256); halves hbuf DRAM traffic for the lean NP=1 tensor-core prep/scan.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_HEAD",
    "backends": [
     "cuda-hip",

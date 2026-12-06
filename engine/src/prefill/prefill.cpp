@@ -1716,6 +1716,8 @@ struct Prefill::Impl {
     float* ple_norm = nullptr;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
+    uint8_t* gdn_tc_buf = nullptr;           // unused tail of m.region during GDN (borrowed GtcScratch, zero cudaMalloc)
+    size_t gdn_tc_bytes = 0;
     PrefillStats* stats = nullptr;
     // KV streaming: one layer's whole K/V, staged from the host copy per layer and chunk (identity layout)
     strata::kernels::KvHostPools stage;
@@ -2861,6 +2863,19 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * (ZV + (pf_pad() ? ZV_PAD : 0)), ok);
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        const uint64_t gdn_rec_used = (a.used + 255ull) & ~255ull;
+        if (!a.spilled && region > gdn_rec_used) {
+            m.gdn_tc_buf = base + gdn_rec_used;
+            m.gdn_tc_bytes = (size_t) (region - gdn_rec_used);
+        } else {
+            m.gdn_tc_buf = nullptr;
+            m.gdn_tc_bytes = 0;
+        }
+#else
+        m.gdn_tc_buf = nullptr;
+        m.gdn_tc_bytes = 0;
+#endif
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         m.Kc = b.take<float>(T * kKvW, ok); m.Vc = b.take<float>(T * kKvW, ok); m.Qf = b.take<float>(T * kQFull, ok);
@@ -5430,11 +5445,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pt.mark(kPfGdnRec, cs);
                     if (fused_gdn) {
-                    } else if (kva_state_only && !kva_gdn_norm)   // KVA: the recurrence without the output normalization
+                    } else if (kva_state_only && !kva_gdn_norm) {   // KVA: the recurrence without the output normalization
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        gdn_recurrence_state_only_ext(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs, m.gdn_tc_buf, m.gdn_tc_bytes);
+#else
                         gdn_recurrence_state_only(state, m.hbuf, m.gate, m.beta, m.y, T, m.cs);
-                    else
+#endif
+                    } else {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                        gdn_recurrence_ext(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h,
+                                           T, m.cs, ld_y, m.gdn_tc_buf, m.gdn_tc_bytes);
+#else
                         gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs,
                                        ld_y);
+#endif
+                    }
                     pt.mark(kPfGdnOut, cs);
 #ifdef STRATA_WITH_LOOP
                     if (!kva_state_only) {   // KVA: the out projection feeds only the residual write and the MoE half
@@ -9729,8 +9754,14 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
 #endif
                         if (!fused_gdn) gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, cs);
                         pt.mark(kPfGdnRec, cs);
-                        if (!fused_gdn)
+                        if (!fused_gdn) {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                            gdn_recurrence_ext(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y,
+                                               m.y_h, T, cs, 0, m.gdn_tc_buf, m.gdn_tc_bytes);
+#else
                             gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, cs);
+#endif
+                        }
                         pt.mark(kPfGdnOut, cs);
                         if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
                         ++gdn_index;

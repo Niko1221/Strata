@@ -517,6 +517,68 @@ __global__ void __launch_bounds__(128) gdn_conv_w_kernel(const float* __restrict
         p0 = p1; p1 = p2; p2 = x;
     }
 }
+#if !defined(__HIPCC__)
+// FP16-hbuf sibling of gdn_conv_w_kernel (STRATA_GDN_HBUF_F16=1): identical arithmetic, writes packed __half[4] (uint2)
+// into h, halving hbuf DRAM traffic with zero register spills.
+__global__ void __launch_bounds__(128) gdn_conv_w_h16_kernel(const float* __restrict__ hist,
+                                                             const float* __restrict__ qkv,
+                                                             const float* __restrict__ w, float* __restrict__ h,
+                                                             int64_t T, float eps) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t tb = ((int64_t) blockIdx.y * 4 + warp) * CONVW_TOK;
+    if (tb >= T) return;
+    const int64_t te = tb + CONVW_TOK < T ? tb + CONVW_TOK : T;
+    const int c0 = blockIdx.x * 128 + lane * 4;
+    const bool norm = blockIdx.x < 2 * HK;
+    float wr[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int k = 0; k < 4; ++k) wr[i][k] = w[(c0 + i) * 4 + k];
+    auto input = [&](int64_t t) -> float4 {
+        if (t >= 0) return *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        return make_float4(hist[(c0 + 0) * 3 + (int) (t + 3)], hist[(c0 + 1) * 3 + (int) (t + 3)],
+                           hist[(c0 + 2) * 3 + (int) (t + 3)], hist[(c0 + 3) * 3 + (int) (t + 3)]);
+    };
+    float4 p0 = input(tb - 3), p1 = input(tb - 2), p2 = input(tb - 1);
+    __half* h16 = reinterpret_cast<__half*>(h);
+#pragma unroll 1
+    for (int64_t t = tb; t < te; ++t) {
+        const float4 x = *reinterpret_cast<const float4*>(qkv + t * C + c0);
+        float o0, o1, o2, o3;
+        {
+            const float s = p0.x * wr[0][0] + p1.x * wr[0][1] + p2.x * wr[0][2] + x.x * wr[0][3];
+            o0 = s / (1.0f + __expf(-s));
+        }
+        {
+            const float s = p0.y * wr[1][0] + p1.y * wr[1][1] + p2.y * wr[1][2] + x.y * wr[1][3];
+            o1 = s / (1.0f + __expf(-s));
+        }
+        {
+            const float s = p0.z * wr[2][0] + p1.z * wr[2][1] + p2.z * wr[2][2] + x.z * wr[2][3];
+            o2 = s / (1.0f + __expf(-s));
+        }
+        {
+            const float s = p0.w * wr[3][0] + p1.w * wr[3][1] + p2.w * wr[3][2] + x.w * wr[3][3];
+            o3 = s / (1.0f + __expf(-s));
+        }
+        if (norm) {
+            float sq = fmaf(o3, o3, fmaf(o2, o2, fmaf(o1, o1, o0 * o0)));
+#pragma unroll
+            for (int m = 16; m > 0; m >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, m);
+            const float rn = rsqrtf(sq + eps);
+            o0 *= rn; o1 *= rn; o2 *= rn; o3 *= rn;
+        }
+        const __half2 h01 = __floats2half2_rn(o0, o1);
+        const __half2 h23 = __floats2half2_rn(o2, o3);
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&h01);
+        u.y = *reinterpret_cast<const uint32_t*>(&h23);
+        *reinterpret_cast<uint2*>(h16 + t * C + c0) = u;
+        p0 = p1; p1 = p2; p2 = x;
+    }
+}
+#endif
 // the history after the chunk: its last three inputs (the older history where the chunk is shorter than 3)
 __global__ void gdn_conv_hist_kernel(float* __restrict__ hist, const float* __restrict__ qkv, int64_t T) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1376,9 +1438,98 @@ struct GdnTcNorm {
     uint16_t* y16;
     int64_t ld16;
 };
+// Runtime binaryVersion >= 80 guard for lean NP=1 sm_80+ PTX (prevents __trap() on sm_75 PTX builds running on sm_80+).
+bool gdn_tc_np1_bin_ok() {
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        cudaFuncAttributes fa{};
+        const bool good = cudaFuncGetAttributes(&fa, gdn_tc_prep_np1_kernel<false>) == cudaSuccess &&
+                          fa.binaryVersion >= 80;
+        cudaGetLastError();
+        ok[dev] = good ? 1 : -1;
+    }
+    return ok[dev] > 0;
+}
+// Runtime sm_90+ 2-CTA DSM cluster eligibility for NTL=2 fused output norm (binaryVersion >= 90 & active cluster >= 1).
+bool gdn_tc_np1_cluster_ok(bool h_f16) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+    static int ok[2][64] = {};
+    const int fi = h_f16 ? 1 : 0;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[fi][dev] == 0) {
+        int major = 0, clusters = 0;
+        cudaFuncAttributes fa{};
+        const size_t smem = h_f16 ? kTcScanSmemNp1<true, true, 2> : kTcScanSmemNp1<true, false, 2>;
+        const void* fn = h_f16 ? reinterpret_cast<const void*>(gdn_tc_scan_np1_kernel<true, true, 2>)
+                               : reinterpret_cast<const void*>(gdn_tc_scan_np1_kernel<true, false, 2>);
+        bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                    strata::cc_major_of(major) >= 9 &&
+                    cudaFuncGetAttributes(&fa, fn) == cudaSuccess && fa.ptxVersion >= 90 && fa.binaryVersion >= 90 &&
+                    cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) == cudaSuccess;
+        if (good) {
+            cudaLaunchConfig_t q{};
+            cudaLaunchAttribute qa[1];
+            qa[0].id = cudaLaunchAttributeClusterDimension;
+            qa[0].val.clusterDim.x = 2;
+            qa[0].val.clusterDim.y = 1;
+            qa[0].val.clusterDim.z = 1;
+            q.gridDim = dim3(2, 1, 1);
+            q.blockDim = dim3((GTC_CW / 2) * 32, 1, 1);
+            q.dynamicSmemBytes = smem;
+            q.attrs = qa;
+            q.numAttrs = 1;
+            good = cudaOccupancyMaxActiveClusters(&clusters, fn, &q) == cudaSuccess && clusters >= 1;
+        }
+        cudaGetLastError();
+        ok[fi][dev] = good ? 1 : -1;
+    }
+    return ok[fi][dev] > 0;
+#else
+    (void) h_f16;
+    return false;
+#endif
+}
+template <bool H_F16>
+cudaError_t gdn_launch_np1_cluster2(float* state, const float* h, const GtcScratch& sc, float* y, int64_t t0, int nch,
+                                    int64_t T, const GdnTcNorm* nm, cudaStream_t s) {
+#if defined(CUDART_VERSION) && CUDART_VERSION >= 11080
+    cudaLaunchConfig_t cfg{};
+    cudaLaunchAttribute at[1];
+    at[0].id = cudaLaunchAttributeClusterDimension;
+    at[0].val.clusterDim.x = 2;
+    at[0].val.clusterDim.y = 1;
+    at[0].val.clusterDim.z = 1;
+    cfg.gridDim = dim3((unsigned) (HV * 2), 1, 1);
+    cfg.blockDim = dim3((unsigned) ((GTC_CW / 2) * 32), 1, 1);
+    cfg.dynamicSmemBytes = kTcScanSmemNp1<true, H_F16, 2>;
+    cfg.stream = s;
+    cfg.attrs = at;
+    cfg.numAttrs = 1;
+    return cudaLaunchKernelEx(&cfg, gdn_tc_scan_np1_kernel<true, H_F16, 2>, state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi,
+                              y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
+#else
+    (void) state; (void) h; (void) sc; (void) y; (void) t0; (void) nch; (void) T; (void) nm; (void) s;
+    return cudaErrorNotSupported;
+#endif
+}
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
-                       cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
+                       cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1,
+                       void* ext_scratch = nullptr, size_t ext_bytes = 0, bool h_f16 = false,
+                       bool* out_normed = nullptr) {
+    if (out_normed) *out_normed = false;
     if (T <= 0) return cudaSuccess;
+    const bool lean_np1 = (np == 1 && (tiles == 1 || tiles == 2) && gdn_tc_np1_bin_ok());
+    const bool np1_norm = lean_np1 && nm != nullptr && (tiles == 1 || gdn_tc_np1_cluster_ok(h_f16));
+    const size_t need_smem = lean_np1
+        ? (tiles == 2
+               ? (h_f16 ? (np1_norm ? kTcScanSmemNp1<true, true, 2> : kTcScanSmemNp1<false, true, 2>)
+                        : (np1_norm ? kTcScanSmemNp1<true, false, 2> : kTcScanSmemNp1<false, false, 2>))
+               : (h_f16 ? (np1_norm ? kTcScanSmemNp1<true, true, 1> : kTcScanSmemNp1<false, true, 1>)
+                        : (np1_norm ? kTcScanSmemNp1<true, false, 1> : kTcScanSmemNp1<false, false, 1>)))
+        : (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>);
     {
         int dev = 0, major = 0, sms = 0, smem = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
@@ -1390,35 +1541,81 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         const GdnProbe* pr = gdn_probe_get();   // tests only: fewer SMs than value heads run the 48 blocks in several waves
         const bool any_sms = pr != nullptr && pr->any_sms;
-        if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HV) ||
-            (size_t) strata::smem_optin_of(smem) < (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>))
+        if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HV) || (size_t) strata::smem_optin_of(smem) < need_smem)
             return cudaErrorNotSupported;
     }
-    const GtcScratch sc = gdn_tc_scratch();
+    const size_t need_scratch = lean_np1 ? kTcScratchBytesNp1 : kTcScratchBytes;
+    GtcScratch sc = {nullptr, nullptr, nullptr, nullptr, nullptr};
+    if (ext_scratch != nullptr && ext_bytes >= need_scratch) {
+        sc = gdn_tc_scratch_slice(ext_scratch, lean_np1);
+    } else {
+        sc = gdn_tc_scratch();
+        if (sc.ti != nullptr && lean_np1) sc = gdn_tc_scratch_slice(sc.ti, true);
+    }
     if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
     {   // once a device
-        static bool attrs[3][64] = {};
-        const int ai = nm && split ? 2 : (split ? 1 : 0);
+        static bool attrs[11][64] = {};
+        const int ai = lean_np1
+            ? (3 + (tiles == 2 ? 4 : 0) + (h_f16 ? 2 : 0) + (np1_norm ? 1 : 0))
+            : (nm && split ? 2 : (split ? 1 : 0));
         int dev = 0;
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-            if (ai == 2) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-            } else if (split) {
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+            if (ai == 10)      cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true, 2>,   cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true, 2>);
+            else if (ai == 9)  cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, true, 2>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, true, 2>);
+            else if (ai == 8)  cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, false, 2>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, false, 2>);
+            else if (ai == 7)  cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, false, 2>);
+            else if (ai == 6)  cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, true, 1>,   cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, true, 1>);
+            else if (ai == 5)  cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, true, 1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, true, 1>);
+            else if (ai == 4)  cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<true, false, 1>,  cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<true, false, 1>);
+            else if (ai == 3)  cudaFuncSetAttribute(gdn_tc_scan_np1_kernel<false, false, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemNp1<false, false, 1>);
+            else {
+                if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                if (ai == 2) {
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                } else if (split) {
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                    cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                }
+                else cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
             }
-            else cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
             attrs[ai][dev] = true;
         }
     }
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
+        if (lean_np1) {
+            if (h_f16) {
+                gdn_tc_prep_np1_kernel<true><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+                if (tiles == 2 && np1_norm) {
+                    const cudaError_t ce = gdn_launch_np1_cluster2<true>(state, h, sc, y, t0, nch, T, nm, s);
+                    if (ce != cudaSuccess) return ce;
+                } else if (tiles == 2) {
+                    gdn_tc_scan_np1_kernel<false, true, 2><<<HV * 2, (GTC_CW / 2) * 32, kTcScanSmemNp1<false, true, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                } else if (np1_norm) {
+                    gdn_tc_scan_np1_kernel<true, true, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, true, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
+                } else {
+                    gdn_tc_scan_np1_kernel<false, true, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<false, true, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                }
+            } else {
+                gdn_tc_prep_np1_kernel<false><<<dim3((unsigned) nch, HK), 256, kTcPrepSmemNp1, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+                if (tiles == 2 && np1_norm) {
+                    const cudaError_t ce = gdn_launch_np1_cluster2<false>(state, h, sc, y, t0, nch, T, nm, s);
+                    if (ce != cudaSuccess) return ce;
+                } else if (tiles == 2) {
+                    gdn_tc_scan_np1_kernel<false, false, 2><<<HV * 2, (GTC_CW / 2) * 32, kTcScanSmemNp1<false, false, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                } else if (np1_norm) {
+                    gdn_tc_scan_np1_kernel<true, false, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<true, false, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
+                } else {
+                    gdn_tc_scan_np1_kernel<false, false, 1><<<HV, GTC_CW * 32, kTcScanSmemNp1<false, false, 1>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+                }
+            }
+            continue;
+        }
         gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         if (tiles == 4 && split && !nm && np == 3) {   // 4 x HV blocks of GTC_CW / 4 = 2 warps (64 threads): 32 state columns a block
             gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
@@ -1439,7 +1636,64 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         else
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
     }
+    if (out_normed) *out_normed = lean_np1 ? np1_norm : (split && nm != nullptr && !(tiles > 1 && np == 3));
     return cudaSuccess;
+}
+// Opt-in FP16 hbuf mode (STRATA_GDN_HBUF_F16=1, default OFF): stores gdn_conv's output h as __half inside the
+// existing float[T * C] allocation, halving hbuf DRAM traffic for the lean NP=1 tensor-core prep/scan path.
+bool gdn_hbuf_f16_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GDN_HBUF_F16");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
+// Shared eligibility gate used by BOTH gdn_conv and gdn_recurrence_impl so conv writes FP16 into h IF AND ONLY IF
+// gdn_recurrence_impl dispatches lean NP=1 TC prep/scan with H_F16=true.
+bool gdn_hbuf_f16_active_for(int64_t T, const void* h) {
+    if (!gdn_hbuf_f16_on()) return false;
+    if (T < 256 || (reinterpret_cast<uintptr_t>(h) & 15u) != 0) return false;
+    static const bool conv_serial = std::getenv("STRATA_GDN_CONV_SERIAL") != nullptr;
+    static const int conv_fused_mode = [] {
+        const char* v = std::getenv("STRATA_GDN_CONVL2");
+        return v ? std::atoi(v) : 0;
+    }();
+    static const bool rec_serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    static const bool tc = [] {
+        const char* v = std::getenv("STRATA_GDN_TC");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    static const int tc_np = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_NP");
+        const int x = v ? std::atoi(v) : 3;
+        return x == 1 || x == 2 ? x : 3;
+    }();
+    if (conv_serial || conv_fused_mode < 2 || rec_serial || !tc || tc_np != 1) return false;
+#if defined(STRATA_EXPERIMENTAL_SM60)
+    const char* chunk_v = std::getenv("STRATA_GDN_CHUNK");
+    if (chunk_v && *chunk_v && std::atoi(chunk_v) != 0) return false;
+    const char* warp_v = std::getenv("STRATA_GDN_REC_WARP");
+    if (warp_v && *warp_v && std::atoi(warp_v) != 0) return false;
+#endif
+    const int tcl = gdn_tc_tiles();
+    if (gdn_probe_get() != nullptr || (tcl != 1 && tcl != 2) || !gdn_tc_np1_bin_ok()) return false;
+    static int dev_ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (dev_ok[dev] == 0) {
+        int major = 0, sms = 0, smem = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+            cudaGetLastError();
+            dev_ok[dev] = -1;
+        } else {
+            const bool ok = strata::cc_major_of(major) >= 8 && sms >= HV &&
+                            (size_t) strata::smem_optin_of(smem) >= kTcScanSmemNp1<true, true, 1>;
+            dev_ok[dev] = ok ? 1 : -1;
+        }
+    }
+    return dev_ok[dev] > 0;
 }
 // Why gdn_rec_chunked (tc false) or gdn_rec_tc (tc true) launched nothing, in words: the same tests asked again.  Only
 // the gdn_probe.hpp `reason` uses it (a test says what it timed); the dispatch itself never calls it.
@@ -3069,8 +3323,15 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
         static const int fused_mode = [] { const char* v = std::getenv("STRATA_GDN_CONVL2"); return v ? std::atoi(v) : 0; }();
         const bool fused = fused_mode != 0;
         if (fused_mode >= 2) {
-            gdn_conv_w_kernel<<<dim3(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK))), 128, 0,
-                                (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            const dim3 grid(C / 128, (unsigned) ((T + 4 * CONVW_TOK - 1) / (4 * CONVW_TOK)));
+#if !defined(__HIPCC__)
+            if (gdn_hbuf_f16_active_for(T, h))
+                gdn_conv_w_h16_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+            else
+                gdn_conv_w_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+#else
+            gdn_conv_w_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(history, qkv, conv_w, h, T, eps);
+#endif
             gdn_conv_hist_kernel<<<C / 128, 128, 0, (cudaStream_t) stream>>>(history, qkv, T);
             check("gdn_conv");
             return;
@@ -3093,10 +3354,12 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 // one.  `with_out` false runs exactly the same kernels minus the output normalization (the CUDA-only KVA path).
 static void gdn_recurrence_impl(int variant, float* state, const float* h, const float* gate, const float* beta,
                                 const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T,
-                                void* stream, int64_t ld16, bool with_out) {
+                                void* stream, int64_t ld16, bool with_out,
+                                void* ext_scratch = nullptr, size_t ext_bytes = 0) {
     if (ld16 <= 0) ld16 = (int64_t) HV * S;
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;   // the one-block-per-head kernel (A/B)
 #if defined(__HIPCC__)
+    (void) ext_scratch; (void) ext_bytes;
     if (variant == 0 || variant == 1) {
         // STRATA_GDN_CHUNKED=1 (opt-in): the chunked recurrence on the gfx11 matrix cores, FP16 operands (other bits;
         // a shorter chunk or another part takes the kernels below)
@@ -3223,8 +3486,14 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
             if (force == kGdnTc || force == kGdnTcSplit || force == kGdnTcS2 || force == kGdnTcS1) {
                 const bool sp = force != kGdnTc;
                 const int np = force == kGdnTcS2 ? 2 : force == kGdnTcS1 ? 1 : 3;
-                cudaError_t e = T >= kGdnTcMin ? gdn_rec_tc(state, h, gate, beta, y, T, cs, sp, np, sp ? tcnp : nullptr, sp ? tcl : 1) : cudaErrorInvalidValue;
-                if (e == cudaSuccess) { sel = force; normed = sp && tcnp != nullptr; }
+                const GdnTcNorm* f_nm = sp && with_out && tc_fuse &&
+                                        (tcl == 1 || (np == 1 && tcl == 2 && gdn_tc_np1_cluster_ok(false)))
+                                            ? &tcn : nullptr;
+                bool did_norm = false;
+                cudaError_t e = T >= kGdnTcMin
+                    ? gdn_rec_tc(state, h, gate, beta, y, T, cs, sp, np, f_nm, sp ? tcl : 1, ext_scratch, ext_bytes, false, &did_norm)
+                    : cudaErrorInvalidValue;
+                if (e == cudaSuccess) { sel = force; normed = did_norm; }
                 else why = T < kGdnTcMin ? "T below the tc minimum (128)" : gdn_chunk_why(true, e, false, sp);
             } else if (force == kGdnChunked) {
                 cudaError_t e = T >= kGdnChunkedMin ? gdn_rec_chunked(state, h, gate, beta, y, T, cs) : cudaErrorInvalidValue;
@@ -3245,14 +3514,25 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
         } else {
             if (tc && T >= kGdnTcMin) {
                 wanted = kGdnTc;
-                cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs);
-                if (e == cudaSuccess) sel = kGdnTc;
-                else {   // the 99-KB cards (sm_86 / 89 / 120): the single-buffered v / T / P plan
-                    if (pr) why = gdn_chunk_why(true, e, false);
-                    // STRATA_GDN_TC_NP=1|2 (experiment, not a default): fewer split passes a product on this plan, other bits
-                    static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
-                    e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, tc_np, tcnp, tcl);
-                    if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = tcnp != nullptr; }
+                // STRATA_GDN_TC_NP=1|2 (opt-in): fewer split passes per product; NP=1 runs lean double-buffered kernels directly
+                static const int tc_np = [] { const char* v = std::getenv("STRATA_GDN_TC_NP"); const int x = v ? std::atoi(v) : 3; return x == 1 || x == 2 ? x : 3; }();
+                if (tc_np == 1 && (tcl == 1 || tcl == 2) && gdn_tc_np1_bin_ok()) {
+                    const bool h_f16 = gdn_hbuf_f16_active_for(T, h);
+                    const GdnTcNorm* np1_nm = with_out && tc_fuse && (tcl == 1 || gdn_tc_np1_cluster_ok(h_f16)) ? &tcn : nullptr;
+                    bool did_norm = false;
+                    const cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, 1, np1_nm, tcl, ext_scratch, ext_bytes, h_f16, &did_norm);
+                    if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = did_norm; }
+                    else if (h_f16) strata::core::exit_device_error("prefill gdn_recurrence (H_F16)", cudaGetErrorString(e));
+                    else if (pr) why = gdn_chunk_why(true, e, false, true);
+                } else {
+                    cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs, false, 3, nullptr, 1, ext_scratch, ext_bytes);
+                    if (e == cudaSuccess) sel = kGdnTc;
+                    else {   // the 99-KB cards (sm_86 / 89 / 120): the single-buffered v / T / P plan
+                        if (pr) why = gdn_chunk_why(true, e, false);
+                        bool did_norm = false;
+                        e = gdn_rec_tc(state, h, gate, beta, y, T, cs, true, tc_np, tcnp, tcl, ext_scratch, ext_bytes, false, &did_norm);
+                        if (e == cudaSuccess) { sel = kGdnTcSplit; why = ""; normed = did_norm; }
+                    }
                 }
             }
             if (sel == kGdnNone && chunked && T >= kGdnChunkedMin) {
@@ -3323,6 +3603,21 @@ void gdn_recurrence_state_only(float* state, const float* h, const float* gate, 
     static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
     gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
                         stream, 0, /*with_out=*/false);
+}
+void gdn_recurrence_ext(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                        const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream,
+                        int64_t ld16, void* ext_scratch, size_t ext_bytes) {
+    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16, true,
+                        ext_scratch, ext_bytes);
+}
+void gdn_recurrence_state_only_ext(float* state, const float* h, const float* gate, const float* beta, float* y,
+                                   int64_t T, void* stream, void* ext_scratch, size_t ext_bytes) {
+    static const bool head = [] { const char* v = std::getenv("STRATA_GDN_HEAD"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool serial = std::getenv("STRATA_GDN_REC_HEADS") != nullptr;
+    gdn_recurrence_impl(head && !serial ? 1 : 0, state, h, gate, beta, nullptr, nullptr, 0.0f, y, nullptr, T,
+                        stream, 0, /*with_out=*/false, ext_scratch, ext_bytes);
 }
 void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream) {
     if (n_expert == 512)

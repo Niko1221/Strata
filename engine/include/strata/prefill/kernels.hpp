@@ -87,6 +87,13 @@ bool gdn_conv_recurrence_fused(float* history, const float* qkv, const float* co
 /// either.  Declared here for the CUDA build; the SYCL tree keeps its own recurrence and does not reference it.
 void gdn_recurrence_state_only(float* state, const float* h, const float* gate, const float* beta, float* y,
                                int64_t T, void* stream);
+/// CUDA-only variants borrowing caller-owned scratch (`ext_scratch`, `ext_bytes`) for the tensor-core GDN prep/scan
+/// super-block buffers (eliminates the persistent 60.3 MB cudaMalloc when the prefill region tail fits).
+void gdn_recurrence_ext(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                        const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream,
+                        int64_t ld16, void* ext_scratch, size_t ext_bytes);
+void gdn_recurrence_state_only_ext(float* state, const float* h, const float* gate, const float* beta, float* y,
+                                   int64_t T, void* stream, void* ext_scratch, size_t ext_bytes);
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
