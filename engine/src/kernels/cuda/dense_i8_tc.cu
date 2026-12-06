@@ -14,6 +14,8 @@
 #include "strata/kernels/dense_i8_tc.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/core/defaults_026.hpp"
+#include "strata/core/sm120_series.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2323,27 +2325,42 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_cpasync_kernel(
 
 static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
 #if !defined(__HIPCC__)
-    static const int mode = [] {
+    static const int env_mode = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_CPASYNC");
-        if (e == nullptr || e[0] == '\0') return 1;
-        return std::atoi(e);
+        if (e == nullptr || e[0] == '\0') return -1;
+        const int m = std::atoi(e);
+        return m <= 0 ? 0 : m;
     }();
-    if (mode <= 0 || (n_in % 256) != 0 || (((uintptr_t) w & 15u) != 0) || (((uintptr_t) xq & 15u) != 0)) {
+    if (env_mode == 0 || (n_in % 256) != 0 || (((uintptr_t) w & 15u) != 0) || (((uintptr_t) xq & 15u) != 0)) {
         return 0;
     }
     int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    // Cached per-device capability: -1 = unsupported (<sm_80), 1 = cp.async, 2 = desktop sm_120 PDL default.
     static std::atomic<int> ready[64];
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
         cudaFuncAttributes fa{};
         const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_q8_cpasync_kernel<8, 1, 1, false>) == cudaSuccess &&
                         fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
-        if (!ok) (void) cudaGetLastError();
-        v = ok ? 1 : -1;
+        if (!ok) {
+            (void) cudaGetLastError();
+            v = -1;
+        } else {
+            int ma = 0, mi = 0;
+            const bool cc_ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                               cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+            if (!cc_ok) (void) cudaGetLastError();
+            const bool sm120_pdl = cc_ok && strata::sm120_default(ma, mi) && !strata::qwen_defaults_026() && pdl_supported();
+            v = sm120_pdl ? 2 : 1;
+        }
         ready[dev].store(v, std::memory_order_release);
     }
-    return v > 0 ? mode : 0;
+    if (v < 0) return 0;
+    return env_mode > 0 ? env_mode : v;
 #else
     (void) w; (void) xq; (void) n_in;
     return 0;
