@@ -533,7 +533,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     if (!I.batch && opt.kv_elastic && !I.mix->ensure_ctx(pos_ + N, err)) return false;   // Q4-ELASTIC: map the KV chunks this call needs (the expert tier gives them up); a batched step does it per slot
     if (m_->tracker && !m_->tracker->tick(N, I.s, err)) return false;   // Q4-ELASTIC: the usage counts are read, hot experts swapped in between two forward() calls (also in batched steps: the counts cover the rows of every slot)
 #if !defined(STRATA_USE_HIP)
-    if (!I.lru_tried && m_->experts_host > 0 && bw::lru_on(opt.device) && !m_->stager) {
+    if (!I.lru_tried && m_->experts_host >= 128 && bw::lru_on(opt.device) && !m_->stager) {
         I.lru_tried = true;
         std::string lerr;
         I.lru.init(*m_, opt.device, 384ULL << 20, lerr);
@@ -651,7 +651,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
-        const uint8_t* const* eff_slabs = (I.lru.active() && !m_->stager) ? I.lru.admit_and_fill(il, N * c.top_k, I.ridx, m_->d_slab_ptrs, m_->d_experts, st) : nullptr;
+        const uint8_t* const* eff_slabs = (I.lru.active() && !m_->stager && N <= 4) ? I.lru.admit_and_fill(il, N * c.top_k, I.ridx, m_->d_slab_ptrs, m_->d_experts, st) : nullptr;
         gpu::Q8Blk* q8_in = (I.xr_q8 && N <= 64) ? I.xr_q8 : nullptr;
         gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
         moe_routed(*m_, I.moe, I.win_mode ? 0 : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);

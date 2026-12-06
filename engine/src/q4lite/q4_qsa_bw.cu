@@ -24,7 +24,8 @@ namespace K = strata::kernels;
 constexpr int kIdxDim = 128;
 constexpr int kIdxHeads = 4;
 constexpr int kR = 4;
-constexpr int kTkThreads = 512;   // 512 threads x 2 warps/pass; 128 blocks/thread -> 65,536+ blocks!
+constexpr int kTkThreads = 1024;  // 1024 threads x 66 blocks/thread = 67,584 blocks = 270,336 > 262,144 tokens!
+constexpr int kTkPerMax = 66;     // Single DRAM read per block -> register-cached 4-pass MSB radix select!
 constexpr int kEnvGroup = 16;     // 16 compressed blocks (64 tokens) per hierarchical envelope
 constexpr int kTopEnv = 256;      // top 256 envelopes = 4,096 blocks (8x over 512 budget -> 99.9%+ recall!)
 
@@ -65,18 +66,17 @@ __device__ __forceinline__ int bw_block_excl_scan(int v, int* s_warp, int& total
     return r;
 }
 
-// Lossless 256K-capable single-CTA radix top-k (TK_PER_MAX = 66 blocks/thread at 1024 threads, or
-// 132 blocks/thread at 512 threads = 67,584 blocks = 270,336 tokens > 262,144!).
-// Uses 2-pass 16-bit/8-bit radix with 16-warp privatized SMEM histogram (16 * 256 * 4 = 16 KiB SMEM)
-// and reads scores[] coalesced in 128-bit bursts so L2 stays hot across all 4 digits (vs 1-CTA 256-thr
-// global-atomic contention in stock fallback!). Bit-exact tie-breaking and ascending cell order!
+// Lossless 256K-capable single-CTA radix top-k (1024 threads x kTkPerMax=66 = 67,584 blocks = 270,336 > 262,144 tokens!).
+// Reads sc[] from DRAM ONCE into register array k_reg[66] (5x less DRAM traffic than re-reading per radix digit!)
+// with 8-way warp-group privatized SMEM histogram (8 * 256 * 4 = 8 KiB SMEM). Bit-exact tie-breaking & ascending order!
 __global__ void __launch_bounds__(kTkThreads) k_bw_block_topk_256k(
     const float* __restrict__ scores,
     const int32_t* __restrict__ steps,
     int64_t max_blocks,
     int64_t cap,
     int32_t* __restrict__ ids) {
-    __shared__ int s_hist[kTkThreads / 32][256];   // 16 warps x 256 bins = 16 KiB SMEM
+    constexpr int kHistBanks = 8;                  // 32 warps grouped into 8 banks -> 8 KiB SMEM!
+    __shared__ int s_hist[kHistBanks][256];
     __shared__ int s_tot[256];
     __shared__ int s_warp[33];
     __shared__ int s_digit;
@@ -89,9 +89,7 @@ __global__ void __launch_bounds__(kTkThreads) k_bw_block_topk_256k(
     const int64_t width = st[K::kStepWidth];
     int32_t* out = ids + qi * cap;
     const int t = threadIdx.x;
-    const int warp = t >> 5;
-    const int lane = t & 31;
-    constexpr int nwarps = kTkThreads >> 5;
+    const int bank = (t >> 5) & (kHistBanks - 1);
 
     if (n_kv <= width) {
         for (int64_t j = t; j < n_kv; j += kTkThreads) out[j] = static_cast<int32_t>(j);
@@ -103,32 +101,48 @@ __global__ void __launch_bounds__(kTkThreads) k_bw_block_topk_256k(
     const int64_t per = (nb + kTkThreads - 1) / kTkThreads;
     const int64_t b0 = static_cast<int64_t>(t) * per;
     const int64_t b1 = (b0 + per < nb) ? (b0 + per) : nb;
+    const int cnt = (b1 > b0) ? static_cast<int>(b1 - b0) : 0;
     const int tail_w = static_cast<int>(n_kv - n_bid * kR);
     auto weight = [&](int64_t b) -> int { return b < n_bid ? kR : tail_w; };
 
-    // 4-pass 8-bit MSB radix select with warp-privatized histograms (16x lower SMEM atomic contention!)
+    // Cache all keys in registers for contexts <= 270,336 tokens (1 single DRAM read instead of 5!)
+    uint32_t k_reg[kTkPerMax];
+    const bool cached = (per <= kTkPerMax);
+    if (cached) {
+        for (int i = 0; i < cnt; ++i) k_reg[i] = bw_order_key(sc[b0 + i]);
+    }
+
+    // 4-pass 8-bit MSB radix select with 8-bank privatized histograms
     uint32_t prefix = 0;
     int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        // Zero warp-privatized histogram (16 * 256 = 4096 ints -> 8 ints/thread)
 #pragma unroll
-        for (int i = t; i < nwarps * 256; i += kTkThreads) s_hist[i >> 8][i & 255] = 0;
+        for (int i = t; i < kHistBanks * 256; i += kTkThreads) s_hist[i >> 8][i & 255] = 0;
         __syncthreads();
 
         const uint32_t hi_mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
-        for (int64_t b = b0; b < b1; ++b) {
-            const int w = weight(b);
-            if (w == 0) continue;
-            const uint32_t k = bw_order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&s_hist[warp][(k >> shift) & 255], w);
+        if (cached) {
+            for (int i = 0; i < cnt; ++i) {
+                const int64_t b = b0 + i;
+                const int w = weight(b);
+                if (w == 0) continue;
+                const uint32_t k = k_reg[i];
+                if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&s_hist[bank][(k >> shift) & 255], w);
+            }
+        } else {
+            for (int64_t b = b0; b < b1; ++b) {
+                const int w = weight(b);
+                if (w == 0) continue;
+                const uint32_t k = bw_order_key(sc[b]);
+                if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&s_hist[bank][(k >> shift) & 255], w);
+            }
         }
         __syncthreads();
 
-        // Reduce across 16 warps per bucket (threads 0..255)
         if (t < 256) {
             int sum = 0;
 #pragma unroll
-            for (int w = 0; w < nwarps; ++w) sum += s_hist[w][t];
+            for (int bnk = 0; bnk < kHistBanks; ++bnk) sum += s_hist[bnk][t];
             s_tot[t] = sum;
         }
         __syncthreads();
@@ -153,12 +167,22 @@ __global__ void __launch_bounds__(kTkThreads) k_bw_block_topk_256k(
     const int64_t eq_budget = width - above;
 
     int gt = 0, eq = 0;
-    for (int64_t b = b0; b < b1; ++b) {
-        const int w = weight(b);
-        if (w == 0) continue;
-        const uint32_t k = bw_order_key(sc[b]);
-        if (k > thr) gt += w;
-        else if (k == thr) eq += w;
+    if (cached) {
+        for (int i = 0; i < cnt; ++i) {
+            const int w = weight(b0 + i);
+            if (w == 0) continue;
+            const uint32_t k = k_reg[i];
+            if (k > thr) gt += w;
+            else if (k == thr) eq += w;
+        }
+    } else {
+        for (int64_t b = b0; b < b1; ++b) {
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint32_t k = bw_order_key(sc[b]);
+            if (k > thr) gt += w;
+            else if (k == thr) eq += w;
+        }
     }
     int tot_eq = 0;
     const int eq_before = bw_block_excl_scan(eq, s_warp, tot_eq);
@@ -172,14 +196,28 @@ __global__ void __launch_bounds__(kTkThreads) k_bw_block_topk_256k(
     int64_t wpos = bw_block_excl_scan(sel, s_warp, tot_sel);
     (void)tot_sel;
     int64_t eq_left = my_eq;
-    for (int64_t b = b0; b < b1; ++b) {
-        const int w = weight(b);
-        if (w == 0) continue;
-        const uint32_t k = bw_order_key(sc[b]);
-        if (k > thr) {
-            for (int c = 0; c < w; ++c) out[wpos++] = static_cast<int32_t>(b * kR + c);
-        } else if (k == thr) {
-            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = static_cast<int32_t>(b * kR + c);
+    if (cached) {
+        for (int i = 0; i < cnt; ++i) {
+            const int64_t b = b0 + i;
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint32_t k = k_reg[i];
+            if (k > thr) {
+                for (int c = 0; c < w; ++c) out[wpos++] = static_cast<int32_t>(b * kR + c);
+            } else if (k == thr) {
+                for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = static_cast<int32_t>(b * kR + c);
+            }
+        }
+    } else {
+        for (int64_t b = b0; b < b1; ++b) {
+            const int w = weight(b);
+            if (w == 0) continue;
+            const uint32_t k = bw_order_key(sc[b]);
+            if (k > thr) {
+                for (int c = 0; c < w; ++c) out[wpos++] = static_cast<int32_t>(b * kR + c);
+            } else if (k == thr) {
+                for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = static_cast<int32_t>(b * kR + c);
+            }
         }
     }
 }

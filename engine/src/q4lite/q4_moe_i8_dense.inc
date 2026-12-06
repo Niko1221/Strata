@@ -2,19 +2,6 @@
 // GEMM host code, after k_sum_z.  CUDA only.
 template <int C, int NS, int TN>
 void dense8_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
-#if !defined(STRATA_USE_HIP)
-    int dev_bw = 0;
-    if constexpr (C != 8) {
-        if (cudaGetDevice(&dev_bw) == cudaSuccess && bw::pf_i8_bw_on(dev_bw)) {
-            const size_t smem2 = tc8_smem_bytes<C, 2>(NS, TN);
-            auto kern2 = k_tc8_dense<C, NS, TN, 2>;
-            cudaFuncSetAttribute(kern2, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem2));
-            const dim3 grid((rows + kTcM - 1) / kTcM, (N + TN - 1) / TN, nz);
-            kern2<<<grid, 128, smem2, s>>>(W, rows, K, N, reinterpret_cast<const int8_t*>(g.xh), reinterpret_cast<const int8_t*>(g.xl), g.xs, out, out_stride, zstride, e8p_dev());
-            return;
-        }
-    }
-#endif
     const size_t smem = tc8_smem_bytes<C>(NS, TN);
     auto kern = k_tc8_dense<C, NS, TN>;
 #if !defined(STRATA_USE_HIP)

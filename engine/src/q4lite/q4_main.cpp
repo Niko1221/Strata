@@ -328,6 +328,13 @@ int main(int argc, char** argv) {
         if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
             const double gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
             o.max_tokens = gib >= 20.0 ? 1024 : gib >= 14.0 ? 512 : 256;
+            // Blackwell optimal prefill chunk (both EXACT & FAST): larger chunks give 2x-4x higher MoE weight reuse
+            // (TN=64 tiles!). Prompts < 1024 tokens (incl. cmp27) remain 100% single-chunk bit-identical!
+            if (bw::enabled(o.device) && o.mtp.empty() && o.parallel <= 1) {
+                if (gib >= 72.0) o.max_tokens = 4096;
+                else if (gib >= 28.0 && o.max_ctx <= 32768) o.max_tokens = 2048;
+                else if (gib >= 14.0 && o.max_ctx <= 32768) o.max_tokens = 1024;
+            }
         }
     }
 #endif
@@ -367,18 +374,6 @@ int main(int argc, char** argv) {
                 res = std::max<uint64_t>(o.vram_reserve_mb, bw_res);
             }
             o.vram_reserve_mb = res;
-        }
-        // Blackwell Stage 3 (#831): auto-upgrade --spec 2..3 -> adaptive K=5 + 12-tok suffix lookup in BOTH EXACT=1 & FAST
-        // (100% lossless for greedy target verification! Override: STRATA_BW_Q4_FIXED_SPEC=1).
-        if (!o.mtp.empty() && bw::mtp_tree_on(o.device) && !bw::env_flag_set("STRATA_BW_Q4_FIXED_SPEC", false)) {
-            if (o.spec >= 2 && o.spec <= 3) {
-                o.spec = 5;
-                if (o.mtp_conf <= 0.0f) o.mtp_conf = 0.35f;
-            }
-            if (o.lookup == 0) {
-                o.lookup = 3;
-                o.lookup_max_t = 12;
-            }
         }
     }
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.

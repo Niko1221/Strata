@@ -20,6 +20,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::q4lite::gpu {
 
@@ -76,7 +77,7 @@ private:
     uint64_t* d_clock_ = nullptr;            // [1] monotonic tick
     BwLruCopyPair* d_copies_ = nullptr;      // [256] per-layer miss copy descriptors
     int32_t* d_n_miss_ = nullptr;            // [1] miss count for current layer
-    int last_vram_count_ = -1;
+    std::vector<uint8_t> last_in_vram_;      // tracks exact residency bitmask (catches 1-for-1 elastic swaps!)
 };
 
 }  // namespace strata::q4lite::gpu

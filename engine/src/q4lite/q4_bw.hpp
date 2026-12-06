@@ -240,6 +240,7 @@ inline bool sub_fast_on(int dev, const char* env_name, bool default_in_fast = tr
 
 // Stage 1 switches
 inline bool vhead_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", true); }
+inline bool vhead_forced(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", false); }
 inline bool pdl_on(int dev = -1)       { return sub_lossless_on(dev, "STRATA_BW_Q4_PDL", true); }
 inline bool l2_on(int dev = -1)        { return sub_lossless_on(dev, "STRATA_BW_Q4_L2", true); }
 inline bool elastic_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_ELASTIC", true); }
@@ -397,7 +398,7 @@ inline cudaError_t configure_blackwell_l2_window(cudaStream_t stream, void* base
     attr.accessPolicyWindow.num_bytes = pin_bytes;
     attr.accessPolicyWindow.hitRatio = 1.0f;
     attr.accessPolicyWindow.hitProp = cudaAccessPropertyPersisting;
-    attr.accessPolicyWindow.missProp = cudaAccessPropertyStreaming;
+    attr.accessPolicyWindow.missProp = cudaAccessPropertyNormal;
     err = cudaStreamSetAttribute(stream, cudaStreamAttributeAccessPolicyWindow, &attr);
     if (err != cudaSuccess) (void)cudaGetLastError();
     return err;

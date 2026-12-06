@@ -54,17 +54,9 @@ __host__ __device__ __forceinline__ uint16_t host_f32_to_f16(float f) {
 #endif
 }
 
-// Quantize activation rows x[N][K] (K % 64 == 0) into SMEM or global Q8_G64 on the fly:
-// For N <= 16, each block loads x directly into SMEM if K <= 8192 (8192 B per row for N=1 -> 8 KiB SMEM!).
-// Weight-reusing multi-row Q8_G64 GEMV: Grid (ceil(rows / 4), ceil(N / BN)), Block 128 (4 warps, 1 warp per output row).
-// Each warp loops over 64-element groups `g`:
-//   - Loads 64 int8 weights of row `r` (2 bytes/lane = 16 lanes? No: 32 lanes x 2 bytes -> better: 16 lanes x 4 bytes = 64 weights, so 2 groups per warp step -> 4 bytes/lane!)
-//   Wait: 32 lanes x 4 bytes (1 int32) = 128 weights = 2 consecutive 64-groups!
-//   Lanes 0..15 own group `2*k + 0` (64 weights), lanes 16..31 own group `2*k + 1` (64 weights)!
-//   Even simpler & handles any K % 64 == 0 (including K=192, K=256, K=512, K=2048, K=4096, K=8192):
-//   Lanes 0..15 compute group `g` (4 elements/lane = 64 elements), lanes 16..31 compute group `g + 1` (if g + 1 < ngr)!
-//   Wait: quantizing `x` per 64-group takes 16-lane warp-reduce max -> 1 __dp4a per lane per group -> 16-lane reduce sum -> i2f_fast * scale_w * scale_x!
-//   That requires ZERO extra global scratch buffers and is 100% CUDA-Graph capturable for ANY N and ANY K % 64 == 0!
+// Weight-reusing multi-row W8A32 Q8_G64 GEMV: Grid (ceil(rows / 4), ceil(N / BN)), Block 128 (4 warps, 1 warp/row).
+// Keeps activations in full FP32 (ZERO activation quantization drift -> preserves full 0.926/0.715 MTP acceptance!)
+// while streaming Q8_G64 weights (54 MiB vs 203 MiB FP32 = 3.8x less memory bandwidth!) with 2 groups/warp step.
 template <int BN>
 __global__ void __launch_bounds__(128)
 k_bw_mtp_gemv_q8(const int8_t* __restrict__ Wq, const uint16_t* __restrict__ Wsc,
@@ -77,8 +69,8 @@ k_bw_mtp_gemv_q8(const int8_t* __restrict__ Wq, const uint16_t* __restrict__ Wsc
     const int t0 = static_cast<int>(blockIdx.y) * BN;
     const int nt = min(BN, N - t0);
     const int ngr = K >> 6;
-    const int half_lane = lane & 15;   // 0..15 within a 16-lane half-warp (each lane holds 4 elements = 64 elements total!)
-    const int sub_grp   = lane >> 4;   // 0 or 1: two 64-groups processed in parallel per warp iteration!
+    const int half_lane = lane & 15;   // 0..15 within a 16-lane half-warp (4 elements/lane = 64 elements total)
+    const int sub_grp   = lane >> 4;   // 0 or 1: two 64-groups processed in parallel per warp iteration
 
     const int8_t* wr = Wq + static_cast<size_t>(row) * K;
     const uint16_t* sr = Wsc + static_cast<size_t>(row) * ngr;
@@ -90,41 +82,31 @@ k_bw_mtp_gemv_q8(const int8_t* __restrict__ Wq, const uint16_t* __restrict__ Wsc
     for (int g0 = 0; g0 < ngr; g0 += 2) {
         const int g = g0 + sub_grp;
         const bool active = (g < ngr);
-        const int w4 = active ? *reinterpret_cast<const int*>(wr + static_cast<size_t>(g) * 64 + half_lane * 4) : 0;
+        const uint32_t w4 = active ? *reinterpret_cast<const uint32_t*>(wr + static_cast<size_t>(g) * 64 + half_lane * 4) : 0u;
         const float sw = active ? __half2float(__ushort_as_half(sr[g])) : 0.0f;
+        const float w0 = static_cast<float>(static_cast<int8_t>((w4 >>  0) & 0xFFu)) * sw;
+        const float w1 = static_cast<float>(static_cast<int8_t>((w4 >>  8) & 0xFFu)) * sw;
+        const float w2 = static_cast<float>(static_cast<int8_t>((w4 >> 16) & 0xFFu)) * sw;
+        const float w3 = static_cast<float>(static_cast<int8_t>((w4 >> 24) & 0xFFu)) * sw;
 
 #pragma unroll
         for (int t = 0; t < BN; ++t) {
             if (t >= nt) break;
-            float4 xv = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             if (active) {
-                xv = *reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + static_cast<size_t>(g) * 64 + half_lane * 4);
-            }
-            // Half-warp (16-lane) absmax for dynamic Q8_G64 activation quantization
-            float am = fmaxf(fmaxf(fabsf(xv.x), fabsf(xv.y)), fmaxf(fabsf(xv.z), fabsf(xv.w)));
-#pragma unroll
-            for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, off, 16));
-            const float inv = (am > 0.0f) ? (127.0f / am) : 0.0f;
-            const uint32_t q0 = static_cast<uint32_t>(static_cast<int>(rintf(xv.x * inv))) & 0xFFu;
-            const uint32_t q1 = static_cast<uint32_t>(static_cast<int>(rintf(xv.y * inv))) & 0xFFu;
-            const uint32_t q2 = static_cast<uint32_t>(static_cast<int>(rintf(xv.z * inv))) & 0xFFu;
-            const uint32_t q3 = static_cast<uint32_t>(static_cast<int>(rintf(xv.w * inv))) & 0xFFu;
-            const int x4 = static_cast<int>(q0 | (q1 << 8) | (q2 << 16) | (q3 << 24));
-            int dot = dp4a_s8(w4, x4, 0);
-#pragma unroll
-            for (int off = 8; off >= 1; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off, 16);
-            if (half_lane == 0 && active) {
-                acc[t] = fmaf(sw * (am * (1.0f / 127.0f)), i2f_fast(dot), acc[t]);
+                const float4 xv = *reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * K + static_cast<size_t>(g) * 64 + half_lane * 4);
+                acc[t] = fmaf(w0, xv.x, fmaf(w1, xv.y, fmaf(w2, xv.z, fmaf(w3, xv.w, acc[t]))));
             }
         }
     }
 
-    // Combine sub_grp 0 (lane 0) and sub_grp 1 (lane 16)
+    // Reduce across all 32 lanes (combines both sub_grps + all 16 lanes in one warp butterfly!)
 #pragma unroll
     for (int t = 0; t < BN; ++t) {
         if (t >= nt) break;
-        const float other = __shfl_xor_sync(0xffffffffu, acc[t], 16);
-        if (lane == 0) out[static_cast<size_t>(t0 + t) * rows + row] = acc[t] + other;
+        float v = acc[t];
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+        if (lane == 0) out[static_cast<size_t>(t0 + t) * rows + row] = v;
     }
 }
 

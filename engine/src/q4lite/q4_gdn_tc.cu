@@ -96,12 +96,15 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
         cudaGetLastError();
         attrs[dev] = true;
     }
-    // Blackwell Compact-SMEM WY GDN path (<= 49.0 KiB SMEM -> 2 CTAs/SM on sm_120's 99 KB limit!)
-    // Default STRATA_BW_Q4=1 uses NP=3 (exact FP16x3 matching stock accuracy); STRATA_BW_Q4_GDN_BF16=1 enables NP=1 (27 KiB SMEM, 3 CTAs/SM).
+    // Blackwell WY GDN path:
+    //   - Default NP=3 (EXACT & FAST): uses FULL double-buffered gdn_tc_scan_kernel<false, true, 3, NTL> with NTL=4
+    //     (192 CTAs = 100% SM saturation on PRO 6000 188 SMs & 5090 170 SMs vs stock's NTL=2 96 CTAs!) and NTL=2 (96 CTAs)
+    //     on 5080 / 5070 Ti — full k/q cp.async overlap + 0.0 ULP exact!
+    //   - Opt-in STRATA_BW_Q4_GDN_BF16=1 (NP=1) or forced NTL=8: uses compact-SMEM gdn_tc_scan_kernel_bw (27-48 KiB SMEM).
     if (bw::gdn_wy_on(dev)) {
         const bool fast_1p = bw::gdn_bf16_on(dev);
         const int prof_ntl = bw::device_profile(dev).gdn_tc_ntl;
-        int ntl_bw = (forced == 2 || forced == 4 || forced == 8) ? forced : (prof_ntl == 8 ? 8 : (prof_ntl == 4 ? 4 : 2));
+        const int ntl_bw = (forced == 2 || forced == 4 || forced == 8) ? forced : (prof_ntl == 8 ? 8 : (prof_ntl == 4 ? 4 : 2));
         for (int64_t t0 = 0; t0 < T; t0 += GSB) {
             const int nch = static_cast<int>((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
             gdn_tc_prep_kernel<<<dim3(static_cast<unsigned>(nch), HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
@@ -109,10 +112,12 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
                 if (ntl_bw == 8) gdn_tc_scan_kernel_bw<1, 8><<<HV * 8, (GTC_CW / 8) * 32, kTcScanSmemBw<1, 8>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
                 else if (ntl_bw == 4) gdn_tc_scan_kernel_bw<1, 4><<<HV * 4, (GTC_CW / 4) * 32, kTcScanSmemBw<1, 4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
                 else gdn_tc_scan_kernel_bw<1, 2><<<HV * 2, (GTC_CW / 2) * 32, kTcScanSmemBw<1, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+            } else if (ntl_bw == 8) {
+                gdn_tc_scan_kernel_bw<3, 8><<<HV * 8, (GTC_CW / 8) * 32, kTcScanSmemBw<3, 8>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+            } else if (ntl_bw == 4) {
+                gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
             } else {
-                if (ntl_bw == 8) gdn_tc_scan_kernel_bw<3, 8><<<HV * 8, (GTC_CW / 8) * 32, kTcScanSmemBw<3, 8>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
-                else if (ntl_bw == 4) gdn_tc_scan_kernel_bw<3, 4><<<HV * 4, (GTC_CW / 4) * 32, kTcScanSmemBw<3, 4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
-                else gdn_tc_scan_kernel_bw<3, 2><<<HV * 2, (GTC_CW / 2) * 32, kTcScanSmemBw<3, 2>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+                gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
             }
         }
         return true;

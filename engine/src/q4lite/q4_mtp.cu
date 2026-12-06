@@ -138,6 +138,7 @@ struct Q4Mtp::Impl {
     int *d_dr = nullptr, *d_pn = nullptr, *d_pos = nullptr, *d_report = nullptr;
     float* d_conf = nullptr;        // [8] the draft head's top-1 probability of each draft of the round (--mtp-conf)
     float* conf_dst = nullptr;       // where the next head pass writes its confidence (nullptr: not computed)
+    bool need_conf = false;          // true only when --mtp-conf > 0; false allows lossless bit-plane draft head!
     int* h_report = nullptr;        // pinned
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
     cudaGraphExec_t ground[17] = {nullptr}, ground_t[17] = {nullptr};   // Blackwell 1-graph Zero-Doorbell MTP round (refresh + draft_steps 1..K-1 + pack_report)
@@ -572,6 +573,7 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
 // ------------------------------------------------------------------------------------------------ graph-based speculative cycle
 void Q4Mtp::set_graphs(bool on) { p_->use_graphs = on; }
 void Q4Mtp::set_head_rows(int n) { p_->head_rows = n; }
+void Q4Mtp::set_need_conf(bool on) { p_->need_conf = on; }
 
 bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     Impl& I = *p_;
@@ -640,7 +642,7 @@ bool Q4Mtp::Impl::draft_step(int j, std::string& err) {
         gpu::scalar_sum(d_pos, d_pn, nullptr, j - 1, st);
         attn_win_set_pos_dev(as, win, d_pos, 0, 1, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
-        conf_dst = d_conf + j;
+        conf_dst = need_conf ? (d_conf + j) : nullptr;
         return body(1, Rsel, d_dr + (j - 1), 1, 0, nullptr, d_dr + j, nosec, err);
     };
     return run_graph(gstep[j], gstate_step[j], launch, err);
@@ -685,7 +687,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
-        I.conf_dst = I.d_conf;
+        I.conf_dst = I.need_conf ? I.d_conf : nullptr;
         if (!I.body(N, sd.R, I.d_ids, 2, 0, sd.keep, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
@@ -696,7 +698,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::tail_prep(sd.ids, sd.am, sd.keep, sd.R, N, I.tail, HD, sd.p0, I.d_ids, I.d_Rtail, I.d_aux, st);
         attn_win_set_pos_dev(I.as, I.win, I.d_aux, 0, I.tail, st);
         const std::function<void(const char*)> nosec = [](const char*) {};
-        I.conf_dst = I.d_conf;
+        I.conf_dst = I.need_conf ? I.d_conf : nullptr;
         if (!I.body(I.tail, I.d_Rtail, I.d_ids, 2, 0, I.d_aux + 1, I.d_dr, nosec, err)) return false;
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
@@ -710,7 +712,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
             for (int j = 1; j < I.K; ++j) {
                 gpu::scalar_sum(I.d_pos, I.d_pn, nullptr, j - 1, st);
                 attn_win_set_pos_dev(I.as, I.win, I.d_pos, 0, 1, st);
-                I.conf_dst = I.d_conf + j;
+                I.conf_dst = I.need_conf ? (I.d_conf + j) : nullptr;
                 if (!I.body(1, I.Rsel, I.d_dr + (j - 1), 1, 0, nullptr, I.d_dr + j, nosec, err)) return false;
             }
             gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, st);
@@ -890,7 +892,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
-    const bool gpu_suf_on = !host_src && bw::mtp_tree_on(eng_.opt.device);
+    mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
+    // Avoid per-round host syncs from GPU suffix probing in the hot MTP loop (host --lookup handles suffix drafting)
+    const bool gpu_suf_on = false;
     gpu::BwGpuSuffixIndex gpu_suf;
     if (gpu_suf_on && gpu_suf.init(eng_.opt.max_ctx, eng_.stream())) {
         gpu_suf.ingest_host(seq.data(), static_cast<int>(seq.size()), eng_.stream());

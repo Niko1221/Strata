@@ -11,6 +11,7 @@
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
 
@@ -382,6 +383,7 @@ k_bw_attn_batch_scores(const AttnState* __restrict__ d_st_tab,
     const int64_t b = static_cast<int64_t>(blockIdx.x) * 8 + warp;
 
     const int32_t* st_rec = steps + static_cast<size_t>(r) * K::kStepCount;
+    const int64_t n_kv  = st_rec[K::kStepNKv];
     const int64_t n_bid = st_rec[K::kStepNBid];
     if (b > n_bid || b >= max_blocks) return;
 
@@ -399,7 +401,10 @@ k_bw_attn_batch_scores(const AttnState* __restrict__ d_st_tab,
         for (int off = 16; off >= 1; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
         if (lane == 0) total += fmaxf(dot, 0.0f);
     }
-    if (lane == 0) out_scores[static_cast<size_t>(r) * max_blocks + b] = total;
+    if (lane == 0) {
+        if (b == n_bid && (n_kv & 3) != 0) total += 1.0e9f;
+        out_scores[static_cast<size_t>(r) * max_blocks + b] = total;
+    }
 }
 
 // Batched QSA Decode Attention across B slots (1 launch; Grid: (nh, B), Block: 128 = 4 warps cooperating on width <= 2051).
@@ -545,13 +550,7 @@ bool bw_attn_batch_step(const AttnShape& as, const AttnWeights& w,
     if (B < 1 || B > sc.max_n || B > sc.sel_batch || as.hd != 256) return false;
 
     const int qw = as.ixh * as.ixd;
-    const int max_rows = std::max(B * as.nh, std::max(B * as.nkv, B * as.ixh));
-    // Reuse sc.pos for q/k/i positions sequentially (since sc.pos has size max_n * nh >= B * nh >= B * nkv / B * ixh)
-    k_bw_attn_batch_prep_pos<<<static_cast<unsigned>((max_rows + 255) / 256), 256, 0, stream>>>(
-        d_slot_pos, B, as.nh, as.nkv, as.ixh, as.ix_budget, as.ixb,
-        sc.pos, sc.pos, sc.pos, sc.steps);
-    // Actually fill q/k/i separately right before each norm_rope since they share sc.pos!
-    // (1 tiny 1-block kernel per norm_rope avoids needing extra scratch!)
+    // Reuse sc.pos for q/k/i positions sequentially (sc.pos has size max_n * nh >= B * nh >= B * nkv / B * ixh)
     k_bw_attn_batch_prep_pos<<<static_cast<unsigned>((B * as.nh + 255) / 256), 256, 0, stream>>>(
         d_slot_pos, B, as.nh, 0, 0, as.ix_budget, as.ixb, sc.pos, nullptr, nullptr, sc.steps);
     K::native_qsa_rms_norm_rope(q_proj, 2 * as.hd, w.q_g, sc.q, B * as.nh, as.hd, as.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
@@ -593,8 +592,13 @@ bool bw_attn_batch_step(const AttnShape& as, const AttnWeights& w,
     const dim3 score_grid(static_cast<unsigned>((sc.max_blocks + 7) / 8), static_cast<unsigned>(B));
     k_bw_attn_batch_scores<<<score_grid, 256, 0, stream>>>(d_st_tab, d_slot_idx, sc.qi, sc.steps, sc.max_blocks, sc.sel_scores);
 
-    // Batched 256K-capable Top-K (1 CTA per batch slot!)
-    bw_qsa_block_topk_256k(sc.sel_scores, sc.steps, B, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream);
+    // Batched Top-K (1 CTA per batch slot! Use stock 1-pass register top-k <= 132K, 256K register top-k > 132K)
+    if (!bw_qsa_block_topk_256k(sc.sel_scores, sc.steps, B, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)) {
+        K::QsaShapes qsh = K::qsa_real_shapes();
+        qsh.n_head = as.nh; qsh.n_head_kv = as.nkv; qsh.head_dim = as.hd; qsh.n_rot = as.n_rot;
+        qsh.idx_n_head = as.ixh; qsh.idx_dim = as.ixd; qsh.idx_block = as.ixb; qsh.idx_top_k = as.ix_budget;
+        K::qsa_block_topk(sc.sel_scores, sc.steps, B, sc.max_blocks, sc.cap, qsh, sc.sel_ids, stream);
+    }
 
     // Batched QSA Decode Attention
     const dim3 attn_grid(static_cast<unsigned>(as.nh), static_cast<unsigned>(B));

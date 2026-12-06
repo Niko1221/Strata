@@ -177,7 +177,7 @@ bool BwMoeLru::init(const GpuModel& m, int device, uint64_t keep_free, std::stri
     (void)m; (void)device; (void)keep_free; (void)err;
     return true;
 #else
-    if (!bw::lru_on(device) || m.experts_host <= 0 || m.experts.empty() || !m.d_slab_ptrs) return true;
+    if (!bw::lru_on(device) || m.experts_host < 128 || m.experts.empty() || !m.d_slab_ptrs) return true;
     const auto& prof = bw::device_profile(device);
     device_ = device;
     sm_count_ = prof.sm_count > 0 ? prof.sm_count : 84;
@@ -190,7 +190,7 @@ bool BwMoeLru::init(const GpuModel& m, int device, uint64_t keep_free, std::stri
     if (max_body == 0) return true;
     slot_stride_ = (max_body + 255u) & ~size_t(255u);
 
-    // Choose LRU slot pool size from available VRAM headroom (at least 16 slots = 2x top_k, up to 128 slots)
+    // Choose LRU slot pool size from available VRAM headroom (at least 16 slots = 2x top_k, capped at min(64, host_experts/2))
     const uint64_t freeb = q4_free_device_bytes(device, nullptr);
     const uint64_t meta_bytes = static_cast<uint64_t>(total_keys) * (sizeof(void*) + 1 + sizeof(int32_t)) + (1ULL << 20);
     if (freeb <= keep_free + meta_bytes + 16ULL * slot_stride_) {
@@ -198,8 +198,7 @@ bool BwMoeLru::init(const GpuModel& m, int device, uint64_t keep_free, std::stri
         return true;
     }
     const uint64_t avail = freeb - keep_free - meta_bytes;
-    const int max_slots_env = bw::env_int_val("STRATA_BW_Q4_LRU_SLOTS", 64);
-    const int target_slots = std::clamp(max_slots_env, 16, 256);
+    const int target_slots = std::min(64, std::max(16, m.experts_host / 2));
     n_slots_ = static_cast<int>(std::min<uint64_t>(static_cast<uint64_t>(target_slots), avail / slot_stride_));
     if (n_slots_ < 16) return true;
 
@@ -255,7 +254,7 @@ void BwMoeLru::destroy() {
     active_ = false;
     n_slots_ = 0;
     pool_bytes_ = 0;
-    last_vram_count_ = -1;
+    last_in_vram_.clear();
 }
 
 void BwMoeLru::sync_residency(const GpuModel& m, cudaStream_t s) {
@@ -263,8 +262,8 @@ void BwMoeLru::sync_residency(const GpuModel& m, cudaStream_t s) {
     (void)m; (void)s;
 #else
     if (!active_ || m.expert_in_vram.empty() || !m.d_slab_ptrs) return;
-    if (m.experts_vram == last_vram_count_) return;
-    last_vram_count_ = m.experts_vram;
+    if (m.expert_in_vram == last_in_vram_) return;
+    last_in_vram_ = m.expert_in_vram;
     const int total_keys = n_layers_ * n_exp_;
     cudaMemcpyAsync(d_in_vram_, m.expert_in_vram.data(), static_cast<size_t>(total_keys), cudaMemcpyHostToDevice, s);
     k_bw_lru_sync_base<<<(total_keys + 255) / 256, 256, 0, s>>>(

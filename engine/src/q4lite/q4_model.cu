@@ -317,6 +317,8 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
 
 bool GpuModel::build_bw_vhead(uint64_t keep_free, std::string& err) {
     if (!bw::vhead_on(device_) || !head.p || head.code != 8) return true;
+    // Never steal 242 MiB from MoE experts when any expert overflowed to host (5070 Ti / 5080 / 5090 high-ctx or C64) unless explicitly forced
+    if (!bw::vhead_forced(device_) && experts_host > 0) return true;
     return gpu::bw_vhead_build(vhead_bp, head.p, head.qp, head.ep, head.rows, head.cols, keep_free, device_, err);
 }
 
