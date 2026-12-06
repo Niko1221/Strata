@@ -15614,6 +15614,10 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: elastic expert eviction armed (kv_grow/vram_elastic): adaptive tier "
                                      "and STRATA_ADAPT_FETCH will engage automatically if experts spill to RAM\n");
         }
+        // Cheap check for 100% live residency so elastic K/V / VRAM keeps 0% adaptive/PcieAuto overhead at short context.
+        auto all_resident_now = [&]() -> bool {
+            return host_res.empty() || std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
+        };
         PcieAuto pcie_auto;
         if (o.pcie_frac_auto && may_evict_experts && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
@@ -15626,8 +15630,12 @@ int main(int argc, char** argv) {
         // PcieAuto after a decode window (the serial loop, and 0.1.44 the pipelined one at every verdict): the share, refined from
         // the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
         // rate, on both parities' routing (the pipelined loop's second verifier).
-        auto pcie_auto_step = [&](double& req_pcie_frac) {
+        auto pcie_auto_step = [&](double& req_pcie_frac, bool adapt_inflight = false) {
             if (!pcie_auto.on) return;
+            if (all_experts_resident && !adapt_inflight && all_resident_now()) {
+                pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses);
+                return;
+            }
             double tc_us = 0.0, rate = 0.0;
             const double nf = req_pcie_frac == o.pcie_frac
                                   ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
@@ -15951,10 +15959,6 @@ int main(int argc, char** argv) {
         // --pipeline-windows: set while the tier adapts beside windows in flight (see its use in adapt)
         std::function<void()> adapt_fence;
         int64_t adapt_nswaps = 0;   // the blocking tier's swaps chosen, cumulative (the decode timing line's swaps/window)
-        // Cheap check for 100% live residency so elastic K/V / VRAM keeps 0% adaptive overhead at short context.
-        auto all_resident_now = [&]() -> bool {
-            return host_res.empty() || std::all_of(host_res.begin(), host_res.end(), [](int32_t r) { return r >= 0; });
-        };
         // #6560: request thread owns drive.d.usage exclusively (no race with expert_pool_dispatch_multi's += 1.0f
         // under --pipeline-windows 2); snapshot + heat + decay run on the request thread before spawning adapt().
         auto snapshot_usage = [&]() -> std::vector<float> {
@@ -23262,7 +23266,7 @@ int main(int argc, char** argv) {
                     }
                     x = outp[(size_t) a];
                     p = A.p + a + 1;
-                    pcie_auto_step(req_pcie_frac);   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
+                    pcie_auto_step(req_pcie_frac, pl_adapt_thr.joinable());   // 0.1.44: the measured share in the pipelined loop too (STRATA_PCIE_AUTO_SPLIT=1 on a split)
                     if (!last && !ajob && !pl_adapt()) return die("an adaptive refill failed");
                     if (on && !last) {
                         ++pl_on;
@@ -23955,7 +23959,7 @@ int main(int argc, char** argv) {
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
                 }
-                pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
+                pcie_auto_step(req_pcie_frac, adapt_thr.joinable());   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
                     const Clock::time_point taj0 = Clock::now();
                     adapt_thr.join();
