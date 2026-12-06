@@ -198,6 +198,9 @@ RouteResidentCfg& route_resident_cfg() {
 }
 inline bool g_lfuse_gate() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_GATE"); return v == nullptr || v[0] != '0'; }(); return on; }
 inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::getenv("STRATA_LFUSE_PAIR"); return v == nullptr || v[0] != '0'; }(); return on; }
+#ifdef STRATA_Q4_OPT   // the q4_lite CUDA build only: every other shape and HIP keep the text they had
+inline bool g_fork_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_FORK_QDEDUP"); return v == nullptr || v[0] != '0'; }(); return on; }
+#endif
 inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
@@ -3001,6 +3004,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
+        // The experts' q8_1 image of xm (quantize_q8_1_rows' bytes) and the forked shared expert's (native_quantize_q8_1's: the two
+        // differ in about one code per million, native_mmvq.cu being built with --use_fast_math) made in ONE launch on cs, before the
+        // fork, instead of one on each stream: one launch fewer a layer. Not with two groups (the groups share sh_xq_; the shared
+        // expert's own quantize orders them on its stream), for a layer whose experts take the Hadamard-rotated input (nat_xq_ is
+        // rewritten below), or when the HC read already wrote the experts' image (STRATA_QFUSE). STRATA_FORK_QDEDUP=0: as before.
+#ifdef STRATA_Q4_OPT   // the q4_lite shape only (and STRATA_Q4_OPT=0 turns it off at run time)
+        bool xm_q8_shared = false;
+        if (strata::core::q4_opt_enabled() && sh_fork && G == 1 && !q8_ffn && g_fork_qdedup() &&
+            strata::kernels::cpu::expert_layout().native && !strata::kernels::cpu::expert_layout().fmt[(size_t) l].had_gu) {
+            strata::kernels::quantize_q8_1_x2(mixed_ + tb * N, n, N, sh_xq_, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+            xm_q8_shared = true;
+        }
+#endif
         if (sh_fork && !sh_fork_late) {
             note_prio_fork(cs);
             cudaEventRecord(ev_fork_, cs);
@@ -3186,7 +3202,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
+#ifdef STRATA_Q4_OPT
+                                    xm_q8_shared ? (const void*) sh_xq_
+                                                 : qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+#else
                                     qdedup ? (const void*) (nat_xq_ + (size_t) tb * (N / 32) * 36) : nullptr,
+#endif
 #ifdef STRATA_Q4_OPT   // (lfuse_on is true for n == 1 on this shape; the gate / up pair bit stays n > 1)
 #define STRATA_Q4_LFUSE_PAIR (lfuse_on(n) && n > 1 && g_lfuse_pair() ? 2 : 0)
 #else
@@ -3218,7 +3239,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (f.had_gu) {   // nat_xr_ exists: init carved it because this layer is folded (had_gu_any)
                 hadamard_rows(xm, nat_xr_ + (size_t) tb * N, n, N, f.had_block, had_sx_, cs);
                 quantize_q8_1_rows(nat_xr_ + (size_t) tb * N, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+#ifdef STRATA_Q4_OPT
+            } else if (!qdedup && !q8_ffn && !xm_q8_shared) {
+#else
             } else if (!qdedup && !q8_ffn) {
+#endif
                 quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
             }
         } else

@@ -17,6 +17,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/verify_kernels.hpp"   // quantize_q8_1_x2 (the q4_lite CUDA build)
 
 #include <cuda_runtime.h>
 
@@ -424,6 +425,49 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
     cudaFree(dq);
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// quantize_q8_1_x2 (the verify window's one launch for the experts' and the shared expert's q8_1 images of the same rows): its two
+// images are bit for bit what native_quantize_q8_1 and quantize_q8_1_rows write - and those two differ (native_mmvq.cu is built
+// with --use_fast_math: a division one ulp apart now and then gives another code), so neither image may stand in for the other.
+// Many rows of the model's width, at three scales, with an all-zero block and overflowing blocks among them.
+void check_q8_1_x2(cudaStream_t s, std::mt19937& rng) {
+    const int n = 2048, rows = 6, nb = n / 32;
+    const size_t bytes = (size_t) rows * nb * 36;
+    float* dx = dalloc<float>((size_t) rows * n);
+    uint8_t *dn = dalloc<uint8_t>(bytes), *dr = dalloc<uint8_t>(bytes), *d2n = dalloc<uint8_t>(bytes), *d2r = dalloc<uint8_t>(bytes);
+    long long blocks = 0, native_vs_rows = 0, bad = 0;
+    std::vector<uint8_t> a(bytes), b(bytes), c(bytes), d(bytes);
+    for (int it = 0; it < 2000; ++it) {
+        std::vector<float> x = random_x((size_t) rows * n, rng);
+        const float scale = it % 3 == 0 ? 1.0f : it % 3 == 1 ? 37.0f : 0.013f;
+        for (auto& v : x) v *= scale;
+        if (it % 50 == 0) for (int i = 0; i < 32; ++i) x[(size_t) 7 * 32 + i] = 0.0f;   // an all-zero block
+        if (it % 70 == 0) for (int i = 0; i < 32; ++i) x[(size_t) 11 * 32 + i] = 3000.0f;   // sum overflows fp16
+        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+        k::native_quantize_q8_1(dx, dn, n, rows, s);
+        k::quantize_q8_1_rows(dx, rows, n, dr, s);
+        ck(cudaMemset(d2n, 0xa5, bytes), "memset");
+        ck(cudaMemset(d2r, 0xa5, bytes), "memset");
+        k::quantize_q8_1_x2(dx, rows, n, d2n, d2r, s);
+        ck(cudaStreamSynchronize(s), "quantize_q8_1_x2");
+        ck(cudaMemcpy(a.data(), dn, bytes, cudaMemcpyDeviceToHost), "q");
+        ck(cudaMemcpy(b.data(), dr, bytes, cudaMemcpyDeviceToHost), "q");
+        ck(cudaMemcpy(c.data(), d2n, bytes, cudaMemcpyDeviceToHost), "q");
+        ck(cudaMemcpy(d.data(), d2r, bytes, cudaMemcpyDeviceToHost), "q");
+        for (int blk = 0; blk < rows * nb; ++blk, ++blocks) {
+            const size_t o = (size_t) blk * 36;
+            if (std::memcmp(&a[o], &c[o], 36) != 0) { ++bad; if (bad < 5) std::printf("  x2 native image differs, it %d block %d\n", it, blk); }
+            if (std::memcmp(&b[o], &d[o], 36) != 0) { ++bad; if (bad < 5) std::printf("  x2 rows image differs, it %d block %d\n", it, blk); }
+            if (std::memcmp(&a[o], &b[o], 36) != 0) ++native_vs_rows;
+        }
+    }
+    std::printf("quantize_q8_1_x2: %lld blocks, both images bit for bit the separate quantizers' (%lld differ between those two)%s\n",
+                blocks, native_vs_rows, bad ? "  FAIL" : "");
+    g_fail += (int) bad;
+    cudaFree(dx); cudaFree(dn); cudaFree(dr); cudaFree(d2n); cudaFree(d2r);
+}
+#endif   // STRATA_Q4_OPT && !__HIPCC__
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -448,6 +492,9 @@ int main(int argc, char** argv) {
     // STRATA_KQ_SPLIT=1 a 16-row grid left the up rows unwritten (native_expert_grouped's gu_sub16_rows)
     check_grouped(8, 8, 2560, 640, s, rng);
     check_q8_1_finite(s, rng);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    check_q8_1_x2(s, rng);
+#endif
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

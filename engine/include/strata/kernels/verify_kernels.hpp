@@ -62,6 +62,11 @@ struct GdnGroups {
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
                           void* stream);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)   // the q4_lite CUDA build only (strata_geometry.cmake)
+/// The q8_1 images of `n_rows` rows of `n_cols` (a multiple of 32) in one launch: `y_native` is bit for bit native_quantize_q8_1's,
+/// `y_rows` bit for bit quantize_q8_1_rows' (the two differ in about one code per million: --use_fast_math's division).
+void quantize_q8_1_x2(const float* x, int64_t n_rows, int64_t n_cols, void* y_native, void* y_rows, void* stream);
+#endif
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);

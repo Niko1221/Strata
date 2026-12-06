@@ -344,6 +344,41 @@ __device__ __forceinline__ void gdn_q8_1_store(GdnQ81* __restrict__ xq, size_t i
     if (idx % 32 == 0) xq[idx / 32].ds = q8_1_ds(d, sum);   // #606: clamped (the QFUSE path bypassed the finite helper)
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)   // the q4_lite CUDA build only (strata_geometry.cmake)
+// Two q8_1 images of the same rows in one launch: `y_native` as native_quantize_q8_1_kernel writes it (native_mmvq.cu is built with
+// --use_fast_math, so its divisions are div.full.f32: q81_div) and `y_rows` as quantize_q8_1_rows writes it (iq_kernels.cu is not:
+// IEEE divisions). The two differ in about one code per million, so one image cannot stand in for the other. The same XOR-tree
+// max and sum feed both. One warp a 32-column block; n is a multiple of 32.
+__global__ void __launch_bounds__(256) quantize_q8_1_x2_kernel(const float* __restrict__ x, GdnQ81* __restrict__ y_native,
+                                                               GdnQ81* __restrict__ y_rows, long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;   // whole warps only
+    const float xi = x[i];
+    float amax = fabsf(xi), sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const long long ib = i / 32;
+    const int iqs = (int) (i % 32);
+    {   // native_quantize_q8_1_kernel
+        const float d = q8_1_finite(q81_div(amax, 127.0f));
+        y_native[ib].qs[iqs] = q8_1_quant(xi, d, amax);
+        if (iqs == 0) y_native[ib].ds = q8_1_ds(d, sum);
+    }
+    {   // quantize_q8_1_rows (q8_1_store in iq_kernels.cu): IEEE division
+        const float d = q8_1_finite(__fdiv_rn(amax, 127.0f));
+        int8_t q = 0;
+        if (amax != 0.0f) {
+            const float r = roundf(__fdiv_rn(xi, d));
+            q = (int8_t) (r > 127.0f ? 127.0f : r < -127.0f ? -127.0f : r);
+        }
+        y_rows[ib].qs[iqs] = q;
+        if (iqs == 0) y_rows[ib].ds = q8_1_ds(d, sum);
+    }
+}
+#endif   // STRATA_Q4_OPT && !__HIPCC__
+
 template <bool ALL_OUT, bool Q>
 __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
@@ -1344,6 +1379,19 @@ void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_chan
             nullptr, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, 0, nullptr, 0, nullptr, groups);
     check("gdn_step_norm_groups");
 }
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+void quantize_q8_1_x2(const float* x, int64_t n_rows, int64_t n_cols, void* y_native, void* y_rows, void* stream) {
+    if (!x || !y_native || !y_rows || !stream || n_rows < 1 || n_cols < 32 || n_cols % 32 != 0) {
+        std::fprintf(stderr, "quantize_q8_1_x2: invalid arguments\n");
+        std::exit(1);
+    }
+    const long long n = (long long) n_rows * n_cols;
+    quantize_q8_1_x2_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        x, static_cast<GdnQ81*>(y_native), static_cast<GdnQ81*>(y_rows), n);
+    check("quantize_q8_1_x2");
+}
+#endif   // STRATA_Q4_OPT && !__HIPCC__
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
