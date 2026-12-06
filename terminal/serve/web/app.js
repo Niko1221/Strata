@@ -1559,8 +1559,9 @@ async function generateReply(opts = {}) {
   const ended = cut ? tr("chat.interruptedLower", "interrupted") : tr("chat.stoppedLower", "stopped");
   if (n && firstAt) {
     const secs = (performance.now() - firstAt) / 1000;
+    const espP = espPct(settings.esp);
     m.meta = tr("chat.tokens", {one: "{n} token", other: "{n} tokens"}, {n: fmt(n), count: n}) + (secs > 0.25 ? ` · ${fmt(n / secs, 1)} tok/s` : "") + (m.stopped ? ` · ${ended}` : "") +
-             (projectionLoaded() ? ` · abliteration ${espPct(settings.esp)}%` : "");
+             (projectionLoaded() ? (espP === 0 ? ` · ${tr("chat.projectionOff", "projection off")}` : (espP === 100 ? ` · ${tr("chat.projectionOn", "projection on")}` : ` · ${tr("chat.projectionOn", "projection on")} ${espP}%`)) : "");
   } else if (m.stopped) {
     m.meta = cut ? tr("chat.interrupted", "Interrupted") : tr("chat.stopped", "Stopped");
   }
