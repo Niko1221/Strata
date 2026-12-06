@@ -5518,7 +5518,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/shared_expert.cu",
-     "line": 291,
+     "line": 713,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -64210,6 +64210,41 @@
    "status": "default",
    "owner": "core",
    "note": "[auto] on by default for some GPU architectures only (gfx1151 src/core/arch_defaults.cpp:88=1); opt-in elsewhere; the variable overrides it",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SH_W64_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/shared_expert.cu",
+     "line": 599,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "default",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md:454"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "core",
+   "note": "On desktop sm_120 (W64): fused 2-launch Q8_0 INT8-TC shared expert (Stage 1 fuses gate+up+SwiGLU+Q8_1 + optional BF16 scalar gate dot and reuses fused_gr nat_xq_; Stage 2 fuses down+sigmoid scale). Default 1 on desktop sm_120 (T>=24), 2 enables T>=9, opt-in on sm_80+/sm_121, 0 disables.",
    "retire_after": "",
    "retired_in": ""
   },
