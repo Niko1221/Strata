@@ -1124,7 +1124,7 @@ void Q4Engine::spec_finish(int keep) {
     I.gdn_pos_dirty = false;
 }
 
-Q4Engine::SpecDev Q4Engine::spec_dev() const { return SpecDev{p_->d_ids, p_->d_argmax, p_->d_keep, p_->d_p0, p_->h}; }
+Q4Engine::SpecDev Q4Engine::spec_dev() const { return SpecDev{p_->d_ids, p_->d_argmax, p_->d_keep, p_->d_p0, p_->h, p_->spec_pos0}; }
 
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }

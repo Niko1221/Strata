@@ -113,7 +113,7 @@ public:
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
     void spec_finish(int keep);
-    struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
+    struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; int pos0 = 0; };
     SpecDev spec_dev() const;
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
