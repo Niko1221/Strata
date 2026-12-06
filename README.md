@@ -10,7 +10,7 @@ Hakua is the **Windows-native CUDA edition** of [Strata](https://github.com/Niko
 
 ## What changed in 0.11.6
 
-**Qwen4-35B-A3B is selectable in the app again, with its own settings.** The installed Host and Control predated Qwen4, so the catalog never carried the family; they are updated. The desktop shell was rebuilt from this source at 0.11.7 and overwrite-installed together with a fresh mixed-GPU engine component (`0.1.75.0`, `sm_86` + `sm_120` for RTX 3080 / RTX 5060 Ti). The Models family menu now lists **Qwen4-35B-A3B (Uncensored)** with its quants — Q8_0, Q3_K_M, Q4_K_M, IQ4_XS, Q5_K_M, Q6_K, BF16 — and the Qwen4-specific panel (its own context menu, Effort, Loop (2 steps) and K/V format) was ported from upstream v0.2.26. The upstream Qwen4 suite passes 20/20. Sizes that had also gone missing — Inkling-2-Mini's UD-IQ2_XXS and Hy4-Flash's Q4_K_M_MTP_Q8_0 — are back too.
+**Qwen4-35B-A3B is selectable in the app again.** The installed Host and Control predated Qwen4, so the catalog never carried the family; they were brought up to source parity. The Models family menu lists **Qwen4-35B-A3B (Uncensored)** with its quants — Q8_0, Q3_K_M, Q4_K_M, IQ4_XS, Q5_K_M, Q6_K, BF16 — on its own engine. Sizes that had also gone missing — Inkling-2-Mini's UD-IQ2_XXS and Hy4-Flash's Q4_K_M_MTP_Q8_0 — are back too. No weights are downloaded until you choose a size.
 
 ## What changed in 0.11.5
 
