@@ -7226,7 +7226,7 @@
   ],
   "parse": "flag",
   "default_state": null,
-  "code_default": "on: --draft dflash2 --spec 4 drafts up to 7 tokens on sm_86 (every card 8.6, STRATA_SM86_PERF not 0) in the q4_lite build with STRATA_Q4_OPT on, unless --draft-cap is given; 0 keeps --spec 4",
+  "code_default": "on: --draft dflash2 --spec 4 drafts up to 7 tokens on sm_86 (every card 8.6, STRATA_SM86_PERF not 0) in the q4_lite build with STRATA_Q4_OPT on, unless --draft-cap is given; 0 keeps --spec 4; off in a 32 / 64-row build, where 1 turns it on",
   "engine_sets": [],
   "engine_defaults": [],
   "launch_files": [],

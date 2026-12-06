@@ -5290,8 +5290,11 @@ int main(int argc, char** argv) {
     // below, which keeps the drafter's window in mtp_max_t, so the run is exactly the --spec 7 one.
 #ifdef STRATA_Q4_OPT
     if (o.draft == "dflash2" && o.draft_cap == 0 && o.spec == 4 && cards_sm86 && strata::core::q4_opt_enabled()) {
+        // a 32 / 64-row build (lookup windows past 16 rows): off unless STRATA_DF2_SPEC7=1.  Home 3090, 350 W, 64-row build, lookup 16..64,
+        // PRECAPTURE + LOOKUP_REAL, 2 rounds, 7 -> 4: rename 1023.9 -> 1021.2, refactor 506.2 -> 553.8 (+9.4%), code 400.9 -> 365.3 (-8.9%),
+        // prose 262.5 -> 257.2 (-2.0%); the 4 tasks take the same time (6.25 s)
         const char* v = std::getenv("STRATA_DF2_SPEC7");
-        if (v == nullptr || v[0] != '0') {
+        if (v != nullptr && v[0] != '\0' ? v[0] != '0' : strata::kernels::kVerifyMaxT <= 16) {
             std::fprintf(stderr, "strata generate: --draft dflash2: drafts up to 7 tokens on this card (--spec 4 measured slower here; "
                                  "STRATA_DF2_SPEC7=0 or --draft-cap N keeps 4)\n");
             o.spec = 7;
