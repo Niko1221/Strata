@@ -179,7 +179,7 @@ $("metrics").innerHTML = METRICS.map((m) => `
       <div class="speed-prefill"><span class="st-metric__value" id="mv-prefill">-</span><span class="st-metric__sub" id="ms-prefill">Prefill</span><span class="st-metric__sub speed-range" id="sr-prefill"></span></div>
     </div>` : m.key === "model" ? `<span class="st-metric__value model-card__name" id="mv-model">–</span>
     <span class="st-metric__sub" id="ms-model"></span>` : `<span class="st-metric__value" id="mv-${m.key}">–</span>
-    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
+    <span class="st-metric__sub" id="ms-${m.key}"></span>${m.key === "temp" || m.key === "power" || m.key === "cpu" ? `<span class="st-metric__sub speed-range" id="sr-${m.key}"></span>` : ""}`}
     ${m.key === "model" ? `<div class="model-card__facts" id="model-facts"></div>` : `<svg class="st-metric__spark" id="sp-${m.key}" viewBox="0 0 100 32" preserveAspectRatio="none"${m.tone ? ` data-tone="${m.tone}"` : ""}>
       <path class="area" fill="currentColor" opacity=".12"/><path class="line" fill="none" stroke="currentColor"
       stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
@@ -483,6 +483,12 @@ function speedRange(rows) {
   }
   return out;
 }
+// The GPU-temp and CPU cards' min and max: the extremes of the history window the sparkline draws, so the numbers on the card and
+// the graph below it always agree. Idle samples stay in that window on purpose — the graph shows them too.
+function histRange(values) {
+  const v = (values || []).filter((x) => x != null && Number.isFinite(x));
+  return v.length ? {min: Math.min(...v), max: Math.max(...v), n: v.length} : null;
+}
 async function pullSpeedWindow() {
   try {
     const r = await fetch("metrics?requests=all", {headers: headers()});
@@ -537,8 +543,9 @@ function sampleHw(hw, working, key) {
   }
   const te = $("sr-temp");
   if (te) {
+    // The line itself shows the graph window's min and max (filled after sampleHw below); this tooltip keeps the #4968
+    // working-only averages, which stay a different question from the extremes.
     const any = avg.temps.some((x) => x != null);
-    te.textContent = any ? `avg ${avg.temps.map((x) => (x == null ? "–" : fmt(x))).join(" / ")}` : "";
     const names = hwWin.length ? hwWin[hwWin.length - 1].names : [];
     const detail = avg.temps.map((x, i) => (x == null || !names[i] ? null : `${names[i]}: ${fmt(x)} °C`)).filter(Boolean).join(" · ");
     te.title = any ? `${detail ? detail + "\n" : ""}Average temperature of each card while the server was working, over the ${span} this page has watched. Idle time is left out.` : "";
@@ -713,6 +720,21 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   spark("sp-disk", h.disk_read_mb);
   // power and temperature averages (#4968); after the cards block above so that block stays self-contained
   sampleHw(hw, !!live.state && live.state !== "idle" && live.state !== "unloaded", `${totals && totals.since}|${eng.model || ""}`);
+
+  // The GPU-temp and CPU cards' min and max, after sampleHw so its tooltip (the working-only averages) is already in place.
+  const tempRange = histRange(h.gpu_temp);
+  const sre = $("sr-temp");
+  if (sre) {
+    sre.textContent = tempRange ? `min ${fmt(tempRange.min)} · max ${fmt(tempRange.max)}` : "";
+    sre.title = (tempRange ? `The coolest and the hottest of the last ${fmt(tempRange.n)} samples in the graph. Idle time is included, like the graph.` : "")
+      + (sre.title ? `\n${sre.title}` : "");
+  }
+  const cpuRange = histRange(h.cpu);
+  const scc = $("sr-cpu");
+  if (scc) {
+    scc.textContent = cpuRange ? `min ${fmt(cpuRange.min)} · max ${fmt(cpuRange.max)}` : "";
+    scc.title = cpuRange ? `The lowest and the highest CPU usage of the last ${fmt(cpuRange.n)} samples in the graph. Idle time is included, like the graph.` : "";
+  }
 
   // the model card (#4968, from PR #4968 by noahark): which model this is (the name appears nowhere else on this tab) and the averages of
   // the server's own totals since it started. Tooltips are plain title= text, like the rest of this tab.
