@@ -5803,7 +5803,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 1842,
+     "line": 1844,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5836,7 +5836,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2327,
+     "line": 2329,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5857,7 +5857,7 @@
    "last_date": "2026-12-06",
    "status": "default",
    "owner": "kernels/cuda",
-   "note": "Double-buffered cp.async + PDL Q8_0 INT8 Tensor Core dense decode kernel for T=1..64 on sm_80+ (0 disables for A/B).",
+   "note": "Double-buffered cp.async + PDL Q8_0 INT8 Tensor Core dense decode kernel for T=1..64 on sm_80+ (default 2=PDL on desktop sm_120 excl. sm_121, 1 on other sm_80+, 0 disables for A/B).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -5954,7 +5954,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2412,
+     "line": 2429,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6020,7 +6020,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2408,
+     "line": 2425,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6053,7 +6053,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2404,
+     "line": 2421,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15491,7 +15491,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2418,
+     "line": 2435,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -54156,7 +54156,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 1852,
+     "line": 1854,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60285,7 +60285,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2367,
+     "line": 2384,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
