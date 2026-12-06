@@ -611,7 +611,11 @@ def apply_defaults(s: S.LaunchSettings, catalog) -> tuple[S.LaunchSettings, list
     vram = comp.main_vram_gb or None
     notices += S.check_parallel(s, vram_gb=vram, ram_gb=comp.ram_gb, vendor=comp.engine_vendor)
     notices += S.check_ling32(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), vendor=comp.engine_vendor, cards=comp.gpus)
-    notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=_disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
+    # On the standalone host an own .strata folder is used in place: setup refuses a missing own file instead of downloading it.
+    # The Mac also prepares a converted file, so keep its existing space warning until that storage is planned separately.
+    own_qwen4 = (s.family == S.QWEN4_FAMILY and s.model in qwen4_family.BUILDS and s.model_path and
+                 not hw.get("mac") and str(comp.engine_vendor or "").lower() != "apple")
+    notices += S.check_qwen4(s, vram_gb=vram, ram_gb=comp.ram_gb, disk_free_gb=None if own_qwen4 else _disk_free(catalog), unified=bool(comp.usable_gpus and comp.usable_gpus[0].get("unified_gb")),
                              vendor=comp.engine_vendor, cards=comp.usable_gpus)
     return s, notices
 
