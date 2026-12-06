@@ -5070,9 +5070,7 @@ int main(int argc, char** argv) {
             set_default_env("STRATA_Q80_ROWS1", "1");
             if (card == strata::core::Rdna23Card::Rx6700Xt) {
                 const bool gdn_split_unset = std::getenv("STRATA_GDN_SPLIT") == nullptr;
-                set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
                 static const char* const kRx6700XtExact[][2] = {
-                    {"STRATA_Q6_PACKED", "1"},
                     {"STRATA_HC_SPLIT", "1"},
                     {"STRATA_ATTN_MERGE_V2", "1"},
                     {"STRATA_EXPERT_V2", "1"},
@@ -5093,6 +5091,7 @@ int main(int argc, char** argv) {
                 if (gdn_split_unset && std::getenv("STRATA_GDN_SPLIT") != nullptr)
                     strata::core::gdn_split_default_flag() = true;
                 if (!strata::core::rdna23_exact()) {
+                    set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
                     set_default_env("STRATA_PLE_BATCH", "1");
                     set_default_env("STRATA_MMVF_ROWS", "1");
                     set_default_env("STRATA_HEAD_MIX_MULTI", "1");
@@ -5104,7 +5103,6 @@ int main(int argc, char** argv) {
                 }
             } else if (card == strata::core::Rdna23Card::Rx7900Xt) {
                 set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
-                set_rdna23_env("STRATA_PF_BATCH", "256", rdna23_user_env.pf_batch);
                 if (!strata::core::rdna23_exact()) {
                     set_rdna23_env("STRATA_PF_HCDOWN", "1", rdna23_user_env.pf_hcdown);
                     set_rdna23_env("STRATA_GR_FUSED", "1", rdna23_user_env.gr_fused);
@@ -5401,16 +5399,13 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (strata::core::rdna23_active_for(primary_device) && !o.mtp.empty()) {
-        const int cap8 = std::min<int>((int) strata::kernels::kVerifyNarrowT, (int) strata::kernels::kVerifyMaxT);
         if (const char* sp = std::getenv("STRATA_RDNA23_SPEC"); sp != nullptr && sp[0] != '\0') {
             const int sv = std::atoi(sp);
+            const int cap8 = std::min<int>((int) strata::kernels::kVerifyNarrowT, (int) strata::kernels::kVerifyMaxT);
             if (sv >= 2) {
                 o.spec = std::min<int>(sv, cap8);
                 o.spec_min_p = std::min<double>(o.spec_min_p, 0.20);
             }
-        } else if (!strata::core::rdna23_exact() && std::getenv("STRATA_RDNA23_KEEP_SPEC") == nullptr) {
-            o.spec = std::min<int>(std::max<int>(o.spec, 5), cap8);
-            o.spec_min_p = std::max<double>(o.spec_min_p, 0.55);
         }
     }
 #endif

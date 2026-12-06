@@ -3964,13 +3964,7 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
             const bool rx7900 = strata::core::rdna23_device_card(dev) == strata::core::Rdna23Card::Rx7900Xt;
             const bool force_7900_share = std::getenv("STRATA_RDNA23_FORCE_7900_SHARE") != nullptr &&
                                           std::getenv("STRATA_RDNA23_FORCE_7900_SHARE")[0] == '1';
-            const int64_t sp_res = g_sp_resident.load(std::memory_order_acquire);
-            const int64_t sp_tot = g_sp_total.load(std::memory_order_acquire);
-            const bool mostly_vram = rx7900 && !force_7900_share && sp_tot > 0 && sp_res * 100 >= sp_tot * 68;
-            const bool no_7900_exact = strata::core::rdna23_exact() && rx7900 &&
-                                       std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE") != nullptr &&
-                                       std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE")[0] == '1';
-            if (strata::core::rdna23_active_for(dev) && !no_pf_share && !mostly_vram && !no_7900_exact) {
+            if (strata::core::rdna23_active_for(dev) && !no_pf_share && (!rx7900 || force_7900_share)) {
                 g_share_default = true;
                 g_share_limit_arch = 8193;
                 g_share_nt_arch = 384;
@@ -6215,12 +6209,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
                                          lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
-                        if (strata::core::rdna23_exact() && fused::native_supported(mmq_gt, mmq_dt))
-                            cpu_maybe = false;
-                        if (strata::core::rdna23_exact() && strata::core::rdna23_rx7900xt() &&
-                            std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE") != nullptr &&
-                            std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE")[0] == '1')
-                            cpu_maybe = false;
+                        if (strata::core::rdna23_exact()) {
+                            bool exact_i8_pair = false;
+#if defined(__x86_64__) || defined(_M_X64)
+                            static const bool no_i8_cpu_exact = [] {
+                                const char* e = std::getenv("STRATA_RDNA23_NO_I8_CPU");
+                                return e != nullptr && e[0] == '1';
+                            }();
+                            const auto& fmt_l = lay.fmt[(size_t) l];
+                            exact_i8_pair = T >= 1536 && !no_i8_cpu_exact &&
+                                            !strata::kernels::cpu::q2_native_kernels(mmq_gt) &&
+                                            mmq_dt != 12 && fmt_l.tail_off == 0 && !fmt_l.had_gu && !fmt_l.had_d &&
+                                            strata::kernels::cpu::i8_cpu_avx512_supported(mmq_gt, mmq_dt) &&
+                                            !fused::native_supported(mmq_gt, mmq_dt);
+#endif
+                            if (!exact_i8_pair) cpu_maybe = false;
+                        }
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
