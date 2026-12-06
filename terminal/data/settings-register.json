@@ -14526,6 +14526,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HC_COOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5067,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "default",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "core",
+   "note": "On desktop sm_120 (q4_lite): single-launch 136-CTA cooperative Q8_0 INT8 TC HC monokernel collapsing gr_down+gr_mid+gr_up into 1 grid.sync() (0-ULP bit-exact). Default 1 (64-CTA zero-atomic up), 2 (128-CTA up + gr_q8_tail_n<2>), 0 disables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HC_PERSIST",
    "backends": [
     "cuda-hip"

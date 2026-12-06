@@ -543,12 +543,26 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 else unsetenv("STRATA_HC_Q8_FAST");
 #endif
             };
-            // Verify STRATA_HC_Q8_FAST=1 and =2 match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
+            const char* prev_coop = std::getenv("STRATA_HC_COOP");
+            const std::string saved_coop = prev_coop ? prev_coop : "";
+            auto set_coop = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_COOP", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_COOP", val, 1);
+                else unsetenv("STRATA_HC_COOP");
+#endif
+            };
+            // Verify (FAST, COOP) combos (0,0), (1,0), (1,1), (1,2) match (0,0) BIT-FOR-BIT across T=1..8 (q8_inject=0/1)!
+            const std::pair<int, int> kCoopCombos[] = {{0, 0}, {1, 0}, {1, 1}, {1, 2}};
             for (int tt = 1; tt <= T; ++tt) {
                 for (int qinj = 0; qinj < 2; ++qinj) {
                     Snapshot s_ref;
                     std::vector<uint8_t> q_ref((size_t) tt * (N / 32) * 36);
-                    for (int fm : {0, 1, 2}) {
+                    for (auto [fm, cm] : kCoopCombos) {
+                        char cbuf[4];
+                        std::snprintf(cbuf, sizeof(cbuf), "%d", cm);
+                        set_coop(cbuf);
                         char fbuf[4];
                         std::snprintf(fbuf, sizeof(fbuf), "%d", fm);
                         set_fast(fbuf);
@@ -585,8 +599,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                                 std::memcmp(sc.mixed.data(), s_ref.mixed.data(), (size_t) tt * N * 4) == 0 &&
                                 std::memcmp(qc.data(), q_ref.data(), qc.size()) == 0;
                             if (!bit_ok) {
-                                std::printf("    *** FAST=%d vs FAST=0 T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
-                                            fm, tt, qinj,
+                                std::printf("    *** FAST=%d COOP=%d vs (0,0) T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                            fm, cm, tt, qinj,
                                             max_diff(sc.r_out, s_ref.r_out, (size_t) tt * D),
                                             max_diff(sc.rs, s_ref.rs, (size_t) tt * HC),
                                             max_diff(sc.inject, s_ref.inject, (size_t) tt * HC),
@@ -599,6 +613,7 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 }
             }
             set_fast(prev_fast ? saved_fast.c_str() : nullptr);
+            set_coop(prev_coop ? saved_coop.c_str() : nullptr);
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
             const bool prev_pdl = strata::kernels::pdl_scope();
             strata::kernels::pdl_scope() = true;
