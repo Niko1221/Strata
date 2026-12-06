@@ -96,3 +96,12 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - bump スクリプトは README の節見出し（`## What changed in 0.11.7`）も 0.11.8 に置換するため、README 構成を手動で再構成（0.11.8=実機発見の修正 2 件、0.11.7=パネル移植、0.11.6=ファミリー選択可能）。
 - **未解決ギャップ（正直に記録）**: ライブカタログの Qwen4 サイズ（MouseWurX GGUF の Q8_0 等、feed family 経由）には上流の `size.qwen4` fit オブジェクトが付かない（フォークの `strata_mcp.py` に上流 v0.2.26 の `qwen4_visible`/`qwen4_fit_row`/`qwen4_program_row` が未 port のため）。その結果 `Qwen4Plan` パネルは実機では描画されない（`selectedSize?.qwen4` が null）。会話コンテキストのメニューは lib フォールバック（`qwen4Contexts`）で機能。次のステップはフォークの Control feed 経路への fit-row 移植。
 - リリースノート/README/HAKUA_RELEASE はパネル未描画を「Still open」として明記。
+
+## 追記5（NVFP4「3080 が認識しない」の根本原因: `a3a96f334`）
+
+- ユーザー報告「3080 に NVFP4 を認識させたい」を実機調査。エンジン自体は NVFP4 を Ampere 対応済み（sm_120 は W4A4 テンソルコア、**その他は mmq.cuh の int8/W4A8 経路＋デコード `vec_dot_nvfp4_q8_1`**、`mmq_nvfp4_w4a8.cu` 冒頭に明記）。カタログの 3 NVFP4 版は UI の Qwen3.8 グループ内に 24 バージョン中 3 つとして表示され選択も成功する。
+- 実障害はフィット判定: NVFP4 選択後に「**この環境では対応するグラフィックスカードが見つかりません / グラフィックスメモリー 0 GB・RAM 39 GB**」（CPU 専用扱い）。
+- 根本原因を特定・再現: アプリの唯一の hardware 読み取り `strata_status {hardware:true}` が **`AttributeError: 'Strata' object has no attribute 'default_port'`** でクラッシュ（`describe_config` → `ports()` 経路。上流 v0.2.26 にはある `default_port`/`configured_default_port` が過去の取り込みで欠落）。host は refresh 失敗で hardware を空のまま保持 → 全 GPU フィットが CPU 専用に劣化し、`hardware.gpus: []` を確認。
+- 修正（`a3a96f334`）: 上流から 2 ヘルパーを移植（`STRATA_MODEL_PORT` 1..65535、既定 8080）＋回帰テスト 2 件（`StartStop.test_status_survives_a_config_without_a_port` / `test_default_port_reads_the_environment`）。
+- 検証: 修正済み `strata_mcp.py` で同じ installer 環境の MCP 呼び出しを再実行 → **`hardware.gpus: 2`**（5060 Ti arch 120 / 3080 arch 86、usable）。修正版 `strata_mcp.py` は installed control へ反映済み。フル MCP スイートの 9 失敗 + 1 エラーは **stash での A/B で既存失敗と確認**（Qwen4 カタログ取り込み後の table/KV enum 不整合。私の変更と無関係）。
+- 付帯事象: アプリ再起動のたびに `strata.exe` が APPCRASH (0xc0000005) — Artex ブリッジのモデルロードが RoPE キャンペーンの GPU 評価と衝突した可能性（17:35:40 WER 記録）。キャンペーン中のモデルロードは失敗しうる。
