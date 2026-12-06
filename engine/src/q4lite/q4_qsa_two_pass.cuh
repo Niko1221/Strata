@@ -23,7 +23,7 @@ inline constexpr int kIxDim = 128;
 inline constexpr int kIxHeads = 4;
 inline constexpr int kIxBlock = 4;
 inline constexpr int kSbBlocks = 16;          // 16 fine blocks = 64 tokens per super-block
-inline constexpr int kCandSbDefault = 256;    // 256 * 16 = 4,096 fine blocks (8x the 512-block QSA budget)
+inline constexpr int kCandSbDefault = 128;    // 128 * 16 = 2,048 fine blocks (4x the 512-block QSA budget; TWO_PASS_SB overrides)
 inline constexpr int kCandSbMax = 512;        // 512 * 16 = 8,192 fine blocks (fits in 32 VGPRs/thread with 256 threads)
 inline constexpr int kMaxSbSupported = 8192;  // up to 524,288 tokens (32 VGPRs/thread in Pass 1)
 
@@ -294,21 +294,37 @@ __global__ void __launch_bounds__(128) k_halo_qsa_quant_q(const float* __restric
     if (lane == 0) q_scale[static_cast<size_t>(qi) * kIxHeads + h] = am / 127.0f;
 }
 
-// Pass 1: Guaranteed upper-bound score over 16-block super-blocks (8 super-blocks per CTA)
+// Pass 1: Guaranteed upper-bound score over 16-block super-blocks (8 super-blocks x 8 queries per CTA -> 8x less ix_env DRAM!)
 __global__ void __launch_bounds__(256) k_halo_qsa_pass1_sb_upper(const int8_t* __restrict__ q_i8,
                                                                  const float* __restrict__ q_scale,
                                                                  const HaloIxSuperEnvI8* __restrict__ env,
                                                                  const int32_t* __restrict__ steps,
-                                                                 int n_sb, int sb_stride,
+                                                                 int nb, int n_sb, int sb_stride,
                                                                  float* __restrict__ sb_scores) {
-    const int qi = static_cast<int>(blockIdx.y);
+    const int qi0 = static_cast<int>(blockIdx.y) * 8;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int sb = static_cast<int>(blockIdx.x) * 8 + warp;
     if (sb >= n_sb) return;
-    const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];   // kStepNBid = 2
-    if (sb * kSbBlocks >= n_bid) {
-        if (lane == 0) sb_scores[static_cast<size_t>(qi) * sb_stride + sb] = -1.0f;
+    const int sb_tok0 = sb * kSbBlocks;
+    // Check max n_bid across the 8 queries (if all queries are before sb_tok0, skip loading env[sb])
+    int max_nbid = 0;
+#pragma unroll
+    for (int dq = 0; dq < 8; ++dq) {
+        const int qi = qi0 + dq;
+        if (qi < nb) {
+            const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];
+            if (n_bid > max_nbid) max_nbid = n_bid;
+        }
+    }
+    if (sb_tok0 >= max_nbid) {
+        if (lane == 0) {
+#pragma unroll
+            for (int dq = 0; dq < 8; ++dq) {
+                const int qi = qi0 + dq;
+                if (qi < nb) sb_scores[static_cast<size_t>(qi) * sb_stride + sb] = -1.0f;
+            }
+        }
         return;
     }
     const HaloIxSuperEnvI8& e = env[sb];
@@ -319,22 +335,32 @@ __global__ void __launch_bounds__(256) k_halo_qsa_pass1_sb_upper(const int8_t* _
     const int8_t mn0 = static_cast<int8_t>(kmn), mn1 = static_cast<int8_t>(kmn >> 8),
                  mn2 = static_cast<int8_t>(kmn >> 16), mn3 = static_cast<int8_t>(kmn >> 24);
     const float esc = e.scale;
-    float score = 0.0f;
+#pragma unroll 1
+    for (int dq = 0; dq < 8; ++dq) {
+        const int qi = qi0 + dq;
+        if (qi >= nb) break;
+        const int n_bid = steps[static_cast<size_t>(qi) * 4 + 2];
+        if (sb_tok0 >= n_bid) {
+            if (lane == 0) sb_scores[static_cast<size_t>(qi) * sb_stride + sb] = -1.0f;
+            continue;
+        }
+        float score = 0.0f;
 #pragma unroll
-    for (int h = 0; h < kIxHeads; ++h) {
-        const uint32_t qw = *reinterpret_cast<const uint32_t*>(q_i8 + (static_cast<size_t>(qi) * kIxHeads + h) * kIxDim + lane * 4);
-        const int q0 = static_cast<int>(static_cast<int8_t>(qw));
-        const int q1 = static_cast<int>(static_cast<int8_t>(qw >> 8));
-        const int q2 = static_cast<int>(static_cast<int8_t>(qw >> 16));
-        const int q3 = static_cast<int>(static_cast<int8_t>(qw >> 24));
-        int ub = (q0 >= 0 ? q0 * mx0 : q0 * mn0) + (q1 >= 0 ? q1 * mx1 : q1 * mn1) +
-                 (q2 >= 0 ? q2 * mx2 : q2 * mn2) + (q3 >= 0 ? q3 * mx3 : q3 * mn3);
+        for (int h = 0; h < kIxHeads; ++h) {
+            const uint32_t qw = *reinterpret_cast<const uint32_t*>(q_i8 + (static_cast<size_t>(qi) * kIxHeads + h) * kIxDim + lane * 4);
+            const int q0 = static_cast<int>(static_cast<int8_t>(qw));
+            const int q1 = static_cast<int>(static_cast<int8_t>(qw >> 8));
+            const int q2 = static_cast<int>(static_cast<int8_t>(qw >> 16));
+            const int q3 = static_cast<int>(static_cast<int8_t>(qw >> 24));
+            int ub = (q0 >= 0 ? q0 * mx0 : q0 * mn0) + (q1 >= 0 ? q1 * mx1 : q1 * mn1) +
+                     (q2 >= 0 ? q2 * mx2 : q2 * mn2) + (q3 >= 0 ? q3 * mx3 : q3 * mn3);
 #pragma unroll
-        for (int o = 16; o >= 1; o >>= 1) ub += __shfl_xor_sync(0xffffffffu, ub, o);
-        const float dh = static_cast<float>(ub) * (q_scale[static_cast<size_t>(qi) * kIxHeads + h] * esc);
-        score += dh > 0.0f ? dh : 0.0f;
+            for (int o = 16; o >= 1; o >>= 1) ub += __shfl_xor_sync(0xffffffffu, ub, o);
+            const float dh = static_cast<float>(ub) * (q_scale[static_cast<size_t>(qi) * kIxHeads + h] * esc);
+            score += dh > 0.0f ? dh : 0.0f;
+        }
+        if (lane == 0) sb_scores[static_cast<size_t>(qi) * sb_stride + sb] = score;
     }
-    if (lane == 0) sb_scores[static_cast<size_t>(qi) * sb_stride + sb] = score;
 }
 
 // Pass 1 Top-K_SB: Single-pass VGPR radix selection of top k_sb super-blocks in strictly ascending order
@@ -613,8 +639,8 @@ inline bool halo_qsa_two_pass_select(const HaloIxBlockI8* ix_i8, const HaloIxSup
     if (n_sb <= k_sb || n_sb > tp.max_sb || n_sb > kMaxSbSupported) return false;
     const int fine_cap = k_sb * kSbBlocks;
     k_halo_qsa_quant_q<<<static_cast<unsigned>(nb), 128, 0, stream>>>(qi_f32, nb, tp.q_i8, tp.q_scale);
-    k_halo_qsa_pass1_sb_upper<<<dim3(static_cast<unsigned>((n_sb + 7) / 8), static_cast<unsigned>(nb)), 256, 0, stream>>>(
-        tp.q_i8, tp.q_scale, ix_env, steps, n_sb, tp.max_sb, tp.sb_scores);
+    k_halo_qsa_pass1_sb_upper<<<dim3(static_cast<unsigned>((n_sb + 7) / 8), static_cast<unsigned>((nb + 7) / 8)), 256, 0, stream>>>(
+        tp.q_i8, tp.q_scale, ix_env, steps, nb, n_sb, tp.max_sb, tp.sb_scores);
     k_halo_qsa_pass1_top_sb<<<static_cast<unsigned>(nb), 256, 0, stream>>>(
         tp.sb_scores, steps, tp.max_sb, k_sb, tp.cand_sb);
     k_halo_qsa_pass2_fine_vdot4<<<dim3(static_cast<unsigned>((fine_cap + 7) / 8), static_cast<unsigned>(nb)), 256, 0, stream>>>(

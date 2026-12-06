@@ -106,9 +106,7 @@ __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restr
         const int tk = tok0 + 16 * q + l16;
         trow[q] = tk < N ? tk : N - 1;
     }
-    int srow[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) srow[i] = dk::wmma_row_of(i, lane);
+    const int r0_base = lane >> 4;   // gfx11 wmma_row_of(i, lane) == 2 * i + (lane >> 4) (saves 7 VGPRs)
 
     float tot[2][NQ][8];
 #pragma unroll
@@ -131,7 +129,7 @@ __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restr
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
-                for (int i = 0; i < 8; ++i) eff[t][i] = __shfl(eown[t], srow[i]);
+                for (int i = 0; i < 8; ++i) eff[t][i] = __shfl(eown[t], 2 * i + r0_base);
 
             iu8frag_t af[2][4];
 #pragma unroll
@@ -182,7 +180,7 @@ __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restr
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int r = row0 + 16 * t + srow[i];
+                    const int r = row0 + 16 * t + (2 * i + r0_base);
                     if (r < rows) out[static_cast<size_t>(tk) * out_stride + r] = tot[t][q][i];
                 }
         }
@@ -223,8 +221,9 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile], jt = tile_j[tile];
-    const int first = exp_start[e] + jt * (NQ * 16), nt = min(NQ * 16, exp_cnt[e] - jt * (NQ * 16));
-    if (exp_cnt[e] < min_nt) return;
+    const int ecnt = exp_cnt[e];
+    if (ecnt < min_nt) return;
+    const int first = exp_start[e] + jt * (NQ * 16), nt = min(NQ * 16, ecnt - jt * (NQ * 16));
     const ExpertDesc d = desc[layer_base + e];
     if ((DN ? d.dn_code : d.gu_code) != C) return;
     const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + e] : sec4 + d.off;
@@ -256,9 +255,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
         opair[q] = ix < nt ? p : -1;
         trow[q] = DN ? p : p / top_k;
     }
-    int srow[8];
-#pragma unroll
-    for (int i = 0; i < 8; ++i) srow[i] = dk::wmma_row_of(i, lane);
+    const int r0_base = lane >> 4;   // gfx11 wmma_row_of(i, lane) == 2 * i + (lane >> 4) (saves 7 VGPRs -> 0 spills on C=6!)
 
     float tot[2][NQ][8];
 #pragma unroll
@@ -281,7 +278,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
-                for (int i = 0; i < 8; ++i) eff[t][i] = __shfl(eown[t], srow[i]);
+                for (int i = 0; i < 8; ++i) eff[t][i] = __shfl(eown[t], 2 * i + r0_base);
 
             iu8frag_t af[2][4];
 #pragma unroll
@@ -328,7 +325,7 @@ __global__ void __launch_bounds__(128) k_i8_dirx_halo(const uint8_t* __restrict_
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int r = row0 + 16 * t + srow[i];
+                    const int r = row0 + 16 * t + (2 * i + r0_base);
                     if (r < rows) out[static_cast<size_t>(opair[q]) * rows + r] = tot[t][q][i];
                 }
         }
@@ -350,11 +347,12 @@ __global__ void __launch_bounds__(128) k_halo_bucketed_moe_vdot4(const uint8_t* 
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
     const int e = tile_e[tile], jt = tile_j[tile];
-    const int start = exp_start[e] + jt * tile_stride;
-    const int cnt = min(tile_stride, exp_cnt[e] - jt * tile_stride);
+    const int ecnt = exp_cnt[e];
     if constexpr (ONLY_LT8) {
-        if (exp_cnt[e] >= 8) return;
+        if (ecnt >= 8) return;
     }
+    const int start = exp_start[e] + jt * tile_stride;
+    const int cnt = min(tile_stride, ecnt - jt * tile_stride);
     const int e_glob = layer_base + e;
     const ExpertDesc d = desc[e_glob];
     const uint8_t* slab = slab_ptrs ? slab_ptrs[e_glob] : sec4 + d.off;
@@ -472,5 +470,50 @@ __global__ void __launch_bounds__(128) k_halo_s8_rows_tok(const uint8_t* __restr
             for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
             if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
         }
+    }
+}
+
+// STRATA_HALO_Q4: Fused FWHT-128 + INT8 activation split (FP32 or FP16 input -> q1, [q2], sc) in 1 kernel.
+// Eliminates intermediate rotated float buffer (pj_r_: 128 MB/layer) and GDN y16->f32 widening (96 MB/layer)!
+// FP32 path is bit-identical to fwht128 + k_split_act_i8<NS>.
+template <bool FROM_H16, int NS>
+__global__ void __launch_bounds__(128) k_halo_fwht_split_i8(const void* __restrict__ x_in, size_t n128,
+                                                            int8_t* __restrict__ q1, int8_t* __restrict__ q2,
+                                                            float* __restrict__ sc_out) {
+    const size_t blk = static_cast<size_t>(blockIdx.x) * 4 + (threadIdx.x >> 5);
+    if (blk >= n128) return;
+    const int lane = threadIdx.x & 31;
+    float v[4];
+    if constexpr (FROM_H16) {
+        const uint2 h4 = *reinterpret_cast<const uint2*>(static_cast<const uint16_t*>(x_in) + blk * 128 + lane * 4);
+        v[0] = __half2float(__ushort_as_half(static_cast<unsigned short>(h4.x & 0xFFFFu)));
+        v[1] = __half2float(__ushort_as_half(static_cast<unsigned short>(h4.x >> 16)));
+        v[2] = __half2float(__ushort_as_half(static_cast<unsigned short>(h4.y & 0xFFFFu)));
+        v[3] = __half2float(__ushort_as_half(static_cast<unsigned short>(h4.y >> 16)));
+    } else {
+        const float4 f = *reinterpret_cast<const float4*>(static_cast<const float*>(x_in) + blk * 128 + lane * 4);
+        v[0] = f.x; v[1] = f.y; v[2] = f.z; v[3] = f.w;
+    }
+    dk::fwht128_warp(v, lane);
+    // Half-warp max reduction: lanes 0..15 = group 0 (64 vals), lanes 16..31 = group 1 (64 vals)
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off));
+    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+    uint32_t h = 0, l = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float u = v[i] * inv;
+        const float r = rintf(u);
+        h |= (static_cast<uint32_t>(static_cast<int>(r)) & 0xFFu) << (8 * i);
+        if constexpr (NS >= 2) {
+            const float d = rintf((u - r) * 254.0f);
+            l |= (static_cast<uint32_t>(static_cast<int>(d)) & 0xFFu) << (8 * i);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(q1 + blk * 128 + lane * 4) = h;
+    if constexpr (NS >= 2) *reinterpret_cast<uint32_t*>(q2 + blk * 128 + lane * 4) = l;
+    if ((lane & 15) == 0) {
+        sc_out[blk * 2 + (lane >> 4)] = (NS >= 2) ? (am / (127.0f * 254.0f)) : (am / 127.0f);
     }
 }

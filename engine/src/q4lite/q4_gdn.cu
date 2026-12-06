@@ -141,7 +141,10 @@ size_t gdn_state_bytes_for(const GdnShape& s, bool bf16) {
     return (size_t) s.hv * s.S * s.S * (bf16 ? sizeof(uint16_t) : sizeof(float));
 }
 size_t gdn_state_bytes(const GdnShape& s) {
-    return gdn_state_bytes_for(s, gdn_bf16_enabled());
+    return (size_t) s.hv * s.S * s.S * sizeof(float);
+}
+size_t gdn_state_bytes_bf16(const GdnShape& s) {
+    return (size_t) s.hv * s.S * s.S * sizeof(uint16_t);
 }
 size_t gdn_hist_bytes(const GdnShape& s) { return (size_t) s.conv_dim() * (s.conv_k - 1) * sizeof(float); }
 
@@ -299,6 +302,50 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
     }
     return launch_ok(err, "gdn_run(tail)");
+}
+
+bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv,
+                         const float* z, const float* a, const float* b, int N, const uint16_t*& y16_out,
+                         cudaStream_t stream, std::string& err) {
+    y16_out = nullptr;
+#if defined(STRATA_USE_HIP)
+    static const bool h16_on = halo_q4_sub("GDN_H16", true);
+    static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
+    if (!h16_on || !tc_scan || !halo_q4_fast() || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
+    if (s.hk != 16 || s.hv != 32 || s.S != 128 || s.conv_k != 4) return false;
+    if (!shape_ok(s, err)) return false;
+    float* state_f32 = st.S;
+    const size_t n_state = (size_t) s.hv * s.S * s.S;
+    if (st.S_bf16) {
+        if (!sc.S_tmp) return false;
+        halo_gdn::k_halo_gdn_bf16_to_f32<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(st.S_bf16, sc.S_tmp, n_state);
+        state_f32 = sc.S_tmp;
+    }
+    constexpr int kHK = 16, kHV = 32, kC = 8192;
+    const int qk_heads = 2 * kHK;
+    gates(s, w, a, b, sc.gate, sc.beta, N, stream);
+    _Float16* h16 = reinterpret_cast<_Float16*>(sc.h);
+    halo_gdn::k_halo_gdn_conv_l2_h16<<<dim3(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(kC / S)), S, 0, stream>>>(
+        st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
+    conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
+    unsigned char* base = reinterpret_cast<unsigned char*>(sc.oc);
+    _Float16* tp = reinterpret_cast<_Float16*>(base);
+    uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(N) * (kHV * S) * 2);
+    const int64_t nch = N / halo_gdn::kGwCk;
+    halo_gdn::k_halo_gdn_wmma_prep_h16<kHK, kHV, kC><<<dim3(kHK, static_cast<unsigned>(nch)), 32 * (kHV / kHK), 0, stream>>>(
+        h16, sc.gate, sc.beta, tp, N);
+    halo_gdn::k_halo_gdn_wmma_scan_h16<kHK, kHV, kC><<<kHV, halo_gdn::kGwNw * 32, 0, stream>>>(
+        state_f32, h16, sc.gate, sc.beta, z, w.norm, reinterpret_cast<const unsigned*>(tp), kEps, y16, N, static_cast<int64_t>(kHV * S));
+    if (st.S_bf16) {
+        halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
+    }
+    if (!launch_ok(err, "gdn_run_prefill_y16")) return false;
+    y16_out = y16;
+    return true;
+#else
+    (void) s; (void) w; (void) st; (void) sc; (void) qkv; (void) z; (void) a; (void) b; (void) N; (void) stream; (void) err;
+    return false;
+#endif
 }
 
 bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, const float* qkv, const float* z, const float* a,

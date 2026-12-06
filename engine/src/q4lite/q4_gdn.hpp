@@ -33,10 +33,10 @@ struct GdnShape {
 inline constexpr int kGdnVerifyMax = 16;   // tokens of a verify window (kernels/window_limits.hpp: kWindowMaxT on CUDA)
 
 // bytes of the carried state of one layer
-size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * (2 if BF16 else 4)
-size_t gdn_state_bytes_for(const GdnShape& s, bool bf16);
-size_t gdn_hist_bytes(const GdnShape& s);    // conv history: conv_dim * (conv_k - 1) * 4
-bool gdn_bf16_enabled();                     // STRATA_HALO_Q4 (fast form only): 30 MiB/slot BF16 recurrent state
+size_t gdn_state_bytes(const GdnShape& s);       // FP32 recurrent S: hv * S * S * 4
+size_t gdn_state_bytes_bf16(const GdnShape& s);  // BF16 recurrent S: hv * S * S * 2 (C32/C64 fast mode)
+size_t gdn_hist_bytes(const GdnShape& s);        // conv history: conv_dim * (conv_k - 1) * 4
+bool gdn_bf16_enabled();                         // STRATA_HALO_Q4 (fast form only): 30 MiB/slot BF16 recurrent state for S >= 2
 
 struct GdnWeights {                          // device pointers, all fp32
     const float* conv = nullptr;             // [conv_dim][conv_k]   (HF conv1d.weight [conv_dim, 1, k])
@@ -89,6 +89,9 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
 // STRATA_HALO_Q4: single-stream batched 1-token decode across B active slots (supports both FP32 exact and BF16 fast states)
 bool gdn_run_batch(const GdnShape& s, const GdnWeights& w, const GdnState* const* sts, int B, GdnScratch& sc, const float* qkv, const float* z, const float* a,
                    const float* b, float* y, cudaStream_t stream, std::string& err);
+// STRATA_HALO_Q4 (fast form): zero-spill FP16-h WMMA prefill returning y16_out (inside sc.oc) directly for dense_gemm_fwht_h16
+bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv, const float* z, const float* a,
+                         const float* b, int N, const uint16_t*& y16_out, cudaStream_t stream, std::string& err);
 
 // speculative window (2 <= N <= kGdnVerifyMax; N = 1 allowed): outputs only, the state and the history are NOT written; the inputs are kept in vb.
 bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, const float* qkv, const float* z, const float* a,

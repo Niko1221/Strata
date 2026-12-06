@@ -91,7 +91,7 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     const int K = dn ? I : D;
     const size_t n_rows = dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k);
 #if defined(STRATA_USE_HIP)
-    static const int halo_ns = halo_q4_sub_int("PF_I8_NS", 0);
+    static const int halo_ns = halo_q4_sub_int("PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
     if ((halo_ns == 1 || halo_ns == 2) && halo_q4_fast()) ns = halo_ns;
     // STRATA_HALO_Q4 (fast form): hybrid bucketed MoE for sparse TN=16 batches (C64 decode & C32/C64 MTP windows):
     //   cnt in 1..7  -> k_halo_bucketed_moe_vdot4 (Wave32 v_dot4, 0 WMMA padding waste, 1 launch for all codes)
