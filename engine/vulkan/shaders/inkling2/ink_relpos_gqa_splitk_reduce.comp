@@ -1,0 +1,31 @@
+// ink_relpos_gqa_splitk_reduce.comp - grid (M, 24, 1), 128 threads
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer PartO { float po[]; };
+layout(set=0, binding=1) readonly buffer PartML { float pm[]; };
+layout(set=0, binding=2) readonly buffer Sinks { float sk[]; };
+layout(set=0, binding=3) readonly buffer Gate { float gt[]; };
+layout(set=0, binding=4) writeonly buffer OutB { float outb[]; };
+#define S_PARTS 8
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const int m = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y);
+    const uint base = (uint(uint(m)) * INK_NH + uint(uint(h))) * S_PARTS;
+    const float sink = sk[uint(uint(m)) * INK_NH + uint(uint(h))];
+    float gm = sink;
+    for (int sp = 0; sp < S_PARTS; ++sp) gm = max(gm, pm[(base + uint(sp)) * 2 + 0]);
+    float gl = exp(sink - gm);
+    float acc = 0.0;
+    for (int sp = 0; sp < S_PARTS; ++sp) {
+        const float pmm = pm[(base + uint(sp)) * 2 + 0];
+        const float pll = pm[(base + uint(sp)) * 2 + 1];
+        if (pll > 0.0 && pmm > -1e29) {
+            const float w = exp(pmm - gm);
+            gl += pll * w;
+            acc = fma(po[(base + uint(sp)) * INK_HD + tid], w, acc);
+        }
+    }
+    const uint out_off = (uint(uint(m)) * INK_NH + uint(uint(h))) * INK_HD + tid;
+    const float g = gt[out_off];
+    outb[out_off] = (acc / gl) * (1.0 / (1.0 + exp(-g)));
+}

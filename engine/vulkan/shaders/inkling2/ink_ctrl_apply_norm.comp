@@ -1,0 +1,41 @@
+// ink_ctrl_apply_norm.comp - grid (M,1,1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer CurB { float cur[]; };
+layout(set=0, binding=1) readonly buffer MsgB { float msg[]; };
+layout(set=0, binding=2) readonly buffer GateB { float gate[]; };
+layout(set=0, binding=3) readonly buffer WGain { float wg[]; };
+layout(set=0, binding=4) readonly buffer WForget { float wf[]; };
+layout(set=0, binding=5) readonly buffer NormW { float nw[]; };
+layout(set=0, binding=6) buffer OutB { float outb[]; };
+layout(push_constant) uniform PC { int do_norm; } pc;
+
+shared float g_sh[64];
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < 64) g_sh[tid] = gate[uint(m) * 64 + tid];
+    barrier();
+    const uint off = uint(m) * INK_D;
+    float ss = 0.0;
+    for (uint d = tid; d < INK_D; d += 256) {
+        float sg = 0.0, sf = 0.0;
+        const uint wb = uint(d) * 64;
+        for (int r = 0; r < 16; ++r) {
+            const vec4 gv = vec4(g_sh[4*r], g_sh[4*r+1], g_sh[4*r+2], g_sh[4*r+3]);
+            const vec4 wgv = vec4(wg[wb+4*r], wg[wb+4*r+1], wg[wb+4*r+2], wg[wb+4*r+3]);
+            const vec4 wfv = vec4(wf[wb+4*r], wf[wb+4*r+1], wf[wb+4*r+2], wf[wb+4*r+3]);
+            sg += dot(wgv, gv);
+            sf += dot(wfv, gv);
+        }
+        const float g_act = tanh(clamp(sg, -15.0, 15.0));
+        const float f_act = tanh(clamp(sf, -15.0, 15.0));
+        const float v = (1.0 - f_act) * cur[off + d] + g_act * msg[off + d];
+        outb[off + d] = v;
+        ss += v * v;
+    }
+    if (pc.do_norm != 0) {
+        const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+        for (uint d = tid; d < INK_D; d += 256) outb[off + d] = outb[off + d] * inv * nw[d];
+    }
+}

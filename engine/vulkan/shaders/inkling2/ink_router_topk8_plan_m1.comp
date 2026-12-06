@@ -1,0 +1,47 @@
+// ink_router_topk8_plan_m1.comp - fused M==1 router top-8 + moe plan. 128 threads.
+layout(local_size_x = 128) in;
+layout(set=0, binding=0) readonly buffer RL { float rl[]; };
+layout(set=0, binding=1) readonly buffer RBs { float rb[]; };
+layout(set=0, binding=2) writeonly buffer TopIdx { int ti[]; };
+layout(set=0, binding=3) writeonly buffer TopW { float tw[]; };
+layout(set=0, binding=4) writeonly buffer UExp { int ue[]; };
+layout(set=0, binding=5) writeonly buffer UOff { int uo[]; };
+layout(set=0, binding=6) writeonly buffer UCnt { int uc[]; };
+layout(set=0, binding=7) writeonly buffer PairL { int pl[]; };
+layout(set=0, binding=8) writeonly buffer Meta { uint mt[]; };
+layout(push_constant) uniform PC { float route_scale; } pc;
+
+shared float sh_prob[128];
+shared float sh_score[128];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const float p = 1.0 / (1.0 + exp(-rl[tid]));
+    const float sc = p + rb[tid];
+    sh_prob[tid] = (isinf(p) || isnan(p)) ? 0.0 : p;
+    sh_score[tid] = (isinf(sc) || isnan(sc)) ? -1e29 : sc;
+    barrier();
+    if (tid == 0) {
+        int sel[8]; float pw[8]; float sum = 0.0;
+        for (int k = 0; k < 8; ++k) {
+            int bi = -1; float bs = -1e30;
+            for (int e = 0; e < 128; ++e) if (sh_score[e] > bs) { bs = sh_score[e]; bi = e; }
+            if (bi < 0) bi = k;
+            sel[k] = bi; pw[k] = sh_prob[bi]; sum += pw[k]; sh_score[bi] = -1e30;
+        }
+        const float inv = pc.route_scale / (sum + 1e-20);
+        for (int k = 0; k < 8; ++k) {
+            ti[k] = sel[k];
+            tw[k] = pw[k] * inv;
+            ue[k] = sel[k];
+            uo[k] = k;
+            uc[k] = 1;
+            pl[k] = k;
+        }
+        mt[0] = 8u; mt[1] = 8u;
+        mt[2] = 144u; mt[3] = 8u; mt[4] = 1u;
+        mt[5] = 72u;  mt[6] = 8u; mt[7] = 1u;
+        mt[8] = 36u;  mt[9] = 8u; mt[10] = 1u;
+        mt[11] = 36u; mt[12] = 8u; mt[13] = 1u;
+    }
+}

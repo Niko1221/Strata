@@ -1,0 +1,11 @@
+// ink_softcap_f32.comp - grid ceil(total/256), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) buffer Logits { float lg[]; };
+layout(push_constant) uniform PC { int total; float cap; } pc;
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (int(gid) < pc.total) {
+        const float inv = 1.0 / pc.cap;
+        lg[gid] = pc.cap * tanh(clamp(lg[gid] * inv, -15.0, 15.0));
+    }
+}

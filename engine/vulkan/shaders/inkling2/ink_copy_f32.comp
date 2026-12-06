@@ -1,0 +1,9 @@
+// ink_copy_f32.comp - grid ceil(N/256), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer SB { float s[]; };
+layout(set=0, binding=1) writeonly buffer DB { float d[]; };
+layout(push_constant) uniform PC { int N; } pc;
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (int(gid) < pc.N) d[gid] = s[gid];
+}

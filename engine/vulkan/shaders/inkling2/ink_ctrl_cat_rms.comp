@@ -1,0 +1,24 @@
+// ink_ctrl_cat_rms.comp - grid (M,1,1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer CurB { float cur[]; };
+layout(set=0, binding=1) readonly buffer MsgB { float msg[]; };
+layout(set=0, binding=2) writeonly buffer CatB { float cat[]; };
+
+void main() {
+    const uint m = gl_WorkGroupID.x;
+    const uint tid = gl_LocalInvocationIndex;
+    const uint off = uint(m) * INK_D;
+    float ssc = 0.0, ssm = 0.0;
+    for (uint d = tid; d < INK_D; d += 256) {
+        const float cv = cur[off + d], mv = msg[off + d];
+        ssc += cv * cv;
+        ssm += mv * mv;
+    }
+    const float invc = inversesqrt(ops_tg_sum(ssc, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    const float invm = inversesqrt(ops_tg_sum(ssm, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    const uint dst = uint(m) * (2u * INK_D);
+    for (uint d = tid; d < INK_D; d += 256) {
+        cat[dst + d] = cur[off + d] * invc;
+        cat[dst + INK_D + d] = msg[off + d] * invm;
+    }
+}

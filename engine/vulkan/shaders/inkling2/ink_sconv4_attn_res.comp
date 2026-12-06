@@ -1,0 +1,48 @@
+// ink_sconv4_attn_res.comp - grid (n_active_slots, ceil(INK_D/256), 1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XIn { float x[]; };
+layout(set=0, binding=1) readonly buffer StaticW { float sw[]; };
+layout(set=0, binding=2) buffer HistPool { float hist[]; };
+layout(set=0, binding=3) readonly buffer ActiveSlots { int asl[]; };
+layout(set=0, binding=4) readonly buffer SlotOff { int soff[]; };
+layout(set=0, binding=5) readonly buffer SlotCnt { int scnt[]; };
+layout(set=0, binding=6) readonly buffer SlotIdx { int sidx[]; };
+layout(set=0, binding=7) buffer CurB { float cur[]; };
+layout(set=0, binding=8) writeonly buffer BlockDst { float bd[]; };
+layout(set=0, binding=9) writeonly buffer RingOut { float ring[]; };
+layout(push_constant) uniform PC { int save_block; int save_ring; } pc;
+
+void main() {
+    const int c = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationIndex);
+    if (c >= INK_D) return;
+    const int si = int(gl_WorkGroupID.x);
+    const int slot = asl[si], off = soff[si], cnt = scnt[si];
+    const uint hb = uint(uint(slot)) * 3 * INK_D;
+    float h0 = hist[hb + uint(0 * INK_D + c)];
+    float h1 = hist[hb + uint(1 * INK_D + c)];
+    float h2 = hist[hb + uint(2 * INK_D + c)];
+    const vec4 swv = vec4(sw[uint(c)*4], sw[uint(c)*4+1], sw[uint(c)*4+2], sw[uint(c)*4+3]);
+    const float scale = 0.4472135954999579;
+    for (int k = 0; k < cnt; ++k) {
+        const int m = sidx[off + k];
+        const uint idx = uint(uint(m)) * INK_D + uint(c);
+        const float curv = x[idx];
+        const float y = (curv + h0 * swv.x + h1 * swv.y + h2 * swv.z + curv * swv.w) * scale;
+        if (pc.save_block != 0) {
+            bd[idx] = cur[idx];
+            cur[idx] = y;
+        } else {
+            cur[idx] += y;
+        }
+        h0 = h1; h1 = h2; h2 = curv;
+        if (pc.save_ring != 0 && si == 0 && k < 8) {
+            const uint rb = uint(k) * 3 * INK_D;
+            ring[rb + uint(0 * INK_D + c)] = h0;
+            ring[rb + uint(1 * INK_D + c)] = h1;
+            ring[rb + uint(2 * INK_D + c)] = h2;
+        }
+    }
+    hist[hb + uint(0 * INK_D + c)] = h0;
+    hist[hb + uint(1 * INK_D + c)] = h1;
+    hist[hb + uint(2 * INK_D + c)] = h2;
+}

@@ -1,0 +1,10 @@
+// ink_add.comp - grid ceil(N/256), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer AB { float a[]; };
+layout(set=0, binding=1) readonly buffer BB { float b[]; };
+layout(set=0, binding=2) writeonly buffer OB { float o[]; };
+layout(push_constant) uniform PC { int N; } pc;
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (int(gid) < pc.N) o[gid] = a[gid] + b[gid];
+}
