@@ -139,6 +139,8 @@ What runs on a Thor (one 122 GiB machine, no GPU sizing questions - it all lives
 | model | how to run it | measured here |
 | --- | --- | --- |
 | Qwen3.8-Flash-Next (the ARM64-feed packs; `Q2_0` and the Gyro packs need x86 CPU kernels and are not offered to ARM64) | `strata launch --model iq3_s --context 32k` | IQ3_S yes; NVFP4 yes but slower - keep IQ3_S |
+| Qwen4-35B-A3B (`.strata`, `q4_lite` shape engine) | `strata launch --family qwen4-35b-a3b --model compact\|balanced\|ultra --context 32k\|128k\|256k --parallel 4` | Compact / Balanced / Ultra + 128K & 256K yes |
+| Hy4-Flash SQ-64 (`.strata`, `hy4` shape engine) | `strata-hy4 --native Hy4-Flash-SQ-64.strata --max-context 32768\|131072 --draft dfly2` | SQ-64 yes (17.2 serial / 16.5 four-up) |
 | Qwen3.6-35B-A3B (Unsloth UD packs) | `strata launch --family qwen36 --model ud-q4_k_xl --mtp 3` | UD-Q4_K_XL yes (Q6_K_XL / Q8_0: same path) |
 | DeepSeek-V4.1-Flash-1017 (ISTA-DAS sets) | `strata launch --family deepseek41 --model ista-das-coder` | Coder set yes (191 GB) |
 | picture input | the fat package carries `strata-vision`; these Thor runs used `--vision off` | not measured on Thor yet |
@@ -199,11 +201,15 @@ Thor (122 GiB unified, driver 580.00, CUDA 13.0.48, engine built on the machine;
 
 | Pack | Decode tok/s (short / 4K / 16K) | Prompt tok/s (4K / 16K) | Four at once | Sanity |
 | --- | ---: | ---: | ---: | :-: |
+| Qwen4-35B-A3B Compact (`.strata`, `q4_lite` 0.1.75.0, 32K/4 slots) | 43.3 / 41.5 / 42.3 | 903 / 853 | 43.0 tok/s (`serving-smoke`) | 9/12 |
+| Qwen4-35B-A3B Balanced (`.strata`, `q4_lite` 0.1.75.0, 32K/4 slots) | 44.0 / 44.3 / 40.1 | 890 / 850 | — | 10/12 |
+| Qwen4-35B-A3B Ultra (`.strata`, `q4_lite` 0.1.75.0, 32K/4 slots) | 47.2 / 41.3 / 42.4 | 879 / 840 | — | 10/12 |
+| Qwen4-35B-A3B Compact at 128K / 256K (4 slots, arena 6.7 / 12.8 GiB) | 43.8 / 42.0 / 42.9 | 922 / 873 | 43.7 / 43.6 (`serving-smoke`) | 9/12 |
 | Qwen3.6-35B-A3B UD-Q4_K_XL (0.2.27-integrated engine, 2026-12-05) | 49.7 / 38.2 / 20.8 | 1508 / 1354 | not swept | 11/12 |
 | Qwen3.6-35B-A3B UD-Q4_K_XL (engine 0.1.56, 2026-11-05) | 50.7 / 37.4 / 20.2 | 1375 / 1221 | ~100.5 tok/s total | 12/12 |
 | Qwen3.8-Flash-Next IQ3_S | 38.3 / 34.0 / 35.6 | 769 / 1000 | 51-54 tok/s total | 12/12 |
 | Qwen3.8-Flash-Next NVFP4 | 27.1 / 28.9 / 27.5 (64K cells, T=0) | ~704-767 | - | - |
-| Hy4-Flash SQ-64 (`.strata`, 62 GB, own shape engine) | 9.0 serial, 8.6 four-up (context 32768, `--draft dfly2`) | TTFT 2.3 s serial | 22 s TTFT four-up | served |
+| Hy4-Flash SQ-64 (`.strata`, 62 GB, `hy4` shape engine, warm cache) | 17.2 serial (context 32K/128K, `--draft dfly2`) | TTFT 0.62 s serial | 16.5 tok/s four-up | served |
 | DeepSeek-V4.1-Flash-1017, Coder set³ | 8.8-17.2 (8K and 64K context cells: 512→4096→16K→32K prompts, T=0, locked clocks) | 87.6-356.4 | not swept | smoke⁴ |
 
 ³ served on its own `strata-dsv41` engine package (same fat archs); experts split across the one 122 GiB pool. ⁴ the twelve-check protocol is qwen-specific; arithmetic and long completions were checked by hand.
