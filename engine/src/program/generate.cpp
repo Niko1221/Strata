@@ -4507,6 +4507,9 @@ int main(int argc, char** argv) {
         bool expdec = false;
         bool mmq_tier_sort = false;
         bool pf_batch = false;
+        bool gu_nt512 = false;
+        bool hc_req8 = false;
+        bool gr_fused = false;
     } rdna23_user_env;
     {
         auto has = [](const char* k) { return std::getenv(k) != nullptr; };
@@ -4527,6 +4530,9 @@ int main(int argc, char** argv) {
         rdna23_user_env.expdec = has("STRATA_EXPDEC");
         rdna23_user_env.mmq_tier_sort = has("STRATA_MMQ_TIER_SORT");
         rdna23_user_env.pf_batch = has("STRATA_PF_BATCH");
+        rdna23_user_env.gu_nt512 = has("STRATA_GU_NT512");
+        rdna23_user_env.hc_req8 = has("STRATA_HC_REQ8");
+        rdna23_user_env.gr_fused = has("STRATA_GR_FUSED");
     }
     (void) rdna23_user_env;
 #if defined(STRATA_USE_HIP)
@@ -5051,6 +5057,7 @@ int main(int argc, char** argv) {
             set_rdna23_env("STRATA_ONE_TOKEN_COMMIT", "1", rdna23_user_env.one_token_commit);
             set_rdna23_env("STRATA_QFUSE_HC", "1", rdna23_user_env.qfuse_hc);
             set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
+            set_rdna23_env("STRATA_GU_NT512", "1", rdna23_user_env.gu_nt512);
             set_default_env("STRATA_I8_DEFER", "1");
             set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
 #if !defined(_WIN32)
@@ -5090,12 +5097,15 @@ int main(int argc, char** argv) {
                     set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
                     set_rdna23_env("STRATA_RDNA2_SGEMM", "1", rdna23_user_env.rdna2_sgemm);
                     set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
+                    set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
                 }
             } else if (card == strata::core::Rdna23Card::Rx7900Xt) {
                 set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
                 set_rdna23_env("STRATA_PF_BATCH", "256", rdna23_user_env.pf_batch);
                 if (!strata::core::rdna23_exact()) {
                     set_rdna23_env("STRATA_PF_HCDOWN", "1", rdna23_user_env.pf_hcdown);
+                    set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
+                    set_rdna23_env("STRATA_GR_FUSED", "1", rdna23_user_env.gr_fused);
                 }
             }
         }

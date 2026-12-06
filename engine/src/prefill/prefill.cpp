@@ -3958,7 +3958,7 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
         int dev = 0;
         cudaDeviceProp prop;
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            if (strata::core::rdna23_active_for(dev) &&
+            if (strata::core::rdna23_device_card(dev) == strata::core::Rdna23Card::Rx6700Xt &&
                 !(std::getenv("STRATA_RDNA23_NO_PF_SHARE") != nullptr && std::getenv("STRATA_RDNA23_NO_PF_SHARE")[0] == '1')) {
                 g_share_default = true;
                 g_share_limit_arch = 8193;
@@ -6295,9 +6295,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const double c = m.pend_cpu_ms / (double) m.pend_n_cpu, g = g_ms / (double) m.pend_n_gpu;
                                 m.cpu_c_ms = m.cpu_c_ms > 0 ? m.cpu_c_ms + a * (c - m.cpu_c_ms) : c;
                                 m.cpu_g_ms = m.cpu_g_ms > 0 ? m.cpu_g_ms + a * (g - m.cpu_g_ms) : g;
-                                const double lo_s = strata::core::rdna23_active() ? 0.10 : 0.05;
-                                const double hi_s = strata::core::rdna23_active() ? 0.85 : 0.9;
-                                m.cpu_share_now = std::clamp(m.cpu_g_ms / (m.cpu_c_ms + m.cpu_g_ms), lo_s, hi_s);
+                                if (strata::core::rdna23_active() && m.pend_cpu_ms > 0.05 && g_ms > 0.05f) {
+                                    const double cur = m.cpu_share_now > 0.0 ? m.cpu_share_now : 0.50;
+                                    const double target = std::clamp(cur * std::sqrt((0.95 * (double) g_ms) / m.pend_cpu_ms), 0.10, 0.78);
+                                    m.cpu_share_now = cur + 0.50 * (target - cur);
+                                } else {
+                                    m.cpu_share_now = std::clamp(m.cpu_g_ms / (m.cpu_c_ms + m.cpu_g_ms), 0.05, 0.9);
+                                }
                                 stats_.cpu_share_balanced = m.cpu_share_now;
                                 ++stats_.cpu_share_readings;
                             }
