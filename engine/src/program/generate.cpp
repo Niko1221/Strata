@@ -11984,7 +11984,7 @@ int main(int argc, char** argv) {
             // moves into that one's slot (a device copy), and the coldest is given up instead - the cache then holds what
             // a smaller cache would.  Heat: the adaptive tier's routing counts, then the profile's rank.
             std::vector<int32_t> rank;
-            std::vector<std::pair<float, int32_t>> cold;   // the loan region's residents, hottest first
+            std::vector<strata::core::KvColdCandidate> cold;   // the loan region's residents, hottest first
             auto heat = [&](int32_t i) -> float {
                 const float u = drive.d.usage.empty() ? 0.0f : drive.d.usage[(size_t) i];
                 return u * 1048576.0f - (float) rank[(size_t) i];
@@ -12005,25 +12005,35 @@ int main(int argc, char** argv) {
                     rank.assign(host_res.size(), (int32_t) profile.size());
                     for (size_t r = 0; r < profile.size(); ++r)
                         rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
-                    for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
-                    std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                    for (size_t i = 0; i < host_res.size(); ++i) {
+                        const int32_t s = host_res[i];
+                        if (s >= kvg.top && s < xcache.slots()) {
+                            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+                            cold.push_back({heat((int32_t) i), (int32_t) i, s, room});
+                        }
+                    }
+                    std::sort(cold.begin(), cold.end(),
+                              [](const strata::core::KvColdCandidate& a, const strata::core::KvColdCandidate& b) {
+                                  return a.heat > b.heat;
+                              });
                 }
                 --kvg.lo;
                 ++gave;
                 if (const int32_t oi = owner[(size_t) kvg.lo]; oi >= 0) {
                     const int64_t layer = oi / g.n_expert;
+                    const uint64_t need_bytes = lay.blob_bytes(layer);
                     int32_t vi = -1;
-                    if (!cold.empty() && cold.back().first < heat(oi)) {
-                        vi = cold.back().second;
-                        const int32_t vs = host_res[(size_t) vi];
+                    const int64_t pick =
+                        strata::core::kv_ensure_pick_cold_victim(cold.data(), cold.size(), heat(oi), need_bytes);
+                    if (pick >= 0) {
+                        vi = cold[(size_t) pick].expert;
+                        const int32_t vs = cold[(size_t) pick].slot;
                         nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
-                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
-                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
-                                       (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                        if (cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
+                                       (size_t) need_bytes, cudaMemcpyDeviceToDevice) != cudaSuccess)
                             vi = -1;
                         else {
-                            cold.pop_back();
+                            cold.erase(cold.begin() + static_cast<std::ptrdiff_t>(pick));
                             host_res[(size_t) oi] = vs;
                             host_res[(size_t) vi] = strata::core::kNotResident;
                             ++moved;
@@ -21340,6 +21350,9 @@ int main(int argc, char** argv) {
                     // (STRATA_MTP_ROOM_MIN's room is not one: its slots are the drafter's own bytes, so a roomed
                     // request lends and is laid out exactly as any other - a relayout re-carves the room with it.)
                     if (!o.prefill_head_alias) {
+                        // While elastic K/V has unmapped VMM chunks in [kvg.lo, kvg.top), keep prompt loans at or above kvg.top.
+                        const int64_t min_first = strata::core::kv_lend_min_first(
+                            g_lend_keep, kvg.on && kvg.from_cache && p.cache == &xcache, kvg.lo, kvg.top);
                         // #2090: the loan a chunk needs is NOT monotonic in the chunk: a chunk above the scan's small_max
                         // lays out the byte-budget ring (199 slots at 5120), one at or below it 0.1.39's (384 at 4096), so
                         // a request's smaller chunk can need MORE slots than the auto chunk's region (p.first) holds.  The
@@ -21359,7 +21372,7 @@ int main(int argc, char** argv) {
                             const int64_t eq_w = loan_chunk(tokens, pf_declined_eq);
                             const int64_t eq_tail = tail_for(eq_w);
                             const int64_t eq_need = part_slots(p, eq_w, eq_tail);
-                            if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - (int64_t) g_lend_keep)) {
+                            if (strata::prefill::equal_cut::keep_equal(need_p, eq_need, (int64_t) p.cache->slots() - min_first)) {
                                 std::fprintf(stderr, "strata serve: prompt chunk %lld -> %lld tokens for this request: the old cut's "
                                              "buffers do not fit the slots that can be lent, the equal cut's do\n",
                                              (long long) want_p, (long long) eq_w);
@@ -21370,12 +21383,12 @@ int main(int argc, char** argv) {
                             }
                         }
 #endif
-                        while ((need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) && want_p > 256) {
+                        while ((need_p <= 0 || need_p + min_first > p.cache->slots()) && want_p > 256) {
                             want_p = std::max<int64_t>(256, want_p / 2 / 256 * 256);
                             tail_p = tail_for(want_p);
                             need_p = part_slots(p, want_p, tail_p);
                         }
-                        if (need_p <= 0 || need_p + g_lend_keep > p.cache->slots()) {
+                        if (need_p <= 0 || need_p + min_first > p.cache->slots()) {
                             e = "prefill: no chunk of this request fits the slots that can be lent (#2090)";
                             return false;
                         }
