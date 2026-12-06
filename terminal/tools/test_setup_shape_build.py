@@ -67,6 +67,14 @@ class ShapeEngineBuild(unittest.TestCase):
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=89", cfg)
         self.assertIn(f"-DCMAKE_CUDA_COMPILER={NVCC}", cfg)
 
+    def test_q4_lite_is_built_for_the_card_in_the_pc(self):
+        """q4_lite is the Strata engine at the q4_lite geometry (the Qwen4 GGUF builds, incl. the GSQ-RCO packs): the `strata`
+        target configured with -DSTRATA_GEOMETRY=q4_lite, code for the cards in the PC like the other shapes."""
+        cfg, _ = self.build(shape_engine.Q4_LITE_SHAPE, {"arch": 89, "archs": [89]}, cards=[card(0, 89)])
+        self.assertIn("-DSTRATA_GEOMETRY=q4_lite", cfg)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=89", cfg)
+        self.assertIn(f"-DCMAKE_CUDA_COMPILER={NVCC}", cfg)
+
     def test_every_usable_card_in_the_pc_gets_code(self):
         cfg, _ = self.build(shape_engine.INKLING_SHAPE, {"arch": 86, "archs": [86]}, cards=[card(0, 86), card(1, 120, 32.0)])
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=86;120", cfg)

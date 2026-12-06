@@ -131,6 +131,9 @@ HY4_SHAPE = "hy4"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
+#: The Qwen4-35B-A3B shape: the Strata engine compiled for the q4_lite geometry (component strata-q4-lite).  Not a CUSTOM_SHAPE
+#: (it IS the Qwen engine, at another geometry, so it has no program of its own), but `--build` compiles it locally like the others.
+Q4_LITE_SHAPE = "q4_lite"
 CUSTOM_SHAPES = frozenset({HY4_SHAPE, INKLING_SHAPE, LING32_SHAPE})
 
 
