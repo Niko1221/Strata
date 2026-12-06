@@ -1572,7 +1572,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1284,
+     "line": 1493,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -1605,7 +1605,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1304,
+     "line": 1513,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5217,13 +5217,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1417,
+     "line": 1626,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1417,
+     "line": 1916,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7670,20 +7670,20 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 3384,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 3429,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/kernels/pdl_parity.cpp",
      "line": 252,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3090,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 3090,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10792,7 +10792,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1549,
+     "line": 1843,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11025,13 +11025,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1416,
+     "line": 1625,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1416,
+     "line": 1912,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11640,13 +11640,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1415,
+     "line": 1624,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1415,
+     "line": 1743,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -11984,6 +11984,24 @@
    "note": "[auto] not documented for users; code default not readable from the call",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_GDN_W64_PIPE",
+   "category": "performance",
+   "status": "default",
+   "backend": "cuda-hip",
+   "summary": "0-ULP bit-exact double-buffered cp.async.cg pipelined GDN recurrence + 128-thread PDL output norm for wide T=16..64 (1=512 CTAs, 2=256 CTAs, 4=128 CTAs, 8=also T>=2, 0=off; default 1 on desktop sm_120)",
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/verify_kernels.cu",
+     "line": 1783,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "docs": [
+    "docs/SETTINGS.md"
+   ]
   },
   {
    "name": "STRATA_GDN_XE",
@@ -34984,7 +35002,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2973,
+     "line": 3267,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44382,7 +44400,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1260,
+     "line": 1469,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -65013,7 +65031,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1437,
+     "line": 1646,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
