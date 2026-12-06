@@ -777,6 +777,7 @@ struct Options {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
+    std::string logit_bias_file;    // optional default logit bias table (.f32 or id:value text, e.g. an output-language guard; also STRATA_LOGIT_BIAS_FILE)
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
@@ -1317,6 +1318,7 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                 "  --logit-bias-file PATH  default GPU logit bias table (.f32[n_vocab] or id:value text; also STRATA_LOGIT_BIAS_FILE)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -4053,6 +4055,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+    else if (a == "--logit-bias-file") o.logit_bias_file = next("--logit-bias-file");
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -19560,6 +19563,16 @@ int main(int argc, char** argv) {
                 std::printf("ERR logit_bias: %s\n", bias_error.c_str());
                 continue;
             }
+            // the engine-default table (e.g. an output-language guard) merges with every per-request bias; -inf dominates
+            std::vector<float> default_logit_bias;
+            if (!o.logit_bias_file.empty() || std::getenv("STRATA_LOGIT_BIAS_FILE")) {
+                const std::string path = o.logit_bias_file.empty() ? std::getenv("STRATA_LOGIT_BIAS_FILE") : o.logit_bias_file;
+                if (!strata::core::load_logit_bias_file(path, (int) n_vocab, default_logit_bias, bias_error)) {
+                    std::printf("ERR logit_bias file: %s\n", bias_error.c_str());
+                    continue;
+                }
+            }
+            const std::vector<float> req_bias_eff = strata::core::merge_logit_bias(default_logit_bias, req_bias);
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             auto request_sampling = [&]() {
                 strata::kernels::SamplerParams s;
@@ -20056,7 +20069,7 @@ int main(int argc, char** argv) {
                     }
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
+                    if (!ver.set_slot_logit_bias(b, req_bias_eff, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -22137,7 +22150,7 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
-            if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
+            if (!ver.set_logit_bias(req_bias_eff, err) || (pipe && !ver_b.set_logit_bias(req_bias_eff, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -24323,7 +24336,7 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
+                    if (!ver.set_slot_logit_bias(admit_slot, req_bias_eff, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
