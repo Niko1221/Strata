@@ -1,0 +1,134 @@
+[
+ {
+  "first_token_s": 0.911,
+  "tokens": 368,
+  "tok_s_after_first": 69.01,
+  "total_s": 6.23,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 74,
+   "prompt_ms": 892.5,
+   "prompt_per_token_ms": 12.061,
+   "prompt_per_second": 82.9,
+   "predicted_n": 368,
+   "predicted_ms": 5334.2,
+   "predicted_per_token_ms": 14.495,
+   "predicted_per_second": 69.0,
+   "draft_n": 20,
+   "draft_n_accepted": 9
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(\n    filepath: str,\n    date_format: str = \"%Y-%m-%d\",\n) -> Dict[Tuple[str, str], float]:\n    \"\"\"Parse a CSV of orders (id, customer, amount, date) and return\n    total amount per (customer, month) as a dict keyed by\n    (customer, 'YYYY-MM').\"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(filepath, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None:\n            raise ValueError(\"CSV is empty or has no header row\")\n        missing = required - set(reader.fieldnames)\n        if missing:\n            raise ValueError(f\"Missing required columns: {sorted(missing)}\")\n\n        for line_no, row in enumerate(reader, start=2):\n            try:\n                customer = (row[\"customer\"] or \"\").strip()\n                if not customer:\n                    raise ValueError(\"empty customer\")\n\n                amount = float(row[\"amount\"])\n                if amount < 0:\n                    raise ValueError(\"negative amount\")\n\n                month = datetime.strptime(row[\"date\"].strip(), date_format).strftime(\"%Y-%m\")\n            except (KeyError, ValueError, TypeError) as exc:\n                print(f\"Skipping row {line_no} ({row}): {exc}\")\n                continue\n\n            totals[(customer, month)] += amount\n\n    return dict(totals)\n```",
+  "kind": "code",
+  "run": 1
+ },
+ {
+  "first_token_s": 0.052,
+  "tokens": 317,
+  "tok_s_after_first": 69.7,
+  "total_s": 4.59,
+  "server_timings": {
+   "cache_n": 69,
+   "prompt_n": 5,
+   "prompt_ms": 34.6,
+   "prompt_per_token_ms": 6.92,
+   "prompt_per_second": 144.5,
+   "predicted_n": 317,
+   "predicted_ms": 4549.5,
+   "predicted_per_token_ms": 14.352,
+   "predicted_per_second": 69.7,
+   "draft_n": 23,
+   "draft_n_accepted": 15
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(csv_path: str) -> Dict[Tuple[str, str], float]:\n    \"\"\"\n    Parse a CSV file of orders (columns: id, customer, amount, date)\n    and return the total amount per customer per month.\n\n    Keys are (customer, 'YYYY-MM') tuples. Rows with missing fields,\n    non-numeric amounts, or invalid dates are skipped.\n    \"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(csv_path, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(f\"CSV must contain columns: {required}\")\n\n        for row in reader:\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                date = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\")\n            except (KeyError, AttributeError, ValueError, TypeError):\n                continue  # skip malformed rows\n\n            if not customer or amount < 0:\n                continue\n\n            totals[(customer, date.strftime(\"%Y-%m\"))] += amount\n\n    return dict(totals)\n```",
+  "kind": "code",
+  "run": 2
+ },
+ {
+  "first_token_s": 0.054,
+  "tokens": 323,
+  "tok_s_after_first": 69.69,
+  "total_s": 4.67,
+  "server_timings": {
+   "cache_n": 69,
+   "prompt_n": 5,
+   "prompt_ms": 35.0,
+   "prompt_per_token_ms": 7.0,
+   "prompt_per_second": 142.9,
+   "predicted_n": 323,
+   "predicted_ms": 4636.3,
+   "predicted_per_token_ms": 14.354,
+   "predicted_per_second": 69.7,
+   "draft_n": 19,
+   "draft_n_accepted": 12
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(csv_path: str) -> Dict[Tuple[str, str], float]:\n    \"\"\"Parse a CSV of orders (id, customer, amount, date) and return\n    total amount per (customer, YYYY-MM) pair.\"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(csv_path, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(f\"CSV must contain columns: {required}\")\n\n        for line_num, row in enumerate(reader, start=2):\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                date = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\")\n            except (KeyError, ValueError, AttributeError) as exc:\n                print(f\"Skipping row {line_num}: {exc}\")\n                continue\n\n            if not customer or amount < 0:\n                print(f\"Skipping row {line_num}: invalid customer or negative amount\")\n                continue\n\n            month_key = date.strftime(\"%Y-%m\")\n            totals[(customer, month_key)] += amount\n\n    return dict(totals)\n```",
+  "kind": "code",
+  "run": 3
+ },
+ {
+  "first_token_s": 0.682,
+  "tokens": 463,
+  "tok_s_after_first": 67.17,
+  "total_s": 7.56,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 57,
+   "prompt_ms": 661.9,
+   "prompt_per_token_ms": 11.612,
+   "prompt_per_second": 86.1,
+   "predicted_n": 463,
+   "predicted_ms": 6894.7,
+   "predicted_per_token_ms": 14.891,
+   "predicted_per_second": 67.2,
+   "draft_n": 7,
+   "draft_n_accepted": 0
+  },
+  "text": "## How Mixture-of-Experts Models Route Tokens\n\nImagine you have a large neural network, but instead of every layer processing every token through the same weights, you split a layer into several parallel sub-networks called **experts**. A **router** (or gate) then decides which experts handle each token. Here's how that works.\n\n**The router is just a small linear layer.** For each token's hidden vector **x**, the router computes a score for every expert: `scores = x · W_router`, where `W_router` is a learned weight matrix. Think of it like a lookup table that maps each token's representation to a probability distribution over experts. A softmax turns those scores into probabilities.\n\n**Top-k selection.** The model doesn't use all experts for a token. It picks the top *k* experts (often k = 1 or 2) by probability. The remaining experts are simply skipped for that token. This is what makes the model sparse — you get the capacity of many experts but only pay the compute cost of a few.\n\n**Weighting the outputs.** The selected experts each process the token independently. Their outputs are combined using the router probabilities as weights: `output = p₁ · expert₁(x) + p₂ · expert₂(x)`. So the router's confidence scores directly control how much each expert contributes.\n\n**Load balancing.** A naive router might collapse onto one or two experts, wasting the rest. Models add a **load-balancing loss** that penalizes uneven distribution — encouraging tokens to spread across experts roughly equally. Some models (like DeepSeek's) use even finer mechanisms, such as shared experts that always run alongside the routed ones.\n\n**The key insight:** the router learns *which tokens benefit from which experts* during training. A token like \"the\" might consistently route to one expert, while a mathematical symbol routes to another. The router's weights are trained jointly with the experts via backpropagation, using a straight-through estimator to handle the discrete top-k selection (since you can't backpropagate through a hard argmax).\n\nThe result is a model with, say, 60 experts per layer but only 2 active per token — giving you enormous capacity at manageable compute cost.",
+  "kind": "prose",
+  "run": 1
+ },
+ {
+  "first_token_s": 0.061,
+  "tokens": 421,
+  "tok_s_after_first": 69.44,
+  "total_s": 6.11,
+  "server_timings": {
+   "cache_n": 52,
+   "prompt_n": 5,
+   "prompt_ms": 39.5,
+   "prompt_per_token_ms": 7.9,
+   "prompt_per_second": 126.6,
+   "predicted_n": 421,
+   "predicted_ms": 6065.5,
+   "predicted_per_token_ms": 14.407,
+   "predicted_per_second": 69.4,
+   "draft_n": 7,
+   "draft_n_accepted": 2
+  },
+  "text": "## How Mixture-of-Experts Models Route Tokens\n\nImagine a standard transformer language model where every layer contains a feed-forward network (FFN) that processes each token. In a Mixture-of-Experts (MoE) architecture, you replace that single FFN with many parallel FFNs — the \"experts\" — plus a small network called a **router** (or gate). The key idea: not every expert processes every token. A router decides which ones to activate.\n\nHere's how it works mechanically. When a token's hidden vector arrives at an MoE layer, the router computes a score for each expert. This is typically just a linear projection: a weight matrix maps the token's representation to a vector of scores, one per expert. Think of it as `scores = W_gate @ hidden_vector`. A softmax is applied to get probabilities.\n\nThe model then selects the **top-k experts** — usually k=1 or k=2 — based on the highest scores. Only those experts actually run their FFN computation on the token. The outputs of the selected experts are combined using their softmax probabilities as weights, producing the final output for that layer.\n\nThis means if you have 64 experts and k=2, only 2 of them do real work for any given token. The rest are idle. This is the source of the efficiency gain: you get a much larger total parameter count (more knowledge capacity) while keeping computation per token roughly the same as a smaller dense model.\n\nA practical concern: naive top-k selection can cause load imbalance — some experts get used far more than others, wasting capacity. MoE models address this with an **auxiliary load-balancing loss** added during training that penalizes uneven routing, encouraging tokens to spread across experts more evenly.\n\nIn code terms, the router is essentially a learned classifier that, for each token, asks \"which experts are best suited for this input?\" and dispatches accordingly. The routing decisions are learned end-to-end via gradients flowing through the softmax-weighted combination of expert outputs.",
+  "kind": "prose",
+  "run": 2
+ },
+ {
+  "first_token_s": 0.057,
+  "tokens": 398,
+  "tok_s_after_first": 69.04,
+  "total_s": 5.81,
+  "server_timings": {
+   "cache_n": 52,
+   "prompt_n": 5,
+   "prompt_ms": 36.5,
+   "prompt_per_token_ms": 7.3,
+   "prompt_per_second": 137.0,
+   "predicted_n": 398,
+   "predicted_ms": 5767.1,
+   "predicted_per_token_ms": 14.49,
+   "predicted_per_second": 69.0,
+   "draft_n": 3,
+   "draft_n_accepted": 1
+  },
+  "text": "## How Mixture-of-Experts Models Route Tokens\n\nImagine you have a large neural network, but instead of passing every token through the same set of weights, you have several parallel \"expert\" sub-networks — each one is a smaller feed-forward layer. A **router** (also called a gate) decides which experts handle each token.\n\nThe router is simply a small linear layer: it takes the token's hidden-state vector and produces a score for every expert. Think of it as:\n\n```python\nscores = hidden_state @ router_weight  # shape: (num_experts,)\n```\n\nThese scores are then passed through a **softmax** to get probabilities. The model picks the top-k experts (typically k=1 or k=2) by taking the highest-scoring ones. This is a discrete choice — like a hard-coded `if/else` — which means gradients can't flow through the selection itself.\n\nTo make training work despite this non-differentiable selection, the model uses a trick: the final output is a **weighted sum** of the chosen experts' outputs, where the weights come from the softmax probabilities. So even though only top-k experts are *activated*, their outputs are blended proportionally. The gradient flows through those weights, letting the router learn.\n\nThere's a practical problem: without intervention, the router tends to collapse — it might send most tokens to one expert and starve the others. Models add a **load-balancing loss** that penalizes uneven distribution, encouraging tokens to spread across experts roughly equally.\n\nAt inference time, this means you only compute k experts per token instead of all of them. A model with 64 experts and top-2 routing activates only 2 per token, giving you the capacity of a huge model at a fraction of the compute cost. The routing decision is made independently for each token, so different tokens in the same sentence can be handled by entirely different experts.",
+  "kind": "prose",
+  "run": 3
+ }
+]

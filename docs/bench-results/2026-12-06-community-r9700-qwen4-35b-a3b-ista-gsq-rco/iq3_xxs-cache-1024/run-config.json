@@ -1,0 +1,44 @@
+{
+ "exe": "build-hip/strata",
+ "cwd": ".",
+ "backend": "hip",
+ "arch": "qwen4exp_q4_lite",
+ "model_name": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+ "tokenizer": "models/pack-IQ3_XXS/tokenizer",
+ "args": [
+  "--pack",
+  "models/pack-IQ3_XXS",
+  "--native",
+  "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf",
+  "--native-dense-gguf",
+  "models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-trunk40.gguf",
+  "--ple-gguf",
+  "download/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+  "--expert-profile",
+  "models/expert-profile-40x256.bin",
+  "--expert-cache",
+  "1024",
+  "--prefill",
+  "4096",
+  "--max-context",
+  "32768",
+  "--kv",
+  "fp16",
+  "--spec",
+  "2",
+  "--vram-reserve-mib",
+  "3072",
+  "--ple-io",
+  "direct"
+ ],
+ "env": {
+  "STRATA_NO_ARENA_THP": "1"
+ },
+ "lib_dirs": [
+  "<rocm-sdk-site-packages>/_rocm_sdk_libraries/lib",
+  "<rocm-sdk-site-packages>/_rocm_sdk_core/lib"
+ ],
+ "log": "engine.log",
+ "host": "127.0.0.1",
+ "port": 8098
+}

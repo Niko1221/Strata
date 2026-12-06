@@ -1,0 +1,134 @@
+[
+ {
+  "first_token_s": 0.696,
+  "tokens": 512,
+  "tok_s_after_first": 143.52,
+  "total_s": 4.26,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 74,
+   "prompt_ms": 682.7,
+   "prompt_per_token_ms": 9.226,
+   "prompt_per_second": 108.4,
+   "predicted_n": 512,
+   "predicted_ms": 3571.0,
+   "predicted_per_token_ms": 6.975,
+   "predicted_per_second": 143.4,
+   "draft_n": 337,
+   "draft_n_accepted": 280
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(\n    filepath: str,\n) -> Dict[Tuple[str, str], float]:\n    \"\"\"Parse a CSV of orders and return total amount per (customer, month).\n\n    The CSV must have columns: id, customer, amount, date (YYYY-MM-DD).\n    Returns a dict keyed by (customer, \"YYYY-MM\") with summed amounts.\n    Rows that fail validation are skipped.\n    \"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(filepath, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(\n                f\"CSV must contain columns: {', '.join(sorted(required))}\"\n            )\n\n        for line_num, row in enumerate(reader, start=2):\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                date = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\")\n\n                if not customer:\n                    raise ValueError(\"Empty customer name\")\n\n                month_key = date.strftime(\"%Y-%m\")\n                totals[(customer, month_key)] += amount\n\n            except (ValueError, KeyError, TypeError) as exc:\n                print(f\"Skipping row {line_num}: {exc}\")\n                continue\n\n    return dict(totals)\n```\n\n**Key design decisions:**\n\n- **`defaultdict(float)`** — accumulates amounts without needing existence checks.\n- **`DictReader` + field validation** — catches missing/misnamed columns early with a clear `ValueError`.\n- **Per-row `try/except`** — bad rows (missing fields, unparseable amounts, wrong date format) are logged and skipped rather than crashing the whole parse.\n- **`Tuple[str, str]` key** — `(customer, \"YYYY-MM\")` is hashable and human-readable; callers can easily filter or aggregate further.\n- **`enumerate(reader, start=2)`** — line numbers align with the file (header = line 1), making error messages actionable.",
+  "kind": "code",
+  "run": 1
+ },
+ {
+  "first_token_s": 0.036,
+  "tokens": 512,
+  "tok_s_after_first": 142.01,
+  "total_s": 3.63,
+  "server_timings": {
+   "cache_n": 69,
+   "prompt_n": 5,
+   "prompt_ms": 21.9,
+   "prompt_per_token_ms": 4.38,
+   "prompt_per_second": 228.3,
+   "predicted_n": 512,
+   "predicted_ms": 3609.6,
+   "predicted_per_token_ms": 7.05,
+   "predicted_per_second": 141.8,
+   "draft_n": 337,
+   "draft_n_accepted": 280
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(\n    filepath: str,\n) -> Dict[Tuple[str, str], float]:\n    \"\"\"Parse a CSV of orders and return total amount per (customer, month).\n\n    The CSV must have columns: id, customer, amount, date (YYYY-MM-DD).\n    Returns a dict keyed by (customer, \"YYYY-MM\") with summed amounts.\n    Rows that fail validation are skipped.\n    \"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(filepath, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(\n                f\"CSV must contain columns: {', '.join(sorted(required))}\"\n            )\n\n        for line_num, row in enumerate(reader, start=2):\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                date = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\")\n\n                if not customer:\n                    raise ValueError(\"Empty customer name\")\n\n                month_key = date.strftime(\"%Y-%m\")\n                totals[(customer, month_key)] += amount\n\n            except (ValueError, KeyError, TypeError) as exc:\n                print(f\"Skipping row {line_num}: {exc}\")\n                continue\n\n    return dict(totals)\n```\n\n**Key design decisions:**\n\n- **`defaultdict(float)`** — accumulates amounts without needing existence checks.\n- **`DictReader` + field validation** — catches missing/misnamed columns early with a clear `ValueError`.\n- **Per-row `try/except`** — bad rows (missing fields, unparseable amounts, wrong date format) are logged and skipped rather than crashing the whole parse.\n- **`Tuple[str, str]` key** — `(customer, \"YYYY-MM\")` is hashable and human-readable; callers can easily filter or aggregate further.\n- **`enumerate(reader, start=2)`** — line numbers align with the file (header = line 1), making error messages actionable.",
+  "kind": "code",
+  "run": 2
+ },
+ {
+  "first_token_s": 0.033,
+  "tokens": 512,
+  "tok_s_after_first": 144.84,
+  "total_s": 3.56,
+  "server_timings": {
+   "cache_n": 69,
+   "prompt_n": 5,
+   "prompt_ms": 19.9,
+   "prompt_per_token_ms": 3.98,
+   "prompt_per_second": 251.3,
+   "predicted_n": 512,
+   "predicted_ms": 3538.9,
+   "predicted_per_token_ms": 6.912,
+   "predicted_per_second": 144.7,
+   "draft_n": 337,
+   "draft_n_accepted": 280
+  },
+  "text": "```python\nimport csv\nfrom collections import defaultdict\nfrom datetime import datetime\nfrom typing import Dict, Tuple\n\n\ndef total_amount_per_customer_per_month(\n    filepath: str,\n) -> Dict[Tuple[str, str], float]:\n    \"\"\"Parse a CSV of orders and return total amount per (customer, month).\n\n    The CSV must have columns: id, customer, amount, date (YYYY-MM-DD).\n    Returns a dict keyed by (customer, \"YYYY-MM\") with summed amounts.\n    Rows that fail validation are skipped.\n    \"\"\"\n    totals: Dict[Tuple[str, str], float] = defaultdict(float)\n\n    with open(filepath, newline=\"\", encoding=\"utf-8\") as f:\n        reader = csv.DictReader(f)\n\n        required = {\"id\", \"customer\", \"amount\", \"date\"}\n        if reader.fieldnames is None or not required.issubset(reader.fieldnames):\n            raise ValueError(\n                f\"CSV must contain columns: {', '.join(sorted(required))}\"\n            )\n\n        for line_num, row in enumerate(reader, start=2):\n            try:\n                customer = row[\"customer\"].strip()\n                amount = float(row[\"amount\"])\n                date = datetime.strptime(row[\"date\"].strip(), \"%Y-%m-%d\")\n\n                if not customer:\n                    raise ValueError(\"Empty customer name\")\n\n                month_key = date.strftime(\"%Y-%m\")\n                totals[(customer, month_key)] += amount\n\n            except (ValueError, KeyError, TypeError) as exc:\n                print(f\"Skipping row {line_num}: {exc}\")\n                continue\n\n    return dict(totals)\n```\n\n**Key design decisions:**\n\n- **`defaultdict(float)`** — accumulates amounts without needing existence checks.\n- **`DictReader` + field validation** — catches missing/misnamed columns early with a clear `ValueError`.\n- **Per-row `try/except`** — bad rows (missing fields, unparseable amounts, wrong date format) are logged and skipped rather than crashing the whole parse.\n- **`Tuple[str, str]` key** — `(customer, \"YYYY-MM\")` is hashable and human-readable; callers can easily filter or aggregate further.\n- **`enumerate(reader, start=2)`** — line numbers align with the file (header = line 1), making error messages actionable.",
+  "kind": "code",
+  "run": 3
+ },
+ {
+  "first_token_s": 0.257,
+  "tokens": 488,
+  "tok_s_after_first": 122.36,
+  "total_s": 4.24,
+  "server_timings": {
+   "cache_n": 0,
+   "prompt_n": 57,
+   "prompt_ms": 244.3,
+   "prompt_per_token_ms": 4.286,
+   "prompt_per_second": 233.3,
+   "predicted_n": 488,
+   "predicted_ms": 3990.9,
+   "predicted_per_token_ms": 8.178,
+   "predicted_per_second": 122.3,
+   "draft_n": 298,
+   "draft_n_accepted": 219
+  },
+  "text": "## How Mixture-of-Experts Routing Works\n\nThink of a Mixture-of-Experts (MoE) model as a restaurant with many specialized chefs (the \"experts\") and a single head waiter (the \"router\"). The kitchen has, say, 64 chefs, but only 2 of them cook each dish. The head waiter's job is to decide which 2 chefs handle each incoming order.\n\n**The router is just a small neural network.** Concretely, it's a linear layer (a matrix multiplication) followed by a softmax. For each token in the input sequence, the model's hidden state — a vector of numbers representing that token's meaning at that layer — gets multiplied by a weight matrix to produce a score for every expert. If there are 64 experts, you get 64 scores. The softmax turns these into probabilities that sum to 1.\n\n**Top-k selection.** The router picks the top-k experts (typically k=2) by simply taking the k highest scores. This is the same as calling `torch.topk()` on the score vector. Only those k experts actually process the token; the rest sit idle. This is what makes MoE models efficient — you have a huge total number of parameters, but each token only touches a small fraction of them.\n\n**Weighting the outputs.** The outputs of the selected experts are combined using their softmax probabilities as weights. If expert 3 got probability 0.6 and expert 7 got 0.4, the final output is `0.6 * expert3_output + 0.4 * expert7_output`. This is a weighted sum, nothing exotic.\n\n**The load-balancing problem.** A naive router tends to collapse: it might send every token to the same 2–3 \"popular\" experts, leaving the rest unused. This wastes capacity and creates bottlenecks. To fix this, MoE training adds an auxiliary loss that penalizes uneven distribution — it encourages the router to spread tokens roughly evenly across all experts. Some implementations also cap how many tokens any single expert can accept per batch, forcibly overflowing extras to the next-best expert.\n\nIn short: a small learned linear layer scores each expert, top-k picks the winners, and a weighted combination produces the output. The intelligence is in what the router *learns* to associate with each expert over training.",
+  "kind": "prose",
+  "run": 1
+ },
+ {
+  "first_token_s": 0.033,
+  "tokens": 488,
+  "tok_s_after_first": 123.88,
+  "total_s": 3.96,
+  "server_timings": {
+   "cache_n": 52,
+   "prompt_n": 5,
+   "prompt_ms": 19.8,
+   "prompt_per_token_ms": 3.96,
+   "prompt_per_second": 252.5,
+   "predicted_n": 488,
+   "predicted_ms": 3942.7,
+   "predicted_per_token_ms": 8.079,
+   "predicted_per_second": 123.8,
+   "draft_n": 298,
+   "draft_n_accepted": 219
+  },
+  "text": "## How Mixture-of-Experts Routing Works\n\nThink of a Mixture-of-Experts (MoE) model as a restaurant with many specialized chefs (the \"experts\") and a single head waiter (the \"router\"). The kitchen has, say, 64 chefs, but only 2 of them cook each dish. The head waiter's job is to decide which 2 chefs handle each incoming order.\n\n**The router is just a small neural network.** Concretely, it's a linear layer (a matrix multiplication) followed by a softmax. For each token in the input sequence, the model's hidden state — a vector of numbers representing that token's meaning at that layer — gets multiplied by a weight matrix to produce a score for every expert. If there are 64 experts, you get 64 scores. The softmax turns these into probabilities that sum to 1.\n\n**Top-k selection.** The router picks the top-k experts (typically k=2) by simply taking the k highest scores. This is the same as calling `torch.topk()` on the score vector. Only those k experts actually process the token; the rest sit idle. This is what makes MoE models efficient — you have a huge total number of parameters, but each token only touches a small fraction of them.\n\n**Weighting the outputs.** The outputs of the selected experts are combined using their softmax probabilities as weights. If expert 3 got probability 0.6 and expert 7 got 0.4, the final output is `0.6 * expert3_output + 0.4 * expert7_output`. This is a weighted sum, nothing exotic.\n\n**The load-balancing problem.** A naive router tends to collapse: it might send every token to the same 2–3 \"popular\" experts, leaving the rest unused. This wastes capacity and creates bottlenecks. To fix this, MoE training adds an auxiliary loss that penalizes uneven distribution — it encourages the router to spread tokens roughly evenly across all experts. Some implementations also cap how many tokens any single expert can accept per batch, forcibly overflowing extras to the next-best expert.\n\nIn short: a small learned linear layer scores each expert, top-k picks the winners, and a weighted combination produces the output. The intelligence is in what the router *learns* to associate with each expert over training.",
+  "kind": "prose",
+  "run": 2
+ },
+ {
+  "first_token_s": 0.033,
+  "tokens": 488,
+  "tok_s_after_first": 122.01,
+  "total_s": 4.02,
+  "server_timings": {
+   "cache_n": 52,
+   "prompt_n": 5,
+   "prompt_ms": 20.4,
+   "prompt_per_token_ms": 4.08,
+   "prompt_per_second": 245.1,
+   "predicted_n": 488,
+   "predicted_ms": 4002.2,
+   "predicted_per_token_ms": 8.201,
+   "predicted_per_second": 121.9,
+   "draft_n": 298,
+   "draft_n_accepted": 219
+  },
+  "text": "## How Mixture-of-Experts Routing Works\n\nThink of a Mixture-of-Experts (MoE) model as a restaurant with many specialized chefs (the \"experts\") and a single head waiter (the \"router\"). The kitchen has, say, 64 chefs, but only 2 of them cook each dish. The head waiter's job is to decide which 2 chefs handle each incoming order.\n\n**The router is just a small neural network.** Concretely, it's a linear layer (a matrix multiplication) followed by a softmax. For each token in the input sequence, the model's hidden state — a vector of numbers representing that token's meaning at that layer — gets multiplied by a weight matrix to produce a score for every expert. If there are 64 experts, you get 64 scores. The softmax turns these into probabilities that sum to 1.\n\n**Top-k selection.** The router picks the top-k experts (typically k=2) by simply taking the k highest scores. This is the same as calling `torch.topk()` on the score vector. Only those k experts actually process the token; the rest sit idle. This is what makes MoE models efficient — you have a huge total number of parameters, but each token only touches a small fraction of them.\n\n**Weighting the outputs.** The outputs of the selected experts are combined using their softmax probabilities as weights. If expert 3 got probability 0.6 and expert 7 got 0.4, the final output is `0.6 * expert3_output + 0.4 * expert7_output`. This is a weighted sum, nothing exotic.\n\n**The load-balancing problem.** A naive router tends to collapse: it might send every token to the same 2–3 \"popular\" experts, leaving the rest unused. This wastes capacity and creates bottlenecks. To fix this, MoE training adds an auxiliary loss that penalizes uneven distribution — it encourages the router to spread tokens roughly evenly across all experts. Some implementations also cap how many tokens any single expert can accept per batch, forcibly overflowing extras to the next-best expert.\n\nIn short: a small learned linear layer scores each expert, top-k picks the winners, and a weighted combination produces the output. The intelligence is in what the router *learns* to associate with each expert over training.",
+  "kind": "prose",
+  "run": 3
+ }
+]

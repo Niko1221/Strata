@@ -89,6 +89,14 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+- [2026-12-06: AMD Radeon AI PRO R9700 32 GB (gfx1201), Ryzen 9 5950X, 60.7 GiB RAM](bench-results/2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/README.md):
+  engine 0.1.75.2 (main + #7896 for the IQ2 down experts), HIP source build on ROCm 10.1.0, ISTA-DASLab GSQ-RCO Qwen4-35B-A3B
+  IQ2_S and IQ3_XXS, 32,768-token context, other programs holding about 11 GB of the card; all 10,240 experts in VRAM:
+  short-chat decode 86.8 / 83.4 tok/s, 16K prompt 3,245 / 3,202 tok/s, engine VRAM 12.9 / 14.8 GiB; with `--expert-cache 1024`
+  (1.29 GiB of experts, 4.7 / 4.8 GiB in all) 67.4 / 63.6 tok/s. Also the draft protocol runner (outside its Flash-Next
+  profile, so not standard results): sanity 8-11 of 12, every failure a correct value inside a JSON fence. With MTP from
+  the files' own draft layer (`qwen4_mtp_rt.py --experts native`, `--spec 3`): IQ2_S 128.9 short-chat / 134.2 agent decode
+  tok/s (85.9 / 85.7 without), IQ3_XXS 120.5 / 124.6, at +0.7 GB of VRAM; same text at temperature 0 with MTP on and off.
 
 ## Run the standard benchmark
 
