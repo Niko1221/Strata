@@ -515,6 +515,107 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     return failures + (ok ? 0 : 1);
 }
 
+std::vector<uint8_t> synthetic_blob(const cpu::NativeFmt& f, int seed);
+
+// Direct GPU-vs-GPU parity for STRATA_Q6K_RDNA2 (1 and 2) vs mode-0 baseline on q4_lite (2048x512, Q6_K/Q6_K):
+// exercises group sizes 0..8 (empty, 1..6, chunk boundaries 7 & 8), grid_groups < cap_groups, non-contiguous ent_tok
+// and permuted ent_dst, checking exact 36-byte hq memcmp and an exact, finite down output memcmp.
+int check_q6k_rdna2_ab(const cpu::NativeFmt& f, cudaStream_t s) {
+    int failures = 0;
+    constexpr int NG = 9;
+    const int sizes[NG] = {0, 1, 2, 3, 4, 5, 6, 7, 8};   // sum = 36
+    constexpr int NE = 36, NTOK = 17, NBLOBS = 4;
+    std::vector<int32_t> hstart(NG + 1, 0), htok(NE), hdst(NE);
+    for (int g = 0; g < NG; ++g) hstart[g + 1] = hstart[g] + sizes[g];
+    for (int e = 0; e < NE; ++e) {
+        htok[e] = (e * 5 + 3) % NTOK;
+        hdst[e] = (e * 11 + 7) % NE;   // gcd(11, 36) == 1 -> permutation
+    }
+    auto L = strata::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
+    const size_t scr_bytes = strata::kernels::native_expert_scratch_bytes(NE, FF);
+    const size_t f_bytes = (size_t) NE * (size_t) FF * sizeof(float);
+    const size_t fa = (f_bytes + 255) & ~(size_t) 255;
+    const size_t hq_off = 3 * fa;
+    const size_t hq_bytes = (size_t) NE * (size_t) (FF / 32) * 36;
+
+    std::mt19937 rng(20261204);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> hx((size_t) NTOK * H);
+    for (auto& v : hx) v = nd(rng);
+
+    uint8_t* dblobs = nullptr;
+    float *dx = nullptr, *dout = nullptr;
+    void *dxq = nullptr, *dscr = nullptr;
+    unsigned long long* dptr = nullptr;
+    int32_t *dstart = nullptr, *dn = nullptr, *ddst = nullptr, *dtok = nullptr;
+    cudaMalloc((void**) &dblobs, (size_t) NBLOBS * f.bytes);
+    for (int b = 0; b < NBLOBS; ++b) {
+        auto blob = synthetic_blob(f, 100 + b);
+        cudaMemcpy(dblobs + (size_t) b * f.bytes, blob.data(), f.bytes, cudaMemcpyHostToDevice);
+    }
+    cudaMalloc((void**) &dx, hx.size() * 4);
+    cudaMalloc(&dxq, (size_t) NTOK * (size_t) (H / 32) * 36);
+    cudaMalloc(&dscr, scr_bytes);
+    cudaMalloc((void**) &dout, (size_t) NE * (size_t) H * 4);
+    cudaMalloc((void**) &dptr, NG * 8);
+    cudaMalloc((void**) &dstart, (NG + 1) * 4);
+    cudaMalloc((void**) &dn, 4);
+    cudaMalloc((void**) &ddst, NE * 4);
+    cudaMalloc((void**) &dtok, NE * 4);
+
+    std::vector<unsigned long long> hptr(NG);
+    for (int g = 0; g < NG; ++g)
+        hptr[g] = (unsigned long long) (dblobs + (size_t) (g % NBLOBS) * f.bytes);
+    const int32_t ng_val = NG;
+    cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dptr, hptr.data(), NG * 8, cudaMemcpyHostToDevice);
+    cudaMemcpy(dstart, hstart.data(), (NG + 1) * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dn, &ng_val, 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(ddst, hdst.data(), NE * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dtok, htok.data(), NE * 4, cudaMemcpyHostToDevice);
+    strata::kernels::quantize_q8_1_rows(dx, NTOK, H, dxq, s);
+
+    auto run_one = [&](int r2_mode, std::vector<uint8_t>& hq_out, std::vector<float>& y_out) {
+        hq_out.resize(hq_bytes);
+        y_out.resize((size_t) NE * (size_t) H);
+        cudaMemsetAsync(dscr, 0xA5, scr_bytes, s);
+        cudaMemsetAsync(dout, 0xFF, y_out.size() * 4, s);
+        strata::kernels::native_expert_set_mode(0, 0);
+        strata::kernels::native_expert_set_q6k_rdna2(r2_mode);
+        strata::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, NG, NE, dxq, dscr, dout, s, /*grid_groups=*/3);
+        cudaStreamSynchronize(s);
+        cudaMemcpy(hq_out.data(), (const uint8_t*) dscr + hq_off, hq_bytes, cudaMemcpyDeviceToHost);
+        cudaMemcpy(y_out.data(), dout, y_out.size() * 4, cudaMemcpyDeviceToHost);
+    };
+
+    std::vector<uint8_t> hq_ref, hq_got;
+    std::vector<float> y_ref, y_got;
+    run_one(0, hq_ref, y_ref);
+    for (int m : {1, 2}) {
+        run_one(m, hq_got, y_got);
+        const bool hq_eq = std::memcmp(hq_ref.data(), hq_got.data(), hq_bytes) == 0;
+        const bool y_eq = std::memcmp(y_ref.data(), y_got.data(), y_ref.size() * 4) == 0;
+        float max_abs = 0.0f;
+        bool all_fin = true;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            if (!std::isfinite(y_ref[i]) || !std::isfinite(y_got[i])) { all_fin = false; break; }
+            const float d = std::fabs(y_ref[i] - y_got[i]);
+            if (d > max_abs) max_abs = d;
+        }
+        const bool ok = hq_eq && y_eq && all_fin;
+        std::printf("          q6k_rdna2=%d vs mode0 (sizes 0..8, grid=3/9, perm dst): hq %s, down %s (max_abs %.3e) -> %s\n",
+                    m, hq_eq ? "bitwise equal" : "MISMATCH", y_eq ? "bitwise equal" : "diff", (double) max_abs,
+                    ok ? "ok" : "FAIL");
+        if (!ok) ++failures;
+    }
+    strata::kernels::native_expert_set_q6k_rdna2(-1);
+    strata::kernels::native_expert_set_mode(-1, 0);
+
+    cudaFree(dblobs); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout);
+    cudaFree(dptr); cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
+    return failures;
+}
+
 // Decode micro-number (--bench): the verify/decode shape, a top-10 routing of one token per expert.  A pool of 64
 // copies of one blob (about 180 MB at IQ2_XS/Q2_0, past the last-level cache) is walked ten experts at a time, so
 // every call reads cold weights.  Prints microseconds per native_expert_grouped call and the weight GB/s it implies.
@@ -983,6 +1084,8 @@ int main(int argc, char** argv) {
             }
             const std::vector<uint8_t> blob = synthetic_blob(f, i);
             failures += check_blob(f, blob, i, had ? "hadamard" : "synthetic", s);
+            if (!had && f.gu_type == 14 && f.d_type == 14 && H == 2048 && FF == 512)
+                failures += check_q6k_rdna2_ab(f, s);
             if (bench) bench_decode(f, blob, arg, s);
         }
     } else {

@@ -1583,7 +1583,7 @@ template<> struct Split<11> {   // Q3_K: exact same operations & order as vec_do
 template<> inline constexpr bool kSplit<14> = true;
 template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_dot_q6_K_q8_1
     struct W { int vi[QR6_K]; int sc[QR6_K]; float d; };
-    template<bool STAGE_GRID = false>
+    template<bool STAGE_GRID = false, bool FAST_Q6 = false>
     __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
         const block_q6_K* bq6_K = (const block_q6_K*) vbq + kbx;
         const int scale_offset = (QI6_K / 4) * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 8);
@@ -1597,7 +1597,11 @@ template<> struct Split<14> {   // Q6_K: exact same operations & order as vec_do
             r.sc[i] = scales[4 * i];
             const int vil = (vl >> (4 * i)) & 0x0F0F0F0F;
             const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
-            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+            const uint32_t q = uint32_t(vil | vih);
+            if constexpr (FAST_Q6)
+                r.vi[i] = int((q + 0x60606060u) ^ 0x80808080u);
+            else
+                r.vi[i] = __vsubss4(int(q), 0x20202020);
         }
         r.d = __half2float(bq6_K->d);
         return r;
@@ -3192,6 +3196,200 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
         }
     }
 }
+
+#if defined(__HIPCC__) && defined(STRATA_Q6K_EXPERTS) && !defined(STRATA_HIP_GFX906)
+// RDNA2 (gfx1030, Wave32) Q6_K/Q6_K 2048x512 zero-repack fused GU+SwiGLU+q8_1 and 2-rows/wave Down (STRATA_Q6K_RDNA2=1|2).
+// Preserves exact Split<14> accumulation & xor16 reduction order of mode-0 baseline with fast (q+0x60)^0x80 byte decode.
+template<int NC, int XB>
+__device__ __forceinline__ void q6_rdna2_step(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ sx,
+                                              int b, int iqs, float (&s)[NC]) {
+    const auto w = Split<14>::load<false, true>(row, b, iqs);
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        s[c] += Split<14>::apply(w, sx + c * XB + 8 * b, iqs);
+}
+
+template<int NC>
+__device__ __forceinline__ void q6_rdna2_gu_row(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ sx,
+                                                int lane, float (&s)[NC]) {
+#pragma unroll 1
+    for (int b = 0; b < 8; ++b)
+        q6_rdna2_step<NC, 64>(row, sx, b, lane, s);
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        s[c] = warp_sum(s[c]);
+}
+
+template<int NC>
+__device__ __forceinline__ void q6_rdna2_down_row(const uint8_t* __restrict__ row, const block_q8_1* __restrict__ sh,
+                                                  int t, float (&s)[NC]) {
+    float hi[NC] = {};
+#pragma unroll 1
+    for (int b = 0; b < 2; ++b) {
+        q6_rdna2_step<NC, 16>(row, sh, b, t, s);
+        q6_rdna2_step<NC, 16>(row, sh, b, t + 16, hi);
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = s[c] + hi[c];
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1)
+            v += __shfl_xor_sync(0xffffffffu, v, o, 16);
+        s[c] = v;
+    }
+}
+
+template<int NC, bool DIRECT_1>
+__device__ __forceinline__ void q6_rdna2_gu_tile(const uint8_t* __restrict__ blob, const block_q8_1* __restrict__ xq,
+                                                 const int32_t* __restrict__ ent_tok, int e, NativeExpertLayout L,
+                                                 block_q8_1* __restrict__ hq, uint32_t* __restrict__ sx_u32,
+                                                 float (&G)[4][32], float (&U)[4][32]) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const block_q8_1* sx = nullptr;
+    if constexpr (NC == 1 && DIRECT_1) {
+        sx = xq + (size_t) ent_tok[e] * 64;
+    } else {
+        constexpr int W_PER_ENTRY = 64 * (sizeof(block_q8_1) / sizeof(uint32_t));
+        for (int idx = tid; idx < NC * W_PER_ENTRY; idx += 256) {
+            const int c = idx / W_PER_ENTRY;
+            const int w = idx - c * W_PER_ENTRY;
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(xq + (size_t) ent_tok[e + c] * 64);
+            sx_u32[idx] = src[w];
+        }
+        __syncthreads();
+        sx = reinterpret_cast<const block_q8_1*>(sx_u32);
+    }
+    const int rbase = 32 * (int) blockIdx.x + warp;
+#pragma unroll 1
+    for (int p = 0; p < 4; ++p) {
+        const int r = rbase + 8 * p;
+        const int rc = warp + 8 * p;
+        {
+            float gv[NC] = {};
+            q6_rdna2_gu_row<NC>(blob + (size_t) r * L.gu_row, sx, lane, gv);
+            if (lane == 0) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c) G[c][rc] = gv[c];
+            }
+        }
+        {
+            float uv[NC] = {};
+            q6_rdna2_gu_row<NC>(blob + L.up_off + (size_t) r * L.gu_row, sx, lane, uv);
+            if (lane == 0) {
+#pragma unroll
+                for (int c = 0; c < NC; ++c) U[c][rc] = uv[c];
+            }
+        }
+    }
+    __syncthreads();
+    if (warp < NC) {
+#pragma clang fp contract(off)
+        const float gg = G[warp][lane];
+        const float h = (gg / (1.0f + __expf(-gg))) * U[warp][lane];
+        q8_1_store(h, hq, (long long) (e + warp) * 512 + (long long) blockIdx.x * 32 + lane);
+    }
+    __syncthreads();
+}
+
+template<bool DIRECT_1>
+__global__ void __launch_bounds__(256) q6_rdna2_gu_hq_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                             const int32_t* __restrict__ grp_start,
+                                                             const int32_t* __restrict__ n_groups,
+                                                             const int32_t* __restrict__ ent_tok,
+                                                             const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+                                                             block_q8_1* __restrict__ hq) {
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ __align__(16) uint32_t sx_u32[4 * 64 * (sizeof(block_q8_1) / sizeof(uint32_t))];
+    __shared__ float G[4][32];
+    __shared__ float U[4][32];
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        for (int e = e0; e < e1; e += 4) {
+            const int n = min(4, e1 - e);
+            switch (n) {
+                case 1: q6_rdna2_gu_tile<1, DIRECT_1>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
+                case 2: q6_rdna2_gu_tile<2, DIRECT_1>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
+                case 3: q6_rdna2_gu_tile<3, DIRECT_1>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
+                default: q6_rdna2_gu_tile<4, DIRECT_1>(blob, xq, ent_tok, e, L, hq, sx_u32, G, U); break;
+            }
+        }
+    }
+}
+
+template<int NC, bool DIRECT_1>
+__device__ __forceinline__ void q6_rdna2_down_tile(const uint8_t* __restrict__ blob, const block_q8_1* __restrict__ hq,
+                                                   const int32_t* __restrict__ ent_dst, int e, NativeExpertLayout L,
+                                                   float* __restrict__ out, uint32_t* __restrict__ sh_u32) {
+    const int tid = threadIdx.x, t = tid & 15;
+    const block_q8_1* sh = nullptr;
+    if constexpr (NC == 1 && DIRECT_1) {
+        sh = hq + (size_t) e * 16;
+    } else {
+        constexpr int W_PER_ENTRY = 16 * (sizeof(block_q8_1) / sizeof(uint32_t));
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+        for (int idx = tid; idx < NC * W_PER_ENTRY; idx += 256) sh_u32[idx] = src[idx];
+        __syncthreads();
+        sh = reinterpret_cast<const block_q8_1*>(sh_u32);
+    }
+    const int r = 16 * (int) blockIdx.x + (tid >> 4);
+    float s[NC] = {};
+    q6_rdna2_down_row<NC>(blob + L.down_off + (size_t) r * L.d_row, sh, t, s);
+    if (t < NC) {
+        out[(size_t) ent_dst[e + t] * 2048 + r] = s[t];
+    }
+    if constexpr (!(NC == 1 && DIRECT_1)) __syncthreads();
+}
+
+template<bool DIRECT_1>
+__global__ void __launch_bounds__(256) q6_rdna2_down_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                            const int32_t* __restrict__ grp_start,
+                                                            const int32_t* __restrict__ n_groups,
+                                                            const int32_t* __restrict__ ent_dst,
+                                                            const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+                                                            float* __restrict__ out) {
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ __align__(16) uint32_t sh_u32[4 * 16 * (sizeof(block_q8_1) / sizeof(uint32_t))];
+    for (int g = (int) blockIdx.y; g < ng; g += (int) gridDim.y) {
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        if (e0 >= e1) continue;
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        for (int e = e0; e < e1; e += 4) {
+            const int n = min(4, e1 - e);
+            switch (n) {
+                case 1: q6_rdna2_down_tile<1, DIRECT_1>(blob, hq, ent_dst, e, L, out, sh_u32); break;
+                case 2: q6_rdna2_down_tile<2, DIRECT_1>(blob, hq, ent_dst, e, L, out, sh_u32); break;
+                case 3: q6_rdna2_down_tile<3, DIRECT_1>(blob, hq, ent_dst, e, L, out, sh_u32); break;
+                default: q6_rdna2_down_tile<4, DIRECT_1>(blob, hq, ent_dst, e, L, out, sh_u32); break;
+            }
+        }
+    }
+}
+
+static int g_q6k_rdna2_override = -1;
+
+static int q6k_rdna2_mode() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_Q6K_RDNA2");
+        if (!v || v[0] == '0') return 0;
+        return v[0] == '2' ? 2 : (v[0] == '1' ? 1 : 0);
+    }();
+    const int req = g_q6k_rdna2_override >= 0 ? g_q6k_rdna2_override : env;
+    if (req == 0) return 0;
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return 0;
+    if (ok[dev] == 0) {
+        cudaDeviceProp p{};
+        ok[dev] = (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.warpSize == 32 &&
+                   gfx_arch_is(p.gcnArchName, "gfx1030")) ? 2 : 1;
+    }
+    return ok[dev] == 2 ? req : 0;
+}
+#endif
 
 // ---------------------------------------------------------------- dequant (dequantize.cuh)
 template<typename dst_t> __device__ __forceinline__ dst_t cvt(float v);
@@ -6851,6 +7049,14 @@ void native_expert_set_mode(int mode, int phase) {
     g_exp_phase = phase;
 }
 
+void native_expert_set_q6k_rdna2(int mode) {
+#if defined(__HIPCC__) && defined(STRATA_Q6K_EXPERTS) && !defined(STRATA_HIP_GFX906)
+    g_q6k_rdna2_override = mode;
+#else
+    (void) mode;
+#endif
+}
+
 namespace {
 bool g_grouped_v1 = env_on("STRATA_GROUPED_V1");
 #include "i8_expert.cuh"   // OWN-I8: our own int8 dot-product kernels (native_expert_i8 below)
@@ -7257,6 +7463,27 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
 #endif
 #if STRATA_EXP_LAYOUTS
+#if defined(__HIPCC__) && defined(STRATA_Q6K_EXPERTS) && !defined(STRATA_HIP_GFX906)
+    const int q6_r2 = q6k_rdna2_mode();
+    if (q6_r2 != 0 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 &&
+        L.gu_type == 14 && L.d_type == 14 && L.n_embd == 2048 && L.n_ff == 512 &&
+        em0 == 0 && g_exp_phase != 3 && !v1 && !g_old_kernels && !g_no_sub16_gu) {
+        strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        const dim3 ggu_r2(16u, (unsigned) gy);
+        const dim3 gd_r2(128u, (unsigned) gy);
+        if (g_exp_phase != 2) {
+            if (q6_r2 == 2) q6_rdna2_gu_hq_kernel<true><<<ggu_r2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            else            q6_rdna2_gu_hq_kernel<false><<<ggu_r2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+            check("native_expert_grouped/q6_rdna2_gu_hq");
+        }
+        if (g_exp_phase != 1) {
+            if (q6_r2 == 2) q6_rdna2_down_kernel<true><<<gd_r2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else            q6_rdna2_down_kernel<false><<<gd_r2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            check("native_expert_grouped/q6_rdna2_down");
+        }
+        return;
+    }
+#endif
     const bool fused_gu = !nib_layout(L) && L.had_block == 0 && em0 == 8 && L.n_embd <= 4096 &&
                           ((kExpLds16 && L.gu_type == 16) || L.gu_type == 17 || L.gu_type == 18 || L.gu_type == 20 ||
                            L.gu_type == 21 || L.gu_type == 22 || L.gu_type == 23 || L.gu_type == 29 || L.gu_type == 42 ||
