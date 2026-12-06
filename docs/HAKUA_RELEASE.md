@@ -1,3 +1,15 @@
+## 0.11.7 Windows release
+
+Hakua 0.11.7 is the Qwen4 Models-screen intake on top of 0.11.6. The engines, Control (0.8.0) and the engine source version (`0.1.75.0`) are unchanged; the Tauri shell and the public UI were rebuilt at 0.11.7.
+
+**Qwen4-35B-A3B's own settings.** Upstream v0.2.26's Qwen4 Model-screen integration was merged into the fork's host: the family's own conversation-context menu (8K to 1M), Effort (Off/Low/High/X-High), Loop (2 steps), K/V formats and the per-build fit rows. Fork-specific behaviour was preserved (the local-GGUF alternative path picker, `imageSelection`, archived chat retention, web search, Hakua memory, the chatbot and refusal-projection instance fields, a `cancelling` job state and the dedicated DeepSeek family with its unavailable reason). `app/host/tests/qwen4-family.test.mjs` passes **20/20** (was 5/20); `qwen4-family-picker` 2/2, `languages-and-catalog`, `catalog-registered`, `local-shape-import` 8/8, `load-refusal` 3/3 and `release-integrity` all pass, `tsc --noEmit` exits 0.
+
+**Release gate and artifacts.** `verify-release.mjs` → `Release payload verified: Hakua 0.11.7, engine 0.1.75.0, Control 0.8.0`. The rebuilt shell is `strata-desktop.exe` (ProductVersion 0.11.6 → **0.11.7**) and the mixed-GPU engine component `0.1.75.0-windows-x86_64-cuda-cuda13` (SHA-256 `57389aee…`, `sm_86` + `sm_120`). Engine sources and `research/rope-mixed/` are byte-unchanged by this release.
+
+**Update feed.** The latest release previously carried no assets, so the app's update check answered 404 for `releases/latest/download/strata-feed.json`. The existing signed feed from v0.6.0 and its detached signature are republished under the documented asset names; both URLs answer 200 and the signature verifies with the installed public key (`1daf8588…`). No new feed was signed: the private key is not available, so the feed content is old and the app's channel and downgrade guards remain in force.
+
+**Not verified.** No Qwen4 weights are on this PC, so no Qwen4 load or inference was run. General model quality, full-window inference and GPU concurrency remain unqualified; `releaseQualified=false`. Windows Authenticode signing is absent.
+
 ## 0.11.6 Windows release
 
 Hakua 0.11.6 is a repair of the distributed artifacts, not of the code. One defect: the
