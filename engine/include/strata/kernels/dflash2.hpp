@@ -54,6 +54,10 @@ bool df2_bf16_ring_supported();
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+/// BF16 KV ring attention partial pass only (leaves partials in `part` for df2_nvfp4_attn_merge).
+void df2_attention_bf16_part(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                             int ring_slots, int window, int q_heads, int kv_heads, float* part, void* stream,
+                             const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):

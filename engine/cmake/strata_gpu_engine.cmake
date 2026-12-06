@@ -109,6 +109,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
       src/kernels/cuda/nvfp4_decode_sm120_absent.cpp
+      src/kernels/cuda/dflash2_nvfp4_sm120_absent.cpp
       src/kernels/hip/hip_unsloth_wmma.cu
       src/kernels/hip/hip_unsloth_dp4a.cu)
   endif()
@@ -532,6 +533,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   add_executable(dflash2_q4_parity EXCLUDE_FROM_ALL src/core/dflash2_q4_parity.cpp)
   target_include_directories(dflash2_q4_parity PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_q4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  add_executable(dflash2_nvfp4_parity EXCLUDE_FROM_ALL src/core/dflash2_nvfp4_parity.cpp)
+  target_include_directories(dflash2_nvfp4_parity PRIVATE ${_strata_gpu_include_directories})
+  if(STRATA_ENABLE_CUDA)
+    target_link_libraries(dflash2_nvfp4_parity PRIVATE strata_pf_fp4 strata_kernels ${_strata_gpu_runtime_target})
+  else()
+    target_link_libraries(dflash2_nvfp4_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+  endif()
   add_executable(dflash2_ring_test EXCLUDE_FROM_ALL src/core/dflash2_ring_test.cpp)   # the drafter's ring log and rebuild against an uninterrupted update sequence
   target_include_directories(dflash2_ring_test PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(dflash2_ring_test PRIVATE strata_engine strata_kernels ${_strata_gpu_runtime_target})

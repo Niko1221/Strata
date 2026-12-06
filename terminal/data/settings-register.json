@@ -6267,7 +6267,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 635,
+     "line": 776,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6366,7 +6366,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1049,
+     "line": 1268,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 1412,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6504,7 +6510,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 633,
+     "line": 948,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6749,7 +6755,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 598,
+     "line": 896,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6775,6 +6781,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_HEAD_NVFP4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 505,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "core",
+   "note": "On sm_120a/sm_121a unless set to 0: bind-time NVFP4 repack of DFlash2 draft head with fused per-CTA top-16.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_LOG_MIB",
    "backends": [
     "cuda-hip",
@@ -6784,7 +6818,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 827,
+     "line": 1150,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -6930,6 +6964,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_NVFP4",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 325,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "core",
+   "note": "On sm_120a/sm_121a unless set to 0: load-time Q4_0 -> NVFP4 repack for native mxf4nvf4.m16n8k64 DFlash2 GEMMs and fused SwiGLU.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_PRIO",
    "backends": [
     "cuda-hip",
@@ -6938,13 +7000,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 276,
+     "line": 394,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 281,
+     "line": 399,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7010,7 +7072,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 296,
+     "line": 415,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7043,26 +7105,26 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/dflash2.cpp",
-     "line": 825,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/dflash2_ring_test.cpp",
-     "line": 99,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/dflash2_ring_test.cpp",
-     "line": 99,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/split/src/df2_bridge.cpp",
      "line": 51,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 1148,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/dflash2_ring_test.cpp",
+     "line": 101,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/dflash2_ring_test.cpp",
+     "line": 101,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7111,13 +7173,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 899,
+     "line": 1227,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1018,
+     "line": 1381,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7194,14 +7256,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/core/dflash2.cpp",
-     "line": 406,
+     "file": "engine/src/program/generate.cpp",
+     "line": 8832,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/program/generate.cpp",
-     "line": 8789,
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 593,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7234,7 +7296,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 144,
+     "line": 155,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7385,7 +7447,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 297,
+     "line": 416,
      "backend": "cuda-hip",
      "fn": "getenv"
     },

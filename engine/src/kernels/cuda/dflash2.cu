@@ -636,7 +636,8 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nctx = s - lo;
     const int nkeys = nctx + kDf2Rows;
-    const int k_begin = chunk * kDf2Chunk;
+    const int eff_chunk = RING_BF16 ? ((nkeys <= 512) ? 32 : (nkeys <= 1024) ? 64 : kDf2Chunk) : kDf2Chunk;
+    const int k_begin = chunk * eff_chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
     if (k_begin >= nkeys) return;
@@ -672,7 +673,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 #pragma unroll
     for (int nd = 0; nd < 8; ++nd) { O[nd][0] = 0.0f; O[nd][1] = 0.0f; O[nd][2] = 0.0f; O[nd][3] = 0.0f; }
 
-    const int k_end = min(k_begin + kDf2Chunk, nkeys);
+    const int k_end = min(k_begin + eff_chunk, nkeys);
     auto fetch = [&](int k0, uint2 (&reg)[8], const void* ring_v, const float* blk) {
 #pragma unroll
         for (int u = 0; u < 8; ++u) {
@@ -844,6 +845,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
 }
 __device__ __forceinline__ void quant_block(float v, int blk, int col, int K, int8_t* xq, float* xd);
 
+template <bool DYN_CHUNK = false>
 __global__ void attn_merge_kernel(const float* part_, const int32_t* anchor_pos_, int window, int8_t* xq_, float* xd_) {
     const float* DF2_PDL_RESTRICT part = part_;
     const int32_t* DF2_PDL_RESTRICT anchor_pos = anchor_pos_;
@@ -853,7 +855,8 @@ __global__ void attn_merge_kernel(const float* part_, const int32_t* anchor_pos_
     const int s = *anchor_pos;
     const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
     const int nkeys = (s - lo) + kDf2Rows;
-    int nchunks = (nkeys + kDf2Chunk - 1) / kDf2Chunk;
+    const int eff_chunk = DYN_CHUNK ? ((nkeys <= 512) ? 32 : (nkeys <= 1024) ? 64 : kDf2Chunk) : kDf2Chunk;
+    int nchunks = (nkeys + eff_chunk - 1) / eff_chunk;
     if (nchunks > kDf2MaxChunks) nchunks = kDf2MaxChunks;
     float M = -INFINITY;
     for (int c = 0; c < nchunks; ++c) M = fmaxf(M, part[((size_t) c * gridDim.x + a) * 130]);
@@ -2055,24 +2058,38 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         attn_part_kernel<<<grid, 128, 0, st>>>(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
         check("attn_part");
     }
-    launch_pdl(attn_merge_kernel, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+    launch_pdl(attn_merge_kernel<false>, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
     check("attn_merge");
+}
+
+void df2_attention_bf16_part(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                             int ring_slots, int window, int q_heads, int kv_heads, float* part, void* stream,
+                             const int64_t* tag, const int32_t* epoch, bool causal) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    const int groups = q_heads / 4;
+    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
+        throw std::invalid_argument("df2_attention_bf16_part: each KV head must serve whole groups of four query heads");
+    const int groups_per_kv = groups / kv_heads;
+    const dim3 grid(groups, kDf2MaxChunks);
+    cudaStream_t st = (cudaStream_t) stream;
+    launch_pdl(attn_part_tc_kernel<true>, grid, dim3(128), 0, st, q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
+    check("attn_part_tc_bf16");
+#else
+    (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
+    (void) ring_slots; (void) window; (void) q_heads; (void) kv_heads; (void) part;
+    (void) stream; (void) tag; (void) epoch; (void) causal;
+    throw std::runtime_error("df2_attention_bf16_part: unsupported on HIP");
+#endif
 }
 
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag, const int32_t* epoch, bool causal) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    df2_attention_bf16_part(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, q_heads, kv_heads, part, stream, tag, epoch, causal);
     const int groups = q_heads / 4;
-    if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
-        throw std::invalid_argument("df2_attention_bf16: each KV head must serve whole groups of four query heads");
-    const int groups_per_kv = groups / kv_heads;
-    const dim3 grid(groups, kDf2MaxChunks);
-    cudaStream_t st = (cudaStream_t) stream;
-    launch_pdl(attn_part_tc_kernel<true>, grid, dim3(128), 0, st, q, static_cast<const void*>(kring), static_cast<const void*>(vring), kblk, vblk, anchor_pos, ring_slots, window, kv_heads, groups_per_kv, part, g_attn_variant, tag, epoch, causal);
-    check("attn_part_tc_bf16");
-    launch_pdl(attn_merge_kernel, dim3(groups * 32), dim3(HD), 0, st, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
-    check("attn_merge");
+    launch_pdl(attn_merge_kernel<true>, dim3(groups * 32), dim3(HD), 0, (cudaStream_t) stream, part, anchor_pos, window, static_cast<int8_t*>(xq), xd);
+    check("attn_merge_bf16");
 #else
     (void) q; (void) kring; (void) vring; (void) kblk; (void) vblk; (void) anchor_pos;
     (void) ring_slots; (void) window; (void) q_heads; (void) kv_heads; (void) part;

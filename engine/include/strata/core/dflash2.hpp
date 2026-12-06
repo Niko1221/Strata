@@ -167,12 +167,13 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0, wg_off = 0; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
     /// planar Q8 matrices (1..3 of them, same input width) times the planar activations in xqp_ / xdp_ (ncols columns)
     void gemm(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const uint8_t* xq, const float* xd, bool prefer_tc = false);
+    void gemm_nvfp4(std::initializer_list<const char*> names, std::initializer_list<float*> outs, int ncols, cudaStream_t cs, const void* act);
     bool record_context(const float* taps, int n, cudaStream_t cs, std::string& err, bool rope = true);
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
@@ -194,7 +195,9 @@ private:
     int64_t dpend_lo_ = 0, dpend_hi_ = 0;
     bool make_streams(std::string& err);
     uint64_t vram_ = 0;
-    bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
+    bool q4_ = false;         // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
+    bool nvfp4_ = false;      // Blackwell sm_120a native mxf4nvf4 drafter body (load-time Q4_0 -> NVFP4, same VRAM)
+    float* w_g_ = nullptr;    // per-row global FP32 scales for all NVFP4 body matrices (shared when blob_shared_)
     static constexpr int kMaxLayers = 8;
     int conv_stride() const { return 4 * (N_ / group_); }  // two convolutions of two taps each
     // DF2P v1 Flash-Next defaults; cfg records override these before allocation.
@@ -212,6 +215,10 @@ private:
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+    uint8_t* head_nvfp4_ = nullptr; ///< bind-time NVFP4 repacked draft head (L2-resident ~46.7 MiB for 40.5K vocab)
+    float* head_wg_ = nullptr;      ///< per-row global FP32 scales for head_nvfp4_
+    uint32_t* head_top_scratch_ = nullptr; ///< fused per-CTA top-16 scratch [kDrafts][kDf2Nvfp4HeadBlocks][16][2]
+    bool head_nvfp4_on_ = false;
     bool bound_ = false;
 
     // device buffers
@@ -231,6 +238,9 @@ private:
     float* xdp_ = nullptr;
     uint8_t* xqc_ = nullptr;        ///< the same for the context update, which runs beside the block
     float* xdc_ = nullptr;
+    void* act_blk_ = nullptr;       ///< pre-swizzled NVFP4 block activations (L1-resident)
+    void* act_mlp_ = nullptr;       ///< pre-swizzled NVFP4 fused SwiGLU output for mlp.down_proj
+    void* act_ctx_ = nullptr;       ///< pre-swizzled NVFP4 context activations (runs beside act_blk_ on cs2_)
     cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
