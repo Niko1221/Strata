@@ -12026,32 +12026,40 @@ int main(int argc, char** argv) {
                 for (size_t i = 0; i < host_res.size(); ++i)
                     if (host_res[i] >= band.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
                 std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-                auto vacate_slot = [&](int64_t s) {
-                    ++gave;
-                    if (const int32_t oi = owner[(size_t) s]; oi >= 0) {
-                        const int64_t layer = oi / g.n_expert;
-                        int32_t vi = -1;
-                        if (!cold.empty() && cold.back().first < heat(oi)) {
-                            vi = cold.back().second;
-                            const int32_t vs = host_res[(size_t) vi];
-                            nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
-                            if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
-                                cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) s),
-                                           (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
-                                vi = -1;
-                            else {
-                                cold.pop_back();
-                                host_res[(size_t) oi] = vs;
-                                host_res[(size_t) vi] = strata::core::kNotResident;
-                                ++moved;
-                            }
-                        }
-                        if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
-                        ++kvg.evicted;
+                std::vector<std::pair<float, int64_t>> victims;
+                auto collect_victims = [&](int64_t a, int64_t b) {
+                    for (int64_t s = a; s < b; ++s) {
+                        ++gave;
+                        if (const int32_t oi = owner[(size_t) s]; oi >= 0) victims.emplace_back(heat(oi), s);
                     }
                 };
-                for (int64_t s = lo0 - 1; s >= band.lo; --s) vacate_slot(s);
-                for (int64_t s = top0; s < band.top; ++s) vacate_slot(s);
+                collect_victims(band.lo, lo0);
+                collect_victims(top0, band.top);
+                std::sort(victims.begin(), victims.end(), [](const auto& a, const auto& b) {
+                    return a.first != b.first ? a.first > b.first : a.second < b.second;
+                });
+                for (const auto& [vh, s] : victims) {
+                    const int32_t oi = owner[(size_t) s];
+                    const int64_t layer = oi / g.n_expert;
+                    int32_t vi = -1;
+                    if (!cold.empty() && cold.back().first < vh) {
+                        vi = cold.back().second;
+                        const int32_t vs = host_res[(size_t) vi];
+                        nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
+                        if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
+                            cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) s),
+                                       (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
+                            vi = -1;
+                        else {
+                            cold.pop_back();
+                            host_res[(size_t) oi] = vs;
+                            host_res[(size_t) vi] = strata::core::kNotResident;
+                            ++moved;
+                        }
+                    }
+                    if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    ++kvg.evicted;
+                }
                 kvg.lo = band.lo;
                 kvg.top = band.top;
             }
@@ -21364,11 +21372,14 @@ int main(int argc, char** argv) {
                     const bool kv_narrowed = kvg.on && kvg.from_cache && p.cache == &xcache && kvg.lo < kvg.top;
                     const int64_t min_first = strata::core::kv_lend_min_first(g_lend_keep, kv_narrowed, kvg.lo, kvg.top);
                     if (!p.lent.empty()) {
+                        if (kv_narrowed && p.first_now < kvg.top) {
+                            e = "prefill: active prompt loan overlaps unmapped elastic K/V slots";
+                            return false;
+                        }
                         // its current loan already covers this: the chunk, and (a fused layout) the tail the segment's last
                         // chunk needs when it is read in the loan's own chunks
-                        if (p.first_now >= min_first &&
-                            (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
-                                                          : want <= p.lent_chunk)) continue;
+                        if (tail_ok && !dbg_tail_noreuse ? lr::reuse_ok(want, tokens, p.lent_chunk, p.sp->tail_room(), floor_t)
+                                                         : want <= p.lent_chunk) continue;
                         // ONLY this participant's loan goes back: `refill` would return the other participants'
                         // loans too, and their buffers are still laid out in their caches - marking those slots
                         // resident again would hand the next window a prompt buffer in place of an expert

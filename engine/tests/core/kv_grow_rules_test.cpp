@@ -111,6 +111,10 @@ int main() {
         CHECK(kv_lend_fit_chunk(6656, 75, non_mono) == 256);      // guaranteed fallback to min_chunk
         CHECK(kv_lend_fit_chunk(6656, 50, non_mono) == 0);        // nothing fits
         CHECK(kv_lend_fit_chunk(128, 80, non_mono, 128) == 128);  // sub-256 min_chunk
+        CHECK(kv_lend_fit_chunk(0, 80, non_mono) == 0);
+        CHECK(kv_lend_fit_chunk(512, 0, non_mono) == 0);
+        auto non256_floor = [](int64_t c) -> int64_t { return c <= 300 ? 90 : 150; };
+        CHECK(kv_lend_fit_chunk(512, 100, non256_floor, 300) == 300);  // non-256 min_chunk > 256
     }
 
     // kv_grow_trim_plan: restores retreated prompt-loan tail [c_init, c1) FIRST, then [c0, c_init)
@@ -194,6 +198,89 @@ int main() {
         run_sub2m_cycle(1048576, 129, 129, 450);  // 1.0 MiB slots, odd unaligned top_init == floor
         run_sub2m_cycle(838860, 129, 128, 500);   // 0.8 MiB slots, 1-slot gap inside shared left boundary chunk
         run_sub2m_cycle(1073741, 253, 128, 814);  // ~1.02 MiB heterogeneous-like Qwen4 UD-IQ2_S geometry
+    }
+
+    // kv_grow_plan_band with 2 MiB VMM chunk rounding: never vacates boundary slots for 0 freed chunks,
+    // preserves chunks straddling top_init, and composes cleanly across heterogeneous multi-cycle grow/trim
+    {
+        constexpr uint64_t G = 2ull << 20;
+        auto freeable_uniform = [&](uint64_t slot_bytes) {
+            return [slot_bytes](int64_t lo, int64_t top) -> int64_t {
+                const int64_t c0 = (int64_t) (((uint64_t) lo * slot_bytes + G - 1) / G);
+                const int64_t c1 = (int64_t) (((uint64_t) top * slot_bytes) / G);
+                return c1 > c0 ? c1 - c0 : 0;
+            };
+        };
+        // top_cap == top_init + 1 on 1.02 MiB slots yields 0 chunks: band must stay unchanged (no false retreat)
+        const KvGrowBand b0 = kv_grow_plan_band(290, 290, 2836, 2835, 80, true, 50, 0, freeable_uniform(1073741));
+        CHECK(b0.lo == 290 && b0.top == 290);
+        // Unaligned floor (129) on 1.0 MiB slots shares chunk 64 with slot 128: tightens lo back to 130
+        const KvGrowBand b1 = kv_grow_plan_band(253, 253, 2106, 129, 80, false, 100, 0, freeable_uniform(1048576));
+        CHECK(b1.lo == 130 && b1.top == 253 && freeable_uniform(1048576)(b1.lo, b1.top) == 61);
+        // Chunk 64 straddles top_init == 129 (1.0 MiB slots, floor == 128): keeps both moved endpoints [128, 130)
+        const KvGrowBand b2 = kv_grow_plan_band(129, 129, 500, 128, 80, true, 1, 0, freeable_uniform(1048576));
+        CHECK(b2.lo == 128 && b2.top == 130 && freeable_uniform(1048576)(b2.lo, b2.top) == 1);
+
+        // Heterogeneous 0.7 MiB..4.5 MiB slot table: grow -> partial trim -> grow -> full trim + floor > top_init
+        const int64_t slots = 360;
+        std::vector<uint64_t> off((size_t) slots + 1, 0);
+        constexpr uint64_t kSizes[4] = {734003, 1363148, 2621440, 4718592};
+        for (int64_t s = 0; s < slots; ++s) off[(size_t) (s + 1)] = off[(size_t) s] + kSizes[(size_t) (s & 3)];
+        const int64_t n_chunks = (int64_t) ((off[(size_t) slots] + G - 1) / G);
+        auto run_hetero = [&](int64_t top_init, int64_t floor_s) {
+            std::vector<uint8_t> mapped((size_t) n_chunks, 1);
+            int64_t lo = top_init, top = top_init;
+            std::vector<int> evicted((size_t) slots, 0), refilled((size_t) slots, 0);
+            auto freeable = [&](int64_t l, int64_t t) -> int64_t {
+                const int64_t c0 = (int64_t) ((off[(size_t) l] + G - 1) / G);
+                const int64_t c1 = (int64_t) (off[(size_t) t] / G);
+                int64_t n = 0;
+                for (int64_t c = c0; c < c1; ++c) n += mapped[(size_t) c];
+                return n;
+            };
+            auto slot_mapped = [&](int64_t s) -> bool {
+                const int64_t a = (int64_t) (off[(size_t) s] / G);
+                const int64_t b = (int64_t) ((off[(size_t) (s + 1)] + G - 1) / G);
+                for (int64_t c = a; c < b; ++c)
+                    if (!mapped[(size_t) c]) return false;
+                return true;
+            };
+            auto do_grow = [&](int64_t need) {
+                const KvGrowBand nb = kv_grow_plan_band(lo, top, slots, floor_s, 40, true, need, 0, freeable);
+                for (int64_t s = nb.lo; s < lo; ++s) ++evicted[(size_t) s];
+                for (int64_t s = top; s < nb.top; ++s) ++evicted[(size_t) s];
+                lo = nb.lo;
+                top = nb.top;
+                const int64_t u0 = (int64_t) ((off[(size_t) lo] + G - 1) / G);
+                const int64_t u1 = (int64_t) (off[(size_t) top] / G);
+                for (int64_t c = u0; c < u1; ++c) mapped[(size_t) c] = 0;
+                CHECK(lo + (slots - top) >= std::min<int64_t>(floor_s, slots));
+            };
+            auto do_trim = [&](int64_t spare) {
+                const int64_t c0 = (int64_t) (off[(size_t) lo] / G);
+                const int64_t c1 = (int64_t) (off[(size_t) top] / G);
+                const int64_t ci = (int64_t) (off[(size_t) top_init] / G);
+                const KvTrimRemap pl = kv_grow_trim_plan(c0, c1, ci, top > top_init, spare,
+                                                         [&](int64_t c) { return mapped[(size_t) c] != 0; });
+                for (int64_t c = pl.top_lo; c < pl.top_hi; ++c) mapped[(size_t) c] = 1;
+                for (int64_t c = pl.front_lo; c < pl.front_hi; ++c) mapped[(size_t) c] = 1;
+                const int64_t lo0 = lo, top0 = top;
+                const KvGrowBand tb = kv_grow_trim_bounds(lo, top, top_init, slot_mapped);
+                lo = tb.lo;
+                top = tb.top;
+                CHECK(lo <= top && lo <= top_init && top >= top_init);
+                for (int64_t s = lo0; s < lo; ++s) ++refilled[(size_t) s];
+                for (int64_t s = top; s < top0; ++s) ++refilled[(size_t) s];
+            };
+            do_grow(120);
+            do_trim(40);
+            do_grow(80);
+            do_trim(n_chunks);
+            CHECK(lo == top_init && top == top_init);
+            for (int64_t s = 0; s < slots; ++s) CHECK(evicted[(size_t) s] == refilled[(size_t) s]);
+        };
+        run_hetero(110, 64);    // standard grow -> partial trim -> grow -> full trim
+        run_hetero(110, 240);   // STRATA_KV_GROW_FLOOR > top_init multi-cycle
     }
 
     if (failed) {

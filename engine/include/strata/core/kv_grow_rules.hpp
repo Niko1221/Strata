@@ -67,6 +67,8 @@ inline int64_t kv_grow_target(int64_t cells, int64_t step, int64_t max_context) 
 /// 1. Lowers `lo` toward `floor` first so short/medium growth leaves the startup prompt loan region untouched.
 /// 2. Only when `[floor, lo)` is exhausted and `spare_chunks + freeable_chunks(lo, top) < need_chunks`, advances
 ///    `top` up to `kv_grow_top_cap(slots, top, lo, floor, min_loan_slots, can_retreat)`.
+/// 3. Tightens `top` then `lo` back to the narrowest band achieving the same `freeable_chunks`, avoiding vacating
+///    unaligned boundary slots (or shrinking the prompt loan) for zero additional freed VMM chunks.
 template <typename FreeableFn>
 inline KvGrowBand kv_grow_plan_band(int64_t lo, int64_t top, int64_t slots, int64_t floor, int64_t min_loan_slots,
                                     bool can_retreat, int64_t need_chunks, int64_t spare_chunks,
@@ -75,6 +77,9 @@ inline KvGrowBand kv_grow_plan_band(int64_t lo, int64_t top, int64_t slots, int6
     while (spare_chunks + freeable_chunks(b.lo, b.top) < need_chunks && b.lo > floor) --b.lo;
     const int64_t top_cap = kv_grow_top_cap(slots, top, b.lo, floor, min_loan_slots, can_retreat);
     while (spare_chunks + freeable_chunks(b.lo, b.top) < need_chunks && b.top < top_cap) ++b.top;
+    const int64_t gained = freeable_chunks(b.lo, b.top);
+    while (b.top > top && freeable_chunks(b.lo, b.top - 1) == gained) --b.top;
+    while (b.lo < lo && freeable_chunks(b.lo + 1, b.top) == gained) ++b.lo;
     return b;
 }
 
@@ -98,7 +103,7 @@ inline int64_t kv_lend_fit_chunk(int64_t want, int64_t avail_slots, SlotsFn&& sl
         const int64_t k = slots_for(c);
         if (k > 0 && k <= avail_slots) return c;
     }
-    if (floor_c < kStep && floor_c < want) {
+    if (floor_c % kStep != 0 && floor_c < want) {
         const int64_t k = slots_for(floor_c);
         if (k > 0 && k <= avail_slots) return floor_c;
     }
