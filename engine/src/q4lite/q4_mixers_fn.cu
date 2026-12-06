@@ -5,6 +5,7 @@
 // state and the conv history are NOT written; the inputs are kept) and every attention layer with an undo record for the indexer's raw tail.  rollback(pos0, n_keep)
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
 #include "q4_attn.hpp"
+#include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_gdn.hpp"
 #include "q4_mixers.hpp"
@@ -214,6 +215,40 @@ public:
             }
         }
         MX_CK(cudaDeviceSynchronize(), err);
+        // Blackwell Stage 3: build static device pointer tables for single-stream graph-capturable batched serving (C1..C64)
+        batch_dev_ok_ = false;
+        if (S_ > 1 && T_ == 1 && bw::batch_graph_on(device_)) {
+            const int kvf = attn_kv_format();
+            const bool fmt_ok = (kvf == kKvFp16 || kvf == kKvInt8 || kvf == kKvFp8);
+            if (fmt_ok) {
+                std::vector<float*> h_gdn_S(static_cast<size_t>(nl_) * S_, nullptr);
+                std::vector<float*> h_gdn_hist(static_cast<size_t>(nl_) * S_, nullptr);
+                std::vector<AttnState> h_attn_st(static_cast<size_t>(nl_) * S_);
+                for (int il = 0; il < nl_; ++il) {
+                    for (int k = 0; k < S_; ++k) {
+                        const int sl = il + k * nl_;
+                        h_gdn_S[static_cast<size_t>(il) * S_ + k] = gdn_[sl].st.S;
+                        h_gdn_hist[static_cast<size_t>(il) * S_ + k] = gdn_[sl].st.hist;
+                        h_attn_st[static_cast<size_t>(il) * S_ + k] = attn_[sl].st;
+                    }
+                }
+                const bool bok =
+                    cudaMalloc(&d_gdn_S_tab_, h_gdn_S.size() * sizeof(float*)) == cudaSuccess &&
+                    cudaMalloc(&d_gdn_hist_tab_, h_gdn_hist.size() * sizeof(float*)) == cudaSuccess &&
+                    cudaMalloc(&d_attn_st_tab_, h_attn_st.size() * sizeof(AttnState)) == cudaSuccess &&
+                    cudaMalloc(&d_bslot_, static_cast<size_t>(std::max(64, S_)) * sizeof(int32_t)) == cudaSuccess &&
+                    cudaMalloc(&d_bpos_, static_cast<size_t>(std::max(64, S_)) * sizeof(int32_t)) == cudaSuccess &&
+                    cudaMemcpy(d_gdn_S_tab_, h_gdn_S.data(), h_gdn_S.size() * sizeof(float*), cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaMemcpy(d_gdn_hist_tab_, h_gdn_hist.data(), h_gdn_hist.size() * sizeof(float*), cudaMemcpyHostToDevice) == cudaSuccess &&
+                    cudaMemcpy(d_attn_st_tab_, h_attn_st.data(), h_attn_st.size() * sizeof(AttnState), cudaMemcpyHostToDevice) == cudaSuccess;
+                if (bok) {
+                    batch_kv_fmt_ = kvf;
+                    batch_dev_ok_ = true;
+                } else {
+                    (void)cudaGetLastError();
+                }
+            }
+        }
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
             int first = -1;
@@ -263,6 +298,12 @@ public:
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
     void destroy() override {
+        if (d_gdn_S_tab_) { cudaFree(d_gdn_S_tab_); d_gdn_S_tab_ = nullptr; }
+        if (d_gdn_hist_tab_) { cudaFree(d_gdn_hist_tab_); d_gdn_hist_tab_ = nullptr; }
+        if (d_attn_st_tab_) { cudaFree(d_attn_st_tab_); d_attn_st_tab_ = nullptr; }
+        if (d_bslot_) { cudaFree(d_bslot_); d_bslot_ = nullptr; }
+        if (d_bpos_) { cudaFree(d_bpos_); d_bpos_ = nullptr; }
+        batch_dev_ok_ = false;
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
@@ -299,9 +340,68 @@ public:
         if (k == 0) verify_mode_ = false;
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
     }
+    // Blackwell Stage 3: single-stream graph-capturable batched serving (C1..C64, Defect B8 fix)
+    bool batch_graph_ok() const override { return batch_dev_ok_ && m_ != nullptr; }
+    bool batch_prepare_dev(const int* slots_of, const int* pos_of, int B, cudaStream_t s, std::string& err) override {
+        if (!batch_dev_ok_ || B < 1 || B > std::max(64, S_)) { err = "batch_prepare_dev: unavailable or B out of range"; return false; }
+        if (cudaMemcpyAsync(d_bslot_, slots_of, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess ||
+            cudaMemcpyAsync(d_bpos_, pos_of, static_cast<size_t>(B) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            err = "batch_prepare_dev: H2D failed";
+            return false;
+        }
+        return true;
+    }
+    bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        if (!batch_dev_ok_ || B < 1 || B > maxn_) { err = "gdn_batch_dev: out of range"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
+        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+        else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
+        gpu::bw_gdn_batch_step(gs_, gdn_[il].w, d_gdn_S_tab_ + static_cast<size_t>(il) * S_,
+                               d_gdn_hist_tab_ + static_cast<size_t>(il) * S_, d_bslot_, B,
+                               pj_qkv_, pj_z_, pj_a_, pj_b_, gsc_.h, gsc_.gate, gsc_.beta, pj_y_, s);
+        L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
+        gemv_dense(W.out, pj_r_, B, y, D_, s);
+        return true;
+    }
+    bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        (void)x;
+        if (!batch_dev_ok_ || B < 1 || B > maxn_) { err = "attn_batch_dev: out of range"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.q, xr, B, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
+        if (!gpu::bw_attn_batch_step(as_, attn_[il].w, d_attn_st_tab_ + static_cast<size_t>(il) * S_, batch_kv_fmt_, max_ctx_,
+                                     asc_, d_bslot_, d_bpos_, B, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s)) {
+            err = "attn_batch_dev: unsupported KV format";
+            return false;
+        }
+        L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, B, y, D_, s);
+        return true;
+    }
+    void batch_committed(const int* slots_of, const int* pos_of, int B) override {
+        for (int r = 0; r < B; ++r) {
+            const int base_r = slots_of[r] * nl_ * T_;
+            for (int il = 0; il < nl_; ++il) pos_[il + base_r] = pos_of[r] + 1;
+        }
+    }
+
     // one decode token per row r of x [B][D]: row r belongs to slot slots[r] at position pos[r].  The projections run once over the B rows (the weights are read once);
     // only the recurrences / attention run per slot, on that slot's state (the kernels of the single-slot path, N = 1: the same arithmetic as a lone request)
     bool gdn_batch(int il, const float* x, const float* xr, int B, const int* slots_of, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
+        if (batch_dev_ok_ && B >= 2 && B <= 64) {
+            if (!batch_prepare_dev(slots_of, pos_of, B, s, err)) return false;
+            if (!gdn_batch_dev(il, x, xr, B, y, s, err)) return false;
+            for (int r = 0; r < B; ++r) pos_[il + slots_of[r] * nl_ * T_] = pos_of[r] + 1;
+            return true;
+        }
         namespace L = strata::ling32::gpu;
         if (B < 1 || B > maxn_) { err = "gdn_batch: B out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
@@ -324,6 +424,12 @@ public:
         return true;
     }
     bool attn_batch(int il, const float* x, const float* xr, int B, const int* slots_of, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
+        if (batch_dev_ok_ && B >= 2 && B <= 64) {
+            if (!batch_prepare_dev(slots_of, pos_of, B, s, err)) return false;
+            if (!attn_batch_dev(il, x, xr, B, y, s, err)) return false;
+            for (int r = 0; r < B; ++r) pos_[il + slots_of[r] * nl_ * T_] = pos_of[r] + 1;
+            return true;
+        }
         namespace L = strata::ling32::gpu;
         (void) x;
         if (B < 1 || B > maxn_) { err = "attn_batch: B out of range"; return false; }
@@ -710,6 +816,14 @@ private:
     void* gdn_l2_base_ = nullptr;
     size_t gdn_l2_bytes_ = 0;
     cudaStream_t l2_pin_stream_ = nullptr;
+    // Blackwell Stage 3: device pointer tables for single-stream graph-capturable batched serving
+    bool batch_dev_ok_ = false;
+    int batch_kv_fmt_ = 0;
+    float** d_gdn_S_tab_ = nullptr;
+    float** d_gdn_hist_tab_ = nullptr;
+    AttnState* d_attn_st_tab_ = nullptr;
+    int32_t* d_bslot_ = nullptr;
+    int32_t* d_bpos_ = nullptr;
     bool verify_mode_ = false, global_ = false;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     KvElastic* ke_ = nullptr;

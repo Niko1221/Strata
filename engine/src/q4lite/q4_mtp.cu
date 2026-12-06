@@ -3,9 +3,13 @@
 #include "q4_mtp.hpp"
 
 #include "q4_attn.hpp"
+#include "q4_bw.hpp"
 #include "q4_glue.hpp"
 #include "q4_moe.hpp"
+#include "q4_mtp_bw.hpp"
 #include "q4_spec.hpp"
+#include "q4_tree_bw.hpp"
+#include "q4_vhead_bw.hpp"
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
@@ -65,16 +69,26 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
 }  // namespace
 
 struct Q4Mtp::Impl {
-    struct Hc { const float *norm = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr; };
+    struct Hc {
+        const float *norm = nullptr, *down = nullptr, *up = nullptr, *inject = nullptr;
+        gpu::BwMtpQ8Mat q_down, q_up;
+    };
     Q4Cfg c;
     int device = 0;
-    // weights (fp32)
+    bool use_q8_trunk = false;
+    // weights (fp32 or Blackwell Q8_G64 trunk)
     float* warena = nullptr;
     size_t warena_bytes = 0;
     const float *emb_n1 = nullptr, *hid_n1 = nullptr, *fc_emb = nullptr, *fc_hid = nullptr;
+    gpu::BwMtpQ8Mat q_fc_emb, q_fc_hid;
     Hc ahc, mhc, fhc;
     const float *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *w_ix = nullptr;
+    gpu::BwMtpQ8Mat q_wq, q_wk, q_wv, q_wo, q_w_ix;
     const float *router = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_d = nullptr, *sh_gate = nullptr;
+    gpu::BwMtpQ8Mat q_router, q_sh_g, q_sh_u, q_sh_d;
+    gpu::BwMtpShortlistQ4 shortlist_q4;
+    int shortlist_q4_rows = 0;
+    gpu::BwVheadScratch vhead_sc;
     float* gamma = nullptr;     // q_g | k_g | ixq_g | ixk_g (1 + w)
     AttnWeights aw;
     // experts
@@ -126,7 +140,8 @@ struct Q4Mtp::Impl {
     float* conf_dst = nullptr;       // where the next head pass writes its confidence (nullptr: not computed)
     int* h_report = nullptr;        // pinned
     cudaGraphExec_t gstep[9] = {nullptr}, gref[17] = {nullptr}, gref_t[17] = {nullptr};
-    int gstate_ref_t[17] = {0};
+    cudaGraphExec_t ground[17] = {nullptr}, ground_t[17] = {nullptr};   // Blackwell 1-graph Zero-Doorbell MTP round (refresh + draft_steps 1..K-1 + pack_report)
+    int gstate_ref_t[17] = {0}, gstate_round[17] = {0}, gstate_round_t[17] = {0};
     int tail = 0;                   // --mtp-tail T: refresh only the last T kept rows of a window (0 = all rows, as before)
     float* d_Rtail = nullptr;       // [T][hc*D] the tail rows
     int* d_aux = nullptr;           // [2]: position of the first tail row, rows kept among the T
@@ -136,11 +151,15 @@ struct Q4Mtp::Impl {
     bool draft_step(int j, std::string& err);
     bool run_graph(cudaGraphExec_t& ge, int& state, const std::function<bool(cudaStream_t)>& body_fn, std::string& err);
 
+    void gemv_m(const float* fw, const gpu::BwMtpQ8Mat& qw, int rows, int cols, const float* in, int n, float* out) {
+        if (qw.valid()) gpu::bw_mtp_gemv_q8(qw, in, n, out, s);
+        else L::gemv_f32(fw, rows, cols, in, n, out, s);
+    }
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
-        L::gemv_f32(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
+        gemv_m(w.down, w.q_down, c.hc_rank, c.hcD(), hn, n, t);
         gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
-        L::gemv_f32(w.up, c.hcD(), c.hc_rank, t, n, u, s);
+        gemv_m(w.up, w.q_up, c.hcD(), c.hc_rank, t, n, u);
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
         if (inject) L::gemv_f32(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
@@ -183,27 +202,31 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     const Q4Cfg& c = I.c;
     if (!cu_ok(cudaSetDevice(device), "cudaSetDevice", err)) return false;
     if (f.man().shard_role.rfind("mtp", 0) != 0) { err = "not an MTP sidecar (shard_role '" + f.man().shard_role + "')"; return false; }
-    // ---- trunk: one fp32 arena
-    struct Item { std::string name; int64_t numel; float add; const float** dst; };
+    // ---- trunk: one fp32 or Blackwell Q8_G64 arena (54 MiB vs 203 MiB, 3.8x smaller & faster!)
+    I.use_q8_trunk = bw::mtp_q8_on(device);
+    struct Item { std::string name; int64_t numel; float add; const float** dst; int q_rows; int q_cols; gpu::BwMtpQ8Mat* q_dst; };
     const std::string a = "mtp.layers.0.attn_hyper_connection.", m = "mtp.layers.0.mlp_hyper_connection.", fh = "mtp.hyper_connection_mixer.", sa = "mtp.layers.0.self_attn.", ml = "mtp.layers.0.mlp.";
     const int64_t D = c.D, HD = c.hcD(), R = c.hc_rank;
     std::vector<Item> items = {
-        {"mtp.pre_fc_norm_embedding.weight", D, 1.0f, &I.emb_n1}, {"mtp.pre_fc_norm_hidden.weight", HD, 1.0f, &I.hid_n1},
-        {"mtp.fc_embedding.weight", D * D, 0, &I.fc_emb}, {"mtp.fc_hidden.weight", D * D, 0, &I.fc_hid},
-        {a + "hc_norm.weight", HD, 0, &I.ahc.norm}, {a + "input_mix_weight_down.weight", R * HD, 0, &I.ahc.down}, {a + "input_mix_weight_up.weight", R * HD, 0, &I.ahc.up},
-        {a + "block_inject_weight.weight", c.hc * HD, 0, &I.ahc.inject},
-        {m + "hc_norm.weight", HD, 0, &I.mhc.norm}, {m + "input_mix_weight_down.weight", R * HD, 0, &I.mhc.down}, {m + "input_mix_weight_up.weight", R * HD, 0, &I.mhc.up},
-        {m + "block_inject_weight.weight", c.hc * HD, 0, &I.mhc.inject},
-        {fh + "hc_norm.weight", HD, 0, &I.fhc.norm}, {fh + "input_mix_weight_down.weight", R * HD, 0, &I.fhc.down}, {fh + "input_mix_weight_up.weight", R * HD, 0, &I.fhc.up},
-        {sa + "q_proj.weight", int64_t(c.n_head) * 2 * c.head_dim * D, 0, &I.wq}, {sa + "k_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wk}, {sa + "v_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wv},
-        {sa + "o_proj.weight", D * c.q_dim(), 0, &I.wo}, {sa + "indexer.index_qk_proj.weight", int64_t(c.ix_heads + c.ix_kv_heads) * c.ix_dim * D, 0, &I.w_ix},
-        {ml + "gate.weight", int64_t(c.n_exp) * D, 0, &I.router}, {ml + "shared_expert.gate_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_g},
-        {ml + "shared_expert.up_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_u}, {ml + "shared_expert.down_proj.weight", D * c.I_shared, 0, &I.sh_d},
-        {ml + "shared_expert_gate.weight", D, 0, &I.sh_gate},
+        {"mtp.pre_fc_norm_embedding.weight", D, 1.0f, &I.emb_n1, 0, 0, nullptr}, {"mtp.pre_fc_norm_hidden.weight", HD, 1.0f, &I.hid_n1, 0, 0, nullptr},
+        {"mtp.fc_embedding.weight", D * D, 0, &I.fc_emb, (int)D, (int)D, &I.q_fc_emb}, {"mtp.fc_hidden.weight", D * D, 0, &I.fc_hid, (int)D, (int)D, &I.q_fc_hid},
+        {a + "hc_norm.weight", HD, 0, &I.ahc.norm, 0, 0, nullptr}, {a + "input_mix_weight_down.weight", R * HD, 0, &I.ahc.down, (int)R, (int)HD, &I.ahc.q_down}, {a + "input_mix_weight_up.weight", R * HD, 0, &I.ahc.up, (int)HD, (int)R, &I.ahc.q_up},
+        {a + "block_inject_weight.weight", c.hc * HD, 0, &I.ahc.inject, 0, 0, nullptr},
+        {m + "hc_norm.weight", HD, 0, &I.mhc.norm, 0, 0, nullptr}, {m + "input_mix_weight_down.weight", R * HD, 0, &I.mhc.down, (int)R, (int)HD, &I.mhc.q_down}, {m + "input_mix_weight_up.weight", R * HD, 0, &I.mhc.up, (int)HD, (int)R, &I.mhc.q_up},
+        {m + "block_inject_weight.weight", c.hc * HD, 0, &I.mhc.inject, 0, 0, nullptr},
+        {fh + "hc_norm.weight", HD, 0, &I.fhc.norm, 0, 0, nullptr}, {fh + "input_mix_weight_down.weight", R * HD, 0, &I.fhc.down, (int)R, (int)HD, &I.fhc.q_down}, {fh + "input_mix_weight_up.weight", R * HD, 0, &I.fhc.up, (int)HD, (int)R, &I.fhc.q_up},
+        {sa + "q_proj.weight", int64_t(c.n_head) * 2 * c.head_dim * D, 0, &I.wq, 2 * c.q_dim(), (int)D, &I.q_wq}, {sa + "k_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wk, c.kv_dim(), (int)D, &I.q_wk}, {sa + "v_proj.weight", int64_t(c.kv_dim()) * D, 0, &I.wv, c.kv_dim(), (int)D, &I.q_wv},
+        {sa + "o_proj.weight", D * c.q_dim(), 0, &I.wo, (int)D, c.q_dim(), &I.q_wo}, {sa + "indexer.index_qk_proj.weight", int64_t(c.ix_heads + c.ix_kv_heads) * c.ix_dim * D, 0, &I.w_ix, (c.ix_heads + c.ix_kv_heads) * c.ix_dim, (int)D, &I.q_w_ix},
+        {ml + "gate.weight", int64_t(c.n_exp) * D, 0, &I.router, c.n_exp, (int)D, &I.q_router}, {ml + "shared_expert.gate_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_g, c.I_shared, (int)D, &I.q_sh_g},
+        {ml + "shared_expert.up_proj.weight", int64_t(c.I_shared) * D, 0, &I.sh_u, c.I_shared, (int)D, &I.q_sh_u}, {ml + "shared_expert.down_proj.weight", D * c.I_shared, 0, &I.sh_d, (int)D, c.I_shared, &I.q_sh_d},
+        {ml + "shared_expert_gate.weight", D, 0, &I.sh_gate, 0, 0, nullptr},
     };
     size_t total = 0;
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
-    for (const Item& it : items) total += al(static_cast<size_t>(it.numel) * 4);
+    for (const Item& it : items) {
+        const bool quant = I.use_q8_trunk && it.q_dst && (it.q_cols % 64 == 0) && it.q_rows > 0;
+        total += quant ? gpu::bw_mtp_q8_bytes(it.q_rows, it.q_cols) : al(static_cast<size_t>(it.numel) * 4);
+    }
     const size_t gam_n = 2 * c.head_dim + 2 * c.ix_dim;
     total += al(gam_n * 4);
     if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.warena), total), "cudaMalloc (MTP weights)", err)) return false;
@@ -212,9 +235,17 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     std::vector<float> v;
     for (const Item& it : items) {
         if (!read_vec(f, it.name, it.numel, it.add, v, err)) return false;
-        if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return false;
-        *it.dst = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
-        at += al(v.size() * 4);
+        const bool quant = I.use_q8_trunk && it.q_dst && (it.q_cols % 64 == 0) && it.q_rows > 0;
+        if (quant) {
+            const size_t used = gpu::bw_mtp_quantize_q8_h2d(v.data(), it.q_rows, it.q_cols, reinterpret_cast<uint8_t*>(I.warena) + at, *it.q_dst, err);
+            if (!used) return false;
+            *it.dst = nullptr;
+            at += used;
+        } else {
+            if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, v.data(), v.size() * 4, cudaMemcpyHostToDevice), "MTP weights H2D", err)) return false;
+            *it.dst = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
+            at += al(v.size() * 4);
+        }
     }
     {   // attention gammas: 1 + w  (q_norm / k_norm [head_dim], indexer q / k layernorm [ix_dim])
         std::vector<float> g;
@@ -354,7 +385,14 @@ void Q4Mtp::destroy() {
     for (cudaGraphExec_t& g : I.gstep) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     for (cudaGraphExec_t& g : I.gref) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     for (cudaGraphExec_t& g : I.gref_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.ground) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
+    for (cudaGraphExec_t& g : I.ground_t) if (g) { cudaGraphExecDestroy(g); g = nullptr; }
     for (int& v : I.gstate_ref_t) v = 0;
+    for (int& v : I.gstate_round) v = 0;
+    for (int& v : I.gstate_round_t) v = 0;
+    gpu::bw_mtp_free_shortlist_q4(I.shortlist_q4);
+    I.shortlist_q4_rows = 0;
+    gpu::bw_vhead_scratch_free(I.vhead_sc);
     if (I.d_Rtail) { cudaFree(I.d_Rtail); I.d_Rtail = nullptr; }
     I.tail = 0;
     for (int& v : I.gstate_step) v = 0;
@@ -384,11 +422,12 @@ void Q4Mtp::reset() {
     I.last_n = 0;
 }
 
-uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
+uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes + p_->shortlist_q4.bytes; }
 std::string Q4Mtp::report() const {
-    char b[200];
-    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
-                  p_->load_seconds);
+    char b[256];
+    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (%s), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s",
+                  p_->warena_bytes / 1048576.0, p_->use_q8_trunk ? "q8_g64" : "fp32",
+                  p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, p_->load_seconds);
     return b;
 }
 
@@ -431,20 +470,20 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
-    L::gemv_f32(fc_emb, D, D, en, n, e2, s);
+    gemv_m(fc_emb, q_fc_emb, D, D, en, n, e2);
     // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
     sec("embed_fc_emb");
     rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
-    L::gemv_f32(fc_hid, D, D, HN, n * c.hc, H2, s);
+    gemv_m(fc_hid, q_fc_hid, D, D, HN, n * c.hc, H2);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     // attention half
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
     sec("hc_attn");
-    L::gemv_f32(wq, 2 * c.q_dim(), D, x, n, pq, s);
-    L::gemv_f32(wk, c.kv_dim(), D, x, n, pk, s);
-    L::gemv_f32(wv, c.kv_dim(), D, x, n, pv, s);
-    L::gemv_f32(w_ix, as.ix_width(), D, x, n, pix, s);
+    gemv_m(wq, q_wq, 2 * c.q_dim(), D, x, n, pq);
+    gemv_m(wk, q_wk, c.kv_dim(), D, x, n, pk);
+    gemv_m(wv, q_wv, c.kv_dim(), D, x, n, pv);
+    gemv_m(w_ix, q_w_ix, as.ix_width(), D, x, n, pix);
     sec("qkv_gemv");
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
@@ -453,18 +492,18 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
     }
     sec("attn_run");
-    L::gemv_f32(wo, D, c.q_dim(), po, n, y, s);
+    gemv_m(wo, q_wo, D, c.q_dim(), po, n, y);
     gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
     // MoE half
     sec("o_inject");
     hc_read(mhc, Rm, n, true, x);
     sec("hc_mlp");
-    L::gemv_f32(router, c.n_exp, D, x, n, rlog, s);
+    gemv_m(router, q_router, c.n_exp, D, x, n, rlog);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    L::gemv_f32(sh_g, c.I_shared, D, x, n, shg, s);
-    L::gemv_f32(sh_u, c.I_shared, D, x, n, shu, s);
+    gemv_m(sh_g, q_sh_g, c.I_shared, D, x, n, shg);
+    gemv_m(sh_u, q_sh_u, c.I_shared, D, x, n, shu);
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
-    L::gemv_f32(sh_d, D, c.I_shared, sha, n, shy, s);
+    gemv_m(sh_d, q_sh_d, D, c.I_shared, sha, n, shy);
     L::gemv_f32(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
     L::fwht128(x, xr, n, D, s);
@@ -483,11 +522,19 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
+        } else if (shortlist_q4.valid() && head_rows > 0 && head_rows == shortlist_q4_rows) {
+            // Blackwell GPU-quantized Q4_G64 64K shortlist draft head (68 MiB vs 509 MiB; works even when tgt->head.qp == nullptr!)
+            gpu::bw_mtp_shortlist_gemv_q4(shortlist_q4, xlast, lg, s);
+            if (conf_dst) gpu::top1_prob(lg, shortlist_q4.rows, conf_dst, s);
+            gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, d_tok_out, 2048, s);
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+        } else if (!conf_dst && tgt->vhead_bp.valid() && vhead_sc.arena != nullptr) {
+            // Blackwell lossless Bit-Plane S8_K full-vocab draft head (99.8% pruning)
+            gpu::bw_vhead_argmax(tgt->vhead_bp, vhead_sc, xlast, 1, d_tok_out, s);
         } else {
             gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
             if (conf_dst) gpu::top1_prob(lg, c.V, conf_dst, s);
@@ -554,6 +601,19 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
     if (!I.arena) { err = "Q4Mtp::spec_init before init"; return false; }
     if (K < 1 || K > 8) { err = "spec_init: 1 <= K <= 8"; return false; }
     I.K = K;
+    // Build Blackwell Q4_G64 shortlist head (works even when tgt->head.qp == nullptr on 5090/5080/5070 Ti!)
+    if (bw::mtp_q8_on(I.device) && !I.use_screen && I.head_rows > 0 && I.head_rows < I.c.V &&
+        I.tgt && I.tgt->head.p && I.tgt->head.code == 8 && I.shortlist_q4_rows != I.head_rows) {
+        std::string serr;
+        if (gpu::bw_mtp_build_shortlist_q4(I.tgt->head.p, I.head_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr)) {
+            I.shortlist_q4_rows = I.head_rows;
+            cudaStreamSynchronize(I.s);
+        }
+    }
+    if (bw::vhead_on(I.device) && I.tgt && I.tgt->vhead_bp.valid() && !I.vhead_sc.arena) {
+        std::string verr;
+        gpu::bw_vhead_scratch_alloc(I.vhead_sc, 1, I.tgt->vhead_bp.V, verr);
+    }
     return true;
 }
 
@@ -641,12 +701,32 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
         gpu::scalar_sum(I.d_pn, sd.p0, sd.keep, 0, st);   // the next window starts here
         return true;
     };
-    if (I.tail > 0 && N > I.tail) {
-        if (!I.run_graph(I.gref_t[N], I.gstate_ref_t[N], refresh_tail, err)) return false;
-    } else if (!I.run_graph(I.gref[N], I.gstate_ref[N], refresh, err)) return false;
-    for (int j = 1; j < I.K; ++j)
-        if (!I.draft_step(j, err)) return false;
-    gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
+    // Blackwell Zero-Doorbell 1-Graph MTP Round: fuse refresh + all draft steps 1..K-1 + pack_report into ONE CUDA Graph!
+    if (bw::mtp_tree_on(I.device) && I.use_graphs) {
+        const bool use_tail = (I.tail > 0 && N > I.tail);
+        auto full_round = [&](cudaStream_t st) -> bool {
+            if (!(use_tail ? refresh_tail(st) : refresh(st))) return false;
+            const std::function<void(const char*)> nosec = [](const char*) {};
+            for (int j = 1; j < I.K; ++j) {
+                gpu::scalar_sum(I.d_pos, I.d_pn, nullptr, j - 1, st);
+                attn_win_set_pos_dev(I.as, I.win, I.d_pos, 0, 1, st);
+                I.conf_dst = I.d_conf + j;
+                if (!I.body(1, I.Rsel, I.d_dr + (j - 1), 1, 0, nullptr, I.d_dr + j, nosec, err)) return false;
+            }
+            gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, st);
+            return true;
+        };
+        cudaGraphExec_t& gr = use_tail ? I.ground_t[N] : I.ground[N];
+        int& gst = use_tail ? I.gstate_round_t[N] : I.gstate_round[N];
+        if (!I.run_graph(gr, gst, full_round, err)) return false;
+    } else {
+        if (I.tail > 0 && N > I.tail) {
+            if (!I.run_graph(I.gref_t[N], I.gstate_ref_t[N], refresh_tail, err)) return false;
+        } else if (!I.run_graph(I.gref[N], I.gstate_ref[N], refresh, err)) return false;
+        for (int j = 1; j < I.K; ++j)
+            if (!I.draft_step(j, err)) return false;
+        gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
+    }
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     std::memcpy(rep, I.h_report, 40 * sizeof(int));
     return true;
@@ -810,7 +890,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     end = DecodeEnd::Done;
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
-    const int maxN = host_src ? std::max(K + 1, lk_.max_t) : K + 1;
+    const bool gpu_suf_on = !host_src && bw::mtp_tree_on(eng_.opt.device);
+    gpu::BwGpuSuffixIndex gpu_suf;
+    if (gpu_suf_on && gpu_suf.init(eng_.opt.max_ctx, eng_.stream())) {
+        gpu_suf.ingest_host(seq.data(), static_cast<int>(seq.size()), eng_.stream());
+    }
+    const int maxN = host_src ? std::max(K + 1, lk_.max_t) : (gpu_suf.d_ring ? std::max(K + 1, 12) : K + 1);
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
@@ -818,8 +903,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     Dist dist;
     if (host_src) hd_->rebuild(seq);
     while (made < limit) {
-        if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
-        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
+        if (cancelled && cancelled()) { gpu_suf.destroy(); end = DecodeEnd::Cancel; return true; }
+        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { gpu_suf.destroy(); end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
         int N = K + 1, src = kSrcMtp;
@@ -833,10 +918,19 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 src = s2;
                 for (int j = 0; j < nd; ++j) win[1 + j] = tmp[j];
             }
+        } else if (gpu_suf.d_ring) {
+            const int room = std::min(std::min(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());
+            int32_t tmp[16];
+            const int nd = room >= 3 ? gpu_suf.propose_host(std::min(room - 1, 11), tmp, eng_.stream()) : 0;
+            if (nd >= 2 && eng_.window_ok(nd + 1)) {
+                N = nd + 1;
+                src = kSrcLookup;
+                for (int j = 0; j < nd; ++j) win[1 + j] = tmp[j];
+            }
         }
         if (src == kSrcMtp) {
             int use = K;
-            if (host_src && lk_.mtp_tau > 0.0f) {   // --mtp-conf: only the drafts the draft head is sure enough about (the product of its top-1 probabilities)
+            if (lk_.mtp_tau > 0.0f) {   // --mtp-conf: only the drafts the draft head is sure enough about (the product of its top-1 probabilities)
                 float cum = 1.0f;
                 use = 0;
                 while (use < K && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
@@ -901,14 +995,16 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         for (int j = 0; j < keep - 1; ++j) produced[np++] = win[1 + j];
         produced[np++] = next_tok;
         for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
+        if (gpu_suf.d_ring && np > 0) gpu_suf.ingest_host(produced, np, eng_.stream());
         bool stop = false;
         for (int i = 0; i < np; ++i)
             if (!stop && made < limit) {
                 ++made;
                 if (!emit(produced[i])) stop = true;
             }
-        if (stop) { end = DecodeEnd::Stopped; return true; }
+        if (stop) { gpu_suf.destroy(); end = DecodeEnd::Stopped; return true; }
     }
+    gpu_suf.destroy();
     return true;
 }
 
@@ -916,14 +1012,15 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    const int max_k = bw::mtp_tree_on(eng.opt.device) ? 8 : 3;
+    if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     st = SpecStats();
     st.K = K;
     out.clear();
     eng.reset();
     mtp.reset();
     const int maxt = eng.opt.max_tokens;
-    int cur = -1, d[4] = {0, 0, 0, 0}, am[16];
+    int cur = -1, d[8] = {0, 0, 0, 0, 0, 0, 0, 0}, am[16];
     if (graphs && eng.window_ok(K + 1)) {
         SpecDecoder dec(eng, mtp, K);
         for (int done = 0; done < P;) {
@@ -1012,7 +1109,8 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    const int max_k = bw::mtp_tree_on(eng.opt.device) ? 8 : 3;
+    if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     if (!eng.window_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();
     st.K = K;

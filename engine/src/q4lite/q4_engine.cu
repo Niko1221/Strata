@@ -1,5 +1,6 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_elastic.hpp"
 #include "q4_lru_bw.hpp"
@@ -21,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 
 namespace strata::q4lite {
 
@@ -119,7 +121,7 @@ struct Q4Engine::Impl {
     int h_p0 = 0;
     bool win_req = false, win_mode = false;
     int win_state[17] = {0};           // per n: 0 fresh, 1 warmed up (one eager window), 2 graphs captured
-    cudaGraphExec_t gwin[17] = {nullptr}, gcom[17] = {nullptr};
+    cudaGraphExec_t gwin[17] = {nullptr}, gcom[17] = {nullptr}, gwin_fused[17] = {nullptr};
     int win_start_ctx[2] = {0, 0};
     // sampling windows (host accept): the verify graph without the accept kernel, the commit launched later with the host's keep
     bool win_sample = false;
@@ -152,7 +154,10 @@ struct Q4Engine::Impl {
     // forward_batch: one token per row, row r = slot bslot[r] at position bpos[r]
     bool batch = false;
     std::vector<int> bslot, bpos;
-    int* d_bslot_unused = nullptr;
+    int32_t* d_bslot = nullptr;
+    float** d_ple_hist_tab = nullptr;
+    std::map<uint64_t, cudaGraphExec_t> gbatch;
+    std::map<uint64_t, int> gbatch_state;
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
@@ -328,6 +333,19 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     for (int k = 1; k < I.nslots; ++k)
         if (I.ple_hist && !dalloc(&I.slots[k].hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist (slot)", err)) return false;
     I.slots[0].hist = I.ple_hist;
+    if (I.nslots > 1 && bw::batch_graph_on(opt.device)) {
+        dalloc(&I.d_bslot, static_cast<size_t>(std::max(64, I.nslots)), "d_bslot", err);
+        if (I.ple_hist) {
+            std::vector<float*> h_ph(I.nslots, nullptr);
+            for (int k = 0; k < I.nslots; ++k) h_ph[k] = I.slots[k].hist;
+            if (cudaMalloc(&I.d_ple_hist_tab, h_ph.size() * sizeof(float*)) == cudaSuccess) {
+                cudaMemcpy(I.d_ple_hist_tab, h_ph.data(), h_ph.size() * sizeof(float*), cudaMemcpyHostToDevice);
+            } else {
+                (void)cudaGetLastError();
+                I.d_ple_hist_tab = nullptr;
+            }
+        }
+    }
     if (I.nslots > 1 && opt.logits_rows < I.nslots) {
         err = "--parallel: logits_rows (" + std::to_string(opt.logits_rows) + ") < slots (" + std::to_string(I.nslots) + ")";
         return false;
@@ -395,10 +413,16 @@ void Q4Engine::destroy() {
     for (int n = 0; n < 17; ++n) {
         if (I.gwin[n]) { cudaGraphExecDestroy(I.gwin[n]); I.gwin[n] = nullptr; }
         if (I.gcom[n]) { cudaGraphExecDestroy(I.gcom[n]); I.gcom[n] = nullptr; }
+        if (I.gwin_fused[n]) { cudaGraphExecDestroy(I.gwin_fused[n]); I.gwin_fused[n] = nullptr; }
         if (I.gwinS[n]) { cudaGraphExecDestroy(I.gwinS[n]); I.gwinS[n] = nullptr; }
         if (I.gcomS[n]) { cudaGraphExecDestroy(I.gcomS[n]); I.gcomS[n] = nullptr; }
         I.win_state[n] = I.win_stateS[n] = I.win_stateCS[n] = 0;
     }
+    for (auto& kv : I.gbatch) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.gbatch.clear();
+    I.gbatch_state.clear();
+    if (I.d_bslot) { cudaFree(I.d_bslot); I.d_bslot = nullptr; }
+    if (I.d_ple_hist_tab) { cudaFree(I.d_ple_hist_tab); I.d_ple_hist_tab = nullptr; }
     if (I.d_keep) { cudaFree(I.d_keep); I.d_keep = nullptr; }
     if (I.d_p0) { cudaFree(I.d_p0); I.d_p0 = nullptr; }
     I.graph_ready = false;
@@ -785,6 +809,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else if (I.win_state[N] == 0 || !I.graphs) {
             ok = body_verify(s) && body_commit(s);
             if (ok && I.graphs) I.win_state[N] = 1;
+        } else if (bw::mtp_tree_on(opt.device)) {
+            // Blackwell Stage 3: fuse verify + commit into ONE single CUDA Graph launch per round!
+            if (I.win_state[N] == 1) {
+                auto body_both = [&](cudaStream_t st) -> bool { return body_verify(st) && body_commit(st); };
+                ok = capture_graph(I.gwin_fused[N], body_both);
+                if (ok) I.win_state[N] = 2;
+            }
+            ok = ok && cu_ok(cudaGraphLaunch(I.gwin_fused[N], s), "fused window+commit graph launch", err);
         } else {
             if (I.win_state[N] == 1) {
                 ok = capture_graph(I.gwin[N], body_verify) && capture_graph(I.gcom[N], body_commit);
@@ -900,6 +932,90 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.gdn_pos_dirty = true;
         for (int i = 0; i < N; ++i) { I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[i]; }
         pos_ += N;
+        last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
+
+    // ---- Blackwell Stage 3: Single-Graph Batched Serving (C1..C64, Defect B8 fix: 14,340 launches -> 1 graph launch!)
+    const bool batch_graph_ready = I.batch && !I.seg && bw::batch_graph_on(opt.device) && I.graphs && I.mix->batch_graph_ok() &&
+                                   I.d_bslot != nullptr && !embd_in && !opt.capture && !opt.profile && !m_->stager && !I.loop &&
+                                   N >= 1 && N <= 64 && (!I.has_ple || !I.ple || I.d_ple_hist_tab != nullptr);
+    if (batch_graph_ready) {
+        if (!cu_ok(cudaMemcpyAsync(I.d_bslot, I.bslot.data(), static_cast<size_t>(N) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "bslot H2D", err)) return false;
+        if (!I.mix->batch_prepare_dev(I.bslot.data(), I.bpos.data(), N, s, err)) return false;
+        const bool want_am = (n_logits > 0 && argmax_out != nullptr);
+        const uint64_t bkey = (static_cast<uint64_t>(N) << 3) | (want_am ? 4ull : 0ull) | (use_vhead_bp ? 2ull : 0ull) | (n_logits > 0 ? 1ull : 0ull);
+        auto batch_body = [&](cudaStream_t st) -> bool {
+            f_embed(st);
+            for (int il = 0; il < c.n_layers; ++il) {
+                const Layer& Ly = m_->layers[il];
+                if (Ly.ple.present && I.ple) {
+                    L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
+                    gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
+                    gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
+                    gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+                    gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
+                    gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
+                    gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);
+                    gpu::bw_ple_conv_batch(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.d_ple_hist_tab, I.d_bslot, N, HD, c.ple_conv_k, c.ngram, st);
+                }
+                f_hc_read(Ly.hc_attn, true, st);
+                const bool okm = Ly.is_full ? I.mix->attn_batch_dev(il, I.x, I.xr, N, I.y, st, err)
+                                            : I.mix->gdn_batch_dev(il, I.x, I.xr, N, I.y, st, err);
+                if (!okm) return false;
+                f_inject(st);
+                f_hc_read(Ly.hc_mlp, false, st);
+                f_moe(il, st);
+                if (!stage_err.empty()) { err = stage_err; return false; }
+                f_inject(st);
+            }
+            f_final(st);
+            if (want_am && !use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, st);
+            return true;
+        };
+        int& bstate = I.gbatch_state[bkey];
+        bool ok = true;
+        if (bstate == 0) {
+            // First call for this batch size runs eagerly (warms up all kernel attributes before capture)
+            ok = batch_body(s);
+            if (ok) bstate = 1;
+        } else {
+            if (bstate == 1) {
+                if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "batch graph begin", err)) return false;
+                const bool bok = batch_body(s);
+                cudaGraph_t g = nullptr;
+                cudaError_t e = cudaStreamEndCapture(s, &g);
+                if (!bok || e != cudaSuccess) {
+                    if (g) cudaGraphDestroy(g);
+                    if (e != cudaSuccess) err = std::string("batch graph end: ") + cudaGetErrorString(e);
+                    return false;
+                }
+                cudaGraphExec_t ge = nullptr;
+                e = cudaGraphInstantiate(&ge, g, 0);
+                cudaGraphDestroy(g);
+                if (e != cudaSuccess) { err = std::string("batch graph instantiate: ") + cudaGetErrorString(e); return false; }
+                I.gbatch[bkey] = ge;
+                bstate = 2;
+            }
+            ok = cu_ok(cudaGraphLaunch(I.gbatch[bkey], s), "batch graph launch", err);
+        }
+        if (!ok) return false;
+        if (n_logits > 0 && logits) {
+            logits->resize(static_cast<size_t>(n_logits) * c.V);
+            if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
+        }
+        if (want_am) {
+            if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+        }
+        if (!cu_ok(cudaStreamSynchronize(s), "forward_batch(graph)", err)) return false;
+        I.mix->batch_committed(I.bslot.data(), I.bpos.data(), N);
+        for (int i = 0; i < N; ++i) {
+            const int k = I.bslot[i];
+            int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
+            cx[0] = cx[1];
+            cx[1] = ids[i];
+            if (k == I.cur) ++pos_; else ++I.slots[k].pos;
+        }
         last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         return true;
     }

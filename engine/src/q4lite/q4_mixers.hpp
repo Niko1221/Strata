@@ -75,6 +75,12 @@ public:
     virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
     virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
     virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
+    // Blackwell Stage 3: single-stream graph-capturable batched serving (C1..C64, Defect B8 fix)
+    virtual bool batch_graph_ok() const { return false; }
+    virtual bool batch_prepare_dev(const int* slots, const int* pos, int B, cudaStream_t s, std::string& err) { (void)slots; (void)pos; (void)B; (void)s; err = "batch_graph: not supported"; return false; }
+    virtual bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "gdn_batch_dev: not supported"; return false; }
+    virtual bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "attn_batch_dev: not supported"; return false; }
+    virtual void batch_committed(const int* slots, const int* pos, int B) { (void)slots; (void)pos; (void)B; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

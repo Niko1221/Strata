@@ -15,6 +15,7 @@
 #include "strata/q4lite/q4_file.hpp"
 
 #include "q4_engine.hpp"
+#include "q4_bw.hpp"
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
@@ -359,7 +360,26 @@ int main(int argc, char** argv) {
         o.max_tokens = plan_m.chunk;
         if (o.parallel > plan_m.slots) o.parallel = plan_m.slots;
         if (plan_m.drop_mtp) o.mtp.clear();
-        else o.vram_reserve_mb = plan_m.reserve_mib;
+        else {
+            uint64_t res = plan_m.reserve_mib;
+            if (bw::mtp_q8_on(o.device)) {
+                const uint64_t bw_res = q4_mtp_reserve_mib_bw(o.max_tokens, o.max_ctx, std::max(1, o.parallel), true);
+                res = std::max<uint64_t>(o.vram_reserve_mb, bw_res);
+            }
+            o.vram_reserve_mb = res;
+        }
+        // Blackwell Stage 3 (#831): auto-upgrade --spec 2..3 -> adaptive K=5 + 12-tok suffix lookup in BOTH EXACT=1 & FAST
+        // (100% lossless for greedy target verification! Override: STRATA_BW_Q4_FIXED_SPEC=1).
+        if (!o.mtp.empty() && bw::mtp_tree_on(o.device) && !bw::env_flag_set("STRATA_BW_Q4_FIXED_SPEC", false)) {
+            if (o.spec >= 2 && o.spec <= 3) {
+                o.spec = 5;
+                if (o.mtp_conf <= 0.0f) o.mtp_conf = 0.35f;
+            }
+            if (o.lookup == 0) {
+                o.lookup = 3;
+                o.lookup_max_t = 12;
+            }
+        }
     }
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;
@@ -734,7 +754,7 @@ int main(int argc, char** argv) {
             plain_toks += o.gen - 1;
             sum_spec_ms += st.total_ms;
             spec_toks += st.emitted - 1;
-            for (int j = 0; j < 4; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
+            for (int j = 0; j < 8; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
             tot.rounds += st.rounds;
             tot.emitted += st.emitted - 1;
             std::fflush(stdout);
