@@ -18,6 +18,7 @@
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <random>
 #include <memory>
@@ -99,6 +100,33 @@ struct SpecSampling {
     float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
     int pen_last_n = 64, pen_from = -1;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+    // Thinking-temp / answer-temp split (env STRATA_Q4_THINK_TEMP > 0 turns it on; off by default).  Only for sampled requests (temperature > 0): greedy requests never
+    // change.  Inside <think>...</think> the sampler uses think_temp, after </think> answer_temp (STRATA_Q4_ANSWER_TEMP; <= 0: the request's temperature).  The state is
+    // the last <think> / </think> id of the sequence so far (prompt + output), also per row of a verify window: a </think> accepted mid-window switches the rows after it.
+    // Tag ids: STRATA_Q4_THINK_OPEN_ID / STRATA_Q4_THINK_CLOSE_ID (default 248068 / 248069, the Qwen4 tokenizer).
+    float think_temp = 0.0f, answer_temp = 0.0f;
+    int think_open = -1, think_close = -1;
+    void set_think_from_env() {
+        auto env_f = [](const char* n, float d) { const char* e = std::getenv(n); return e && e[0] ? static_cast<float>(std::atof(e)) : d; };
+        auto env_i = [](const char* n, int d) { const char* e = std::getenv(n); return e && e[0] ? std::atoi(e) : d; };
+        think_temp = env_f("STRATA_Q4_THINK_TEMP", 0.0f);
+        answer_temp = env_f("STRATA_Q4_ANSWER_TEMP", 0.0f);
+        think_open = env_i("STRATA_Q4_THINK_OPEN_ID", 248068);
+        think_close = env_i("STRATA_Q4_THINK_CLOSE_ID", 248069);
+    }
+    bool think_split() const { return think_temp > 0.0f && temperature > 0.0f && think_open >= 0 && think_close >= 0; }
+    float temp_for(bool in_think) const { return in_think ? think_temp : (answer_temp > 0.0f ? answer_temp : temperature); }
+    void think_update(int t, bool& in_think) const {
+        if (t == think_open) in_think = true;
+        else if (t == think_close) in_think = false;
+    }
+    bool think_state(const int* ids, int n) const {   // the last tag decides (none: not thinking)
+        for (int i = n - 1; i >= 0; --i) {
+            if (ids[i] == think_close) return false;
+            if (ids[i] == think_open) return true;
+        }
+        return false;
+    }
 };
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 

@@ -817,6 +817,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (sampled) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
+    // the thinking / answer temperature split: spr is sp with the temperature of the current row; the state follows the tags of seq (the pending token included)
+    const bool split = sampled && sp.think_split();
+    SpecSampling spr = sp;
+    bool in_think = split && sp.think_state(seq.data(), static_cast<int>(seq.size()));
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
         if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
@@ -862,8 +866,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
             // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
             hist = seq;   // penalties see the tokens up to the row's input
+            bool row_think = in_think;   // the split's state at the row's input: an accepted </think> switches the rows after it
             for (int j = 0; j < nd; ++j) {
-                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                if (split) spr.temperature = sp.temp_for(row_think);
+                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, spr, hist, copy, scratch, dist);
                 const int d = win[1 + j];
                 if (st && src == kSrcMtp) st->tried[j]++;
                 const double u = std::uniform_real_distribution<double>(0, 1)(rng);
@@ -871,13 +877,15 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                     if (st && src == kSrcMtp) st->accepted[j]++;
                     ++keep;
                     hist.push_back(d);
+                    if (split) sp.think_update(d, row_think);
                     continue;
                 }
                 next_tok = dist.draw(rng, d);
                 break;
             }
             if (next_tok < 0) {
-                make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
+                if (split) spr.temperature = sp.temp_for(row_think);
+                make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, spr, hist, copy, scratch, dist);
                 next_tok = dist.draw(rng);
             }
             if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
@@ -901,6 +909,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         for (int j = 0; j < keep - 1; ++j) produced[np++] = win[1 + j];
         produced[np++] = next_tok;
         for (int i = 0; i < np; ++i) seq.push_back(produced[i]);
+        if (split) for (int i = 0; i < np; ++i) sp.think_update(produced[i], in_think);
         bool stop = false;
         for (int i = 0; i < np; ++i)
             if (!stop && made < limit) {
@@ -1028,12 +1037,15 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     dec.force_host = true;
     int cur = -1;
     Dist dist;
+    const bool split = sp.think_split();   // the thinking / answer temperature split (see SpecSampling)
+    SpecSampling spr = sp;
+    if (split) spr.temperature = sp.temp_for(sp.think_state(prompt, P));
     for (int done = 0; done < P;) {
         const int n = std::min(maxt, P - done);
         const bool last = done + n == P;
         if (!eng.forward(prompt + done, n, last ? 1 : 0, last ? &lg : nullptr, err)) return false;
         if (last) {
-            make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+            make_dist(lg.data(), V, spr, seq, copy, scratch, dist);
             cur = dist.draw(rng);
             if (!dec.start(prompt + done, n, done, cur, err)) return false;
         } else if (!dec.chunk(prompt + done, n, done, prompt[done + n], err)) {
@@ -1050,7 +1062,8 @@ bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, 
     while (end == SpecDecoder::DecodeEnd::NeedPlain && made < gen) {   // the last tokens one at a time
         if (eng.pos() + 1 > eng.opt.max_ctx) { err = "spec: context full"; return false; }
         if (!eng.forward(&seq.back(), 1, 1, &lg, err)) return false;
-        make_dist(lg.data(), V, sp, seq, copy, scratch, dist);
+        if (split) spr.temperature = sp.temp_for(sp.think_state(seq.data(), static_cast<int>(seq.size())));
+        make_dist(lg.data(), V, spr, seq, copy, scratch, dist);
         const int nxt = dist.draw(rng);
         seq.push_back(nxt);
         out.push_back(nxt);

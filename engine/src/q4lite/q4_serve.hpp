@@ -254,8 +254,9 @@ inline void apply_penalties(float* lg, int V, const GenReq& q, const std::vector
 }
 
 // greedy: the first index of the maximum.  Sampling: the top-k (<= 64, sorted by logit, ties by index), softmax(/T), the min_p and top-p cuts (the token that crosses is kept), renormalise, draw.
-inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
-    if (q.temperature <= 0.0f) {
+// temp: the temperature T (the request's, or the thinking / answer split's for a sampled request)
+inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng, float temp) {
+    if (temp <= 0.0f) {
         int best = 0;
         for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
         return best;
@@ -273,7 +274,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
         idx[p] = i;
     }
     double pr[64], z = 0;
-    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / q.temperature); z += pr[i]; }
+    for (int i = 0; i < n; ++i) { pr[i] = std::exp((static_cast<double>(val[i]) - val[0]) / temp); z += pr[i]; }
     int cut = n;
     if (q.min_p > 0.0f) {   // relative to the best candidate (pr[0] == 1)
         int c2 = 1;
@@ -288,6 +289,7 @@ inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) {
     for (int i = 0; i < cut; ++i) { r -= pr[i]; if (r <= 0) return idx[i]; }
     return idx[cut - 1];
 }
+inline int pick(const float* lg, int V, const GenReq& q, std::mt19937_64& rng) { return pick(lg, V, q, rng, q.temperature); }
 
 // Pictures of a GEN request: one image=<path> key per <|image_pad|> placeholder (inside <|vision_start|> ... <|vision_end|>); the engine encodes them, expands the run and builds the M-RoPE table.
 // Returns 1: a picture request (q.ids expanded, mp built, the IMG lines sent); 0: text; -1: an ERR line was sent and the request is over.
@@ -456,11 +458,20 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         SpecStats sstats;   // this request's rounds: DONE reports offered / accepted drafts, SPEC the window statistics
         bool have_stats = false;
         const char* finish = "length";
+        SpecSampling sp;   // the sampler settings for the speculative rounds and the thinking / answer temperature split (STRATA_Q4_THINK_TEMP, only for temperature > 0)
+        sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
+        sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
+        sp.set_think_from_env();
+        if (sp.think_open >= V || sp.think_close >= V) sp.think_temp = 0.0f;   // tag ids outside this vocabulary: off
+        const bool split = sp.think_split();
+        bool in_think = split && sp.think_state(tok.data(), static_cast<int>(tok.size()));
+        if (split) std::fprintf(stderr, "q4lite: think-temp split think=%.2f answer=%.2f (start %s)\n", sp.think_temp, sp.temp_for(false), in_think ? "thinking" : "answer");
         const double t1 = now_s();
         while (made < limit) {
             if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
             apply_penalties(lg.data(), V, q, tok, cnt);
-            const int next = pick(lg.data(), V, q, rng);
+            const int next = pick(lg.data(), V, q, rng, split ? sp.temp_for(in_think) : q.temperature);
+            if (split) sp.think_update(next, in_think);
             tok.push_back(next);
             ++made;
             proto("T %d", next);
@@ -469,9 +480,6 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
             if (made >= limit) break;
             if (spec && !mm_req && made == 1) {
                 // speculative rounds for the rest of the request (the first token above came from the prefill logits through the normal sampler)
-                SpecSampling sp;
-                sp.temperature = q.temperature; sp.top_p = q.top_p; sp.min_p = q.min_p; sp.top_k = q.top_k; sp.seed = q.seed;
-                sp.pen_repeat = q.pen_repeat; sp.pen_freq = q.pen_freq; sp.pen_present = q.pen_present; sp.pen_last_n = q.pen_last_n; sp.pen_from = q.pen_from;
                 SpecDecoder::DecodeEnd end = SpecDecoder::DecodeEnd::Done;
                 have_stats = true;
                 if (!spec->start(q.ids.data() + last_off, last_n, last_off, next, err) ||
@@ -490,6 +498,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                 spec_offered += sstats.ext_drafted; spec_accepted += sstats.ext_accepted;                                // ... plus the drafts of host windows (--lookup / --num-draft)
                 fed = E.pos();
                 if (end != SpecDecoder::DecodeEnd::NeedPlain) break;
+                if (split) in_think = sp.think_state(tok.data(), static_cast<int>(tok.size()));   // the rounds' tokens are in tok
                 // no room for another window: feed the pending token and finish one token at a time
                 if (!E.forward(&tok.back(), 1, 1, &lg, err)) {
                     proto("ERR forward: %s", err.c_str());
