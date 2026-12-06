@@ -1,4 +1,4 @@
-// give the page cache of the model files back while and after the expert arena is read, on an integrated AMD GPU under Linux.
+// give the page cache of the model files back while and after the expert arena is read under Linux.
 //
 // Radeon 780M (gfx1103), Linux.  The expert arena (31.6 GiB of the Q2_0 pack) is filled with buffered reads of experts.bin and registered with the
 // driver (a KFD userptr); the GPU's own buffers take about 12 GiB of the same RAM, and the file cache of the model files the start read fills most
@@ -9,11 +9,12 @@
 // passive starts under a g++ load, late passes in 3 of 8; with the file cache given back by the harness at this point, 0 of 8, MemFree at READY
 // 8.4-9.3 GiB, order 9 / 10 free blocks 0.8-3.3 GiB against 0.01-0.25 GiB).
 //
-// So the engine gives the cache back: posix_fadvise(POSIX_FADV_DONTNEED) behind the read position of each chunk of experts.bin as it is copied
-// into the arena, and once per model file after the load (experts.bin, the pack's dense.bin and embd.bin, the GGUF shards of --native except the
-// PLE table's, whose rows are read directly).  It is advice for clean pages: a file still mapped keeps its mapped pages, a failure is ignored, no
-// file is written or deleted, and what a later reader needs is read from the drive again.  Automatic on the device class (arch_defaults.hpp,
-// igpu_cache_drop_default); STRATA_NO_ARENA_CACHE_DROP=1 turns it off (research / A-B only).
+// So the engine gives the cache back: posix_fadvise(POSIX_FADV_DONTNEED) behind the read position of each buffered chunk of experts.bin (and of
+// --native GGUF shards when STRATA_ARENA_CACHE_DROP=1 is set) as it is copied into the arena, and once per model file after the load (experts.bin,
+// the pack's dense.bin and embd.bin, the GGUF shards of --native except the PLE table's, whose rows are read directly).  It is advice for clean
+// pages: a file still mapped keeps its mapped pages, a failure is ignored, no file is written or deleted, and what a later reader needs is read
+// from the drive again.  Automatic on the integrated gfx11 class (arch_defaults.hpp, igpu_cache_drop_default) or opt-in on any Linux device with
+// STRATA_ARENA_CACHE_DROP=1; STRATA_NO_ARENA_CACHE_DROP=1 turns it off (wins over both).
 //
 // Pure pieces, so they can be tested without a GPU: drop_range (one range of an open file), drop_file (a whole file by path), enabled, the
 // meminfo reader, the draft line.
@@ -36,7 +37,7 @@
 
 namespace strata::core {
 
-/// Set by the engine on the device class this is for (arch_defaults.hpp, igpu_cache_drop_default); enabled() is false while it is false.
+/// Set by the engine on the device class this is automatic for (arch_defaults.hpp, igpu_cache_drop_default).
 inline std::atomic<bool>& arena_cache_drop_flag() {
     static std::atomic<bool> f{false};
     return f;
@@ -44,16 +45,31 @@ inline std::atomic<bool>& arena_cache_drop_flag() {
 
 namespace page_cache_drop {
 
+/// STRATA_ARENA_CACHE_DROP: starting with '1' turns the give-back on for any Linux device (STRATA_NO_ARENA_CACHE_DROP still wins).
+inline bool on_by_env() {
+    const char* e = std::getenv("STRATA_ARENA_CACHE_DROP");
+    return e != nullptr && e[0] == '1';
+}
+
 /// STRATA_NO_ARENA_CACHE_DROP: anything but empty or 0 turns the give-back off.
 inline bool off_by_env() {
     const char* e = std::getenv("STRATA_NO_ARENA_CACHE_DROP");
     return e != nullptr && e[0] != '\0' && e[0] != '0';
 }
 
-/// Whether the engine gives the cache back: Linux, the device class set the flag, the switch is not set.
+/// Whether the engine gives the cache back: Linux, the device class set the flag or STRATA_ARENA_CACHE_DROP=1 is set, and the veto switch is not set.
 inline bool enabled() {
 #if defined(__linux__)
-    return arena_cache_drop_flag().load(std::memory_order_relaxed) && !off_by_env();
+    return (arena_cache_drop_flag().load(std::memory_order_relaxed) || on_by_env()) && !off_by_env();
+#else
+    return false;
+#endif
+}
+
+/// Drop-behind inside load_experts_gguf: explicit opt-in only, so the integrated-gfx11 default path stays unchanged until measured on an APU.
+inline bool gguf_drop_behind_enabled() {
+#if defined(__linux__)
+    return on_by_env() && !off_by_env();
 #else
     return false;
 #endif

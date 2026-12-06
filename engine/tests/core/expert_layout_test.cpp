@@ -14,6 +14,7 @@
 #include "gguf_fixture.hpp"
 
 #include "strata/core/expert_source.hpp"
+#include "strata/core/page_cache_drop.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -208,6 +209,16 @@ void arena() {
             }
     }
     check(exact, "every blob is [gate | up | down] of its expert, layer 1 from both files");
+#if defined(__linux__)
+    {
+        std::vector<uint8_t> dst2((size_t) L.total, 0xAA);
+        const uint64_t a0 = strata::core::page_cache_drop::advised_bytes().load();
+        const strata::core::LoadStats st2 = strata::core::load_experts_gguf(A.string(), dst2.data(), L, 2, false, nullptr, nullptr, true);
+        check(st2.ok && st2.bytes == L.total && dst2 == dst, "load_experts_gguf with drop_behind gives the same bytes");
+        check(strata::core::page_cache_drop::advised_bytes().load() == a0 + L.total,
+              "load_experts_gguf with drop_behind advises the whole read range");
+    }
+#endif
 
     {   // CS-T: the same blobs from FileExpertSource reading the shards in place (no experts.bin in the pack)
         strata::core::FileExpertSource fs;
