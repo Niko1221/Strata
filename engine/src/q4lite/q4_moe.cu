@@ -142,6 +142,22 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
     } else if constexpr (C == 1) {
         const uint8_t* pl = blk + 6;
         const int p = 8 * lane, k0 = p / 5, o = p - 5 * k0;   // weights p .. p+7 sit in payload bytes k0 .. k0+2, starting at trit o of byte k0
+#if defined(STRATA_USE_HIP)
+        // 32-bit pack + v_alignbyte_b32 (avoids emulated 64-bit shifts on RDNA3; bit-identical for o in 0..4, max byte o+7 <= 11 so u2.y is unused)
+        const uint2* tab2 = reinterpret_cast<const uint2*>(tab);
+        const uint2 u0 = tab2[pl[k0]];
+        const uint2 u1 = tab2[pl[k0 + 1]];
+        const uint32_t c0 = tab[2 * pl[k0 + 2]];
+        const uint32_t p0 = u0.x;
+        const uint32_t p1 = u0.y | (u1.x << 8);
+        const uint32_t p2 = (u1.x >> 24) | (u1.y << 8) | (c0 << 16);
+        const uint32_t lo0 = (o == 4) ? p1 : p0;
+        const uint32_t hi0 = (o == 4) ? p2 : p1;
+        const uint32_t lo1 = (o == 4) ? p2 : p1;
+        const uint32_t hi1 = (o == 4) ? p2 : p2;
+        w0 = __builtin_amdgcn_alignbyte(hi0, lo0, static_cast<uint32_t>(o));
+        w1 = __builtin_amdgcn_alignbyte(hi1, lo1, static_cast<uint32_t>(o));
+#else
         const uint64_t* tab64 = reinterpret_cast<const uint64_t*>(tab);
         const uint64_t u0 = tab64[pl[k0]];
         const uint64_t u1 = tab64[pl[k0 + 1]];
@@ -151,6 +167,7 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
         w0 = static_cast<uint32_t>(win);
         w1 = static_cast<uint32_t>(win >> 32);
+#endif
     } else {
         uint32_t w[2];
         dk::load_w8<C>(blk + 6, 8 * lane, w);
@@ -160,13 +177,24 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
 }
 
 template <int C>
-__device__ __forceinline__ uint32_t qprep(uint32_t w) { return code_signed(C) ? (w ^ 0x80808080u) : w; }   // signed codes: bytes become q + 128 (unsigned)
+__device__ __forceinline__ uint32_t qprep(uint32_t w) {
+#if defined(STRATA_USE_HIP)
+    return w;   // HIP: signed codes convert directly via (float)(int8_t) (v_bfe_i32 + v_cvt_f32_i32, bit-identical)
+#else
+    return code_signed(C) ? (w ^ 0x80808080u) : w;   // signed codes: bytes become q + 128 (unsigned)
+#endif
+}
 // weight j (0..3) of a word (after qprep) as the float q of the CPU reference, without the slow int -> float conversion: 2^23 + byte as float bits, minus 2^23 (+ 128 / - half), all exact
 template <int C>
 __device__ __forceinline__ float qval(uint32_t wp, int j) {
+#if defined(STRATA_USE_HIP)
+    if constexpr (code_signed(C)) return static_cast<float>(static_cast<int8_t>((wp >> (8 * j)) & 0xFFu));
+    else return (__uint_as_float(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u) - 8388608.0f) - sk_half(C);
+#else
     const float f = __uint_as_float(((wp >> (8 * j)) & 0xFFu) | 0x4B000000u);
     if constexpr (code_signed(C)) return f - 8388736.0f;
     else return (f - 8388608.0f) - sk_half(C);
+#endif
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- the row dot
