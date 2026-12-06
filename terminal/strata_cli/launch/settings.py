@@ -182,6 +182,9 @@ class LaunchSettings:
     drafting: str | None = None                # None = Auto (recommended): the table in strata_control/drafting.py; mtp | dflash2 | off choose one. Saved in the launch config
     draft_vocab: str | None = None              # setup's token subset for the MTP/DFlash2 draft head
     split_engine: str | None = None            # None = auto (the all-cards split engine runs by itself where it is supported); on | off. Saved in the preset and the launch config
+    mac_memory: str | None = None              # None = as installed; max (12 GB on 16 GB) | safe (~10 GB) | off. Apple silicon only; opt-in
+    max_ram_gb: float | None = None            # a hard ceiling on the engine's footprint (e.g. 7.9 GB); the planner keeps RAM - cap free
+    thermal_limit_c: float = 95.0              # the thermal guard: back off then pause the engine at this many degrees (no root needed)
     thinking: str | None = None                # Ling-3.2-Air: on | off (None = the model's default, off: it answers at once; a request can ask the other way)
     tier: str | None = None                    # Ling-3.2-Air: auto | A | B | C (None = auto: Strata chooses from video memory, RAM and disk)
     vram_budget: float | None = None           # Ling-3.2-Air: GiB of the card the engine may use (None = what is free)
@@ -725,6 +728,12 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
             parts.append(f"--draft-vocab {s.draft_vocab}")
         if s.split_engine:
             parts.append(f"--split-engine {s.split_engine}")
+        if s.mac_memory:
+            parts.append(f"--mac-memory {s.mac_memory}")
+        if s.max_ram_gb:
+            parts.append(f"--max-ram-gb {s.max_ram_gb:g}")
+        if s.thermal_limit_c and float(s.thermal_limit_c) != 95.0:
+            parts.append(f"--thermal-limit {float(s.thermal_limit_c):g}")
         if s.thinking:
             parts.append(f"--thinking {s.thinking}")
         if s.effort:

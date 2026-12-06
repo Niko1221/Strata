@@ -1,0 +1,17 @@
+[package]
+name = "machine-guard"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of the machine-guard core: Normal/Performance/Sport+ modes with swap (>=1GB) and ~30W RAM back-down. Zero dependencies."
+license = "MIT"
+
+[lib]
+name = "machine_guard"
+path = "src/lib.rs"
+
+[[bin]]
+name = "machine-guardd"
+path = "src/main.rs"
+
+[profile.release]
+strip = true

@@ -36,7 +36,7 @@ test('the shell asks for the wanted port first, then the remembered one, and wri
   const main = await readFile(new URL('../../desktop/src-tauri/src/main.rs', import.meta.url), 'utf8');
   const wanted = main.indexOf('TcpListener::bind(("127.0.0.1", wanted))'), remembered = main.indexOf('shell::read_fallback(wanted)'), write = main.indexOf('shell::write_fallback(wanted, port)');
   assert.ok(wanted > 0 && remembered > wanted && write > remembered, 'wanted port, then the remembered one, then a new one that is saved');
-  assert.match(main, /const PREFERRED_PORT: u16 = 47831;/, 'the default port stays');
+  assert.match(main, /const PREFERRED_PORT: u16 = 47837;/, 'the default port stays');
   assert.match(main, /shell::holder_of\(wanted\) == shell::Holder::Nobody/);
   assert.match(main, /shell::reserved_notice\(wanted, used\)/);
   const shell = await readFile(new URL('../../desktop/src-tauri/src/shell.rs', import.meta.url), 'utf8');

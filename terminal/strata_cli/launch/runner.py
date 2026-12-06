@@ -808,7 +808,7 @@ def _pairs(argv: list[str]) -> dict[str, str]:
 
 
 def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str], log: str | None = None, gpus: "list[int] | dict | None" = None,
-                  prev: dict | None = None, defaults: dict | None = None, expert_skip_ok: bool = False) -> dict:
+                  prev: dict | None = None, defaults: dict | None = None, ram_gb: float | None = None, expert_skip_ok: bool = False) -> dict:
     """The private run config of this launch: the installed one plus the choices that are not setup's (host, port, key, cards, advanced).
     `prev` is the config this launch wrote last time: its calibrated values, hand edits and the values the Settings view
     saved (serve/runconfig.py, carry_settings) are kept (strata_control/arg_layers.py: explicit launch values, then
@@ -1005,6 +1005,16 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             cfg.pop(key, None)
         else:
             cfg[key] = value
+    if s.mac_memory and s.mac_memory != "off" and ram_gb and not is_inkling and not is_hy4:
+        from strata_control import mac_memory
+        found = mac_memory.tuned_plan(float(ram_gb), str(s.model or cfg.get("model_name") or ""), "safe" if s.mac_memory == "safe" else "max",
+                                      process_cap_gb=getattr(s, "max_ram_gb", None))
+        if found:
+            cfg = mac_memory.apply(found, cfg)
+            cfg["ui_mac_memory"] = {"mode": found.mode, "target_resident_gb": found.target_resident_gb,
+                                    "control_reserve_mb": 300, "keep_free_gb": found.keep_free_gb,
+                                    "arena_gb": found.arena_gb, "system_floor_gb": found.system_floor_gb,
+                                    "verify_resident": True, "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     return cfg
 
 
@@ -1674,7 +1684,7 @@ class Runner:
         if sys.platform == "darwin":
             # a Mac's setup (Control mode, strata_control/mac_fit.py) takes fewer options (no --kv, --gpu, speed projection)
             keep = {"--yes", "--no-start", "--family", "--model", "--context", "--vision", "--data-dir", "--gguf-dir", "--move-data",
-                    "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab", "--custom-label"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
+                    "--set-default-data-dir", "--feed", "--drafter", "--mtp", "--draft-vocab", "--custom-label", "--ple", "--loop"}     # --drafter / --mtp: setup.py's Mac step fetches the draft layer only where the
                                                                                   # start runs the MTP, and not after a Drafting Off (`--mtp off`)
             flags = ("--yes", "--no-start", "--move-data", "--set-default-data-dir")
             out, i = [], 0
@@ -2613,7 +2623,7 @@ class Runner:
             self.emit("config", note, None, level="warn")
         cfg = derive_config(base, self.s, bool_flags=tune_knobs.BOOL_FLAGS,
                             log=str(launch_dir() / f"{self.name}.engine.log"), gpus=cards_for_launch(self.s, self.catalog, base=base),
-                            prev=previous, defaults=defaults, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()))
+                            prev=previous, defaults=defaults, ram_gb=self.catalog.computer().ram_gb, expert_skip_ok=S.expert_skip_applies(self.s, self.catalog.computer()))
         if self.is_inkling():                                # a --kv the Inkling engine does not take is said, never dropped quietly
             kv_note = S.inkling_kv_note(self.s.kv, cfg.get("backend"))
             if kv_note:
@@ -3114,6 +3124,30 @@ class Runner:
         warmed = bool(r.get("generation_ready"))
         self.emit("start", "The model is loaded and answering." + (MAC_FIRST_ANSWER if not warmed and self.mac_first_start() else ""), 100)
         self.report_drafting()
+        self.start_thermal_guard()
+
+    def start_thermal_guard(self) -> None:
+        """The 95 °C guard: back the engine off, pause it if it stays hot, resume when cool.
+
+        macOS exposes no die temperature without root, so `machine_budget` reads the OS's
+        own thermal state (and a real sensor only when one was opted in to).  Finding the
+        engine by name keeps this out of the start path: a guard that cannot find it is silent.
+        """
+        limit = float(getattr(self.s, "thermal_limit_c", 0) or 0)
+        if limit <= 0:
+            return
+        try:
+            from strata_control import machine_budget
+        except Exception:                                    # noqa: BLE001 - the guard is never a reason to fail a launch
+            return
+        try:
+            pids = machine_budget.find_engine_pids()
+        except Exception:                                    # noqa: BLE001
+            return
+        if not pids:
+            return
+        machine_budget.guard_engines(limit)
+        self.emit("start", f"Thermal guard on: the engine is backed off at {limit:g} °C and paused if it stays hot.", None)
 
     def probe_drafting(self) -> None:
         """0221 DSPARK wiring: before the first start of a placement, when the run config wants the measured drafting choice (needs_drafting_probe: "auto" on any backend,

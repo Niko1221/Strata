@@ -1,0 +1,9 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- The Strats mark: the Strata bars rotated 90 degrees and thickened, eyes on the side columns, smile on the green middle column. For dark backgrounds (the only version). -->
+  <rect x="7.5" y="11" width="9.5" height="26" rx="4.75" fill="#eef1f3"/>
+  <rect x="19.25" y="5" width="9.5" height="38" rx="4.75" fill="#34d399"/>
+  <rect x="31" y="11" width="9.5" height="26" rx="4.75" fill="#eef1f3"/>
+  <circle cx="12.25" cy="17.5" r="2.2" fill="#10151a"/>
+  <circle cx="35.75" cy="17.5" r="2.2" fill="#10151a"/>
+  <path d="M21 30.5 Q24 34.6 27 30.5" stroke="#10151a" stroke-width="2.4" stroke-linecap="round" fill="none"/>
+</svg>

@@ -298,7 +298,7 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
     };
     for (const TensorWant& w : global_tensors(g))
         if (!check(w.name, w.shape)) return false;
-    for (int64_t l = 0; l < g.n_layers + g.n_mtp_layers; ++l)
+    for (int64_t l = 0; l < g.n_layers; ++l)   // the trunk: an in-file MTP block has its own layout and is skipped
         for (const TensorWant& w : layer_tensors(g, l))
             if (!check("blk." + std::to_string(l) + "." + w.name, w.shape)) return false;
     if (layout_table_complete(g)) {

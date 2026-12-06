@@ -1,0 +1,5 @@
+# Dependencies are shared with ../host (node_modules is a symlink there in
+# this checkout); never commit them, the Vite cache, or build output.
+node_modules
+dist
+.vite

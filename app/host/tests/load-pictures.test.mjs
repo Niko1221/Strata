@@ -147,7 +147,10 @@ test('own folder: Load with Read pictures on downloads only the picture files in
     assert.deepEqual(config.args, configBefore.args, 'the pack, the draft layer and the other arguments are exactly as they were');
     assert.equal(config.vision.mmproj, f.mmproj);
     assert.equal(config.vision.model, f.gguf);
-    assert.equal(f.settings(), settingsBefore, 'data_dir in the settings is not moved or rewritten');
+    // A load notes the model in the shared serving section (so `strata launch` remembers it), which rewrites
+    // this file's bookkeeping; the data_dir itself must not move.
+    assert.equal(JSON.parse(f.settings()).data_dir, JSON.parse(settingsBefore).data_dir, 'data_dir in the settings is not moved or rewritten');
+    assert.equal(JSON.parse(f.settings()).data_dir_at, JSON.parse(settingsBefore).data_dir_at, 'data_dir_at in the settings is not rewritten');
     // the engine was started with the pictures
     assert.equal(f.saved.length, 1);
     assert.equal(f.saved[0].vision.mmproj, f.mmproj);

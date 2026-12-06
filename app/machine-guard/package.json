@@ -1,0 +1,23 @@
+{
+  "name": "the-strats-machine-guard",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Modular RAM/power guard: Normal/Performance/Sport+ modes with swap (≥1 GB) and ~30 W back-down. Dependency-free, transport-agnostic core for implementing the same guard in any app.",
+  "type": "module",
+  "main": "index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./core": "./core/guard.mjs",
+    "./runtime": "./runtime/controller.mjs",
+    "./platform/macos": "./platform/macos.mjs",
+    "./platform/linux": "./platform/linux.mjs",
+    "./platform/telemetry": "./platform/telemetry.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "example": "node examples/fake-app.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

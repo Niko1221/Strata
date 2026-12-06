@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -25,7 +25,7 @@ test('pickModelsDirectory recognizes .strata model files in legacy models dir', 
     mkdirSync(sub, { recursive: true });
     writeFileSync(join(sub, 'Inkling-2-Mini-SQv2-20.strata'), 'x');
     const picked = pickModelsDirectory({ saved: null, home, preferred, fixedByEnv: false });
-    assert.equal(picked.directory, join(home, 'models'));
+    assert.equal(picked.directory, realpathSync(join(home, 'models')));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
