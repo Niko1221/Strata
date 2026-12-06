@@ -204,8 +204,37 @@ async function cmdMode(mode) {
 
 // -------------------------------------------------------------------- chat
 
-async function streamChat(text, history, { onDelta, onReasoning, onError } = {}, signal) {
-  const native = await api('/api/native');
+async function readFrames(res, onFrame, signal) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buf = '';
+  // Race reads against the abort signal: undici does not reliably reject a
+  // pending reader.read() on abort, which would leave Ctrl-C hanging.
+  let abortRej = null;
+  const abortP = signal ? new Promise((_, rej) => { abortRej = rej; }) : null;
+  const onAbort = () => { abortRej?.(Object.assign(new Error('aborted'), { name: 'AbortError' })); reader.cancel().catch(() => {}); };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener('abort', onAbort, { once: true });
+  }
+  try {
+    for (;;) {
+      const { done, value } = abortP ? await Promise.race([reader.read(), abortP]) : await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+        if (!line.trim()) continue;
+        try { onFrame(JSON.parse(line)); } catch { /* skip malformed frame */ }
+      }
+    }
+  } finally {
+    if (signal) signal.removeEventListener('abort', onAbort);
+  }
+}
+
+async function streamNativeChat(text, history, { onDelta, onReasoning, onError } = {}, signal, native) {
   const nativeModelId = native?.defaultId ?? native?.instances?.[0]?.id;
   const res = await fetch(BASE + '/api/chat/stream', {
     method: 'POST',
@@ -215,25 +244,36 @@ async function streamChat(text, history, { onDelta, onReasoning, onError } = {},
   });
   if (!res.ok || !res.body) throw new Error(`chat -> ${res.status}: ${(await res.text()).slice(0, 200)}`);
   let answer = '';
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buf = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += decoder.decode(value, { stream: true });
-    let nl;
-    while ((nl = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
-      if (!line.trim()) continue;
-      let frame;
-      try { frame = JSON.parse(line); } catch { continue; }
-      if (frame.type === 'delta') { answer += frame.text ?? ''; onDelta?.(frame.text ?? ''); }
-      else if (frame.type === 'reasoning' && frame.text) onReasoning?.(frame.text);
-      else if (frame.type === 'error') onError?.(frame.message);
-    }
-  }
+  await readFrames(res, (frame) => {
+    if (frame.type === 'delta') { answer += frame.text ?? ''; onDelta?.(frame.text ?? ''); }
+    else if (frame.type === 'reasoning' && frame.text) onReasoning?.(frame.text);
+    else if (frame.type === 'error') onError?.(frame.message);
+  }, signal);
   return answer;
+}
+
+async function streamQwen4Chat(text, history, { onDelta, onError } = {}, signal) {
+  const res = await fetch(BASE + '/api/qwen4/chat', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ message: text, history }),
+    signal,
+  });
+  if (!res.ok || !res.body) throw new Error(`qwen4 chat -> ${res.status}: ${(await res.text()).slice(0, 200)}`);
+  let answer = '';
+  await readFrames(res, (frame) => {
+    if (frame.type === 'delta') { answer += frame.text ?? ''; onDelta?.(frame.text ?? ''); }
+    else if (frame.type === 'error') onError?.(frame.message);
+    else if (frame.type === 'done' && frame.text && !answer) { answer = frame.text; onDelta?.(frame.text); }
+  }, signal);
+  return answer;
+}
+
+/** Native instance when one is loaded, otherwise the Qwen4 sidecar. */
+async function streamChat(text, history, hooks = {}, signal) {
+  const native = await api('/api/native');
+  if (native?.defaultId || native?.instances?.[0]?.id) return streamNativeChat(text, history, hooks, signal, native);
+  return streamQwen4Chat(text, history, hooks, signal);
 }
 
 const replHistory = [];
@@ -293,7 +333,7 @@ function wrap(text, width) {
   return out.length ? out : [''];
 }
 
-const stripMd = (t) => String(t).replace(/\*\*/g, '').replace(/`/g, '').replace(/^#{1,6}\s+/gm, '');
+const stripMd = (t) => String(t).replace(/<think>[\s\S]*?(<\/think>|$)/g, '').replace(/\*\*/g, '').replace(/`/g, '').replace(/^#{1,6}\s+/gm, '').trim();
 
 async function tui() {
   const state = {
@@ -314,13 +354,17 @@ async function tui() {
 
   async function refreshHeader() {
     try {
-      const [guard, native] = await Promise.all([api('/api/machine-guard/state'), api('/api/native')]);
+      const [guard, native, q4] = await Promise.all([
+        api('/api/machine-guard/state'),
+        api('/api/native'),
+        api('/api/qwen4/status').catch(() => null),
+      ]);
       state.mode = guard.mode;
       const inst = native?.instances?.[0];
-      state.modelName = inst ? display(inst.model || inst.label || inst.id) : 'no model loaded';
-      const ctx = inst?.metrics?.engine?.max_context ?? inst?.context;
+      state.modelName = inst ? display(inst.model || inst.label || inst.id) : q4?.running ? 'Qwen4-35B-A3B' : 'no model loaded';
+      const ctx = inst ? (inst.metrics?.engine?.max_context ?? inst?.context) : q4?.running?.contextMax;
       state.ctx = ctx ? ` · ctx ${ctx}` : '';
-      if (!state.busy) state.statusText = inst ? 'ready' : 'no model loaded — /launch inkling or just ask';
+      if (!state.busy) state.statusText = inst ? 'ready' : q4?.running ? 'Qwen4 ready — type to chat' : 'no model loaded — /launch inkling or /launch qwen4';
     } catch { /* keep last header */ }
   }
 
@@ -387,12 +431,16 @@ async function tui() {
           }
           lines.push(prow([{ t: '' }], C.userBg + C.text));
         } else if (msg.role === 'assistant') {
-          if (msg.reasoning) {
-            wrap(stripMd(msg.reasoning), W - 4).forEach((l, i) => {
+          let think = msg.reasoning || '';
+          let body = msg.text || '';
+          const tm = body.match(/<think>([\s\S]*?)(?:<\/think>|$)/);
+          if (tm) { think = (think ? think + '\n' : '') + tm[1]; body = body.replace(tm[0], ''); }
+          if (think.trim()) {
+            wrap(think, W - 4).forEach((l, i) => {
               lines.push(prow([{ t: ` ${(i === 0 ? '∴ ' : '  ') + l}` }], C.bg + C.faint));
             });
           }
-          for (const l of wrap(stripMd(msg.text || '…'), W - 2)) {
+          for (const l of wrap(stripMd(body) || '…', W - 2)) {
             lines.push(prow([{ t: ` ${l}` }], C.bg + C.text));
           }
           lines.push(prow([{ t: '' }], C.bg));
@@ -459,16 +507,21 @@ async function tui() {
     state.abort = new AbortController();
     setBusy('generating');
     render();
+    const appendNote = (note) => {
+      const unclosed = msg.text.lastIndexOf('<think>') > msg.text.lastIndexOf('</think>');
+      msg.text += `${unclosed ? '</think>' : ''}\n${note}`;
+    };
     try {
       const answer = await streamChat(text, chatHistory, {
         onDelta: (t) => { msg.text += t; render(); },
         onReasoning: (t) => { msg.reasoning += t; render(); },
-        onError: (m) => { msg.text += `\n[error] ${m}`; },
+        onError: (m) => { appendNote(`[error] ${m}`); },
       }, state.abort.signal);
       chatHistory.push({ role: 'user', content: text });
       if (answer) chatHistory.push({ role: 'assistant', content: answer });
     } catch (err) {
-      msg.text += err.name === 'AbortError' ? '\n(stopped)' : `\n[error] ${err.message}`;
+      const aborted = err.name === 'AbortError' || /abort|terminated/i.test(err.message ?? '');
+      appendNote(aborted ? '(stopped)' : `[error] ${err.message}`);
     }
     clearBusy();
     await refreshHeader();
@@ -500,7 +553,7 @@ async function tui() {
         if (!arg) sys('usage: /launch <model|qwen4>');
         else if (arg.toLowerCase() === 'qwen4') {
           const r = await api('/api/qwen4/launch', { method: 'POST', body: {} });
-          sys(r.alreadyRunning ? `qwen4 already running (pid ${r.pid})` : `qwen4 launching (pid ${r.pid}, arena ${r.arenaGb} GB @ ${r.mode}) — resident in ~25 s; manage it from the Models card (chat uses native models)`);
+          sys(r.alreadyRunning ? `qwen4 already running (pid ${r.pid}) — just type to chat with it` : `qwen4 launching (pid ${r.pid}, arena ${r.arenaGb} GB @ ${r.mode}) — resident in ~25 s, then just type to chat with it`);
         } else {
           setBusy(`loading ${display(arg)}`);
           render();

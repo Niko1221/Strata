@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildQwen4Command, buildQwen4ServeArgs, parseQwen4Process, qwen4ArenaPlan, qwen4LaunchBlocker, qwen4Paths, stopQwen4Process } from '../server/qwen4-status.mjs';
+import { buildQwen4Command, buildQwen4ServeArgs, createQwen4Collector, parseQwen4Process, qwen4ArenaPlan, qwen4LaunchBlocker, qwen4Paths, stopQwen4Process } from '../server/qwen4-status.mjs';
 
 test('qwen4 status: process parser finds only the custom engine', () => {
   const ps = [
@@ -95,4 +95,21 @@ test('qwen4 arena plan: dynamic per-machine budgets per mode', () => {
   assert.equal(qwen4ArenaPlan('bogus', 16).mode, 'performance');
   assert.equal(qwen4ArenaPlan(undefined, 16).mode, 'performance');
   assert.equal(qwen4ArenaPlan().mode, 'performance');
+});
+
+test('qwen4 collector: T lines accumulate ids, DONE resolves, ERR rejects', async () => {
+  const seen = [];
+  const c = createQwen4Collector((id) => seen.push(id));
+  c.push('READY 32768 stop hold holdb');
+  c.push('T 9707');
+  c.push('noise line');
+  c.push('T 11');
+  c.push('T notanumber');
+  c.push('DONE 2 5 100 120 stop');
+  assert.deepEqual(await c.promise, [9707, 11]);
+  assert.deepEqual(seen, [9707, 11]);
+
+  const bad = createQwen4Collector();
+  bad.push('ERR boom');
+  await assert.rejects(bad.promise, /ERR boom/);
 });

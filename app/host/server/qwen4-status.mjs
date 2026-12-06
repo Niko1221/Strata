@@ -10,9 +10,10 @@
  * engine process it matched in `ps` (re-verified by command line before
  * the signal, so a reused/guessed PID can never be killed through here).
  */
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, spawnSync } from 'node:child_process';
 import { createWriteStream, existsSync, readdirSync } from 'node:fs';
 import { homedir, tmpdir, totalmem } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -153,6 +154,112 @@ export async function stopQwen4Process(pid) {
 // engine stays resident while the app runs; when the host exits the pipes
 // close and the serve loop drains and stops on EOF.
 let serveChild = null;
+let serveCollector = null;
+let serveBusy = false;
+let qwen4GenChain = Promise.resolve();
+
+/**
+ * One in-flight serve generation: collects `T <id>` token lines until
+ * `DONE` (resolve) or `ERR` (reject). Pure apart from the callback, for
+ * tests. onToken fires per generated token id.
+ */
+export function createQwen4Collector(onToken) {
+  const c = {
+    ids: [],
+    resolve: null,
+    reject: null,
+    promise: null,
+    push(line) {
+      if (line.startsWith('T ')) {
+        const id = Number(line.slice(2).trim());
+        if (Number.isInteger(id)) { c.ids.push(id); onToken?.(id); }
+      } else if (line.startsWith('DONE')) c.resolve?.(c.ids);
+      else if (line.startsWith('ERR')) c.reject?.(new Error(line.trim()));
+    },
+  };
+  c.promise = new Promise((res, rej) => { c.resolve = res; c.reject = rej; });
+  return c;
+}
+
+// Long-lived Python tokenizer sidecar (JSON-lines RPC, serialized calls).
+let tokenizerProc = null;
+let tokenizerBuf = '';
+let tokenizerSeq = 0;
+let tokenizerChain = Promise.resolve();
+const tokenizerWaiters = new Map();
+
+function tokenizerClient() {
+  const call = (obj) => new Promise((resolve, reject) => {
+    const id = ++tokenizerSeq;
+    tokenizerWaiters.set(id, { resolve, reject });
+    tokenizerProc.stdin.write(JSON.stringify({ id, ...obj }) + '\n');
+  });
+  const rpc = (obj) => {
+    const p = tokenizerChain.then(() => call(obj));
+    tokenizerChain = p.catch(() => {});
+    return p;
+  };
+  return {
+    encode: async (text) => (await rpc({ op: 'encode', text })).ids,
+    decode: async (ids) => (await rpc({ op: 'decode', ids })).text,
+  };
+}
+
+let tokenizerPython = null;
+
+/** The tokenizer needs the third-party `regex` module, which not every
+ *  python3 on a Mac has (Homebrew's lacks it). Test candidates for real
+ *  and cache the first that imports it: env override, bundled control
+ *  python, Framework pythons, then PATH fallbacks. */
+function pickTokenizerPython() {
+  if (tokenizerPython) return tokenizerPython;
+  const candidates = [];
+  if (process.env.STRATA_PYTHON) candidates.push(process.env.STRATA_PYTHON);
+  if (process.env.STRATA_CONTROL_DIR) candidates.push(join(process.env.STRATA_CONTROL_DIR, 'python', 'bin', 'python3'));
+  const fw = '/Library/Frameworks/Python.framework/Versions';
+  try { for (const v of readdirSync(fw).sort().reverse()) candidates.push(join(fw, v, 'bin', 'python3')); } catch { /* no framework python */ }
+  candidates.push('python3', '/opt/homebrew/bin/python3', '/usr/bin/python3');
+  for (const p of [...new Set(candidates)]) {
+    try {
+      if (spawnSync(p, ['-c', 'import regex'], { timeout: 15000 }).status === 0) return (tokenizerPython = p);
+    } catch { /* try the next candidate */ }
+  }
+  return (tokenizerPython = candidates[0] || 'python3');
+}
+
+function ensureTokenizer(ggufPath) {
+  if (tokenizerProc && tokenizerProc.exitCode !== null) tokenizerProc = null;
+  if (!tokenizerProc) {
+    const script = join(dirname(fileURLToPath(import.meta.url)), 'qwen4-tokenizer-sidecar.py');
+    const python = pickTokenizerPython();
+    tokenizerProc = spawn(python, [script, ggufPath], { stdio: ['pipe', 'pipe', 'pipe'] });
+    tokenizerBuf = '';
+    tokenizerProc.stdout.on('data', (chunk) => {
+      tokenizerBuf += chunk.toString();
+      let nl;
+      while ((nl = tokenizerBuf.indexOf('\n')) >= 0) {
+        const line = tokenizerBuf.slice(0, nl); tokenizerBuf = tokenizerBuf.slice(nl + 1);
+        if (!line.trim()) continue;
+        try {
+          const resp = JSON.parse(line);
+          const w = tokenizerWaiters.get(resp.id);
+          if (w) { tokenizerWaiters.delete(resp.id); if (resp.error) w.reject(new Error(resp.error)); else w.resolve(resp); }
+        } catch { /* ignore malformed sidecar output */ }
+      }
+    });
+    let errTail = '';
+    tokenizerProc.stderr?.on('data', (c) => { errTail = (errTail + c.toString()).slice(-600); });
+    const died = () => {
+      tokenizerProc = null;
+      const detail = errTail.trim() ? `: ${errTail.trim().slice(-300)}` : '';
+      for (const w of tokenizerWaiters.values()) w.reject(new Error(`Qwen4 tokenizer sidecar died${detail}`));
+      tokenizerWaiters.clear();
+    };
+    tokenizerProc.once('exit', died);
+    tokenizerProc.once('error', died);
+  }
+  return tokenizerClient();
+}
 
 export async function launchQwen4({ mode } = {}) {
   const plan = qwen4ArenaPlan(mode);
@@ -186,10 +293,106 @@ export async function launchQwen4({ mode } = {}) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   serveChild = child;
-  child.stdout?.pipe(log, { end: false });
+  let buf = '';
+  child.stdout?.on('data', (chunk) => {
+    log.write(chunk);
+    buf += chunk.toString();
+    let nl;
+    while ((nl = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, nl); buf = buf.slice(nl + 1);
+      if (serveCollector) serveCollector.push(line);
+    }
+  });
   child.stderr?.pipe(log, { end: false });
-  const forget = () => { if (serveChild === child) serveChild = null; log.end(); };
+  const forget = () => {
+    if (serveChild === child) serveChild = null;
+    serveCollector?.reject?.(new Error('Qwen4 engine exited during generation'));
+    serveCollector = null;
+    serveBusy = false;
+    log.end();
+  };
   child.once('exit', forget);
   child.once('error', forget);
   return { pid: child.pid, alreadyRunning: false, arenaGb: plan.arenaGb, keepFreeGb: plan.keepFreeGb, mode: plan.mode };
+}
+
+/**
+ * Chat with the resident Qwen4 serve child: ChatML-tokenizes the history
+ * via the Python sidecar, sends GEN on the serve stdin, and streams
+ * decoded deltas as tokens land (cumulative decode, �-tail held back).
+ * Only the host-launched child can answer — an externally started engine
+ * has no pipes here, so stop it and launch from the app/tstrat instead.
+ */
+async function streamQwen4ChatRun({ messages, maxNew = 1024, onDelta, signal } = {}) {
+  if (!serveChild || serveChild.killed || serveChild.exitCode !== null) {
+    throw new Error('Qwen4 is not running in this app session — launch it first (/launch qwen4), then just type to chat.');
+  }
+
+  const paths = qwen4Paths();
+  let shards = [];
+  try { shards = readdirSync(paths.shardsDir).filter((n) => n.endsWith('.gguf')).sort(); } catch { /* handled below */ }
+  const { shard1 } = pickShards(shards);
+  if (!shard1) throw new Error('Qwen4 GGUF shard 1 (tokenizer) is missing.');
+
+  const tok = ensureTokenizer(join(paths.shardsDir, shard1));
+  const IM_START = 248045, IM_END = 248046;
+  const ids = [];
+  for (const m of messages ?? []) {
+    const role = ['system', 'user', 'assistant'].includes(m.role) ? m.role : 'user';
+    ids.push(IM_START, ...(await tok.encode(`${role}\n${String(m.content ?? '')}`)), IM_END, 198);
+  }
+  ids.push(IM_START, ...(await tok.encode('assistant\n')));
+
+  serveBusy = true;
+  const outIds = [];
+  let prevText = '';
+  const collector = createQwen4Collector(async (id) => {
+    outIds.push(id);
+    if (id === IM_END || signal?.aborted) return;
+    try {
+      const text = await tok.decode(outIds.filter((x) => x !== IM_END));
+      if (text.endsWith('\uFFFD')) return; // split UTF-8 piece: wait for the next token
+      if (text.length > prevText.length) {
+        const d = text.slice(prevText.length);
+        prevText = text;
+        if (!signal?.aborted) onDelta?.(d);
+      }
+    } catch { /* streaming decode is best-effort; final decode below is authoritative */ }
+  });
+  serveCollector = collector;
+  try {
+    serveChild.stdin.write(`GEN ${Math.max(1, Number(maxNew) || 1024)} temperature=0 ${ids.join(',')}\n`);
+    const timeout = new Promise((_, rej) => setTimeout(() => rej(new Error('Qwen4 generation timed out (900 s)')), 900_000));
+    const genIds = await Promise.race([collector.promise, timeout]);
+    const clean = genIds.filter((x) => x !== IM_END);
+    const full = await tok.decode(clean);
+    if (full.length > prevText.length && !signal?.aborted) onDelta?.(full.slice(prevText.length));
+    return full;
+  } finally {
+    if (serveCollector === collector) serveCollector = null;
+    serveBusy = false;
+  }
+}
+
+/**
+ * Serialized chat entry point. The serve protocol handles one generation
+ * at a time: calls queue behind the in-flight one instead of erroring.
+ * Client abort (Ctrl-C in tstrat) stops the stream immediately, but the
+ * generation keeps draining in the background so token lines never leak
+ * into the next reply — the queue releases only at DONE.
+ */
+export async function streamQwen4Chat({ messages, maxNew = 1024, onDelta, signal } = {}) {
+  if (!serveChild || serveChild.killed || serveChild.exitCode !== null) {
+    throw new Error('Qwen4 is not running in this app session — launch it first (/launch qwen4), then just type to chat.');
+  }
+  const run = () => streamQwen4ChatRun({ messages, maxNew, onDelta, signal });
+  const p = qwen4GenChain.then(run, run);
+  qwen4GenChain = p.catch(() => {});
+  if (!signal) return p;
+  const aborted = new Promise((_, rej) => {
+    const err = Object.assign(new Error('aborted'), { name: 'AbortError' });
+    if (signal.aborted) rej(err);
+    else signal.addEventListener('abort', () => rej(err), { once: true });
+  });
+  return Promise.race([p, aborted]);
 }

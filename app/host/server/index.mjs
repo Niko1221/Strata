@@ -90,7 +90,7 @@ import { createImageModels } from './image-models.mjs';
 import { createRuntimeModels } from './runtime-models.mjs';
 import { createNativeControl } from './native-control.mjs';
 import { createMachineGuard } from './machine-guard.mjs';
-import { launchQwen4, qwen4Status, stopQwen4Process } from './qwen4-status.mjs';
+import { launchQwen4, qwen4Status, stopQwen4Process, streamQwen4Chat } from './qwen4-status.mjs';
 import { linkOpenCode, opencodeStatus, unlinkOpenCode } from './opencode-link.mjs';
 import { createDownloads } from './downloads.mjs';
 import { nativeUnloadPlan } from './storage-check.mjs';
@@ -1801,6 +1801,29 @@ async function api(req, res, path, method, url) {
   if (path === '/api/qwen4/launch' && method === 'POST') {
     try { return json(res, 200, await launchQwen4({ mode: machineGuard.snapshot().mode })); }
     catch (err) { return error(res, 400, err.message); }
+  }
+  if (path === '/api/qwen4/chat' && method === 'POST') {
+    const body = await readBody(req);
+    const messages = [
+      ...(Array.isArray(body?.history) ? body.history.filter((m) => m && typeof m.content === 'string') : []),
+      { role: 'user', content: String(body?.message ?? '') },
+    ];
+    res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' });
+    const send = (o) => { try { res.write(JSON.stringify(o) + '\n'); } catch { /* client gone */ } };
+    const ac = new AbortController();
+    req.on('close', () => ac.abort());
+    try {
+      const text = await streamQwen4Chat({
+        messages,
+        maxNew: Number(body?.maxNew) || 1024,
+        onDelta: (t) => send({ type: 'delta', text: t }),
+        signal: ac.signal,
+      });
+      send({ type: 'done', text });
+    } catch (err) {
+      if (err.name !== 'AbortError') send({ type: 'error', message: err.message });
+    }
+    return res.end();
   }
   if (path === '/api/opencode/status' && method === 'GET') return json(res, 200, opencodeStatus());
   if (path === '/api/opencode/link' && method === 'POST') {
