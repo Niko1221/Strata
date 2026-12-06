@@ -2311,6 +2311,9 @@ class Runner:
                 raise LaunchError("hy4-flash uses local files; pass --model-path /path/to/Hy4-flash-Q4_K_M_MTP_Q8_0-00001-of-00002.gguf.", code=2)
         if self.s.model_path and not self._own_checked:
             self.resolve_own_files()
+            if self.is_qwen4() and self.s.custom_label and self.s.custom_id is None:
+                # With a named base model, setup can accept files the import probe could not classify.
+                self.name_custom_build(self.s.custom_label)
             self._own_checked = True
 
     def resolve_own_files(self) -> None:

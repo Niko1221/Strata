@@ -264,6 +264,29 @@ class CustomImportFlowTests(unittest.TestCase):
         self.assertEqual(s.custom_label, LABEL)
         self.assertEqual(s.custom_id, lay.tag)
 
+    def test_explicit_qwen4_custom_label_finds_the_config_when_auto_detection_is_inconclusive(self):
+        spec = dict(key="qwen4-35b-a3b", title="Qwen4-35B-A3B", base="UD-IQ4_XS",
+                    official="qwen4-35b-a3b-ud-iq4_xs", exe="component:strata-q4-lite",
+                    arch="qwen4exp_q4_lite", ext=".gguf", size=32 * GB)
+        for problem in ({"issues": ["unrecognized_or_unsupported_model_variant"]}, OSError("unable to inspect headers")):
+            with self.subTest(problem=problem):
+                lay = Layout(self.home, spec, both=False)
+                cat = catalog(HW_24)
+                args = _parse(["--family", spec["key"], "--model", spec["base"],
+                               "--model-path", str(lay.weights), "--custom-label", LABEL])
+                s, _ = cmd.settings_from_args(args, cat)
+                runner = Runner(s, catalog=cat, emit=lambda e: None)
+                with mock.patch("strata_control.models.plan_import") as probe:
+                    if isinstance(problem, OSError):
+                        probe.side_effect = problem
+                    else:
+                        probe.return_value = problem
+                    runner.check_own_files()
+                # The setup subprocess accepts the files and writes the custom config next to the official one.
+                lay.custom.write_text(json.dumps(custom_config(spec, lay.weights)), encoding="utf-8")
+                path, _ = runner.installed_state()
+                self.assertEqual(path, lay.custom)
+
     def test_a_published_build_is_not_made_a_custom_one(self):
         spec = FAMILIES[0]
         lay = Layout(self.home, spec, both=False)
