@@ -499,7 +499,8 @@ __global__ void cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float
     const float s = amax > 0.0f ? __fdiv_rn(amax, 127.0f) : 0.0f;
     const float inv = s > 0.0f ? __fdiv_rn(1.0f, s) : 0.0f;
     scales[c] = s;
-    const uint16_t bits = __half_as_ushort(__float2half_rn(s));
+    // Avoid nvcc/ptxas lowering __half_as_ushort(__float2half_rn(s)) + u8 byte store to F2I.U8.F16.TRUNC (see f16_bits.hpp).
+    const uint16_t bits = strata::kernels::f16_from_f32(s);
     out[0] = (uint8_t) bits;
     out[1] = (uint8_t) (bits >> 8);
     int sum = 0;
