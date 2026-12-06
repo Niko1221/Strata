@@ -405,6 +405,14 @@ class StrataServe(unittest.TestCase):
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
 
+    def test_the_elastic_mode_in_the_arguments_goes_to_the_engine(self):
+        """a config's --elastic kv|on|off reaches strata-q4-lite (it was dropped as an unknown flag, so the engine's auto always ran)"""
+        for mode in ("kv", "on", "off"):
+            args = K.strata_engine_args({**self.CFG, "args": [*self.CFG["args"], "--elastic", mode]}, None, announce=False)
+            self.assertEqual(args[args.index("--elastic") + 1], mode)
+            self.assertEqual(args.count("--elastic"), 1)
+        self.assertNotIn("--elastic", K.strata_engine_args(self.CFG, None, announce=False))      # nothing added: the engine's own auto
+
     def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d) / F.MTP_FILE
