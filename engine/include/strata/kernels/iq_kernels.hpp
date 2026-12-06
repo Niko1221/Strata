@@ -152,6 +152,10 @@ bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_by
 /// (0 all, 1 gate/up + SwiGLU + quantize, 2 down, 3 gate/up only).
 void native_expert_set_mode(int mode, int phase);
 
+/// Development Qwen4 NVFP4 mode-8 chunk override: -1 = STRATA_NVFP4_NTC8,
+/// 0 = four entries, 1 = eight-entry GU+down, 2 = GU only, 3 = down only.
+void native_expert_set_nvfp4_ntc8(int mode);
+
 /// APR (prism.hadamard): y = H_block (signs * x) per block of `block` values of each of `rows` rows of `width`
 /// (x == y allowed).  `signs`: a device vector of `width` signs, or nullptr (identity).  The same floats as the CPU's
 /// hadamard_rotate.  The f16 form rotates in place, computing in float.
