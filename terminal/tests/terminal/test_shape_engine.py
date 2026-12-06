@@ -288,9 +288,14 @@ class Install(Base):
     def test_the_engine_of_the_shape_is_fetched_beside_the_strata_engine(self):
         self.publish("0.1.59")
         lines = []
+        percentages, byte_counts = [], []
         with mock.patch.object(shape_engine, "_test_start", return_value=(True, "strata 0.1.59")):
-            exe = self.ensure(lines)
+            exe = self.ensure(lines, progress=percentages.append, download_bytes=lambda done, total: byte_counts.append((done, total)))
         self.assertIsNotNone(exe, lines)
+        self.assertEqual(percentages[-1], 100)
+        done, total = byte_counts[-1]
+        self.assertGreater(total, 0)
+        self.assertEqual(done, total)
         self.assertEqual(exe.parent.parent.parent, self.comp / "shapes" / SHAPE)
         self.assertTrue(exe.is_file())
         self.assertEqual(self.strata_before, tree(self.comp / "engine"), "the Strata engine's files must not change")

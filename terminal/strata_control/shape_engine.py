@@ -558,12 +558,13 @@ LOCK_POLL_S = 1.0
 
 
 def ensure(shape: str, source: str, *, components: Path | None = None, hardware: dict | None = None, emit: Callable[[str], None] = print, cancel=None,
-           quiet_when_current: bool = True, title: str | None = None, automatic: bool = False, progress: Callable[[int], None] | None = None) -> Path | None:
+           quiet_when_current: bool = True, title: str | None = None, automatic: bool = False, progress: Callable[[int], None] | None = None,
+           download_bytes: Callable[[int, int], None] | None = None) -> Path | None:
     """The engine of `shape` is installed and up to date, from the signed feed at `source` (a URL or a folder). Returns its program, or None with one plain line through `emit` when
     there is none (not in the feed, nothing for this PC, the feed cannot be read). A newer package is fetched only when the feed can be read; an installed one keeps running when it
     cannot. This is what setup and `strata launch` call when a model of that shape is chosen.  `automatic` (`strata launch`): with an engine installed,
     the check for a newer one is a read nobody asked for, so a feed host that refused within the last hours is not asked again (netpolicy rule 4b);
-    without one the feed is always read.  ``progress(percent)``: the download of the package, for a screen with a bar (0.2.25: the launch's bar stayed at 0% for the whole download)."""
+    without one the feed is always read. The package download can report ``progress(percent)`` and ``download_bytes(done, total)``."""
     from strata_control import acquisition, feed as feedmod, signing, updater
     components = Path(components) if components else ec.components_dir()
     hw = hardware or updater.detect_hardware()
@@ -571,11 +572,19 @@ def ensure(shape: str, source: str, *, components: Path | None = None, hardware:
     name = shown(shape, title)
     if not have:
         emit(WORDS["fetching"].format(model=name))
+
+    def report(event: dict) -> None:
+        if event.get("event") == "progress":
+            if progress is not None:
+                progress(int(event.get("percent") or 0))
+            if download_bytes is not None:
+                download_bytes(event["done"], event["total"])
+        elif event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed":
+            emit(event["message"])
+
     ctx = updater.Context(components=components, source=source, trusted=signing.load_trusted_keys(), hardware=hw, cancel=cancel,
                           feed_timeout=5.0 if have else 30.0,           # an installed engine: a launch must not wait long for a feed that is not there
-                          automatic=bool(automatic and have),
-                          emit=lambda event: (progress(int(event.get("percent") or 0)) if progress is not None else None) if event.get("event") == "progress" else
-                          (emit(event["message"]) if event.get("event") == "phase" and event.get("message") and event.get("phase") != "feed" else None))
+                          automatic=bool(automatic and have), emit=report)
     try:
         deadline = time.monotonic() + (0.0 if automatic else LOCK_WAIT_S)
         while True:

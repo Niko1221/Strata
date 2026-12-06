@@ -10160,18 +10160,30 @@ def shape_engine_fetch(a):
     """The engine of the chosen model's shape (SHAPE_ENGINE), fetched through the signed feed (--feed, STRATA_UPDATE_FEED, the remembered feed, or the release's), checked, started
     once and kept (strata_control/shape_engine.py); the Strata engine is not touched. Returns its component (shape_engine.find), or None when there is none and the person said to
     go on without it (STRATA_ALLOW_NO_ENGINE: the model is downloaded and prepared, and set up again later); otherwise it stops with the owner's lines."""
-    from strata_control import engine_component as EC, shape_engine
+    from strata_control import engine_component as EC, progress_words, shape_engine
     shape, title = SHAPE_ENGINE["shape"], SHAPE_ENGINE.get("title")
     name = shape_engine.shown(shape, title)                          # what a person reads: the model's title (shape_engine.USE_TITLE)
     from strata_cli import update_cmd
     source = update_cmd._feed_source(argparse.Namespace(feed=getattr(a, "feed", None)), EC.components_dir())
     lines: list[str] = []                                            # #7119: what ensure said; the last one is why it stopped
+    last_percent = None
 
     def emit(m):
+        nonlocal last_percent
+        last_percent = None  # the first update after a network wait should replace the waiting line
         lines.append(str(m))
         say("  " + m)
 
-    exe = shape_engine.ensure(shape, source, emit=emit, title=title)
+    def download_bytes(done: int, total: int) -> None:
+        nonlocal last_percent
+        label = progress_words.ENGINE_PACKAGE
+        percent = 100 * done // total
+        if percent != last_percent:
+            say(f"  {label}: {progress_figures(done, total)}")
+            last_percent = percent
+        progress_event(label, done, total)
+
+    exe = shape_engine.ensure(shape, source, emit=emit, title=title, download_bytes=download_bytes)
     if exe is None:
         if os.environ.get("STRATA_ALLOW_NO_ENGINE") == "1":
             warn(shape_engine.WORDS["setup_skip"].format(model=name))

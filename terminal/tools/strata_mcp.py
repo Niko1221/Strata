@@ -2594,6 +2594,8 @@ def combined_progress(prog: dict, job: dict) -> dict:
     folder, total = job.get("folder"), job.get("total_gb")
     step = str(prog.get("step") or "")
     dl = prog.get("download") or {}
+    if step.startswith("4/") and dl.get("file") == "Engine package":
+        return prog
     if step.startswith("6/") and str(dl.get("file", "")).startswith("MTP draft layer"):
         return draft_progress(prog, job, dl)
     if step.startswith("5/") and str(dl.get("file", "")).startswith("checking "):

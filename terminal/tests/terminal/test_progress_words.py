@@ -8,13 +8,15 @@ from __future__ import annotations
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 
+import setup  # noqa: E402
 import strata_mcp  # noqa: E402
-from strata_control import progress_words as W  # noqa: E402
+from strata_control import progress_words as W, shape_engine  # noqa: E402
 
 HEAD = ["Strata - Qwen3.8-Flash-Next on a normal PC", "=== Step 1: checking your PC ===", "  [ok] GPU: NVIDIA GeForce RTX 5070",
         "=== Step 2: your choices ===", "  [ok] size: Gyro-S", "=== Step 3: Python packages ===", "  [ok] numpy ...",
@@ -40,6 +42,36 @@ class StepWords(unittest.TestCase):
         self.assertIn("small tools", prog(HEAD + ["  llama.cpp source:   0.01 / 0.04 GB (21%)   "])[1])
         self.assertEqual(prog(HEAD + ["  Strata engine:   0.20 / 0.90 GB (22%)   "])[1], "Downloading the engine for this PC")
         self.assertEqual(prog(HEAD)[2], "engine")
+
+    def test_shape_engine_progress_stays_visible_while_waiting_and_updates_after_resume(self):
+        lines = HEAD.copy()
+        snapshots = []
+
+        def capture(line):
+            lines.append(line)
+            snapshots.append(strata_mcp.combined_progress(strata_mcp.install_progress(lines), {}))
+
+        def ensure(shape, source, *, emit, download_bytes, **kwargs):
+            download_bytes(425_461_440, 613_451_733)
+            download_bytes(425_500_000, 613_451_733)
+            emit("Waiting for github.com to answer (5 s so far)")
+            download_bytes(426_000_000, 613_451_733)
+            download_bytes(464_404_408, 613_451_733)
+            download_bytes(613_451_733, 613_451_733)
+            return Path("engine")
+
+        with mock.patch.object(setup, "SHAPE_ENGINE", {"shape": "q4_lite"}), \
+             mock.patch.object(setup, "say", side_effect=capture), \
+             mock.patch.object(shape_engine, "ensure", side_effect=ensure), \
+             mock.patch.object(shape_engine, "find", return_value=mock.Mock()), \
+             mock.patch("strata_cli.update_cmd._feed_source", return_value="unused"):
+            setup.shape_engine_fetch(mock.Mock(feed=None))
+
+        self.assertEqual([(s["phase"], s["download"]["percent"]) for s in snapshots[:5]],
+                         [("engine", 69), ("waiting", 69), ("engine", 69), ("engine", 75), ("engine", 100)])
+        self.assertEqual(snapshots[2]["label"], "Downloading the engine for this PC")
+        self.assertEqual(snapshots[4]["label"], "Checking the engine for this PC")
+        self.assertNotIn("download", strata_mcp.install_progress(lines + STEP5))
 
     def test_the_model_download(self):
         _p, label, phase = prog(HEAD + STEP5 + [MODEL_PROGRESS])
