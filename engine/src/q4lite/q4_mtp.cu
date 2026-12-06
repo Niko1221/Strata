@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
@@ -62,11 +63,11 @@ __global__ void swiglu_kernel(const float* __restrict__ g, const float* __restri
     if (i < n) { const float a = g[i]; out[i] = a / (1.0f + expf(-a)) * u[i]; }
 }
 
-__device__ __forceinline__ float bf16_to_f32(uint32_t b) { return __uint_as_float(b << 16); }
+struct I8Mat { const int8_t* q = nullptr; const float* sc = nullptr; };
 
-// BF16 GEMV: out[t][row] = sum_k bf16(W[row][k]) * x[t][k], K % 8 == 0.  Reads W once across NT tokens using 128-bit uint4 (8 BF16) loads.
+// Row-wise int8 GEMV: out[t][row] = sc[row] * sum_k int8(W[row][k]) * x[t][k], K % 8 == 0.  Reads W once across NT tokens using 64-bit uint2 (8 int8) loads.
 template <int NT, int RB>
-__global__ void __launch_bounds__(128) k_gemv_bf16(const uint16_t* __restrict__ W, int rows, int K, const float* __restrict__ x, float* __restrict__ out) {
+__global__ void __launch_bounds__(128) k_gemv_i8(const int8_t* __restrict__ W, const float* __restrict__ sc, int rows, int K, const float* __restrict__ x, float* __restrict__ out) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int row0 = (blockIdx.x * 4 + warp) * RB;
     if (row0 >= rows) return;
@@ -76,11 +77,11 @@ __global__ void __launch_bounds__(128) k_gemv_bf16(const uint16_t* __restrict__ 
 #pragma unroll
         for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
     const int k8 = K >> 3;
-    const uint4* wp[RB];
+    const uint2* wp[RB];
 #pragma unroll
-    for (int r = 0; r < RB; ++r) wp[r] = reinterpret_cast<const uint4*>(W + static_cast<size_t>(min(row0 + r, rows - 1)) * K);
+    for (int r = 0; r < RB; ++r) wp[r] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(min(row0 + r, rows - 1)) * K);
     for (int c = lane; c < k8; c += 32) {
-        uint4 wv[RB];
+        uint2 wv[RB];
 #pragma unroll
         for (int r = 0; r < RB; ++r) wv[r] = wp[r][c];
 #pragma unroll
@@ -90,13 +91,10 @@ __global__ void __launch_bounds__(128) k_gemv_bf16(const uint16_t* __restrict__ 
             const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
 #pragma unroll
             for (int r = 0; r < RB; ++r) {
-                const uint32_t u[4] = {wv[r].x, wv[r].y, wv[r].z, wv[r].w};
+                const uint32_t u[2] = {wv[r].x, wv[r].y};
                 float s = 0.0f;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    s = fmaf(bf16_to_f32(u[j] & 0xFFFFu), xs[2 * j], s);
-                    s = fmaf(bf16_to_f32(u[j] >> 16), xs[2 * j + 1], s);
-                }
+                for (int j = 0; j < 8; ++j) s = fmaf(static_cast<float>(static_cast<int8_t>((u[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], s);
                 acc[r][t] += s;
             }
         }
@@ -104,30 +102,31 @@ __global__ void __launch_bounds__(128) k_gemv_bf16(const uint16_t* __restrict__ 
 #pragma unroll
     for (int r = 0; r < RB; ++r) {
         if (row0 + r < rows) {
+            const float sr = sc[row0 + r];
 #pragma unroll
             for (int t = 0; t < NT; ++t) {
                 float v = acc[r][t];
 #pragma unroll
                 for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, o);
-                if (lane == 0) out[static_cast<size_t>(t) * rows + row0 + r] = v;
+                if (lane == 0) out[static_cast<size_t>(t) * rows + row0 + r] = v * sr;
             }
         }
     }
 }
 
-// Split-K BF16 GEMV (4 warps per row) for small-row / large-K matrices (w.down 256x8192, router 256x2048, wk/wv/sh_g/sh_u 512x2048, inject 4x8192, sh_gate 1x2048).
+// Split-K int8 GEMV (4 warps per row) for small-row / large-K matrices (w.down 256x8192, router 256x2048, wk/wv/sh_g/sh_u 512x2048, inject 4x8192, sh_gate 1x2048).
 template <int NT>
-__global__ void __launch_bounds__(128) k_gemv_bf16_w4(const uint16_t* __restrict__ W, int rows, int K, const float* __restrict__ x, float* __restrict__ out) {
+__global__ void __launch_bounds__(128) k_gemv_i8_w4(const int8_t* __restrict__ W, const float* __restrict__ sc, int rows, int K, const float* __restrict__ x, float* __restrict__ out) {
     const int row = blockIdx.x, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     if (row >= rows) return;
     float acc[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
     const int k8 = K >> 3;
-    const uint4* wp = reinterpret_cast<const uint4*>(W + static_cast<size_t>(row) * K);
+    const uint2* wp = reinterpret_cast<const uint2*>(W + static_cast<size_t>(row) * K);
     for (int c = warp * 32 + lane; c < k8; c += 128) {
-        const uint4 wv = wp[c];
-        const uint32_t u[4] = {wv.x, wv.y, wv.z, wv.w};
+        const uint2 wv = wp[c];
+        const uint32_t u[2] = {wv.x, wv.y};
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
             const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + c * 8);
@@ -135,10 +134,7 @@ __global__ void __launch_bounds__(128) k_gemv_bf16_w4(const uint16_t* __restrict
             const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
             float s = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                s = fmaf(bf16_to_f32(u[j] & 0xFFFFu), xs[2 * j], s);
-                s = fmaf(bf16_to_f32(u[j] >> 16), xs[2 * j + 1], s);
-            }
+            for (int j = 0; j < 8; ++j) s = fmaf(static_cast<float>(static_cast<int8_t>((u[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], s);
             acc[t] += s;
         }
     }
@@ -153,11 +149,11 @@ __global__ void __launch_bounds__(128) k_gemv_bf16_w4(const uint16_t* __restrict
     __syncthreads();
     if (threadIdx.x < NT) {
         const int t = threadIdx.x;
-        out[static_cast<size_t>(t) * rows + row] = ((part[0][t] + part[1][t]) + part[2][t]) + part[3][t];
+        out[static_cast<size_t>(t) * rows + row] = (((part[0][t] + part[1][t]) + part[2][t]) + part[3][t]) * sc[row];
     }
 }
 
-void gemv_bf16(const uint16_t* W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
+void gemv_i8(const I8Mat& W, int rows, int K, const float* x, int N, float* out, cudaStream_t s) {
     const bool split_k = rows <= 512 && K >= 2048;
     for (int t0 = 0; t0 < N; ) {
         const int rem = N - t0;
@@ -166,17 +162,17 @@ void gemv_bf16(const uint16_t* W, int rows, int K, const float* x, int N, float*
         float* ot = out + static_cast<size_t>(t0) * rows;
         if (split_k) {
             switch (nt) {
-            case 1: k_gemv_bf16_w4<1><<<rows, 128, 0, s>>>(W, rows, K, xt, ot); break;
-            case 2: k_gemv_bf16_w4<2><<<rows, 128, 0, s>>>(W, rows, K, xt, ot); break;
-            case 3: k_gemv_bf16_w4<3><<<rows, 128, 0, s>>>(W, rows, K, xt, ot); break;
-            default: k_gemv_bf16_w4<4><<<rows, 128, 0, s>>>(W, rows, K, xt, ot); break;
+            case 1: k_gemv_i8_w4<1><<<rows, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
+            case 2: k_gemv_i8_w4<2><<<rows, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
+            case 3: k_gemv_i8_w4<3><<<rows, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
+            default: k_gemv_i8_w4<4><<<rows, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
             }
         } else {
             switch (nt) {
-            case 1: k_gemv_bf16<1, 2><<<(rows + 7) / 8, 128, 0, s>>>(W, rows, K, xt, ot); break;
-            case 2: k_gemv_bf16<2, 2><<<(rows + 7) / 8, 128, 0, s>>>(W, rows, K, xt, ot); break;
-            case 3: k_gemv_bf16<3, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xt, ot); break;
-            default: k_gemv_bf16<4, 1><<<(rows + 3) / 4, 128, 0, s>>>(W, rows, K, xt, ot); break;
+            case 1: k_gemv_i8<1, 2><<<(rows + 7) / 8, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
+            case 2: k_gemv_i8<2, 2><<<(rows + 7) / 8, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
+            case 3: k_gemv_i8<3, 1><<<(rows + 3) / 4, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
+            default: k_gemv_i8<4, 1><<<(rows + 3) / 4, 128, 0, s>>>(W.q, W.sc, rows, K, xt, ot); break;
             }
         }
         t0 += nt;
@@ -186,17 +182,17 @@ void gemv_bf16(const uint16_t* W, int rows, int K, const float* x, int N, float*
 }  // namespace
 
 struct Q4Mtp::Impl {
-    struct Hc { const float* norm = nullptr; const uint16_t *down = nullptr, *up = nullptr, *inject = nullptr; };
+    struct Hc { const float* norm = nullptr; I8Mat down, up, inject; };
     Q4Cfg c;
     int device = 0;
-    // weights (1D norms in fp32, 2D matrices in bf16)
+    // weights (1D norms in fp32, 2D matrices in row-wise int8)
     void* warena = nullptr;
     size_t warena_bytes = 0;
     const float *emb_n1 = nullptr, *hid_n1 = nullptr;
-    const uint16_t *fc_emb = nullptr, *fc_hid = nullptr;
+    I8Mat fc_emb, fc_hid;
     Hc ahc, mhc, fhc;
-    const uint16_t *wq = nullptr, *wk = nullptr, *wv = nullptr, *wo = nullptr, *w_ix = nullptr;
-    const uint16_t *router = nullptr, *sh_g = nullptr, *sh_u = nullptr, *sh_d = nullptr, *sh_gate = nullptr;
+    I8Mat wq, wk, wv, wo, w_ix;
+    I8Mat router, sh_g, sh_u, sh_d, sh_gate;
     float* gamma = nullptr;     // q_g | k_g | ixq_g | ixk_g (1 + w)
     AttnWeights aw;
     // experts
@@ -260,11 +256,11 @@ struct Q4Mtp::Impl {
 
     void hc_read(const Hc& w, const float* R, int n, bool inject, float* xout) {
         gpu::hc_norm(R, w.norm, n, c.hc, c.D, c.eps, hn, s);
-        gemv_bf16(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
+        gemv_i8(w.down, c.hc_rank, c.hcD(), hn, n, t, s);
         gpu::hc_down_act(t, n, c.hc_rank, c.hc, s);
-        gemv_bf16(w.up, c.hcD(), c.hc_rank, t, n, u, s);
+        gemv_i8(w.up, c.hcD(), c.hc_rank, t, n, u, s);
         gpu::hc_mix(u, hn, n, c.hc, c.D, xout, s);
-        if (inject) gemv_bf16(w.inject, c.hc, c.hcD(), hn, n, raw, s);
+        if (inject) gemv_i8(w.inject, c.hc, c.hcD(), hn, n, raw, s);
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
@@ -305,30 +301,30 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     const Q4Cfg& c = I.c;
     if (!cu_ok(cudaSetDevice(device), "cudaSetDevice", err)) return false;
     if (f.man().shard_role.rfind("mtp", 0) != 0) { err = "not an MTP sidecar (shard_role '" + f.man().shard_role + "')"; return false; }
-    // ---- trunk: one arena (1D norms in fp32, 2D weight matrices in bf16)
+    // ---- trunk: one arena (1D norms in fp32, 2D weight matrices in row-wise int8)
     struct F32Item { std::string name; int64_t numel; float add; const float** dst; };
-    struct Bf16Item { std::string name; int64_t numel; const uint16_t** dst; };
+    struct I8Item { std::string name; int64_t rows; int64_t cols; I8Mat* dst; };
     const std::string a = "mtp.layers.0.attn_hyper_connection.", m = "mtp.layers.0.mlp_hyper_connection.", fh = "mtp.hyper_connection_mixer.", sa = "mtp.layers.0.self_attn.", ml = "mtp.layers.0.mlp.";
     const int64_t D = c.D, HD = c.hcD(), R = c.hc_rank;
     std::vector<F32Item> f32_items = {
         {"mtp.pre_fc_norm_embedding.weight", D, 1.0f, &I.emb_n1}, {"mtp.pre_fc_norm_hidden.weight", HD, 1.0f, &I.hid_n1},
         {a + "hc_norm.weight", HD, 0, &I.ahc.norm}, {m + "hc_norm.weight", HD, 0, &I.mhc.norm}, {fh + "hc_norm.weight", HD, 0, &I.fhc.norm},
     };
-    std::vector<Bf16Item> bf16_items = {
-        {"mtp.fc_embedding.weight", D * D, &I.fc_emb}, {"mtp.fc_hidden.weight", D * D, &I.fc_hid},
-        {a + "input_mix_weight_down.weight", R * HD, &I.ahc.down}, {a + "input_mix_weight_up.weight", R * HD, &I.ahc.up}, {a + "block_inject_weight.weight", c.hc * HD, &I.ahc.inject},
-        {m + "input_mix_weight_down.weight", R * HD, &I.mhc.down}, {m + "input_mix_weight_up.weight", R * HD, &I.mhc.up}, {m + "block_inject_weight.weight", c.hc * HD, &I.mhc.inject},
-        {fh + "input_mix_weight_down.weight", R * HD, &I.fhc.down}, {fh + "input_mix_weight_up.weight", R * HD, &I.fhc.up},
-        {sa + "q_proj.weight", int64_t(c.n_head) * 2 * c.head_dim * D, &I.wq}, {sa + "k_proj.weight", int64_t(c.kv_dim()) * D, &I.wk}, {sa + "v_proj.weight", int64_t(c.kv_dim()) * D, &I.wv},
-        {sa + "o_proj.weight", D * c.q_dim(), &I.wo}, {sa + "indexer.index_qk_proj.weight", int64_t(c.ix_heads + c.ix_kv_heads) * c.ix_dim * D, &I.w_ix},
-        {ml + "gate.weight", int64_t(c.n_exp) * D, &I.router}, {ml + "shared_expert.gate_proj.weight", int64_t(c.I_shared) * D, &I.sh_g},
-        {ml + "shared_expert.up_proj.weight", int64_t(c.I_shared) * D, &I.sh_u}, {ml + "shared_expert.down_proj.weight", D * c.I_shared, &I.sh_d},
-        {ml + "shared_expert_gate.weight", D, &I.sh_gate},
+    std::vector<I8Item> i8_items = {
+        {"mtp.fc_embedding.weight", D, D, &I.fc_emb}, {"mtp.fc_hidden.weight", D, D, &I.fc_hid},
+        {a + "input_mix_weight_down.weight", R, HD, &I.ahc.down}, {a + "input_mix_weight_up.weight", HD, R, &I.ahc.up}, {a + "block_inject_weight.weight", c.hc, HD, &I.ahc.inject},
+        {m + "input_mix_weight_down.weight", R, HD, &I.mhc.down}, {m + "input_mix_weight_up.weight", HD, R, &I.mhc.up}, {m + "block_inject_weight.weight", c.hc, HD, &I.mhc.inject},
+        {fh + "input_mix_weight_down.weight", R, HD, &I.fhc.down}, {fh + "input_mix_weight_up.weight", HD, R, &I.fhc.up},
+        {sa + "q_proj.weight", int64_t(c.n_head) * 2 * c.head_dim, D, &I.wq}, {sa + "k_proj.weight", int64_t(c.kv_dim()), D, &I.wk}, {sa + "v_proj.weight", int64_t(c.kv_dim()), D, &I.wv},
+        {sa + "o_proj.weight", D, c.q_dim(), &I.wo}, {sa + "indexer.index_qk_proj.weight", int64_t(c.ix_heads + c.ix_kv_heads) * c.ix_dim, D, &I.w_ix},
+        {ml + "gate.weight", int64_t(c.n_exp), D, &I.router}, {ml + "shared_expert.gate_proj.weight", int64_t(c.I_shared), D, &I.sh_g},
+        {ml + "shared_expert.up_proj.weight", int64_t(c.I_shared), D, &I.sh_u}, {ml + "shared_expert.down_proj.weight", D, c.I_shared, &I.sh_d},
+        {ml + "shared_expert_gate.weight", 1, D, &I.sh_gate},
     };
     size_t total = 0;
     auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
     for (const F32Item& it : f32_items) total += al(static_cast<size_t>(it.numel) * 4);
-    for (const Bf16Item& it : bf16_items) total += al(static_cast<size_t>(it.numel) * 2);
+    for (const I8Item& it : i8_items) total += al(static_cast<size_t>(it.rows) * static_cast<size_t>(it.cols)) + al(static_cast<size_t>(it.rows) * 4);
     const size_t gam_n = 2 * c.head_dim + 2 * c.ix_dim;
     total += al(gam_n * 4);
     if (!cu_ok(cudaMalloc(&I.warena, total), "cudaMalloc (MTP weights)", err)) return false;
@@ -341,18 +337,30 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
         *it.dst = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
         at += al(v.size() * 4);
     }
-    std::vector<uint16_t> vb;
-    for (const Bf16Item& it : bf16_items) {
-        if (!read_vec(f, it.name, it.numel, 0.0f, v, err)) return false;
-        vb.resize(v.size());
-        for (size_t i = 0; i < v.size(); ++i) {
-            uint32_t u = 0;
-            std::memcpy(&u, &v[i], 4);
-            vb[i] = static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    std::vector<int8_t> vq;
+    std::vector<float> vsc;
+    for (const I8Item& it : i8_items) {
+        if (!read_vec(f, it.name, it.rows * it.cols, 0.0f, v, err)) return false;
+        vq.resize(v.size());
+        vsc.resize(static_cast<size_t>(it.rows));
+        for (int64_t r = 0; r < it.rows; ++r) {
+            const float* row = v.data() + r * it.cols;
+            float am = 0.0f;
+            for (int64_t k = 0; k < it.cols; ++k) am = std::max(am, std::fabs(row[k]));
+            vsc[static_cast<size_t>(r)] = am > 0.0f ? am / 127.0f : 0.0f;
+            const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+            int8_t* dst = vq.data() + r * it.cols;
+            for (int64_t k = 0; k < it.cols; ++k) {
+                long q = std::lrintf(row[k] * inv);
+                dst[k] = static_cast<int8_t>(std::max(-127L, std::min(127L, q)));
+            }
         }
-        if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, vb.data(), vb.size() * 2, cudaMemcpyHostToDevice), "MTP bf16 weights H2D", err)) return false;
-        *it.dst = reinterpret_cast<const uint16_t*>(reinterpret_cast<uint8_t*>(I.warena) + at);
-        at += al(vb.size() * 2);
+        if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, vq.data(), vq.size(), cudaMemcpyHostToDevice), "MTP i8 weights H2D", err)) return false;
+        it.dst->q = reinterpret_cast<const int8_t*>(reinterpret_cast<uint8_t*>(I.warena) + at);
+        at += al(vq.size());
+        if (!cu_ok(cudaMemcpy(reinterpret_cast<uint8_t*>(I.warena) + at, vsc.data(), vsc.size() * 4, cudaMemcpyHostToDevice), "MTP i8 scales H2D", err)) return false;
+        it.dst->sc = reinterpret_cast<const float*>(reinterpret_cast<uint8_t*>(I.warena) + at);
+        at += al(vsc.size() * 4);
     }
     {   // attention gammas: 1 + w  (q_norm / k_norm [head_dim], indexer q / k layernorm [ix_dim])
         std::vector<float> g;
@@ -525,7 +533,7 @@ void Q4Mtp::reset() {
 uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
 std::string Q4Mtp::report() const {
     char b[200];
-    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (bf16), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (int8), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
                   p_->load_seconds);
     return b;
 }
@@ -569,20 +577,20 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
     }
     L::fwht128(E, Ex, n, D, s);
     rms_rows_kernel<<<n, 256, 0, s>>>(Ex, emb_n1, D, c.eps, en);
-    gemv_bf16(fc_emb, D, D, en, n, e2, s);
+    gemv_i8(fc_emb, D, D, en, n, e2, s);
     // h2 = fc_hidden @ rmsnorm_flat(R) per stream; Rm = h2 + e2
     sec("embed_fc_emb");
     rms_rows_kernel<<<n, 256, 0, s>>>(d_R, hid_n1, HD, c.eps, HN);
-    gemv_bf16(fc_hid, D, D, HN, n * c.hc, H2, s);
+    gemv_i8(fc_hid, D, D, HN, n * c.hc, H2, s);
     add_bcast_kernel<<<dim3((HD + 255) / 256, n), 256, 0, s>>>(H2, e2, c.hc, D, Rm);
     // attention half
     sec("fc_hid");
     hc_read(ahc, Rm, n, true, x);
     sec("hc_attn");
-    gemv_bf16(wq, 2 * c.q_dim(), D, x, n, pq, s);
-    gemv_bf16(wk, c.kv_dim(), D, x, n, pk, s);
-    gemv_bf16(wv, c.kv_dim(), D, x, n, pv, s);
-    gemv_bf16(w_ix, as.ix_width(), D, x, n, pix, s);
+    gemv_i8(wq, 2 * c.q_dim(), D, x, n, pq, s);
+    gemv_i8(wk, c.kv_dim(), D, x, n, pk, s);
+    gemv_i8(wv, c.kv_dim(), D, x, n, pv, s);
+    gemv_i8(w_ix, as.ix_width(), D, x, n, pix, s);
     sec("qkv_gemv");
     if (mode == 0) {
         if (!attn_run(as, aw, ast, asc, pq, pk, pv, pix, n, pos0, po, s, err, aopt, nullptr)) return false;
@@ -591,19 +599,19 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
         if (mode == 2 && !attn_window_commit_dev(as, aw, ast, win, vb, n, keep_dev, s, err)) return false;
     }
     sec("attn_run");
-    gemv_bf16(wo, D, c.q_dim(), po, n, y, s);
+    gemv_i8(wo, D, c.q_dim(), po, n, y, s);
     gpu::hc_inject(Rm, y, raw, n, c.hc, D, s);
     // MoE half
     sec("o_inject");
     hc_read(mhc, Rm, n, true, x);
     sec("hc_mlp");
-    gemv_bf16(router, c.n_exp, D, x, n, rlog, s);
+    gemv_i8(router, c.n_exp, D, x, n, rlog, s);
     gpu::route_topk(rlog, n, c.n_exp, c.top_k, c.norm_topk, ridx, rw, s);
-    gemv_bf16(sh_g, c.I_shared, D, x, n, shg, s);
-    gemv_bf16(sh_u, c.I_shared, D, x, n, shu, s);
+    gemv_i8(sh_g, c.I_shared, D, x, n, shg, s);
+    gemv_i8(sh_u, c.I_shared, D, x, n, shu, s);
     swiglu_kernel<<<(n * c.I_shared + 255) / 256, 256, 0, s>>>(shg, shu, n * c.I_shared, sha);
-    gemv_bf16(sh_d, D, c.I_shared, sha, n, shy, s);
-    gemv_bf16(sh_gate, 1, D, x, n, sg, s);
+    gemv_i8(sh_d, D, c.I_shared, sha, n, shy, s);
+    gemv_i8(sh_gate, 1, D, x, n, sg, s);
     sec("router_shared");
     L::fwht128(x, xr, n, D, s);
     moe_routed(n);
