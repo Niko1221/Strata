@@ -486,6 +486,7 @@ int main(int argc, char** argv) {
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         std::printf("%s\n%s\n", kv_el.report().c_str(), el_experts.report().c_str());
         if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(eopt.floor_bytes, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        if (!model.build_bw_vhead(eopt.floor_bytes, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
@@ -500,6 +501,7 @@ int main(int argc, char** argv) {
         std::printf("experts: %d in VRAM (%.2f GiB), %d in pinned host memory (%.2f GiB), ranked by %s; card free before %.2f GiB\n", model.experts_vram, model.expert_vram_bytes / 1073741824.0,
                     model.experts_host, model.expert_host_bytes / 1073741824.0, how.c_str(), freeb / 1073741824.0);
         if (!std::getenv("STRATA_Q4_NO_PACK") && model.experts_host == 0 && !model.build_packed_s8(reserve, err)) { std::fprintf(stderr, "pack: %s\n", err.c_str()); return 1; }
+        if (!model.build_bw_vhead(reserve, err)) { std::fprintf(stderr, "bw vhead: %s\n", err.c_str()); return 1; }
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     }
 

@@ -5,6 +5,7 @@
 // state and the conv history are NOT written; the inputs are kept) and every attention layer with an undo record for the indexer's raw tail.  rollback(pos0, n_keep)
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
 #include "q4_attn.hpp"
+#include "q4_bw.hpp"
 #include "q4_gdn.hpp"
 #include "q4_mixers.hpp"
 #include "q4_router.hpp"
@@ -70,7 +71,10 @@ public:
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
         size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
         ke_ = opt.kv_elastic;
-        size_t per_attn = al(ke_ ? attn_state_bytes_ext(as_, max_ctx_) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
+        device_ = opt.device;
+        elastic_ix_ = (ke_ != nullptr) && bw::elastic_on(opt.device);
+        const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
+        size_t per_attn = al(ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
         int x_g = 0, x_a = 0;   // the Loop's extra slots
@@ -111,24 +115,29 @@ public:
             if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), wd_[k])) { err = "attn worker decode buffers"; return false; }
         }
         int n_attn_seen = 0, np = 0;
-        if (ke_) {   // Q4-ELASTIC: 2 virtual pools (K, V) per attention layer, the first kv_init_cells mapped now
-            KvPoolSpec sp[4];
-            np = attn_kv_pool_specs(as_, max_ctx_, sp);
+        if (ke_) {   // Q4-ELASTIC: 2..5 virtual pools (K, V [, scales] [, elastic ix_pooled]) per attention layer, the first kv_init_cells mapped now
+            KvPoolSpec sp[5];
+            np = attn_kv_pool_specs_ext(as_, max_ctx_, sp, elastic_ix_);
             std::vector<KvElastic::Pool> pools;
             for (int a = 0; a < n_a + x_a; ++a)   // the Loop's extra attention slots are elastic too
                 for (int j = 0; j < np; ++j) pools.push_back({sp[j].per_cell, sp[j].full});
-            if (!ke_->init(pools, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
+            if (!ke_->init(pools, kv_init_eff, err)) return false;
             for (int k = 1; k < S_; ++k) {   // one KvElastic per extra slot: its own virtual pools, grown with that slot's context only
                 std::vector<KvElastic::Pool> pk;
                 for (int a = 0; a < n_a; ++a)
                     for (int j = 0; j < np; ++j) pk.push_back({sp[j].per_cell, sp[j].full});
-                if (!kes_[k]->init(pk, std::min(opt.kv_init_cells, max_ctx_), err)) return false;
+                if (!kes_[k]->init(pk, kv_init_eff, err)) return false;
             }
         }
+        gdn_l2_base_ = nullptr;
+        gdn_l2_bytes_ = 0;
+        l2_pin_stream_ = nullptr;
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
                 g.st.S = (float*) take(gdn_state_bytes(gs_));
+                if (!gdn_l2_base_) gdn_l2_base_ = g.st.S;
+                gdn_l2_bytes_ = static_cast<size_t>(reinterpret_cast<uint8_t*>(g.st.S) + gdn_state_bytes(gs_) - reinterpret_cast<uint8_t*>(gdn_l2_base_));
                 g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                 float* ssm_a = (float*) take((size_t) gs_.hv * 4);
                 const GdnLayer& L = m.layers[il].gdn;
@@ -138,9 +147,12 @@ public:
             } else {
                 A& a = attn_[il];
                 if (ke_) {
-                    uint8_t* pl[4];
+                    uint8_t* pl[5];
                     for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
-                    if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
+                    const bool aok = elastic_ix_
+                        ? attn_state_assign_ext_ix(as_, max_ctx_, take(attn_state_bytes_ext_ix(as_, max_ctx_)), pl, np, kv_init_eff, a.st)
+                        : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
+                    if (!aok) { err = "attn state"; return false; }
                     ++n_attn_seen;
                 } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                 float* gam = (float*) take((size_t) (2 * as_.hd + 2 * as_.ixd) * 4);
@@ -165,9 +177,12 @@ public:
                 } else {
                     A& a = attn_[sl];
                     if (ke_) {
-                        uint8_t* pl[4];
+                        uint8_t* pl[5];
                         for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
-                        if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state"; return false; }
+                        const bool aok = elastic_ix_
+                            ? attn_state_assign_ext_ix(as_, max_ctx_, take(attn_state_bytes_ext_ix(as_, max_ctx_)), pl, np, kv_init_eff, a.st)
+                            : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
+                        if (!aok) { err = "attn state"; return false; }
                         ++n_attn_seen;
                     } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                     a.w = attn_[il].w;
@@ -186,9 +201,12 @@ public:
                 } else {
                     A& a = attn_[sl];
                     if (ke_) {
-                        uint8_t* pl[4];
+                        uint8_t* pl[5];
                         for (int j = 0; j < np; ++j) pl[j] = kes_[k]->pool(n_seen * np + j);
-                        if (!attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st)) { err = "attn state (slot)"; return false; }
+                        const bool aok = elastic_ix_
+                            ? attn_state_assign_ext_ix(as_, max_ctx_, take(attn_state_bytes_ext_ix(as_, max_ctx_)), pl, np, kv_init_eff, a.st)
+                            : attn_state_assign_ext(as_, max_ctx_, take(attn_state_bytes_ext(as_, max_ctx_)), pl, np, a.st);
+                        if (!aok) { err = "attn state (slot)"; return false; }
                         ++n_seen;
                     } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state (slot)"; return false; }
                     a.w = attn_[il].w;
@@ -450,6 +468,10 @@ public:
     // the position of the next decode token goes to the device (one 1-thread kernel); the host trackers move to the position after it
     bool set_decode_pos(int pos, cudaStream_t s, std::string& err) override {
         if (!m_ || pos < 0 || pos >= max_ctx_) { err = "set_decode_pos: position out of range (max_ctx " + std::to_string(max_ctx_) + ")"; return false; }
+        if (bw::l2_on(device_) && gdn_l2_base_ && gdn_l2_bytes_ > 0 && l2_pin_stream_ != s) {
+            bw::configure_blackwell_l2_window(s, gdn_l2_base_, gdn_l2_bytes_, device_);
+            l2_pin_stream_ = s;
+        }
         attn_decode_set_pos(as_, dec_, pos, s);
         for (int il = base_; il < base_ + nl_ * T_; ++il) pos_[il] = pos + 1;
         return true;
@@ -480,6 +502,10 @@ public:
 
     bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
         if (!m_ || n < 1 || n > kGdnVerifyMax || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
+        if (bw::l2_on(device_) && gdn_l2_base_ && gdn_l2_bytes_ > 0 && l2_pin_stream_ != s) {
+            bw::configure_blackwell_l2_window(s, gdn_l2_base_, gdn_l2_bytes_, device_);
+            l2_pin_stream_ = s;
+        }
         attn_win_set_pos(as_, win_, pos, n, s);
         return true;
     }
@@ -679,6 +705,11 @@ private:
         for (int k = 0; k < std::min(KW_, B); ++k) { cudaEventRecord(wev_[k], wst_[k]); cudaStreamWaitEvent(s, wev_[k], 0); }
     }
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
+    int device_ = 0;
+    bool elastic_ix_ = false;
+    void* gdn_l2_base_ = nullptr;
+    size_t gdn_l2_bytes_ = 0;
+    cudaStream_t l2_pin_stream_ = nullptr;
     bool verify_mode_ = false, global_ = false;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     KvElastic* ke_ = nullptr;

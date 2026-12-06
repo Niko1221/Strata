@@ -3,6 +3,7 @@
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
 #include "q4_prefill.hpp"
+#include "q4_bw.hpp"
 
 #include <cuda_fp16.h>
 
@@ -1039,7 +1040,13 @@ void moe_experts_fused(const uint8_t* sec4, const ExpertDesc* desc, int layer_ba
     const int nw = I / 128, per_unit = nw * kFRB;
     const int units = top_k * ((2 * I + per_unit - 1) / per_unit) + top_k * ((D + per_unit - 1) / per_unit);
     static const int mult = std::getenv("Q4_FUSED_BLK") ? std::atoi(std::getenv("Q4_FUSED_BLK")) : 4;
-    const int blocks = std::min(units, mult * n);
+    int blocks = std::min(units, mult * n);
+#if !defined(STRATA_USE_HIP)
+    if (bw::wave_exact_on(dev)) {
+        const int bw_ctas = bw::device_profile(dev).persistent_gemm_ctas;
+        if (bw_ctas > 0) blocks = std::min(units, std::getenv("Q4_FUSED_BLK") ? mult * n : bw_ctas);
+    }
+#endif
     k_fused<<<blocks, nw * 32, 0, s>>>(sec4, desc, layer_base, idx, top_k, D, I, act_in, lim, post_silu ? 1 : 0, gu, ye, ctr, slab_ptrs, e8p_dev());
 }
 
@@ -1341,20 +1348,25 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     const int i8 = (g_pf_i8_dense > 0 && tc8_available(dev)) ? tc8_ns(g_pf_i8_dense) : 0;   // STRATA_Q4_PF_I8: int8 tensor cores (sm_80+)
     if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
     const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
+    const bool bw_wave = bw::wave_fast_on(dev);
+    const int bw_sms = bw_wave ? bw::device_profile(dev).sm_count : 0;
+    const int target_tn = bw_wave ? bw_sms : 160;
+    const int target_nz = bw_wave ? bw::device_profile(dev).persistent_gemm_ctas : 256;
+    const int target_64 = bw_wave ? bw_sms : 192;
     int tn = 16;
     for (int cand : {64, 32}) {
-        if (rb * ((N + cand - 1) / cand) >= 160) { tn = cand; break; }
+        if (rb * ((N + cand - 1) / cand) >= target_tn) { tn = cand; break; }
     }
     static const int force_tn = std::getenv("STRATA_Q4_DENSE_TN") ? std::atoi(std::getenv("STRATA_Q4_DENSE_TN")) : 0;
     if (force_tn == 16 || force_tn == 32 || force_tn == 64) tn = force_tn;
     int tt = (N + tn - 1) / tn;
     int nz = 1;
-    while (rb * tt * nz < 256 && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
+    while (rb * tt * nz < target_nz && nz < 8 && nsb % (nz * 2) == 0 && nsb / (nz * 2) >= 4) nz *= 2;
     if (i8 && tn < 64 && !(force_tn == 16 || force_tn == 32)) {
         // int8 path, few rows and long K (the hyper-connection down projection: 256 rows, K = 8192): the 64-token tile with the K axis split beats 16-token tiles that each walk all of K
         const int tt64 = (N + 63) / 64;
         for (int z = 1; z <= 8; z *= 2) {
-            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= 192) {
+            if (nsb % z == 0 && nsb / z >= 4 && rb * tt64 * z >= target_64) {
                 tn = 64;
                 tt = tt64;
                 nz = z;
@@ -1572,7 +1584,14 @@ void dense_release() {
 void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
     static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
     const int avg = P / std::max(1, w.n_exp);
-    w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+    int auto_tn = avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+#if !defined(STRATA_USE_HIP)
+    int dev = 0;
+    if (cudaGetDevice(&dev) == cudaSuccess && bw::wave_fast_on(dev)) {
+        auto_tn = avg >= 32 ? 64 : avg >= 8 ? 32 : 16;
+    }
+#endif
+    w.tn = (force == 16 || force == 32 || force == 64) ? force : auto_tn;
     k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, w.tn);
 }
 

@@ -6,6 +6,7 @@
 //                                                                                                        (was hc_down_act + fwht128 + GEMV + hc_mix)
 // All arithmetic is float32 with the same operations as the separate kernels; only the summation order of the GEMV differs from Ling's (as gemv_s8_split).
 #include "q4_hc.hpp"
+#include "q4_bw.hpp"
 
 #include "ling32_dev.cuh"
 #include "ling32_kernels.hpp"
@@ -277,7 +278,11 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
     const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
     const float eff = epu[static_cast<size_t>(row) * 4 + g];   // the weight loads first
     const uint2 wq = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+#if !defined(STRATA_USE_HIP) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    (void)bw::pdl_wait_fenced(wq.x ^ wq.y ^ __float_as_uint(eff));
+#else
     dk::pdl_wait();   // t and rstd come from k_hc_nd (the weight loads above do not depend on it)
+#endif
     float hnv = 0.0f;
     if (lane == 0) hnv = __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rstd[c]), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]));
     if (warp < 2) {   // silu(t / hc) then FWHT-128 of each half
@@ -586,6 +591,128 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
     k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+}
+
+namespace {
+
+template <int NT>
+__global__ void __launch_bounds__(128) k_s8_split2f_n(const uint8_t* __restrict__ wa, int rows_a, const uint8_t* __restrict__ wb, int rows_b, int K,
+                                                      const float* __restrict__ x, float* __restrict__ out_a, float* __restrict__ out_b) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const bool isb = static_cast<int>(blockIdx.x) >= rows_a;
+    const int row = isb ? blockIdx.x - rows_a : blockIdx.x;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    const uint8_t* wr = (isb ? wb : wa) + static_cast<size_t>(row) * nsb * 262;
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+#pragma unroll 4
+    for (int sb = warp; sb < nsb; sb += 4) {
+        uint32_t ww[2];
+        float eff;
+        ld_s8f(wr + static_cast<size_t>(sb) * 262, g, idx0, ww, eff);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+            const float4 xa = xp[0], xb = xp[1];
+            const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * xs[j];
+            acc[t] += eff * s;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc[t] += __shfl_xor_sync(0xFFFFFFFFu, acc[t], off);
+    __shared__ float part[4][NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+        if (lane == 0) part[warp][t] = acc[t];
+    __syncthreads();
+    if (threadIdx.x == 0) {
+#pragma unroll
+        for (int t = 0; t < NT; ++t) (isb ? out_b + static_cast<size_t>(t) * rows_b : out_a + static_cast<size_t>(t) * rows_a)[row] = ((part[0][t] + part[1][t]) + part[2][t]) + part[3][t];
+    }
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256) k_hc_up_mix_fn(const float* __restrict__ t_all, const uint8_t* __restrict__ wu, const float* __restrict__ hn_all, int hc, int D,
+                                                      float inv_hc, float* __restrict__ x_all) {
+    __shared__ float trot[NT][256];
+    __shared__ float part[NT][8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (warp < 2) {
+#pragma unroll
+        for (int tk = 0; tk < NT; ++tk) {
+            const float* t = t_all + static_cast<size_t>(tk) * 256;
+            float v[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+            dk::fwht128_warp(v, lane);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) trot[tk][warp * 128 + lane * 4 + i] = v[i];
+        }
+    }
+    __syncthreads();
+    const int dloc = warp >> 2, c = warp & 3;
+    const int d = blockIdx.x * 2 + dloc;
+    const int row = c * D + d;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    uint32_t ww[2];
+    float eff;
+    ld_s8f(wu + static_cast<size_t>(row) * 262, g, idx0, ww, eff);
+#pragma unroll
+    for (int tk = 0; tk < NT; ++tk) {
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[tk][idx0 + j];
+        float acc = eff * s;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) part[tk][warp] = sigmoidf_(acc) * hn_all[static_cast<size_t>(tk) * hc * D + static_cast<size_t>(c) * D + d];
+    }
+    __syncthreads();
+    if (threadIdx.x < 2 * NT) {
+        const int tk = threadIdx.x >> 1, dd = blockIdx.x * 2 + (threadIdx.x & 1);
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[tk][(threadIdx.x & 1) * 4 + cc];
+        x_all[static_cast<size_t>(tk) * D + dd] = sum / static_cast<float>(hc);
+    }
+}
+
+template <int NT>
+void run_hc_fn(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
+               float* x, cudaStream_t s) {
+    k_hc_norm_rot<<<dim3(hc, NT), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
+    const int K = hc * D;
+    k_s8_split2f_n<NT><<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, hc, K, rot, t, raw);
+    k_hc_up_mix_fn<NT><<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+}
+
+}  // namespace
+
+void hc_read_fused_fn(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn, float* rot, float* t,
+                      float* raw, float* x, cudaStream_t s) {
+    if (N <= 1) { hc_read_fused_f(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); return; }
+    switch (N) {
+        case 2: run_hc_fn<2>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 3: run_hc_fn<3>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 4: run_hc_fn<4>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 5: run_hc_fn<5>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 6: run_hc_fn<6>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 7: run_hc_fn<7>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 8: run_hc_fn<8>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 9: run_hc_fn<9>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 10: run_hc_fn<10>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 11: run_hc_fn<11>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 12: run_hc_fn<12>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 13: run_hc_fn<13>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 14: run_hc_fn<14>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        case 15: run_hc_fn<15>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+        default: run_hc_fn<16>(h, norm_w, w_down, w_up, w_inj, hc, D, rank, eps, hn, rot, t, raw, x, s); break;
+    }
 }
 
 }  // namespace strata::q4lite::gpu

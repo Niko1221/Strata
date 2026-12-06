@@ -9,6 +9,7 @@
 #include "ling32_model.hpp"
 #include "q4_gemv.hpp"          // DevMat, ExpertDesc (src/ling32, included, not edited)
 #include "q4_prefill.hpp"       // dense_gemm: the tensor-core path of prefill batches
+#include "q4_vhead_bw.hpp"      // Blackwell lossless kBlocks=64 bit-plane S8_K lm_head verifier
 #include "strata/q4lite/q4_file.hpp"
 
 #include <cuda_runtime.h>
@@ -132,7 +133,9 @@ public:
     // packed copies (int8 codes + fp32 group scales) of every S8_K trunk matrix for the single-token GEMV (gemv_dense); skipped (returns true, nothing built)
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
+    bool build_bw_vhead(uint64_t keep_free, std::string& err);
     uint64_t packed_bytes = 0;
+    gpu::BwVheadBitplane vhead_bp;
     void release();
 
     Q4Cfg cfg;

@@ -44,6 +44,8 @@ struct AttnState {
     float* ix_pooled = nullptr;        // [max_ctx / 4 + 1][ixd]
     int32_t* ix_block_pos = nullptr;   // [1]
     int max_ctx = 0;
+    bool ix_elastic = false;           // Blackwell B4 fix: ix_pooled lives in KvElastic VMM pool
+    int ix_init_pages = 0;             // mapped pages at init when ix_elastic == true
     // --kv int8 | fp8 | k8v4 (lane Q4-KV; the Flash-Next kv_q8 / kv_q4 pools, same layout): k_pool / v_pool are null then.
     //   int8, fp8: k_q, v_q [page][kv_head][4][hd] bytes + k_scale, v_scale [page][kv_head][4][hd/64] fp16;  k8v4: k_q + k_scale (int8 K), v_q4 (rotated q4_0 V)
     int kv_fmt = 0;                    // kKvFp16 .. kKvK8V4 (attn_kv_format() when the state was carved)
@@ -65,10 +67,13 @@ const char* attn_kv_format_name(int fmt);
 size_t attn_state_bytes(const AttnShape& s, int max_ctx);               // all of the above (16 B aligned parts)
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& out);   // carve; also fills the page table (needs a stream sync by the caller)
 size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx);           // Q4-ELASTIC: the same without the K / V pools (given from outside: q4_kv_elastic.hpp)
+size_t attn_state_bytes_ext_ix(const AttnShape& s, int max_ctx);        // Blackwell B4 fix: without K / V AND without ix_pooled (all in KvElastic)
 // one KV array of an attention layer (the pools of the current KV format: fp16 2, int8 / fp8 4, q4_0 2, k8v4 3 arrays): bytes per position and for max_ctx positions
 struct KvPoolSpec { uint64_t per_cell = 0, full = 0; };
 int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]);   // the count, in the order attn_state_assign_ext takes the pools
+int attn_kv_pool_specs_ext(const AttnShape& s, int max_ctx, KvPoolSpec out[5], bool elastic_ix);
 bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& out);
+bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, int init_cells, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
 
 // per-call scratch for up to max_n tokens
