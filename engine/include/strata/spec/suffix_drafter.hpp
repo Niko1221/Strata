@@ -16,10 +16,18 @@
 //   set_numeric(d0)   a numeric progression drafter (counting, ids, table columns that are polynomials of the row) over
 //                     the digit tokens d0 .. d0+9; wins over the lookup when it proposes at least as many tokens.
 // Environment (read once by the GGUF engine's constructors): STRATA_SUFFIX_CONS=N, STRATA_SUFFIX_DIGIT0=id.
+//
+// Lazy shadow suffix automata (JSON-escaped & unified-diff copy proposers):
+//   When a ShadowCodec is attached and set_prompt_len() marks the prompt boundary, reply tokens are scanned lazily
+//   for JSON escape cues (\" / \n) or unified-diff cues (@@, --- /+++ , \n-/\n+). On first cue, a compact linear-time
+//   Suffix Automaton is built over the transformed prompt slice so BPE boundary shifts in tool calls / diffs recover
+//   full multi-token copies with zero overhead on plain prose and 100% token-exactness.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <string>
 #include <vector>
 
 namespace strata::spec {
@@ -27,11 +35,30 @@ namespace strata::spec {
 // the numeric progression drafter on a token history (digit0 .. digit0 + 9 are the digit tokens): up to max_k continuation tokens, how many is returned
 int numeric_progression_draft(const std::vector<int32_t>& hist, int digit0, int max_k, int32_t* out);
 
+/// Tokenizer-agnostic callback interface for lazy JSON-escaped & unified-diff shadow suffix automata.
+struct ShadowCodec {
+    void* ctx = nullptr;
+    /// Zero-alloc fast-path token piece lookup (UTF-8 or GPT-2 byte-level piece). Returns false if OOB/special.
+    bool (*piece)(void* ctx, int32_t id, const char** data, size_t* len) = nullptr;
+    /// Decode token IDs -> raw UTF-8 bytes (called lazily at most once per shadow on cue).
+    bool (*decode)(void* ctx, const int32_t* ids, size_t n, std::string& out) = nullptr;
+    /// Encode raw UTF-8 bytes -> token IDs (called lazily at most once per shadow on cue).
+    bool (*encode)(void* ctx, const char* data, size_t len, std::vector<int32_t>& out) = nullptr;
+};
+
+/// Escape raw UTF-8 text as a JSON string body (without enclosing quotes): ", \, \n, \r, \t, and C0 < 0x20.
+std::string shadow_json_escape(const std::string& raw);
+
 class SuffixDrafter {
 public:
     static constexpr int WAYS = 4;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
+    ~SuffixDrafter();
+    SuffixDrafter(SuffixDrafter&&) noexcept;
+    SuffixDrafter& operator=(SuffixDrafter&&) noexcept;
+    SuffixDrafter(const SuffixDrafter&) = delete;
+    SuffixDrafter& operator=(const SuffixDrafter&) = delete;
 
     void reset();
     /// Add tokens to the history (the prompt, then every accepted token).
@@ -44,6 +71,13 @@ public:
     /// set_consensus / set_numeric from STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 when they are set (the GGUF engine's drafters)
     void configure_from_env();
 
+    /// Bind tokenizer callbacks for lazy JSON/diff shadow suffix automata (kept across reset()).
+    void set_shadow_codec(ShadowCodec codec);
+    /// Mark where the prompt ends and the reply begins (cue scanning inspects only indices >= prompt_len).
+    void set_prompt_len(size_t prompt_len);
+    /// Feed verification outcome for the last proposal into per-shadow silence trackers.
+    void observe(int proposed, int accepted);
+
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
 
@@ -54,7 +88,7 @@ public:
 
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
-    /// 0 = none, 1 = suffix lookup (plain or consensus), 2 = numeric progression: the source of the last proposal
+    /// 0 = none, 1 = raw suffix lookup, 2 = numeric progression, 3 = json_shadow, 4 = diff_shadow
     int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
@@ -65,10 +99,13 @@ private:
         uint32_t pos[WAYS] = {};      // end positions, most recent first
         uint8_t n = 0;
     };
+    struct ShadowState;
+
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
     int propose_plain(int max_k, int32_t* out);
     int propose_consensus(int max_k, int32_t* out);
+    int propose_impl(size_t committed_len, int max_k, int32_t* out);
 
     int min_match_, max_match_;
     int cons_single_ = 0;
@@ -78,6 +115,7 @@ private:
     size_t mask_ = 0;
     int last_match_ = 0;
     int last_source_ = 0;
+    std::unique_ptr<ShadowState> shadow_;
 };
 
 }  // namespace strata::spec
