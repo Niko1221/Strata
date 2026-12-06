@@ -3426,13 +3426,25 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/native_bf16.cu",
-     "line": 870,
+     "line": 1017,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/native_bf16.cu",
+     "line": 1149,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/bf16_gemv_parity.cpp",
+     "line": 237,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "off",
+   "parse": "number",
+   "default_state": "auto",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -3445,9 +3457,9 @@
    "since": null,
    "last_commit": "",
    "last_date": "2026-12-05",
-   "status": "opt-in",
+   "status": "default",
    "owner": "kernels/cuda",
-   "note": "[reviewed] Opt-in 4-way K-split BF16 TC GEMM with FP32 atomicAdd for wide router launches (default off for deterministic reduction order). [engine/src/kernels/cuda/native_bf16.cu:933]",
+   "note": "[reviewed] Blackwell sm_120 (desktop) DSM-cluster split-K (KS=4/8, 0 static BSS, deterministic reduction) for wide-64 BF16 TC GEMMs (n_tok=9..64, n_out<=512, n_in>=1024); default 8 on desktop sm_120 (sm_121 excluded), 0 disables. [engine/src/kernels/cuda/native_bf16.cu]",
    "retire_after": "",
    "retired_in": ""
   },
@@ -62667,6 +62679,37 @@
    "note": "[auto] on unless set to 0 (src/core/expert_source.cpp:4878)",
    "retire_after": "",
    "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROUTE_W64",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3116,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "core/verify",
+   "note": "[reviewed] Enable fused 256x8 router + exact 64-bin LPT descending-count resident plan for wide-64 decode windows (n_tok=9..64, q4_lite all-resident); default on, 0 restores two-launch router + resident_plan. [engine/src/core/verify.cpp]"
   },
   {
    "name": "STRATA_ROUTE_WIN",
