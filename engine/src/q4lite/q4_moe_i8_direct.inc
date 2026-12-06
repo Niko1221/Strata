@@ -33,9 +33,23 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
                                                 const float* __restrict__ xs, float* __restrict__ out, int out_stride, size_t zstride) {
 #if defined(__GFX11__) || defined(__GFX12__)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (blockIdx.x * 4 + warp) * 32;
+    // L2-swizzled 2D grid (groups of 4 M-blocks = 512 weight rows = 1 MiB at K=2048, keeping weight strips hot in a 2 MiB L2 while token tiles stream past)
+    constexpr int kSwizM = 4;
+    int bx = static_cast<int>(blockIdx.x), by = static_cast<int>(blockIdx.y);
+    if (static_cast<int>(gridDim.x) > kSwizM && static_cast<int>(gridDim.y) > 1) {
+        const int gx = static_cast<int>(gridDim.x), gy = static_cast<int>(gridDim.y);
+        const int pid = by * gx + bx;
+        const int grp_sz = kSwizM * gy;
+        const int grp = pid / grp_sz;
+        const int first_m = grp * kSwizM;
+        const int cur_gm = min(kSwizM, gx - first_m);
+        const int rem = pid - grp * grp_sz;
+        bx = first_m + (rem % cur_gm);
+        by = rem / cur_gm;
+    }
+    const int row0 = (bx * 4 + warp) * 32;
     if (row0 >= rows) return;   // whole wave
-    const int tok0 = blockIdx.y * (NQ * 16);
+    const int tok0 = by * (NQ * 16);
     const int ntv = min(NQ, (N - tok0 + 15) >> 4);
     const int ngr = K >> 6, nsb = K >> 8, per = nsb / static_cast<int>(gridDim.z);
     const int g0 = static_cast<int>(blockIdx.z) * per * 4, g1 = g0 + per * 4;

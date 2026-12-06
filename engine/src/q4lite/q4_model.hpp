@@ -82,6 +82,16 @@ inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int o
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
 
+// Fused FWHT-128 + dense_gemm for prefill batches when the int8 tensor-core path is active; falls back to separate fwht128 + gemv_dense otherwise.
+// Returns true if the fused path ran (so a back-to-back gemv_dense on the same x_unrot can pass reuse_x=true).
+inline bool gemv_dense_fwht(const DevMat& m, const float* x_unrot, float* x_rot_tmp, int N, float* out, int out_stride, cudaStream_t s) {
+    if (N > d_gemv_nmax() && N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+        gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x_unrot, N, out, out_stride, s, false, true)) return true;
+    ling32::gpu::fwht128(x_unrot, x_rot_tmp, N, m.cols, s);
+    gemv_dense(m, x_rot_tmp, N, out, out_stride, s);
+    return false;
+}
+
 struct LoadOptions {
     bool load_experts = true;        // false: trunk only (tests on a small card)
     bool verify_upload = false;      // compare every uploaded tensor with the file's bytes (slow)

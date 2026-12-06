@@ -537,12 +537,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
-            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
-            L::fwht128(I.hn, I.rot, N, HD, st);
+            if (!no_fuse && D == 2048 && N <= 65535) gpu::hc_norm_rot(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, I.rot, st);
+            else { gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st); L::fwht128(I.hn, I.rot, N, HD, st); }
             gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
             gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
-            L::fwht128(I.t, I.trot, N, c.hc_rank, st);
-            gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+            gemv_dense_fwht(hw.up, I.t, I.trot, N, I.u, HD, st);
             gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
             if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
         }
@@ -566,8 +565,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2, true);
         if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
-        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        gemv_dense_fwht(e.sh_down, I.sh_a, I.shr, N, I.sh_y, D, s2);
         const bool fused_router = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || I.win_mode);   // 5..16 rows only in a verify window (prompt chunks and batched steps keep their path)
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
@@ -627,10 +625,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
-        L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
-        gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
+        const bool ple_fused = gemv_dense_fwht(Ly.ple.key, I.ple_emb, I.ple_embr, N, I.ple_key, HD, st);
         gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
-        gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st, true);
+        gemv_dense(Ly.ple.value, ple_fused ? I.ple_emb : I.ple_embr, N, I.ple_val, D, st, true);
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
         gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);

@@ -113,6 +113,36 @@ __global__ void __launch_bounds__(256) k_split_act_i8(const float* __restrict__ 
     if (lane == 0) sc_out[gi] = NS >= 2 ? am / (127.0f * 254.0f) : am / 127.0f;
 }
 
+// Fused FWHT-128 + k_split_act_i8: one 32-lane warp transforms 128 floats (4 per lane) in registers and immediately quantizes the two 64-element halves (lanes 0..15 and 16..31)
+// into int8 slice(s) + group scales, avoiding writing and re-reading the rotated float buffer.
+template <int NS>
+__global__ void __launch_bounds__(256) k_fwht128_split_act_i8(const float* __restrict__ x, size_t n_blocks128, int8_t* __restrict__ q1, int8_t* __restrict__ q2, float* __restrict__ sc_out) {
+    const size_t bi = static_cast<size_t>(blockIdx.x) * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (bi >= n_blocks128) return;
+    const int lane = threadIdx.x & 31;
+    const float4 f = *reinterpret_cast<const float4*>(x + bi * 128 + lane * 4);
+    float v[4] = {f.x, f.y, f.z, f.w};
+    dk::fwht128_warp(v, lane);
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off, 16));
+    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+    uint32_t h = 0, l = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float u = v[i] * inv;
+        const float r = rintf(u);
+        h |= (static_cast<uint32_t>(static_cast<int>(r)) & 0xFFu) << (8 * i);
+        if constexpr (NS >= 2) {
+            const float d = rintf((u - r) * 254.0f);
+            l |= (static_cast<uint32_t>(static_cast<int>(d)) & 0xFFu) << (8 * i);
+        }
+    }
+    *reinterpret_cast<uint32_t*>(q1 + bi * 128 + lane * 4) = h;
+    if constexpr (NS >= 2) *reinterpret_cast<uint32_t*>(q2 + bi * 128 + lane * 4) = l;
+    if ((lane & 15) == 0) sc_out[bi * 2 + (lane >> 4)] = NS >= 2 ? am / (127.0f * 254.0f) : am / 127.0f;
+}
+
 // grid (row blocks of 64, tiles), block 128 = 4 warps x 16 weight rows; same contract as tc_body (pairs null: dense tokens tok0 ..; K range = superblocks [sb0, sb1); out[row * out_stride + r])
 #if !defined(STRATA_USE_HIP)
 template <int C, bool DN, int NS, int TN>

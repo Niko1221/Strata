@@ -509,6 +509,10 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_n(const float* __restrict__ t
 
 bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D == 2048 && rank == 256 && K == hc * D && N >= 1 && N <= 16; }   // 5..8 rows run as NT = 8, 9..16 as NT = 16 (rows beyond N are scratch: the buffers hold max_tokens >= 16 rows)
 
+void hc_norm_rot(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, float* rot, cudaStream_t s) {
+    k_hc_norm_rot<<<dim3(hc, N), 256, 0, s>>>(h, w, hc, D, eps, hn, rot);
+}
+
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP)
