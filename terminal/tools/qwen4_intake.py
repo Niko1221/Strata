@@ -448,9 +448,15 @@ MMVQ = {2, 6, 7, 8, 11, 12, 13, 14, 20, 23, 42, 16, 17, 18, 21, 22, 29}        #
 BACKEND_LISTS = {
     # src/kernels/cuda/iq_kernels.cu: STRATA_GU_FMTS / STRATA_D_FMTS (STRATA_Q6K_EXPERTS=ON, the default) and is_iq().  The HIP
     # build compiles this same file: AMD gfx11 / gfx12 / gfx1151 differ in kernel modes and speed, not in this list.
-    "cuda": {"gu": {16, 17, 18, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145, 147, 148, 149},
-             "down": {18, 20, 21, 23, 42, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149},
-             "is_iq": {16, 17, 18, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40, 144, 145, 146, 147, 148, 149},
+    # 16 / 17 / 22 (IQ2_XXS / IQ2_XS / IQ2_S) came to the CUDA down list with the GSQ-RCO packs: RCO gives the down projections more bits than gate/up, so a
+    # GSQ-RCO layer often has a 2-bit down under a 3-bit gate/up (Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS: 1 + 1 + 4 of its 40 layers).  The staged launches
+    # (STRATA_D_EXPDEC / D_LDS / D_SM86 / D_WS in iq_kernels.cu) name their types one by one and do not take them: those downs run native_down_multi_kernel.
+    # 19 (IQ1_S) joined both lists with the same packs: Qwen4-35B-A3B-GSQ-RCO-IQ2_S has IQ1_S gate/up over 3 layers and Q2_K_XL on gate/up and down.
+    # It shares iq1s_grid_gpu with IQ1_M (29) but carries its own fp16 d and one scale/sign per 32-value sub-block; kSplit<19> is false, so it runs
+    # native_gu_kernel / native_down_kernel, and the prompt i8 kernels (i8_gu_type / i8_d_type) decline it to the FP16 dequant path (dq_iq1_s).
+    "cuda": {"gu": {16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145, 147, 148, 149},
+             "down": {18, 19, 20, 21, 23, 42, 7, 6, 10, 11, 12, 2, 3, 8, 13, 14, 40, 144, 146, 147, 148, 149, 16, 17, 22},
+             "is_iq": {16, 17, 18, 19, 20, 21, 22, 23, 29, 42, 10, 11, 12, 13, 14, 7, 6, 2, 3, 8, 40, 144, 145, 146, 147, 148, 149},
              "mmvq": MMVQ, "embed_extra": {30, 14}},
     # sycl/src/kernels/cuda/iq_kernels.dp.cpp (the SYCL port; supports NVFP4 type 40, no Gyro-L pair-trellis types)
     "sycl": {"gu": {16, 17, 18, 20, 21, 22, 23, 29, 42, 12, 13, 14, 6, 2, 3, 8, 40, 144, 145},
