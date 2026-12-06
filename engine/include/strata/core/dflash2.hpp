@@ -39,7 +39,7 @@ public:
     static constexpr int kRows = 8;           ///< block rows: the anchor + 7 masks
     static constexpr int kDrafts = kRows - 1;
     static constexpr int kRing2048 = 2048;    ///< positions the deferred-rows buffer holds
-    static constexpr int kRing = 2064;        ///< K/V slots per layer: the 2048 window + slack for rows written ahead of a rejection
+    static constexpr int kRingSlack = 16;     ///< K/V ring slots = the pack's window + this slack (rows written ahead of a rejection)
 
     Dflash2Drafter() = default;
     ~Dflash2Drafter();
@@ -149,6 +149,8 @@ public:
     /// many rows only: the first `n` drafts and probabilities are bitwise the ones a full block makes (every row is its own column, the walk goes left to right);
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
+    /// --draft-window N: use N as the drafter's sliding window instead of the pack's own `cfg window` (0 = the pack's; up to 2048).
+    void set_window(int w) { window_override_ = w; }
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -194,6 +196,9 @@ private:
     uint64_t vram_ = 0;
     bool q4_ = false;   // the pack's matrices are Q4_0 (tools/dflash2_pack.py --q4_0)
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int ring_ = 2064;               ///< K/V slots per layer (window_ + kRingSlack): the pack's window, or --draft-window
+    int chunks_ = 17;               ///< attention chunks per window: ceil((window_ + kRows) / kDf2Chunk)
+    int window_override_ = 0;       ///< --draft-window
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -247,7 +252,7 @@ private:
         bool logged(int64_t pos) const;
         uint64_t bytes() const;
         void truncate(int64_t keep);                      ///< forget the rows of positions >= keep
-        LogChunk& writable(size_t chunk);                 ///< the chunk, allocated or un-shared first
+        LogChunk& writable(size_t chunk, size_t n, size_t ns);   ///< the chunk, allocated (codes [kLogChunk][n], scales [kLogChunk][ns]) or un-shared first
     };
     Lineage cur_;                                         ///< the lineage the ring belongs to
     std::deque<Lineage> stash_;                           ///< parked lineages, newest last
@@ -257,7 +262,7 @@ private:
     float* h_logd_ = nullptr;       ///< ... and scales [8][80], filled by the update's graph
     int64_t pend_pos0_ = -1;        ///< positions the update in flight will leave in h_log*
     int pend_n_ = 0;
-    int64_t slot_pos_[kRing] = {};  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none
+    std::vector<int64_t> slot_pos_;  ///< host shadow of the device ring tags: (epoch << 32 | position) of the row each slot holds, -1 none (ring_ entries)
     uint8_t* rb_q_ = nullptr;       ///< rebuild scratch (device): the window's codes, scales and positions
     float* rb_d_ = nullptr;
     int32_t* rb_pos_ = nullptr;
