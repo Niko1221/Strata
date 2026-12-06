@@ -14185,6 +14185,17 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        // The slots' draft windows (--batch-mtp, the adaptive MTP slots, DFlash2's slot drafts) keep the verifier at kVerifyNarrowT rows
+        // (batch_max_t), so a request's own windows cannot be wider than that: an explicit --lookup-max-t above it (lookup / suffix windows
+        // up to o.spec) ended the server on the first wide window ("verify: window size out of range", orchestrator #691).  Clamp to the
+        // verifier; a server whose verifier holds o.spec rows is unchanged.
+        if (ver.max_t() < o.spec) {
+            std::fprintf(stderr, "strata serve: the batch slots' draft windows keep the verifier at %d rows: windows up to %d tokens (--spec / --lookup-max-t %d "
+                                 "asked for %d)\n", ver.max_t(), ver.max_t(), o.lookup_max_t, o.spec);
+            o.spec = ver.max_t();
+            if (o.lookup_max_t > o.spec) o.lookup_max_t = o.spec;
+            if (o.mtp_max_t > o.spec) o.mtp_max_t = o.spec;
+        }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
