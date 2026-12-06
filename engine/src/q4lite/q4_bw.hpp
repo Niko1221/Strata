@@ -273,7 +273,7 @@ inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_
 inline bool qsa_tc_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_TC", false); }       // Opt-in GQA-16 TC QSA prompt attention (stock attn is 7 ms faster on PRO 6000 & 0 KL drift!)
 inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", false); }        // Opt-in global-scale cublasLt INT8 (lossless FP16 cublasLt passes KL with ~600+ TFLOPS!)
 inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true); }   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
-inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", true); }        // 1-slice INT8 TC activations on FWHT-128 routed MoE & fallback dense prefill (FAST, 2x fewer MMAs + 0x4B400000 I2F)
+inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", false); }       // Opt-in 1-slice INT8 TC activations on S4_K MoE (NS=2 keeps Golden KL +4.9% PASS & PAR C64 64/64!)
 inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_GROUP", false); } // Opt-in grouped MoE for N=2..16 (moe_gu saturates 170-188 SMs far better for small N!)
 
 // Stage 7/8 switches (fused HC prefill, adaptive MTP spec boost, 16GB host-expert prefill staging)
