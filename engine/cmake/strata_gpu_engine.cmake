@@ -972,6 +972,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   target_link_libraries(mmvf_rows_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
   add_test(NAME mmvf_rows_parity COMMAND mmvf_rows_parity)
   set_tests_properties(mmvf_rows_parity PROPERTIES ENVIRONMENT "STRATA_MMVF_ROWS=1" TIMEOUT 120)
+  if(STRATA_GEOMETRY STREQUAL "q4_lite" AND STRATA_ENABLE_CUDA AND NOT STRATA_ENABLE_HIP)   # where STRATA_Q4_OPT is defined (strata_geometry.cmake): the aux CTA exists
+    add_test(NAME mmvf_aux_parity COMMAND mmvf_rows_parity --aux)   # the router launch that carries the shared expert's gate row, 2..8 tokens
+    set_tests_properties(mmvf_aux_parity PROPERTIES TIMEOUT 120)
+  endif()
   if(STRATA_HIP_GFX906)
     add_test(NAME native_grouped_fused_parity COMMAND native_grouped_parity)
     set_tests_properties(native_grouped_fused_parity PROPERTIES

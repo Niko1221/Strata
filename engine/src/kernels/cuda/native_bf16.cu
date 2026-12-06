@@ -423,7 +423,7 @@ int mmvf_block_size(int64_t n_in) {
 }  // namespace
 
 #ifdef STRATA_Q4_OPT
-// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the shared expert's gate row (w_aux -> y_aux) rides in the router GEMV launch of a 1..4 row window, one extra CTA
+// ---- qwen4-opt (alesha-pro/Strata 0d42d69f1a): the shared expert's gate row (w_aux -> y_aux) rides in the router GEMV launch of a 1..8 row window, one extra CTA
 // (STRATA_LFUSE; before, only the rows kernels took it, opt-in STRATA_MMVF_ROWS).  Each CTA is the plain / multi kernel's: bitwise the separate launches.
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_aux1_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
@@ -466,6 +466,9 @@ __global__ void bf16_f32_mmvf_aux1_kernel(const float* __restrict__ x, const uin
         else y[blockIdx.x] = acc;
     }
 }
+
+// the widest window the aux launch rides along on: the router launch carries the shared expert's gate row for 2..8 tokens
+constexpr int kMmvfAuxMaxTok = 8;
 
 template <int BLOCK_SIZE, int NT>
 __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
@@ -563,7 +566,7 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
 #endif
     static const bool rows = [] { const char* v = std::getenv("STRATA_MMVF_ROWS"); return v && v[0] == '1'; }();
 #ifdef STRATA_Q4_OPT
-    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= 4 && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
+    if (strata::core::q4_opt_enabled() && !rows && n_tok >= 2 && n_tok <= kMmvfAuxMaxTok && n_out >= 64 && n_in > 0 && (n_in & 1) == 0 && (ldx & 1) == 0 &&
         x != nullptr && w != nullptr && y != nullptr && w_aux != nullptr && y_aux != nullptr &&
         (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && mmvf_block_size(n_in) == 256) {
         // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux
@@ -571,7 +574,11 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
         if (n_tok == 2)      bf16_f32_mmvf_multi_aux_cta_kernel<256, 2><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
         else if (n_tok == 3) bf16_f32_mmvf_multi_aux_cta_kernel<256, 3><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
-        else                 bf16_f32_mmvf_multi_aux_cta_kernel<256, 4><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        else if (n_tok == 4) bf16_f32_mmvf_multi_aux_cta_kernel<256, 4><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        else if (n_tok == 5) bf16_f32_mmvf_multi_aux_cta_kernel<256, 5><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        else if (n_tok == 6) bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        else if (n_tok == 7) bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
+        else                 bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f);
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
             throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi_aux_cta launch: ") + cudaGetErrorString(result));

@@ -1,5 +1,8 @@
 // Exact multi-row BF16/F32 GEMV checks against independent single-row calls.
-// Run with STRATA_MMVF_ROWS=1; synthetic data, no model or private prompts.
+// Run with STRATA_MMVF_ROWS=1 (the rows kernels), or with --aux (a q4_lite CUDA build only: the router launch that carries the
+// shared expert's gate row as one more CTA, aux_cta, for 2..8 tokens - the verify window's rows at 5..8 tokens included; the
+// variable is forced to 0 there, whatever the caller's environment says).
+// Synthetic data, no model or private prompts.
 #include "strata/kernels/bf16_gemv.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
@@ -16,15 +19,23 @@ static void ck(cudaError_t e) {
 template<class T> static T* alloc(size_t n) {
     T* p = nullptr; ck(cudaMalloc(&p, n * sizeof(T))); return p;
 }
-int main() {
+int main(int argc, char** argv) {
+    const bool aux_mode = argc > 1 && std::strcmp(argv[1], "--aux") == 0;
+    if (aux_mode) setenv("STRATA_MMVF_ROWS", "0", 1);   // before the first launch: the kernels read it once
     const char* flag = std::getenv("STRATA_MMVF_ROWS");
-    if (!flag || flag[0] != '1') { std::fprintf(stderr, "set STRATA_MMVF_ROWS=1\n"); return 2; }
+    const bool rows_mode = !aux_mode && flag && flag[0] == '1';
+    if (!aux_mode && !rows_mode) { std::fprintf(stderr, "set STRATA_MMVF_ROWS=1, or pass --aux (a q4_lite CUDA build)\n"); return 2; }
     cudaStream_t s; ck(cudaStreamCreate(&s));
-    const int shapes[][2] = {{64,64},{192,67},{512,65},{640,128},{2560,48},
-                             {2560,128},{2560,512},{2560,2560},{10240,320}};
+    const int rows_shapes[][2] = {{64,64},{192,67},{512,65},{640,128},{2560,48},
+                                  {2560,128},{2560,512},{2560,2560},{10240,320}};
+    // aux CTA: n_in whose block size is 256 (the router's 2048 and 2560 inputs, the GDN's 4096), n_out >= 64
+    const int aux_shapes[][2] = {{2048,256},{2048,64},{2560,256},{4096,128}};
+    const auto* shapes = rows_mode ? rows_shapes : aux_shapes;
+    const size_t n_shapes = rows_mode ? sizeof(rows_shapes) / sizeof(rows_shapes[0]) : sizeof(aux_shapes) / sizeof(aux_shapes[0]);
     size_t cases = 0, values = 0, mismatches = 0;
-    for (const auto& shape : shapes) for (int nt = 1; nt <= 8; ++nt)
+    for (size_t si = 0; si < n_shapes; ++si) for (int nt = 1; nt <= 8; ++nt)
     for (int pad : {0,2}) for (int range : {0,1,2}) {
+        const int* shape = shapes[si];
         const int ni = shape[0], no = shape[1], ldx = ni + pad, ldy = no + pad + 1;
         std::mt19937 rng(1234 + nt * 17 + pad * 31 + range * 53 + ni + no);
         std::uniform_real_distribution<float> d(-1.f, 1.f);
@@ -65,7 +76,18 @@ int main() {
         const bool fused = k::bf16_gemv_fp32_mmvf_multi_aux(dx,ldx,dw,got,ldy,ni,no,nt,
                                                           dw+(size_t)no*ni,aux,3,s);
         if (fused) { ck(cudaStreamSynchronize(s)); compare(ref,got,count); compare(aref,aux,(size_t)nt*3); }
-        if (fused != (nt >= 2 && no >= 64)) { std::printf("FAIL eligibility\n"); ++mismatches; }
+        // rows mode: every column count from 2 up, as it always was; aux mode (registered for q4_lite CUDA builds only): one column
+        // takes aux1 (not covered here), 2..8 columns the aux CTA kernel. A launch that is not fused fails the test - it never skips.
+#ifdef STRATA_Q4_OPT
+        const bool one_col_fused = true;    // a q4_lite CUDA build: one column rides the aux1 kernel (nt = 1)
+#else
+        const bool one_col_fused = false;
+#endif
+        const bool want_rows = nt >= 2 ? no >= 64 : (one_col_fused && no >= 64);
+        if (rows_mode ? fused != want_rows : (nt >= 2 && nt <= 8 && no >= 64 && !fused)) {
+            std::printf("FAIL eligibility ni=%d no=%d nt=%d fused=%d\n", ni, no, nt, (int) fused);
+            ++mismatches;
+        }
         ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
         ck(cudaFree(dx)); ck(cudaFree(dw)); ck(cudaFree(ref)); ck(cudaFree(got)); ck(cudaFree(aux)); ck(cudaFree(aref));
         ++cases;
