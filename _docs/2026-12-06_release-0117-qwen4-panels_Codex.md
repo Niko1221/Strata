@@ -119,3 +119,4 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - さらに不足ヘルパーを発見・修正: `engine_component.program_path` が上流から欠落（`qwen4_family.engine_has_program` と `shape_engine` が呼んでいる）→ 移植し、2 プログラム構成（`strata.exe` + `strata-q4-lite.exe` コピー）と manifest 更新（archs sm_86+sm_120、9 files）の後 **`engine_has_program: True`** を確認。installed control にも反映。
 - README 冒頭に「Qwen4-35B-A3B engine: the CUDA 13.5 q4_lite component (0.9.0)」節を新設（実測値・言語ガード・切り替え方法）。Antigravity の実装ログを本ワークツリー `_docs` へ複製して同梱。
 - 公開: コンポーネントタグ `q4lite-0.9.0-windows-x86_64-cuda-cuda13-20261206` ＋ tarball（.bak 除外）添付リリース。commit `20a344288`。
+- アプリ最終検証（再起動後）: health 200 after 8s、**`hardware.gpus: 2`**、**Qwen4 全 7 サイズ `needsNewerEngine=False`**（6 サイズ `on_this_pc=fits`、BF16 のみ may run slower）— q4_lite 専用エンジンの存在がアプリに認識され、「needs a newer engine」は解消。
