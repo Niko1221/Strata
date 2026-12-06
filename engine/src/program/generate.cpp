@@ -1411,7 +1411,7 @@ void usage() {
                  "  --draft-fallback mtp|none  with --draft dflash2 (default none): none = the MTP layer is not loaded at all, DFlash2 is the only drafter and a DFlash2 that cannot start is an error;\n"
                  "                       mtp = load both, the MTP drafts if DFlash2 cannot start (--draft auto always loads both)\n"
                  "                       (the MTP layer's ~0.9 GiB of VRAM goes to the expert cache; --mtp DIR is still needed for DIR/draft_vocab.bin)\n"
-                 "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0.35 on q4_lite desktop Blackwell cc 12.0 with 15 GB or more, else 0 = --spec-min-p)\n"
+                 "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0.35 on q4_lite desktop Blackwell cc 12.0 (15 GB+) and Ampere cc 8.6, else 0 = --spec-min-p)\n"
                  "  --draft auto         (serve) both drafters stay current; a request picks one: draft=mtp|dflash2, else --draft-rule df2|mtp|learn;\n"
                  "                       MTP requests use --draft-mtp-spec N (default 4) and --draft-mtp-min-p P\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 8 on Strix Halo / iGPU and on desktop Blackwell cc 12.0 with 15 GB or more, 6 on other Blackwell, --spec as given elsewhere)\n"
@@ -8705,19 +8705,19 @@ int main(int argc, char** argv) {
 #if defined(STRATA_USE_HIP)
                         const int cc_major = 0;
 #else
-                        const int cc_major = dp.major;
+                        const int cc_major = strata::cc_major_of(dp.major);
 #endif
 #if defined(STRATA_USE_HIP)
                         const int cc_minor = 0;
                         const size_t card_bytes = 0;
 #else
-                        const int cc_minor = dp.minor;
+                        const int cc_minor = strata::cc_minor_of(dp.minor);
                         const size_t card_bytes = dp.totalGlobalMem;
 #endif
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
-                        if (!o.draft_conf_set && strata::core::q4_opt_enabled() &&
-                            !strata::qwen_defaults_026() && strata::sm120_series() &&
-                            strata::core::dflash2_blackwell_w8(cc_major, cc_minor, card_bytes)) {
+                        if (!o.draft_conf_set && strata::core::q4_opt_enabled() && !strata::qwen_defaults_026() &&
+                            ((strata::sm120_series() && strata::core::dflash2_blackwell_w8(cc_major, cc_minor, card_bytes)) ||
+                             (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series()))) {
                             o.draft_conf = 0.35;
                         }
 #endif

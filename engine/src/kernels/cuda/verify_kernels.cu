@@ -1747,12 +1747,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         }
 #if !defined(__HIPCC__)
         if constexpr (kVerifyMaxT >= 16) {
-            if (!strata::qwen_defaults_026() && strata::sm120_series()) {
+            if (!strata::qwen_defaults_026()) {
                 int dev = 0, maj = 0, mnr = 0;
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::is_sm120(maj, mnr)) {
+                    (strata::sm120_default(maj, mnr) || (strata::cc_of(maj, mnr) == 86 && strata::sm86_series()))) {
                     return 16;
                 }
                 (void) cudaGetLastError();

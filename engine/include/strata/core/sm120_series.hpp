@@ -69,6 +69,15 @@ inline bool sm120_default(int major, int minor) { return is_sm120(major, minor) 
 /// the device is a GB10 (NVIDIA DGX Spark, compute capability 12.1, or emulates one)
 inline bool is_sm121(int major, int minor) { return cc_major_of(major) == 12 && cc_minor_of(minor) == 1; }
 
+/// STRATA_SM86_PERF (read once): unset or anything but "0" = on.  The Ampere sm_86 table of nv_defaults.cpp reads the same variable.
+inline bool sm86_series() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_SM86_PERF");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return on;
+}
+
 /// STRATA_SM121_PERF (read once): unset or anything but "0" = on.  The GB10 table of nv_defaults.cpp reads the same variable.
 inline bool sm121_series() {
     static const bool on = [] {
