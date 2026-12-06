@@ -1,0 +1,30 @@
+{
+ "taskId": "UPSTREAM-209BE8E61",
+ "report": "FULL_RUN_REPORT",
+ "160k": {
+  "baseline": {
+   "pp_tok_s": 615.3,
+   "tg_tok_s": 57.5,
+   "slots": 1636
+  },
+  "candidate": {
+   "pp_tok_s": 666.0,
+   "tg_tok_s": 52.2,
+   "slots": 1635
+  }
+ },
+ "200k": {
+  "baseline": {
+   "pp_tok_s": 665.9,
+   "tg_tok_s": 34.5,
+   "slots": 1458
+  },
+  "candidate": {
+   "pp_tok_s": 633.1,
+   "tg_tok_s": 55.1,
+   "slots": 1456
+  }
+ },
+ "profile": "qwen4-abiray IQ4_XS; kv q4_0; spec 2; chunk 2048; 17956 промпт / 256 ген",
+ "note": "160k: pp +8,2 %, tg -9,2 %; 200k: pp -4,9 %, tg +59,7 % (tg волатилен: серверные suffix-драфты); решения progress по окнам записаны в metrics."
+}
