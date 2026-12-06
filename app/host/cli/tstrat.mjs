@@ -119,13 +119,21 @@ async function cmdStatus() {
 }
 
 async function cmdModels() {
-  const native = await api('/api/native');
+  const [native, q4] = await Promise.all([
+    api('/api/native'),
+    api('/api/qwen4/status').catch(() => null),
+  ]);
   const loaded = new Set((native?.instances ?? []).map((i) => i.model));
   const models = native?.installed?.models ?? [];
-  if (!models.length) { console.log('no installed models found'); return; }
+  if (!models.length && !q4) { console.log('no installed models found'); return; }
   for (const m of models) {
     const mark = loaded.has(m.model) ? '● loaded' : '○';
     console.log(`${mark}  ${display(m.model)}${m.context ? `  ctx ${m.context}` : ''}${m.ready === false ? '  (not ready)' : ''}`);
+  }
+  if (q4) {
+    if (q4.running) console.log(`● loaded  Qwen4-35B-A3B (qwen4)  ctx ${q4.running.contextMax ?? 32768}  pid ${q4.running.pid}`);
+    else if (q4.present) console.log('○  Qwen4-35B-A3B (qwen4)  /launch qwen4');
+    else console.log('○  Qwen4-35B-A3B (qwen4)  (files missing)');
   }
 }
 
@@ -584,10 +592,21 @@ async function tui() {
       else if (cmd === 'chat') { if (arg) return void runChat(arg); sys('usage: /chat <message>'); }
       else if (cmd === 'status') sys(summaryLines(await fetchSummary()).join('\n'));
       else if (cmd === 'models' || cmd === 'model') {
-        const native = await api('/api/native');
+        const [native, q4] = await Promise.all([
+          api('/api/native'),
+          api('/api/qwen4/status').catch(() => null),
+        ]);
         const loaded = new Set((native?.instances ?? []).map((i) => i.model));
-        const list = (native?.installed?.models ?? []).map((m) => `${loaded.has(m.model) ? '●' : '○'} ${display(m.model)}`).join('\n');
-        sys(list || 'no installed models found');
+        const lines = (native?.installed?.models ?? []).map((m) => `${loaded.has(m.model) ? '●' : '○'} ${display(m.model)}`);
+        if (q4) {
+          const qwen = q4.running
+            ? `● Qwen4-35B-A3B (qwen4) · ctx ${q4.running.contextMax ?? 32768} · running pid ${q4.running.pid}`
+            : q4.present
+              ? '○ Qwen4-35B-A3B (qwen4) · /launch qwen4'
+              : '○ Qwen4-35B-A3B (qwen4) — files missing';
+          lines.push(qwen);
+        }
+        sys(lines.length ? lines.join('\n') : 'no installed models found');
       } else if (cmd === 'mode') {
         if (!['normal', 'performance', 'sport'].includes(arg)) sys('usage: /mode <normal|performance|sport>');
         else {
