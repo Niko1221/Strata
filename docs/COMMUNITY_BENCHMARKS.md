@@ -20,6 +20,14 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
+  official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
+- [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
+  `main` (`209be8e`), `Qwen4-35B-A3B` Ultra third-party `.strata` with Loop adapter on, `--kv int8`, `262,144`-token context (`tools/strata_bench.py`, reported in #8382 by `@SiNaPsEr0x`).
+- [2026-12-06: NVIDIA RTX 3090 24 GB (sm_86), Ryzen 9 9950X3D, 96 GB RAM, Windows 11](bench-results/2026-12-06-standard-rtx-3090-qwen4-ultra/README.md):
+  `strata bench run` standard results on `Qwen4-35B-A3B` Ultra (reported in #8403 by `@m-w-marker`).
+- [2026-12-06: LattePanda Sigma 2 — Intel Core Ultra X7 358H / Arc B390 iGPU, 61 GB shared LPDDR5, Linux](bench-results/2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/README.md):
+  `Qwen4-35B-A3B` `UD-Q4_K_XL` at `262,144`-token context on integrated graphics with no VRAM carve-out (reported in #8448 by `@r2d2-ricky`).
 - [2026-12-05: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 7800X3D, 96 GB RAM, Linux ROCm 7.2.4](bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md):
   release binaries across 4 engine families (`0.1.75.1` Qwen4 GGUF + Ultra `.strata`, `0.1.73` Qwen3.8 IQ3_XXS / UD-IQ4_XS and Inkling 2 Mini SQ-15 / SQv2-20, `0.1.67` Hy4-Flash SQ-64 + Engram Q8), 131,072-token context; `standard-v1` and `tools/strata_bench.py --long` up to 32K + agent sessions (Qwen4 UD-IQ3_XXS 122.3 tok/s short / 154.9 tok/s agent; UD-Q4_K_XL 113.3 tok/s short / 5,838.2 tok/s 16K prefill / 147.1 tok/s agent).
 - [2026-12-06: AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 7 7800X3D, 64 GB DDR5](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md):
