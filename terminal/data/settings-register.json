@@ -51915,6 +51915,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PK_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/pk_moe_q4.cuh",
+     "line": 339,
+     "symbol": "pk_moe_q4_enabled"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "c0120dde42",
+   "first_date": "2026-12-04",
+   "since": "v0.2.28",
+   "last_commit": "c0120dde42",
+   "last_date": "2026-12-04",
+   "status": "default",
+   "owner": "q4ud",
+   "note": "The decode expert kernels of the native GGUF path (native_gu_fused_kernel for gate/up, native_down_lds_kernel for down) run 512 threads (16 warps) a block instead of 256 for Q4_K / Q5_K / Q6_K / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs): the same rows over more warps, the same per-row arithmetic, bit-identical logits. On by default on compute capability 12.0 and 8.9 (decode, RTX 5090 UD-Q4_K_XL +4.6 %, UD-Q6_K_XL +8.4 %; RTX 4090 +1.9 % / +6.1 %), off elsewhere (RTX 3090 not faster); 1 turns it on for any card, 0 off. Models with another n_embd and the IQ formats never take it.",
+   "retire_after": "",
+   "retired_in": "",
+   "summary": "Single-launch persistent MonoMoE for q4_lite T<=8 K-quant routed experts (PK_LDS_NT=8, per-expert GU->Down overlap, 0-ULP bit-exact to mode 8 NT=512)."
+  },
+  {
    "name": "STRATA_PLE_AUTO_MMAP",
    "backends": [
     "cuda-hip",

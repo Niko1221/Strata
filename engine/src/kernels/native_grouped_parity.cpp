@@ -375,6 +375,190 @@ void bench(cudaStream_t s, std::mt19937& rng) {
     cudaEventDestroy(e1);
 }
 
+
+#if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+void check_pk_moe_q4(cudaStream_t s, std::mt19937& rng, bool do_bench) {
+    auto set_env = [](const char* k, const char* v) {
+#if defined(_WIN32)
+        _putenv_s(k, v ? v : "");
+#else
+        if (v) setenv(k, v, 1);
+        else unsetenv(k);
+#endif
+    };
+    const char* prev_em = std::getenv("STRATA_EXP_MODE");
+    const std::string saved_em = prev_em ? prev_em : "";
+    const char* prev_pk = std::getenv("STRATA_PK_MOE");
+    const std::string saved_pk = prev_pk ? prev_pk : "";
+
+    // Test all 4 UD-Q4_K_XL pairs (+ Q4_K/Q4_K) at N=2048, FF=512 across T=1,4,8 (including hot experts cn=5..8, scattered dst, e0>0, and ng=0!)
+    const std::pair<int, int> pairs[] = {{12, 13}, {13, 14}, {12, 14}, {13, 13}, {12, 12}};
+    const int n_embd = 2048, n_ff = 512;
+    const int cap_groups = 64, cap_entries = 64;
+
+    std::uniform_real_distribution<float> u(-0.5f, 0.5f);
+    std::vector<float> hx((size_t) 8 * n_embd);
+    for (float& v : hx) v = u(rng);
+    void* d_x = nullptr;
+    float* d_xf = nullptr;
+    ck(cudaMalloc(&d_xf, hx.size() * 4), "pk xf");
+    ck(cudaMalloc(&d_x, (size_t) 8 * (n_embd / 32) * 36), "pk xq");
+    ck(cudaMemcpy(d_xf, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "pk xcp");
+    k::quantize_q8_1_rows(d_xf, 8, n_embd, d_x, s);
+    ck(cudaStreamSynchronize(s), "pk qsync");
+
+    const size_t scratch_b = k::native_expert_scratch_bytes(cap_entries, n_ff);
+    void* d_scratch = nullptr;
+    float *d_out0 = nullptr, *d_out1 = nullptr;
+    ck(cudaMalloc(&d_scratch, scratch_b), "pk scr");
+    ck(cudaMalloc(&d_out0, (size_t) cap_entries * n_embd * 4), "pk o0");
+    ck(cudaMalloc(&d_out1, (size_t) cap_entries * n_embd * 4), "pk o1");
+
+    unsigned long long* d_ptr = nullptr;
+    int32_t *d_start = nullptr, *d_ng = nullptr, *d_dst = nullptr, *d_tok = nullptr;
+    ck(cudaMalloc(&d_ptr, (size_t) cap_groups * 8), "pk ptr");
+    ck(cudaMalloc(&d_start, (size_t) (cap_groups + 1) * 4), "pk st");
+    ck(cudaMalloc(&d_ng, 4), "pk ng");
+    ck(cudaMalloc(&d_dst, (size_t) cap_entries * 4), "pk dst");
+    ck(cudaMalloc(&d_tok, (size_t) cap_entries * 4), "pk tok");
+
+    // Skewed T=8 routing plan with hot experts (cn = 8, 7, 6, 5, 4, 3, 2, 1, ...) -> 28 active groups, 64 entries!
+    const int counts_t8[] = {8, 7, 6, 5, 4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1};
+    const int ng_t8 = (int) (sizeof(counts_t8) / sizeof(counts_t8[0]));
+
+    for (auto [tg, td] : pairs) {
+        k::NativeExpertLayout L = k::native_expert_layout(tg, td, n_embd, n_ff);
+        const size_t slot = (L.bytes + 255) & ~(size_t) 255;
+        // Allocate 32 distinct synthetic expert blobs with valid finite normal scales
+        const int n_blobs = 32;
+        uint8_t* d_blobs = nullptr;
+        ck(cudaMalloc(&d_blobs, (size_t) n_blobs * slot), "pk blobs");
+        std::vector<uint8_t> hblob(L.bytes);
+        for (int b = 0; b < n_blobs; ++b) {
+            for (size_t i = 0; i < L.bytes; ++i) hblob[i] = (uint8_t) (rng() & 0x2fu);   // finite normal FP16 scales & nibbles
+            ck(cudaMemcpy(d_blobs + (size_t) b * slot, hblob.data(), L.bytes, cudaMemcpyHostToDevice), "pk bcp");
+        }
+
+        // Test 4 regimes: ng=0 (empty), ng=8 (T=1), ng=28 (skewed T=8 cn=1..8 scattered dst), ng=6 (past-0 e0=10 PCIe-style) + CUDA Graph 3x replay!
+        for (int reg = 0; reg < 4; ++reg) {
+            int ng = (reg == 0) ? 0 : (reg == 1 ? 8 : (reg == 2 ? ng_t8 : 6));
+            std::vector<unsigned long long> hptr(cap_groups, 0);
+            std::vector<int32_t> hstart(cap_groups + 1, 0), hdst(cap_entries, 0), htok(cap_entries, 0);
+            int cur = (reg == 3) ? 10 : 0;   // reg==3 tests PCIe-style non-zero start offset!
+            for (int g = 0; g < ng; ++g) {
+                hptr[g] = (unsigned long long) (d_blobs + (size_t) (g % n_blobs) * slot);
+                hstart[g] = cur;
+                int c = (reg == 1) ? 1 : (reg == 2 ? counts_t8[g] : (g + 2));   // reg==3: cn = 2..7
+                for (int j = 0; j < c; ++j) {
+                    hdst[cur] = (reg == 2) ? (cap_entries - 1 - cur) : cur;     // scattered dst in reg==2
+                    htok[cur] = (cur + j) % 8;
+                    ++cur;
+                }
+            }
+            for (int g = ng; g <= cap_groups; ++g) hstart[g] = cur;
+            ck(cudaMemcpy(d_ptr, hptr.data(), hptr.size() * 8, cudaMemcpyHostToDevice), "pk p");
+            ck(cudaMemcpy(d_start, hstart.data(), hstart.size() * 4, cudaMemcpyHostToDevice), "pk s");
+            ck(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice), "pk ng");
+            ck(cudaMemcpy(d_dst, hdst.data(), hdst.size() * 4, cudaMemcpyHostToDevice), "pk d");
+            ck(cudaMemcpy(d_tok, htok.data(), htok.size() * 4, cudaMemcpyHostToDevice), "pk t");
+
+            // Reference: STRATA_EXP_MODE=8 STRATA_PK_MOE=0 (native_gu_fused<512> + native_down_lds<512>)
+            set_env("STRATA_EXP_MODE", "8");
+            set_env("STRATA_PK_MOE", "0");
+            ck(cudaMemsetAsync(d_out0, 0x5a, (size_t) cap_entries * n_embd * 4, s), "pk z0");
+            k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap_groups, cap_entries, d_x, d_scratch, d_out0, s, 0);
+
+            // Candidate: STRATA_EXP_MODE=8 STRATA_PK_MOE=1 (captured in CUDA Graph & replayed 3x to verify counter reset!)
+            set_env("STRATA_PK_MOE", "1");
+            ck(cudaMemsetAsync(d_out1, 0x5a, (size_t) cap_entries * n_embd * 4, s), "pk z1");
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t ge = nullptr;
+            ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "pk cap0");
+            k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap_groups, cap_entries, d_x, d_scratch, d_out1, s, 0);
+            ck(cudaStreamEndCapture(s, &gr), "pk cap1");
+            ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "pk inst");
+            ck(cudaGraphDestroy(gr), "pk gdes");
+            for (int rep = 0; rep < 3; ++rep) ck(cudaGraphLaunch(ge, s), "pk gl");
+            ck(cudaStreamSynchronize(s), "pk sync");
+            ck(cudaGraphExecDestroy(ge), "pk gedes");
+
+            // Compare ALL cap_entries * n_embd floats (including unwritten sentinel rows!)
+            std::vector<float> o0((size_t) cap_entries * n_embd), o1((size_t) cap_entries * n_embd);
+            ck(cudaMemcpy(o0.data(), d_out0, o0.size() * 4, cudaMemcpyDeviceToHost), "pk rd0");
+            ck(cudaMemcpy(o1.data(), d_out1, o1.size() * 4, cudaMemcpyDeviceToHost), "pk rd1");
+            const bool exact = std::memcmp(o0.data(), o1.data(), o0.size() * 4) == 0;
+            float md = 0.0f;
+            for (size_t i = 0; i < o0.size(); ++i) md = std::max(md, std::fabs(o0[i] - o1[i]));
+            if (!exact) {
+                std::printf("  FAIL pk_moe_q4 (%d,%d) reg=%d ng=%d cur=%d max_diff=%.3e (not bitwise!)\n", tg, td, reg, ng, cur, md);
+                ++g_fail;
+            } else {
+                std::printf("  PASS pk_moe_q4 (%d,%d) reg=%d ng=%d cur=%d 0-ULP BITWISE EXACT (graph x3)\n", tg, td, reg, ng, cur);
+            }
+        }
+
+        if (do_bench && ((tg == 12 && td == 13) || (tg == 13 && td == 14) || (tg == 12 && td == 14))) {
+            // Re-upload reg==2 (skewed T=8 ng=28 cn=1..8) before benchmarking!
+            int ng = ng_t8;
+            std::vector<unsigned long long> hptr(cap_groups, 0);
+            std::vector<int32_t> hstart(cap_groups + 1, 0), hdst(cap_entries, 0), htok(cap_entries, 0);
+            int cur = 0;
+            for (int g = 0; g < ng; ++g) {
+                hptr[g] = (unsigned long long) (d_blobs + (size_t) (g % n_blobs) * slot);
+                hstart[g] = cur;
+                for (int j = 0; j < counts_t8[g]; ++j) {
+                    hdst[cur] = cur;
+                    htok[cur] = j % 8;
+                    ++cur;
+                }
+            }
+            for (int g = ng; g <= cap_groups; ++g) hstart[g] = cur;
+            ck(cudaMemcpy(d_ptr, hptr.data(), hptr.size() * 8, cudaMemcpyHostToDevice), "bp");
+            ck(cudaMemcpy(d_start, hstart.data(), hstart.size() * 4, cudaMemcpyHostToDevice), "bs");
+            ck(cudaMemcpy(d_ng, &ng, 4, cudaMemcpyHostToDevice), "bng");
+            ck(cudaMemcpy(d_dst, hdst.data(), hdst.size() * 4, cudaMemcpyHostToDevice), "bd");
+            ck(cudaMemcpy(d_tok, htok.data(), htok.size() * 4, cudaMemcpyHostToDevice), "bt");
+
+            // 40-layer-equivalent microbench for base vs pk_moe_q4 at T=8 (ng=28, cn=1..8)
+            cudaEvent_t e0, e1;
+            cudaEventCreate(&e0); cudaEventCreate(&e1);
+            auto bench_mode = [&](const char* pk_val) {
+                set_env("STRATA_EXP_MODE", "8");
+                set_env("STRATA_PK_MOE", pk_val);
+                cudaGraph_t gr = nullptr; cudaGraphExec_t ge = nullptr;
+                ck(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "bcap0");
+                for (int r = 0; r < 16; ++r)
+                    k::native_expert_grouped(L, d_ptr, d_start, d_ng, d_dst, d_tok, cap_groups, cap_entries, d_x, d_scratch, d_out1, s, 0);
+                ck(cudaStreamEndCapture(s, &gr), "bcap1");
+                ck(cudaGraphInstantiate(&ge, gr, nullptr, nullptr, 0), "binst");
+                ck(cudaGraphDestroy(gr), "bgdes");
+                for (int w = 0; w < 3; ++w) ck(cudaGraphLaunch(ge, s), "bwarm");
+                ck(cudaStreamSynchronize(s), "bwsync");
+                cudaEventRecord(e0, s);
+                for (int it = 0; it < 10; ++it) ck(cudaGraphLaunch(ge, s), "bit");
+                cudaEventRecord(e1, s);
+                ck(cudaEventSynchronize(e1), "besync");
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, e0, e1);
+                ck(cudaGraphExecDestroy(ge), "bgedes");
+                return (double) ms * 1000.0 / 160.0;   // us per layer
+            };
+            const double us_base = bench_mode("0");
+            const double us_pk = bench_mode("1");
+            std::printf("  BENCH pk_moe_q4 (%d,%d) T=8 ng=28: base=%.2f us/L  pk=%.2f us/L  delta=%+.1f%% (40L: %.3f -> %.3f ms)\n",
+                        tg, td, us_base, us_pk, 100.0 * (us_pk - us_base) / us_base, us_base * 0.04, us_pk * 0.04);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+        }
+        cudaFree(d_blobs);
+    }
+
+    set_env("STRATA_EXP_MODE", prev_em ? saved_em.c_str() : nullptr);
+    set_env("STRATA_PK_MOE", prev_pk ? saved_pk.c_str() : nullptr);
+    cudaFree(d_xf); cudaFree(d_x); cudaFree(d_scratch); cudaFree(d_out0); cudaFree(d_out1);
+    cudaFree(d_ptr); cudaFree(d_start); cudaFree(d_ng); cudaFree(d_dst); cudaFree(d_tok);
+}
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -395,10 +579,15 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    const bool do_bench = argc > 1 && std::string(argv[1]) == "--bench";
+    bool do_bench = false, pk_only = false;
+    for (int ai = 1; ai < argc; ++ai) {
+        if (std::string(argv[ai]) == "--bench") do_bench = true;
+        if (std::string(argv[ai]) == "--pk-only") pk_only = true;
+    }
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(316);
+    if (!pk_only) {
     for (int gu : {16, 17, 18, 21, 22, 23, 29, 42, 12, 13,
 #ifdef STRATA_Q6K_EXPERTS
                    14,
@@ -412,7 +601,11 @@ int main(int argc, char** argv) {
     for (int gu : {29, 16, 17, 22, 42, 18, 23})
         for (int dt : {42, 20, 6, 8}) check(gu, dt, 2560, 640, s, rng);
     check(21, 23, 2560, 768, s, rng);
-    if (do_bench) bench(s, rng);
+    }
+#if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+    check_pk_moe_q4(s, rng, do_bench);
+#endif
+    if (do_bench && !pk_only) bench(s, rng);
     std::printf("native_grouped_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);
     return g_fail ? 1 : 0;
