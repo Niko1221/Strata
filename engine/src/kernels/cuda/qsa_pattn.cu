@@ -22,8 +22,11 @@
 #include <cstdlib>
 #include <cstring>
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-#define STRATA_PATTN_BUILT 1   // the CUDA build with STRATA_EXPERIMENTAL_SM60 only (not HIP, not Metal)
+#if (!defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)) || (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906))
+// the CUDA build with STRATA_EXPERIMENTAL_SM60, and the HIP builds other than gfx906 (wave32 RDNA): a card without matrix
+// cores (RDNA2) otherwise reads the prompt's QSA attention with the decode kernel 32 queries at a time; these kernels are
+// plain FP32 / int8 with warp shuffles only.  Still opt-in (STRATA_PATTN_SM60=1); sm6x_device() checks the warp size on HIP.
+#define STRATA_PATTN_BUILT 1
 #include <cuda_fp16.h>
 #else
 #define STRATA_PATTN_BUILT 0
@@ -133,7 +136,11 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // instead of 2 x (15 + 15 + ~30).
 __device__ __forceinline__ int px_head(int i, int lane) {
     const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
-    return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    if constexpr (G == 8) {   // q4_lite (G = 8): slot i of lane L holds head i ^ (4 b3 + 2 b2 + b1)
+        return i ^ (4 * b3 + 2 * b2 + ((lane >> 1) & 1));
+    } else {
+        return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
+    }
 }
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll
@@ -180,6 +187,26 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 #pragma unroll
             for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
         }
+        if constexpr (G == 8) {
+            // G = 8 (q4_lite): the same butterfly for 8 heads; the G = 12 code below reads r[s + 6] past r[7].  After level 16 (above), at each level o the partner's slot
+            // i + half holds my slot i's head (P_L(i) = i ^ m_L with m_L = 4 b3 + 2 b2 + b1), level 1 is a plain sum;
+            // lane L then holds the full score of head m_L for its first cell.
+            float r4[4];
+#pragma unroll
+            for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
+            float r2[2];
+#pragma unroll
+            for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
+            const float x = r2[0] + __shfl_xor_sync(0xffffffffu, r2[1], 2);
+            const float o = x + __shfl_xor_sync(0xffffffffu, x, 1);
+            const bool vmine8 = h16 ? vb : va;
+            if (even && vmine8) sp[((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1)][c1] = o * scale;
+            if (lane < G) {
+                if (!va) sp[lane][ca] = -FLT_MAX;
+                if (!vb) sp[lane][cb] = -FLT_MAX;
+            }
+            continue;
+        } else {
         float r6[6];
 #pragma unroll
         for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
@@ -198,6 +225,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
         if (lane < G) {
             if (!va) sp[lane][ca] = -FLT_MAX;
             if (!vb) sp[lane][cb] = -FLT_MAX;
+        }
         }
     }
 }
@@ -391,6 +419,18 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
 }
 
 bool sm6x_device() {
+#if defined(__HIPCC__)
+    // HIP: the compute capability major is not an sm_6x number (10 on gfx103x); the kernels need a 32-lane warp only
+    static int ws[64] = {};
+    int hdev = 0;
+    if (cudaGetDevice(&hdev) != cudaSuccess || hdev < 0 || hdev >= 64) { cudaGetLastError(); return false; }
+    if (ws[hdev] == 0) {
+        int w = 0;
+        if (cudaDeviceGetAttribute(&w, hipDeviceAttributeWarpSize, hdev) != cudaSuccess) { cudaGetLastError(); return false; }
+        ws[hdev] = w;
+    }
+    return ws[hdev] == 32;
+#endif
     static int cc[64] = {};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
