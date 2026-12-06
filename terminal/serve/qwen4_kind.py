@@ -95,6 +95,31 @@ def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
     return str((features(exe, cfg) or {}).get("vision")) == "1"
 
 
+def engine_accepts_usage_swaps(exe: str | None, cfg: dict) -> bool:
+    """Ask the actual standalone binary's parser before passing this optional flag.
+
+    No model or GPU is needed: a parser that accepts the flag reaches --version;
+    an old parser rejects it before printing a version. Fail closed if the
+    binary cannot be run or its answer is not the standalone host's version.
+    """
+    import subprocess
+    if not exe or not Path(str(exe)).is_file():
+        return False
+    exe = str(Path(str(exe)).resolve())
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    dirs = [d for d in (cfg.get("lib_dirs") or []) if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    try:
+        done = subprocess.run([exe, "--usage-swaps", "0", "--version"], capture_output=True, text=True,
+                              errors="replace", timeout=15, env=env, cwd=str(Path(exe).parent))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0 and done.stdout.startswith("strata-q4-lite ")
+
+
 def _model_of(args: list) -> str | None:
     from strata_control import qwen4_family
     return qwen4_family.model_arg(args)                  # --model (a .strata build) or --native (the GGUF build's trunk view)
@@ -299,6 +324,8 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
              or (k == qwen4_family.VISION_RESERVE_FLAG and pictures_ok and str(cfg.get("backend") or "cuda").lower() == "cuda" and qwen4_family.engine_has("vision"))      # the person's own value; CUDA only (a Mac never gets it)
              or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
              or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
+    if "--usage-swaps" in args and engine_accepts_usage_swaps(exe, cfg):
+        known["--usage-swaps"] = 1
     while i < len(args):
         a = args[i]
         if a in known:
