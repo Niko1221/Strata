@@ -6865,6 +6865,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_L2_HEAD",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 462,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "",
+   "note": "Fixed-size L2-resident Q6_K DFlash2 draft head with 512 dynamic per-prompt OOV tail slots (default 32768 = 32256+512 on desktop sm_120; 0 disables; >=4096 sets row count).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_LOG_MIB",
    "backends": [
     "cuda-hip",

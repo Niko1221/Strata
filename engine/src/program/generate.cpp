@@ -8831,7 +8831,13 @@ int main(int argc, char** argv) {
     // (--draft-fallback none) the same formula from the vocabulary file, which that drafter never read)
     // DF-05: with the MTP loaded and the same draft-head subset (the plain gather: no --mtp-q4 head, no repack) the DFlash2 shares the MTP's copy at bind
     // (STRATA_DF2_SHARE_HEAD_OFF=1: its own copy, the A/B), and the cache is sized without that second copy
-    const bool df2_expect_share = !df2_solo && !strata::core::Dflash2Drafter::head_native() && !o.mtp.empty() && std::getenv("STRATA_DF2_SHARE_HEAD_OFF") == nullptr && o.mtp_q4 != "all" && o.mtp_q4 != "head" &&
+    const int df2_l2_rows =
+#if defined(STRATA_HAVE_DFLASH2)
+        strata::core::Dflash2Drafter::l2_head_rows();
+#else
+        0;
+#endif
+    const bool df2_expect_share = !df2_solo && !strata::core::Dflash2Drafter::head_native() && df2_l2_rows == 0 && !o.mtp.empty() && std::getenv("STRATA_DF2_SHARE_HEAD_OFF") == nullptr && o.mtp_q4 != "all" && o.mtp_q4 != "head" &&
                                   std::getenv("STRATA_MTP_FULL_HEAD") == nullptr && std::getenv("STRATA_Q6_PACKED") == nullptr && std::getenv("STRATA_MTP_Q8_SM60") == nullptr &&
                                   std::filesystem::exists(df2_vocab_path());
     auto df2_offer_head = [&]() {   // after mtp.bind, before df2.bind
@@ -8853,7 +8859,11 @@ int main(int argc, char** argv) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+            if (size >= 4 && size % 4 == 0) {
+                int64_t hrows = (int64_t) (size / 4);
+                if (df2_l2_rows > 0 && hrows > df2_l2_rows) hrows = df2_l2_rows;
+                bytes += hrows * (int64_t) native_head.row_bytes() + hrows * 4;
+            }
         }
         return bytes;
     };
@@ -25236,6 +25246,13 @@ int main(int argc, char** argv) {
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
+#if !defined(STRATA_GPU_METAL)
+            if (!o.tokens.empty()) {
+                std::vector<int32_t> idv(o.tokens.size());
+                for (size_t i = 0; i < o.tokens.size(); ++i) idv[i] = (int32_t) o.tokens[i];
+                (void) df2.refresh_dynamic_vocab(idv.data(), idv.size());
+            }
+#endif
             prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
         }

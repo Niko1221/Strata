@@ -1166,6 +1166,9 @@ bool Dflash2Drafter::draft_finish(int32_t*, float*, std::string& err) { err = "d
 bool Dflash2Drafter::context_async(const float* taps, int64_t n, int64_t pos0, std::string& err) { return context(taps, n, pos0, err); }   // (no overlap on Metal yet)
 bool Dflash2Drafter::context_wait(std::string&) { return true; }
 
+int Dflash2Drafter::l2_head_rows(int) { return 0; }
+bool Dflash2Drafter::refresh_dynamic_vocab(const int32_t*, size_t) { return false; }
+
 bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
     err = "dflash2: debug_rows is not on Metal";
     (void) rows;

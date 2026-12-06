@@ -460,6 +460,59 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     return true;
 }
 
+int Dflash2Drafter::l2_head_rows(int device) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const int parsed = strata::spec::df2_l2_head_parse_env(std::getenv("STRATA_DF2_L2_HEAD"));
+    if (parsed >= 0) return parsed;
+    int dev = device;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+    }
+    if (dev < 0 || dev >= 64) return 0;
+    static std::atomic<int> is_5090[64];
+    int v = is_5090[dev].load(std::memory_order_acquire);
+    if (v == 0) {
+        int maj = 0, mnr = 0;
+        const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        maj == 12 && mnr == 0;   // Desktop sm_120 (RTX 5090) default ON; sm_121 Spark excluded
+        if (!ok) (void) cudaGetLastError();
+        v = ok ? 1 : -1;
+        is_5090[dev].store(v, std::memory_order_release);
+    }
+    return v > 0 ? (int) strata::spec::kDf2L2HeadDefaultTotal : 0;
+#else
+    (void) device;
+    return 0;
+#endif
+}
+
+bool Dflash2Drafter::refresh_dynamic_vocab(const int32_t* prompt_ids, size_t n_prompt) {
+#if !defined(STRATA_DF2_NO_BIND) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (!bound_ || !l2_dyn_active_ || dhead_shared_ || blob_shared_ || dyn_frozen_.load(std::memory_order_acquire))
+        return false;
+    if (!target_head_w_ || !dhead_ || !dvocab_ || target_head_row_bytes_ <= 0) return false;
+    if (!strata::spec::df2_l2_vocab_fill_tail(l2_plan_, prompt_ids, n_prompt, dyn_tail_cur_)) return false;
+    const OnDevice on_device(device_);
+    const int64_t off = l2_plan_.n_static;
+    const int64_t cnt = l2_plan_.n_dyn;
+    if (cudaMemcpyAsync(dvocab_ + off, dyn_tail_cur_.data(), (size_t) cnt * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    kernels::gather_rows((const uint8_t*) target_head_w_, target_head_row_bytes_, dvocab_ + off, cnt,
+                         dhead_ + (size_t) off * (size_t) target_head_row_bytes_, cs_);
+    if (cudaStreamSynchronize(cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    return true;
+#else
+    (void) prompt_ids; (void) n_prompt;
+    return false;
+#endif
+}
+
 #ifndef STRATA_DF2_NO_BIND   // the split engine (src/split) binds through bind_raw only: bind() copies head rows between cards with the peer API
 bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device) {
     const OnDevice on_device(device_);
@@ -503,6 +556,22 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
     if (std::any_of(vocab.begin(), vocab.end(), [&](int32_t id) { return id < 0 || id >= head_rows; })) {
         err = "dflash2: token outside the target vocabulary in the draft subset";
         return false;
+    }
+    l2_dyn_active_ = false;
+    l2_plan_ = {};
+    dyn_tail_cur_.clear();
+    target_head_w_ = nullptr;
+    target_head_row_bytes_ = 0;
+    const int l2_rows = l2_head_rows(device_);
+    if (!vocab.empty() && !head_native && !head->is_split() && (head_device < 0 || head_device == device_) &&
+        l2_rows > (int) strata::spec::kDf2L2HeadDynSlots && (int64_t) vocab.size() > l2_rows) {
+        if (strata::spec::df2_l2_vocab_plan(vocab, head_rows, l2_rows, strata::spec::kDf2L2HeadDynSlots, l2_plan_)) {
+            vocab = l2_plan_.init_vocab;
+            dyn_tail_cur_ = l2_plan_.fallback_tail;
+            target_head_w_ = hw;
+            target_head_row_bytes_ = row_bytes;
+            l2_dyn_active_ = true;
+        }
     }
     if (!vocab.empty() && shared_.rows != nullptr && !std::getenv("STRATA_DF2_SHARE_HEAD_OFF") && shared_.type == head->type() &&
         shared_.n == (int64_t) vocab.size() && shared_.vocab_host != nullptr && *shared_.vocab_host == vocab && shared_.vocab_dev != nullptr) {
@@ -569,8 +638,10 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         head_rows = (int64_t) vocab.size();
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+                 (double) (n_dvocab_ * row_bytes) / 1048576.0,
+                 l2_dyn_active_ ? ", dynamic L2 +512 OOV" : "",
+                 dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
@@ -830,6 +901,7 @@ bool Dflash2Drafter::clone_alloc(const Dflash2Drafter& parent, std::string& err)
 
 bool Dflash2Drafter::clone_bind(const Dflash2Drafter& parent, std::string& err) {
     if (!parent.bound_ || !blob_shared_) { err = "dflash2: the parent drafter is not bound"; return false; }
+    parent.dyn_frozen_.store(true, std::memory_order_release);
     const OnDevice on_device(device_);
     embed_ = parent.embed_; head_w_ = parent.head_w_; head_type_ = parent.head_type_; n_dvocab_ = parent.n_dvocab_;
     dvocab_ = parent.dvocab_; dhead_ = parent.dhead_; dhead_shared_ = true;
@@ -1191,6 +1263,7 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
     last_swapped = false;
     std::string err;
     (void) context_wait(err);
+    if (ids != nullptr && n > 0) (void) refresh_dynamic_vocab(ids, (size_t) n);
     const Clock::time_point t0 = Clock::now();
     auto lcp_of = [&](const std::vector<int32_t>& h) {
         int64_t l = 0;

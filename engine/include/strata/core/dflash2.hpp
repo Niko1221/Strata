@@ -17,9 +17,11 @@
 #include <cstdlib>
 
 #include "strata/core/session.hpp"
+#include "strata/spec/draft_vocab.hpp"
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -55,6 +57,10 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    /// STRATA_DF2_L2_HEAD (CUDA): target fixed draft-head rows (default 32768 = 32256 static + 512 dynamic prompt OOV slots on desktop sm_120; 0 disabled).
+    static int l2_head_rows(int device = -1);
+    /// Refresh the 512 dynamic tail rows of the L2 draft head from `prompt_ids` (no-op when disabled, shared, cloned, or unchanged).
+    bool refresh_dynamic_vocab(const int32_t* prompt_ids, size_t n_prompt);
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -300,6 +306,13 @@ private:
     CtxBatch* ctx_batch_ = nullptr;
     bool ensure_ctx_batch(std::string& err);
     void free_ctx_batch();
+    // S4-B dynamic L2-resident draft head state (32K = 32256 static + 512 prompt OOV slots)
+    strata::spec::Df2L2VocabPlan l2_plan_;
+    std::vector<int32_t> dyn_tail_cur_;
+    const void* target_head_w_ = nullptr;
+    int64_t target_head_row_bytes_ = 0;
+    bool l2_dyn_active_ = false;
+    mutable std::atomic<bool> dyn_frozen_{false};
 };
 
 }  // namespace strata::core
