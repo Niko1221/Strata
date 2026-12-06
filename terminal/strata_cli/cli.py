@@ -805,6 +805,7 @@ def _models_reset(a: argparse.Namespace) -> int:
     """`strata models reset ID`: the model goes back to Strata's current defaults (strata_control/model_reset.py).  Only its run settings go; the model files stay."""
     from strata_cli import ram_budget_move
     from strata_control import model_reset, models, presets, profiles
+    from strata_cli.launch import runner as launch_runner
     from strata_control.profiles import ProfileError
     machine = a.output == "json"
     try:
@@ -817,7 +818,7 @@ def _models_reset(a: argparse.Namespace) -> int:
         if not a.yes:
             result = model_reset.plan(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
             return _success({"applied": False, "plan": result}, machine=machine, human=model_reset.words(result, False))
-        result = model_reset.apply(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles)
+        result = model_reset.apply(path, setup_module=setup_module, presets_module=presets, profiles_module=profiles, launch_dir=launch_runner.launch_dir(create=False))
     except OSError as exc:
         return _error(str(exc), 5, machine)
     return _success({"applied": True, "result": result}, machine=machine, human=model_reset.words(result, True))

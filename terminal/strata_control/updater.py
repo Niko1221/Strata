@@ -1391,6 +1391,20 @@ TEST_ENV = {"STRATA_PLE_AUTO_RAM": "0"}
 _TEST_DROP_FLAGS = ("--vision",)
 
 
+def text_only_test_config(cfg: dict) -> dict:
+    """The run config of an engine update's test start, text only (GitHub #5266: on a Blackwell card the new engine's picture reader crashed at its start, and every engine update on that PC was rejected,
+    because the config's "vision" section made the server start the reader even with --vision taken out of the args).  The test asks one thing: does the engine start and answer a token.  So: no "vision" section
+    and the Read pictures box off (the server then adds no --vision), no draft layer ("mtp": false, drafting off) and none of the Qwen4 sidecar keys.  The run config on disk is not changed."""
+    out = dict(cfg)
+    out.pop("vision", None)
+    out["ui_vision_enabled"] = False
+    out["mtp"] = False
+    out["drafting"] = "off"
+    for key in ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_mtp_spec"):
+        out.pop(key, None)
+    return out
+
+
 def light_test_args(args: list) -> list:
     """The saved model's engine options made light for the test start (#3842): a short context, no KV kept in VRAM and no picture reader. The
     test asks whether the NEW engine loads and answers one token, not whether this card holds the model's 262,144-token settings next to the
@@ -1560,6 +1574,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         cfg["exe"] = ec.program_reference(target_comp, program)
         cfg["backend"] = component.backend
         cfg.pop("lib_dirs", None)
+        cfg = text_only_test_config(cfg)                             # the test proves the engine starts and answers: no picture reader, no draft layer, whatever the run config says (GitHub #5266)
         if isinstance(cfg.get("args"), list):
             cfg["args"] = light_test_args(cfg["args"])
         mine = sorted(str(k) for k in (cfg.get("env") if isinstance(cfg.get("env"), dict) else {}))

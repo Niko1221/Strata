@@ -239,6 +239,18 @@ def cached_offers(root: Path | None = None) -> dict:
     return {"engine": engine or None, "app": app or None, "shapes": _cached_shape_offers(last, base)}
 
 
+def app_offers(root: Path | None = None) -> dict:
+    """`cached_offers` as the app reads it (`update_available` of `strata components engine`). The app has one place for "a newer engine is waiting" (its card, and the
+    forced engine step of its one-click update), and it reads only `engine`. A model shape's engine (q4-lite's) is its own component and its newer version sat only under `shapes`,
+    so an app-only person was never told of it and its Update never brought it (0.2.28: Control moved to 0.1.75.1, q4-lite stayed 0.1.74). `engine` is therefore also the newest
+    version offered for an installed shape when the Strata engine has no offer of its own; `shapes` stays as it is. The Terminal's notices use `cached_offers` and are unchanged."""
+    offers = cached_offers(root)
+    shapes = offers.get("shapes") or {}
+    if not offers.get("engine") and shapes:
+        offers = {**offers, "engine": max((row["version"] for row in shapes.values()), key=_version_key)}
+    return offers
+
+
 def _cached_shape_offers(last: dict, base: Path) -> dict:
     """The engines of model shapes (Inkling-2-Mini's) the last check found newer: {shape: {"version", "title", "installed"}}.  Same rules as the Strata engine's: a shape
     engine that is installed now at another version than the one the check was made for, or that is not older than the offer, is not offered."""
@@ -1425,7 +1437,7 @@ def status(root: Path | None = None, *, backend: str | None = None, full: bool =
               "installed": [item.to_dict() for item in found], "problems": problems,
               "engine": None, "usable": False, "notice": None, "acquires": False,
               "pinned": pinned_folder(base), "previous": previous_folder(base), "update_notice": cached_notice(base),
-              "update_available": cached_offers(base)}
+              "update_available": app_offers(base)}
     try:
         chosen = resolve(base, backend=backend, full=full)
         report["engine"] = chosen.to_dict()

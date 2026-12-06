@@ -1,0 +1,291 @@
+{
+ "messages": [
+  {
+   "role": "system",
+   "content": "You are a booking assistant. Call a tool when the request needs one."
+  },
+  {
+   "role": "user",
+   "content": "Please book us a round trip from Brno to Bergen, leaving on 2027-03-13 and coming back on 2027-04-07, cabin premium. Passengers: Meral Tacaer, age 28, seat window; Tonjo Ulhaini, age 48, seat window; Ulbo Ulhaez, age 7, seat aisle. Dates are not flexible. Note for the airline: traveling with a small musical instrument, please keep the overhead bin near the seats free."
+  }
+ ],
+ "tools": [
+  {
+   "type": "function",
+   "function": {
+    "name": "book_trip",
+    "description": "Book a round trip for one or more passengers.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "origin": {
+       "type": "string"
+      },
+      "destination": {
+       "type": "string"
+      },
+      "depart_date": {
+       "type": "string"
+      },
+      "return_date": {
+       "type": "string"
+      },
+      "cabin": {
+       "type": "string",
+       "enum": [
+        "economy",
+        "premium",
+        "business",
+        "first"
+       ]
+      },
+      "passengers": {
+       "type": "array",
+       "items": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "age": {
+          "type": "integer"
+         },
+         "seat": {
+          "type": "string",
+          "enum": [
+           "window",
+           "aisle",
+           "any"
+          ]
+         }
+        },
+        "required": [
+         "name",
+         "age",
+         "seat"
+        ]
+       }
+      },
+      "flexible_dates": {
+       "type": "boolean"
+      },
+      "notes": {
+       "type": "string"
+      }
+     },
+     "required": [
+      "origin",
+      "destination",
+      "depart_date",
+      "return_date",
+      "cabin",
+      "passengers",
+      "flexible_dates",
+      "notes"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "create_contact0",
+    "description": "Tool 0: create the matching records and return them as a list. Vendor another each by follows the by northern by the committee a.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "shipped",
+        "delivered",
+        "returned"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "get_shipment1",
+    "description": "Tool 1: get the matching records and return them as a list. They they raised of known northern the follows are and the notes.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "returned",
+        "shipped",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "find_ticket2",
+    "description": "Tool 2: find the matching records and return them as a list. Below pointed not last change were where is a last vendor several.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "delivered",
+        "returned",
+        "cancelled"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  },
+  {
+   "type": "function",
+   "function": {
+    "name": "list_ticket3",
+    "description": "Tool 3: list the matching records and return them as a list. The the quarterly named two budget open while the are before vendor.",
+    "parameters": {
+     "type": "object",
+     "properties": {
+      "id": {
+       "type": "string",
+       "description": "record id"
+      },
+      "limit": {
+       "type": "integer",
+       "description": "max rows"
+      },
+      "status": {
+       "type": "string",
+       "enum": [
+        "pending",
+        "returned",
+        "delivered"
+       ]
+      }
+     },
+     "required": [
+      "id"
+     ]
+    }
+   }
+  }
+ ],
+ "schema": {
+  "type": "object",
+  "properties": {
+   "origin": {
+    "type": "string"
+   },
+   "destination": {
+    "type": "string"
+   },
+   "depart_date": {
+    "type": "string"
+   },
+   "return_date": {
+    "type": "string"
+   },
+   "cabin": {
+    "type": "string",
+    "enum": [
+     "economy",
+     "premium",
+     "business",
+     "first"
+    ]
+   },
+   "passengers": {
+    "type": "array",
+    "items": {
+     "type": "object",
+     "properties": {
+      "name": {
+       "type": "string"
+      },
+      "age": {
+       "type": "integer"
+      },
+      "seat": {
+       "type": "string",
+       "enum": [
+        "window",
+        "aisle",
+        "any"
+       ]
+      }
+     },
+     "required": [
+      "name",
+      "age",
+      "seat"
+     ]
+    }
+   },
+   "flexible_dates": {
+    "type": "boolean"
+   },
+   "notes": {
+    "type": "string"
+   }
+  },
+  "required": [
+   "origin",
+   "destination",
+   "depart_date",
+   "return_date",
+   "cabin",
+   "passengers",
+   "flexible_dates",
+   "notes"
+  ]
+ },
+ "schema_root": "arguments",
+ "max_new": 320,
+ "note": "expected: <tool_call>{\"name\": \"book_trip\", \"arguments\": {...}}</tool_call>; 4 other tools pad the prompt",
+ "id": "toolcall-1k",
+ "kind": "toolcall",
+ "size": "1k",
+ "target_tokens": 1024,
+ "approx_prompt_tokens": 892
+}
