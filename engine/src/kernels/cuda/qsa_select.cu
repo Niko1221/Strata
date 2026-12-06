@@ -217,6 +217,34 @@ __device__ __forceinline__ uint32_t pack_f16x2(float a, float b) {
     return r;
 #endif
 }
+// Exact 22-bit Ozaki FP16 pair split: x ~= hi + lo / 2048.0f, with |hi| <= 65504 and |x - hi| < 16 -> |(x - hi) * 2048| < 32768.
+// Finite guard avoids inf - inf -> NaN if |x| >= 65520 or x is non-finite.
+constexpr float kOzakiF16Scale = 2048.0f;
+constexpr float kOzakiF16InvScale = 1.0f / 2048.0f;
+__device__ __forceinline__ void pack_ozaki_fp16x2(float a, float b, uint32_t& hi, uint32_t& lo) {
+#if !STRATA_SEL_SM80
+    (void) a; (void) b;
+    hi = 0u; lo = 0u;
+#else
+    uint32_t h;
+    float ha, hb;
+    asm("{\n\t"
+        "  .reg .b16 h0, h1;\n\t"
+        "  cvt.rn.f16x2.f32 %0, %4, %3;\n\t"
+        "  mov.b32 {h0, h1}, %0;\n\t"
+        "  cvt.f32.f16 %1, h0;\n\t"
+        "  cvt.f32.f16 %2, h1;\n\t"
+        "}"
+        : "=r"(h), "=f"(ha), "=f"(hb)
+        : "f"(a), "f"(b));
+    const float ra = (fabsf(ha) <= 65504.0f) ? (a - ha) * kOzakiF16Scale : 0.0f;
+    const float rb = (fabsf(hb) <= 65504.0f) ? (b - hb) * kOzakiF16Scale : 0.0f;
+    uint32_t l;
+    asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(l) : "f"(ra), "f"(rb));
+    hi = h;
+    lo = l;
+#endif
+}
 template <bool USE_BF16>
 __device__ __forceinline__ void mma_f16_k16(float* c, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
                                             uint32_t b0, uint32_t b1) {
@@ -495,6 +523,131 @@ block_scores_tc_v2_f16_kernel(const float* __restrict__ pooled, const float* __r
         }
         __syncthreads();
         for (int e = t; e < TCF_QT * TCF_NB; e += 128) {
+            const int r = e >> 5, c = e & 31;
+            const int nbid_r = __shfl_sync(0xffffffffu, my_nbid, r);
+            const int64_t qi = q0 + r, b = b0 + c;
+            if (qi >= nq || b >= nbid_r || b >= max_blocks) continue;
+            float score = 0.0f;
+#pragma unroll
+            for (int h2 = 0; h2 < IDX_HEADS; ++h2) score += U.red[h2][r][c];
+            out[qi * max_blocks + b] = score;
+        }
+    }
+#endif
+}
+
+union SmemTcV2Fp16x3 {
+    uint2 sK[TC_NB][IDX_DIM / 2];              // 16,384 B (full K=128 {kh, kl} f16x2, XOR-swizzled by (r & 3) << 2)
+    float red[IDX_HEADS][TC_QT][TC_NB + 8];    // 10,240 B (epilogue: stride 40 -> 0-way STS.64 & LDS)
+};
+
+// Ozaki 3xFP16 Tensor Core block scorer (STRATA_SELECT_F16=3, default on desktop sm_120, sm_80+ capable):
+// Same 22-bit mantissa precision as 3xTF32 (q*k ~= qh*kh + (qh*kl + ql*kh)/2048 with separate acc_lo -> zero swamping),
+// at 2x peak TC throughput (m16n8k16 vs m16n8k8), single K-stage (all K=128 fits in 16 KiB SMEM -> half the barriers),
+// zero Q reconversion inside the tile loop, and 0-spill <=128-reg footprint (4 CTAs/SM on sm_120).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+__global__ void __launch_bounds__(128, 4)
+#else
+__global__ void __launch_bounds__(128, 3)
+#endif
+block_scores_tc_v2_fp16x3_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
+                                 const int32_t* __restrict__ steps, int64_t nq, int64_t max_blocks, int64_t reach,
+                                 float* __restrict__ out) {
+#if !STRATA_SEL_SM80
+    (void) pooled; (void) q_idx; (void) steps; (void) nq; (void) max_blocks; (void) reach; (void) out;
+    __trap();
+#else
+    __shared__ __align__(16) SmemTcV2Fp16x3 U;
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5, gid = lane >> 2, tig = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.x * TC_QT;
+    const int64_t b_first = (int64_t) blockIdx.y * TC2_ITER * TC_NB;
+    const int my_nbid = (lane < TC_QT && q0 + lane < nq) ? steps[(q0 + lane) * kStepCount + kStepNBid] : 0;
+    int hi_nbid = my_nbid;
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) hi_nbid = max(hi_nbid, __shfl_xor_sync(0xffffffffu, hi_nbid, o));
+    hi_nbid = __shfl_sync(0xffffffffu, hi_nbid, 0);
+    if (b_first >= reach || b_first >= hi_nbid) return;
+    const int64_t b_lim = (int64_t) hi_nbid < max_blocks ? (int64_t) hi_nbid : max_blocks;
+
+    uint32_t aq_hi[8][4], aq_lo[8][4];
+    {
+        const int64_t row_a = q0 + gid;
+        const int64_t row_b = q0 + gid + 8;
+        const bool ra = row_a < nq, rb = row_b < nq;
+        const float2* qa2 = reinterpret_cast<const float2*>(q_idx + (ra ? row_a : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM);
+        const float2* qb2 = reinterpret_cast<const float2*>(q_idx + (rb ? row_b : 0) * (IDX_HEADS * IDX_DIM) + h * IDX_DIM);
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const float2 va0 = ra ? qa2[8 * s + tig]     : make_float2(0.f, 0.f);
+            const float2 vb0 = rb ? qb2[8 * s + tig]     : make_float2(0.f, 0.f);
+            const float2 va1 = ra ? qa2[8 * s + 4 + tig] : make_float2(0.f, 0.f);
+            const float2 vb1 = rb ? qb2[8 * s + 4 + tig] : make_float2(0.f, 0.f);
+            pack_ozaki_fp16x2(va0.x, va0.y, aq_hi[s][0], aq_lo[s][0]);
+            pack_ozaki_fp16x2(vb0.x, vb0.y, aq_hi[s][1], aq_lo[s][1]);
+            pack_ozaki_fp16x2(va1.x, va1.y, aq_hi[s][2], aq_lo[s][2]);
+            pack_ozaki_fp16x2(vb1.x, vb1.y, aq_hi[s][3], aq_lo[s][3]);
+        }
+    }
+
+    for (int it = 0; it < TC2_ITER; ++it) {
+        const int64_t b0 = ((int64_t) blockIdx.y * TC2_ITER + it) * TC_NB;
+        if (b0 >= reach || b0 >= hi_nbid) break;
+        __syncthreads();
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000
+#pragma unroll
+#else
+#pragma unroll 1
+#endif
+        for (int i = t; i < TC_NB * (IDX_DIM / 4); i += 128) {
+            const int r = i >> 5, c = i & 31;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + r < b_lim) v = reinterpret_cast<const float4*>(pooled + (b0 + r) * IDX_DIM)[c];
+            uint32_t kh0, kl0, kh1, kl1;
+            pack_ozaki_fp16x2(v.x, v.y, kh0, kl0);
+            pack_ozaki_fp16x2(v.z, v.w, kh1, kl1);
+            // Pair {8*s+tig, 8*s+4+tig} across lane^2 so LDS.64 feeds HMMA directly with 0 MOVs:
+            // sK[r][8*s + 0..3] holds kh pairs, sK[r][8*s + 4..7] holds kl pairs (0-way STS.128 & LDS.64).
+            const bool is_lo = (c & 2) != 0;
+            const uint32_t recv0 = __shfl_xor_sync(0xffffffffu, is_lo ? kh0 : kl0, 2);
+            const uint32_t recv1 = __shfl_xor_sync(0xffffffffu, is_lo ? kh1 : kl1, 2);
+            const uint4 packed = is_lo ? make_uint4(recv0, kl0, recv1, kl1) : make_uint4(kh0, recv0, kh1, recv1);
+            const int col_swz = (2 * c) ^ ((r & 3) << 2);
+            *reinterpret_cast<uint4*>(&U.sK[r][col_swz]) = packed;
+        }
+        __syncthreads();
+        float acc_hi[4][4], acc_lo[4][4];
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            acc_hi[n][0] = acc_hi[n][1] = acc_hi[n][2] = acc_hi[n][3] = 0.f;
+            acc_lo[n][0] = acc_lo[n][1] = acc_lo[n][2] = acc_lo[n][3] = 0.f;
+        }
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            const int c_hi = (8 * s + tig) ^ ((gid & 3) << 2);
+            const int c_lo = c_hi ^ 4;
+#pragma unroll
+            for (int n = 0; n < 4; ++n) {
+                const uint2* kr = &U.sK[n * 8 + gid][0];
+                const uint2 kh = kr[c_hi];
+                const uint2 kl = kr[c_lo];
+                mma_f16_k16<false>(acc_lo[n], aq_hi[s][0], aq_hi[s][1], aq_hi[s][2], aq_hi[s][3], kl.x, kl.y);
+                mma_f16_k16<false>(acc_hi[n], aq_hi[s][0], aq_hi[s][1], aq_hi[s][2], aq_hi[s][3], kh.x, kh.y);
+                mma_f16_k16<false>(acc_lo[n], aq_lo[s][0], aq_lo[s][1], aq_lo[s][2], aq_lo[s][3], kh.x, kh.y);
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int n = 0; n < 4; ++n) {
+            const int c = n * 8 + 2 * tig;
+            const float v0 = fmaf(acc_lo[n][0], kOzakiF16InvScale, acc_hi[n][0]);
+            const float v1 = fmaf(acc_lo[n][1], kOzakiF16InvScale, acc_hi[n][1]);
+            const float v2 = fmaf(acc_lo[n][2], kOzakiF16InvScale, acc_hi[n][2]);
+            const float v3 = fmaf(acc_lo[n][3], kOzakiF16InvScale, acc_hi[n][3]);
+            *reinterpret_cast<float2*>(&U.red[h][gid][c])     = make_float2(fmaxf(v0, 0.0f), fmaxf(v1, 0.0f));
+            *reinterpret_cast<float2*>(&U.red[h][gid + 8][c]) = make_float2(fmaxf(v2, 0.0f), fmaxf(v3, 0.0f));
+        }
+        __syncthreads();
+        for (int e = t; e < TC_QT * TC_NB; e += 128) {
             const int r = e >> 5, c = e & 31;
             const int nbid_r = __shfl_sync(0xffffffffu, my_nbid, r);
             const int64_t qi = q0 + r, b = b0 + c;
@@ -3255,21 +3408,25 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         return true;
     }
 #else
-    {   // sm_80 or newer (TF32 MMA); an older card keeps the warp kernel
-        static int cc_major[64] = {};
-        int dev = 0;
+    int dev = 0;
+    int dev_cc_val = 0;
+    {   // sm_80 or newer (TF32 / FP16 MMA); an older card keeps the warp kernel
+        static std::atomic<int> dev_cc[64];
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-        if (cc_major[dev] == 0) {
-            int major = 0;
-            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) {
+        dev_cc_val = dev_cc[dev].load(std::memory_order_acquire);
+        if (dev_cc_val == 0) {
+            int major = 0, minor = 0;
+            if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+                cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
                 cudaGetLastError();
                 return false;
             }
             // STRATA_QSA_WARP=1|select (an A/B arm): the pre-sm_80 kernels on any card, as RTX 20 runs them
             const char* w = std::getenv("STRATA_QSA_WARP");
-            cc_major[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 7 : strata::cc_major_of(major);
+            dev_cc_val = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 75 : strata::cc_of(major, minor);
+            dev_cc[dev].store(dev_cc_val, std::memory_order_release);
         }
-        if (cc_major[dev] < 8) {
+        if (dev_cc_val < 80) {
             // no TF32 tensor cores: the FP32 tiled kernel, opt-in (STRATA_SELECT_SIMT=1): its sum order differs from the
             // warp kernel's, so the default stays the caller's warp kernel and the output bytes stay the same
             // STRATA_SELECT_SIMT=2: block_scores_simt2_kernel (the same bits as =1, larger tiles)
@@ -3308,12 +3465,14 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         const char* v = std::getenv("STRATA_SELECT_TC_V2");
         return v == nullptr || v[0] != '0';
     }();
-    static const int f16_sel = [] {
+    static const int f16_env = [] {
         const char* v = std::getenv("STRATA_SELECT_F16");
-        return v == nullptr ? 0 : (v[0] == '1' ? 1 : (v[0] == '2' ? 2 : 0));
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] == '1' ? 1 : (v[0] == '2' ? 2 : (v[0] == '3' ? 3 : 0));
     }();
-    int adev = 0;
-    if (cudaGetDevice(&adev) != cudaSuccess || adev < 0 || adev >= 64) { cudaGetLastError(); return false; }
+    // Desktop sm_120 (cc == 120, excluding sm_121 Spark) defaults to 22-bit Ozaki 3xFP16 (=3) unless opted out.
+    const int f16_sel = (f16_env >= 0) ? f16_env : ((dev_cc_val == 120 && tc_v2_on) ? 3 : 0);
+    const int adev = dev;
     static std::atomic<int> v2_bin_ok[64];
     int bok = v2_bin_ok[adev].load(std::memory_order_acquire);
     if (bok == 0) {
@@ -3323,7 +3482,28 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         bok = ok80 ? 1 : -1;
         v2_bin_ok[adev].store(bok, std::memory_order_release);
     }
-    if (bok > 0 && f16_sel != 0) {
+    if (bok > 0 && f16_sel == 3) {
+        const int64_t per_v2 = (int64_t) TC_NB * TC2_ITER;
+        const int64_t btiles_v2 = (reach + per_v2 - 1) / per_v2;
+        if (btiles_v2 <= 65535 && (nq + TC_QT - 1) / TC_QT <= 65535) {
+            static std::atomic<bool> carve_fp16x3[64];
+            if (!carve_fp16x3[adev].load(std::memory_order_acquire)) {
+                cudaFuncSetAttribute(block_scores_tc_v2_fp16x3_kernel,
+                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                cudaGetLastError();
+                carve_fp16x3[adev].store(true, std::memory_order_release);
+            }
+            const dim3 grid((unsigned) ((nq + TC_QT - 1) / TC_QT), (unsigned) btiles_v2);
+            block_scores_tc_v2_fp16x3_kernel<<<grid, 128, 0, (cudaStream_t) stream>>>(
+                pooled, q_idx, steps, nq, max_blocks, reach, scores);
+            block_scores_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(
+                dead, q_idx, steps, max_blocks, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc (fp16x3): %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return true;
+        }
+    }
+    if (bok > 0 && (f16_sel == 1 || f16_sel == 2)) {
         const int64_t per_f16 = (int64_t) TCF_NB * TCF_ITER;
         const int64_t btiles_f16 = (reach + per_f16 - 1) / per_f16;
         if (btiles_f16 <= 65535 && (nq + TCF_QT - 1) / TCF_QT <= 65535) {
