@@ -20,6 +20,12 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-06: RTX 5060 Ti 16 GB (sm_120) + RTX 3080 10 GB (sm_86), Ryzen 5 4500, 48 GiB RAM](bench-results/2026-12-06-community-qwen4-trunk40-split-2gpu/README.md):
+    Qwen4-35B-A3B-Uncensored Q4_K_M (MouseWurX) on a locally built q4_lite engine (CUDA 13.5, sm_86 + sm_120);
+    the PLE n-gram table and the MTP draft block split out of the GGUF (the table memory-mapped from NVMe, the draft
+    block unused) with the 40-layer dense trunk packed no-requant across both cards' VRAM: prefill 1.54 → 1,162.4 tok/s
+    and decode 1.10 → 173.91 tok/s against the full-file mmap baseline (all 10,240 experts resident, zero SSD reads at
+    decode), plus a 131K-context `--kv-resident 20480` row. Direct single-request timings, not the standard suite.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
