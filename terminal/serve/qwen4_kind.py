@@ -266,12 +266,23 @@ def is_strata_q4_exe(exe) -> bool:
     return str(exe or "").replace("\\", "/").rsplit("/", 1)[-1].lower().startswith("strata-q4-lite")
 
 
+def custom_strata_build(cfg: dict) -> str | None:
+    """The declared tier of an imported native Qwen4 file, not a custom GGUF."""
+    from strata_control import qwen4_family
+    model = qwen4_family.model_arg(cfg.get("args"))
+    build = cfg.get("base_model")
+    if (cfg.get("custom") is True and cfg.get("base_family") == qwen4_family.FAMILY
+            and build in qwen4_family.BUILDS and str(model or "").lower().endswith(".strata")):
+        return build
+    return None
+
+
 def is_strata_build(cfg: dict | None) -> bool:
-    """The run config is a Qwen4 .strata build (Compact / Balanced / Ultra) that runs on strata-q4-lite: its model name or model file names one of the three builds."""
+    """Whether this Qwen4 config names a standalone .strata tier, including a tagged custom file."""
     if not is_qwen4(cfg):
         return False
     from strata_control import qwen4_family
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
+    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args"))) or custom_strata_build(cfg)
     return qwen4_family.uses_standalone_host(build, cfg.get("backend")) if build in qwen4_family.BUILDS else False
 
 
@@ -287,7 +298,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     out, dropped, i = [], [], 0
-    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
+    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or custom_strata_build(cfg) or qwen4_family.DEFAULT_BUILD
     wants_pictures = "--vision" in args
     pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend")) and engine_reads_pictures(exe, cfg))
     if wants_pictures and not pictures_ok and announce:
@@ -322,7 +333,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         i += 1
     if dropped and announce:
         print(f"[strata] Qwen4-35B-A3B: the engine does not take {', '.join(sorted(set(dropped)))}, so they are left out of its start", flush=True)
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = qwen4_family.build_of_model_name(cfg.get("model_name")) or custom_strata_build(cfg)
     if not qwen4_family.loop_ready(build, cfg.get("backend")):
         out = _without(out, qwen4_family.ALL_LOOP_FLAGS)                # Loop is "coming" for this build and card: the flags never reach the engine
     else:
