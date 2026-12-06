@@ -47,6 +47,12 @@ class ThinkEndQuotes(unittest.TestCase):
         self.check("used `x`\n" + END + "\n\n`code` block", "used `x`\n", "`code` block")
         self.check("plan\n" + END + "\n\n`code` block", "plan\n", "`code` block")
 
+    def test_closing_backtick_after_punctuation(self):
+        for code in ("return view;", "x = (", "x <",
+                     "key:", "a,", "x = 1 "):
+            thought = "Replace with `" + code + "`"
+            self.check(thought + END + "answer", thought, "answer")
+
     def test_no_quote_at_all(self):
         self.check("plan" + END + "answer", "plan", "answer")
         self.check("Simple.\n" + END + "\n\n2", "Simple.\n", "2")

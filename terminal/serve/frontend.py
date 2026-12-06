@@ -2198,6 +2198,11 @@ class OutputParser:
         # (Two lanes fixed #5605; the merge keeps both rules: the pair rule of the app lane, then the closing-quote rule of FIX-ENG.)
         if not after:
             return None
+        # A closing inline-code backtick does not quote the thinking end.
+        if (before == "`" and not self.fence
+                and not head.endswith("``")
+                and (self.ticks + head.count("`")) % 2 == 0):
+            return False
         if after[0] == before:                       # "</think>" / `</think>`: the tag inside a pair of quotes
             return True
         prev = head[-2:-1]
