@@ -2,7 +2,8 @@
 
 The sidecar (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2.0 GB) is a 41-block qwen4exp file: `blk.40.*` (a full attention
 block with hyper-connections and a Q8_0 shared expert), `blk.40.nextn.*` (eh_proj / enorm / hnorm and the hc head),
-`token_embd` and `output`.  The engine's drafter runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The two
+`token_embd` and `output` (the engine reads `token_embd` and `output` from the main model, so they are omitted from
+`dense.bin`).  The engine's drafter runtime (`core/mtp.cpp`) is Flash-Next's `fc_*` layout.  The two
 are the same computation written differently:
 
   fc_embedding  = eh_proj[:, :N]      (the token-embedding half)      applied to enorm(e)
@@ -165,11 +166,8 @@ def main() -> int:
     sg = vals("blk.40.ffn_gate_inp_shexp.weight")
     o.add("mlp.shared_expert_gate.weight", "bf16", 1, sg.size, bf16(sg))
 
-    # ---- embedding / head
-    for src in ("token_embd.weight", "output.weight"):
-        t = T[src]
-        o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
-
+    # token_embd.weight and output.weight are read from the main model by core/mtp.cpp (and sycl/split),
+    # not from dense.bin; omitting them matches tools/mtp_rt.py and saves ~1,031 MiB of VRAM.
     dense_bytes = o.close()
 
     # ---- routed experts: Q8_0 gate/up/down per expert -> the native [gate | up | down] blob
