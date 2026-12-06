@@ -280,6 +280,47 @@ __global__ void __launch_bounds__(128) k_gemv_bf16(const uint16_t* __restrict__ 
     }
 }
 
+// Row-blocked batch BF16 GEMV matching ling32::gpu::gemv_f32_rows_kernel: shares each float4 activation read across NR rows so prefill chunks (N >= 64) avoid 4x L2 traffic. Bit-identical to k_gemv_bf16.
+template <int NT, int NR>
+__global__ void __launch_bounds__(128) k_gemv_bf16_rows(const uint16_t* __restrict__ W, int rows, int D, const float* __restrict__ x, int N, float* __restrict__ out) {
+    const int row0 = (blockIdx.x * 4 + (threadIdx.x >> 5)) * NR;
+    if (row0 >= rows) return;
+    const int lane = threadIdx.x & 31, t0 = blockIdx.y * NT;
+    float acc[NR][NT];
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    const uint2* wr[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) wr[r] = reinterpret_cast<const uint2*>(W + static_cast<size_t>(min(row0 + r, rows - 1)) * D);
+    for (int i = lane; i < (D >> 2); i += 32) {
+        float w0[NR], w1[NR], w2[NR], w3[NR];
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint2 a = wr[r][i];
+            w0[r] = __uint_as_float((a.x & 0xFFFFu) << 16);
+            w1[r] = __uint_as_float(a.x & 0xFFFF0000u);
+            w2[r] = __uint_as_float((a.y & 0xFFFFu) << 16);
+            w3[r] = __uint_as_float(a.y & 0xFFFF0000u);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            if (t0 + t >= N) break;
+            const float4 b = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + t) * D)[i];
+#pragma unroll
+            for (int r = 0; r < NR; ++r) acc[r][t] += w0[r] * b.x + w1[r] * b.y + w2[r] * b.z + w3[r] * b.w;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < NR; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            acc[r][t] = warp_sum(acc[r][t]);
+            if (lane == 0 && row0 + r < rows && t0 + t < N) out[static_cast<size_t>(t0 + t) * rows + row0 + r] = acc[r][t];
+        }
+}
+
 }  // namespace
 
 bool router_fused_ok(int E, int D, int top_k, int N) { return E % 8 == 0 && E <= 256 && D % 128 == 0 && top_k <= 16 && N >= 1 && N <= 16; }   // one ticket per token row (ctr[tok]): the engine allocates 32
@@ -309,6 +350,7 @@ void gemv_bf16(const uint16_t* W, int rows, int D, const float* x, int N, float*
     if (rows <= 0 || N <= 0) return;
     if (N <= 1) k_gemv_bf16<1><<<dim3((rows + 3) / 4, N), 128, 0, s>>>(W, rows, D, x, N, out);
     else if (N <= 4) k_gemv_bf16<4><<<dim3((rows + 3) / 4, (N + 3) / 4), 128, 0, s>>>(W, rows, D, x, N, out);
+    else if (N >= 64 && rows % 4 == 0 && (D & 3) == 0) k_gemv_bf16_rows<8, 4><<<dim3((rows + 15) / 16, (N + 7) / 8), 128, 0, s>>>(W, rows, D, x, N, out);
     else k_gemv_bf16<8><<<dim3((rows + 3) / 4, (N + 7) / 8), 128, 0, s>>>(W, rows, D, x, N, out);
 }
 
