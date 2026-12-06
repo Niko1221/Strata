@@ -105,3 +105,9 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - 修正（`a3a96f334`）: 上流から 2 ヘルパーを移植（`STRATA_MODEL_PORT` 1..65535、既定 8080）＋回帰テスト 2 件（`StartStop.test_status_survives_a_config_without_a_port` / `test_default_port_reads_the_environment`）。
 - 検証: 修正済み `strata_mcp.py` で同じ installer 環境の MCP 呼び出しを再実行 → **`hardware.gpus: 2`**（5060 Ti arch 120 / 3080 arch 86、usable）。修正版 `strata_mcp.py` は installed control へ反映済み。フル MCP スイートの 9 失敗 + 1 エラーは **stash での A/B で既存失敗と確認**（Qwen4 カタログ取り込み後の table/KV enum 不整合。私の変更と無関係）。
 - 付帯事象: アプリ再起動のたびに `strata.exe` が APPCRASH (0xc0000005) — Artex ブリッジのモデルロードが RoPE キャンペーンの GPU 評価と衝突した可能性（17:35:40 WER 記録）。キャンペーン中のモデルロードは失敗しうる。
+
+## 追記6（NVFP4 修正のライブ検証と v0.11.8a 公開）
+
+- アプリ再起動後のライブ検証: `/api/native` → **`hardware.gpus: 2`**（5060 Ti arch 120 / 3080 arch 86、両方 usable）、`engine_vendor: 'nvidia'` 復帰。Playwright 実機確認: NVFP4 版選択後に「おすすめです、RTX 5060 Ti がメインです」「グラフィックスメモリ 空き 24.1 GB / 25.9 GB 中」（両カード合計）と GPU フィットが復帰、「対応するグラフィックスカードが見つかりません」消滅、正直なフィット注記（「この設定ではメモリが足りません。約 12 GB をドライブから読み込みます」）付きでロード可能。`pageerrors=[]`。
+- 公開: `v0.11.8` タグは最初の公開試行で immutable release に拘束され再利用不能（リポジトリの前例 `v0.11.3a` に倣い）**`v0.11.8a`** で公開。README 等リンク 8 ファイルを `v0.11.8a` に修正（`69edca415`）。アセット: `strata-desktop.exe`（7.5 MB）＋署名済みフィード 2 件。**Latest = v0.11.8a**、`releases/latest/download/strata-feed.json` → HTTP 200（1190 B）、`.sig` → 200（151 B）。コンポーネントリリース `shell-0.11.8-windows-x86_64-20261206` も公開済み。
+- 教訓: このリポジトリの GitHub Releases は公開直後に immutable になりアセット後付け不可 → **アセットは create コマンドに一括添付する**。
