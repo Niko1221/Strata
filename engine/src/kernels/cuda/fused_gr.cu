@@ -1,5 +1,6 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
 #include "strata/core/emulate.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
@@ -2543,7 +2544,8 @@ using s26ts::tsum_token;
 using s26ts::tsum_lane;
 using s26ts::pow2_ceil;
 // gr_down_q8_kernel / gr_up_q8_kernel with every per-token warp sum done as one transposed butterfly per row (tsum)
-template <int T, int RPW = Q8_RPW, bool PFS = false>
+// SOUT: see below.  PFU: this kernel warms the L2 with the up kernel's weights (gr_up_q8_tc_kernel) just before it ends.
+template <int T, int RPW = Q8_RPW, bool PFS = false, bool SOUT = false, bool PFU = false>
 __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ssg) {
     constexpr int P = pow2_ceil(T);
     constexpr int RG_ = LR / (WARPS * RPW);
@@ -2572,6 +2574,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
             q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
         }
     }
+    static_assert(!SOUT || PFS, "the fma pairing of the sum of squares is pinned in the PFS staging only");
     float ssp[P];
 #pragma unroll
     for (int k = 0; k < P; ++k) ssp[k] = 0.0f;
@@ -2604,7 +2607,19 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
-                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+                // The sum of the four squares with its fused multiply-adds written out, as 0.1.74's build contracted them (SASS of
+                // <T, 4, true>: T 1 starts the chain at x, T >= 2 at y).  Left to the compiler the pairing moves with any edit of this
+                // kernel (the SOUT version flipped T 1), the sum of squares - and with it rs - changes by an ulp, and a greedy token flips.
+                // Only the SOUT instance pins it (SASS of sm_89 / CUDA 13.0; sm_86 pairs the same, sm_120 pairs T 1 the other way);
+                // the others keep the old source (and the compiler's choice).  The pin sits in this PFS staging, so SOUT needs PFS.
+                if constexpr (SOUT) {
+                    float sq;
+                    if constexpr (T == 1) sq = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, __fmul_rn(r.x, r.x))));
+                    else sq = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.x, r.x, __fmul_rn(r.y, r.y))));
+                    ssp[k] += sq;
+                } else {
+                    ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // (0.1.74's text: only SOUT pins the pairing)
+                }
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
         }
@@ -2638,6 +2653,57 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
         ssg[t * Q8_NKC + kc] = s;
     }
     if (nrows == 0) return;
+    if constexpr (SOUT) {
+        // SOUT: the weight steps outermost, the rows innermost: one shared-memory read of x[k] feeds all RPW rows (the row-outer order
+        // below read every x RPW times; at T >= 4 those reads, T * 4 wavefronts a row-step, bound the kernel).  Each (row, token)
+        // accumulator still sees the same fmas in the same order, so the sums are bitwise the same (fused_gr_bench: same hashes).
+        if (!inj) {
+            float acc[RPW][P];
+#pragma unroll
+            for (int r = 0; r < RPW; ++r)
+#pragma unroll
+                for (int k = 0; k < P; ++k) acc[r][k] = 0.0f;
+#pragma unroll
+            for (int s = 0; s < Q8_SPB; ++s) {
+                const int v = 32 * (4 * s + bl) + 4 * sub;
+                float4 x[T];
+#pragma unroll
+                for (int k = 0; k < T; ++k) x[k] = *reinterpret_cast<const float4*>(&xs[k][v]);
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) {
+                    const float4 w = q8_four(q[r][s], dq[r][s]);
+#pragma unroll
+                    for (int k = 0; k < T; ++k) {
+                        acc[r][k] = fmaf(w.x, x[k].x, acc[r][k]); acc[r][k] = fmaf(w.y, x[k].y, acc[r][k]);
+                        acc[r][k] = fmaf(w.z, x[k].z, acc[r][k]); acc[r][k] = fmaf(w.w, x[k].w, acc[r][k]);
+                    }
+                }
+            }
+            if constexpr (PFU) {
+                // The up kernel reads its 2.2 MB of weights cold from DRAM right after this kernel; this prefetch (one 128-byte line a
+                // thread, after this kernel's own weights are in, so it does not delay them) brings its time to the warm one (T 6:
+                // 7.6 -> 6.1 us) for +0.4 us here.  Issued at the start of the kernel it cost this kernel +1.6 us; no arithmetic changes.
+                // Every 128-byte line of the 4 * N * (LR / 32) Q8_0 blocks, spread over the blocks that run this path (the inject blocks,
+                // blockIdx.x == gridDim.x - 1, do not): a line a thread, a second pass when there are fewer threads than lines.
+#if !defined(__HIPCC__)
+                const unsigned long long up0 = (unsigned long long) (const void*) m.a[0].q8_up;
+                if (up0 != 0) {
+                    constexpr unsigned long long UP_BYTES = (unsigned long long) 4 * N * (LR / 32) * Q8B;
+                    const unsigned long long l0 = up0 >> 7, nl = ((up0 + UP_BYTES + 127) >> 7) - l0;
+                    const unsigned nthr = (gridDim.x - 1) * gridDim.y * THREADS;
+                    for (unsigned long long li = (unsigned long long) (blockIdx.y * (gridDim.x - 1) + blockIdx.x) * THREADS + t; li < nl; li += nthr)
+                        asm volatile("prefetch.global.L2 [%0];" ::"l"((l0 + li) << 7));
+                }
+#endif
+            }
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const float v = tsum<P>(acc[r], lane);
+                if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + row0 + r] = v;
+            }
+            return;
+        }
+    }
 #pragma unroll
     for (int r = 0; r < RPW; ++r) {
         if (r >= nrows) break;
@@ -3749,7 +3815,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_tc_kernel(GrMulti m, float
 constexpr int UP8_COLS = 8;
 constexpr int UP8_BLOCKS = N / UP8_COLS;   // 320 CTAs (full wave saturation on 110-SM Blackwell & 82-SM 3090!)
 
-template <int T>
+template <int T, bool CPA = false>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const float* __restrict__ part,
                                                               const float* __restrict__ ssg) {
 #if STRATA_GR_Q8_TC_SM80
@@ -3776,12 +3842,19 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         if (blockIdx.x == 0) m.a[k].rs[c] = r;
     }
 
-    // Overlap 100% 16-byte aligned uint4 weight loads (all 4 streams) with rsS computation before first sync!
+    // CPA: the 16-byte aligned weights of all 4 streams go to shared memory with cp.async, which blocks no warp: the plain
+    // `s_w[..] = __ldg(..)` made every warp wait for the cold DRAM read before it began the part / SiLU chain below (T 1: 5.2 -> 4.7 us).
+    // Each thread waits for its own copies right before the second barrier, which publishes them.
     {
         const int lc = warp & 3;
         const int lhalf = warp >> 2;
         const uint4* src4 = reinterpret_cast<const uint4*>(m.a[0].q8_up + (size_t) (lc * N + d0) * NB_UP * Q8B);
-        for (int u = lhalf * 32 + lane; u < STREAM_U4; u += 64) s_w[lc][u] = __ldg(src4 + u);
+        if constexpr (CPA) {
+            for (int u = lhalf * 32 + lane; u < STREAM_U4; u += 64) cp_async16(&s_w[lc][u], src4 + u);
+            cp_async_commit();
+        } else {
+            for (int u = lhalf * 32 + lane; u < STREAM_U4; u += 64) s_w[lc][u] = __ldg(src4 + u);
+        }
     }
     __syncthreads();
 
@@ -3822,6 +3895,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         }
         m.a[k].inject_out[ir] = sum;
     }
+    if constexpr (CPA) cp_async_wait0();
     __syncthreads();
 
     // 8 warps = 2 stream-pairs (c0=2*pair, c1=2*pair+1 -> 16 rows per mma!) x 4 K-splits (2-3 MMAs per warp!).
@@ -3926,6 +4000,38 @@ static int hc_q8_tc_mode() {
 #endif
 }
 
+// The Q8 gate's faster pair: gr_down_q8_fast SOUT (weight steps outermost) + an L2 prefetch of the up weights, and gr_up_q8_tc with
+// cp.async weights.  The arithmetic is the plain pair's, in the same order; the output is bit for bit the plain pair's on sm_86 / sm_89
+// with CUDA 13.0 (fused_gr_bench hashes, greedy output of 3 prompts): the compiler pairs the fused multiply-adds of the down kernel's
+// sum of squares, and the new instance pins the pairing as that build chose it, so on another toolkit or architecture it can differ
+// from the plain pair by an ulp of rs.  Measured on an RTX 4090 only (-92 us of ~9.1 ms a window with MTP, -120 us of ~8.7 ms with
+// DFlash2).  It exists in the q4_lite CUDA build only (STRATA_Q4_OPT; STRATA_Q4_OPT=0 turns it off with the other Qwen4 speed-ups, and wins
+// over STRATA_HC_GATE_FAST=1).  On by default on compute capability 8.9 (every cc 8.9 card, not only the 4090).  STRATA_HC_GATE_FAST=0 turns it
+// off; =1 turns it on for the other cc 8.x cards (sm_80 / sm_86: the 2.2 MB prefetch is unmeasured on their smaller L2), never on cc 9+ / 12
+// (sm_120 pairs the T 1 sum of squares the other way round, so it would change rs).
+#ifdef STRATA_Q4_OPT   // (every other shape compiles the text it had)
+static bool hc_gate_fast() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    if (!strata::core::q4_opt_enabled()) return false;
+    static const int env = [] { const char* v = std::getenv("STRATA_HC_GATE_FAST"); return v == nullptr || v[0] == '\0' ? -1 : std::atoi(v); }();
+    if (env == 0) return false;
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int ma = 0, mi = 0;
+        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!good) (void) cudaGetLastError();
+        ok[dev] = good && ma == 8 && (env > 0 || mi == 9) ? 1 : -1;
+    }
+    return ok[dev] > 0;
+#endif
+}
+#endif
+
 static bool hc_q8_sm80_fast() {
 #if defined(__HIPCC__)
     return false;
@@ -3959,9 +4065,19 @@ static int hc_q8_bf16tc_mode() {
 }
 
 // STRATA_GR_DOWN_RPW=1|2|4 (default 1 for T = 1, 4 for windows; the variable sets every T): rows per warp of the down kernel; fewer rows per warp = more blocks (the T = 1 decode read runs 72 blocks on a 170-SM card).  The per-row arithmetic does not depend on it.
-template <int T>
+// FAST: the SOUT + PFU instance (the faster gate pair, hc_gate_fast()); it honours the variable, and its default is 4 rows per warp at every T:
+// on an RTX 4090 (128 SMs) the T = 1 pair takes 9.9 us with 4 rows per warp and 10.6 us with 1 (cold weights, fused_gr_bench).
+template <int T, bool FAST = false>
 static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
-    static const int rpw = [] { const char* v = std::getenv("STRATA_GR_DOWN_RPW"); const int x = v ? std::atoi(v) : (T == 1 ? 1 : 4); return (x == 1 || x == 2) ? x : 4; }();
+    static const int rpw = [] { const char* v = std::getenv("STRATA_GR_DOWN_RPW"); const int x = v ? std::atoi(v) : (T == 1 && !FAST ? 1 : 4); return (x == 1 || x == 2) ? x : 4; }();
+#ifdef STRATA_Q4_OPT
+    if constexpr (FAST) {
+        if (rpw == 2) gr_down_q8_fast_kernel<T, 2, true, true, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        else if (rpw == 1) gr_down_q8_fast_kernel<T, 1, true, true, true><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        else gr_down_q8_fast_kernel<T, 4, true, true, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        return;
+    }
+#endif
     if (rpw == 2) gr_down_q8_fast_kernel<T, 2, true><<<dim3(LR / (WARPS * 2) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else if (rpw == 1) gr_down_q8_fast_kernel<T, 1, true><<<dim3(LR / (WARPS * 1) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else gr_down_q8_fast_kernel<T, 4, true><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -3974,12 +4090,24 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     const int tc_mode = hc_q8_tc_mode();
     if (tc_mode >= 1 && (LR % 32 == 0) && ((Q8_KC / 32) % 2 == 0) && ((LR / 32) % 2 == 0)) {
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
+#ifdef STRATA_Q4_OPT
+        const bool gate_fast = tc_mode == 1 && hc_gate_fast();
+#else
+        constexpr bool gate_fast = false;
+#endif
         if (tc_mode >= 2) {
             gr_down_q8_tc_kernel<T><<<dim3(LR / 16 + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
+        }
+        else if (gate_fast) {
+            launch_down_fast_pfs<T, true>(m, part, ssg, st);
         } else {
             launch_down_fast_pfs<T>(m, part, ssg, st);
         }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+#ifdef STRATA_Q4_OPT
+        if (gate_fast) gr_up_q8_tc_kernel<T, true><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+        else
+#endif
         gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         return;
     }
@@ -4096,6 +4224,13 @@ static bool gr_fast() {
 int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
+#ifdef STRATA_Q4_OPT
+bool fused_gr_gate_fast_built() { return true; }
+bool fused_gr_gate_fast_active() { return hc_q8_tc_mode() == 1 && hc_gate_fast(); }
+#else
+bool fused_gr_gate_fast_built() { return false; }
+bool fused_gr_gate_fast_active() { return false; }
+#endif
 
 // STRATA_GR_V3: the stream-split hyper-connection read (gr_down_v3_kernel / gr_up_v3_kernel).  Another summation order than the default
 // read (~1e-7; a greedy tie can flip, so the answers are not byte-identical to 0.2.6's).  0.2.7: ON by default on a compute capability 12.0

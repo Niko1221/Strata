@@ -1021,6 +1021,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_tests_properties(fused_gr_q8_tc_${_tc}_bf16tc_${_bf} PROPERTIES
         ENVIRONMENT "STRATA_HC_Q8_TC=${_tc};STRATA_HC_Q8_BF16TC=${_bf}" TIMEOUT 300)
     endforeach()
+    # the Q8 read bit for bit as 0.1.74 wrote it (sm_89 + CUDA 13.0 + libstdc++ + q4_lite only; elsewhere the test is skipped, 77, not passed), with the faster gate
+    # kernels (STRATA_HC_GATE_FAST=1, q4_lite CUDA build) and without them (=0)
+    foreach(_gf 0 1)
+      add_test(NAME fused_gr_q8_golden_gate_fast_${_gf} COMMAND fused_gr_bench 1 1 8)
+      set_tests_properties(fused_gr_q8_golden_gate_fast_${_gf} PROPERTIES
+        ENVIRONMENT "STRATA_BENCH_GOLDEN=1;STRATA_BENCH_EXPECT_FAST=${_gf};STRATA_HC_Q8_TC=1;STRATA_HC_Q8_BF16TC=0;STRATA_HC_GATE_FAST=${_gf}" SKIP_RETURN_CODE 77 TIMEOUT 300)
+    endforeach()
   endif()
   add_executable(router_chain_bench src/kernels/router_chain_bench.cpp)
   target_include_directories(router_chain_bench PRIVATE ${_strata_gpu_include_directories})

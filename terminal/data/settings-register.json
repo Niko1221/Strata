@@ -3009,6 +3009,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BENCH_EXPECT_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 126,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": null,
+   "since": null,
+   "last_commit": "",
+   "last_date": null,
+   "status": "research",
+   "owner": "core",
+   "note": "fused_gr_bench / ctest only: 1 = fail unless the faster Q8 gate pair is taken (skip, 77, in a build without it), 0 = fail if it is taken",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BENCH_GAP_US",
    "backends": [
     "cuda-hip"
@@ -3044,6 +3077,39 @@
    "status": "research",
    "owner": "",
    "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BENCH_GOLDEN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 119,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "core",
+   "note": "fused_gr_bench / ctest only: require the recorded Q8 read hashes (skip, 77, where they do not apply: not cc 8.9, not CUDA 13.0, not libstdc++, not q4_lite)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3126,6 +3192,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BENCH_MIXAPPLY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 83,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 231,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "core",
+   "note": "fused_gr_bench only: a different `apply` per token",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BENCH_NO512",
    "backends": [
     "cuda-hip"
@@ -3188,6 +3293,45 @@
    "status": "research",
    "owner": "sycl/kernels",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BENCH_QINJ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 83,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/fused_gr_bench.cpp",
+     "line": 230,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "research",
+   "owner": "core",
+   "note": "fused_gr_bench only: the Q8 read with Q8_0 inject rows, as the engine has them",
    "retire_after": "",
    "retired_in": ""
   },
@@ -12643,7 +12787,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3964,
+     "line": 4072,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -12664,7 +12808,7 @@
    "last_date": "2026-12-04",
    "status": "rollback",
    "owner": "kernels/cuda",
-   "note": "Hyper-connection down kernel (gr_down_q8_fast_kernel), rows per warp. 1 gives four times the blocks of 4 at T=1 on a 170-SM card; per-row arithmetic is the same, so logits and greedy ids are bit-identical (UD-Q4_K_XL and UD-Q6_K_XL, 4 dumps each). RTX 5090 decode: Q4_K_XL 281 to 289, Q6_K_XL 256 to 262, Q8_K_XL 207 to 231 tok/s. STRATA_GR_DOWN_RPW=4 restores the old launch shape.",
+   "note": "Hyper-connection down kernel (gr_down_q8_fast_kernel), rows per warp. 1 gives four times the blocks of 4 at T=1 on a 170-SM card; per-row arithmetic is the same, so logits and greedy ids are bit-identical (UD-Q4_K_XL and UD-Q6_K_XL, 4 dumps each). RTX 5090 decode: Q4_K_XL 281 to 289, Q6_K_XL 256 to 262, Q8_K_XL 207 to 231 tok/s. STRATA_GR_DOWN_RPW=4 restores the old launch shape. The faster gate pair (STRATA_HC_GATE_FAST, Qwen4 on cc 8.9) honours it too, but defaults to 4 at T=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -14025,6 +14169,39 @@
    "status": "default",
    "owner": "sycl/kernels",
    "note": "[auto] on unless set to 0 (sycl/src/kernels/cuda/fused_gr.dp.cpp:2451)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_GATE_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4018,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "core",
+   "note": "[reviewed] Qwen4 (q4_lite CUDA build, STRATA_Q4_OPT): the Q8 hyper-connection gate's faster kernel pair (down kernel with one shared-memory read of x for 4 rows and an L2 prefetch of the up weights; up kernel with cp.async weights). On by default on compute capability 8.9 (measured on an RTX 4090 only: gate kernels -92 us of ~9.1 ms a window with MTP); 0 turns it off; 1 turns it on for the other cc 8.x cards (never cc 9+ / 12). STRATA_Q4_OPT=0 wins over 1. Output is bit for bit the plain pair's on sm_86 / sm_89 with CUDA 13.0 (the sum-of-squares fma pairing is pinned to that build's); on another toolkit or architecture it can differ in the last bit of rs. It honours STRATA_GR_DOWN_RPW; unset, it runs 4 rows per warp at T=1 too (the plain pair runs 1).",
    "retire_after": "",
    "retired_in": ""
   },

@@ -4,6 +4,7 @@
 //     build/fused_gr_bench [iters] [T min] [T max] [cold sets]
 // With "cold sets" > 1 it also times the read with the weights rotating over that many copies (a layer's weights are
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
@@ -54,6 +55,52 @@ static std::vector<uint8_t> q8_0_of_bf16(const std::vector<uint16_t>& w, size_t 
     return out;
 }
 
+
+// The Q8 read's outputs (lo, mixed, R, inject, rs, q8_1 image) hashed, T 1..8 x apply 0/1, as 0.1.74 wrote them at the q4_lite geometry (2048 / 4 / 256)
+// with this file's seed, before the gate kernels' speed work (gr_down_q8_fast SOUT + L2 prefetch of the up weights, gr_up_q8_tc cp.async).  The
+// Q8 read is the default on sm_80+ (STRATA_HC_Q8_TC unset / 1, STRATA_HC_Q8_BF16TC unset / 0); another geometry or mode has other hashes.
+static const unsigned long long kGoldenQ8Hash[16] = {
+    0x62f0aa3b37b80acaull,
+    0x22e4e5236fb6bb8bull,
+    0x68dbfe91cae12d0cull,
+    0x1fb0fb90df1d9df0ull,
+    0x83ddc843a405517eull,
+    0xa52274360185cf8dull,
+    0xaecedf7c7eed40d8ull,
+    0xb68945ce9174012aull,
+    0x387e42b313f20443ull,
+    0xfd0ed6e2f079275bull,
+    0xa159987cb8992867ull,
+    0x7d1e412dc1491d3dull,
+    0xc242d23abc76ae0bull,
+    0x7d683bbd2741a9e0ull,
+    0xd16ef5d3e2f11000ull,
+    0x5c526d77f0140577ull};
+// nullptr when the recorded hashes apply to this run, else why they do not
+static const char* golden_skip_reason(int n, int hc, int lr) {
+    const char* tc = std::getenv("STRATA_HC_Q8_TC");
+    const char* bf = std::getenv("STRATA_HC_Q8_BF16TC");
+    if (std::getenv("STRATA_BENCH_QINJ") != nullptr || std::getenv("STRATA_BENCH_MIXAPPLY") != nullptr) return "STRATA_BENCH_QINJ / MIXAPPLY: other inputs";
+    {   // the hashes are of the sm_89 SASS: the compiler's fused multiply-add pairing, and so the last bit of a sum of squares, is its choice
+        int dev = 0, ma = 0, mi = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess || cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess || ma != 8 || mi != 9)
+            return "the card is not compute capability 8.9";
+    }
+    // The hashes also depend on the CUDA toolkit (the compiler's fma pairing: CUDA 13.0 here) and on the host library: the inputs come from
+    // std::normal_distribution, whose values differ between libstdc++, libc++ and MSVC.
+#if !defined(CUDART_VERSION) || CUDART_VERSION != 13000
+    return "the CUDA toolkit is not 13.0 (the recorded hashes are of its SASS)";
+#elif !defined(__GLIBCXX__)
+    return "the host C++ library is not libstdc++ (std::normal_distribution differs)";
+#endif
+    if (!(n == 2048 && hc == 4 && lr == 256)) return "the build's geometry is not q4_lite (2048 / 4 / 256)";
+    if (!(tc == nullptr || std::strcmp(tc, "1") == 0 || tc[0] == '\0') || !(bf == nullptr || std::strcmp(bf, "0") == 0 || bf[0] == '\0'))
+        return "STRATA_HC_Q8_TC / BF16TC select another read";
+    return nullptr;
+}
+static bool golden_applies(int n, int hc, int lr) { return golden_skip_reason(n, hc, lr) == nullptr; }
+
 int main(int argc, char** argv) {
     // the bench's contract is the default kernels' bitwise hashes; the split read (a default on a 12.0 card since 0.2.7) is another summation order
 #if defined(_WIN32)
@@ -65,7 +112,32 @@ int main(int argc, char** argv) {
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
-    const int N = 2560, HC = 4, D = N * HC, LR = 320, TM = K::kFusedGrMaxT;
+    const int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc, D = N * HC,
+              LR = strata::core::kCompiledGeometry.hc_lr, TM = K::kFusedGrMaxT;   // the build's geometry (Flash-Next 2560/320, q4_lite 2048/256)
+    {   // STRATA_BENCH_GOLDEN=1 (ctest fused_gr_q8_golden): the recorded hashes are the point of the run, so where they do not apply it is a skip (77), not a pass
+        const char* why = golden_skip_reason(N, HC, LR);
+        if (std::getenv("STRATA_BENCH_GOLDEN") != nullptr && (why != nullptr || t_lo > 1 || t_hi < 8)) {
+            std::printf("fused_gr_bench: SKIPPED, %s\n", why != nullptr ? why : "T 1..8 is needed");
+            return 77;
+        }
+        if (why != nullptr) std::printf("fused_gr_bench: the recorded Q8 hashes are not checked: %s\n", why);
+    }
+    {   // STRATA_BENCH_EXPECT_FAST=1 / 0: the run must (not) take the faster Q8 gate pair, else the test would pass on the old kernels
+        const char* ex = std::getenv("STRATA_BENCH_EXPECT_FAST");
+        if (ex != nullptr && ex[0] != '\0') {
+            const bool want = std::atoi(ex) != 0, on = K::fused_gr_gate_fast_active();
+            if (want && !K::fused_gr_gate_fast_built()) {
+                std::printf("fused_gr_bench: SKIPPED, this build has no faster gate pair (it is in the q4_lite CUDA build)\n");
+                return 77;
+            }
+            if (want != on) {
+                std::printf("fused_gr_bench: FAILED, the faster gate pair was %s, the test expects it %s (STRATA_Q4_OPT / STRATA_HC_GATE_FAST / the card)\n",
+                            on ? "taken" : "not taken", want ? "taken" : "not taken");
+                return 1;
+            }
+            std::printf("fused_gr_bench: the faster gate pair is %s, as expected\n", on ? "taken" : "not taken");
+        }
+    }
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };
@@ -154,7 +226,10 @@ int main(int argc, char** argv) {
             }
     {   // the Q8_0 read against the bf16 read: relative RMS error of lo / mixed / R / inject, and the q8_1 image against mixed
         const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D), qu = q8_0_of_bf16(wu, LR);
-        uint8_t *dqd, *dqu, *dqm; unsigned* dcnt;
+        uint8_t *dqd, *dqu, *dqm, *dqi; unsigned* dcnt;
+        const bool qinj = std::getenv("STRATA_BENCH_QINJ") != nullptr;   // the engine's inject rows are Q8_0 too (wi->hc_q8)
+        const bool mixapply = std::getenv("STRATA_BENCH_MIXAPPLY") != nullptr;   // a different `apply` per token
+        { const std::vector<uint8_t> qi = q8_0_of_bf16(wi, D); cudaMalloc((void**) &dqi, qi.size()); cudaMemcpy(dqi, qi.data(), qi.size(), cudaMemcpyHostToDevice); }
         cudaMalloc((void**) &dqd, qd.size()); cudaMemcpy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice);
         cudaMalloc((void**) &dqu, qu.size()); cudaMemcpy(dqu, qu.data(), qu.size(), cudaMemcpyHostToDevice);
         cudaMalloc((void**) &dqm, (size_t) TM * (N / 32) * 36); cudaMalloc((void**) &dcnt, (N / 32) * 4);
@@ -173,6 +248,7 @@ int main(int argc, char** argv) {
             for (int q = 0; q < 2; ++q) {
                 for (int t = 0; t < T; ++t) {
                     a[t].q8_down = q ? dqd : nullptr; a[t].q8_up = q ? dqu : nullptr;
+                    a[t].q8_inject = (q && qinj) ? dqi : nullptr; if (mixapply) a[t].apply = apply && (t & 1) == 0;
                     a[t].q8_mixed = (uint8_t*) dqm + (size_t) t * (N / 32) * 36; a[t].q8_cnt = dcnt;
                 }
                 cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
@@ -188,12 +264,13 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-                o[q].resize((size_t) T * (LR + N + D + HC));
+                o[q].resize((size_t) T * (LR + N + D + HC + HC));
                 float* p = o[q].data();
                 cudaMemcpy(p, dlo, (size_t) T * LR * 4, cudaMemcpyDeviceToHost); p += (size_t) T * LR;
                 cudaMemcpy(p, dmix, (size_t) T * N * 4, cudaMemcpyDeviceToHost); p += (size_t) T * N;
                 cudaMemcpy(p, dR, (size_t) T * D * 4, cudaMemcpyDeviceToHost); p += (size_t) T * D;
-                cudaMemcpy(p, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost);
+                cudaMemcpy(p, dio, (size_t) T * HC * 4, cudaMemcpyDeviceToHost); p += (size_t) T * HC;
+                cudaMemcpy(p, drs, (size_t) T * HC * 4, cudaMemcpyDeviceToHost);   // rs: one ulp of the sum of squares shows here
                 if (q) { img.resize((size_t) T * (N / 32) * 36); cudaMemcpy(img.data(), dqm, img.size(), cudaMemcpyDeviceToHost); }
             }
             unsigned long long hq = 1469598103934665603ull;   // FNV-1a of the Q8 read's outputs and q8_1 image
@@ -203,7 +280,7 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < (size_t) T * LR; ++i) { num += std::pow(o[1][i] - o[0][i], 2); den += std::pow(o[0][i], 2); }
             for (size_t i = (size_t) T * LR; i < (size_t) T * (LR + N); ++i) { nm += std::pow(o[1][i] - o[0][i], 2); dm += std::pow(o[0][i], 2); }
             double rn = 0;   // R (apply) and inject must be identical or close
-            for (size_t i = (size_t) T * (LR + N); i < o[0].size(); ++i) rn = std::fmax(rn, std::fabs(o[1][i] - o[0][i]));
+            for (size_t i = (size_t) T * (LR + N); i < (size_t) T * (LR + N + D + HC); ++i) rn = std::fmax(rn, std::fabs(o[1][i] - o[0][i]));
             // q8_1 image: 36 bytes = half2 (d, sum) + 32 int8; dequantized against mixed
             double qn = 0, qd2 = 0;
             for (int t = 0; t < T; ++t) for (int g = 0; g < N / 32; ++g) {
@@ -218,9 +295,56 @@ int main(int argc, char** argv) {
             }
             std::printf("Q8 vs bf16 T %d apply %d | rel rms lo %.4f mixed %.4f | max |dR,dinject| %.3g | q8_1 image vs mixed rel rms %.4f | hash %016llx\n", T, apply,
                         std::sqrt(num / den), std::sqrt(nm / dm), rn, std::sqrt(qn / qd2), hq);
+            if (golden_applies(N, HC, LR) && T >= 1 && T <= 8 && hq != kGoldenQ8Hash[(T - 1) * 2 + apply]) {   // not bit for bit the old read
+                std::printf("Q8 read T %d apply %d: hash %016llx, not the recorded %016llx\n", T, apply, hq, kGoldenQ8Hash[(T - 1) * 2 + apply]);
+                ++failures;
+            }
             if (!(std::sqrt(num / den) < 0.01) || !(std::sqrt(nm / dm) < 0.01)) {   // 8-bit rounding is ~0.002; a wrong read is order 1
                 std::printf("Q8 vs bf16 T %d apply %d: error too large\n", T, apply);
                 ++failures;
+            }
+        }
+        {   // The sum of squares in the down kernel's staging is fused multiply-adds the compiler pairs (x*x + y*y -> fma(y, y, x*x) or
+            // fma(x, x, y*y)); the two differ by an ulp for some (x, y), and rs follows.  R is zero but one (x, y) a stream, picked so that the two
+            // pairings differ, T 1: only a read that pairs them as 0.1.74's did (T 1: x first) keeps this hash.  The random data above hides it
+            // (a one-ulp change of one thread's partial is absorbed by a sum of 1024 squares); in the engine it flipped greedy token 35.
+            static const int kProbeT[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+            static const unsigned long long kProbeGolden[8] = {0x6e7dca1a975292caull, 0x3885d8d3f8ff1d87ull, 0x5c0f47d4f938b873ull, 0xdb90bf06e8167bfbull, 0x3d60c7b8a21b9927ull, 0xb400542719a0097full, 0xea944135cbfd741bull, 0x043f93c326857cb3ull};   // from the 0.1.74 kernels (T 1, 2, 6) and the plain pair at T 3-5, 7, 8 (SASS pairing equal to main's, checked)
+            for (int pi = 0; pi < 8; ++pi) {
+                const int PT = kProbeT[pi];
+                if (PT < t_lo || PT > t_hi) continue;
+                std::mt19937 prng(11);
+                unsigned long long hs = 1469598103934665603ull;
+                for (int round = 0; round < 16; ++round) {
+                    std::vector<float> R1((size_t) PT * D, 0.0f);
+                    for (int c = 0; c < HC; ++c) {
+                        float x, y;
+                        do {
+                            x = 0.5f + (float) (prng() & 0xffff) / 65536.0f * 1.5f; y = 0.5f + (float) (prng() & 0xffff) / 65536.0f * 1.5f;
+                        } while (std::fma(y, y, x * x) == std::fma(x, x, y * y));
+                        for (int t = 0; t < PT; ++t) { R1[(size_t) t * D + (size_t) c * N] = x; R1[(size_t) t * D + (size_t) c * N + 1] = y; }
+                    }
+                    cudaMemcpy(dR, R1.data(), R1.size() * 4, cudaMemcpyHostToDevice);
+                    K::FusedGrArgs a[TM];
+                    for (int t = 0; t < PT; ++t) {
+                        a[t].R = dR + (size_t) t * D; a[t].R_out = dR + (size_t) t * D; a[t].apply = 0;
+                        a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
+                        a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = dwi;
+                        a[t].q8_down = dqd; a[t].q8_up = dqu;
+                        a[t].lo = dlo + (size_t) t * LR; a[t].rs = drs + (size_t) t * HC; a[t].inject_out = dio + (size_t) t * HC; a[t].mixed = dmix + (size_t) t * N;
+                    }
+                    cudaMemset(drs, 0xff, (size_t) TM * HC * 4);
+                    K::fused_gr_read_multi(a, PT, dxn, s);
+                    cudaStreamSynchronize(s);
+                    std::vector<float> rsv((size_t) PT * HC);
+                    cudaMemcpy(rsv.data(), drs, rsv.size() * 4, cudaMemcpyDeviceToHost);
+                    for (size_t b = 0; b < rsv.size() * 4; ++b) hs = (hs ^ ((const unsigned char*) rsv.data())[b]) * 1099511628211ull;
+                }
+                std::printf("Q8 sum-of-squares pairing probe T %d | hash %016llx\n", PT, hs);
+                if (golden_applies(N, HC, LR) && hs != kProbeGolden[pi]) {
+                    std::printf("Q8 sum-of-squares pairing probe T %d: hash %016llx, not the recorded %016llx\n", PT, hs, kProbeGolden[pi]);
+                    ++failures;
+                }
             }
         }
     }
