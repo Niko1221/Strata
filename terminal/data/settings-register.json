@@ -57996,6 +57996,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_NO_BF16_ROUTER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_model.cu",
+     "line": 113,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: rollback switch that widens BF16 MoE router gates (mlp.gate.weight, shared_expert_gate.weight) and GDN in_proj_a/b weights to FP32 at load time instead of keeping them native BF16 on the card (default off: native BF16 saves 47.7 MiB trunk VRAM and halves router/a/b memory bandwidth with bit-identical results).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_NO_CHUNK",
    "backends": [
     "cuda-hip"
