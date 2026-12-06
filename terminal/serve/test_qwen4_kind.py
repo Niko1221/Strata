@@ -442,6 +442,30 @@ class StrataServe(unittest.TestCase):
             with mock.patch.dict(F.LOOP_READY, {("strata", "cuda"): False}):
                 self.assertFalse(K.loop_direct_default(cfg))
 
+    @mock.patch.dict(F.LOOP_READY, ALL_READY)
+    def test_loop_uses_the_known_strata_file_when_model_name_is_a_custom_alias(self):
+        with tempfile.TemporaryDirectory() as d:
+            loop = Path(d) / F.LOOP_FILE
+            loop.write_bytes(b"x")
+            ultra = {**self.CFG, "model_name": "qwen4-35b-a3b-ultra",
+                     "args": ["--model", "C:/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "C:/m/P.gguf", "--max-ctx", "32768"],
+                     F.LOOP_CONFIG_KEY: str(loop)}
+            canonical = server.engine_args(ultra, None, announce=False)
+            alias = {**ultra, "model_name": "qwen4-35b-a3b-ultra-loop"}
+            aliased = server.engine_args(alias, None, announce=False)
+
+            self.assertEqual(aliased, canonical)
+            self.assertEqual(aliased[aliased.index("--loop-adapter") + 1], str(loop))
+            self.assertEqual(aliased[aliased.index("--loop-passes") + 1], "2")
+            self.assertTrue(K.loop_direct_default(alias))
+
+            off = {**alias, "args": [*alias["args"], "--loop-adapter", str(loop), "--loop-passes", "2"]}
+            off.pop(F.LOOP_CONFIG_KEY)
+            off_args = server.engine_args(off, None, announce=False)
+            self.assertNotIn("--loop-adapter", off_args)
+            self.assertNotIn("--loop-passes", off_args)
+            self.assertFalse(K.loop_direct_default(off))
+
     def test_the_users_own_options_are_kept_when_the_engine_takes_them(self):
         cfg = {**self.CFG, "user_args": ["--chunk", "512"]}
         args = K.strata_engine_args(cfg, None, announce=False)
