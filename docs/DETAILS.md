@@ -928,7 +928,7 @@ total host RAM.
 
 ### NVMe conversation cache on Linux
 
-With OpenSSL available at build time, `--conversation-spill-persist` uses a namespace keyed by a SHA-256 deployment manifest. The engine hashes complete inputs and reuses those hashes on restart while the device, inode, size, modification time, and change time agree. The Terminal supplies its resolved tokenizer and chat template. Set `STRATA_SESSION_SCOPE` to a stable tenant name for deployments that run a separate engine per tenant.
+With OpenSSL available at build time, `--conversation-spill-persist` uses a namespace keyed by a SHA-256 deployment manifest. The engine hashes complete inputs and reuses those hashes on restart while the device, inode, size, modification time, and change time agree. The Terminal supplies its resolved tokenizer and chat template. Set `STRATA_SESSION_SCOPE` to a stable tenant name for deployments that run a separate engine per tenant. Each manifest has its own disk quota and keeps its files when another deployment or scope starts. Upgrades from the previous fingerprint-based cache start a fresh namespace and keep the old cache available for rollback.
 
 The durable index records the live state and saved checkpoint boundaries. The engine compares complete token IDs and image keys before reusing a hit. Large shared prefixes can have their own V1 snapshot within a quota of one eighth of the SSD tier, capped at 8 GiB. The quiet writer and shutdown drain keep completed work across process restarts. A temporary read failure keeps the committed entry. A bad checksum or identity removes the entry from the cache.
 
