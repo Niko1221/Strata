@@ -135,7 +135,7 @@ export function NativeSettings({ model }: {
     const isHy4 = family === HY4_FAMILY || /^hy4-flash/i.test(model);
     const isInkling = family === INKLING_FAMILY || /^inkling-2-mini/i.test(model);
     const isLing = family === LING_FAMILY || /^ling-3\.2-air/i.test(model);
-    const isQwen4 = family === QWEN4_FAMILY || /^qwen4-35b-a3b/i.test(model);
+    const isQwen4 = family === QWEN4_FAMILY || /^qwen4/i.test(family ?? '') || /^qwen4-35b/i.test(model);        // this fork's catalog ids the family by its arch (`qwen4exp_q4_lite`), and the size ids drop the "-a3b"
     const ownQuant4 = isQwen4 && !(native?.catalog?.families ?? []).some(f => f.sizes.some(s => s.id === model && s.custom));        // Loop (2 steps) is for Strata's own Qwen4 quantization only
     const q4Size = (native?.catalog?.families ?? []).flatMap(f => f.sizes).find(s => s.id === model);
     const q4MtpReady = !isQwen4 || qwen4MtpReady(q4Size?.model, undefined, q4Size?.qwen4?.backend);        // a .strata build: the engine takes no MTP yet (qwen4_family.STRATA_BUILD_FLAG_READY)

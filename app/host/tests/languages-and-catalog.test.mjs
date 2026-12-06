@@ -60,7 +60,7 @@ test('this fork Qwen4 catalog family (engine arch id) keeps its own display grou
  const groups=nativeCatalogModels([family('qwen','Qwen3.8-Flash-Next',true,[size('q2_0','Q2_0')]),q4]);
  assert.deepEqual(groups.map(item=>item.family),['qwen3.8','qwen3.6','qwen4-35b-a3b']);
  assert.equal(groups[2].title,'Qwen4-35B-A3B (Uncensored)');
- assert.deepEqual(groups[2].sizes.map(item=>[item.sourceFamily,item.id]),[['qwen4-35b-a3b','qwen4-35b-q8_0'],['qwen4-35b-a3b','qwen4-35b-q4_k_m']]);
+ assert.deepEqual(groups[2].sizes.map(item=>[item.sourceFamily,item.id]),[['qwen4exp_q4_lite','qwen4-35b-q8_0'],['qwen4exp_q4_lite','qwen4-35b-q4_k_m']]);        // sourceFamily stays the catalog's own id: the server validates it
  assert.equal(groups[1].sizes.length,0);        // never folded into Qwen3.6-35B-A3B
 });
 
