@@ -19,9 +19,13 @@
 //      rounding from reduction order, and graph replay must preserve the precision chosen at capture.
 //   6. `gr_write`'s `2*sigmoid`, which centres the gate on 1 so a ZERO injection is a plain residual add.
 //      Asserted as a property, not as a value, because that is what the source comment claims.
+#include "strata/core/geometry.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+#include "strata/kernels/pdl.hpp"
+#endif
 
 #include <cuda_runtime.h>
 
@@ -275,10 +279,13 @@ int scalar_activation_contract() {
     return bad;
 }
 
+bool g_gr_bench = false;
+
 int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const uint16_t* d_up,
                            const uint16_t* d_inject, float eps) {
     using namespace strata::kernels;
-    constexpr int N = 2560, HC = 4, LR = 320, D = N * HC, T = kFusedGrMaxT;
+    constexpr int N = (int) strata::core::kCompiledGeometry.n_embd, HC = (int) strata::core::kCompiledGeometry.hc,
+                  LR = (int) strata::core::kCompiledGeometry.hc_lr, D = N * HC, T = kFusedGrMaxT;
     std::mt19937 rng(0x6f8a);
     std::normal_distribution<float> normal(0.0f, 0.3f);
     std::vector<float> r((size_t) T * D), bo((size_t) T * N), inj((size_t) T * HC);
@@ -520,9 +527,148 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
             }
         }
         set_ts(prev_ts ? saved_ts.c_str() : nullptr);
-        cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
         std::printf("  fused GR Q8_0 multi (STRATA_HC_Q8 + q8_inject + STRATA_TSUM), T 1..8: %s\n", q8_bad ? "FAIL" : "pass");
         bad += q8_bad;
+
+        // PDL + CUDA Graph replay + DSM cluster Q8_1 + 0-ULP bitwise parity vs STRATA_HC_Q8_FAST=0 (T=1..8) + --bench
+        {
+            int q8g_bad = 0;
+            const char* prev_fast = std::getenv("STRATA_HC_Q8_FAST");
+            const std::string saved_fast = prev_fast ? prev_fast : "";
+            auto set_fast = [](const char* val) {
+#if defined(_WIN32)
+                _putenv_s("STRATA_HC_Q8_FAST", val ? val : "");
+#else
+                if (val) setenv("STRATA_HC_Q8_FAST", val, 1);
+                else unsetenv("STRATA_HC_Q8_FAST");
+#endif
+            };
+            // Verify STRATA_HC_Q8_FAST=1 and =2 match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
+            for (int tt = 1; tt <= T; ++tt) {
+                for (int qinj = 0; qinj < 2; ++qinj) {
+                    Snapshot s_ref;
+                    std::vector<uint8_t> q_ref((size_t) tt * (N / 32) * 36);
+                    for (int fm : {0, 1, 2}) {
+                        char fbuf[4];
+                        std::snprintf(fbuf, sizeof(fbuf), "%d", fm);
+                        set_fast(fbuf);
+                        std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                        for (int t = 0; t < tt; ++t) {
+                            qa[t].q8_down = d_qd;
+                            qa[t].q8_up = d_qu;
+                            qa[t].w_inject = qinj ? nullptr : d_inject;
+                            qa[t].q8_inject = qinj ? d_qi : nullptr;
+                            qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                            qa[t].q8_cnt = d_cnt;
+                        }
+                        check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "fR");
+                        check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "fq");
+                        const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                        check(cudaStreamSynchronize(stream), "fsync");
+                        Snapshot sc = snapshot();
+                        std::vector<uint8_t> qc((size_t) tt * (N / 32) * 36);
+                        check(cudaMemcpy(qc.data(), d_q, qc.size(), cudaMemcpyDeviceToHost), "fqrd");
+                        if (!wrote) { ++q8g_bad; break; }
+                        if (fm == 0) {
+                            s_ref = std::move(sc);
+                            q_ref = std::move(qc);
+                        } else {
+                            auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b, size_t n) {
+                                float md = 0.0f;
+                                for (size_t i = 0; i < n; ++i) md = std::max(md, std::fabs(a[i] - b[i]));
+                                return md;
+                            };
+                            const bool bit_ok =
+                                std::memcmp(sc.r_out.data(), s_ref.r_out.data(), (size_t) tt * D * 4) == 0 &&
+                                std::memcmp(sc.rs.data(), s_ref.rs.data(), (size_t) tt * HC * 4) == 0 &&
+                                std::memcmp(sc.inject.data(), s_ref.inject.data(), (size_t) tt * HC * 4) == 0 &&
+                                std::memcmp(sc.mixed.data(), s_ref.mixed.data(), (size_t) tt * N * 4) == 0 &&
+                                std::memcmp(qc.data(), q_ref.data(), qc.size()) == 0;
+                            if (!bit_ok) {
+                                std::printf("    *** FAST=%d vs FAST=0 T=%d qinj=%d DIFFER: r_out=%.3e rs=%.3e inj=%.3e mix=%.3e q8=%d ***\n",
+                                            fm, tt, qinj,
+                                            max_diff(sc.r_out, s_ref.r_out, (size_t) tt * D),
+                                            max_diff(sc.rs, s_ref.rs, (size_t) tt * HC),
+                                            max_diff(sc.inject, s_ref.inject, (size_t) tt * HC),
+                                            max_diff(sc.mixed, s_ref.mixed, (size_t) tt * N),
+                                            std::memcmp(qc.data(), q_ref.data(), qc.size()) != 0);
+                                ++q8g_bad;
+                            }
+                        }
+                    }
+                }
+            }
+            set_fast(prev_fast ? saved_fast.c_str() : nullptr);
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+            const bool prev_pdl = strata::kernels::pdl_scope();
+            strata::kernels::pdl_scope() = true;
+#endif
+            for (int tt = 1; tt <= T && !q8g_bad; ++tt) {
+                std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
+                for (int t = 0; t < tt; ++t) {
+                    qa[t].q8_down = d_qd;
+                    qa[t].q8_up = d_qu;
+                    qa[t].w_inject = d_inject;
+                    qa[t].q8_inject = nullptr;
+                    qa[t].q8_mixed = d_q + (size_t) t * (N / 32) * 36;
+                    qa[t].q8_cnt = d_cnt;
+                }
+                cudaGraph_t qg = nullptr;
+                cudaGraphExec_t qx = nullptr;
+                check(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "q8g begin");
+                const bool wrote = fused_gr_read_multi(qa.data(), tt, d_xn, stream);
+                check(cudaStreamEndCapture(stream, &qg), "q8g end");
+                check(cudaGraphInstantiate(&qx, qg, nullptr, nullptr, 0), "q8g inst");
+
+                Snapshot srep[2];
+                std::vector<uint8_t> qrep[2];
+                for (int rep = 0; rep < 2; ++rep) {
+                    check(cudaMemcpyAsync(d_r, r.data(), r.size() * sizeof(float), cudaMemcpyHostToDevice, stream), "q8g R");
+                    check(cudaMemsetAsync(d_q, 0x5a, qbytes, stream), "q8g poison");
+                    check(cudaGraphLaunch(qx, stream), "q8g replay");
+                    strata::kernels::native_quantize_q8_1(d_mixed, d_ref, N, tt, stream);
+                    check(cudaStreamSynchronize(stream), "q8g sync");
+                    srep[rep] = snapshot();
+                    qrep[rep].resize((size_t) tt * (N / 32) * 36);
+                    check(cudaMemcpy(qrep[rep].data(), d_q, qrep[rep].size(), cudaMemcpyDeviceToHost), "q8g qread");
+                    check(cudaMemcpy(hr.data(), d_ref, qrep[rep].size(), cudaMemcpyDeviceToHost), "q8g qref");
+                    if (!wrote || std::memcmp(qrep[rep].data(), hr.data(), qrep[rep].size()) != 0) ++q8g_bad;
+                }
+                if (std::memcmp(srep[0].r_out.data(), srep[1].r_out.data(), (size_t) tt * D * 4) != 0 ||
+                    std::memcmp(srep[0].rs.data(), srep[1].rs.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(srep[0].inject.data(), srep[1].inject.data(), (size_t) tt * HC * 4) != 0 ||
+                    std::memcmp(srep[0].mixed.data(), srep[1].mixed.data(), (size_t) tt * N * 4) != 0 ||
+                    std::memcmp(qrep[0].data(), qrep[1].data(), qrep[0].size()) != 0) {
+                    ++q8g_bad;
+                }
+                if (g_gr_bench && (tt == 1 || tt == 2 || tt == 4 || tt == 8)) {
+                    for (int i = 0; i < 40; ++i) check(cudaGraphLaunch(qx, stream), "q8b warm");
+                    check(cudaStreamSynchronize(stream), "q8b wsync");
+                    cudaEvent_t ea, eb;
+                    check(cudaEventCreate(&ea), "q8b ea");
+                    check(cudaEventCreate(&eb), "q8b eb");
+                    check(cudaEventRecord(ea, stream), "q8b ra");
+                    for (int i = 0; i < 200; ++i) check(cudaGraphLaunch(qx, stream), "q8b run");
+                    check(cudaEventRecord(eb, stream), "q8b rb");
+                    check(cudaEventSynchronize(eb), "q8b sb");
+                    float ms = 0.0f;
+                    check(cudaEventElapsedTime(&ms, ea, eb), "q8b el");
+                    check(cudaEventDestroy(ea), "q8b da");
+                    check(cudaEventDestroy(eb), "q8b db");
+                    const double us = (double) ms * 1000.0 / 200.0;
+                    std::printf("  [bench] fused_gr Q8_0+qfuse+PDL graph T=%d: %.2f us/call (80L = %.3f ms)\n",
+                                tt, us, us * 80.0 / 1000.0);
+                }
+                check(cudaGraphExecDestroy(qx), "q8g xdest");
+                check(cudaGraphDestroy(qg), "q8g gdest");
+            }
+#if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
+            strata::kernels::pdl_scope() = prev_pdl;
+#endif
+            std::printf("  fused GR Q8_0 multi PDL+graph replay+DSM q8_1, T 1..8: %s\n", q8g_bad ? "FAIL" : "pass");
+            bad += q8g_bad;
+        }
+        cudaFree(d_qd); cudaFree(d_qu); cudaFree(d_qi);
 #if (defined(STRATA_USE_HIP) || defined(__HIP_PLATFORM_AMD__)) && !defined(STRATA_HIP_GFX906)
         // Counter-free q8_mixed path (q8_cnt == nullptr, used by MTP when STRATA_QFUSE_HC_LOCAL=1 on wave32 HIP where
         // STRATA_GR_FAST_BUILD == 0): must return true and write identical q8_1 bytes across T=1..8 and graph replays,
@@ -752,7 +898,8 @@ int main(int argc, char** argv) {
     bool selftest = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
-        else { std::fprintf(stderr, "usage: gr_parity [--selftest]\n"); return 2; }
+        else if (std::string(argv[i]) == "--bench") g_gr_bench = true;
+        else { std::fprintf(stderr, "usage: gr_parity [--selftest] [--bench]\n"); return 2; }
     }
 
     const long long n_embd = 256, hc = 4, hc_lr = 32;
@@ -1020,7 +1167,8 @@ int main(int argc, char** argv) {
     // ---- THE REAL DIMENSIONS. Exercise all activation/projection variants at n_embd=2560, hc=4, hc_lr=320.
     // Workspace sizing and every full weight row must agree with the model geometry.
     {
-        const long long rn = 2560, rhc = 4, rlr = 320, rdim = rhc * rn;
+        const long long rn = strata::core::kCompiledGeometry.n_embd, rhc = strata::core::kCompiledGeometry.hc,
+                        rlr = strata::core::kCompiledGeometry.hc_lr, rdim = rhc * rn;
         std::mt19937 rrng(99);
         std::normal_distribution<float> rg(0.0f, 1.0f);
         auto rbf16 = [&](size_t n, float sigma) {
