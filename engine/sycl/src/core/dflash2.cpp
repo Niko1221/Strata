@@ -57,6 +57,7 @@ Dflash2Drafter::~Dflash2Drafter() try {
     for (auto& e : exec_)
         if (e) delete e;
     auto fr = [&](void* p) { if (p) sycl::free(p, *cs_); };
+    fr(block_in_); block_in_ = nullptr;
     fr(blob_); fr(slab_);   // every work buffer, the rings and the rebuild scratch live in the slab
     if (dhead_) kernels::native_q6_k_unpack(dhead_);   // a planar draft head (#5286) is in the planar registry under its address
     fr(logits_); fr(dvocab_); fr(dhead_);
@@ -785,6 +786,27 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     ms_draft += ms_since(t0);
     ++rounds;
     return true;
+bool Dflash2Drafter::draft_chunked(const float* taps, int64_t n, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) try {
+    if (n < 1) { err = "dflash2: draft rows out of range"; return false; }
+    const int m = (int) std::min<int64_t>(kRows, n);
+    const size_t row = std::max<size_t>(taps_.size(), 1) * (size_t) N_;
+    const int64_t head = n - m;
+    if (head > 0 && !context(taps, head, pos0, err)) return false;
+    if (block_in_ == nullptr) {
+        block_in_ = sycl::malloc_device<float>((size_t) kRows * row, *cs_);
+        if (block_in_ == nullptr) { err = "dflash2: block buffer"; return false; }
+    }
+    if (graph_taps_ != block_in_) {   // the graphs must read the one stable buffer this path feeds
+        for (auto& e : exec_)
+            if (e) { e.reset(); }
+        graph_taps_ = nullptr;
+    }
+    cs_->memcpy(block_in_, taps + (size_t) head * row, (size_t) m * row * sizeof(float)).wait();
+    return draft(block_in_, m, pos0 + head, anchor, drafts, probs, err);
+} catch (const std::exception& e) {
+    err = std::string("dflash2 draft_chunked: ") + e.what();
+    return false;
+}
 } catch (const std::exception& e) {
     err = std::string("dflash2 draft: ") + e.what();
     return false;

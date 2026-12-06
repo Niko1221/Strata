@@ -77,6 +77,9 @@ public:
     /// then the block for `anchor` (the last committed token, at pos0 + n_new).  `drafts` / `probs` get kDrafts entries.  The taps pointer must be the
     /// same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    /// draft() for a committed window wider than the block: rows beyond the last kRows go through context(), the block
+    /// runs on the last kRows rows copied into a stable buffer (the graphs capture one taps pointer).
+    bool draft_chunked(const float* taps_dev, int64_t n, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
 
     /// Captures the eight round graphs (n_new = 1..8) on `taps` now, so no round pays for a capture.
     bool prepare(const float* taps_dev, std::string& err);
@@ -181,7 +184,8 @@ private:
     bool rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* missing, std::string& err);
     void stash_push(Lineage&& l);
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
-    int64_t ring_hi_ = 0;           ///< one past the highest position written in this epoch
+    int64_t ring_hi_ = 0;
+    float* block_in_ = nullptr;   ///< draft_chunked: the stable copy of the last kRows rows (one captured taps pointer)           ///< one past the highest position written in this epoch
     int32_t epoch_ = 0;             ///< stamped into the ring tags: a new epoch makes every older slot invalid
     int64_t* tag_ = nullptr;        ///< per ring slot: (epoch << 32 | position) of the row it holds, -1 none
     bool timing_ = false;

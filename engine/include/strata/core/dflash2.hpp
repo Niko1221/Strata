@@ -137,6 +137,13 @@ public:
     /// selector's pick and its probability).  The taps pointer must be the same device buffer on every call (graphs are captured on it).
     bool draft(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
 
+    /// A committed window wider than the block (a chained-lookup verify window): the rows beyond the last kRows go
+    /// through context() (which batches any width), and the block runs on the last kRows rows copied into the landing —
+    /// the one stable pointer every draft variant shares, so the captured graphs stay valid.
+    bool draft_chunked(const float* taps_dev, int64_t n, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err);
+    /// context_async() for any width: chunks of kRows are queued and waited, the last chunk stays pending.
+    bool context_async_chunked(const float* taps_dev, int64_t n, int64_t pos0, std::string& err);
+
     /// draft() in two halves: draft_launch queues the round's graph and returns, draft_finish waits and reads the picks.  Several drafters (batch slots, each on its
     /// own stream) can launch first and finish after, so their graphs run at the same time.
     bool draft_launch(const float* taps_dev, int n_new, int64_t pos0, int32_t anchor, std::string& err);

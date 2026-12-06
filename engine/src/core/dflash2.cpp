@@ -1183,6 +1183,41 @@ bool Dflash2Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t a
     return draft_launch(taps, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
 }
 
+bool Dflash2Drafter::draft_chunked(const float* taps, int64_t n, int64_t pos0, int32_t anchor, int32_t* drafts, float* probs, std::string& err) {
+    if (n < 1) { err = "dflash2: draft rows out of range"; return false; }
+    const int m = (int) std::min<int64_t>(kRows, n);
+    const size_t row = std::max<size_t>(taps_.size(), 1) * (size_t) N_;
+    const int64_t head = n - m;
+    if (head > 0 && !context(taps, head, pos0, err)) return false;
+    // prepare() may have captured the graphs on another taps pointer (a layer split lands them on the tap buffer):
+    // re-point them at the landing, the one buffer every draft variant here reads
+    if (prof_ == nullptr && graph_taps_ != landing_) {
+        for (auto& e : exec_)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+        graph_taps_ = nullptr;
+    }
+    // every draft variant reads the landing: batch slots and the solo paths then share one captured buffer
+    const OnDevice on_device(device_);
+    if (cudaMemcpyAsync(landing_, taps + (size_t) head * row, (size_t) m * row * sizeof(float),
+                        cudaMemcpyDeviceToDevice, cs_) != cudaSuccess) {
+        err = std::string("dflash2: block copy: ") + cudaGetErrorString(cudaGetLastError());
+        return false;
+    }
+    return draft(landing_, m, pos0 + head, anchor, drafts, probs, err);
+}
+
+bool Dflash2Drafter::context_async_chunked(const float* taps, int64_t n, int64_t pos0, std::string& err) {
+    if (n < 1) { err = "dflash2: context rows out of range"; return false; }
+    const size_t row = std::max<size_t>(taps_.size(), 1) * (size_t) N_;
+    int64_t done = 0;
+    while (n - done > kRows) {
+        const int64_t c = std::min<int64_t>(kRows, n - done - kRows);
+        if (!context_async(taps + (size_t) done * row, c, pos0 + done, err) || !context_wait(err)) return false;
+        done += c;
+    }
+    return context_async(taps + (size_t) done * row, n - done, pos0 + done, err);
+}
+
 bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, int32_t anchor, std::string& err) {
     if (!bound_) { err = "dflash2: not bound"; return false; }
     if (!context_wait(err)) return false;
