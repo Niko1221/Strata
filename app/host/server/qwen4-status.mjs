@@ -12,7 +12,7 @@
  */
 import { execFile, spawn } from 'node:child_process';
 import { createWriteStream, existsSync, readdirSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, tmpdir, totalmem } from 'node:os';
 import { dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 
@@ -50,10 +50,33 @@ function pickShards(shards) {
   };
 }
 
-export function buildQwen4Command(paths, shards) {
+/**
+ * Dynamic per-machine arena budget for the Qwen4 engine. The engine's
+ * planned footprint is arena + ~4.9 GB of mapped weights/overhead
+ * (measured on a 16 GB M5: 7.0 GB arena -> 11.9 GB planned, the fastest
+ * configuration). Modes size the arena from total RAM so any Mac lands
+ * on its own sweet spot instead of one machine's constants:
+ *   sport       arena = clamp(RAM-8, 5, 12)  (bigger arena, low keep-free)
+ *   performance arena = clamp(RAM-9, 4, 9)   (measured sweet spot)
+ *   normal      arena = clamp(RAM-13, 3, 6)  (planned fits the ~RAM-8 cap)
+ * keep-free is derived so planned stays inside RAM with headroom.
+ * Pure (ramGb injectable), for tests.
+ */
+export function qwen4ArenaPlan(mode = 'performance', ramGb = totalmem() / 1073741824) {
+  const m = ['sport', 'performance', 'normal'].includes(mode) ? mode : 'performance';
+  const ram = Number.isFinite(ramGb) && ramGb > 0 ? ramGb : totalmem() / 1073741824;
+  const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const [raw, lo, hi] = m === 'sport' ? [ram - 8, 5, 12] : m === 'normal' ? [ram - 13, 3, 6] : [ram - 9, 4, 9];
+  const arenaGb = r1(clamp(raw, lo, hi));
+  const keepFreeGb = r1(clamp(ram - (arenaGb + 4.9), 2, Math.max(2, ram - 6)));
+  return { mode: m, ramGb: r1(ram), arenaGb, keepFreeGb, plannedGb: r1(arenaGb + 4.9) };
+}
+
+export function buildQwen4Command(paths, shards, plan = qwen4ArenaPlan()) {
   const { shard1, shard2 } = pickShards(shards);
   const engineDir = dirname(dirname(paths.engine));
-  return `cd ${engineDir} && STRATA_METAL_PREFETCH=10 STRATA_METAL_KEEP_FREE_GB=5.2 STRATA_METAL_ARENA_GB=7.0 ./build-q4lite/strata --pack ${paths.pack} --native ${join(paths.shardsDir, shard1)} --ple-gguf ${join(paths.shardsDir, shard2)} --expert-profile ${paths.profile} --max-context 32768 --mmap-experts --spec 2 --prefill auto --tokens "760,6511,314,9338,369" --max-new 64 --greedy --stats`;
+  return `cd ${engineDir} && STRATA_METAL_PREFETCH=10 STRATA_METAL_KEEP_FREE_GB=${Number(plan.keepFreeGb).toFixed(1)} STRATA_METAL_ARENA_GB=${Number(plan.arenaGb).toFixed(1)} ./build-q4lite/strata --pack ${paths.pack} --native ${join(paths.shardsDir, shard1)} --ple-gguf ${join(paths.shardsDir, shard2)} --expert-profile ${paths.profile} --max-context 32768 --mmap-experts --spec 2 --prefill auto --tokens "760,6511,314,9338,369" --max-new 64 --greedy --stats`;
 }
 
 /**
@@ -95,8 +118,9 @@ async function psText() {
   }
 }
 
-export async function qwen4Status() {
+export async function qwen4Status({ mode } = {}) {
   const paths = qwen4Paths();
+  const plan = qwen4ArenaPlan(mode);
   let shards = [];
   try {
     shards = readdirSync(paths.shardsDir).filter((n) => n.endsWith('.gguf')).sort();
@@ -110,7 +134,8 @@ export async function qwen4Status() {
     engine: existsSync(paths.engine),
     enginePath: paths.engine,
     running: parseQwen4Process(await psText()),
-    command: buildQwen4Command(paths, shards),
+    command: buildQwen4Command(paths, shards, plan),
+    arenaPlan: plan,
   };
 }
 
@@ -129,12 +154,13 @@ export async function stopQwen4Process(pid) {
 // close and the serve loop drains and stops on EOF.
 let serveChild = null;
 
-export async function launchQwen4() {
+export async function launchQwen4({ mode } = {}) {
+  const plan = qwen4ArenaPlan(mode);
   if (serveChild && !serveChild.killed && serveChild.exitCode === null) {
-    return { pid: serveChild.pid, alreadyRunning: true };
+    return { pid: serveChild.pid, alreadyRunning: true, arenaGb: plan.arenaGb, keepFreeGb: plan.keepFreeGb, mode: plan.mode };
   }
   const running = parseQwen4Process(await psText());
-  if (running) return { pid: running.pid, alreadyRunning: true };
+  if (running) return { pid: running.pid, alreadyRunning: true, arenaGb: plan.arenaGb, keepFreeGb: plan.keepFreeGb, mode: plan.mode };
 
   const paths = qwen4Paths();
   let shards = [];
@@ -154,8 +180,8 @@ export async function launchQwen4() {
     env: {
       ...process.env,
       STRATA_METAL_PREFETCH: '10',
-      STRATA_METAL_KEEP_FREE_GB: '5.2',
-      STRATA_METAL_ARENA_GB: '7.0',
+      STRATA_METAL_KEEP_FREE_GB: Number(plan.keepFreeGb).toFixed(1),
+      STRATA_METAL_ARENA_GB: Number(plan.arenaGb).toFixed(1),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   });
@@ -165,5 +191,5 @@ export async function launchQwen4() {
   const forget = () => { if (serveChild === child) serveChild = null; log.end(); };
   child.once('exit', forget);
   child.once('error', forget);
-  return { pid: child.pid, alreadyRunning: false };
+  return { pid: child.pid, alreadyRunning: false, arenaGb: plan.arenaGb, keepFreeGb: plan.keepFreeGb, mode: plan.mode };
 }

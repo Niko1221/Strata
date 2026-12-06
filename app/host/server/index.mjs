@@ -1790,7 +1790,7 @@ async function api(req, res, path, method, url) {
   if (path === '/api/setup' && method === 'GET') return json(res, 200, setupState());
   if (path === '/api/setup/link-state' && method === 'GET') return json(res, 200, store.linkStateView());
   if (path === '/api/qwen4/status' && method === 'GET') {
-    try { return json(res, 200, await qwen4Status()); }
+    try { return json(res, 200, await qwen4Status({ mode: machineGuard.snapshot().mode })); }
     catch { return json(res, 200, { present: false, pack: false, shards: [], profile: false, engine: false, running: null, command: '' }); }
   }
   if (path === '/api/qwen4/stop' && method === 'POST') {
@@ -1799,7 +1799,7 @@ async function api(req, res, path, method, url) {
     catch (err) { return error(res, 400, err.message); }
   }
   if (path === '/api/qwen4/launch' && method === 'POST') {
-    try { return json(res, 200, await launchQwen4()); }
+    try { return json(res, 200, await launchQwen4({ mode: machineGuard.snapshot().mode })); }
     catch (err) { return error(res, 400, err.message); }
   }
   if (path === '/api/opencode/status' && method === 'GET') return json(res, 200, opencodeStatus());

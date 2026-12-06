@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { buildQwen4Command, buildQwen4ServeArgs, parseQwen4Process, qwen4LaunchBlocker, qwen4Paths, stopQwen4Process } from '../server/qwen4-status.mjs';
+import { buildQwen4Command, buildQwen4ServeArgs, parseQwen4Process, qwen4ArenaPlan, qwen4LaunchBlocker, qwen4Paths, stopQwen4Process } from '../server/qwen4-status.mjs';
 
 test('qwen4 status: process parser finds only the custom engine', () => {
   const ps = [
@@ -19,7 +19,7 @@ test('qwen4 status: command names the pack, both shards and the profile', () => 
   const command = buildQwen4Command(paths, [
     'Qwen4-35B-A3B-UD-Q2_K_XL-00002-of-00002.gguf',
     'Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf',
-  ]);
+  ], qwen4ArenaPlan('performance', 16));
   assert.match(command, /cd \/Users\/giathinh\/strata\/engine/);
   assert.match(command, /--pack \/Users\/giathinh\/Documents\/Strata\/packs\/qwen4-q2k/);
   assert.match(command, /00001-of-00002\.gguf/);
@@ -76,4 +76,23 @@ test('qwen4 launch: blocker names the first missing piece', () => {
   assert.match(qwen4LaunchBlocker(paths, shards, { pack: true, profile: false, engine: true }), /expert profile is missing/);
   assert.match(qwen4LaunchBlocker(paths, [], { pack: true, profile: true, engine: true }), /shards is missing|shard is missing/);
   assert.equal(qwen4LaunchBlocker(paths, shards, { pack: true, profile: true, engine: true }), null);
+});
+
+test('qwen4 arena plan: dynamic per-machine budgets per mode', () => {
+  // 16 GB (measured machine): performance is the sweet spot, normal fits
+  // its ~8 GB cap, sport trades headroom for a bigger arena.
+  assert.deepEqual(qwen4ArenaPlan('performance', 16), { mode: 'performance', ramGb: 16, arenaGb: 7, keepFreeGb: 4.1, plannedGb: 11.9 });
+  assert.deepEqual(qwen4ArenaPlan('sport', 16), { mode: 'sport', ramGb: 16, arenaGb: 8, keepFreeGb: 3.1, plannedGb: 12.9 });
+  assert.deepEqual(qwen4ArenaPlan('normal', 16), { mode: 'normal', ramGb: 16, arenaGb: 3, keepFreeGb: 8.1, plannedGb: 7.9 });
+  // Bigger machines scale, capped so the SSD bottleneck stays fed, not flooded.
+  assert.equal(qwen4ArenaPlan('performance', 32).arenaGb, 9);
+  assert.equal(qwen4ArenaPlan('sport', 32).arenaGb, 12);
+  assert.equal(qwen4ArenaPlan('normal', 32).arenaGb, 6);
+  // Small machines clamp at the floors instead of going negative.
+  assert.equal(qwen4ArenaPlan('sport', 8).arenaGb, 5);
+  assert.equal(qwen4ArenaPlan('normal', 8).arenaGb, 3);
+  // Unknown/default mode falls back to performance.
+  assert.equal(qwen4ArenaPlan('bogus', 16).mode, 'performance');
+  assert.equal(qwen4ArenaPlan(undefined, 16).mode, 'performance');
+  assert.equal(qwen4ArenaPlan().mode, 'performance');
 });
