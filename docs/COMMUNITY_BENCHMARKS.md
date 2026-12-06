@@ -20,6 +20,18 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-06: AMD RX 9070 XT 16 GB (gfx1201), Ryzen 7 9700X at 65 W ECO, 31.6 GB RAM](bench-results/2026-12-06-community-rx9070xt-qwen4-reserve1280/README.md):
+  Qwen4-35B-A3B Unsloth UD-IQ3_XXS through a native-experts pack with a BF16 MTP sidecar, 128K context,
+  engine 0.1.74 (Strata 0.2.27), `--vram-reserve-mib 1280`; three runs at each of seven lengths from 3,115 to
+  117,207 tokens — prefill 2,268 t/s median at 30K rising to 2,332 t/s at 94K, decode 142–146 t/s, first token
+  50.4 s at 117K, 21 of 21 requests served. The ~2× prefill over the gfx12 defaults comes from
+  `STRATA_ATTN_LANECELL=0`; `STRATA_MMQ_KQ` is inert on this IQ3_XXS pack. The same reserve with
+  `STRATA_PREFILL_CPU_SHARE` armed crashes the first long prompt — filed as #8387.
+- [2026-12-06: same rig, Qwen3.8-Flash-Next "gyro-s"](bench-results/2026-12-06-community-rx9070xt-gyro-s/README.md):
+  engine 0.1.73, 25.8 GB of experts streamed from a 240 GB SATA3 SSD at `--vram-reserve-mib 1536`; prefill
+  658.6 t/s at 3K rising to ~981 t/s at 120K, decode 80–133 t/s, first token 119.4 s at 120K, no failed
+  requests. The first rep of a cold start measured 201.5 t/s against 681.9 t/s warm, so the numbers are
+  storage-bound rather than engine-bound.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
