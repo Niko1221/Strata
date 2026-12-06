@@ -1,0 +1,25 @@
+{
+  "taskId": "STREAM-DEPTH-3-4",
+  "title": "Stream depth 3/4 с lifetime guards",
+  "nodes": [
+    {"id": "start", "label": "Текущий depth=2", "shape": "start"},
+    {"id": "candidates", "label": "Кандидаты depth=3 и depth=4", "shape": "process"},
+    {"id": "guards", "label": "Ring tickets, copy/used events, fallback", "shape": "decision"},
+    {"id": "fast", "label": "Fast 32k: exact parity и ресурсы", "shape": "process"},
+    {"id": "full", "label": "Full 160k/200k AB/BA", "shape": "process"},
+    {"id": "gate", "label": "≥5% pp без severe regression?", "shape": "decision"},
+    {"id": "accept", "label": "N review и решение о merge", "shape": "end"},
+    {"id": "archive", "label": "no_change: архивировать", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "candidates"},
+    {"from": "candidates", "to": "guards"},
+    {"from": "guards", "to": "fast", "label": "guards PASS"},
+    {"from": "guards", "to": "archive", "label": "fallback не работает"},
+    {"from": "fast", "to": "full", "label": "parity PASS"},
+    {"from": "fast", "to": "archive", "label": "parity FAIL"},
+    {"from": "full", "to": "gate"},
+    {"from": "gate", "to": "accept", "label": "да"},
+    {"from": "gate", "to": "archive", "label": "нет"}
+  ]
+}

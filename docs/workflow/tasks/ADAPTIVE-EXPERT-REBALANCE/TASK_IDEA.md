@@ -1,0 +1,33 @@
+# TASK_IDEA ADAPTIVE-EXPERT-REBALANCE
+
+- goal: Проверить, даёт ли адаптивная частота и лимит expert-slot rebalance измеримый end-to-end выигрыш относительно текущих fixed `every32/max8`, не меняя ответы, quality/MTP и resource invariants.
+- idea_algorithm: На существующих safe boundaries после prompt и после committed decode/verify windows собирать per-layer `L` (сумма routing counts) и `U` (число уникальных experts) за recent window. Pure policy выбирает cadence и swap cap из небольшой bounded table по концентрации scores, покрытию top-S, `U/S`, ctx и H2D budget. Решение применяется только вне graph capture/replay; при невалидных stats, warming, `STRATA_Q36_FIXED_SLOTS=1`, graph mode или превышении budget используется прежний fixed `every32/max8`. Placement algorithm, host cache, stream ring, kernels и graph lifecycle не меняются.
+- idea_diagram: idea-flow.mmd
+- constraints:
+  - Только opt-in `STRATA_Q36_ADAPTIVE_REBALANCE=1`; default-off сохраняет текущее поведение побайтно.
+  - Новая substantive policy размещается в отдельном `q36_rebalance_policy.cuh`; `q36_engine.cu` получает только минимальные вызовы адаптера и счётчики.
+  - Не менять `hybrid_plan_with`, placement, host LRU, stream depth, expert kernels, KV layout, ownership и graph lifecycle.
+  - Rebalance выполняется только на уже существующих safe boundaries; никаких новых синхронизаций внутри graph или forwarding.
+  - Циклический счётчик `win_count` и позиция `pos` сохраняют детерминированные границы; policy не получает доступ к указателям CUDA и не выполняет I/O.
+  - Любое решение policy ограничено по cadence, swap cap и H2D budget; при сомнении — fallback на fixed policy.
+  - Требуется отдельный diagnostic mode, который считает решения и swaps, но не применяет их, для controlled proof до runtime A/B.
+- expected_effect:
+  - Оценка гипотезы, не замер: end-to-end `+3–8% tg`, `+1–3% pp` на 160k/200k; confidence `medium`.
+  - Целевой speed gate — `≥5%`; минимальный допустимый выигрыш — `≥4%` только при exact parity и `tg` не хуже `−5%`.
+  - Эффекты не складываются с другими оптимизациями; внешние проценты не переносятся на RTX 3060 Ti.
+- acceptance:
+  - Host-only tests: parse/bounds policy, deterministic table, fallback для invalid stats/graph/warming/fixed-slots/budget, отсутствие отрицательных или нулевых cadence/cap.
+  - Production CUDA build `rc=0`; targeted CTest зелёный; default-off exact parity на fast и full control.
+  - Fast 32k: минимум три A/B run на arm, одинаковый profile/prompt/SHA, actual policy identity в логе, exact content parity.
+  - Full 160k и 200k: AB/BA на том же profile, сырые pp/tg, completion tokens, finish reason, error, provenance и resource peaks.
+  - Обязательные метрики: hit/miss expert entries, CPU/GPU entries, candidate/executed rebalances, swaps, H2D bytes, cadence/cap, fallback reason, VRAM/RAM peaks.
+  - Quality gate: exact content parity, arithmetic/sustained decode gate; при включённом MTP — отдельный MTP2 parity.
+  - Контроль placement confound: сначала shadow-policy без применения, затем A/B с фактическим применением; сравнение с fixed `every32/max8` в том же окне и с `STRATA_Q36_FIXED_SLOTS=1` как placement control.
+  - Archive/no_change, если выигрыш ниже `4%`, exact parity не пройден, swaps/H2D растут без hit-rate выигрыша, quality/MTP расходятся, появляется OOM/illegal access или нарушаются graph/slot invariants.
+- exclusions:
+  - Не изменять размер VRAM cache и не повторять отвергнутый expert-rebalance experiment из `docs/A770_SPEED_SPEC.md:572-594`.
+  - Не менять expert placement algorithm, LRU host cache, stream depth, kernels, KV layout, MTP geometry и graph lifecycle.
+  - Не добавлять автоматический выбор policy в launch/default profile; только явный opt-in и отдельная принятая конфигурация после acceptance.
+  - Не выполнять merge/push/PR без отдельного разрешения и зелёного workflow gate.
+- base_sha: `4be1261acaf7dae1734c4c90f0036f04db7d01ab`
+- branch: `task/ADAPTIVE-EXPERT-REBALANCE`

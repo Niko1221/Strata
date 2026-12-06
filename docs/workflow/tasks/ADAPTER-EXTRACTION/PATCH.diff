@@ -1,0 +1,101 @@
+diff --git a/engine/src/prefill/moe_fused_iq.cu b/engine/src/prefill/moe_fused_iq.cu
+index d84c09a34..661e14c1f 100644
+--- a/engine/src/prefill/moe_fused_iq.cu
++++ b/engine/src/prefill/moe_fused_iq.cu
+@@ -67,6 +67,8 @@ bool available();
+ namespace strata::prefill::fused {
+ namespace {
+ 
++#include "moe_fused_iq_parity.cuh"
++
+ void ck(cudaError_t e, const char* what) {
+     if (e != cudaSuccess) {
+         std::fprintf(stderr, "prefill fused experts (native): %s: %s\n", what, cudaGetErrorString(e));
+@@ -74,28 +76,6 @@ void ck(cudaError_t e, const char* what) {
+     }
+ }
+ 
+-__device__ int g_i8_parity = 0;
+-__device__ int g_i8_dp4a = 0;
+-
+-__device__ __forceinline__ float i8_parity_div(float a, float b) {
+-#if defined(__HIPCC__)
+-    return a / b;
+-#else
+-    return __fdiv_rn(a, b);
+-#endif
+-}
+-
+-__device__ __forceinline__ float i8_parity_d_inv(float amax) {
+-    return amax == 0.0f ? 0.0f : i8_parity_div(127.0f, amax);
+-}
+-
+-__device__ __forceinline__ int i8_parity_code(float xi, float d_inv, float amax) {
+-    return amax == 0.0f ? 0 : (int) roundf(xi * d_inv);
+-}
+-
+-__device__ __forceinline__ float i8_parity_scale(float amax, float d_inv) {
+-    return amax == 0.0f ? 0.0f : i8_parity_div(1.0f, d_inv);
+-}
+ 
+ void i8_parity_init() {
+     static const int on = [] {
+@@ -146,17 +126,6 @@ void dbg_sync(cudaStream_t s, const char* stage, const B& b, int gu_type, int d_
+ constexpr int AB = 80;                  // activation bytes per 64 values: 64 codes, {d0, d1}, 8 unused
+ constexpr int MAGIC = 0x4B400000;       // the bits of 1.5 * 2^23
+ constexpr float MAGICF = 12582912.0f;
+-__device__ __forceinline__ int i8_parity_dot32(const uint4& w0, const uint4& w1, const uint4& a0, const uint4& a1) {
+-    int s = STRATA_DP4A((int) w0.x, (int) a0.x, 0);
+-    s = STRATA_DP4A((int) w0.y, (int) a0.y, s);
+-    s = STRATA_DP4A((int) w0.z, (int) a0.z, s);
+-    s = STRATA_DP4A((int) w0.w, (int) a0.w, s);
+-    s = STRATA_DP4A((int) w1.x, (int) a1.x, s);
+-    s = STRATA_DP4A((int) w1.y, (int) a1.y, s);
+-    s = STRATA_DP4A((int) w1.z, (int) a1.z, s);
+-    s = STRATA_DP4A((int) w1.w, (int) a1.w, s);
+-    return s;
+-}
+ // 16 warps, each 64 weight rows x 16 routed rows; WW of them along the weight rows and 16 / WW along the routed rows: a
+ // work item is (WR = 64 WW weight rows) x (TR = 256 / WW routed rows of one expert) - 256 x 64 or 128 x 128, chosen
+ // per launch by the rows per expert (pick_ww)
+diff --git a/engine/src/prefill/moe_fused_iq_parity.cuh b/engine/src/prefill/moe_fused_iq_parity.cuh
+new file mode 100644
+index 000000000..15bbc6a82
+--- /dev/null
++++ b/engine/src/prefill/moe_fused_iq_parity.cuh
+@@ -0,0 +1,35 @@
++#pragma once
++
++__device__ int g_i8_parity = 0;
++__device__ int g_i8_dp4a = 0;
++
++__device__ __forceinline__ float i8_parity_div(float a, float b) {
++#if defined(__HIPCC__)
++    return a / b;
++#else
++    return __fdiv_rn(a, b);
++#endif
++}
++
++__device__ __forceinline__ float i8_parity_d_inv(float amax) {
++    return amax == 0.0f ? 0.0f : i8_parity_div(127.0f, amax);
++}
++
++__device__ __forceinline__ int i8_parity_code(float xi, float d_inv, float amax) {
++    return amax == 0.0f ? 0 : (int) roundf(xi * d_inv);
++}
++
++__device__ __forceinline__ float i8_parity_scale(float amax, float d_inv) {
++    return amax == 0.0f ? 0.0f : i8_parity_div(1.0f, d_inv);
++}
++__device__ __forceinline__ int i8_parity_dot32(const uint4& w0, const uint4& w1, const uint4& a0, const uint4& a1) {
++    int s = STRATA_DP4A((int) w0.x, (int) a0.x, 0);
++    s = STRATA_DP4A((int) w0.y, (int) a0.y, s);
++    s = STRATA_DP4A((int) w0.z, (int) a0.z, s);
++    s = STRATA_DP4A((int) w0.w, (int) a0.w, s);
++    s = STRATA_DP4A((int) w1.x, (int) a1.x, s);
++    s = STRATA_DP4A((int) w1.y, (int) a1.y, s);
++    s = STRATA_DP4A((int) w1.z, (int) a1.z, s);
++    s = STRATA_DP4A((int) w1.w, (int) a1.w, s);
++    return s;
++}

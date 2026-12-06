@@ -1,0 +1,23 @@
+# DOC_IMPL ADAPTIVE-EXPERT-REBALANCE — #65
+
+- math: policy использует `L=sum(score)`, `U=count(score>0)`, `coverage=topS/L`, `unique_pressure=(U/S-1)/(ne/S-1)` и `pressure=0.75*(1-coverage)+0.25*unique_pressure`. Cadence берётся из bounded table по pressure и ctx; cap — из `{2,4,8,16,32}` с ограничением 64 MiB H2D budget. Итоговые границы: cadence `4..256`, cap `1..32`.
+- code_map:
+  - `engine/src/qwen35/q36_rebalance_policy.cuh:1` — pure stats validation, pressure, bounded table, H2D cap и fallback reasons; без CUDA, pointers и I/O.
+  - `engine/src/qwen35/q36_rebalance_schedule.cuh:1` — pure active cadence/next-boundary state machine и speculative window limit.
+  - `engine/src/qwen35/q36_rebalance_adapter.cuh:17` — policy state/counters; `:70` — сбор L/U/top-S из существующих `score/slot_of`; `:144` — shadow/apply и diagnostics.
+  - `engine/src/qwen35/q36_engine.cu:1996` — opt-in state и H2D counter.
+  - `engine/src/qwen35/q36_engine.cu:2017` — single-decode safe boundary; default-off ветка сохранена.
+  - `engine/src/qwen35/q36_engine.cu:3997` — единственная instrumentation правка внутри прежнего placement algorithm: H2D bytes по фактическим swaps и slot-table copies.
+  - `engine/src/qwen35/q36_engine.cu:4184` — prompt safe boundaries.
+  - `engine/src/qwen35/q36_engine.cu:4292` — committed decode/verify window boundary.
+  - `engine/src/qwen35/q36_engine.cu:4443` — speculative draft limit использует эффективный cadence только при реальном apply.
+  - `engine/src/qwen35/q36_engine.cu:4535` — warmup counter reset; `:5810` — финальный stats line.
+  - `engine/tests/prefill/q36_rebalance_policy_test.cpp:1` — host-only policy tests; `q36_rebalance_schedule_test.cpp:1` — fake-engine state-machine tests; `engine/CMakeLists.txt:571` — CTest registration.
+- algorithm_argumentation: pure policy отделён от адаптера, поэтому host-only test не требует CUDA/model. Adapter собирает stats только на safe boundaries и не получает ownership над buffers. Отдельный `ScheduleState` хранит активную cadence/next boundary для plain/speculative и batch lane; промежуточный stats-check меняет только diagnostic `last_*`. Placement algorithm остаётся прежним; policy меняет decode cadence/cap, а prompt сохраняет прежний cap.
+- default_argumentation: при unset `STRATA_Q36_ADAPTIVE_REBALANCE` и `STRATA_Q36_REBALANCE_SHADOW` state inactive. Ядро выполняет прежние `rebalance_every/rebalance_swaps`, prompt cap 2048 и фиксированный speculative limit. H2D counter не влияет на вычисления.
+- prompt_argumentation: `Boundary::Prompt` использует `selected_cap` и фактически вызывает `rebalance(engine.hybrid_swaps_after_prompt)` с прежним cap 2048. `decision.max_swaps` остаётся diagnostic; decode boundaries используют adaptive cap. Это сохраняет prompt placement semantics default-off внутри adaptive.
+- shadow_argumentation: shadow активен независимо от adaptive env, но `apply=false`; `rebalance` не вызывается, scores не decay-ятся, placement не меняется, speculative limit остаётся fixed. Planned swaps/H2D печатаются отдельно.
+- fallback_argumentation: warming/fixed-slots/factual graph capture-replay/invalid/budget возвращают fixed `32/8` с явной причиной. Глобальный `use_graph` не является capture-признаком и не отключает policy на safe boundaries; adapter передаёт `graph_capture=false`. Pure-policy fallback `Fallback::GraphMode` сохранён для явного capture-случая и покрыт host-only test. Active cadence/next boundary фиксируются только после реального due apply, включая fallback. Реальное применение fallback идёт через прежний `rebalance`, поэтому slot invariants и копии не меняются.
+- diagnostics_argumentation: hit/miss и CPU/GPU entries берутся из существующих `hy_cpu/hy_gpu`; swaps — из `hy_swaps`; H2D — из фактических `L.L.bytes` и `ne*4` copies. Per-decision log ограничен 16 записями; после лимита печатается `decisions truncated after 16 lines`. В строке разделены policy `cap`, фактический `apply_cap`, `planned`/`estimated_h2d` и фактические `swaps`/`h2d_bytes` applied decision.
+- algorithm_diagram: algorithm-flow.mmd
+- verification: H выполнил только статические проверки diff/SHA/структуры. Tests, CUDA build, CTest, GPU, exact parity, quality/MTP и speed acceptance не запускались и остаются за A.

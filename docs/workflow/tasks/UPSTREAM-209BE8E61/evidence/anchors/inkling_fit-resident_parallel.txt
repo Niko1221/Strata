@@ -1,0 +1,3 @@
+209be8e61:terminal/strata_control/inkling_fit.py:869:def resident_parallel(build: str, vram_gib: float | None, ram_gib: float, ctx: int | None = None, *, cap: int = MAX_PARALLEL, vision: bool = False,
+209be8e61:terminal/strata_control/inkling_fit.py:891:    whose K/V stays on the card (resident_parallel); an explicit --parallel is never touched by this.  The card is planned with the desktop reserve (the
+209be8e61:terminal/strata_control/inkling_fit.py:895:    return max(1, min(int(table), resident_parallel(build, vram_gib, ram_gib, ctx, cap=int(table), backend=backend, desktop=desktop, sm=sm, dspark=dspark, fp8_kv=fp8_kv)))

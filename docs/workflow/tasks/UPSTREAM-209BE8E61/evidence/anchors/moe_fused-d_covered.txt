@@ -1,0 +1,15 @@
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3241:bool d_covered(int t) {
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3248:// d_covered on this device: STRATA_PF_F16=1 also takes Q8_0 down on gfx11 without STRATA_PF_FUSED_KQ - the F16 kernel
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3364:bool d_covered_on(int t, const DevInfo& d) {
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3379:    return d_covered(t);
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3679:        if (gu_type == T_Q2_0) { const DevInfo& d = dev_info(); return d.ok && d.q2n && d_type == T_Q2_0 && d_covered_on(d_type, d); }
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3691:               d_covered_on(d_type, d);
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3737:    // d_covered_on takes a Q8_0 down on gfx12 for STRATA_PF_FUSED_Q8GU=1 too (behind a Q8_0 gate/up, returned above): an i-quant / K-quant gate/up
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3741:    if (!d.ok || !d_covered_on(d_type, d)) return false;
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3859:    if (!d.ok || !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d) || t75_missing) {
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:3999:        else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T) {   // (STRATA_PF_FUSED_TQ=1, gfx12; d_covered_on checked it above)
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:4049:    if (g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) {   // STRATA_PF_FUSED_KQ=1 (gu_covered / d_covered_on checked d.kq above); their own occupancy
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:4100:    else if (g.d_type == T_Q5_0) {   // STRATA_PF_FUSED_Q50=1 (d_covered_on checked d.q50 above); its own occupancy
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:4103:    } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:4106:    } else if (g.d_type == T_TQK7 || g.d_type == T_TQ2_T) {   // STRATA_PF_FUSED_TQ=1 (d_covered_on checked d.tq above); their own occupancy
+89cf9a8c417d00d9b876ab783ce307973a0b7675:engine/src/prefill/moe_fused_iq.cu:4135:    if ((d.occ_nt <= 0 && !d.ws) || !gu_covered(g.gu_type) || !d_covered_on(g.d_type, d) || q50) {

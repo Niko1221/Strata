@@ -1,0 +1,1 @@
+89cf9a8c417d00d9b876ab783ce307973a0b7675:docs/SETTINGS.md:13:## Switches you can turn on (420)

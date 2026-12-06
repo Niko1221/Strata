@@ -1,0 +1,391 @@
+# =============================================================================
+# Portable-комплект Strata-Portable: полная сборка и публикация ассетом релиза.
+# =============================================================================
+# Отличие от kit-build.yml (сборка по требованию) здесь принципиальное:
+#   - собирается Страта одним прогоном (-Engines strata), и только он пишет объединённые
+#     build-measure.json / elf-proof.json. Частичный прогон дал бы *.partial.json, а
+#     pack_kit.ps1 читает именно объединённые меры и при их отсутствии обязан отказать,
+#     а не упаковать половину доказательства;
+#   - архитектуры полные (86;89;120) - комплект рассчитан на разные карты, и -Arch здесь
+#     меняет содержимое архива, а не только ширину codegen;
+#   - zip проходит формат-гейт по байтам (verify_zip.sh) ДО публикации: под bash голый tar
+#     пишет POSIX-tar с кодом выхода 0, GitHub по расширению ставит application/zip, и
+#     мёртвый архив доезжает до пользователя;
+#   - распакованный zip прогоняется ЖИВЫМ сервером Страты (smoke_kit.ps1) ДО публикации:
+#     гейты состава меряют байты и имена, а живой запуск ловит мёртвый движок в целом архиве.
+#     Ранее в комплект входил llama.cpp; нога удалена в 0.2.19-форке (Q4);
+#   - маркеры наших патчей сверяются по байтам обоих exe Страты: зелёная сборка сама по себе
+#     ничего не доказывает.
+# Версия комплекта: если запуск был по релизу, pack_kit.ps1 получает -Version = тег без
+# префикса "kit-", и имя архива строится из этой же версии (одна точка истины); при
+# workflow_dispatch без тега упаковщик берёт дату started из build-measure.json, а шаг
+# публикации не выполняется.
+# Ассет загружается в УЖЕ СОЗДАННЫЙ релиз: gh release upload не создаёт релиз молча.
+name: "Portable kit release"
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: >-
+          Тег существующего релиза для загрузки ассета (пусто = только сборка и артефакт)
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: kit-release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CUDA_VERSION: '13.3.1'
+  # Русские строки python-гейтов идут в лог шага. Без этих переменных python выбирает кодовую
+  # страницу консоли - замер 12.11 на стенде даёт sys.stdout.encoding=cp1251, и строка
+  # «приёмка комплекта» уходит 19 байтами cp1251 вместо 35 байт UTF-8. Код возврата при этом 0,
+  # то есть прогон зелёный, а приёмка в логе Actions читается как mojibake.
+  PYTHONIOENCODING: 'utf-8'
+  PYTHONUTF8: '1'
+  ARCH: '86;89;120'
+  KIT_TAG: ${{ github.event.release.tag_name || github.event.inputs.tag }}
+
+jobs:
+  kit:
+    name: Сборка серверов Страты, упаковка и публикация
+    runs-on: windows-2022
+    # Лимит снят с прогонов того же состава на стенде: худший холодный прогон Страты - 1774.1 с
+    # (174/174 рёбер лога), остальное уходит на тулчейн CUDA, упаковку и публикацию ассета.
+    # В прежней оценке была и llama-нога (3006-3321 с), удалённая в 0.2.19-форке (Q4).
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with: { path: strata }
+
+      - name: Контроль входных файлов до компиляции
+        shell: bash
+        run: |
+          for f in strata/tools/packaging/kit/ci/build_kit.ps1 \
+                   strata/tools/packaging/kit/ci/pack_kit.ps1 \
+                   strata/tools/packaging/kit/ci/smoke_kit.ps1 \
+                   strata/tools/packaging/kit/ci/kit_dll_deps.py \
+                   strata/tools/packaging/kit/ci/patch_markers.py \
+                   strata/tools/packaging/kit/ci/verify_zip.sh \
+                   strata/tools/packaging/kit/START.bat; do
+            if [ ! -f "$f" ]; then echo "::error::нет $f - сборка не начата"; exit 2; fi
+          done
+          echo "проверено 7 файлов комплекта"
+
+      - name: "Проверка переносимости текстов комплекта (дешёвая, до компиляции)"
+        shell: pwsh
+        run: |
+          # Репетиция 43359812438 упала на шаге упаковки из-за пути стенда в README - после 5454 с
+          # компиляции. Тот же гейт №2 живёт в pack_kit.ps1, здесь он вызван раньше и по исходникам:
+          # перечень файлов берётся из манифеста, второй копии списка нет.
+          & pwsh -NoProfile -NonInteractive -File "strata\tools\packaging\kit\ci\pack_kit.ps1" `
+              -TextGate -KitSrc "strata\tools\packaging\kit" -RepoSrc "strata\terminal"
+          Write-Host "rc(pack_kit -TextGate)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: "Релиз под ассет существует (дешёвый гейт до компиляции)"
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh берёт репозиторий из git remote текущей директории, а в $GITHUB_WORKSPACE remote
+          # нет: checkout кладёт дерево в подкаталог (path: strata).
+          # Без GH_REPO любой вызов gh падает с «no repository detected», и в прежнем коде это
+          # выглядело как «релиза нет», потому что stderr был съеден >/dev/null 2>&1.
+          # Замер 13.11, прогон события release 43415264688: REST по тегу kit-2026-11-13 = 200,
+          # а гейт красный за 49 с - то есть отсутствовал не релиз, а репозиторий для gh.
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Тот же класс, что и с GH_TOKEN: gh release upload не создаёт релиз молча, а без
+          # этого гейта отказ приходил на последний шаг, то есть после двухчасовой сборки.
+          if [ -z "${KIT_TAG:-}" ]; then
+            echo "тега нет: прогон только собирает и оставляет артефакт - публикация не требуется"
+            exit 0
+          fi
+          # Сообщение gh печатается вместе с кодом возврата: «релиза нет», «нет прав» и
+          # «gh не нашёл репозиторий» лечатся по-разному, и различать их обязан лог шага.
+          gh release view "$KIT_TAG" >/dev/null 2>/tmp/gh-view.err && rc=0 || rc=$?
+          if [ "$rc" = 0 ]; then
+            echo "релиз $KIT_TAG найден: ассет доедет в него"
+            exit 0
+          fi
+          echo "rc(gh release view)=$rc: $(cat /tmp/gh-view.err)"
+          echo "::error::релиз $KIT_TAG недоступен gh (rc=$rc) - компиляция не начиналась,"
+          echo "минуты сборки не потрачены; текст ошибки выше."
+          exit 1
+
+      - name: Кэш redist-архивов CUDA
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\cuda-dl
+          key: cuda-dl-${{ env.CUDA_VERSION }}-kit
+
+      - name: Тулчейн CUDA из redist-архивов
+        shell: pwsh
+        run: |
+          $ci = Join-Path $env:GITHUB_WORKSPACE 'strata\tools\packaging\kit\ci'
+          & pwsh -NoProfile -NonInteractive -File $ci\install_cuda_redist.ps1 `
+              -Root (Join-Path $env:RUNNER_TEMP 'cuda') `
+              -CacheDir (Join-Path $env:RUNNER_TEMP 'cuda-dl') `
+              -CudaVersion $env:CUDA_VERSION
+          Write-Host "rc(install_cuda_redist)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: "Кэш каталогов сборки движков (инкрементальная пересборка)"
+        uses: actions/cache@v4
+        with:
+          # Компиляция - самый долгий шаг прогона, и она каждый раз начиналась с пустого
+          # каталога. Замер 14.11 на стенде: при готовых объектах build_kit считает только
+          # изменившиеся единицы (Страта 772 с при 21 компиляции) - то есть
+          # кэш между прогонами снимает именно ту часть, которая идёт часами.
+          # Ключ несёт хэш всех CMakeLists: правка конфигурации даёт точный промах и полную
+          # пересборку, а restore-keys поднимает предыдущий каталог - остальное cmake
+          # перестраивает по mtime, поэтому «старые объекты молча протухнуть» не могут.
+          # CUDA и ARCH в ключе потому, что смена тулчейна или набора архитектур меняет ABI
+          # и набор cubin: делить такой кэш между ними нельзя.
+          path: |
+            strata\engine\build-kit
+          key: build-kit-${{ runner.os }}-${{ env.CUDA_VERSION }}-${{ env.ARCH }}-${{ hashFiles('strata/engine/CMakeLists.txt', 'strata/engine/**/CMakeLists.txt') }}
+          restore-keys: |
+            build-kit-${{ runner.os }}-${{ env.CUDA_VERSION }}-${{ env.ARCH }}-
+
+      - name: Сборка серверов Страты под CUDA (полный набор архитектур)
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $ci = Join-Path $ws 'strata\tools\packaging\kit\ci'
+          & pwsh -NoProfile -NonInteractive -File $ci\build_kit.ps1 `
+              -StrataSrc (Join-Path $ws 'strata\engine') `
+              -Cuda (Join-Path $env:RUNNER_TEMP 'cuda') `
+              -Out (Join-Path $env:RUNNER_TEMP 'kit') `
+              -Engines strata -Arch $env:ARCH -SkipProbe
+          Write-Host "rc(build_kit)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: "Сохранение каталогов сборки в кэш (и при красном прогоне)"
+        # Автоматическое сохранение actions/cache живёт в post-шаге и не выполняется, когда job
+        # красный: прогон 18 собрал движки за 74 мин, упал на упаковке и кэш не сохранил - следующий
+        # прогон снова холодный. Здесь сохранение явное и безусловное, а key обязан совпадать с
+        # шагом restore выше: это две записи одного ключа, разъехаться они не должны.
+        if: always()
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            strata\engine\build-kit
+          key: build-kit-${{ runner.os }}-${{ env.CUDA_VERSION }}-${{ env.ARCH }}-${{ hashFiles('strata/engine/CMakeLists.txt', 'strata/engine/**/CMakeLists.txt') }}
+
+      - name: "Гейт маркеров: наши патчи в собранных exe"
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $pm = Join-Path $ws 'strata\tools\packaging\kit\ci\patch_markers.py'
+          $bad = @()
+          python $pm --engine strata `
+              --bin (Join-Path $ws 'strata\engine\build-kit\strata-q36.exe') `
+              --bin (Join-Path $ws 'strata\engine\build-kit\strata.exe') `
+              --out (Join-Path $env:RUNNER_TEMP 'kit\markers-strata.json')
+          Write-Host "rc(patch_markers strata)=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { $bad += 'strata' }
+          if ($bad) { Write-Host "::error::маркеры потеряны в: $($bad -join ', ')"; exit 1 }
+
+      - name: Реестр нативных зависимостей бинарников
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $dumpbin = & $vswhere -latest -find '**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { Write-Host 'ОТКАЗ: dumpbin.exe не найден через vswhere - проверка не состоялась'; exit 2 }
+          $bins = @('strata\engine\build-kit\strata-q36.exe', 'strata\engine\build-kit\strata.exe')
+          # 0.2.16: strata_kq.dll не собирается (MMQ-путь удалён 3e26b4e15); список — два сервера.
+          # cublas приезжает из redist-архива, а не из этого дерева.
+          $a = @('strata\tools\packaging\kit\ci\kit_dll_deps.py')
+          foreach ($b in $bins) { $a += @('--bin', (Join-Path $ws $b)) }
+          $a += @('--dumpbin', $dumpbin,
+                  '--cuda-bin', (Join-Path $env:RUNNER_TEMP 'cuda\bin'),
+                  '--out', (Join-Path $env:RUNNER_TEMP 'kit\runtime-deps.json'))
+          python @a
+          Write-Host "rc(kit_dll_deps)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: "Колёса веб-морды: распаковка по ABI (до компиляции)"
+        shell: pwsh
+        run: |
+          # Колёса jinja2/markupsafe/regex нужны, чтобы морда поднялась на машине без Python:
+          # без них архив собирается урезанным и падает у пользователя. Режим отдельный и до
+          # компиляции - недоступность PyPI обязана стоить секунд, а не двух часов сборки.
+          $out = Join-Path $env:RUNNER_TEMP 'kit\vendor'
+          & pwsh -NoProfile -NonInteractive -File "strata\tools\packaging\kit\ci\pack_kit.ps1" `
+              -VendorWheels -VendorOut $out
+          Write-Host "rc(pack_kit -VendorWheels)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: Раскладка и упаковка комплекта
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $ci = Join-Path $ws 'strata\tools\packaging\kit\ci'
+          $a = @('-StrataBuild', (Join-Path $ws 'strata\engine\build-kit'),
+                 '-RepoSrc', (Join-Path $ws 'strata'),
+                 '-Measures', (Join-Path $env:RUNNER_TEMP 'kit'),
+                 '-Stage', (Join-Path $env:RUNNER_TEMP 'stage\gpu-infer-kit'),
+                 '-VendorStage', (Join-Path $env:RUNNER_TEMP 'kit\vendor'),
+                 '-CudaBin', (Join-Path $env:RUNNER_TEMP 'cuda\bin'))
+          # Имя архива строится как "Strata-Portable-<версия>.zip", а тег релиза называется
+          # "kit-<дата>": передан как есть, он даёт "Strata-Portable-kit-<дата>.zip" - двойной
+          # префикс в имени файла, которое пользователь показывает по ссылке. Шагам 7 и 16 нужен
+          # точный тег, поэтому префикс снимается только здесь и только для -Version.
+          if ($env:KIT_TAG) {
+              $v = $env:KIT_TAG -replace '^kit-', ''
+              Write-Host "тег $env:KIT_TAG -> версия комплекта $v"
+              $a += @('-Version', $v)
+          }
+          & pwsh -NoProfile -NonInteractive -File $ci\pack_kit.ps1 @a
+          Write-Host "rc(pack_kit)=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # Класс «сборка произвела, а прогон не показал»: kit-weight.json пишется в каталог мер,
+          # а в списке артефакта прогона 43388763285 значился путь из каталога раскладки. Файл не
+          # доехал молча, потому что if-no-files-found стоит в warn. Теперь отсутствие любой меры
+          # красит шаг упаковки, а не теряется в логе загрузки артефакта.
+          $mdirs = Join-Path $env:RUNNER_TEMP 'kit'
+          $need = @("build-measure.json", "elf-proof.json", "runtime-deps.json", "kit-weight.json")
+          $miss = @($need | Where-Object { -not (Test-Path -LiteralPath (Join-Path $mdirs $_)) })
+          if ($miss.Count) {
+              Write-Host ("ОТКАЗ: после rc=0 нет мер " + ($miss -join ", ") + " - проверка не состоялась")
+              exit 2
+          }
+          Write-Host "меры упаковки на месте: 4 файла"
+          exit 0
+
+      - name: "Формат-гейт архива по байтам (заголовок PK, EOCD, обязательные записи)"
+        shell: bash
+        run: |
+          files=( "$RUNNER_TEMP"/Strata-Portable-*.zip )
+          if [ ! -f "${files[0]}" ]; then
+            echo "::error::архив не найден в $RUNNER_TEMP - проверка не состоялась"; exit 2
+          fi
+          if [ "${#files[@]}" -gt 1 ]; then
+            echo "::error::архивов несколько (${#files[@]}) - неясно, какой публиковать"; exit 2
+          fi
+          # Тот же класс, что и шаг публикации: под `bash -eo pipefail` rc!=0 у verify_zip роняет
+          # шаг до строки с цифрой, и в красном логе не остаётся ни rc, ни KIT_ZIP.
+          bash strata/tools/packaging/kit/ci/verify_zip.sh "${files[0]}" && rc=0 || rc=$?
+          echo "rc(verify_zip)=$rc"
+          [ "$rc" = 0 ] || exit "$rc"
+          echo "KIT_ZIP=${files[0]}" >> "$GITHUB_ENV"
+
+      - name: "Живая приёмка распакованного комплекта: движок обязан подняться"
+        shell: pwsh
+        run: |
+          # Гейт, которого не было: архив собирается, гейты состава и формат-гейт зелёные - и
+          # мёртвый бинарник доезжает до релиза. Ранее в комплект входил llama.cpp, и его сервер
+          # падал с 0xC0000005 в первые ~50 мс; нога удалена в 0.2.19-форке (Q4), но требование
+          # осталось: мерить процесс и HTTP-ответ, а не наличие файла и не размер zip.
+          #
+          # Меряется РАСПАКОВАННЫЙ бандл - ровно то, что получит пользователь, а не дерево сборки:
+          # дефект живёт между сборкой и носителем. Проверка осмысленна на CPU: у windows-раннера
+          # дискретного GPU нет, поэтому smoke_kit.ps1 поднимает морду с сервера
+          # kit\serve\server.py (mock-режим); движок Страты на безгитарном раннере подниматься
+          # не обязан, и smoke_kit.ps1 печатает это ОТДЕЛЬНЫМ исходом, а не пропуском.
+          $ErrorActionPreference = 'Stop'
+          $zip = ${env:KIT_ZIP}
+          if (-not $zip -or -not (Test-Path -LiteralPath $zip)) {
+              Write-Host "::error::нет архива '$zip' - живой прогон не состоялся (шаг формат-гейта не назвал KIT_ZIP)"
+              exit 2
+          }
+          $un = Join-Path $env:RUNNER_TEMP ('smoke-unpack-' + [System.IO.Path]::GetRandomFileName().Replace('.', ''))
+          New-Item -ItemType Directory -Path $un -Force | Out-Null
+          # Именно Expand-Archive, а не выборочная распаковка: пользователь достает архив целиком,
+          # и «распаковывается ли он вообще» - часть того же класса дефектов (verify_zip меряет
+          # байты заголовка, а не читаемость дерева).
+          $t0 = Get-Date
+          Expand-Archive -LiteralPath $zip -DestinationPath $un
+          $items = @(Get-ChildItem -LiteralPath $un -Recurse -File -ErrorAction SilentlyContinue)
+          $bytes = 0L
+          foreach ($i in $items) { $bytes += $i.Length }
+          Write-Host ("распаковано: {0} файлов, {1:N0} Б за {2:N0} с - корень: $un" -f $items.Count, $bytes, ((Get-Date) - $t0).TotalSeconds)
+          if ($items.Count -lt 20) {
+              Write-Host "::error::распаковка дала только $($items.Count) файлов - комплекту нечем подниматься"
+              exit 1
+          }
+
+          $sk = Join-Path $env:GITHUB_WORKSPACE 'strata\tools\packaging\kit\ci\smoke_kit.ps1'
+          if (-not (Test-Path -LiteralPath $sk)) { Write-Host "::error::нет $sk - приёмка не состоялась"; exit 2 }
+          & pwsh -NoProfile -NonInteractive -File $sk -KitDir $un -Strata auto -WaitSec 240 -PortStart 18100
+          # Код возврата снимается отдельно и ПЕЧАТАЕТСЯ: rc=0/1/2 у этого гейта означают
+          # «зелёное» / «находка» / «прогон не состоялся», и красный лог обязан различать их.
+          $rc = $LASTEXITCODE
+          Write-Host "rc(smoke_kit)=$rc"
+          if ($rc -eq 0) { Write-Host 'комплект живой: сервер Страты поднялся, страница и /health отдаются' }
+          if ($rc -eq 1) { Write-Host '::error::движок из распакованного комплекта не поднялся или не отдал страницу - публикация запрещена' }
+          if ($rc -eq 2) { Write-Host '::error::живая приёмка не состоялась (плохие входы): публиковать не проверено' }
+          # Временное дерево (до ~1.3 ГиБ) убирается за собой даже при красном rc: следующий шаг
+          # грузит меры и архив, и место на системном диске раннера не бесконечно.
+          Remove-Item -LiteralPath $un -Recurse -Force -ErrorAction SilentlyContinue
+          exit $rc
+
+      - name: Меры, логи и архив как артефакт прогона
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-release-${{ github.run_number }}
+          # kit-weight.json - по пути МЕРЫ (runner.temp\kit), а не раскладки: pack_kit.ps1 пишет
+          # его в -Measures. Прежняя строка со stage\gpu-infer-kit никогда не совпадала с файлом,
+          # а if-no-files-found: warn оставлял прогон зелёным без замера веса.
+          # Внутри блок-скаляра path: | строка с # - это не комментарий, а литеральный путь,
+          # поэтому объяснение стоит НАД path, а список ниже содержит только файлы.
+          path: |
+            ${{ env.KIT_ZIP }}
+            ${{ runner.temp }}\kit\build-measure.json
+            ${{ runner.temp }}\kit\elf-proof.json
+            ${{ runner.temp }}\kit\runtime-deps.json
+            ${{ runner.temp }}\kit\markers-strata.json
+            ${{ runner.temp }}\kit\build-strata.log
+            ${{ runner.temp }}\kit\kit-weight.json
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Публикация ассетом релиза
+        shell: bash
+        env:
+          # gh НЕ наследует автоматический токен прогона: без этой строки шаг падает с
+          # «gh: To use GitHub CLI in a GitHub Actions workflow, set the GH_TOKEN environment
+          # variable» - и падает последним, то есть после полной двухчасовой сборки.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Причина та же, что в дешёвом гейте перед компиляцией: в $GITHUB_WORKSPACE нет git
+          # remote (checkout идёт в подкаталог), поэтому gh обязан получить GH_REPO.
+          GH_REPO: ${{ github.repository }}
+        run: |
+          if [ -z "${KIT_TAG:-}" ]; then
+            echo "Тег релиза не задан: сборка проверена, ассет не публикуется"
+            exit 0
+          fi
+          if [ -z "${GH_TOKEN:-}" ]; then
+            echo "::error::GH_TOKEN пуст - публикация не состоялась (не путать с «патчей нет»)"
+            exit 2
+          fi
+          if [ ! -f "${KIT_ZIP:-}" ]; then
+            echo "::error::нет архива ${KIT_ZIP} - публиковать нечего"; exit 2
+          fi
+          gh release view "$KIT_TAG" >/dev/null 2>/tmp/gh-view2.err && rc=0 || rc=$?
+          if [ "$rc" != 0 ]; then
+            echo "rc(gh release view)=$rc: $(cat /tmp/gh-view2.err)"
+            echo "::error::релиз $KIT_TAG недоступен gh - ассет загружается только в существующий релиз"
+            exit 1
+          fi
+          # gh с rc!=0 под `bash -eo pipefail` (дефолт shell: bash) роняет шаг ДО строки с rc, и
+          # цифра публикации теряется ровно в том случае, когда она нужнее всего.
+          gh release upload "$KIT_TAG" "$KIT_ZIP" --clobber && rc=0 || rc=$?
+          echo "rc(gh release upload)=$rc - тег $KIT_TAG, архив $(basename "$KIT_ZIP")"
+          [ "$rc" = 0 ] || exit "$rc"
+          # Ссылка на ассет прямо в логе прогона: это и есть то, что получает пользователь,
+          # и заодно доказательство, что загрузился именно архив комплекта, а не мера.
+          gh release view "$KIT_TAG" --json assets \
+            --jq '.assets[] | "ассет \(.name) \(.sizeBytes) Б \(.url)"' && rc=0 || rc=$?
+          echo "rc(gh release view --json assets)=$rc"
+          exit "$rc"

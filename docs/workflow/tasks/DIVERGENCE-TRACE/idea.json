@@ -1,0 +1,20 @@
+{
+  "taskId": "DIVERGENCE-TRACE",
+  "title": "#68: opt-in divergence trace utility",
+  "nodes": [
+    {"id": "start", "label": "Один prompt/SHA", "shape": "start"},
+    {"id": "baseline", "label": "Baseline default trace", "shape": "process"},
+    {"id": "candidate", "label": "Candidate fused trace", "shape": "process"},
+    {"id": "compare", "label": "Сравнение layer/stage/hash", "shape": "decision"},
+    {"id": "stop", "label": "Early stop при mismatch", "shape": "process"},
+    {"id": "bundle", "label": "JSON/raw bundle", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "baseline"},
+    {"from": "baseline", "to": "candidate"},
+    {"from": "candidate", "to": "compare"},
+    {"from": "compare", "to": "stop", "label": "mismatch"},
+    {"from": "compare", "to": "bundle", "label": "parity"},
+    {"from": "stop", "to": "bundle"}
+  ]
+}

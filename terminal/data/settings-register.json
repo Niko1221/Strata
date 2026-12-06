@@ -691,7 +691,15 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:147"
+    "docs/DETAILS.md:147",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1861",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1890",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2100",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2123",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1861",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1890",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2100",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2123"
    ],
    "first_commit": "ddac45d0da",
    "first_date": "2026-11-23",
@@ -799,7 +807,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2336,
+     "line": 2360,
      "value": "\"1\""
     }
    ],
@@ -954,7 +962,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2337,
+     "line": 2361,
      "value": "\"copy\""
     }
    ],
@@ -1806,7 +1814,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4904,
+     "line": 4928,
      "value": "\"1\""
     }
    ],
@@ -2643,13 +2651,13 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5559,
+     "line": 5788,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5559,
+     "line": 5788,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -2914,7 +2922,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1692,
+     "line": 1698,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3439,7 +3447,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2574",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2578",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2574",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2578"
+   ],
    "first_commit": "d28c053e67",
    "first_date": "2026-11-22",
    "since": "v0.2.20",
@@ -3929,7 +3942,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4010,
+     "line": 4016,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -3996,7 +4009,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5247,
+     "line": 5253,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -4035,7 +4048,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5271,
+     "line": 5277,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4782,7 +4795,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4902,
+     "line": 4926,
      "value": "\"1\""
     }
    ],
@@ -5071,7 +5084,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4968,
+     "line": 4974,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5323,7 +5336,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1686,
+     "line": 1692,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5406,7 +5419,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9611
+     "line": 9635
     }
    ],
    "doc_mentions": [
@@ -5427,7 +5440,9 @@
     "docs/release-notes-0.2.7.md:20",
     "docs/release-notes-0.2.7.md:21",
     "docs/release-notes-0.2.7.md:33",
-    "docs/STRIX_HALO_WINDOWS.md:112"
+    "docs/STRIX_HALO_WINDOWS.md:112",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12291",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12291"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -7266,13 +7281,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1749,
+     "line": 1755,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1754,
+     "line": 1760,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7331,7 +7346,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2013,
+     "line": 2019,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7364,7 +7379,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2409,
+     "line": 2415,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7674,7 +7689,21 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5382",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5385",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5390",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5391",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5382",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5385",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5390",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5391",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16031",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16111",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16031",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16111",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/upstream-code-algorithms.md:30"
+   ],
    "first_commit": "66f2ee2b0a",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -7920,7 +7949,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2096,
+     "line": 2102,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -8305,7 +8334,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6167",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6167"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -8856,12 +8888,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2016,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/include/strata/kernels/q36_prompt_route.hpp",
      "line": 21,
      "backend": "cuda-hip",
@@ -9122,7 +9148,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4905,
+     "line": 4929,
      "value": "\"1\""
     }
    ],
@@ -9196,7 +9222,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/native_grouped_parity.cpp",
-     "line": 387,
+     "line": 397,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -9231,11 +9257,11 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/native_grouped_parity.cpp",
-     "line": 390
+     "line": 400
     },
     {
      "file": "engine/src/kernels/native_grouped_parity.cpp",
-     "line": 392
+     "line": 402
     }
    ],
    "engine_defaults": [
@@ -9266,7 +9292,9 @@
     "docs/OLDER_GPUS.md:228",
     "docs/OLDER_GPUS.md:252",
     "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:9",
-    "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:95"
+    "docs/bench-results/2026-10-07-v100-decode-kernels/README.md:95",
+    "docs/reports/expert-types-2026-11-24.md:43",
+    "docs/reports/expert-types-2026-11-24.md:44"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -9830,7 +9858,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5194,
+     "line": 5200,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9896,7 +9924,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1294"
+    "docs/DETAILS.md:1294",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12072",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12072"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -10263,7 +10293,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3232,
+     "line": 3238,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10691,7 +10721,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4901,
+     "line": 4925,
      "value": "\"1\""
     }
    ],
@@ -10837,7 +10867,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4901,
+     "line": 4925,
      "value": "\"1\""
     }
    ],
@@ -10943,7 +10973,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4901,
+     "line": 4925,
      "value": "\"1\""
     }
    ],
@@ -11082,7 +11112,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4901,
+     "line": 4925,
      "value": "\"2\""
     }
    ],
@@ -11269,7 +11299,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4905,
+     "line": 4929,
      "value": "\"1\""
     }
    ],
@@ -11279,7 +11309,13 @@
     "docs/NVIDIA_V100.md:57",
     "docs/NVIDIA_V100.md:59",
     "docs/RADEON_780M.md:87",
-    "docs/STRIX_HALO.md:117"
+    "docs/STRIX_HALO.md:117",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12262",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12279",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12286",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12262",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12279",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12286"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -11693,19 +11729,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3108,
+     "line": 3235,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3199,
+     "line": 3327,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3233,
+     "line": 3361,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -11857,13 +11893,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3169,
+     "line": 3297,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3195,
+     "line": 3323,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -12805,7 +12841,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1191",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1207",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1210",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1191",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1207",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1210"
+   ],
    "first_commit": "d31256b79d",
    "first_date": "2026-11-21",
    "since": "v0.2.19",
@@ -13373,7 +13416,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1272",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1272"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -13827,7 +13873,9 @@
    "doc_mentions": [
     "docs/DETAILS.md:1507",
     "docs/DETAILS.md:1510",
-    "docs/DGX_SPARK_LINUX.md:124"
+    "docs/DGX_SPARK_LINUX.md:124",
+    "docs/research/audit-fork-2026-11-04.md:104",
+    "docs/research/audit-fork-2026-11-04.ru.md:101"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -13861,7 +13909,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4362",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4362"
+   ],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -14234,7 +14285,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1188",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:18037",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1188",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:18037"
+   ],
    "first_commit": "a2ca43e53b",
    "first_date": "2026-11-22",
    "since": "v0.2.19",
@@ -14307,7 +14363,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1187",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2881",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:18037",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1187",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2881",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:18037"
+   ],
    "first_commit": "431a26db11",
    "first_date": "2026-11-21",
    "since": "v0.2.19",
@@ -15133,7 +15196,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2716",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:11622",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2716",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:11622"
+   ],
    "first_commit": "6cb548ffb1",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -15374,7 +15442,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2717",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:11622",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2717",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:11622"
+   ],
    "first_commit": "6cb548ffb1",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -15414,7 +15487,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:100"
+    "docs/INKLING_KV.md:100",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5607",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5607"
    ],
    "first_commit": "51a605564a",
    "first_date": "2026-11-26",
@@ -15680,7 +15755,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5727",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6801",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5727",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6801"
+   ],
    "first_commit": "1853290f02",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -15719,7 +15799,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5731",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6801",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5731",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6801"
+   ],
    "first_commit": "1853290f02",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -15985,7 +16070,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2265,
+     "line": 2275,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -16083,7 +16168,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2304,
+     "line": 2314,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -16116,7 +16201,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2303,
+     "line": 2313,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -16151,7 +16236,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 439,
+     "line": 460,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -21524,7 +21609,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2410",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2410"
+   ],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22032,7 +22120,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16917",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17306",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:18188",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16917",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17306",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:18188"
+   ],
    "first_commit": "faceebb50c",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -22071,7 +22166,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6158",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12037",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6158",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12037"
+   ],
    "first_commit": "afe925f971",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -22104,7 +22204,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4854",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4854"
+   ],
    "first_commit": "0227e85177",
    "first_date": "2026-11-22",
    "since": "v0.2.20",
@@ -22216,7 +22319,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3386",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3453",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3386",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3453"
+   ],
    "first_commit": "32da8cf667",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22335,7 +22443,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3457",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3457"
+   ],
    "first_commit": "a35a0c1505",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22368,7 +22479,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5425",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5428",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5919",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5425",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5428",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5919"
+   ],
    "first_commit": "3886fe60a8",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22493,7 +22611,13 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MODELS.md:359"
+    "docs/MODELS.md:359",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5853",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6470",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6532",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5853",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6470",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6532"
    ],
    "first_commit": "08536e7d61",
    "first_date": "2026-11-26",
@@ -22795,7 +22919,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3397",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4443",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3397",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4443"
+   ],
    "first_commit": "d9d285068f",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22861,7 +22990,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5425",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6364",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5425",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6364"
+   ],
    "first_commit": "3886fe60a8",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -22900,7 +23034,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6946",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7270",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7340",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6946",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7270",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7340"
+   ],
    "first_commit": "9e8e44f9de",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
@@ -22972,7 +23113,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4443",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4443"
+   ],
    "first_commit": "0eda064fcd",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -23072,7 +23216,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3404",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3422",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3404",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3422"
+   ],
    "first_commit": "7a0d50b15f",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -23149,7 +23298,35 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL_ARC.md:226"
+    "docs/INTEL_ARC.md:226",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3102",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3386",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3455",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3507",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5599",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5854",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6213",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6215",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6216",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6532",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7188",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7210",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7246",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7251",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3102",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3386",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3455",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3507",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5599",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5854",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6213",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6215",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6216",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6532",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7188",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7210",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7246",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7251"
    ],
    "first_commit": "32da8cf667",
    "first_date": "2026-11-26",
@@ -23219,7 +23396,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_SM120.md:43"
+    "docs/INKLING_SM120.md:43",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1981",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1981"
    ],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
@@ -23629,7 +23808,15 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INKLING_KV.md:58",
-    "docs/INKLING_KV.md:86"
+    "docs/INKLING_KV.md:86",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6386",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12024",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:12028",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:13669",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6386",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12024",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:12028",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:13669"
    ],
    "first_commit": "7d1ae1e5d6",
    "first_date": "2026-11-23",
@@ -23702,7 +23889,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2289",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5681",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2289",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5681"
+   ],
    "first_commit": "2d96ef73c5",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -23817,7 +24011,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3331",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4940",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3331",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4940"
+   ],
    "first_commit": "15de6e915c",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -23856,7 +24055,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2916",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4937",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2916",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4937"
+   ],
    "first_commit": "4c90917e51",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -23922,7 +24126,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16175",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16527",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16175",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16527"
+   ],
    "first_commit": "7d635fe051",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -23955,7 +24164,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3320",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3320"
+   ],
    "first_commit": "9773f0d4e8",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -24067,7 +24279,20 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2269",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5682",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6438",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6452",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6569",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2269",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5682",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6438",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6452",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6569"
+   ],
    "first_commit": "2d96ef73c5",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -24100,7 +24325,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6570",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6600",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6570",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6600"
+   ],
    "first_commit": "ba65268084",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -24133,7 +24363,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3290",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3314",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3290",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3314"
+   ],
    "first_commit": "45785bda0c",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -24166,7 +24401,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3314",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3314"
+   ],
    "first_commit": "45785bda0c",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -24200,7 +24438,15 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INTEL_ARC.md:227"
+    "docs/INTEL_ARC.md:227",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7039",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7050",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7152",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7502",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7039",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7050",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7152",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7502"
    ],
    "first_commit": "066537ef07",
    "first_date": "2026-11-27",
@@ -24504,7 +24750,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3092",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3092"
+   ],
    "first_commit": "072280ddbb",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -24537,7 +24786,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3112",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3112"
+   ],
    "first_commit": "4401b38739",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -24570,7 +24822,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:3122",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:3122"
+   ],
    "first_commit": "2af00e5341",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -24636,7 +24891,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:3194",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5683",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:3194",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5683"
+   ],
    "first_commit": "8c2afbc2bf",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -24675,7 +24935,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2601",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2620",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2601",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2620"
+   ],
    "first_commit": "ea67668361",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -25027,7 +25292,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2496",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2511",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2496",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2511"
+   ],
    "first_commit": "dc80279754",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -25126,7 +25396,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7466",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7475",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7466",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7475"
+   ],
    "first_commit": "9bdc12b26c",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
@@ -25402,7 +25677,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:14080",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:14083",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:15901",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:14080",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:14083",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:15901"
+   ],
    "first_commit": "5281882cf0",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -25507,7 +25789,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6355",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6355"
+   ],
    "first_commit": "f42a9aa714",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -25708,7 +25993,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2412",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2412",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6230",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6230"
+   ],
    "first_commit": "080da82d3b",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26050,7 +26340,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6156",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6156"
+   ],
    "first_commit": "afe925f971",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26083,7 +26376,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2051",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2054",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5684",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2051",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2054",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5684"
+   ],
    "first_commit": "859276060a",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26116,7 +26416,15 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2444",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2479",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2888",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2444",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2479",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2888",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/upstream-code-algorithms.md:202"
+   ],
    "first_commit": "9a0b4653db",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -26182,7 +26490,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2646",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2646"
+   ],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -26215,7 +26526,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2644",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2644"
+   ],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -26248,7 +26562,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2646",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2646"
+   ],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -26281,7 +26598,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2479",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2479"
+   ],
    "first_commit": "9a0b4653db",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -26314,7 +26634,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2646",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2646"
+   ],
    "first_commit": "c649756156",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -26347,7 +26670,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17405",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17512",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17526",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17405",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17512",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17526"
+   ],
    "first_commit": "0c655e75ec",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26446,7 +26776,16 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16132",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16155",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16538",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16875",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16132",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16155",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16538",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16875"
+   ],
    "first_commit": "2612ae5c0e",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26479,7 +26818,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6262",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6262"
+   ],
    "first_commit": "e32fa5334c",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26551,7 +26893,18 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6248",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6271",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6501",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17344",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17358",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6248",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6271",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6501",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17344",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17358"
+   ],
    "first_commit": "e32fa5334c",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26584,7 +26937,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5662",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5662"
+   ],
    "first_commit": "258e09f22d",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26617,7 +26975,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16182",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16527",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16182",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16527"
+   ],
    "first_commit": "7d635fe051",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26650,7 +27013,16 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6492",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:14105",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:14875",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16527",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6492",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:14105",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:14875",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16527"
+   ],
    "first_commit": "c60259fa6a",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -26769,7 +27141,13 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/AMD_HIP.md:395",
-    "docs/AMD_HIP.md:398"
+    "docs/AMD_HIP.md:398",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4212",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4828",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6606",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4212",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4828",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6606"
    ],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
@@ -26803,7 +27181,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4831",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4831"
+   ],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -27354,7 +27735,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:399"
+    "docs/AMD_HIP.md:399",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4212",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4828",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4212",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4828"
    ],
    "first_commit": "23aaa0fdc1",
    "first_date": "2026-11-26",
@@ -27511,7 +27896,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4891",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6626",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4891",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6626"
+   ],
    "first_commit": "ec4e201c05",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -27577,7 +27967,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6596",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6596"
+   ],
    "first_commit": "8999231052",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
@@ -27616,7 +28009,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6001",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7543",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6001",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7543"
+   ],
    "first_commit": "19ee92a519",
    "first_date": "2026-11-27",
    "since": "v0.2.23",
@@ -28515,7 +28913,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INKLING_SM120.md:33",
-    "docs/INKLING_SM120.md:45"
+    "docs/INKLING_SM120.md:45",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1965",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1965"
    ],
    "first_commit": "4fca9fd414",
    "first_date": "2026-11-26",
@@ -28586,7 +28986,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INKLING_SM120.md:33",
-    "docs/INKLING_SM120.md:45"
+    "docs/INKLING_SM120.md:45",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1965",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1965"
    ],
    "first_commit": "1a8b39f39a",
    "first_date": "2026-11-26",
@@ -28693,7 +29095,17 @@
     "docs/INKLING_SM120.md:20",
     "docs/INKLING_SM120.md:33",
     "docs/INKLING_SM120.md:34",
-    "docs/INKLING_SM120.md:35"
+    "docs/INKLING_SM120.md:35",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1964",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4777",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6446",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6858",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7445",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1964",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4777",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6446",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6858",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7445"
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
@@ -28971,7 +29383,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_SM120.md:35"
+    "docs/INKLING_SM120.md:35",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1964",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1964"
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
@@ -29111,7 +29525,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_SM120.md:42"
+    "docs/INKLING_SM120.md:42",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1975",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1975"
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
@@ -29211,7 +29627,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16951",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17892",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16951",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17892"
+   ],
    "first_commit": "6e9415252e",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29244,7 +29665,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16951",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17892",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16951",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17892"
+   ],
    "first_commit": "6e9415252e",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29277,7 +29703,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2988",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2988"
+   ],
    "first_commit": "8c758f80db",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -29310,7 +29739,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17531",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17545",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17892",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17531",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17545",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17892"
+   ],
    "first_commit": "4655f3b533",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29417,7 +29853,15 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INKLING_SM120.md:41",
-    "docs/INKLING_SM120.md:55"
+    "docs/INKLING_SM120.md:55",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1964",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4777",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4876",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6858",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1964",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4777",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4876",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6858"
    ],
    "first_commit": "22f73e018a",
    "first_date": "2026-11-26",
@@ -29550,7 +29994,18 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5818",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5836",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5853",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5924",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5993",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5818",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5836",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5853",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5924",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5993"
+   ],
    "first_commit": "7a2518ceaa",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29595,7 +30050,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5877",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5894",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5877",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5894"
+   ],
    "first_commit": "e0ab3e241f",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29640,7 +30100,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5897",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5897"
+   ],
    "first_commit": "e0ab3e241f",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29673,7 +30136,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5898",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5898"
+   ],
    "first_commit": "e0ab3e241f",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29718,7 +30184,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5895",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5895"
+   ],
    "first_commit": "e0ab3e241f",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29751,7 +30220,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6154",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6154"
+   ],
    "first_commit": "afe925f971",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29784,7 +30256,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17364",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17512",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:17527",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17364",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17512",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:17527"
+   ],
    "first_commit": "fb5973183e",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -29823,7 +30302,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7361",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7361"
+   ],
    "first_commit": "e4fdcef21e",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -30390,7 +30872,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:4303",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6626",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:4303",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6626"
+   ],
    "first_commit": "4b164947c1",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -30667,7 +31154,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:13901",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:15992",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:13901",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:15992"
+   ],
    "first_commit": "64c224f3c1",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -30740,7 +31232,12 @@
     "docs/INKLING_TURBO.md:18",
     "docs/INKLING_TURBO.md:29",
     "docs/INKLING_TURBO.md:50",
-    "docs/INTEL_ARC.md:227"
+    "docs/INTEL_ARC.md:227",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2363",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2723",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2363",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2723",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/upstream-code-algorithms.md:221"
    ],
    "first_commit": "fa48f00d34",
    "first_date": "2026-11-26",
@@ -30774,7 +31271,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2293",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5682",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2293",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5682"
+   ],
    "first_commit": "2d96ef73c5",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -30980,7 +31484,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2618",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2618"
+   ],
    "first_commit": "ea67668361",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -31013,7 +31520,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2051",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5683",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2051",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5683"
+   ],
    "first_commit": "859276060a",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -31053,7 +31565,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/INKLING_KV.md:94"
+    "docs/INKLING_KV.md:94",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6155",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6155"
    ],
    "first_commit": "afe925f971",
    "first_date": "2026-11-23",
@@ -31087,7 +31601,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6148",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6148"
+   ],
    "first_commit": "afe925f971",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -31285,7 +31802,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6157",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6157"
+   ],
    "first_commit": "afe925f971",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -31318,7 +31838,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2414",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2414"
+   ],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -31351,7 +31874,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:2414",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:2414"
+   ],
    "first_commit": "835a4618e0",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -31417,7 +31943,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5484",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5484"
+   ],
    "first_commit": "e62e8448d8",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -33105,7 +33634,13 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/reports/expert-types-2026-11-24.md:46",
+    "docs/research/audit-fork-2026-11-04.md:98",
+    "docs/research/audit-fork-2026-11-04.md:187",
+    "docs/research/audit-fork-2026-11-04.ru.md:96",
+    "docs/research/audit-fork-2026-11-04.ru.md:182"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -34332,7 +34867,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1765,
+     "line": 1771,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -34398,7 +34933,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1773,
+     "line": 1779,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -37497,13 +38032,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3955,
+     "line": 3961,
      "backend": "hip",
      "fn": "env_on"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4529,
+     "line": 4535,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -37733,7 +38268,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4905,
+     "line": 4929,
      "value": "\"1\""
     }
    ],
@@ -37910,13 +38445,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3584,
+     "line": 3590,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4944,
+     "line": 4950,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38074,7 +38609,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5229,
+     "line": 5235,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38975,7 +39510,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5752",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5752"
+   ],
    "first_commit": "10fdac768f",
    "first_date": "2026-11-20",
    "since": "v0.2.18",
@@ -40331,7 +40869,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/MAC.md:263",
-    "docs/MAC.md:297"
+    "docs/MAC.md:297",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:316",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:316"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -40456,7 +40996,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/MAC.md:264",
-    "docs/MAC.md:298"
+    "docs/MAC.md:298",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:316",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:316"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -41128,7 +41670,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 14012,
+     "line": 14036,
      "value": "\"1\" if stream else \"0\""
     }
    ],
@@ -41736,7 +42278,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5428,
+     "line": 5657,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -41747,11 +42289,11 @@
    "engine_sets": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5426
+     "line": 5655
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5428
+     "line": 5657
     }
    ],
    "engine_defaults": [
@@ -41768,7 +42310,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 5184,
+     "line": 5208,
      "value": "\"1\""
     }
    ],
@@ -41988,7 +42530,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4904,
+     "line": 4928,
      "value": "\"1\""
     }
    ],
@@ -43686,7 +44228,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6555,
+     "line": 6561,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43721,7 +44263,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6566,
+     "line": 6572,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44029,7 +44571,15 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5392",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5392",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16029",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:16032",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16029",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:16032",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/upstream-code-algorithms.md:30"
+   ],
    "first_commit": "7aaa789a94",
    "first_date": "2026-11-22",
    "since": "v0.2.20",
@@ -45358,7 +45908,7 @@
    "launch_reads": [
     {
      "file": "terminal/setup.py",
-     "line": 9610
+     "line": 9634
     }
    ],
    "doc_mentions": [
@@ -45479,7 +46029,9 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/EXPERTDEC.md:33",
-    "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:85"
+    "docs/bench-results/2026-10-04-community-rx-6800-windows/README.md:85",
+    "docs/research/audit-fork-2026-11-04.md:102",
+    "docs/research/audit-fork-2026-11-04.ru.md:99"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -45662,7 +46214,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5083,
+     "line": 5089,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46275,7 +46827,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2369,
+     "line": 2379,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -46338,7 +46890,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2327,
+     "line": 2337,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -46371,7 +46923,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2326,
+     "line": 2336,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -46404,7 +46956,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2581,
+     "line": 2592,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46439,7 +46991,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2576,
+     "line": 2587,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46804,7 +47356,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2334,
+     "line": 2358,
      "value": "\"1\""
     }
    ],
@@ -46958,7 +47510,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2333,
+     "line": 2357,
      "value": "\"1\""
     }
    ],
@@ -47044,7 +47596,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 2335,
+     "line": 2359,
      "value": "\"0.0\""
     }
    ],
@@ -47176,7 +47728,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5172,
+     "line": 5379,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47479,7 +48031,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3715,
+     "line": 3844,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47681,19 +48233,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3462,
+     "line": 3590,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3478,
+     "line": 3606,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3496,
+     "line": 3624,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -47717,7 +48269,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5447,
+     "line": 5677,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47728,11 +48280,11 @@
    "engine_sets": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5450
+     "line": 5680
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5452
+     "line": 5682
     }
    ],
    "engine_defaults": [
@@ -47813,7 +48365,8 @@
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:30",
     "docs/bench-results/2026-10-12-community-gfx1103/README.md:153",
     "docs/bench-results/2026-10-20-0.2.1-idle-gpu/README.md:45",
-    "docs/bench-results/2026-11-22-community-rx-9070-xt/README.md:43"
+    "docs/bench-results/2026-11-22-community-rx-9070-xt/README.md:43",
+    "docs/reports/2026-11-20_23-forks-research.md:14"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -47834,7 +48387,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2829,
+     "line": 2951,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47863,6 +48416,78 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_I8_DP4A",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 88,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/workflow/tasks/ADAPTER-EXTRACTION/FAST_RUN_REPORT.md:6",
+    "docs/workflow/tasks/DIVERGENCE-TRACE/DOC_IMPL.md:16"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_FUSED_I8_PARITY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 82,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/workflow/tasks/ADAPTER-EXTRACTION/FAST_RUN_REPORT.md:6",
+    "docs/workflow/tasks/DIVERGENCE-TRACE/DOC_IMPL.md:16"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_IQ2S",
    "backends": [
     "cuda-hip"
@@ -47870,7 +48495,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3461,
+     "line": 3589,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -47905,7 +48530,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3477,
+     "line": 3605,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -47945,19 +48570,19 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2977,
+     "line": 3099,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3020,
+     "line": 3147,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3102,
+     "line": 3229,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48019,7 +48644,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3027,
+     "line": 3154,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48052,7 +48677,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3487,
+     "line": 3615,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48088,7 +48713,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2833,
+     "line": 2955,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48124,7 +48749,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3005,
+     "line": 3132,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48155,6 +48780,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_Q4NL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 3117,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:26",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:26",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md:17"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_Q50",
    "backends": [
     "cuda-hip",
@@ -48163,13 +48825,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2767,
+     "line": 2889,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3191,
+     "line": 3319,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48203,13 +48865,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2785,
+     "line": 2907,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3270,
+     "line": 3398,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48243,13 +48905,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2773,
+     "line": 2895,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3215,
+     "line": 3343,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48283,13 +48945,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2779,
+     "line": 2901,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3263,
+     "line": 3391,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -48329,13 +48991,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3021,
+     "line": 3148,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3610,
+     "line": 3738,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -48380,7 +49042,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2957,
+     "line": 3079,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48415,7 +49077,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2964,
+     "line": 3086,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48448,7 +49110,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2975,
+     "line": 3097,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48481,7 +49143,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2943,
+     "line": 3065,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48514,7 +49176,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3400,
+     "line": 3528,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48552,7 +49214,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3222,
+     "line": 3350,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -48591,7 +49253,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2837,
+     "line": 2959,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -48928,7 +49590,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3857,
+     "line": 3987,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49099,7 +49761,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2870,
+     "line": 2992,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49132,7 +49794,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2883,
+     "line": 3005,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49238,7 +49900,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3696,
+     "line": 3825,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49318,7 +49980,7 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3706,
+     "line": 3835,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49428,7 +50090,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4902,
+     "line": 4926,
      "value": "\"1\""
     }
    ],
@@ -49853,7 +50515,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3172,
+     "line": 3300,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -49886,7 +50548,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 2949,
+     "line": 3071,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50103,7 +50765,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2370,
+     "line": 2380,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -50180,7 +50842,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 81,
+     "line": 100,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50193,7 +50855,28 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:23",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:27",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5248",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5266",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:5919",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:7509",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:23",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:27",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5248",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5266",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:5919",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:7509",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md:18",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md:23",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md:62",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/H-report.md:30",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/upstream-code-algorithms.md:103",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/upstream-code-algorithms.md:107",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/evidence/a/N-upstream-4560d0379-blocked-review.md:78",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/evidence/a/upstream-4560d0379-metadata-corrections.md:10"
+   ],
    "first_commit": "fd5fc4aa76",
    "first_date": "2026-11-26",
    "since": "v0.2.23",
@@ -50213,7 +50896,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3415,
+     "line": 3543,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -50246,7 +50929,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3244,
+     "line": 3372,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -50279,7 +50962,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3229,
+     "line": 3357,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -50323,7 +51006,11 @@
    "engine_sets": [
     {
      "file": "engine/src/prefill/gemm_w16_parity.cu",
-     "line": 101
+     "line": 102
+    },
+    {
+     "file": "engine/src/prefill/gemm_w16_parity.cu",
+     "line": 104
     }
    ],
    "engine_defaults": [],
@@ -50372,7 +51059,8 @@
     "docs/NVIDIA_V100.md:133",
     "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:9",
     "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:10",
-    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:21"
+    "docs/bench-results/2026-10-07-v100-prompt-experts/README.md:21",
+    "docs/reports/2026-11-20_23-forks-research.md:9"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -51980,7 +52668,9 @@
    "doc_mentions": [
     "docs/AMD_HIP.md:313",
     "docs/AMD_HIP.md:423",
-    "docs/bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md:49"
+    "docs/bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md:49",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:13022",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:13022"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -52002,13 +52692,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1969,
+     "line": 1975,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1978,
+     "line": 1984,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -52061,7 +52751,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4906,
+     "line": 4930,
      "value": "\"1\""
     }
    ],
@@ -52473,7 +53163,11 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1287",
-    "docs/DETAILS.md:1652"
+    "docs/DETAILS.md:1652",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1334",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1335",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1334",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1335"
    ],
    "first_commit": "edef565b90",
    "first_date": "2026-11-19",
@@ -52916,7 +53610,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1348"
+    "docs/DETAILS.md:1348",
+    "docs/research/audit-fork-2026-11-04.md:70",
+    "docs/research/audit-fork-2026-11-04.md:185",
+    "docs/research/audit-fork-2026-11-04.ru.md:69",
+    "docs/research/audit-fork-2026-11-04.ru.md:180"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -52951,7 +53649,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1348"
+    "docs/DETAILS.md:1348",
+    "docs/research/audit-fork-2026-11-04.md:70",
+    "docs/research/audit-fork-2026-11-04.md:186",
+    "docs/research/audit-fork-2026-11-04.ru.md:69",
+    "docs/research/audit-fork-2026-11-04.ru.md:181"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -53789,7 +54491,10 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/release-notes-0.2.7.md:20"
+    "docs/release-notes-0.2.7.md:20",
+    "docs/reports/qwen38-verdict-32k.md:16",
+    "docs/reports/qwen38-verdict-32k.md:22",
+    "docs/reports/qwen38-verdict-32k.md:23"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54007,7 +54712,11 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/reports/qwen38-verdict-32k.md:16",
+    "docs/reports/qwen38-verdict-32k.md:26",
+    "docs/reports/qwen38-verdict-32k.md:27"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -54135,7 +54844,9 @@
     "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/README.md:19",
     "docs/bench-results/2026-10-09-community-gfx1151-ud-iq4xs-0.1.41/REPRODUCE.md:25",
     "docs/bench-results/2026-10-09-community-strix-halo-laptop-70w/README.md:14",
-    "docs/bench-results/2026-10-12-community-gfx1103/README.md:15"
+    "docs/bench-results/2026-10-12-community-gfx1103/README.md:15",
+    "docs/research/mmq-removed-by-upstream.md:48",
+    "docs/research/mmq-removed-by-upstream.ru.md:50"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -54163,13 +54874,13 @@
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3547,
+     "line": 3675,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/prefill/moe_fused_iq.cu",
-     "line": 3638,
+     "line": 3766,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -54333,7 +55044,12 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:641",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1921",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:641",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1921"
+   ],
    "first_commit": "759ccf6c68",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -55745,7 +56461,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2591,
+     "line": 2602,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55834,7 +56550,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2545,
+     "line": 2556,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -55873,7 +56589,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2551,
+     "line": 2562,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -55907,7 +56623,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2573,
+     "line": 2584,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -56329,6 +57045,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_ATT_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2114,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/profile-q36.md:89",
+    "docs/profile-q36.md:95",
+    "docs/profile-q36.md:202",
+    "docs/research/audit-fork-2026-11-04.md:175",
+    "docs/research/audit-fork-2026-11-04.ru.md:170",
+    "docs/research/rejected-levers.md:18",
+    "docs/research/rejected-levers.ru.md:18"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_BLAS_F32",
    "backends": [
     "cuda-hip"
@@ -56336,7 +57093,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2368,
+     "line": 2454,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56369,7 +57126,13 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5517,
+     "line": 5756,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5761,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56383,7 +57146,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN36.md:110"
+    "docs/QWEN36.md:110",
+    "docs/research/audit-fork-2026-11-04.md:172",
+    "docs/research/audit-fork-2026-11-04.ru.md:167"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56397,19 +57162,19 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_CKPT_EVERY",
+   "name": "STRATA_Q36_DIVERGENCE_TRACE",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2233,
+     "line": 1782,
      "backend": "cuda-hip",
-     "fn": "envn"
+     "fn": "divergence_env_is_one"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -56417,32 +57182,34 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "opt-in",
-   "owner": "qwen35/q36",
-   "note": "PR #6508: token interval between GDN state checkpoints in strata-q36",
+   "doc_mentions": [
+    "docs/workflow/tasks/DIVERGENCE-TRACE/REVIEW_REPORT.md:43"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_CKPT_N",
+   "name": "STRATA_Q36_DIVERGENCE_TRACE_FLOATS",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2232,
+     "line": 1784,
      "backend": "cuda-hip",
-     "fn": "envn"
+     "fn": "divergence_env_is_one"
     }
    ],
-   "parse": "flag",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -56451,14 +57218,47 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "opt-in",
-   "owner": "qwen35/q36",
-   "note": "PR #6508: max GDN state checkpoints kept in strata-q36 serve mode",
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_DIVERGENCE_TRACE_LAYER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1786,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "-1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -56470,13 +57270,13 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5557,
+     "line": 5786,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5557,
+     "line": 5786,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56502,14 +57302,57 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_FIXED_SLOTS",
+   "name": "STRATA_Q36_EXPERT_CACHE_MB",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3446,
+     "line": 1729,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4708,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QUICKSTART.ru.md:88",
+    "docs/reports/2026-11-20_23-fork-report.md:30",
+    "docs/reports/2026-11-20_23-llama-compare.md:31"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2144,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56523,7 +57366,288 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/QWEN36.md:91"
+    "docs/reports/2026-11-20_23-fa-v2.md:18",
+    "docs/research/fa-attention.md:36",
+    "docs/research/fa-attention.ru.md:35"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_LAYER",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2128,
+     "backend": "cuda-hip",
+     "fn": "knob"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/reports/2026-11-24-upstream-merge-candidate-review.md:50",
+    "docs/research/fa-attention.md:31",
+    "docs/research/fa-attention.ru.md:30",
+    "docs/research/stock-vs-fork-2026-11-08.md:40",
+    "docs/research/stock-vs-fork-2026-11-08.ru.md:39",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:25",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:25"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_LOG",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2912,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/fa-attention.md:35",
+    "docs/research/fa-attention.ru.md:34"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_PROF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 1768,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/reports/2026-11-20_23-fa-v2.md:16",
+    "docs/reports/2026-11-24-upstream-merge-candidate-review.md:50",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:26",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:26"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FA_TILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2129,
+     "backend": "cuda-hip",
+     "fn": "knob"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/research/fa-attention.md:25",
+    "docs/research/fa-attention.md:32",
+    "docs/research/fa-attention.ru.md:24",
+    "docs/research/fa-attention.ru.md:31"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FDEC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2130,
+     "backend": "cuda-hip",
+     "fn": "knob"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/reports/2026-11-23-fdec-q4.md:48",
+    "docs/reports/2026-11-24-fdec-verdict.md:12",
+    "docs/reports/2026-11-24-upstream-merge-candidate-review.md:50",
+    "docs/reports/integration-combo-2026-11-24.md:15",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:27",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:27",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md:62"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FDEC_CHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2162,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3024,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/reports/2026-11-24-fdec-verdict.md:11",
+    "docs/reports/integration-combo-2026-11-24.md:15",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md:62"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_FIXED_SLOTS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3955,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/QWEN36.md:91",
+    "docs/research/super-chunk.md:58",
+    "docs/research/super-chunk.md:64",
+    "docs/research/super-chunk.ru.md:57",
+    "docs/research/super-chunk.ru.md:63",
+    "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/IMPL_PLAN.md:9",
+    "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/TASK_IDEA.md:4",
+    "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/TASK_IDEA.md:25"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -56544,7 +57668,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4279,
+     "line": 4561,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56577,7 +57701,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4361,
+     "line": 4644,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56603,69 +57727,6 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_MTP_SAMPLED",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4777,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4903,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5180,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": null,
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "opt-in",
-   "owner": "qwen35/q36",
-   "note": "PR #6536: allow MTP drafting on sampled (non-greedy) strata-q36 requests",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
    "name": "STRATA_Q36_NO_EXT",
    "backends": [
     "cuda-hip"
@@ -56673,7 +57734,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2899,
+     "line": 3100,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56686,7 +57747,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/profile-q36.md:90"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -56706,7 +57769,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 1996,
+     "line": 2182,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56739,13 +57802,13 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4276,
+     "line": 4558,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4301,
+     "line": 4583,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56778,7 +57841,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2406,
+     "line": 2492,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56792,6 +57855,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/profile-q36.md:91",
     "docs/QWEN36.md:118"
    ],
    "first_commit": "4058aa782b",
@@ -56806,14 +57870,14 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_PEER_FIXED",
+   "name": "STRATA_Q36_P4",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3510,
+     "line": 3186,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -56826,198 +57890,66 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "opt-in",
-   "owner": "qwen35/q36",
-   "note": "PR #6425: keep strata-q36 peer-device expert placement fixed without dynamic swaps",
+   "doc_mentions": [
+    "docs/reports/2026-11-20_23-fork-report.md:29",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:39",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:39",
+    "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/IMPL_PLAN.md:10",
+    "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/TASK_IDEA.md:6"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_PEER_SWAPS",
+   "name": "STRATA_Q36_PINNED_LAYERS",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3513,
+     "line": 2131,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "knob"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
-   "code_default": "4",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "opt-in",
-   "owner": "qwen35/q36",
-   "note": "PR #6425: dynamic expert swaps on strata-q36 peer device",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_Q36_PEER_SWAP_MIB",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3518,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "int",
-   "default_state": null,
-   "code_default": "512",
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "opt-in",
-   "owner": "qwen35/q36",
-   "note": "PR #6425: VRAM budget in MiB for strata-q36 peer-device expert swaps",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_Q36_PEER_SWAP_QUIET",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3524,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "opt-in",
-   "owner": "qwen35/q36",
-   "note": "PR #6425: suppress per-swap diagnostic logs in strata-q36 peer mode",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_Q36_PEER_VERIFY",
-   "backends": [
-    "cuda-hip"
+   "doc_mentions": [
+    "docs/profile-q36.md:142",
+    "docs/research/fa-attention.md:33",
+    "docs/research/fa-attention.ru.md:32",
+    "docs/research/full-measurement-report.md:368",
+    "docs/research/full-measurement-report.ru.md:367",
+    "docs/research/llama-fork-report.md:329",
+    "docs/research/llama-fork-report.ru.md:325",
+    "docs/research/strata-fork-report.md:276",
+    "docs/research/strata-fork-report.md:333",
+    "docs/research/strata-fork-report.ru.md:271",
+    "docs/research/strata-fork-report.ru.md:326"
    ],
-   "reads": [
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4476,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "research",
-   "owner": "qwen35/q36",
-   "note": "PR #6425: diagnostic check comparing peer-device vs local expert outputs",
-   "retire_after": "",
-   "retired_in": ""
-  },
-  {
-   "name": "STRATA_Q36_PEER_VS_C0",
-   "backends": [
-    "cuda-hip"
-   ],
-   "reads": [
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3210,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3365,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4391,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4476,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    }
-   ],
-   "parse": "flag",
-   "default_state": "off",
-   "code_default": null,
-   "engine_sets": [],
-   "engine_defaults": [],
-   "launch_files": [],
-   "launch_sets": [],
-   "launch_reads": [],
-   "doc_mentions": [],
-   "first_commit": "43da4fda21",
-   "first_date": "2026-11-22",
-   "since": "v0.2.20",
-   "last_commit": "43da4fda21",
-   "last_date": "2026-11-22",
-   "status": "research",
-   "owner": "qwen35/q36",
-   "note": "PR #6425: diagnostic benchmark comparing peer-device vs card-0 latency",
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
    "retire_after": "",
    "retired_in": ""
   },
@@ -57029,7 +57961,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5518,
+     "line": 5757,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57055,6 +57987,47 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_PROFILE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2111,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/profile-q36.md:1",
+    "docs/profile-q36.md:12",
+    "docs/profile-q36.md:194",
+    "docs/profile-q36.md:198",
+    "docs/reports/2026-11-20_23-fa-v2.md:41",
+    "docs/research/super-chunk.md:82",
+    "docs/research/super-chunk.ru.md:80"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_READ_WINDOWS",
    "backends": [
     "cuda-hip"
@@ -57062,12 +58035,12 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 4740,
+     "line": 2132,
      "backend": "cuda-hip",
-     "fn": "getenv"
+     "fn": "knob"
     }
    ],
-   "parse": "int",
+   "parse": "string",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -57077,7 +58050,19 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/QWEN36.md:67",
-    "docs/QWEN36.md:225"
+    "docs/QWEN36.md:225",
+    "docs/research/fa-attention.md:33",
+    "docs/research/fa-attention.ru.md:32",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:30",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:30",
+    "docs/workflow/README.md:151",
+    "docs/workflow/tasks/CANARY-001/DECISION_RECORD.md:9",
+    "docs/workflow/tasks/CANARY-001/DOC_IMPL.md:4",
+    "docs/workflow/tasks/CANARY-001/IMPL_PLAN.md:3",
+    "docs/workflow/tasks/CANARY-001/IMPL_PLAN.md:4",
+    "docs/workflow/tasks/CANARY-001/REVIEW_REPORT.md:17",
+    "docs/workflow/tasks/CANARY-001/REVIEW_REPORT.md:21",
+    "docs/workflow/tasks/CANARY-001/TASK_IDEA.md:3"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -57091,14 +58076,119 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_Q36_STREAM_ALL",
+   "name": "STRATA_Q36_REBALANCE",
    "backends": [
     "cuda-hip"
    ],
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 3127,
+     "line": 1999,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "32",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_ROUTE_FUSED_MASK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_route_adapter.cuh",
+     "line": 24,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/workflow/tasks/ADAPTER-ROUTE/IMPL_PLAN.md:3"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_ROUTE_SELECTOR",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2198,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/workflow/tasks/ADAPTER-EXTRACTION/REVIEW_REPORT.md:49",
+    "docs/workflow/tasks/ADAPTER-ROUTE/IMPL_PLAN.md:3",
+    "docs/workflow/tasks/ADAPTER-ROUTE/REVIEW_REPORT.md:32"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_ROUTE_TRACE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_route_adapter.cuh",
+     "line": 36,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57111,7 +58201,112 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/workflow/tasks/ADAPTER-ROUTE/IMPL_PLAN.md:3"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_STAGING_ONE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3794,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3801,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3866,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3872,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4641,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 4784,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/reports/2026-11-24-fdec-verdict.md:30",
+    "docs/workflow/tasks/STREAM-DEPTH-3-4/DOC_IMPL.md:3",
+    "docs/workflow/tasks/STREAM-DEPTH-3-4/IMPL_PLAN.md:7",
+    "docs/workflow/tasks/STREAM-DEPTH-3-4/REVIEW_REPORT.md:39"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_STREAM_ALL",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3808,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/profile-q36.md:92"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -57124,6 +58319,120 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q36_STREAM_DEPTH",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 3797,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/workflow/tasks/STREAM-DEPTH-3-4/DOC_IMPL.md:3",
+    "docs/workflow/tasks/STREAM-DEPTH-3-4/IMPL_PLAN.md:7",
+    "docs/workflow/tasks/STREAM-DEPTH-3-4/REVIEW_REPORT.md:38",
+    "docs/workflow/tasks/STREAM-DEPTH-3-4/TASK_IDEA.md:6"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_SUPER_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2127,
+     "backend": "cuda-hip",
+     "fn": "knob"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/profile-q36.md:171",
+    "docs/research/kernel-progress.md:17",
+    "docs/research/kernel-progress.ru.md:17",
+    "docs/research/stock-vs-fork-2026-11-08.md:41",
+    "docs/research/stock-vs-fork-2026-11-08.ru.md:40",
+    "docs/research/super-chunk.md:15",
+    "docs/research/super-chunk.md:117",
+    "docs/research/super-chunk.ru.md:15",
+    "docs/research/super-chunk.ru.md:113"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_Q36_SWAPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 2000,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "8",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "",
+   "owner": "",
+   "note": "",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q36_VDEBUG",
    "backends": [
     "cuda-hip"
@@ -57131,7 +58440,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2468,
+     "line": 2554,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57164,7 +58473,7 @@
    "reads": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 2407,
+     "line": 2493,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -57337,13 +58646,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_hc.cu",
-     "line": 515,
+     "line": 518,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -57354,8 +58663,8 @@
    "first_commit": "b6644b8ca0",
    "first_date": "2026-12-04",
    "since": "v0.2.28",
-   "last_commit": "58763cd3c7",
-   "last_date": "2026-12-04",
+   "last_commit": "ce3a957d8c",
+   "last_date": "2026-12-05",
    "status": "rollback",
    "owner": "q4lite",
    "note": "strata-q4-lite decode, one token: the hyper-connection read in two launches (norm + rotation + down + inject, then up + mix) with explicit non-contracted products so the result is bit-identical to the three-kernel path. Default on from sm_75 (and on every HIP card); below sm_75 (V100, P40) the default is off, because the one-kernel form is 4.7 percent slower there (V100 Compact plain decode 88.9 against 93.1 tok/s, same ids). STRATA_Q4_D_HC=1 forces it on everywhere, 0 turns it off everywhere.",
@@ -57705,7 +59014,7 @@
     },
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 290,
+     "line": 292,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -57716,11 +59025,11 @@
    "engine_sets": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 290
+     "line": 292
     },
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 293
+     "line": 295
     }
    ],
    "engine_defaults": [],
@@ -57780,7 +59089,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 271,
+     "line": 273,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58037,13 +59346,13 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 467,
+     "line": 488,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 481,
+     "line": 502,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -58122,7 +59431,7 @@
     },
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 291,
+     "line": 293,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -58133,11 +59442,11 @@
    "engine_sets": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 291
+     "line": 293
     },
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 294
+     "line": 296
     }
    ],
    "engine_defaults": [],
@@ -58519,7 +59828,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 392,
+     "line": 413,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58552,7 +59861,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 411,
+     "line": 432,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58608,8 +59917,7 @@
    "owner": "L32-SYCL",
    "note": "Intel Arc (SYCL), Xe2 (Battlemage) only: when STRATA_PROMPT_ATTN_XMX is not set, the strata-q4-lite port sets it to 1 once, so the prompt attention of the QSA layers runs on the XMX kernel (the port keeps FP16 KV pools, which the int8 ESIMD prompt attention refuses; before, the prompt path was on the per-batch decode-attention fallback). B70: prefill +9 to +13.5 percent, decode and VRAM unchanged, golden and MTP greedy identical. STRATA_Q4_PROMPT_XMX=0 restores the old path. Other devices: unchanged.",
    "retire_after": "",
-   "retired_in": "",
-   "default": "on on Xe2 (unset, or any value not starting with 0)"
+   "retired_in": ""
   },
   {
    "name": "STRATA_Q4_STAGE_PROF",
@@ -58642,8 +59950,7 @@
    "owner": "L32-SYCL",
    "note": "Intel Arc (SYCL) strata-q4-lite port, measurement only: STRATA_Q4_STAGE_PROF=1 prints a per-stage time profile of the prompt batches (and the sub-stages inside the GDN and QSA mixers and the 64-token chunk recurrence) after every batch. It synchronises the stream at every mark, so it slows the run: never set it for a speed number.",
    "retire_after": "",
-   "retired_in": "",
-   "default": "unset (off)"
+   "retired_in": ""
   },
   {
    "name": "STRATA_Q4_TC_MIN_N",
@@ -58986,7 +60293,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4904,
+     "line": 4928,
      "value": "\"1\""
     }
    ],
@@ -59225,7 +60532,7 @@
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5429,
+     "line": 5658,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59242,11 +60549,11 @@
    "engine_sets": [
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5425
+     "line": 5654
     },
     {
      "file": "engine/src/qwen35/q36_engine.cu",
-     "line": 5429
+     "line": 5658
     }
    ],
    "engine_defaults": [
@@ -59263,7 +60570,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4904,
+     "line": 4928,
      "value": "\"1\""
     }
    ],
@@ -59479,7 +60786,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4906,
+     "line": 4930,
      "value": "\"1\""
     }
    ],
@@ -59619,7 +60926,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2111,
+     "line": 2117,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60163,7 +61470,7 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2951,
+     "line": 2957,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60199,7 +61506,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2339,
+     "line": 2349,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -60233,7 +61540,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 2517,
+     "line": 2527,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -60581,7 +61888,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4476,
+     "line": 4500,
      "value": "base.get(\"ramKeep\""
     }
    ],
@@ -61039,7 +62346,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 9585,
+     "line": 9609,
      "value": "6"
     },
     {
@@ -61061,7 +62368,11 @@
     "docs/bench-results/2026-10-04-community-4090-32gb-ram-512k/README.md:105",
     "docs/bench-results/2026-10-04-community-4090-agents-vs-dense-27b/README.md:17",
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:29",
-    "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:201"
+    "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:201",
+    "docs/research/audit-fork-2026-11-04.md:124",
+    "docs/research/audit-fork-2026-11-04.md:126",
+    "docs/research/audit-fork-2026-11-04.ru.md:120",
+    "docs/research/audit-fork-2026-11-04.ru.md:122"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -61123,7 +62434,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 8015,
+     "line": 8039,
      "value": "frozenset({\"0\""
     }
    ],
@@ -61513,13 +62824,19 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/core/verify.cpp",
+     "line": 1559,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/program/generate.cpp",
      "line": 16914,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
-   "parse": "string",
+   "parse": "flag",
    "default_state": null,
    "code_default": null,
    "engine_sets": [],
@@ -61762,7 +63079,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 1743,
+     "line": 1749,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61825,17 +63142,17 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 323,
+     "line": 325,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 2377,
+     "line": 2401,
      "value": "7"
     },
     {
      "file": "terminal/setup.py",
-     "line": 5185,
+     "line": 5209,
      "value": "\"0\""
     },
     {
@@ -63127,7 +64444,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 2998,
+     "line": 3004,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63246,7 +64563,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4906,
+     "line": 4930,
      "value": "\"1\""
     }
    ],
@@ -64047,7 +65364,17 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1361"
+    "docs/DETAILS.md:1361",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6141",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6156",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6159",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6166",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:6829",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6141",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6156",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6159",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6166",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:6829"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -64421,7 +65748,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6586",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6586"
+   ],
    "first_commit": "eb2c0b23d5",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -64454,7 +65784,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6586",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6586"
+   ],
    "first_commit": "eb2c0b23d5",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -64487,7 +65820,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6067",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6067"
+   ],
    "first_commit": "3ebe837242",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -64520,7 +65856,16 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5599",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6434",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:6600",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5599",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5646",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6434",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:6600"
+   ],
    "first_commit": "a0fb0fe080",
    "first_date": "2026-11-23",
    "since": "v0.2.21",
@@ -65372,7 +66717,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/MULTI_GPU.md:251"
+    "docs/MULTI_GPU.md:251",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1776",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1776"
    ],
    "first_commit": "4285678952",
    "first_date": "2026-11-23",
@@ -65483,7 +66830,18 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:288"
+    "docs/DETAILS.md:288",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:773",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:783",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:795",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1368",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.en.md:1393",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:773",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:783",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:795",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1368",
+    "docs/upstream-merges/4560d0379348-c54211739bf8-2026-11-28.ru.md:1393",
+    "docs/workflow/tasks/UPSTREAM-4560D0379/upstream-code-algorithms.md:49"
    ],
    "first_commit": "7ab0d923c2",
    "first_date": "2026-11-25",
@@ -68008,7 +69366,13 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/INTEL.md:326",
-    "docs/INTEL.md:448"
+    "docs/INTEL.md:448",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5724",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5748",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:5754",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5724",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5748",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:5754"
    ],
    "first_commit": "9b61b6918f",
    "first_date": "2026-11-23",
@@ -69290,7 +70654,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:147"
+    "docs/DETAILS.md:147",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2547",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:2577",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2547",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:2577"
    ],
    "first_commit": "724bbbed72",
    "first_date": "2026-11-23",
@@ -70218,7 +71586,7 @@
    "launch_sets": [
     {
      "file": "terminal/setup.py",
-     "line": 4905,
+     "line": 4929,
      "value": "\"1\""
     }
    ],
@@ -70590,7 +71958,9 @@
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:30",
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:33",
     "docs/bench-results/2026-10-09-community-rtx-3060-0141/README.md:201",
-    "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:98"
+    "docs/bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md:98",
+    "docs/research/audit-fork-2026-11-04.md:125",
+    "docs/research/audit-fork-2026-11-04.ru.md:122"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -70761,7 +72131,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4548,
+     "line": 4554,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71371,19 +72741,19 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3851,
+     "line": 3857,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3879,
+     "line": 3885,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3890,
+     "line": 3896,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -71518,7 +72888,13 @@
     "docs/bench-results/2026-10-05-community-arc-b65/BUILD.md:91",
     "docs/bench-results/2026-10-05-community-arc-b65/README.md:54",
     "docs/bench-results/2026-10-07-community-arc-b65-v01402/BUILD.md:89",
-    "docs/bench-results/2026-10-07-community-arc-b65-v01402/README.md:32"
+    "docs/bench-results/2026-10-07-community-arc-b65-v01402/README.md:32",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1725",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1741",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:1745",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1725",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1741",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:1745"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
@@ -71769,7 +73145,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4684,
+     "line": 4690,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72062,7 +73438,10 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:13727",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:13727"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -72103,7 +73482,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:1565"
+    "docs/DETAILS.md:1565",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.en.md:13727",
+    "docs/upstream-merges/d46f5f268f8e-cc195b909a1a-2026-11-25.ru.md:13727"
    ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
