@@ -831,8 +831,9 @@ struct Options {
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
-    std::string ple_aple;              ///< --ple-aple PATH: Adaptive PLE hot RAM cache (.aple; auto-loaded if present, built from --ple-mask if absent)
-    std::string ple_mask;              ///< --ple-mask PATH[,PATH...]: language bitmasks (bitwise OR) for Adaptive PLE
+    std::string ple_aple;              ///< --ple-aple PATH: Adaptive PLE hot RAM cache (.aple; auto-loaded if present, built from --ple-hot/--ple-mask if absent)
+    std::string ple_mask;              ///< --ple-hot / --ple-mask PATH[,PATH...]: Tier 1 (Hot) language bitmasks (bitwise OR)
+    std::string ple_warm;              ///< --ple-warm PATH[,PATH...]: Tier 2 (Warm) language bitmasks (Q4_0 when source > 4.5 bpw)
     std::string ple_bundles;           ///< --ple-bundles PATH[,PATH...]: optional .plebundle files for mix2/mix3 cache-line bursts
     bool ple_miss_zero = false;        ///< --ple-miss-zero: RAM-only Adaptive PLE (misses return 0.0 instead of SSD read)
     bool ple_cold_q2 = false;          ///< --ple-cold-q2: mixed-precision RAM-only Adaptive PLE (Hot + Q2_NL Cold in RAM, 0 SSD)
@@ -1260,13 +1261,14 @@ void usage() {
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
                  "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
-        "  --ple-aple PATH      Adaptive PLE (.aple) hot RAM tier (loaded if present; built from --ple-mask if absent)\n"
-        "  --ple-mask PATH,...  one or more .plemask bitmasks (bitwise OR, e.g. en.plemask,ru.plemask) for Adaptive PLE\n"
+        "  --ple-aple PATH      Adaptive PLE (.aple) hot RAM tier (loaded if present; built from --ple-hot/--ple-mask if absent)\n"
+        "  --ple-hot PATH,...   Tier 1 (Hot) .plemask bitmasks (alias: --ple-mask; Q5_0 from high-prec source, or native IQ4_NL)\n"
+        "  --ple-warm PATH,...  Tier 2 (Warm) .plemask bitmasks (Q4_0 from high-prec source; merged into Hot if source is IQ4_NL)\n"
         "  --ple-bundles P,...  optional .plebundle files for mix2/mix3 8-head cache-line bursts\n"
         "  --ple-miss-zero      RAM-only Adaptive PLE: misses return 0.0 instead of reading from SSD\n"
-        "  --ple-cold-q2        Mixed-precision RAM-only Adaptive PLE: Hot rows + 2.5-bit Q2_NL Cold rows in RAM (0 SSD)\n"
-        "  --cjk-ban-file PATH  uint32_t[] token IDs to suppress (e.g. CJK) via GPU logit bias\n"
-        "  --ban-cjk auto|on|off  when to apply --cjk-ban-file (default: auto = ban unless prompt contains CJK)\n"
+        "  --ple-cold-q2        Mixed-precision RAM-only Adaptive PLE: Hot/Warm rows + 2.5-bit Q2_NL Cold rows in RAM (0 SSD)\n"
+        "  --script-ban-file P  uint32_t[] foreign-script token IDs to suppress via GPU logit bias (alias: --cjk-ban-file)\n"
+        "  --ban-scripts MODE   auto|on|off for --script-ban-file (alias: --ban-cjk; default auto = ban unless prompt uses that script)\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
                  "                       mlock elsewhere), so no SSD read sits on the prompt or token path\n"
@@ -4084,12 +4086,13 @@ int main(int argc, char** argv) {
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
         else if (a == "--ple-aple") o.ple_aple = next("--ple-aple");
-        else if (a == "--ple-mask") o.ple_mask = next("--ple-mask");
+        else if (a == "--ple-mask" || a == "--ple-hot") o.ple_mask = next(a.c_str());
+        else if (a == "--ple-warm") o.ple_warm = next("--ple-warm");
         else if (a == "--ple-bundles") o.ple_bundles = next("--ple-bundles");
         else if (a == "--ple-miss-zero") o.ple_miss_zero = true;
         else if (a == "--ple-cold-q2") o.ple_cold_q2 = true;
-        else if (a == "--cjk-ban-file") o.cjk_ban_file = next("--cjk-ban-file");
-        else if (a == "--ban-cjk") o.ban_cjk = next("--ban-cjk");
+        else if (a == "--cjk-ban-file" || a == "--script-ban-file") o.cjk_ban_file = next(a.c_str());
+        else if (a == "--ban-cjk" || a == "--ban-scripts") o.ban_cjk = next(a.c_str());
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
@@ -6567,29 +6570,22 @@ int main(int argc, char** argv) {
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
         // Adaptive PLE (.aple + --ple-mask): use explicit paths, or auto-detect sibling <ple_gguf_stem>.aple when --ple-io was not forced to ram/mmap.
-        if (!o.ple_mask.empty()) {
+        auto split_csv = [](const std::string& s, std::vector<std::string>& out) {
             size_t start = 0;
-            while (start < o.ple_mask.size()) {
-                const size_t comma = o.ple_mask.find(',', start);
-                const std::string item = o.ple_mask.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-                if (!item.empty()) pio.mask_paths.push_back(item);
+            while (start < s.size()) {
+                const size_t comma = s.find(',', start);
+                const std::string item = s.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                if (!item.empty()) out.push_back(item);
                 if (comma == std::string::npos) break;
                 start = comma + 1;
             }
-        }
-        if (!o.ple_bundles.empty()) {
-            size_t start = 0;
-            while (start < o.ple_bundles.size()) {
-                const size_t comma = o.ple_bundles.find(',', start);
-                const std::string item = o.ple_bundles.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
-                if (!item.empty()) pio.bundle_paths.push_back(item);
-                if (comma == std::string::npos) break;
-                start = comma + 1;
-            }
-        }
+        };
+        if (!o.ple_mask.empty()) split_csv(o.ple_mask, pio.mask_paths);
+        if (!o.ple_warm.empty()) split_csv(o.ple_warm, pio.warm_mask_paths);
+        if (!o.ple_bundles.empty()) split_csv(o.ple_bundles, pio.bundle_paths);
         if (!o.ple_aple.empty()) {
             pio.aple_path = o.ple_aple;
-        } else if (!pio.mask_paths.empty()) {
+        } else if (!pio.mask_paths.empty() || !pio.warm_mask_paths.empty()) {
             pio.aple_path = std::filesystem::path(o.ple_gguf).replace_extension(".aple").string();
         } else if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
             std::filesystem::path auto_aple = std::filesystem::path(o.ple_gguf).replace_extension(".aple");
@@ -6599,7 +6595,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata generate: Adaptive PLE auto-detected %s\n", pio.aple_path.c_str());
             }
         }
-        if (!pio.aple_path.empty() || !pio.mask_paths.empty()) {
+        if (!pio.aple_path.empty() || !pio.mask_paths.empty() || !pio.warm_mask_paths.empty()) {
             pio.mode = strata::kernels::PleIo::Direct;
             pio.lock = false;
             pio.miss_zero = o.ple_miss_zero;
@@ -8848,7 +8844,7 @@ int main(int argc, char** argv) {
                     cjk_ban_ids.push_back(id);
                 }
             }
-            std::fprintf(stderr, "strata generate: CJK token filter loaded (%zu tokens, mode=%s) from %s\n",
+            std::fprintf(stderr, "strata generate: foreign-script token filter loaded (%zu tokens, mode=%s) from %s\n",
                          cjk_ban_ids.size(), o.ban_cjk.c_str(), o.cjk_ban_file.c_str());
         }
     }

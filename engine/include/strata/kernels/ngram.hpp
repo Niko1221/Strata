@@ -183,7 +183,8 @@ struct PleIoOptions {
     /// rows into RAM in O(1) via bitmap+rank; otherwise builds the hot tier from mask_paths (bitwise OR) by
     /// streaming the GGUF once and writes aple_path for instant subsequent startups. Misses fall back to Direct SSD.
     std::string aple_path;
-    std::vector<std::string> mask_paths;
+    std::vector<std::string> mask_paths;    ///< Tier 1 (Hot, --ple-hot / --ple-mask): Q5_0 from high-prec source, or native IQ4_NL
+    std::vector<std::string> warm_mask_paths; ///< Tier 2 (Warm, --ple-warm): Q4_0 from high-prec source (merged into Hot if source is <= 4.5 bpw)
     std::vector<std::string> bundle_paths;  ///< optional .plebundle files for mix2/mix3 8-head cache-line bursts
     bool miss_zero = false;          ///< RAM-only Adaptive PLE: misses return +0.0f instead of reading from SSD
     bool cold_q2 = false;            ///< Mixed-precision RAM-only Adaptive PLE: cold rows quantized to Q2_NL (2.5 bpw) in RAM

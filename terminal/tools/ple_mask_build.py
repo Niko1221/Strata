@@ -160,20 +160,51 @@ def load_tokenizer(tok_dir: pathlib.Path) -> ST.Tokenizer:
     return ST.Tokenizer(toks, merges, ttype)
 
 
-def is_cjk_text(s: str) -> bool:
+SCRIPT_RANGES: dict[str, tuple[tuple[int, int], ...]] = {
+    "cyrillic": ((0x0400, 0x052F),),
+    "cjk": ((0x4E00, 0x9FFF), (0x3400, 0x4DBF), (0xF900, 0xFAFF), (0x3000, 0x303F), (0xFF00, 0xFFEF), (0x20000, 0x2FA1F)),
+    "kana": ((0x3040, 0x30FF),),
+    "hangul": ((0xAC00, 0xD7AF), (0x1100, 0x11FF), (0x3130, 0x318F)),
+    "arabic": ((0x0600, 0x06FF), (0x0750, 0x077F), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)),
+    "devanagari": ((0x0900, 0x097F),),
+    "hebrew": ((0x0590, 0x05FF),),
+    "thai": ((0x0E00, 0x0E7F),),
+}
+
+LANG_SCRIPTS: dict[str, tuple[str, ...]] = {
+    "en": (), "code": (), "de": (), "fr": (), "es": (), "it": (), "pt": (), "pl": (), "nl": (), "tr": (), "vi": (),
+    "ru": ("cyrillic",), "uk": ("cyrillic",), "bg": ("cyrillic",), "sr": ("cyrillic",), "be": ("cyrillic",), "kk": ("cyrillic",),
+    "zh": ("cjk",), "yue": ("cjk",),
+    "ja": ("cjk", "kana"),
+    "ko": ("hangul",),
+    "ar": ("arabic",), "fa": ("arabic",), "ur": ("arabic",),
+    "hi": ("devanagari",), "mr": ("devanagari",), "ne": ("devanagari",),
+    "he": ("hebrew",),
+    "th": ("thai",),
+}
+
+
+def has_banned_script(s: str, banned_ranges: list[tuple[int, int]]) -> bool:
     for ch in s:
         o = ord(ch)
-        if (0x4E00 <= o <= 0x9FFF or 0x3400 <= o <= 0x4DBF or 0xF900 <= o <= 0xFAFF or
-                0x3000 <= o <= 0x303F or 0x3040 <= o <= 0x30FF or 0xAC00 <= o <= 0xD7AF or
-                0xFF00 <= o <= 0xFFEF or 0x20000 <= o <= 0x2FA1F):
-            return True
+        for lo, hi in banned_ranges:
+            if lo <= o <= hi:
+                return True
     return False
 
 
-def export_cjk_ban(tok_dir: pathlib.Path, out_path: pathlib.Path) -> int:
-    """Export all CJK/Kana/Hangul token IDs from vocab.json as raw little-endian uint32[]."""
+def export_script_ban(tok_dir: pathlib.Path, out_path: pathlib.Path, allow_langs: list[str]) -> int:
+    """Export all token IDs from scripts not used by allow_langs as raw little-endian uint32[]."""
+    allowed_scripts: set[str] = set()
+    for lang in allow_langs:
+        allowed_scripts.update(LANG_SCRIPTS.get(lang.strip().lower(), ()))
+    banned_ranges: list[tuple[int, int]] = []
+    banned_names: list[str] = []
+    for sname, ranges in SCRIPT_RANGES.items():
+        if sname not in allowed_scripts:
+            banned_ranges.extend(ranges)
+            banned_names.append(sname)
     vocab = json.loads((tok_dir / "vocab.json").read_text(encoding="utf-8"))
-    # GPT-2 byte-level BPE decoder map
     bs = list(range(ord("!"), ord("~") + 1)) + list(range(ord("¡"), ord("¬") + 1)) + list(range(ord("®"), ord("ÿ") + 1))
     cs = bs[:]
     n = 0
@@ -183,7 +214,7 @@ def export_cjk_ban(tok_dir: pathlib.Path, out_path: pathlib.Path) -> int:
             cs.append(256 + n)
             n += 1
     b2u = {chr(c): b for b, c in zip(bs, cs)}
-    cjk_ids: list[int] = []
+    ban_ids: list[int] = []
     for tok_str, tid in vocab.items():
         if tok_str.startswith("<|") and tok_str.endswith("|>"):
             continue
@@ -192,14 +223,18 @@ def export_cjk_ban(tok_dir: pathlib.Path, out_path: pathlib.Path) -> int:
             dec = raw.decode("utf-8", errors="ignore")
         except Exception:
             dec = tok_str
-        if is_cjk_text(dec) or is_cjk_text(tok_str):
-            cjk_ids.append(int(tid))
-    cjk_ids.sort()
+        if has_banned_script(dec, banned_ranges) or has_banned_script(tok_str, banned_ranges):
+            ban_ids.append(int(tid))
+    ban_ids.sort()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    arr = np.array(cjk_ids, dtype=np.uint32)
+    arr = np.array(ban_ids, dtype=np.uint32)
     out_path.write_bytes(arr.tobytes())
-    print(f"Exported {len(cjk_ids):,} CJK token IDs ({arr.nbytes / 1024:.1f} KB) -> {out_path}", flush=True)
-    return len(cjk_ids)
+    print(
+        f"Exported {len(ban_ids):,} foreign-script token IDs ({arr.nbytes / 1024:.1f} KB, "
+        f"allow={','.join(allow_langs)}, banned={','.join(banned_names)}) -> {out_path}",
+        flush=True,
+    )
+    return len(ban_ids)
 
 
 def iter_dir_texts(root: pathlib.Path, max_file_bytes: int = 500_000, excludes: list[str] | None = None) -> Iterable[str]:
@@ -403,7 +438,9 @@ def main() -> int:
     ap.add_argument("--model-gguf", type=pathlib.Path, default=None, help="Model shard 1 GGUF (reads exact PLE hash constants)")
     ap.add_argument("--ple-gguf", type=pathlib.Path, default=None, help="PLE shard GGUF (reads exact padded tensor row count)")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Output .plemask file path")
-    ap.add_argument("--export-cjk-ban", type=pathlib.Path, default=None, help="Export CJK/Kana/Hangul token IDs as uint32[] binary for --cjk-ban-file")
+    ap.add_argument("--export-script-ban", "--export-cjk-ban", dest="export_script_ban", type=pathlib.Path, default=None,
+                    help="Export foreign-script token IDs as uint32[] binary for --script-ban-file")
+    ap.add_argument("--allow-langs", default="en", help="Comma-separated allowed languages for --export-script-ban (e.g. en,ru or en,ja)")
     ap.add_argument("--out-bundles", type=pathlib.Path, default=None, help="Optional output .plebundle file for top mix2/mix3 cache-line bundles")
     ap.add_argument("--bundle-2g", type=int, default=500_000, help="Top 2-gram bundles to export (default: 500,000)")
     ap.add_argument("--bundle-3g", type=int, default=250_000, help="Top 3-gram bundles to export (default: 250,000)")
@@ -423,8 +460,8 @@ def main() -> int:
     args = ap.parse_args()
 
     t0 = time.perf_counter()
-    if args.export_cjk_ban is not None:
-        export_cjk_ban(args.tokenizer, args.export_cjk_ban)
+    if args.export_script_ban is not None:
+        export_script_ban(args.tokenizer, args.export_script_ban, [x for x in args.allow_langs.split(",") if x.strip()])
         if args.out is None:
             return 0
     if args.out is None:
