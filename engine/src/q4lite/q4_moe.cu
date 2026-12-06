@@ -4,6 +4,7 @@
 #include "q4_moe.hpp"
 #include "q4_prefill.hpp"
 #include "q4_bw.hpp"
+#include "q4_prefill_bw.hpp"
 
 #include <cuda_fp16.h>
 
@@ -1346,7 +1347,19 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         ws = &dense_map()[s];
     }
     const int i8 = (g_pf_i8_dense > 0 && tc8_available(dev)) ? tc8_ns(g_pf_i8_dense) : 0;   // STRATA_Q4_PF_I8: int8 tensor cores (sm_80+)
+    // Blackwell Stage 2 dense trunk prefill:
+    //   1) Optional cublasLt FP8 E4M3 Tensor-Core GEMM for large dense trunk matrices (rows>=512, N>=128, K>=512)
+    //   2) 2-stage 16B cp.async INT8 m16n8k32 directly reusing resident packed S8_K (qp, ep) with 0x4B400000 fast I2F
+    if (bw::cublaslt_on(dev) && rows >= 512 && K >= 512 && N >= 128 && qp && ep) {
+        if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) return true;
+    }
     if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    if (i8 && bw::pf_i8_bw_on(dev) && code == 8 && qp && ep && N >= 16) {
+        if (bw_dense_gemm_qp(qp, ep, rows, K, N, i8, reinterpret_cast<const int8_t*>(ws->g.xh),
+                             reinterpret_cast<const int8_t*>(ws->g.xl), ws->g.xs, out, out_stride, dev, s)) {
+            return true;
+        }
+    }
     const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
     const bool bw_wave = bw::wave_fast_on(dev);
     const int bw_sms = bw_wave ? bw::device_profile(dev).sm_count : 0;
@@ -1429,6 +1442,7 @@ void dense_release() {
         cudaFree(kv.second.part);
     }
     dense_map().clear();
+    bw_prefill_release();
 }
 #else
 // HIP (gfx11 / gfx12): the dense projections stay on Ling's WMMA GEMM (gemv_sk) unless STRATA_Q4_PF_I8 is on; then they run on the int8 WMMA tile (q4_moe_i8_dev.inc), the same split-K logic as the CUDA path.
@@ -1578,6 +1592,7 @@ void dense_release() {
         cudaFree(kv.second.de);
     }
     dense_map().clear();
+    bw_prefill_release();
 }
 #endif
 

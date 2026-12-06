@@ -22,6 +22,8 @@
 #include <cstdint>
 #include <string>
 
+#include "q4_sealkv_bw.hpp"
+
 namespace strata::q4lite {
 
 struct AttnShape {
@@ -55,9 +57,10 @@ struct AttnState {
     uint16_t* v_scale = nullptr;
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
+    SealKvState seal;                  // --kv seal4 | seal2: Blackwell Block-16 FWHT-128 + Lloyd-Max KV cache
 };
-inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr; }   // a carved attention layer (any KV format)
-enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4 };
+inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
+enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6 };
 // the process-wide KV format of every attention layer (set once before attn_state_bytes / attn_state_assign; default fp16 = the code as it was).  fp8 also flips the
 // kernels' E4M3 switch.  Returns false for an unknown value.
 bool attn_set_kv_format(int fmt);
@@ -69,7 +72,7 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
 size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx);           // Q4-ELASTIC: the same without the K / V pools (given from outside: q4_kv_elastic.hpp)
 size_t attn_state_bytes_ext_ix(const AttnShape& s, int max_ctx);        // Blackwell B4 fix: without K / V AND without ix_pooled (all in KvElastic)
 // one KV array of an attention layer (the pools of the current KV format: fp16 2, int8 / fp8 4, q4_0 2, k8v4 3 arrays): bytes per position and for max_ctx positions
-struct KvPoolSpec { uint64_t per_cell = 0, full = 0; };
+struct KvPoolSpec { uint64_t per_cell = 0, full = 0, extra = 0; };
 int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]);   // the count, in the order attn_state_assign_ext takes the pools
 int attn_kv_pool_specs_ext(const AttnShape& s, int max_ctx, KvPoolSpec out[5], bool elastic_ix);
 bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& out);

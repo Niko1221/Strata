@@ -2,6 +2,9 @@
 // geometry; this file wires them to the HF semantics of Qwen4 (gammas 1 + w, selection width 512 groups + tail, projection layouts) and adds the small
 // glue kernels (index_qk split, batched fp16 KV append, rope position fill).  Plain CUDA, no tensor-core or PTX code of its own.
 #include "q4_attn.hpp"
+#include "q4_bw.hpp"
+#include "q4_qsa_bw.hpp"
+#include "q4_sealkv_bw.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/f16_bits.hpp"
@@ -146,9 +149,17 @@ K::QsaAttnPools pools_of(const AttnState& st) {
 
 int g_kv_fmt = kKvFp16;
 
+inline bool kv_is_seal(int fmt) { return fmt == kKvSeal4 || fmt == kKvSeal2; }
+inline int kv_seal_bits(int fmt) { return fmt == kKvSeal2 ? 2 : 4; }
+
 // bytes of the K/V pools of `pages` pages (4 cells each) per format; fp16 is the 2 x al16 it always was
 size_t kv_pool_bytes(const AttnShape& s, size_t pages, int fmt) {
     const size_t cells = pages * s.nkv * 4;
+    if (kv_is_seal(fmt)) {
+        const size_t seal_blocks = (pages * 4 + kSealBlockToks - 1) / kSealBlockToks;
+        const size_t one = al16(seal_blocks * s.nkv * (s.hd / 128) * sealkv_block_bytes(kv_seal_bits(fmt)));
+        return 2 * one;
+    }
     if (fmt == kKvInt8 || fmt == kKvFp8) return 2 * al16(cells * s.hd) + 2 * al16(cells * (s.hd / 64) * 2);
     if (fmt == kKvQ4) return 2 * al16(cells * K::kv_q4_bytes_per_head(s.hd));
     if (fmt == kKvK8V4) return al16(cells * s.hd) + al16(cells * (s.hd / 64) * 2) + al16(cells * K::kv_q4_bytes_per_head(s.hd));
@@ -158,6 +169,10 @@ size_t kv_pool_bytes(const AttnShape& s, size_t pages, int fmt) {
 // KV append of N tokens whose step records (kStepCount ints each, position in kStepPos, on the device) are `steps`: N == 1 is the decode token (the *_step kernels), N > 1 a
 // batch / speculative window (the *_steps kernels).  Quantized formats only (fp16 has its own append kernels at the call sites).
 void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, const float* k, const float* v, int N, const int32_t* steps, cudaStream_t stream) {
+    if (kv_is_seal(st.kv_fmt)) {
+        sealkv_append_dev(st.seal, k, v, N, steps, K::kStepCount, s.nkv, s.hd, stream);
+        return;
+    }
     const K::QsaShapes q = qshapes(s);
     const bool one = N == 1;
     const int32_t* d_steps = steps;
@@ -199,7 +214,7 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
 }  // namespace
 
 bool attn_set_kv_format(int fmt) {
-    if (fmt < kKvFp16 || fmt > kKvQ4 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
+    if (fmt < kKvFp16 || fmt > kKvSeal2 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
     g_kv_fmt = fmt;
     K::kv_set_fp8(fmt == kKvFp8);
     return true;
@@ -212,13 +227,19 @@ bool attn_parse_kv_format(const char* name, int& fmt) {
     else if (n == "fp8") fmt = kKvFp8;
     else if (n == "k8v4") fmt = kKvK8V4;
     else if (n == "q4_0" || n == "q4") fmt = kKvQ4;
+    else if (n == "seal4") fmt = kKvSeal4;
+    else if (n == "seal2") fmt = kKvSeal2;
     else return false;
     return true;
 }
-const char* attn_kv_format_name(int fmt) { return fmt == kKvInt8 ? "int8" : fmt == kKvFp8 ? "fp8" : fmt == kKvK8V4 ? "k8v4" : fmt == kKvQ4 ? "q4_0" : "fp16"; }
+const char* attn_kv_format_name(int fmt) {
+    return fmt == kKvInt8 ? "int8" : fmt == kKvFp8 ? "fp8" : fmt == kKvK8V4 ? "k8v4" :
+           fmt == kKvQ4 ? "q4_0" : fmt == kKvSeal4 ? "seal4" : fmt == kKvSeal2 ? "seal2" : "fp16";
+}
 size_t attn_state_bytes(const AttnShape& s, int max_ctx) {
     const size_t pages = (size_t) max_ctx / 4;
-    return kv_pool_bytes(s, pages, g_kv_fmt) + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
+    const size_t seal_aux = kv_is_seal(g_kv_fmt) ? sealkv_aux_bytes(s.nkv, s.hd) : 0;
+    return kv_pool_bytes(s, pages, g_kv_fmt) + seal_aux + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
 }
 
 bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o) {
@@ -232,6 +253,14 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
         if (g_kv_fmt == kKvFp16) {
             o.k_pool = (uint16_t*) p; p += al16(cells * s.hd * 2);
             o.v_pool = (uint16_t*) p; p += al16(cells * s.hd * 2);
+        } else if (kv_is_seal(g_kv_fmt)) {
+            const int bits = kv_seal_bits(g_kv_fmt);
+            const size_t seal_blocks = (pages * 4 + kSealBlockToks - 1) / kSealBlockToks;
+            const size_t one = al16(seal_blocks * s.nkv * (s.hd / 128) * sealkv_block_bytes(bits));
+            uint8_t* kp = p; p += one;
+            uint8_t* vp = p; p += one;
+            sealkv_assign_aux(o.seal, kp, vp, p, s.nkv, s.hd, bits);
+            p += sealkv_aux_bytes(s.nkv, s.hd);
         } else if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) {
             o.k_q = (int8_t*) p;      p += al16(cells * s.hd);
             o.v_q = (int8_t*) p;      p += al16(cells * s.hd);
@@ -259,12 +288,14 @@ bool attn_state_assign(const AttnShape& s, int max_ctx, void* base, AttnState& o
 // Q4-ELASTIC: the same state with the K and V pools given from outside (virtual ranges mapped as the context grows, q4_kv_elastic.hpp); the rest is carved from base
 size_t attn_state_bytes_ext(const AttnShape& s, int max_ctx) {
     const size_t pages = (size_t) max_ctx / 4;
-    return al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
+    const size_t seal_aux = kv_is_seal(g_kv_fmt) ? sealkv_aux_bytes(s.nkv, s.hd) : 0;
+    return seal_aux + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + al16((pages + 1) * s.ixd * 4) + 16;
 }
 
 size_t attn_state_bytes_ext_ix(const AttnShape& s, int max_ctx) {
     const size_t pages = (size_t) max_ctx / 4;
-    return al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + 16;
+    const size_t seal_aux = kv_is_seal(g_kv_fmt) ? sealkv_aux_bytes(s.nkv, s.hd) : 0;
+    return seal_aux + al16(pages * 4) + al16((size_t) kTail * s.ixd * 4) + al16((size_t) s.ixd * 4) + 16;
 }
 
 int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]) {
@@ -273,6 +304,13 @@ int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]) {
     auto put = [&](int i, uint64_t per_cell) { out[i].per_cell = per_cell; out[i].full = per_cell * pos; };
     const uint64_t scale = nkv * (hd / 64) * 2, q4 = nkv * (uint64_t) K::kv_q4_bytes_per_head(s.hd);
     if (g_kv_fmt == kKvFp16) { put(0, nkv * hd * 2); put(1, nkv * hd * 2); return 2; }
+    if (kv_is_seal(g_kv_fmt)) {
+        const uint64_t per = (uint64_t) sealkv_per_cell_bytes(s.nkv, s.hd, kv_seal_bits(g_kv_fmt));
+        const uint64_t pos16 = ((pos + kSealBlockToks - 1) / kSealBlockToks) * kSealBlockToks;
+        out[0].per_cell = per; out[0].full = per * pos16;
+        out[1].per_cell = per; out[1].full = per * pos16;
+        return 2;
+    }
     if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) { put(0, nkv * hd); put(1, nkv * hd); put(2, scale); put(3, scale); return 4; }
     if (g_kv_fmt == kKvQ4) { put(0, q4); put(1, q4); return 2; }
     put(0, nkv * hd); put(1, scale); put(2, q4); return 3;   // k8v4: K int8 + its scales, V q4_0
@@ -281,9 +319,11 @@ int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]) {
 int attn_kv_pool_specs_ext(const AttnShape& s, int max_ctx, KvPoolSpec out[5], bool elastic_ix) {
     const int n = attn_kv_pool_specs(s, max_ctx, out);
     if (elastic_ix) {
-        // ix_pooled: 1 float[ixd] per 4-token block -> ixd bytes per cell (512 B per 4-token page = 128 B/cell)
+        // ix_pooled: 1 float[ixd] per 4-token block -> ixd bytes per cell (512 B per 4-token page = 128 B/cell).
+        // Reserve +64 blocks (32 KiB) extra so ix_pooled[n_bid] tail & TC 16-block score tiles never fault on 2 MiB boundaries (e.g. 16384 cells)!
         out[n].per_cell = (uint64_t) s.ixd;
         out[n].full = ((uint64_t) max_ctx / 4 + 1) * (uint64_t) s.ixd * 4;
+        out[n].extra = 64ull * (uint64_t) s.ixd * 4;
         return n + 1;
     }
     return n;
@@ -300,6 +340,9 @@ bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t*
     o.ix_init_pages = 0;
     if (g_kv_fmt == kKvFp16) {
         o.k_pool = (uint16_t*) pools[0]; o.v_pool = (uint16_t*) pools[1];
+    } else if (kv_is_seal(g_kv_fmt)) {
+        sealkv_assign_aux(o.seal, pools[0], pools[1], p, s.nkv, s.hd, kv_seal_bits(g_kv_fmt));
+        p += sealkv_aux_bytes(s.nkv, s.hd);
     } else if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) {
         o.k_q = (int8_t*) pools[0]; o.v_q = (int8_t*) pools[1]; o.k_scale = (uint16_t*) pools[2]; o.v_scale = (uint16_t*) pools[3];
     } else if (g_kv_fmt == kKvQ4) {
@@ -328,6 +371,9 @@ bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8
     o.ix_init_pages = std::max(1, std::min(max_ctx / 4, (init_cells + 3) / 4));
     if (g_kv_fmt == kKvFp16) {
         o.k_pool = (uint16_t*) pools[0]; o.v_pool = (uint16_t*) pools[1];
+    } else if (kv_is_seal(g_kv_fmt)) {
+        sealkv_assign_aux(o.seal, pools[0], pools[1], p, s.nkv, s.hd, kv_seal_bits(g_kv_fmt));
+        p += sealkv_aux_bytes(s.nkv, s.hd);
     } else if (g_kv_fmt == kKvInt8 || g_kv_fmt == kKvFp8) {
         o.k_q = (int8_t*) pools[0]; o.v_q = (int8_t*) pools[1]; o.k_scale = (uint16_t*) pools[2]; o.v_scale = (uint16_t*) pools[3];
     } else if (g_kv_fmt == kKvQ4) {
@@ -351,6 +397,7 @@ void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stre
     cudaMemsetAsync(st.ix_dead, 0, (size_t) s.ixd * 4, stream);
     cudaMemsetAsync(st.ix_pooled, 0, (pages + 1) * s.ixd * 4, stream);
     cudaMemsetAsync(st.ix_block_pos, 0, 4, stream);
+    if (kv_is_seal(st.kv_fmt)) sealkv_reset(st.seal, stream);
     // the KV pools need no clearing: cells are read only after they are written
 }
 
@@ -424,6 +471,7 @@ void attn_global_release() {
     cudaFree(g_cos);
     cudaFree(g_sin);
     g_cos = g_sin = nullptr;
+    gpu::bw_qsa_release();
 }
 
 size_t attn_verify_bytes(const AttnShape& s) { return al16((size_t) kTail * s.ixd * 4) + al16((size_t) kAttnVerifyMax * s.ixd * 4); }
@@ -455,6 +503,8 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         // 2. KV append
         if (st.kv_fmt == kKvFp16) {
             kv_append_batch_kernel<<<(unsigned) (((size_t) N * s.kv_width() + 255) / 256), 256, 0, stream>>>(st.k_pool, st.v_pool, sc.k, v_proj, N, pos0, s.nkv, s.hd);
+        } else if (kv_is_seal(st.kv_fmt)) {
+            sealkv_append_host(st.seal, sc.k, v_proj, N, pos0, s.nkv, s.hd, stream);
         } else {
             upload_steps(s, sc, N, pos0, stream);
             kv_append_fmt(s, st, sc, sc.k, v_proj, N, sc.steps, stream);
@@ -469,6 +519,10 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         indexer_append(s, w, st, sc, sc.raw, N, pos0, opt, stream);
         // 4. selection: scores + top-k per query (HF widths in the step records)
         upload_steps(s, sc, N, pos0, stream);
+        int dev_bw = 0;
+        const bool have_dev = (cudaGetDevice(&dev_bw) == cudaSuccess);
+        const bool use_bw_two_pass = have_dev && bw::qsa_fp8_on(dev_bw);
+        const bool use_bw_topk256k = have_dev && bw::qsa_256k_on(dev_bw);
         std::vector<int32_t> nbid(N);
         for (int t = 0; t < N; ++t) nbid[t] = (pos0 + t + 1) / s.ixb;
         for (int t0 = 0; t0 < N; t0 += sc.sel_batch) {
@@ -476,24 +530,33 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             const int32_t* steps0 = sc.steps + (size_t) t0 * K::kStepCount;
             const int64_t active = (int64_t) nbid[t0 + nb - 1] + 1;
             const float* qi0 = sc.qi + (size_t) t0 * qw;
-            if (!(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
+            bool scored = false;
+            if (use_bw_two_pass && active >= 4096) {
+                scored = gpu::bw_qsa_two_pass_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, active, sc.sel_scores, stream);
+            }
+            if (!scored && !(opt.score_tc && K::qsa_block_scores_tc(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active)))
                 K::qsa_block_scores(st.ix_pooled, st.ix_dead, qi0, steps0, nb, sc.max_blocks, q, sc.sel_scores, stream, active);
-            K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
+            if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, active, sc.sel_ids + (size_t) t0 * sc.cap, stream)))
+                K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
         }
         // 5. attention over the selected tokens
-        if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
-        const K::QsaAttnPools pools = pools_of(st);
-        bool done = false;
-        if (opt.prompt_tc && N >= 8)
-            done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
-        if (!done) {
-            for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {
-                const int nb = std::min(sc.attn_batch, N - t0);
-                K::qsa_decode_attn_batch(sc.q + (size_t) t0 * s.q_width(), pools, sc.sel_ids + (size_t) t0 * sc.cap, sc.steps + (size_t) t0 * K::kStepCount, sc.cap,
-                                         q, sc.attn_scratch, sc.attn + (size_t) t0 * s.q_width(), nb, stream);
+        if (kv_is_seal(st.kv_fmt)) {
+            sealkv_attention(st.seal, sc.q, sc.sel_ids, sc.steps, K::kStepCount, sc.cap, N, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
+        } else {
+            if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
+            const K::QsaAttnPools pools = pools_of(st);
+            bool done = false;
+            if (opt.prompt_tc && N >= 8)
+                done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
+            if (!done) {
+                for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {
+                    const int nb = std::min(sc.attn_batch, N - t0);
+                    K::qsa_decode_attn_batch(sc.q + (size_t) t0 * s.q_width(), pools, sc.sel_ids + (size_t) t0 * sc.cap, sc.steps + (size_t) t0 * K::kStepCount, sc.cap,
+                                             q, sc.attn_scratch, sc.attn + (size_t) t0 * s.q_width(), nb, stream);
+                }
             }
+            if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) N * s.nh, stream);   // the values are stored rotated: rotate the mix back
         }
-        if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) N * s.nh, stream);   // the values are stored rotated: rotate the mix back
         // 6. sigmoid output gate (second half of each q_proj head row)
         K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, stream);
     } catch (const std::exception& e) {
@@ -545,10 +608,17 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append(sc.raw, d.steps + K::kStepPos, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);          // capacity grid (active = -1)
-        K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
-        if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) s.nh, stream);
-        K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, 1, stream);
-        if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) s.nh, stream);
+        int dev_bw = 0;
+        const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
+        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
+            K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        if (kv_is_seal(st.kv_fmt)) {
+            sealkv_attention(st.seal, sc.q, sc.sel_ids, d.steps, K::kStepCount, sc.cap, 1, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
+        } else {
+            if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) s.nh, stream);
+            K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, 1, stream);
+            if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) s.nh, stream);
+        }
         K::native_qsa_gate_apply(sc.attn, q_proj, out, s.nh, s.hd, stream);
     } catch (const std::exception& e) {
         char dbg[512];
@@ -652,9 +722,16 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append_steps(sc.raw, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
-        K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
-        K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
-        if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) n * s.nh, stream);   // the values are stored rotated: rotate the mix back
+        int dev_bw = 0;
+        const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
+        if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
+            K::qsa_block_topk(sc.sel_scores, d.steps, n, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+        if (kv_is_seal(st.kv_fmt)) {
+            sealkv_attention(st.seal, sc.q, sc.sel_ids, d.steps, K::kStepCount, sc.cap, n, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
+        } else {
+            K::qsa_decode_attn_batch(sc.q, pools_of(st), sc.sel_ids, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
+            if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) n * s.nh, stream);   // the values are stored rotated: rotate the mix back
+        }
         K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);
     } catch (const std::exception& e) {
         err = std::string("attn_window_dev: ") + e.what();

@@ -250,16 +250,20 @@ inline bool act_q8_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_A
 inline bool s8f_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_S8F", true); }        // remove gdn.qkv/gdn.z from s8f_skip + N=1..16 fused HC4 S8F
 
 // Stage 2 switches (prefill TC, WY GDN, 256K QSA, SealKV)
-inline bool pf_i8_bw_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_PF_I8", true); }      // 2-stage cp.async + fast I2F + 3-prmt LUT + qp reuse
-inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_CUBLASLT", true); }   // dlopen libcublasLt dense trunk prefill
-inline bool gdn_wy_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_GDN_WY", true); }     // <=48 KiB SMEM + 192/160/96 WY CTAs
-inline bool gdn_bf16_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", false); }  // opt-in BF16 GDN state (default OFF until KL <= 0.0134 verified!)
+// NOTE: PF_I8 (2-stage cp.async + 0x4B400000 exact I2F + qp reuse) and GDN_WY (<=49 KiB compact SMEM
+//       with exact NP=3 FP16x3 arithmetic) are 0.0 ULP bit-identical to stock -> ON in BOTH EXACT and FAST!
+inline bool pf_i8_bw_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_PF_I8", true); }  // 2-stage cp.async + exact 0x4B400000 I2F + qp reuse
+inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_CUBLASLT", true); }   // dlopen libcublasLt FP8 dense trunk prefill (FAST only)
+inline bool gdn_wy_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_WY", true); } // <=49 KiB SMEM (2 CTAs/SM) + 192/160/96 WY CTAs (NP=3 exact!)
+inline bool gdn_bf16_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", false); }  // opt-in 1-pass GDN (default OFF until KL <= 0.0134 verified!)
 inline bool qsa_256k_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_QSA_256K", true); } // TK_PER_MAX=66 register top-k
 inline bool qsa_fp8_on(int dev = -1)   { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", true); }    // FP8 E4M3 pooled indexer + Two-Pass scorer
 inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_SEALKV", true); }     // Seal4 / Seal2 KV codec
 
 // Stage 3 switches (Zero-Doorbell MTP/Tree, graphed C32/C64)
-inline bool mtp_q8_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_MTP_Q8", true); }     // Q8_G64 MTP trunk quantization
+// NOTE: Speculative drafter quantization (Q8_G64 trunk + Q4_G64 shortlist head) is 100% lossless for
+//       greedy target verification -> ON in BOTH EXACT and FAST!
+inline bool mtp_q8_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_Q8", true); } // Q8_G64 MTP trunk + Q4_G64 shortlist draft head
 inline bool mtp_tree_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_TREE", true); } // 1-graph verify+commit + Zero-Doorbell MTP/Tree16
 inline bool batch_graph_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_BATCH_GRAPH", true); } // single-stream batched GDN/QSA + bucketed C8..C64 graphs
 

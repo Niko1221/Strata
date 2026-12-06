@@ -120,12 +120,12 @@ public:
             np = attn_kv_pool_specs_ext(as_, max_ctx_, sp, elastic_ix_);
             std::vector<KvElastic::Pool> pools;
             for (int a = 0; a < n_a + x_a; ++a)   // the Loop's extra attention slots are elastic too
-                for (int j = 0; j < np; ++j) pools.push_back({sp[j].per_cell, sp[j].full});
+                for (int j = 0; j < np; ++j) pools.push_back({sp[j].per_cell, sp[j].full, sp[j].extra});
             if (!ke_->init(pools, kv_init_eff, err)) return false;
             for (int k = 1; k < S_; ++k) {   // one KvElastic per extra slot: its own virtual pools, grown with that slot's context only
                 std::vector<KvElastic::Pool> pk;
                 for (int a = 0; a < n_a; ++a)
-                    for (int j = 0; j < np; ++j) pk.push_back({sp[j].per_cell, sp[j].full});
+                    for (int j = 0; j < np; ++j) pk.push_back({sp[j].per_cell, sp[j].full, sp[j].extra});
                 if (!kes_[k]->init(pk, kv_init_eff, err)) return false;
             }
         }
