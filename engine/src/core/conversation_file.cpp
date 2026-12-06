@@ -1,4 +1,5 @@
 #include "strata/core/conversation_file.hpp"
+#include "conversation_read_ahead.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -13,10 +14,15 @@
 #include <optional>
 #include <filesystem>
 #include <limits>
+#include <map>
 #include <memory>
 #include <random>
 #include <string>
+#include <stdexcept>
 #include <system_error>
+#ifdef STRATA_SESSION_SHA256
+#include <openssl/evp.h>
+#endif
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -173,7 +179,7 @@ public:
     }
     // a session to restore: the name itself is opened, never what a link or reparse point there points to; it must be
     // an ordinary disk file with one name
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool = true) {
         std::wstring w;
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
         h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
@@ -355,10 +361,10 @@ public:
     }
     // a session to restore: the name itself is opened, never what a symbolic link there points to; it must be a
     // regular file with one name (no hard link to a file elsewhere).  Checked on the opened descriptor.
-    bool open_session(const std::string& path, uint64_t& size) {
+    bool open_session(const std::string& path, uint64_t& size, bool direct = true) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
-            refused_ = errno == ELOOP;
+            refused_ = errno == ELOOP || errno == ENOENT;
             kind_ = errno_kind(errno);
             error_ = errno == ELOOP ? std::string("a symbolic link, not a file") : std::string(std::strerror(errno));
             return false;
@@ -370,7 +376,7 @@ public:
         const int fl = ::fcntl(fd_, F_GETFL);
         if (fl >= 0) ::fcntl(fd_, F_SETFL, fl & ~O_NONBLOCK);
         size = (uint64_t) st.st_size;
-        try_direct();
+        if (direct) try_direct();
         return true;
     }
     // a model input: links followed (model folders are often linked)
@@ -384,6 +390,7 @@ public:
         return true;
     }
     bool is_open() const { return fd_ >= 0; }
+    int descriptor() const { return fd_; }
     bool direct() const { return direct_; }
     bool write_all(const uint8_t* p, size_t n) {
         while (n) {
@@ -552,6 +559,7 @@ public:
     // last block padded to the alignment for direct I/O, then the file cut back to its exact size and flushed
     bool finish(bool durable) {
         if (!f_.is_open()) return false;
+        check_cancelled();
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);
@@ -566,11 +574,20 @@ public:
     }
     std::optional<Ticker> progress;
     SessionPhase phase;
+    std::function<bool()> cancelled;
     uint64_t expected = 0;
     int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
 private:
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
+    bool check_cancelled() {
+        if (!cancelled || !cancelled()) return false;
+        fault_ = true;
+        fault_kind_ = SessionError::cancelled;
+        fault_msg_ = "cancelled";
+        return true;
+    }
     bool drain() {
+        if (check_cancelled()) return false;
         if (write_fault) { fail_with(write_fault); return false; }
         if (!f_.write_all(buf_.get(), used_)) return false;
         used_ = 0;
@@ -588,41 +605,93 @@ private:
 
 class FileSource {
 public:
-    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
-    bool ok() const { return buf_ != nullptr; }
-    std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
-    SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
+    FileSource(RawFile& f, uint64_t size, const SessionReadLimits& limits) : f_(f), limits_(limits) {
+#ifdef __linux__
+        if (limits.target) async_.emplace(f.descriptor(), size, *limits.target);
+        else
+#endif
+            buf_ = aligned_block();
+        expected_ = size;
+    }
+    bool ok() const { return asynchronous() || buf_ != nullptr; }
+    std::string error() const { return error_; }
+    SessionError kind() const { return kind_; }
     bool read(void* p, size_t n) {
         uint8_t* d = static_cast<uint8_t*>(p);
+        return visit(n, [&](const uint8_t* src, size_t bytes, size_t) {
+            std::memcpy(d, src, bytes);
+            d += bytes;
+            return true;
+        });
+    }
+    template <class F> bool visit(size_t n, F copy) {
         while (n) {
             if (at_ == have_ && !fill()) return false;
             const size_t c = std::min(n, have_ - at_);
-            std::memcpy(d, buf_.get() + at_, c);
-            at_ += c; d += c; n -= c;
+            if (!copy(data_ + at_, c, block_)) {
+                error_ = "staging transfer failed";
+                kind_ = SessionError::io;
+                return false;
+            }
+            at_ += c;
+            n -= c;
         }
         return true;
     }
-    std::optional<Ticker> progress;
-    uint64_t expected = 0;
 private:
+    bool asynchronous() const {
+#ifdef __linux__
+        return async_.has_value();
+#else
+        return false;
+#endif
+    }
     bool fill() {
-        at_ = have_ = 0;
-        while (have_ < kBlock) {
-            const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
-            if (r < 0) return false;
-            if (r == 0) break;
-            have_ += (size_t) r;
-            if (f_.direct() && have_ % kAlign) break;   // short aligned read: end of file
+        if (limits_.cancelled && limits_.cancelled()) {
+            error_ = "cancelled";
+            kind_ = SessionError::cancelled;
+            return false;
         }
-        const uint64_t before = total_;
+        at_ = have_ = 0;
+#ifdef __linux__
+        if (async_) {
+            if (!async_->next(data_, have_, block_, kind_, error_)) return false;
+        } else
+#endif
+        {
+            data_ = buf_.get();
+            while (have_ < kBlock) {
+                const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
+                if (r < 0) {
+                    error_ = f_.error();
+                    kind_ = f_.kind();
+                    return false;
+                }
+                if (r == 0) break;
+                have_ += (size_t) r;
+                if (f_.direct() && have_ % kAlign) break;
+            }
+            if (!have_) {
+                error_ = "truncated snapshot";
+                kind_ = SessionError::invalid;
+                return false;
+            }
+        }
         total_ += have_;
-        if (progress && total_ > before) (*progress)(total_, expected);
-        return have_ > 0;
+        if (limits_.progress) limits_.progress(total_, expected_);
+        return true;
     }
     Aligned buf_;
     RawFile& f_;
-    size_t at_ = 0, have_ = 0;
-    uint64_t total_ = 0;
+    const SessionReadLimits& limits_;
+    const uint8_t* data_ = nullptr;
+    size_t at_ = 0, have_ = 0, block_ = 0;
+    uint64_t total_ = 0, expected_ = 0;
+    SessionError kind_ = SessionError::memory;
+    std::string error_ = "out of memory for the read buffer";
+#ifdef __linux__
+    std::optional<ConversationReadAhead> async_;
+#endif
 };
 
 // ---- serialization: the same walk counts (f == nullptr) and writes
@@ -750,6 +819,26 @@ struct In {
         v.resize((size_t) n);
         return raw(v.data(), (size_t) n * sizeof(T));
     }
+    bool transfer(const SessionPart& dest, size_t bytes, uint8_t* retained = nullptr) {
+        if (dest.bytes != bytes) return fail("invalid staged part size");
+        size_t offset = 0;
+        const bool ok = f->visit(bytes, [&](const uint8_t* src, size_t n, size_t block) {
+            hash.update(src, n);
+            if (retained) std::memcpy(retained + offset, src, n);
+            if (dest.data && !limits.target->transfer(dest, offset, src, n, block)) return false;
+            offset += n;
+            return true;
+        });
+        if (!ok) { kind = f->kind(); return fail(f->error()); }
+        left -= bytes;
+        return true;
+    }
+    bool state_part(const SessionPart& dest, uint64_t limit, std::vector<uint8_t>* retained = nullptr) {
+        uint64_t n = 0;
+        if (!count(n, 1, limit) || n != dest.bytes) return fail("invalid staged part size");
+        if (retained) retained->resize((size_t) n);
+        return transfer(dest, (size_t) n, retained ? retained->data() : nullptr);
+    }
     bool buffer(ConversationBuffer& b, size_t part) {
         uint64_t n = 0;
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
@@ -760,14 +849,26 @@ struct In {
     }
 };
 
-bool get_checkpoint(In& in, ConversationCheckpoint& c) {
+bool get_checkpoint(In& in, ConversationCheckpoint& c, bool live = false) {
     if (!in.vec(c.ids, in.limits.max_tokens)) return false;
     uint64_t n = 0;
     if (!in.count(n, 16, in.limits.max_tokens)) return false;
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
-    return in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]) && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
+    const auto* target = in.limits.target;
+    bool running;
+    if (target && !live && target->restore_checkpoint != 0 && target->restore_checkpoint == c.ids.size()) {
+        running = in.state_part(target->live_state[0], m[0], &c.gdn) &&
+                  in.state_part(target->live_state[1], m[1], &c.ple);
+    } else if (target && live && (target->restore_live || target->restore_checkpoint != 0)) {
+        auto parts = target->live_state;
+        if (!target->restore_live) for (auto& part : parts) part.data = nullptr;
+        running = in.state_part(parts[0], m[0]) && in.state_part(parts[1], m[1]);
+    } else {
+        running = in.vec(c.gdn, m[0]) && in.vec(c.ple, m[1]);
+    }
+    return running && in.vec(c.tails, m[2]) && in.vec(c.dead, m[3]) &&
            in.vec(c.block_pos, m[4]) && in.u64(c.used);
 }
 
@@ -783,7 +884,7 @@ bool get_payload(In& in, SavedConversation& s) {
         return in.fail("saved with another layer range than this runtime's");
     if (cvec > 1) return in.fail("invalid cvec flag");
     s.cvec = cvec == 1;
-    if (!get_checkpoint(in, s.live)) return false;
+    if (!get_checkpoint(in, s.live, true)) return false;
     uint64_t n = 0;
     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
     if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
@@ -798,8 +899,17 @@ bool get_payload(In& in, SavedConversation& s) {
             !in.i64(k.page_size) || !in.i64(k.pooled_rows) || !in.i64(k.idx_dim)) return false;
         if (format < INT32_MIN || format > INT32_MAX) return in.fail("invalid K/V format");
         k.format = (int) format;
-        if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
-            !in.buffer(k.pooled, 4)) return false;
+        if (in.limits.target && in.limits.target->kv) {
+            std::array<SessionPart, 5> parts{};
+            if (!in.limits.target->kv(in.kv_layer, s.live.ids.size(), k, parts))
+                return in.fail("invalid staged K/V layout");
+            for (size_t part = 0; part < parts.size(); ++part) {
+                const uint64_t limit = in.kv_layer < in.limits.max_kv_bytes.size() ?
+                    in.limits.max_kv_bytes[in.kv_layer][part] : parts[part].bytes;
+                if (!in.state_part(parts[part], limit)) return false;
+            }
+        } else if (!in.buffer(k.k, 0) || !in.buffer(k.v, 1) || !in.buffer(k.k_scale, 2) || !in.buffer(k.v_scale, 3) ||
+                   !in.buffer(k.pooled, 4)) return false;
     }
 #ifdef STRATA_WITH_LOOP
     s.loop_key = 0;
@@ -819,7 +929,8 @@ bool has_stage_parts(const SavedConversation& s) {
     return false;
 }
 
-// header v1, little-endian: magic[8] version:u32 header_size:u32 model:u64 config:u64 payload:u64 reserved:u64[2]
+// V1 persistent spills use the two reserved words for the rest of the manifest digest.
+// Explicit SAVE and RESTORE keep the original V1 header with zero reserved words.
 // header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
 void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
     std::memset(h, 0, kHeader);
@@ -830,6 +941,7 @@ void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
     std::memcpy(h + 16, &id.model, 8);
     std::memcpy(h + 24, &id.config, 8);
     std::memcpy(h + 32, &payload, 8);
+    std::memcpy(h + 40, id.manifest.data() + 16, 16);
     const uint64_t hh = session_hash64(h, 56, 0);
     std::memcpy(h + 56, &hh, 8);
 }
@@ -877,11 +989,15 @@ uint64_t session_hash64(const void* data, size_t n, uint64_t seed) {
 
 void SessionIdentityBuilder::field(const std::string& tag, uint8_t type, const void* data, uint64_t n) {
     const uint64_t tn = tag.size();
-    hash_.update(&tn, 8);
-    hash_.update(tag.data(), tag.size());
-    hash_.update(&type, 1);
-    hash_.update(&n, 8);
-    if (n) hash_.update(data, (size_t) n);
+    update(&tn, 8);
+    update(tag.data(), tag.size());
+    update(&type, 1);
+    update(&n, 8);
+    if (n) update(data, (size_t) n);
+}
+void SessionIdentityBuilder::update(const void* data, size_t n) {
+    if (sink_) sink_(data, n);
+    else hash_.update(data, n);
 }
 void SessionIdentityBuilder::str(const std::string& tag, const std::string& v) { field(tag, 's', v.data(), v.size()); }
 void SessionIdentityBuilder::i64(const std::string& tag, int64_t v) { field(tag, 'i', &v, 8); }
@@ -893,8 +1009,7 @@ void SessionIdentityBuilder::f64(const std::string& tag, double v) {
 }
 void SessionIdentityBuilder::bytes(const std::string& tag, const void* data, size_t n) { field(tag, 'b', data, n); }
 
-uint64_t session_config_fingerprint(const SessionConfig& c) {
-    SessionIdentityBuilder b(0x434f4e4649473031ull);   // "CONFIG01"
+static void session_config_fields(SessionIdentityBuilder& b, const SessionConfig& c) {
     b.str("engine", c.engine_version);
     b.str("backend", c.backend);
     b.str("kv", c.kv);
@@ -914,6 +1029,10 @@ uint64_t session_config_fingerprint(const SessionConfig& c) {
     b.u64("cvec", c.cvec);
     b.u64("switches", c.switches.size());
     for (const auto& [name, value] : c.switches) b.i64("switch." + name, value);
+}
+uint64_t session_config_fingerprint(const SessionConfig& c) {
+    SessionIdentityBuilder b(0x434f4e4649473031ull);   // "CONFIG01"
+    session_config_fields(b, c);
     return b.digest();
 }
 
@@ -924,6 +1043,7 @@ const char* session_error_name(SessionError e) {
         case SessionError::storage: return "storage";
         case SessionError::memory: return "memory";
         case SessionError::io: return "io";
+        case SessionError::cancelled: return "cancelled";
     }
     return "io";
 }
@@ -1067,6 +1187,137 @@ bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint6
     return true;
 }
 
+#ifdef STRATA_SESSION_SHA256
+namespace {
+using FileStamp = std::array<uint64_t, 7>;
+using FileHashes = std::map<FileStamp, SessionDigest>;
+
+bool file_stamp(RawFile& file, FileStamp& stamp) {
+    struct stat s {};
+    if (::fstat(file.descriptor(), &s) != 0) return false;
+    stamp = {(uint64_t) s.st_dev, (uint64_t) s.st_ino, (uint64_t) s.st_size,
+             (uint64_t) s.st_mtim.tv_sec, (uint64_t) s.st_mtim.tv_nsec,
+             (uint64_t) s.st_ctim.tv_sec, (uint64_t) s.st_ctim.tv_nsec};
+    return true;
+}
+
+FileHashes load_file_hashes(const std::string& path) {
+    if (path.empty()) return {};
+    RawFile file;
+    uint64_t size = 0;
+    constexpr size_t record = sizeof(FileStamp) + sizeof(SessionDigest);
+    if (!file.open_session(path, size, false) || size < 12 || size > (uint64_t(16) << 20) ||
+        (size - 12) % record != 0) return {};
+    std::vector<uint8_t> bytes((size_t) size);
+    if (!file.read_at(0, bytes.data(), bytes.size()) || std::memcmp(bytes.data(), "SMH1", 4) != 0) return {};
+    if (session_hash64(bytes.data(), bytes.size() - 8, 0) != load64(bytes.data() + bytes.size() - 8)) return {};
+    FileHashes hashes;
+    for (size_t off = 4; off + record <= bytes.size() - 8; off += record) {
+        FileStamp stamp;
+        SessionDigest digest;
+        std::memcpy(&stamp, bytes.data() + off, sizeof stamp);
+        std::memcpy(&digest, bytes.data() + off + sizeof stamp, sizeof digest);
+        hashes.emplace(stamp, digest);
+    }
+    return hashes;
+}
+
+void save_file_hashes(const std::string& path, const FileHashes& hashes) {
+    std::string bytes = "SMH1";
+    for (const auto& [stamp, digest] : hashes) {
+        bytes.append((const char*) stamp.data(), sizeof stamp);
+        bytes.append((const char*) digest.data(), sizeof digest);
+    }
+    const uint64_t checksum = session_hash64(bytes.data(), bytes.size(), 0);
+    bytes.append((const char*) &checksum, sizeof checksum);
+    (void) session_publish_index(path, bytes);
+}
+} // namespace
+
+SessionDigest session_sha256(const void* data, size_t size) {
+    SessionDigest digest;
+    if (EVP_Digest(data, size, digest.data(), nullptr, EVP_sha256(), nullptr) != 1)
+        throw std::runtime_error("SHA-256 unavailable");
+    return digest;
+}
+#endif
+
+bool session_deployment_identity(const std::vector<SessionModelFile>& files, const SessionConfig& config,
+                                 SessionFileIdentity& id, std::string& error, const std::string& hash_cache) {
+#ifdef STRATA_SESSION_SHA256
+    using DigestContext = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    try {
+        DigestContext manifest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        DigestContext content(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        if (!manifest || !content || EVP_DigestInit_ex(manifest.get(), EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("SHA-256 initialization failed");
+        SessionIdentityBuilder fields(0, [&](const void* p, size_t n) {
+            if (EVP_DigestUpdate(manifest.get(), p, n) != 1) throw std::runtime_error("SHA-256 update failed");
+        });
+        fields.str("schema", "strata-session-v1/nvme-l3-1");
+        session_config_fields(fields, config);
+        for (const auto& [name, value] : config.deployment) fields.str(name, value);
+        fields.u64("files", files.size());
+        std::unordered_map<std::string, std::optional<SessionDigest>> seen;
+        const auto saved = load_file_hashes(hash_cache);
+        FileHashes current;
+        std::vector<uint8_t> buffer(4u << 20);
+        for (const auto& file : files) {
+            auto [it, added] = seen.try_emplace(file.path);
+            if (added) {
+                RawFile f;
+                uint64_t size = 0;
+                if (f.open_model(file.path, size)) {
+                    FileStamp stamp, after;
+                    if (!file_stamp(f, stamp) || stamp[2] != size)
+                        throw std::runtime_error(file.role + ": file changed before hashing");
+                    auto& digest = it->second.emplace();
+                    const auto previous = saved.find(stamp);
+                    const auto duplicate = current.find(stamp);
+                    if (duplicate != current.end()) digest = duplicate->second;
+                    else if (previous != saved.end()) digest = previous->second;
+                    else {
+                        if (EVP_DigestInit_ex(content.get(), EVP_sha256(), nullptr) != 1)
+                            throw std::runtime_error("SHA-256 initialization failed");
+                        for (uint64_t offset = 0; offset < size;) {
+                            const size_t n = std::min<uint64_t>(buffer.size(), size - offset);
+                            if (!f.read_at(offset, buffer.data(), n))
+                                throw std::runtime_error(file.role + ": " + f.error());
+                            if (EVP_DigestUpdate(content.get(), buffer.data(), n) != 1)
+                                throw std::runtime_error("SHA-256 update failed");
+                            offset += n;
+                        }
+                        if (EVP_DigestFinal_ex(content.get(), digest.data(), nullptr) != 1)
+                            throw std::runtime_error("SHA-256 finalization failed");
+                    }
+                    if (!file_stamp(f, after) || after != stamp)
+                        throw std::runtime_error(file.role + ": file changed during hashing");
+                    current.emplace(stamp, digest);
+                } else if (!f.missing() || !file.optional) {
+                    throw std::runtime_error(file.role + ": " + f.error());
+                }
+            }
+            if (!it->second && !file.optional) throw std::runtime_error(file.role + ": required input missing");
+            fields.str("role", file.role);
+            if (it->second) fields.bytes("sha256", it->second->data(), it->second->size());
+            else fields.u64("absent", 1);
+        }
+        if (EVP_DigestFinal_ex(manifest.get(), id.manifest.data(), nullptr) != 1)
+            throw std::runtime_error("SHA-256 finalization failed");
+        std::memcpy(&id.model, id.manifest.data(), 8);
+        std::memcpy(&id.config, id.manifest.data() + 8, 8);
+        if (!hash_cache.empty() && current != saved) save_file_hashes(hash_cache, current);
+        return true;
+    } catch (const std::exception& e) {
+        error = std::string("deployment manifest: ") + e.what();
+    }
+#else
+    (void) files; (void) config; (void) id; (void) hash_cache;
+    error = "deployment manifest: this build has no SHA-256 backend";
+#endif
+    return false;
+}
+
 namespace {
 uint64_t sat_add(uint64_t a, uint64_t b) { return a > UINT64_MAX - b ? UINT64_MAX : a + b; }
 uint64_t sat_mul(uint64_t a, uint64_t b) { return a && b > UINT64_MAX / a ? UINT64_MAX : a * b; }
@@ -1138,6 +1389,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     if (opt.progress) f.progress.emplace(opt.progress);
     f.phase = opt.phase;
+    f.cancelled = opt.cancelled;
     f.expected = total;
     if (f.progress) (*f.progress)(0, total);   // the temporary file exists: the transfer starts
     const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
@@ -1164,7 +1416,10 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         st.error = out.read_failed ? SessionError::io : f.kind();
     } else {
         if (opt.phase) opt.phase("publish", total);
-        if (pub.publish(why, opt.durable, st, fault)) {
+        if (opt.cancelled && opt.cancelled()) {
+            why = "cancelled";
+            st.error = SessionError::cancelled;
+        } else if (pub.publish(why, opt.durable, st, fault)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
             return true;
@@ -1245,6 +1500,17 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
     return write_guarded(path, image, nullptr, id, bytes, error, options, status);
 }
 
+bool session_publish_index(const std::string& path, const std::string& data) {
+    std::string error;
+    SessionStatus status;
+    Publisher pub;
+    RawFile raw;
+    if (!pub.open(path, error) || !pub.create_temp(raw, error)) return false;
+    FileSink sink(raw);
+    return sink.ok() && sink.write(data.data(), data.size()) && sink.finish(true) &&
+           pub.publish(error, true, status, nullptr) && !status.dir_flush_unsupported;
+}
+
 namespace {
 bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
@@ -1253,7 +1519,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
     RawFile raw;
     uint64_t size = 0;
-    if (!raw.open_session(path, size)) {
+    if (!raw.open_session(path, size, !limits.target)) {
         st.error = raw.refused() ? SessionError::invalid : raw.kind();
         error = "session file: " + path + ": " + raw.error();
         return false;
@@ -1265,22 +1531,28 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    FileSource f(raw);
+    if (limits.target && (limits.target->depth < 2 || limits.target->depth > SessionReadTarget::max_blocks ||
+                          !limits.target->transfer || std::any_of(limits.target->blocks.begin(),
+                              limits.target->blocks.begin() + limits.target->depth, [](const auto* p) { return !p; }))) {
+        st.error = SessionError::io;
+        error = "invalid read staging";
+        return false;
+    }
+    FileSource f(raw, size, limits);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
-    // installed before the first block (the header's) is read: every block reports, the first one included
-    if (limits.progress) f.progress.emplace(limits.progress);
-    f.expected = size;
     uint8_t h[kHeader];
     if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
     uint32_t version = 0, hsize = 0;
-    uint64_t model = 0, config = 0, payload = 0, r0 = 0, r1 = 0, hh = 0;
+    uint64_t model = 0, config = 0, payload = 0, hh = 0;
     std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
     std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
-    std::memcpy(&r0, h + 40, 8); std::memcpy(&r1, h + 48, 8); std::memcpy(&hh, h + 56, 8);
+    std::memcpy(&hh, h + 56, 8);
     if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
     if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
-    if (hsize != kHeader || r0 || r1) { error = "session file: invalid header fields"; return false; }
+    if (hsize != kHeader || std::memcmp(h + 40, id.manifest.data() + 16, 16) != 0) {
+        error = "session file: invalid header fields or deployment manifest"; return false;
+    }
     if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
     if (payload > size || size - kHeader - kTrailer != payload) {
@@ -1290,7 +1562,9 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     if (limits.admit) {
         std::string why;
-        if (!limits.admit(session_read_peak_bytes(size), why)) {
+        // The streamed case allocates metadata only. The caller knows the
+        // checkpoint geometry and accounts for that and the fixed slabs.
+        if (!limits.admit(limits.target && limits.target->kv ? 0 : session_read_peak_bytes(size), why)) {
             st.error = SessionError::memory;
             error = "session file: " + why;
             return false;
@@ -1306,6 +1580,11 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&ph, t, 8);
     if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
     if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
+    if (limits.cancelled && limits.cancelled()) {
+        st.error = SessionError::cancelled;
+        error = "session read cancelled";
+        return false;
+    }
     image = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;

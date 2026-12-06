@@ -412,6 +412,112 @@ int main() {
         }
         sp.close();
     }
+#ifdef STRATA_SESSION_SHA256
+    {
+        const auto directory = root / "durable";
+        SessionFileIdentity strong{};
+        strong.manifest = session_sha256("manifest", 8);
+        std::memcpy(&strong.model, strong.manifest.data(), 8);
+        std::memcpy(&strong.config, strong.manifest.data() + 8, 8);
+        std::string error;
+        ConversationSpill store;
+        check(store.open(directory, 64u << 20, error, nullptr, &strong), "open strong namespace");
+        SavedConversation old;
+        old.cvec = false;
+        old.live.ids = {1, 2, 3};
+        old.live.imgs = {{1, 40}};
+        old.live.gdn.resize(1 << 20, 7);
+        const std::vector<SessionKvSource> no_layers;
+        check(store.put_stream(old, no_layers, strong, error, true), "commit prefix-only root");
+        SavedConversation longer = old;
+        longer.checkpoints.push_back(old.live);
+        longer.live.ids.push_back(4);
+        check(!store.put_stream(longer, no_layers, strong, error, false,
+            [](const char* step) { return std::strcmp(step, "index") == 0 ? ENOSPC : 0; }),
+            "ENOSPC between snapshot rename and index commit");
+        const std::vector<int32_t> prompt{1, 2, 3, 4, 5};
+        const auto root_hit = store.best(prompt, old.live.imgs, false);
+        check(root_hit.tokens == 3 && store.find(root_hit.serial)->root, "failed replacement preserves root");
+        check(store.best(prompt, {{1, 41}}, false).tokens == 0, "picture key is part of the digest");
+        check(store.best(prompt, old.live.imgs, true).tokens == 0, "control mode is part of the digest");
+        check(store.put(longer, strong, error), "commit longer snapshot");
+        check(store.best(std::vector<int32_t>{1, 2, 3, 5}, old.live.imgs, false).serial == root_hit.serial,
+              "an equal prefix prefers the smaller root file");
+        SessionReadLimits refusal;
+        refusal.admit = [](uint64_t, std::string&) { return false; };
+        SavedConversation out;
+        check(!store.take_serial(root_hit.serial, strong, refusal, out, error) && store.find(root_hit.serial),
+              "transient RAM refusal preserves a committed file");
+        refusal = {};
+        refusal.cancelled = [] { return true; };
+        check(!store.take_serial(root_hit.serial, strong, refusal, out, error) && store.find(root_hit.serial),
+              "read cancellation preserves a committed file");
+        const auto ns = store.dir();
+        const auto root_file = store.find(root_hit.serial)->file;
+        touch(ns / "conv-11000.session");
+        touch(ns / ".conv-11000.session.writing");
+        store.close();
+        size_t adopted = 0;
+        check(store.open(directory, 64u << 20, error, nullptr, &strong, &adopted) && adopted == 2 &&
+              !fs::exists(ns / "conv-11000.session") && !fs::exists(ns / ".conv-11000.session.writing"),
+              "restart removes uncommitted snapshot and temporary file");
+        check(store.take_serial(root_hit.serial, strong, {}, out, error), "root reads after restart");
+        // A legitimate V1 file with a different prefix can otherwise have
+        // identical size and manifest. Its IDs still must match the index.
+        auto impostor = old;
+        impostor.live.ids[0] = 9;
+        size_t bytes = 0;
+        check(session_file_write(root_file.string(), impostor, strong, bytes, error), "simulate an index/file mismatch");
+        check(!store.take_serial(root_hit.serial, strong, {}, out, error) &&
+              out.live.ids == old.live.ids && !store.find(root_hit.serial),
+              "full token comparison isolates the substituted V1 file");
+        const auto hit = store.best(prompt, old.live.imgs, false);
+        const auto f = store.find(hit.serial)->file;
+        fs::resize_file(f, fs::file_size(f) - 1);
+        check(!store.take_serial(hit.serial, strong, {}, out, error) && !store.find(hit.serial),
+              "truncated V1 file is removed from the index");
+        store.close();
+
+        check(store.open(directory, 5u << 20, error, nullptr, &strong), "open tier with room for one generation");
+        SavedConversation a, b;
+        a.live.ids = {80, 81};
+        a.live.gdn.resize(3u << 20);
+        b.live.ids = {90, 91};
+        b.live.gdn.resize(3u << 20);
+        uint64_t serial = 0;
+        check(store.put(a, strong, error, &serial), "commit a generation for the reader");
+        std::mutex mu;
+        std::condition_variable cv;
+        bool reading = false, release = false, ok = false;
+        SessionReadLimits pause;
+        pause.admit = [&](uint64_t, std::string&) {
+            std::unique_lock<std::mutex> lock(mu);
+            reading = true;
+            cv.notify_one();
+            cv.wait(lock, [&] { return release; });
+            return true;
+        };
+        std::thread reader([&] {
+            std::string why;
+            ok = store.take_serial(serial, strong, pause, out, why);
+        });
+        {
+            std::unique_lock<std::mutex> lock(mu);
+            check(cv.wait_for(lock, std::chrono::seconds(2), [&] { return reading; }), "reader reaches admitted file");
+        }
+        check(!store.put(b, strong, error) && store.find(serial) && store.budget().reserved == 0,
+              "LRU cannot evict an in-flight reader");
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            release = true;
+        }
+        cv.notify_one();
+        reader.join();
+        check(ok && out.live.ids == a.live.ids && store.put(b, strong, error) && !store.find(serial),
+              "LRU can evict the generation after the read completes");
+        store.close();
+    }
+#endif
     fs::remove_all(root, ec);
     std::printf("conversation_spill_test: %d checks, %d failed\n", checks, failures);
     return failures == 0 ? 0 : 1;

@@ -731,7 +731,7 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
 
 bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionKvSource>& sources,
                                    const ConversationView& view, const SessionState& ss, const ModelGeometry& g,
-                                   const QsaState* draft, std::string& error) {
+                                   const QsaState* draft, std::string& error, const ConversationCheckpoint* boundary) {
     if (!view_validate(view, ss, g, error) || !sync(error)) return false;
     SavedConversation captured;
     captured.geometry = geometry_key(g);
@@ -743,7 +743,12 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
 #else
     captured.cvec = view.cvec; captured.checkpoints = conversation_detail::copy_checkpoints_beating(view.checkpoints);
 #endif
-    if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
+    if (boundary) {
+        if (boundary->ids != view.ids || boundary->imgs != view.images ||
+            !conversation_checkpoint_validate(*boundary, ss, g, error)) return false;
+        conversation_checkpoint_join(boundary->gdn.data());
+        captured.live = *boundary;
+    } else if (!conversation_checkpoint_save(captured.live, ss, g, error)) return false;
     // STRATA_CKPT_ASYNC: the caller writes `meta` to the session file at once, so the running state's copy lands first
     conversation_checkpoint_join(captured.live.gdn.data());
     const int64_t upto = (int64_t) view.ids.size();
@@ -813,6 +818,136 @@ bool conversation_snapshot_validate(const SavedConversation& image, const Sessio
 }
 
 bool conversation_copy_stream_ready(int device) { return conversation_detail::copy_stream_ready(device); }
+
+#ifdef STRATA_SESSION_SHA256
+bool conversation_stream_enabled() {
+    const char* mode = std::getenv("STRATA_SESSION_READ");
+    return mode && (!std::strcmp(mode, "async") || !std::strcmp(mode, "pread"));
+}
+
+namespace {
+class StreamStaging {
+public:
+    ~StreamStaging() {
+        if (stream_) (void) cudaStreamSynchronize(stream_);
+        for (size_t i = 0; i < blocks_.size(); ++i) {
+            if (begin_[i]) (void) cudaEventDestroy(begin_[i]);
+            if (end_[i]) (void) cudaEventDestroy(end_[i]);
+            if (blocks_[i]) (void) cudaFreeHost(blocks_[i]);
+        }
+        if (stream_) (void) cudaStreamDestroy(stream_);
+    }
+    bool init(SessionReadTarget& target, ConversationStreamStats& stats) {
+        stats_ = &stats;
+        const char* depth = std::getenv("STRATA_SESSION_READ_QD");
+        target.depth = depth && depth[0] == '2' ? 2 : 4;
+        if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) return false;
+        for (size_t i = 0; i < target.depth; ++i) {
+            if (cudaMallocHost((void**) &blocks_[i], SessionReadTarget::block_bytes) != cudaSuccess ||
+                cudaEventCreate(&begin_[i]) != cudaSuccess ||
+                cudaEventCreateWithFlags(&end_[i], cudaEventBlockingSync) != cudaSuccess) return false;
+            target.blocks[i] = blocks_[i];
+        }
+        stats.pinned_bytes = target.depth * SessionReadTarget::block_bytes;
+        target.recycle = [&](size_t block) { return wait(block); };
+        target.transfer = [&](const SessionPart& part, size_t offset, const uint8_t* src, size_t n, size_t block) {
+            auto* dst = (uint8_t*) part.data + offset;
+            if (!part.device) {
+                std::memcpy(dst, src, n);
+                return true;
+            }
+            if (!pending_[block] && cudaEventRecord(begin_[block], stream_) != cudaSuccess) return false;
+            if (cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, stream_) != cudaSuccess) return false;
+            pending_[block] = true;
+            stats_->h2d_bytes += n;
+            return true;
+        };
+        return true;
+    }
+    bool finish(size_t depth) {
+        for (size_t i = 0; i < depth; ++i) if (!wait(i)) return false;
+        return cudaStreamSynchronize(stream_) == cudaSuccess;
+    }
+private:
+    bool wait(size_t i) {
+        if (!pending_[i]) return true;
+        if (cudaEventRecord(end_[i], stream_) != cudaSuccess ||
+            cudaEventSynchronize(end_[i]) != cudaSuccess) return false;
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, begin_[i], end_[i]) == cudaSuccess) stats_->dma_ms += ms;
+        pending_[i] = false;
+        return true;
+    }
+    cudaStream_t stream_ = nullptr;
+    std::array<uint8_t*, SessionReadTarget::max_blocks> blocks_{};
+    std::array<cudaEvent_t, SessionReadTarget::max_blocks> begin_{}, end_{};
+    std::array<bool, SessionReadTarget::max_blocks> pending_{};
+    ConversationStreamStats* stats_ = nullptr;
+};
+} // namespace
+
+ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGeometry& g, size_t checkpoint_tokens,
+    const std::function<bool(SessionReadTarget&, SavedConversation&, std::string&)>& read,
+    SavedConversation& image, ConversationStreamStats& stats, std::string& error) {
+    SessionReadTarget target;
+    StreamStaging staging;
+    ConversationStateSizes z;
+    if (!conversation_session_sizes(g, ss, z, error)) return ConversationRestore::invalid;
+    if (!staging.init(target, stats) || !sync(error)) {
+        if (error.empty()) error = "pinned staging allocation failed";
+        return ConversationRestore::transfer_failed;
+    }
+    target.restore_live = checkpoint_tokens == 0;
+    target.restore_checkpoint = checkpoint_tokens;
+    target.live_state = {SessionPart{ss.gdn_state, z.gdn, true}, SessionPart{ss.ple_hist, ss.ple_hist ? z.ple : 0, true}};
+    target.kv = [&](size_t j, size_t tokens, const ConversationKv& k, std::array<SessionPart, 5>& parts) {
+        return j < owned_qsa(ss) && conversation_kv_stream_targets(owned(ss, j), g, (int64_t) tokens, true, k, parts, error);
+    };
+    SavedConversation parsed;
+    const bool read_ok = read(target, parsed, error);
+    const bool copies_ok = staging.finish(target.depth);
+    stats.backend = std::move(target.backend);
+    stats.wait_ms = (double) target.wait_us / 1000.0;
+    if (!copies_ok) {
+        error = "pinned staging DMA failed";
+        return ConversationRestore::transfer_failed;
+    }
+    if (!read_ok) return ConversationRestore::transfer_failed; // the file reader classifies and quarantines invalid data
+#ifdef STRATA_WITH_LOOP
+    const ConversationView view{parsed.live.ids, parsed.live.imgs, parsed.checkpoints, parsed.cvec, parsed.loop_key};
+#else
+    const ConversationView view{parsed.live.ids, parsed.live.imgs, parsed.checkpoints, parsed.cvec};
+#endif
+    if (parsed.kv.size() != owned_qsa(ss) || !view_validate(view, ss, g, error) ||
+        parsed.live.tails.size() != owned_qsa(ss) * z.tail ||
+        parsed.live.dead.size() != owned_qsa(ss) * z.dead ||
+        parsed.live.block_pos.size() != owned_qsa(ss) * z.block_pos) return ConversationRestore::invalid;
+    const ConversationCheckpoint* installed = checkpoint_tokens == 0 ? &parsed.live : nullptr;
+    for (const auto& c : parsed.checkpoints)
+        if (checkpoint_tokens == c.ids.size()) installed = &c;
+    if (!installed) {
+        error = "missing selected checkpoint";
+        return ConversationRestore::invalid;
+    }
+    const size_t tokens = installed->ids.size();
+    for (size_t j = 0; j < owned_qsa(ss); ++j) {
+        const auto& st = owned(ss, j);
+        if (!conversation_kv_stream_finish(st, g, (int64_t) tokens, error)) return ConversationRestore::transfer_failed;
+        const auto* dead = installed->dead.data() + j * z.dead;
+        const size_t row = tokens / strata::kernels::qsa_real_shapes().idx_block;
+        if (!copy(st.idx_tail, installed->tails.data() + j * z.tail, z.tail, error) ||
+            !copy(st.idx_dead, dead, z.dead, error) ||
+            !copy(st.idx_block_pos, installed->block_pos.data() + j * z.block_pos, z.block_pos, error) ||
+            !copy(st.idx_pooled + row * g.idx_key_dim, dead, z.dead, error)) return ConversationRestore::transfer_failed;
+    }
+    if (!sync(error)) return ConversationRestore::transfer_failed;
+    ss.ple_prev[0] = tokens >= 2 ? installed->ids[tokens - 2] : -1;
+    ss.ple_prev[1] = installed->ids[tokens - 1];
+    parsed.kv.clear();
+    image = std::move(parsed);
+    return ConversationRestore::restored;
+}
+#endif
 
 bool conversation_snapshot_swap_prepare(ConversationSwapPlan& plan, SavedConversation& incoming,
                                         const ConversationView& active, const SessionState& ss,

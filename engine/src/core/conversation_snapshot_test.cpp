@@ -437,6 +437,51 @@ void full_session(int fmt, int mode, int experts) {
         SavedConversation checked;
         check(snap_save(checked,view,ss,g,nullptr,err) && checked.live.gdn==no_draft.live.gdn &&
               checked.live.dead==no_draft.live.dead && equal(checked.kv[0],no_draft.kv[0]),"no-MTP disk round trip exact");
+#ifdef STRATA_SESSION_SHA256
+        auto streamed_restore = [&](size_t at) {
+            ConversationStreamStats stats;
+            SavedConversation staged;
+            auto read = [&](SessionReadTarget& target, SavedConversation& out, std::string& why) {
+                auto bounded = limits;
+                bounded.target = &target;
+                return session_file_read(p1, id, out, n1, why, bounded);
+            };
+            const auto result = conversation_snapshot_stream(ss, g, at, read, staged, stats, err);
+            if (result == ConversationRestore::restored)
+                check(stats.pinned_bytes <= (16u << 20) && stats.h2d_bytes >= sizes.gdn,
+                      "device copies use bounded staging");
+            return result;
+        };
+        fill(91);
+        check(streamed_restore(0) == ConversationRestore::restored, "stream a complete live state");
+        check(snap_save(checked,view,ss,g,nullptr,err) && checked.live.gdn==no_draft.live.gdn &&
+              checked.live.ple==no_draft.live.ple && equal(checked.kv[0],no_draft.kv[0]),
+              "pinned restore matches the synchronous live state");
+        const auto& boundary = no_draft.checkpoints[0];
+        fill(91);
+        check(streamed_restore(boundary.ids.size()) == ConversationRestore::restored, "stream an earlier checkpoint");
+        ConversationCheckpoint mounted;
+        mounted.ids = boundary.ids;
+        check(ckpt_save(mounted, ss, g, err) && mounted.gdn == boundary.gdn && mounted.ple == boundary.ple &&
+              mounted.dead == boundary.dead && ss.ple_prev[1] == boundary.ids.back(),
+              "earlier checkpoint owns running state and PLE token window");
+        const std::vector<ConversationCheckpoint> no_checks;
+        const ConversationView prefix{boundary.ids, boundary.imgs, no_checks, true};
+        SavedConversation prefix_state;
+        std::vector<SessionKvSource> prefix_kv;
+        check(conversation_snapshot_sources(prefix_state, prefix_kv, prefix, ss, g, nullptr, err, &boundary),
+              "materialize an independent prefix-only image");
+        check(session_file_write(p1, prefix_state, prefix_kv, id, n1, err) && n1 < n2,
+              "prefix-only V1 holds a shorter K/V extent");
+        {
+            std::fstream damage(p1, std::ios::in | std::ios::out | std::ios::binary);
+            damage.seekg(-16, std::ios::end);
+            const char checksum = (char) damage.get();
+            damage.seekp(-16, std::ios::end);
+            damage.put(checksum ^ 1);
+        }
+        check(streamed_restore(0) != ConversationRestore::restored, "corrupt staged image cannot be committed");
+#endif
         check(conversation_snapshot_restore(b,ss,g,draft.state,err)==ConversationRestore::restored,"restore original fixture after no-MTP disk check");
         std::error_code ec;
         fs::remove_all(dir,ec);
