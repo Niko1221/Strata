@@ -479,7 +479,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                                   [&](int t) {
                                       proto("T %d", t);
                                       if (is_eos(t)) { finish = "stop"; return false; }
-                                      if (in.stop.load()) { finish = "cancel"; return false; }
+                                      // a STOP ends the request after this window: its kept tokens are already in the engine's state, so they are
+                                      // sent as well; a client that continues the conversation then sends every token the state holds and the
+                                      // next request reuses it (a window cut short left up to 3 tokens unsent and the next prompt was read from 0)
+                                      if (in.stop.load()) finish = "cancel";
                                       return true;
                                   },
                                   [&]() { if (in.stop.load()) { finish = "cancel"; return true; } return false; }, &sstats, end, err)) {
