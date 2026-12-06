@@ -434,6 +434,22 @@ bool rdna_q6k_enabled() {
     return strata::core::rdna23_active() && !strata::core::rdna23_exact();
 }
 
+bool rdna_mmvq_takes(int type, int ncols) {
+    if (!rdna_q6k_enabled() || ncols < 1 || ncols > 16) return false;
+    switch (type) {
+        case 14:   // Q6_K: rdna_q6k_mmvq
+        case 23:   // IQ4_XS: rdna_kq_mmvq
+            return true;
+        case 12:   // Q4_K: rdna_kq_mmvq
+        case 13:   // Q5_K: rdna_kq_mmvq
+            return ncols >= 4 || std::getenv("STRATA_RDNA_KQ_ALL") != nullptr ||
+                   (strata::core::rdna23_active() && !strata::core::rdna23_exact()) ||
+                   strata::core::halo_q4_fast();
+        default:
+            return false;
+    }
+}
+
 bool rdna_kq_mmvq(int type, const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
     return rdna_kq_mmvq2(type, w, xq, y, n_in, n_out, ncols, stream, nullptr, nullptr, 0);
 }
@@ -554,6 +570,7 @@ bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_
 #else
 
 bool rdna_q6k_enabled() { return false; }
+bool rdna_mmvq_takes(int, int) { return false; }
 bool rdna_q6k_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q6k_mmvq2(const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) { return false; }
