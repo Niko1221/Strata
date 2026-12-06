@@ -63,6 +63,7 @@ struct Opts {
     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
     int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
+    std::string draft_vocab;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
@@ -184,6 +185,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--mtp-screen") o.mtp_screen = true;
+        else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
         else if (a == "--top-k") o.top_k = std::atoi(next());
@@ -541,7 +543,9 @@ int main(int argc, char** argv) {
         mtp.profile = eo.profile;
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
+        if (o.mtp_screen && !o.draft_vocab.empty()) { std::fprintf(stderr, "cannot combine --mtp-screen and --draft-vocab\n"); return 2; }
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
+        if (!o.draft_vocab.empty() && !mtp.load_draft_vocab(o.draft_vocab, err)) { std::fprintf(stderr, "MTP draft-vocab: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
