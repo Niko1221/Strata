@@ -1,5 +1,5 @@
 // tools/vision/own/test_cuda_attention.cu - the fused CUDA attention (vit_attn_cuda.cuh) against a CPU reference in double precision, on synthetic data.
-// strata-vision-own-attn-test: exit 0 pass, 1 fail, 77 skip (no sm80+ card, or a build without sm80+ code).
+// strata-vision-own-attn-test: exit 0 pass, 1 fail, 77 skip (no sm75+ card, or a build without sm75+ code).
 #include "vit_attn_cuda.cuh"
 
 #include <algorithm>
@@ -16,7 +16,7 @@ int main() {
     // the Qwen towers' head size; 200 keys end in a partial key tile and a partial query tile, and the two launches split a head's blocks
     const int n = 200, heads = 2, hd = 72, width = heads * hd, split = 3;
     if (!cuda_attn::available(hd)) {
-        std::printf("SKIP: needs an sm80+ card and a build with sm80+ code\n");
+        std::printf("SKIP: needs an sm75+ card and a build with sm75+ code\n");
         return 77;
     }
     std::vector<uint16_t> q((size_t) n * width), k(q.size()), v(q.size());

@@ -1,4 +1,4 @@
-// tools/vision/own/vit_attn_cuda.cuh - the fused attention of the CUDA tower (STRATA_VIT_FA=1, sm80+): scores, online softmax and P*V in one kernel.
+// tools/vision/own/vit_attn_cuda.cuh - the fused attention of the CUDA tower (STRATA_VIT_FA=1, sm75+): scores, online softmax and P*V in one kernel.
 #pragma once
 
 #include <cuda_fp16.h>
@@ -11,33 +11,37 @@ namespace cuda_attn {
 
 constexpr int kQueries = 128, kKeys = 64, kThreads = 256;
 
-// fragment layouts: https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-fragment-mma-16816-float
-__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-#endif
-}
-
-// k = 8: the last 8 dimensions of a head size that is an odd multiple of 8
+// One 8-wide K slice, also used for a head dimension that is an odd multiple of 8.
 __device__ __forceinline__ void mma8(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%0,%1,%2,%3};"
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a0), "r"(a1), "r"(b));
 #endif
 }
 
-__device__ __forceinline__ void ldsm(uint32_t (&r)[4], const uint16_t* p) {
+// fragment layouts: https://docs.nvidia.com/cuda/parallel-thread-execution/#warp-level-matrix-fragment-mma-16816-float
+__device__ __forceinline__ void mma(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    // Turing accumulates the two K slices of the same 16-wide fragment separately.
+    mma8(c, a[0], a[1], b0);
+    mma8(c, a[2], a[3], b1);
+#endif
+}
+
+__device__ __forceinline__ void ldsm(uint32_t (&r)[4], const uint16_t* p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((uint32_t) __cvta_generic_to_shared(p)));
 #endif
 }
 
 __device__ __forceinline__ void ldsm_trans(uint32_t (&r)[4], const uint16_t* p) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"((uint32_t) __cvta_generic_to_shared(p)));
 #endif
@@ -65,7 +69,7 @@ __host__ __device__ inline int tiles(int n) { return (n + kQueries - 1) / kQueri
 template <int HD>
 __global__ void __launch_bounds__(kThreads, 2) attention(const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
                                                        const uint16_t* __restrict__ v, float* __restrict__ out, int n, int b0, int width) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     // rows an odd multiple of 16 bytes apart: the eight rows of an ldmatrix fall on different banks
     constexpr int ROW = (HD + 15) / 16 * 16 + 8;
     constexpr float kLog2e = 1.4426950409f;
@@ -205,11 +209,11 @@ inline Kernel kernel_for(int hd) {
     return nullptr;
 }
 
-// on the current device.  ptxVersion is the __CUDA_ARCH__ the body was compiled for: below 80 the kernel is empty, also on a newer card
+// on the current device.  ptxVersion is the __CUDA_ARCH__ the body was compiled for: below 75 the kernel is empty, also on a newer card
 inline bool available(int hd) {
     const Kernel f = kernel_for(hd);
     cudaFuncAttributes a{};
-    if (f && cudaFuncGetAttributes(&a, f) == cudaSuccess) return a.ptxVersion >= 80;
+    if (f && cudaFuncGetAttributes(&a, f) == cudaSuccess) return a.ptxVersion >= 75;
     (void) cudaGetLastError();
     return false;
 }

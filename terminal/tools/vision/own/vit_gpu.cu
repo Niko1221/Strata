@@ -985,7 +985,7 @@ bool VitGpu::load(const Gguf& gg, const VitGeometry& g, int device, int max_patc
     if (const char* e = std::getenv("STRATA_VIT_FA")) want_fa = std::atoi(e) != 0;
     if (want_fa) {
         m.fa = cuda_attn::available(g.head_dim);
-        std::fprintf(stderr, "vit-fa: fused attention %s\n", m.fa ? "on (CUDA sm80 MMA)" : "asked for but not available (sm80+ card and code, head size <= 96 and a multiple of 8 only)");
+        std::fprintf(stderr, "vit-fa: fused attention %s\n", m.fa ? "on (CUDA MMA)" : "asked for but not available (sm75+ card and code, head size <= 96 and a multiple of 8 only)");
     }
     if (m.fa) {
         int sms = 0, per_sm = 0;
