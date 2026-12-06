@@ -819,6 +819,78 @@ int main() {
     }
 #endif
 
+#ifdef STRATA_SESSION_SHA256
+    {
+        const auto weights = dir / "weights.gguf";
+        const auto template_file = dir / "chat_template.jinja";
+        std::vector<char> bytes(3u << 20, 'w');
+        spit(weights, bytes);
+        spit(template_file, {'t'});
+        const std::vector<SessionModelFile> inputs{{"weights", weights.string()}, {"template", template_file.string()}};
+        SessionConfig settings;
+        SessionFileIdentity before, after, rope, changed_template;
+        check(session_deployment_identity(inputs, settings, before, error), "hash every byte of the manifest inputs");
+        bytes[bytes.size() / 2] = 'x';
+        spit(weights, bytes);
+        check(session_deployment_identity(inputs, settings, after, error) && before.manifest != after.manifest,
+              "a byte outside the sampled ends changes the manifest");
+        settings.rope.factor = 2.0;
+        check(session_deployment_identity(inputs, settings, rope, error) && after.manifest != rope.manifest,
+              "resolved RoPE is included in the manifest");
+        spit(template_file, {'s'});
+        check(session_deployment_identity(inputs, settings, changed_template, error) &&
+              rope.manifest != changed_template.manifest, "chat template content changes the manifest");
+        const auto path = dir / "manifest.session";
+        check(session_file_write(path.string(), original, before, written, error) && rejects(path, after),
+              "V1 persistent file refuses a different deployment");
+        after = before;
+        after.manifest.back() ^= 1;
+        check(rejects(path, after), "V1 validates the last 128 bits as well as the namespace words");
+    }
+#endif
+#ifdef __linux__
+    {
+        const auto path = dir / "worker-read.session";
+        auto large = sample();
+        large.live.gdn = bytes_of((9u << 20) + 17, 12);
+        check(session_file_write(path.string(), large, id, written, error), "write an image spanning multiple slabs");
+        SessionReadTarget target;
+        target.depth = 2;
+        std::vector<uint8_t> gdn(large.live.gdn.size()), ple(large.live.ple.size());
+        std::array<std::unique_ptr<void, decltype(&std::free)>, 2> staging{{
+            {std::aligned_alloc(4096, SessionReadTarget::block_bytes), std::free},
+            {std::aligned_alloc(4096, SessionReadTarget::block_bytes), std::free},
+        }};
+        for (size_t i = 0; i < target.depth; ++i) target.blocks[i] = (uint8_t*) staging[i].get();
+        target.restore_live = true;
+        target.live_state = {SessionPart{gdn.data(), gdn.size(), false}, SessionPart{ple.data(), ple.size(), false}};
+        size_t recycled = 0;
+        target.recycle = [&](size_t) { ++recycled; return true; };
+        target.transfer = [](const SessionPart& part, size_t offset, const uint8_t* p, size_t n, size_t) {
+            std::memcpy((uint8_t*) part.data + offset, p, n);
+            return true;
+        };
+        SessionReadLimits limits;
+        limits.target = &target;
+        SavedConversation copy;
+        size_t read = 0;
+        set_env("STRATA_SESSION_READ", "pread");
+        set_env("STRATA_SESSION_BUFFERED", "1");
+        check(session_file_read(path.string(), id, copy, read, error, limits) &&
+              copy.live.gdn.empty() && gdn == large.live.gdn && ple == large.live.ple &&
+              recycled >= 2 && target.backend == "worker pread buffered", "bounded worker stages running state");
+        auto damaged = slurp(path);
+        damaged[damaged.size() - 16] ^= 1;
+        spit(path, damaged);
+        copy.live.ids = {123};
+        SessionStatus status;
+        check(!session_file_read(path.string(), id, copy, read, error, limits, &status) &&
+              copy.live.ids == std::vector<int32_t>{123} && status.error == SessionError::invalid,
+              "trailer checksum gates publication after staging");
+        set_env("STRATA_SESSION_READ", nullptr);
+        set_env("STRATA_SESSION_BUFFERED", nullptr);
+    }
+#endif
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
     return 0;

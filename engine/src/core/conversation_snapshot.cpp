@@ -399,6 +399,26 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
 }
 } // namespace
 
+#ifdef STRATA_SESSION_SHA256
+bool conversation_kv_stream_targets(const QsaState& st, const ModelGeometry& g, int64_t upto, bool index,
+                                    const ConversationKv& file, std::array<SessionPart, 5>& parts,
+                                    std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error) || !valid(st, l, upto, error)) return false;
+    if (file.format != l.format || file.cells != l.cells || file.pooled_rows != l.pooled_rows ||
+        file.page_size != l.page_size || file.heads != g.n_head_kv || file.head_dim != g.head_dim ||
+        file.idx_dim != g.idx_key_dim) return false;
+    const auto dst = pools(st);
+    const std::array<size_t, 5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (sizes[i] && !dst[i]) return false;
+        parts[i] = {dst[i], sizes[i], i == 4 || st.kv_mode == 0};
+    }
+    return true;
+}
+
+#endif
+
 bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                                    int64_t upto, bool index, size_t& bytes, std::string& error) {
     Layout l{};
@@ -647,6 +667,12 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
     return true;
 }
 } // namespace
+
+#ifdef STRATA_SESSION_SHA256
+bool conversation_kv_stream_finish(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    return refresh_residency(st, g, upto, error);
+}
+#endif
 
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
                           int64_t upto, bool index, std::string& error, bool queued) {
@@ -1093,8 +1119,25 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    s.read = [src, sizes, why, binding = st.shared_kv, layer = st.shared_kv_layer_idx,
+              pages = l.cells / l.page_size](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (binding && part < 4 && n) {
+            size_t copied = 0;
+            if (!shared_kv_save_layer_array(*binding, layer, (int) part, pages,
+                    [&](size_t logical, const void* device, size_t bytes) {
+                        const size_t begin = std::max(offset, logical);
+                        const size_t end = std::min(offset + n, logical + bytes);
+                        if (begin >= end) return true;
+                        if (!transfer(static_cast<uint8_t*>(dst) + (begin - offset),
+                                      static_cast<const uint8_t*>(device) + (begin - logical), end - begin, *why))
+                            return false;
+                        copied += end - begin;
+                        return true;
+                    }, *why)) return false;
+            if (copied != n) { *why = "incomplete shared K/V read"; return false; }
+            return true;
+        }
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };

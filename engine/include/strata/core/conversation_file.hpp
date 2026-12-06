@@ -20,11 +20,18 @@
 
 namespace strata::core {
 
+using SessionDigest = std::array<uint8_t, 32>;
+
 // What the file is bound to: the model files it was computed with, and the engine settings that change what the
 // saved bytes mean.  A read with any other identity is refused before the payload is parsed.
 struct SessionFileIdentity {
     uint64_t model = 0, config = 0;
+    SessionDigest manifest{};
 };
+
+#ifdef STRATA_SESSION_SHA256
+SessionDigest session_sha256(const void* data, size_t size);
+#endif
 
 // Non-cryptographic 64-bit hash with xxHash64-style rounds (NOT the standard XXH64 stream): corruption and identity
 // checks, not adversarial input.  Streaming and one-shot agree.
@@ -46,7 +53,8 @@ uint64_t session_hash64(const void* data, size_t n, uint64_t seed);
 // field lists never give the same byte stream, and a double is hashed by its exact bits (no decimal rounding).
 class SessionIdentityBuilder {
 public:
-    explicit SessionIdentityBuilder(uint64_t seed) : hash_(seed) {}
+    using Sink = std::function<void(const void*, size_t)>;
+    explicit SessionIdentityBuilder(uint64_t seed, Sink sink = {}) : hash_(seed), sink_(std::move(sink)) {}
     void str(const std::string& tag, const std::string& value);
     void i64(const std::string& tag, int64_t value);
     void u64(const std::string& tag, uint64_t value);
@@ -55,7 +63,9 @@ public:
     uint64_t digest() const { return hash_.digest(); }
 private:
     void field(const std::string& tag, uint8_t type, const void* data, uint64_t n);
+    void update(const void* data, size_t n);
     SessionHasher hash_;
+    Sink sink_;
 };
 
 // The RESOLVED rope configuration (rope_scaling.hpp, after the CLI flags and the model file's keys met).  The cached
@@ -80,6 +90,7 @@ struct SessionConfig {
     uint64_t cvec = 0;
     // the arithmetic switches that change the computed state (name, value), in a fixed order
     std::vector<std::pair<std::string, int64_t>> switches;
+    std::vector<std::pair<std::string, std::string>> deployment;
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
 
@@ -97,6 +108,9 @@ struct SessionModelFile {
 // with them are kept.  `beat` (optional) is called after each distinct file is read.
 bool session_model_fingerprint(const std::vector<SessionModelFile>& files, uint64_t& fingerprint, std::string& error,
                                const std::function<void()>& beat = {});
+bool session_deployment_identity(const std::vector<SessionModelFile>& files, const SessionConfig& config,
+                                 SessionFileIdentity& identity, std::string& error,
+                                 const std::string& hash_cache = {});
 
 // What the engine loaded, as its loaders resolved it (generate.cpp fills it).  `experts`: (role, file) of the expert
 // source - the pack's experts.bin, or every expert tensor read from a GGUF in place, per layer and role, as
@@ -125,7 +139,7 @@ std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, con
 //   storage   no room on the disk: the free-space preflight, or ENOSPC / EDQUOT / EFBIG (507)
 //   memory    the RAM preflight refused it, or an allocation failed (503)
 //   io        any other failure: permissions, read/write/flush/rename errors, a missing folder (500)
-enum class SessionError { none, invalid, storage, memory, io };
+enum class SessionError { none, invalid, storage, memory, io, cancelled };
 const char* session_error_name(SessionError e);
 struct SessionStatus {
     SessionError error = SessionError::none;
@@ -159,6 +173,7 @@ struct SessionWriteOptions {
     SessionProgress progress;
     // "flush" (the file's flush, `bytes` = the file) and "publish" (rename and folder flush), before each starts
     SessionPhase phase;
+    std::function<bool()> cancelled;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
 };
@@ -188,6 +203,8 @@ struct SessionKvSource {
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
                         const SessionFileIdentity& id, size_t& bytes, std::string& error,
                         const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
+// Uses the same exclusive temporary file and durable publisher as V1.
+bool session_publish_index(const std::string& path, const std::string& data);
 
 // The checkpoints worth a disk write: the deepest one (the next turn's resume point when the live tail was
 // rewritten).  Earlier checkpoints only serve edits further back and cost ~118 MB each at this geometry.
@@ -215,6 +232,7 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
+struct SessionReadTarget;
 struct SessionReadLimits {
     uint64_t max_file_bytes = UINT64_MAX;
     uint64_t max_tokens = UINT64_MAX;       // token and image counts of the live state and of each checkpoint
@@ -232,6 +250,32 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    std::function<bool()> cancelled;
+    SessionReadTarget* target = nullptr;
+};
+
+struct SessionPart {
+    void* data = nullptr;
+    size_t bytes = 0;
+    bool device = false;
+};
+
+// A staged restore owns its destination until finish or reset. The parser checks
+// every exact part length before invoking transfer and checks the entire file
+// before publishing any host metadata. Staging slabs are supplied by the caller.
+struct SessionReadTarget {
+    static constexpr size_t block_bytes = 4u << 20;
+    static constexpr size_t max_blocks = 4;
+    std::array<uint8_t*, max_blocks> blocks{};
+    size_t depth = 0;
+    std::function<bool(size_t block)> recycle;
+    std::function<bool(const SessionPart&, size_t offset, const uint8_t* ptr, size_t n, size_t block)> transfer;
+    std::function<bool(size_t layer, size_t tokens, const ConversationKv&, std::array<SessionPart, 5>&)> kv;
+    std::array<SessionPart, 2> live_state{}; // GDN and PLE
+    bool restore_live = false;
+    size_t restore_checkpoint = 0;
+    std::string backend;
+    uint64_t wait_us = 0;
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
