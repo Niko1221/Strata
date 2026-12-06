@@ -1351,7 +1351,11 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(WIN32)   # the replicas' shared expert arena as a named section (src/core/pinned.cu): two arenas, a child process, the last handle
     add_executable(pinned_shared_win_test src/core/pinned_shared_win_test.cpp)
     target_include_directories(pinned_shared_win_test PRIVATE include)
-    target_link_libraries(pinned_shared_win_test PRIVATE strata_core ${_strata_gpu_runtime_target})
+    # src/core/pinned.cu (in strata_core) calls kernels::cpu::expert_layout(), which lives in
+    # strata_kernels_cpu: pulling pinned.cu.o out of the static library needs it here too,
+    # exactly as the Linux sibling above does. Without it the link fails with LNK2019 on
+    # ?expert_layout@cpu@kernels@strata@@YAAEBUExpertLayout@123@XZ.
+    target_link_libraries(pinned_shared_win_test PRIVATE strata_core strata_kernels_cpu ${_strata_gpu_runtime_target})
     add_test(NAME pinned_shared_win_test COMMAND pinned_shared_win_test)
     set_tests_properties(pinned_shared_win_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()

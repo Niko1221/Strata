@@ -59,6 +59,11 @@ export function nativeCatalogModels(families:NativeFamily[], state?:Pick<NativeS
   if(isOrnithFamily(family)){ornith.images ||= family.images;ornith.sizes.push(...family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images})));continue;}
   if(family.family==='deepseek41'){const sizes=family.sizes.filter(size=>!/^UD-Q8/i.test(size.model));if(sizes.length)groups.push({family:'deepseek41',title:family.title||'DeepSeek-V4.1-Flash',available:family.available,unavailable_reason:family.unavailable_reason,about:family.about??'',experimental:false,images:sizes.some(size=>size.images!==false),sizes:sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:size.images!==false}))});continue;}
   const target=/qwen3[._-]?6|35b[-_]?a3b/i.test(family.title+' '+family.family)?groups[1]:['qwen','swift','coder','unsloth','gyro'].includes(family.family)||/qwen3[._-]?8|flash.next/i.test(family.title)?groups[0]:undefined;
+  // Qwen4-35B-A3B (Uncensored) runs on its own q4_lite shape engine and keeps qwen4_family's KV
+  // choices, so it is neither a native-strata family nor a Qwen3.6 quant pack. Its title also
+  // contains "35B-A3B", which the classifier above would fold into the Qwen3.6 group, hiding
+  // Qwen4 from the Models family menu. Give it its own display group before that classifier.
+  if(/qwen4/i.test(family.family+' '+family.title)){groups.push({family:family.family,title:family.title,about:family.about??'',experimental:false,images:family.images,available:family.available,unavailable_reason:family.unavailable_reason,sizes:family.sizes.map(size=>({...size,sourceFamily:family.family,edition:'',images:family.images}))});continue;}
   if(!target)continue;
   const edition=target===groups[0]?({swift:'Swift 1.5',coder:'Coder',unsloth:'Unsloth',gyro:'Gyro'} as Record<string,string>)[family.family]??'':'';
   target.images ||= family.images;

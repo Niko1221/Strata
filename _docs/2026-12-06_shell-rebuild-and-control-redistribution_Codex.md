@@ -105,6 +105,49 @@ py -3 tools/packaging/feed_tool.py pack-control "app/desktop/src-tauri/resources
 
 保存先: `H:\Strata\releases\hakua0116-control\`。このアーカイブは Qwen4 対応 Control（13 families）を含む。
 
+### Control アーカイブの GitHub 公開
+
+**最初の2回が拒否された**:
+1. `gh release upload v0.11.6 …` → `HTTP 422: Cannot upload assets to an immutable release.`
+2. `gh release create control-0.8.0-windows-x86_64 …` は成功したが、その後の `gh release upload …` → 同じく 422。
+
+**判明した仕組み**: このリポジトリでは、**リリースは作成と同時に asset を添付でき、後からの追加・編集は不可**（イミュータブル）。プローブ（asset 1個を添付して作成 → 削除 → 作り直し）で確認した。なお、**一度使ったタグ名は再利用できない**（`tag_name was used by an immutable release`）。
+
+**対応**: 新しいタグ `control-0.8.0-windows-x86_64-20261206` を作成し、asset 2個を**作成時に同時に添付**して公開した。
+
+```
+gh release create control-0.8.0-windows-x86_64-20261206 \
+  --title "Strata Control 0.8.0 (windows-x86_64) - with Qwen4-35B-A3B" \
+  --notes-file …notes-control-080.md \
+  strata-control-0.8.0-windows-x86_64.tar.gz  …tar.gz.entry.json
+```
+
+| 検証 | 結果 |
+|---|---|
+| 公開先 | https://github.com/zapabob/Strata/releases/tag/control-0.8.0-windows-x86_64-20261206 |
+| assets | `strata-control-0.8.0-windows-x86_64.tar.gz`（64,393,387 B）+ `.entry.json`（300 B） |
+| 匿名ダウンロード照合 | **sha256 `3f3c8089220ab4595a4bf81e981108f54209b7e270969036fb3b8c4caa220e8b` = ローカルと一致** |
+
+プローブ用に作った tag/release（`control-0.8.0-windows-x86_64`、`…-c1`）は削除済み。
+
+## エンジンビルド（① の前提）
+
+`verify-release.mjs` のガードは「ステージされたエンジンコンポーネントの `native-build.json` が、リポジトリ現行 `engine/` のソース一覧と一致すること」を要求する。ステージ済み 0.8.5 は 1287 エントリ、現行は **1758 エントリ**で不一致。**フルビルドが必要**。
+
+**実際のレシピ（インストール済みコンポーネントの `native-build.json` から逆引き）**:
+- `cmake -S engine -B <build> -G Ninja -DCMAKE_BUILD_TYPE=Release`
+- `-DSTRATA_PORTABLE=ON -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF`
+- `-DCMAKE_CUDA_ARCHITECTURES=86-real;120-real;120-virtual`
+- jobs 5（AGENTS の5ジョブ規約）、CUDA 13.5.37、MSVC 19.44（VS 2022 Community、**vcvars64.bat 必須**）
+- `py -3 tools/packaging/package_engine.py --src <build> --backend cuda --variant cuda13 --version <engine version> --arch sm_86 --arch sm_120 --out resources/engine-bundle --include native-build.json`
+
+**版数の落とし穴（重要）**: `verify-release.mjs` は
+`run.stdout.includes(engine)` を要求する（`engine` = コンポーネントのマニフェスト版数）。つまり **exe の `--version` 出力にコンポーネント版数が含まれていなければならない**。エンジンが印字するのは `engine/CMakeLists.txt` の `project(strata VERSION …)` で、上流 0.2.26 取り込み後は **`0.1.75.0`**（製品番号 0.11.6 ではない）。証拠: staged 0.8.5 の exe → `strata 0.8.5`（取り込み前）、インストール済み 0.10.4 の exe → `strata 0.1.75.0`。**最初のビルドは製品版数 0.11.6 をコンポーネント版数にしており、数時間の Compile 後に落ちる設計だった**ため、コンパイル前に中止して修正した。
+
+**ビルドスクリプト**: `C:\Users\downl\AppData\Local\Temp\opencode\build-hakua-0116-engine.mjs` + `run-engine-build.cmd`（vcvars + CUDA 13.5 を PATH 先頭に）。ログ: `H:\Strata\builds\hakua-0116-engine-build-r3.log`。
+
+**注意**: `tools/build_hakua_engine.mjs`（repo の helper）はレイアウト移動後も `../apps/host/...` を import しており**現状は壊れている**。今回はその helper を使わず、同等の identity レコード（schema/version/entrypoint/sha256/sources/recipe）を直接生成した。
+
 ## シェル再ビルド（① はガードで停止）
 
 `verify-release.mjs` を BasilKV ステージ後に再実行。BasinKV は通過したが、次のガードで停止:
@@ -138,9 +181,20 @@ engine sources now  (repo):        1758
 | `verify-release.mjs` | Control・notices・harness・node・local-backends は通過、**エンジンソース不一致で停止** |
 | インストール済みアプリ GUI | **復旧確認（app rendered true / page error 0）** |
 
+## シェル再ビルドと Qwen4 GUI 修正（追記）
+
+- **エンジン**: フル CUDA ビルド（Ninja、5 jobs、`86-real;120-real;120-virtual`、CUDA 13.5.37、MSVC 19.44）成功。`strata 0.1.75.0`、コンポーネント `0.1.75.0-windows-x86_64-cuda-cuda13`（622.9 MiB / 7 files / sha256 `57389aee…`）。ビルド中に2件のソース側不具合を修正:
+  - `engine/cmake/strata_gpu_engine.cmake`: `pinned_shared_win_test` が `strata_kernels_cpu` をリンクしておらず LNK2019（Linux の sibling にはあった）。
+  - `engine/src/core/expert_source.cpp`: `clamp_budget_to_shared_segment` の定義が上流取り込み（6b10cba43）で失われていた。オリジナル d4ed2dfef から復元。
+- **release guard**: `verify-release.mjs` → `Release payload verified: Hakua 0.11.6, engine 0.1.75.0, Control 0.8.0`（exit 0）。
+- **シェル**: `npm run build:app` 相当（UI 公開パッケージ + `tauri build --no-bundle`）成功。`strata-desktop.exe` 7,538,176 B、ProductVersion/FileVersion **0.11.6**、sha256 `6559737c0404fc70f44f4019fb295c8d64127e29e65497c0799c37a563aeed39`。上書きインストール実施（バックアップ 582.8 MB）。
+- **実機**: `/api/app/build` → `{"host":"0.11.6","shell":"0.11.6"}`（identity gate を本来の形で通過）、health 200、GUI レンダリング（recovery なし / pageerror 0）、タイトルバー `Strata v0.11.6`。
+- **Qwen4 が GUI のファミリーメニューに出ない**: API カタログは13 families（Qwen4 あり）なのに、UI の `nativeCatalogModels` がタイトル中の "35B-A3B" で Qwen4 を Qwen3.6 グループに吸い込んでいた。上流の同ファイルには `QWEN4_FAMILY` と `orderQwen4Sizes` による独立グループ処理が既に存在（つまりフォーク側の古い UI コードが原因、上流 Issue なし）。`app/host/src/lib/native-catalog.ts` に明示ブランチを追加し、回帰テスト `app/host/tests/qwen4-family-picker.test.mjs`（2/2 GREEN）を追加。UI とシェルを再ビルドして反映。
+- **ループトランスフォーマー**: このフォークにも Qwen4 用が既に存在（Control `qwen4_family.py`・`server/qwen4.mjs` の `QWEN4_LOOP_*`・`src/lib/qwen4.ts` の `QWEN4_LOOP_READY`/`q4_loop`）。今回の変更では無変更。古いのは Models 画面の Qwen4 固有表示（既存 `qwen4-family.test.mjs` が期待する `isQ4Selected`/`qwen4Contexts` など）で、別案件として残る。
+
 ## 残留リスク
 
-- **シェル（exe）はまだ 0.11.0 のまま。** 再ビルドは `verify-release.mjs` 通過後の `tauri build` で実施予定（BasinKV 追加後の検証結果待ち）。
+- Models 画面の Qwen4 固有パネル（コンテキスト選択・Effort・Loop 行）は上流の最新版とまだ不一致（既存 `qwen4-family.test.mjs` は失敗のまま）。ファミリー選択自体は修正済み。
 - **親チェックアウトはユーザーの作業中ブランチ**（`feat/ergo-12gb-vram`）。触っていない。ステージ入力は複製のみ。
 - BasinKV をインストール済みコンポーネントから持ってきた。ガードはピン（manifest のソース宣言・パッチダイジェスト・ファイル一覧）で検証するため、バイトが同一でもピン不一致なら失敗する（ガードの誠実な動作）。
 - 一般モデル品質・GPU 並列は非保持（`releaseQualified=false`）。Qwen4 重みは本 PC に無く推論未実施。

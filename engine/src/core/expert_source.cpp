@@ -136,6 +136,16 @@ uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t c
     return room > margin ? room - margin : 0;
 }
 
+// #3725: under WDDM every page-locked, mapped host buffer counts against the GPU's shared (non-local) segment, on each
+// CUDA device it is mapped into, and that segment is about half the RAM - a limit the commit capacity above does not
+// show.  `segment_left` is the room the tightest GPU has left, `reserve` what the engine maps after the complement.
+// Restored from d4ed2dfef: the one-way upstream intake (6b10cba43) kept the header declaration and the unit test but
+// dropped this definition, so the Windows test target failed to link.
+uint64_t clamp_budget_to_shared_segment(uint64_t budget, uint64_t segment_left, uint64_t reserve) {
+    const uint64_t cap = segment_left > reserve ? segment_left - reserve : 0;
+    return budget > cap ? cap : budget;
+}
+
 bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve) {
     return bytes > 0 && free_now < bytes + reserve;
 }

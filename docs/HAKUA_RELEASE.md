@@ -74,7 +74,7 @@ directory — and the engine then refused the load itself for want of GPU memory
 (`not enough free GPU memory to load the model … 8451 of 10240 MiB free`), which is the
 machine's limit, not the code's. General model quality, full-window inference and GPU
 concurrency remain unqualified; `releaseQualified=false`. Windows Authenticode signing is
-absent. The Tauri shell binary is not rebuilt.
+the Models family picker initially hid Qwen4: the display-group classifier folded any family whose title contained "35B-A3B" into the Qwen3.6 group. Upstream already handles Qwen4 as its own group; this fork's `native-catalog.ts` was an older copy. It now has an explicit Qwen4 branch, pinned by `app/host/tests/qwen4-family-picker.test.mjs` (2/2). A later rebuild of the shell and the public UI included that fix, and the family menu was checked in the running desktop app. The Tauri shell binary is rebuilt and installed.
 
 ## 0.11.5 Windows release
 
