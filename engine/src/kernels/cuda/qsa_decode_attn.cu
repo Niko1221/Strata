@@ -1069,13 +1069,15 @@ bool pre75_attn() {
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
 // Opt-in (default OFF): unlock batched multi-slot / multi-row pre75 attention when STRATA_ATTN_DAILY=1 / pre75_attn()
-// is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT.
+// is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT or STRATA_QSA_ATTN_BATCH64=1.
 bool pre75_slots_on() {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_ATTN_PRE75_SLOTS");
         if (v != nullptr) return std::atoi(v) != 0;
         const char* b = std::getenv("STRATA_BATCH_QSA_STREAM_OPT");
-        return b != nullptr && std::atoi(b) != 0;
+        if (b != nullptr && std::atoi(b) != 0) return true;
+        const char* w = std::getenv("STRATA_QSA_ATTN_BATCH64");
+        return w != nullptr && w[0] == '1' && w[1] == '\0';
     }();
     return on;
 }

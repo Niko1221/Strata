@@ -1,6 +1,7 @@
 // Exact multi-row BF16/F32 GEMV checks against independent single-row calls.
 // Run with STRATA_MMVF_ROWS=1; synthetic data, no model or private prompts.
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include <utility>
 #include <cuda_runtime.h>
@@ -121,7 +122,8 @@ int main() {
         const bool fused = k::bf16_gemv_fp32_mmvf_multi_aux(dx,ldx,dw,got,ldy,ni,no,nt,
                                                           dw+(size_t)no*ni,aux,3,s);
         if (fused) { ck(cudaStreamSynchronize(s)); compare(ref,got,count); compare(aref,aux,(size_t)nt*3); }
-        if (fused != (nt >= 2 && no >= 64)) { std::printf("FAIL eligibility\n"); ++mismatches; }
+        const bool expect_fused = (nt >= 2 || strata::core::q4_opt_enabled()) && no >= 64;
+        if (fused != expect_fused) { std::printf("FAIL eligibility\n"); ++mismatches; }
         ck(cudaGraphExecDestroy(exec)); ck(cudaGraphDestroy(graph));
         ck(cudaFree(dx)); ck(cudaFree(dw)); ck(cudaFree(ref)); ck(cudaFree(got)); ck(cudaFree(aux)); ck(cudaFree(aref));
         ++cases;
