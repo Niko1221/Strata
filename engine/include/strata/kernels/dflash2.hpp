@@ -46,6 +46,14 @@ void df2_copy_rows(const float* in, float* out, const int32_t* pos, int slot_mod
 void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                    int ring_slots, int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
+/// The same attention for any drafter geometry: `n_head` query heads over `n_kv` K/V heads, head_dim 128, 8 block rows, q [8][n_head][128],
+/// rings [n_kv][ring_slots][128], kblk/vblk [8][n_kv][128], `part` [kDf2MaxChunks][n_head / 4][32][130] and the output rows n_head * 128 wide.
+/// A work-group takes 4 query heads and all 8 rows (32 queries); those 4 heads share one K/V head, so n_head / n_kv must be a multiple of 4.
+/// df2_attention is this with the Flash-Next geometry (kDf2Kv * kDf2Gqa query heads over kDf2Kv K/V heads).
+void df2_attention_n(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                     int ring_slots, int window, float* part, void* xq, float* xd, void* stream, int n_head, int n_kv, const int64_t* tag = nullptr,
+                     const int32_t* epoch = nullptr);
+
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
 /// xq is int8 [col][n_in] (8 columns of n_in bytes), xd float [col][n_in / 32].  Up to 3 matrices that share the input run in one launch; y (matrix i)

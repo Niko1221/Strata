@@ -115,6 +115,7 @@ private:
     uint8_t* slab_ = nullptr;       ///< one device allocation for the work buffers, the rings and the rebuild scratch (the launch cost on Arc grows with the live allocations)
     uint64_t vram_ = 0;
     int N_ = 2560, L_ = 5, NH_ = 32, NKV_ = 8, HD_ = 128, I_ = 7680, window_ = 2048, group_ = 16, rank_ = 256, mask_token_ = 0;
+    int dyn_stride_ = 640;   ///< kernel_projection rows: 4 * (N_ / group_) - two taps x two convolution stages (640 for Flash-Next, 512 for q4_lite)
     float theta_ = 10000.0f, eps_ = 1e-6f;
     std::vector<int> taps_;
     int64_t vocab_ = 0;
@@ -153,8 +154,10 @@ private:
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use)
-    struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [256][2560], scales [256][80], row logged
+    struct LogChunk { std::vector<int8_t> q; std::vector<float> d; std::vector<uint8_t> ok; };   ///< codes [256][row_q], scales [256][row_d], row logged
     struct Lineage {
+        Lineage(int row_q_ = 2560, int row_d_ = 80) : row_q(row_q_), row_d(row_d_) {}
+        int row_q, row_d;                                 ///< a logged position's codes and scales (N_ and N_ / 32)
         std::vector<int32_t> hist;                        ///< the token of every position the ring was filled for (serve)
         std::vector<std::shared_ptr<LogChunk>> chunks;    ///< the activation rows by position / 256 (copy on write: a stashed copy shares them)
         bool logged(int64_t pos) const;

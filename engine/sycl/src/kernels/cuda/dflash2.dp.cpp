@@ -188,22 +188,25 @@ constexpr int AS4 = 33;   // local row stride of the Q / K / V tiles in float4 (
 constexpr int PS4 = 9;    // stride of the transposed probabilities P[key][query] in float4 (36 floats)
 }
 
-void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
-                   int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr) {
+void df2_attention_n(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                     int window, float* part, void* xq, float* xd, void* stream, int n_head, int n_kv, const int64_t* tag, const int32_t* epoch_ptr) {
     sycl::queue* qu = strata::q_of(stream);
     static const int env_v = [] { const char* e = std::getenv("STRATA_DF2_ATTN"); return e ? std::atoi(e) : 0; }();
     const int av = g_attn_variant != 0 ? g_attn_variant : env_v != 0 ? env_v : DF2_ATTN_AUTO;
     static const int env_ck = [] { const char* e = std::getenv("STRATA_DF2_ATTN_CHUNK"); return e ? std::atoi(e) : 0; }();
     const int CK = g_attn_chunk != 0 ? g_attn_chunk : env_ck == 128 ? 128 : DF2_ATTN_CHUNK_AUTO;   // keys per work-group: 64 (33 chunks) or 128 (17)
     const int nch = CK == 128 ? kDf2MaxChunks : kDf2PartChunks;
+    const int nqg = n_head / 4;                  // work-groups per chunk: each takes 4 query heads x the 8 block rows
+    const int kvpg = (n_head / n_kv) / 4;        // query-head groups that share one K/V head (Flash-Next: 1, q4_lite: 2)
     if (av == 2) {
         qu->submit([&](sycl::handler& h) {
             sycl::local_accessor<sycl::float4, 1> Qs(32 * AS4, h), Ks(32 * AS4, h), Ps(32 * PS4, h);
             sycl::local_accessor<float, 1> Sc(32 * 33, h), m_s(32, h), l_s(32, h), corr_s(32, h);
             sycl::local_accessor<unsigned char, 1> kvalid(32, h);
-            h.parallel_for(sycl::nd_range<2>({(size_t) nch, (size_t) kDf2Kv * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG16 {
+            h.parallel_for(sycl::nd_range<2>({(size_t) nch, (size_t) nqg * 256}, {1, 256}), [=](nd_item<2> it) DF2_SG16 {
                 const sycl::sub_group sg = it.get_sub_group();
-                const int chunk = (int) it.get_group(0), kvh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+                const int chunk = (int) it.get_group(0), qgi = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+                const int kvh = qgi / kvpg;
                 float* Psf = reinterpret_cast<float*>(&Ps[0]);
                 const int s = *anchor_pos;
                 const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
@@ -211,7 +214,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                 const int nkeys = nctx + kDf2Rows;
                 const int k_begin = chunk * CK;
                 const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
-                float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
+                float* const pbase = part + (((size_t) chunk * nqg + qgi) * 32) * 130;
                 if (k_begin >= nkeys) {
                     for (int i = tid; i < 32 * 130; i += 256) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
                     return;
@@ -222,7 +225,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                     const int i = tid + u * 256;
                     const int a = i / (HD / 4), d4 = i % (HD / 4);
                     const int row = a >> 2, g = a & 3;
-                    sycl::float4 v = *reinterpret_cast<const sycl::float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+                    sycl::float4 v = *reinterpret_cast<const sycl::float4*>(q + ((size_t) row * n_head + qgi * 4 + g) * HD + d4 * 4);
                     Qs[a * AS4 + d4] = v * scale;
                 }
                 if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
@@ -240,7 +243,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                         const int i = tid + u * 256, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
                         sycl::float4 v(0.f, 0.f, 0.f, 0.f);
                         if (k < nctx) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-                        else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
+                        else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * n_kv + kvh) * HD + d4 * 4);
                         Ks[t * AS4 + d4] = v;
                     }
                 };
@@ -338,9 +341,10 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
         sycl::local_accessor<sycl::float4, 1> Qs(32 * AS4, h), Ks(32 * AS4, h), Ps(32 * PS4, h);
         sycl::local_accessor<float, 1> Sc(32 * 33, h), m_s(32, h), l_s(32, h), corr_s(32, h);
         sycl::local_accessor<unsigned char, 1> kvalid(32, h);
-        h.parallel_for(sycl::nd_range<2>({(size_t) nch, (size_t) kDf2Kv * 128}, {1, 128}), [=](nd_item<2> it) DF2_SG16 {
+        h.parallel_for(sycl::nd_range<2>({(size_t) nch, (size_t) nqg * 128}, {1, 128}), [=](nd_item<2> it) DF2_SG16 {
             const sycl::sub_group sg = it.get_sub_group();
-            const int chunk = (int) it.get_group(0), kvh = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+            const int chunk = (int) it.get_group(0), qgi = (int) it.get_group(1), tid = (int) it.get_local_id(1);
+            const int kvh = qgi / kvpg;
             float* Psf = reinterpret_cast<float*>(&Ps[0]);
             const int s = *anchor_pos;
             const int lo = s - (window - 1) > 0 ? s - (window - 1) : 0;
@@ -348,7 +352,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
             const int nkeys = nctx + kDf2Rows;
             const int k_begin = chunk * CK;
             const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
-            float* const pbase = part + (((size_t) chunk * kDf2Kv + kvh) * 32) * 130;
+            float* const pbase = part + (((size_t) chunk * nqg + qgi) * 32) * 130;
             if (k_begin >= nkeys) {
                 for (int i = tid; i < 32 * 130; i += 128) pbase[i] = (i % 130 == 0) ? -INFINITY : 0.0f;
                 return;
@@ -357,7 +361,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
             for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
                 const int a = i / (HD / 4), d4 = i % (HD / 4);
                 const int row = a >> 2, g = a & 3;
-                sycl::float4 v = *reinterpret_cast<const sycl::float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+                sycl::float4 v = *reinterpret_cast<const sycl::float4*>(q + ((size_t) row * n_head + qgi * 4 + g) * HD + d4 * 4);
                 Qs[a * AS4 + d4] = v * scale;
             }
             if (tid < 32) { m_s[tid] = -INFINITY; l_s[tid] = 0.0f; }
@@ -375,7 +379,7 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
                     const int i = tid + u * 128, t = i / (HD / 4), d4 = i % (HD / 4), k = k0 + t;
                     sycl::float4 v(0.f, 0.f, 0.f, 0.f);
                     if (k < nctx) v = *reinterpret_cast<const sycl::float4*>(ring + ((size_t) kvh * ring_slots + (lo + k) % ring_slots) * HD + d4 * 4);
-                    else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * kDf2Kv + kvh) * HD + d4 * 4);
+                    else if (k < nkeys) v = *reinterpret_cast<const sycl::float4*>(blk + ((size_t) (k - nctx) * n_kv + kvh) * HD + d4 * 4);
                     Ks[t * AS4 + d4] = v;
                 }
             };
@@ -470,24 +474,31 @@ void df2_attention(const float* q, const float* kring, const float* vring, const
             }
         });
     });
-    qu->parallel_for(sycl::nd_range<1>((size_t) kDf2Kv * 32 * HD, HD), [=](nd_item<1> it) DF2_SG32 {
+    qu->parallel_for(sycl::nd_range<1>((size_t) nqg * 32 * HD, HD), [=](nd_item<1> it) DF2_SG32 {
         const sycl::sub_group sg = it.get_sub_group();
-        const int a = (int) it.get_group(0);   // kvh * 32 + qi
-        const int kvh = a >> 5, qi = a & 31, d = (int) it.get_local_id(0);
+        const int a = (int) it.get_group(0);   // qg * 32 + qi
+        const int qgi = a >> 5, qi = a & 31, d = (int) it.get_local_id(0);
         float M = -INFINITY;
-        for (int c = 0; c < nch; ++c) M = sycl::fmax(M, part[(((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130]);
+        for (int c = 0; c < nch; ++c) M = sycl::fmax(M, part[(((size_t) c * nqg + qgi) * 32 + qi) * 130]);
         float L = 0.0f, o = 0.0f;
         for (int c = 0; c < nch; ++c) {
-            const float* p = part + (((size_t) c * kDf2Kv + kvh) * 32 + qi) * 130;
+            const float* p = part + (((size_t) c * nqg + qgi) * 32 + qi) * 130;
             const float mc = p[0];
             const float w = (mc == -INFINITY) ? 0.0f : sycl::exp(mc - M);
             L += p[1] * w;
             o = sycl::fma(p[2 + d], w, o);
         }
         const int row = qi >> 2, g = qi & 3;
-        // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
-        quant_block(sg, L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, static_cast<int8_t*>(xq), xd);
+        // the output row `row`, query head qg * 4 + g, dims d: quant block head * 4 + d / 32 of the n_head * 128 wide row
+        const int head = qgi * 4 + g;
+        quant_block(sg, L > 0.0f ? o / L : 0.0f, head * (HD / 32) + (d >> 5), row, n_head * HD, static_cast<int8_t*>(xq), xd);
     });
+}
+
+// The Flash-Next geometry the engine was written for: kDf2Kv * kDf2Gqa query heads over kDf2Kv K/V heads.
+void df2_attention(const float* q, const float* kring, const float* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos, int ring_slots,
+                   int window, float* part, void* xq, float* xd, void* stream, const int64_t* tag, const int32_t* epoch_ptr) {
+    df2_attention_n(q, kring, vring, kblk, vblk, anchor_pos, ring_slots, window, part, xq, xd, stream, kDf2Kv * kDf2Gqa, kDf2Kv, tag, epoch_ptr);
 }
 
 // ---- Q4_0 GEMM for up to 8 activation columns (the drafter's matrices); NC = the columns that are computed (DF-03)
