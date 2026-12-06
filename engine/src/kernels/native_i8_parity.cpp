@@ -118,13 +118,14 @@ struct Setup {
             const auto down = random_rows(dt, H, FF, rng);
             blob.insert(blob.end(), down.begin(), down.end());
             if (blob.size() != L.bytes) { std::fprintf(stderr, "blob %zu != %zu bytes\n", blob.size(), L.bytes); std::exit(2); }
-            ck(cudaMemcpy(blobs + slot * (size_t) b, blob.data(), blob.size(), cudaMemcpyHostToDevice), "blob");
+            ck(cudaMemcpyAsync(blobs + slot * (size_t) b, blob.data(), blob.size(), cudaMemcpyHostToDevice, s), "blob");
+            ck(cudaStreamSynchronize(s), "blob sync");
         }
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x((size_t) T * H);
         for (auto& v : x) v = nd(rng);
         float* dx = dalloc<float>(x.size());
-        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+        ck(cudaMemcpyAsync(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice, s), "x");
         xq = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
         k::quantize_q8_1_rows(dx, T, H, xq, s);
         xq8 = dalloc<uint8_t>((size_t) T * (H / 32) * 36);
@@ -146,7 +147,7 @@ struct Setup {
         cudaFree(ptr); cudaFree(start); cudaFree(n); cudaFree(dst); cudaFree(tok);
     }
     // groups of these sizes from entry `base` on, each its own blob; every other entry row of `out` is a destination nobody uses
-    int plan_sizes(const std::vector<int>& sizes, int base, std::mt19937& rng) {
+    int plan_sizes(const std::vector<int>& sizes, int base, std::mt19937& rng, cudaStream_t s) {
         std::uniform_int_distribution<int> tk(0, T - 1);
         std::vector<unsigned long long> p;
         std::vector<int32_t> st(1, base), tk_v, ds(cap);
@@ -162,11 +163,12 @@ struct Setup {
         std::shuffle(ds.begin(), ds.end(), rng);   // scattered rows of `out`
         dst_h = ds;
         for (int e = 0; e < cap; ++e) tk_v.push_back(tk(rng));
-        if (ng) ck(cudaMemcpy(ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice), "ptr");
-        ck(cudaMemcpy(start, st.data(), st.size() * 4, cudaMemcpyHostToDevice), "start");
-        ck(cudaMemcpy(n, &ng, 4, cudaMemcpyHostToDevice), "n");
-        ck(cudaMemcpy(dst, ds.data(), ds.size() * 4, cudaMemcpyHostToDevice), "dst");
-        ck(cudaMemcpy(tok, tk_v.data(), tk_v.size() * 4, cudaMemcpyHostToDevice), "tok");
+        if (ng) ck(cudaMemcpyAsync(ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice, s), "ptr");
+        ck(cudaMemcpyAsync(start, st.data(), st.size() * 4, cudaMemcpyHostToDevice, s), "start");
+        ck(cudaMemcpyAsync(n, &ng, 4, cudaMemcpyHostToDevice, s), "n");
+        ck(cudaMemcpyAsync(dst, ds.data(), ds.size() * 4, cudaMemcpyHostToDevice, s), "dst");
+        ck(cudaMemcpyAsync(tok, tk_v.data(), tk_v.size() * 4, cudaMemcpyHostToDevice, s), "tok");
+        ck(cudaStreamSynchronize(s), "plan_sizes h2d");
         return ng;
     }
     std::vector<float> result(bool i8, int junk, cudaStream_t s) {
@@ -227,8 +229,9 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
     for (auto& t : tok_h) t = tk(rng);
     int32_t* d_ident = dalloc<int32_t>((size_t) S.cap);
     int32_t* d_tok = dalloc<int32_t>((size_t) S.cap);
-    ck(cudaMemcpy(d_ident, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice), "ident");
-    ck(cudaMemcpy(d_tok, tok_h.data(), tok_h.size() * 4, cudaMemcpyHostToDevice), "tok");
+    ck(cudaMemcpyAsync(d_ident, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice, s), "ident");
+    ck(cudaMemcpyAsync(d_tok, tok_h.data(), tok_h.size() * 4, cudaMemcpyHostToDevice, s), "tok");
+    ck(cudaStreamSynchronize(s), "carved init h2d");
     std::vector<std::vector<float>> got(2);   // two runs of the i8 side
     std::vector<float> ref_h;
     for (int pass = 0; pass < 3; ++pass) {   // 0, 1: the int8 kernel (twice), 2: the grouped reference
@@ -249,9 +252,10 @@ void check_carved(const Setup& S, int64_t H, int64_t FF, cudaStream_t s, std::mt
                 st[(size_t) i] = off[(size_t) order[a + (size_t) i]] - r0;
             }
             st[(size_t) ne] = nr;
-            ck(cudaMemcpy(S.ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice), "ptr");
-            ck(cudaMemcpy(S.start, st.data(), st.size() * 4, cudaMemcpyHostToDevice), "start");
-            ck(cudaMemcpy(S.n, &ne, 4, cudaMemcpyHostToDevice), "n");
+            ck(cudaMemcpyAsync(S.ptr, p.data(), p.size() * 8, cudaMemcpyHostToDevice, s), "ptr");
+            ck(cudaMemcpyAsync(S.start, st.data(), st.size() * 4, cudaMemcpyHostToDevice, s), "start");
+            ck(cudaMemcpyAsync(S.n, &ne, 4, cudaMemcpyHostToDevice, s), "n");
+            ck(cudaStreamSynchronize(s), "carved chunk h2d");
             if (i8) k::native_expert_i8(S.L, S.ptr, S.start, S.n, d_ident, d_tok + r0, ne, nr, S.xq8, scr_i8 + (size_t) r0 * gu_row * 4, out + (size_t) r0 * (size_t) H, s);
             else k::native_expert_grouped(S.L, S.ptr, S.start, S.n, d_ident, d_tok + r0, ne, nr, S.xq, scr_ref, out + (size_t) r0 * (size_t) H, s, 0);
             ck(cudaStreamSynchronize(s), "carved sync");
@@ -331,7 +335,7 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
                 int total = 0;
                 for (int m : sizes) total += m;
                 if (base + total > S.cap) continue;
-                S.plan_sizes(sizes, base, rng);
+                S.plan_sizes(sizes, base, rng, s);
                 set_env("STRATA_I8_N8", "0");   // the 16-entry slices: the reference of the bit check below, whatever the class default is
                 const auto ref = S.result(false, 0x00, s);
                 const auto a = S.result(true, 0x00, s);
