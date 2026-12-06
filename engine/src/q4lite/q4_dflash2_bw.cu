@@ -588,6 +588,8 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
     uint64_t total = 0;
     tensors_.clear();
     taps_.clear();
+    tap_block_input_ = true;   // Qwen4-35B-A3B DFlash2 packs use block-input taps (layer_of(r) = r + 1)
+    causal_attn_ = false;      // DFlash2 8-token draft block attention is bidirectional by default (matches dflash2.cu)
 
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
@@ -611,6 +613,10 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
             else if (key == "rank")       rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab")      vocab_ = std::atoll(c);
+            else if (key == "tap_style")  tap_block_input_ = (std::strcmp(c, "block-input") == 0 || std::strcmp(c, "block_input") == 0 || std::strcmp(c, "block") == 0);
+            else if (key == "attention_mode" || key == "causal") {
+                causal_attn_ = (std::strcmp(c, "causal") == 0 || std::strcmp(c, "1") == 0 || std::strcmp(c, "true") == 0);
+            }
             else if (key == "taps") {
                 taps_.clear();
                 for (const char* q = c; *q;) {
@@ -635,7 +641,7 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
         err = "q4_dflash2: pack geometry mismatch (expected Qwen4-35B-A3B 16/2/128/2048, L<=8)";
         return false;
     }
-    if (taps_.empty()) taps_ = {20, 24, 28, 32, 36};
+    if (taps_.empty()) taps_ = {19, 23, 27, 31, 35};
 
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) {
         err = "q4_dflash2: failed to allocate pack blob (" + std::to_string(total >> 20) + " MiB)";
@@ -700,13 +706,28 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
     const Tensor* sc = find_opt("candidate_selector.successor_codebook");
     has_selector_ = (hp != nullptr && pc != nullptr && sc != nullptr);
     cb_q4_ = has_selector_ && (pc->dtype == "q4_0");
-    // Qwen4-35B-A3B DFlash2 uses causal block attention by default (PR #8211 dflash2_attention_mode).
-    causal_attn_ = true;
+    // Respect optional env overrides (default: bidirectional within 8-token draft block, block-input taps l = r + 1)
     if (const char* am = std::getenv("STRATA_DF2_ATTN"); am && am[0]) {
         if (std::strcmp(am, "noncausal") == 0 || std::strcmp(am, "0") == 0) causal_attn_ = false;
         else if (std::strcmp(am, "causal") == 0 || std::strcmp(am, "1") == 0) causal_attn_ = true;
     }
+    if (const char* ts = std::getenv("STRATA_DF2_TAP_STYLE"); ts && ts[0]) {
+        if (std::strcmp(ts, "output") == 0 || std::strcmp(ts, "0") == 0) tap_block_input_ = false;
+        else if (std::strcmp(ts, "block-input") == 0 || std::strcmp(ts, "block_input") == 0 || std::strcmp(ts, "1") == 0) tap_block_input_ = true;
+    }
     return true;
+}
+
+std::vector<int> Q4Dflash2::capture_layers(int n_model_layers) const {
+    const int nl = (n_model_layers > 0) ? n_model_layers : (target_ ? target_->cfg.n_layers : 40);
+    std::vector<int> out;
+    out.reserve(taps_.size());
+    for (int r : taps_) {
+        if (r < 0 || r >= nl - 1) continue;
+        const int l = tap_block_input_ ? (r + 1) : r;
+        if (l >= 0 && l < nl) out.push_back(l);
+    }
+    return out;
 }
 
 bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& err) {
@@ -723,7 +744,8 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
 
     target_ = &target;
     vocab_ = target.cfg.V;
-    use_vhead_bp_ = target.vhead_bp.valid();
+    const bool force_exact_head = bw::env_flag_set("STRATA_BW_Q4_DF2_EXACT_HEAD", false);
+    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head;
     chain_on_ = bw::df2_chain_on(device_);
     chain_thresh_ = 0.80f;
     if (const char* ct = std::getenv("STRATA_BW_Q4_DF2_CHAIN_THRESH"); ct && ct[0]) {
@@ -1061,6 +1083,7 @@ bool Q4Dflash2::record_round_dev(const float* d_taps_win,
 }
 
 std::string Q4Dflash2::report() const {
+    const std::vector<int> cap = capture_layers();
     std::ostringstream oss;
     oss << "DFlash2(q4lite sm_120): L=" << L_ << " H=" << NH_ << "/" << NKV_ << "/" << HD_
         << " D=" << N_ << " fmt=" << (q4_ ? "Q4_0" : "Q8_0")
@@ -1072,6 +1095,11 @@ std::string Q4Dflash2::report() const {
         if (i) oss << ",";
         oss << taps_[i];
     }
+    oss << "] " << (tap_block_input_ ? "block_in" : "out") << "=[";
+    for (size_t i = 0; i < cap.size(); ++i) {
+        if (i) oss << ",";
+        oss << cap[i];
+    }
     oss << "]";
     return oss.str();
 }
@@ -1080,7 +1108,7 @@ std::string Q4Dflash2::report() const {
 
 bool Q4Dflash2Runner::init(Q4Engine& eng, Q4Dflash2& df2, std::string& err) {
     destroy();
-    if (!eng.enable_taps(df2.tap_layers(), err)) return false;
+    if (!eng.enable_taps(df2.capture_layers(), err)) return false;
     if (!tree_.alloc()) { err = "q4_dflash2_runner: tree_.alloc failed"; destroy(); return false; }
     if (!suffix_.init(std::max(eng.opt.max_ctx, 32768), eng.stream())) { err = "q4_dflash2_runner: suffix_.init failed"; destroy(); return false; }
     if (cudaMalloc(&d_rb_, 64 * sizeof(int32_t)) != cudaSuccess ||

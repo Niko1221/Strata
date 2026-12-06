@@ -11,6 +11,7 @@
 #include "q4_mixers.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
+#include "q4_verify_bw.hpp"
 
 #include "ling32_kernels.hpp"
 
@@ -630,8 +631,18 @@ public:
         if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+#if !defined(STRATA_USE_HIP)
+        if (n >= 2 && n <= 16 && bw::win_tc_on(device_) && gpu::bw_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::bw_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, n, pj_qkv_, c.conv_dim(), device_, s))
+                gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
+                gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        } else
+#endif
+        {
+            gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        }
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
@@ -647,10 +658,24 @@ public:
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
-        gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+#if !defined(STRATA_USE_HIP)
+        if (n >= 2 && n <= 16 && bw::win_tc_on(device_) && gpu::bw_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::bw_verify_dense_use_x(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, n, pj_q_, 2 * c.q_dim(), device_, s))
+                gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, n, pj_k_, c.kv_dim(), device_, s))
+                gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, n, pj_v_, c.kv_dim(), device_, s))
+                gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, n, pj_ix_, as_.ix_width(), device_, s))
+                gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        } else
+#endif
+        {
+            gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        }
         if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
         L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, n, y, D_, s);
@@ -686,8 +711,18 @@ public:
         if (!g.st.S) { err = "gdn_window_tree: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+#if !defined(STRATA_USE_HIP)
+        if (n >= 2 && n <= 16 && bw::win_tc_on(device_) && gpu::bw_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::bw_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, n, pj_qkv_, c.conv_dim(), device_, s))
+                gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
+                gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        } else
+#endif
+        {
+            gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+            gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        }
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify_tree(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, d_parent, d_gdn_save, d_gdn_load, pj_y_, s, err)) return false;
@@ -703,10 +738,24 @@ public:
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         (void) x;
-        gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+#if !defined(STRATA_USE_HIP)
+        if (n >= 2 && n <= 16 && bw::win_tc_on(device_) && gpu::bw_verify_dense_prequant(xr, n, D_, device_, s)) {
+            if (!gpu::bw_verify_dense_use_x(W.q.p, W.q.code, W.q.rows, W.q.cols, W.q.qp, W.q.ep, n, pj_q_, 2 * c.q_dim(), device_, s))
+                gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, n, pj_k_, c.kv_dim(), device_, s))
+                gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, n, pj_v_, c.kv_dim(), device_, s))
+                gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            if (!gpu::bw_verify_dense_use_x(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, n, pj_ix_, as_.ix_width(), device_, s))
+                gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        } else
+#endif
+        {
+            gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+            gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+            gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+            gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        }
         if (!attn_window_tree_dev(as_, a.w, a.st, asc_, win_, a.vb, n, d_anc, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
         L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, n, y, D_, s);

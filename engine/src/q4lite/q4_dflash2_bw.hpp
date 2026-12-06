@@ -68,7 +68,9 @@ public:
     bool loaded() const { return blob_ != nullptr; }
     bool ready() const { return ready_; }
     bool chain_enabled() const { return chain_on_; }
+    bool tap_block_input() const { return tap_block_input_; }
     const std::vector<int>& tap_layers() const { return taps_; }
+    std::vector<int> capture_layers(int n_model_layers = 0) const;
     int ndraft() const { return ndraft_; }
     int mask_token() const { return mask_token_; }
     int hidden() const { return N_; }
@@ -124,7 +126,8 @@ private:
     bool q4_ = false;
     bool has_selector_ = false;
     bool cb_q4_ = false;
-    bool causal_attn_ = true;
+    bool tap_block_input_ = true;
+    bool causal_attn_ = false;
     bool chain_on_ = false;
     bool use_vhead_bp_ = false;
 
