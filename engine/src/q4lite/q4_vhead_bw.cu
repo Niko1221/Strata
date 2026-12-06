@@ -703,15 +703,15 @@ __global__ void __launch_bounds__(128, 3) k_bp_stage1_tc(
     }
 
     auto finish_tok = [&](int tok, float ua, float eha, float ela, float ub, float ehb, float elb) {
-        if (tok >= nv) return;
-        if (okA) ub_out[static_cast<size_t>(tok) * V + rA] = ua + eha;
-        if (okB) ub_out[static_cast<size_t>(tok) * V + rB] = ub + ehb;
-        const float vuA = okA ? ua : -3.0e38f;
-        const float vuB = okB ? ub : -3.0e38f;
+        const bool okT = (tok < nv);
+        if (okT && okA) ub_out[static_cast<size_t>(tok) * V + rA] = ua + eha;
+        if (okT && okB) ub_out[static_cast<size_t>(tok) * V + rB] = ub + ehb;
+        const float vuA = (okT && okA) ? ua : -3.0e38f;
+        const float vuB = (okT && okB) ? ub : -3.0e38f;
         float bu = vuA;
-        int   br = okA ? rA : V;
-        if (vuB > bu || (vuB == bu && (okB ? rB : V) < br)) { bu = vuB; br = okB ? rB : V; }
-        float bl = fmaxf(okA ? (ua - ela) : -3.0e38f, okB ? (ub - elb) : -3.0e38f);
+        int   br = (okT && okA) ? rA : V;
+        if (vuB > bu || (vuB == bu && ((okT && okB) ? rB : V) < br)) { bu = vuB; br = (okT && okB) ? rB : V; }
+        float bl = fmaxf((okT && okA) ? (ua - ela) : -3.0e38f, (okT && okB) ? (ub - elb) : -3.0e38f);
 #pragma unroll
         for (int off = 4; off <= 16; off <<= 1) {
             const float ou = __shfl_xor_sync(0xFFFFFFFFu, bu, off);
@@ -720,7 +720,7 @@ __global__ void __launch_bounds__(128, 3) k_bp_stage1_tc(
             if (ou > bu || (ou == bu && orow < br)) { bu = ou; br = orow; }
             if (ol > bl) bl = ol;
         }
-        if (gq == 0) {
+        if (okT && gq == 0) {
             s_blk_u[warp][tok] = bu;
             s_blk_r[warp][tok] = br;
             s_blk_lb[warp][tok] = bl;
