@@ -4282,7 +4282,7 @@ static bool fused_gr_read_multi_slice(const FusedGrArgs* a, int n_tok, float* xn
     // S26 STRATA_QFUSE: every token needs its q8_1 destination; gr_up_q32_kernel / gr_up_q8_q32_kernel own whole 32-col
     // groups and need no atomic counter buffer (q8_cnt is only used when STRATA_QFUSE_HC_LOCAL=0 or STRATA_HC_REQ8)
 #if !STRATA_GR_FAST_BUILD
-    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr;
+    const bool q32_no_cnt = qfuse_hc_local() && a[0].s_down == nullptr && !rdna_gr_enabled();
 #else
     const bool q32_no_cnt = false;
 #endif
