@@ -6,7 +6,7 @@
 // v2 High-Throughput Edition:
 //   - Single-slab VRAM bump allocator for cached (W_fp8, SW) weights (0 cudaMalloc calls during prefill!);
 //   - Direct GGUF -> MXFP8 fused dequant kernels for Q8_0 and Q6_K (eliminates dequant_f16 intermediate write!);
-//   - Shape gate (N >= 1024) skips small-N HC-down projections where X quantization exceeds GEMM savings.
+//   - Shape gate: N >= 1024 default (STRATA_PF_MXFP8_MIN_N overrides; small-N HC down stays on BF16).
 #pragma once
 
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
@@ -16,6 +16,8 @@
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+
+#include "strata/core/geometry.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -348,6 +350,7 @@ struct State {
     }
 
     bool find_cached(const void* src_ptr, int type, int64_t N, int64_t K, uint8_t*& out_fp8, uint8_t*& out_sf) const {
+        if (src_ptr == nullptr) return false;
         for (const auto& e : wcache) {
             if (e.src_ptr == src_ptr && e.type == type && e.n == N && e.k == K) {
                 out_fp8 = e.fp8;
@@ -436,7 +439,12 @@ struct State {
     bool run_16(const uint16_t* X, bool x_is_bf16, const void* w_key, int w_type, const uint16_t* w16_ready,
                 bool w_is_bf16, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s,
                 bool (*dequant_fn)(void*, uint16_t*), void* dequant_ctx, uint16_t* dequant_buf) {
-        // Gate N >= 1024 and T >= min_t (default 4096 where MXFP8 compute beats FP16+side-dequant; warm cache hits run at T >= 512).
+        // Keep N >= 1024 default on all geometries (small-N HC-down regresses under MXFP8); env overrides.
+        static const int64_t min_n = [] {
+            const char* v = std::getenv("STRATA_PF_MXFP8_MIN_N");
+            const int64_t n = v ? std::atoll(v) : 0;
+            return n >= 128 ? n : (int64_t) 1024;
+        }();
         static const int64_t min_t = [] {
             const char* v = std::getenv("STRATA_PF_MXFP8_MIN_T");
             return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 4096;
@@ -444,8 +452,8 @@ struct State {
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
         const bool hit = find_cached(w_key, w_type, N, K, p_wfp8, p_wsf);
-        if (failed || T < (hit ? 512 : min_t) || N < 1024 || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
-        const int64_t T_al = T & ~15ll;
+        if (failed || T < (hit ? 512 : min_t) || N < min_n || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
+        const int64_t T_al = T & ~127ll;
         if (T_al < 256) return false;
         const int ldc = (int) (ldy > 0 ? ldy : N);
         if ((ldc & 3) != 0) return false;
@@ -496,24 +504,31 @@ struct State {
 };
 
 inline bool enabled() {
+    // -1 = unset (auto: default ON on q4_lite desktop sm_120 only, off elsewhere), 0 = off, 1 = on.
     static const int env = [] {
         const char* v = std::getenv("STRATA_PF_MXFP8");
-        if (v == nullptr || v[0] == '\0') return 0;   // opt-in: E4M3 3-bit mantissa can perturb greedy logits on Q8_0/BF16 dense layers
+        if (v == nullptr || v[0] == '\0') return -1;
         return std::atoi(v) != 0 ? 1 : 0;
     }();
     if (env == 0) return false;
-    static int dev_ok[64] = {};
+    constexpr auto g = strata::core::kCompiledGeometry;
+    constexpr bool is_q4_lite = (g.n_embd == 2048 && g.hc == 4 && g.hc_lr == 256);
+    if (env < 0 && !is_q4_lite) return false;
+    static int dev_ok[64] = {};   // 0 unknown, 1 sm_120 desktop, 2 sm_121, -1 unsupported
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
         (void) cudaGetLastError();
         return false;
     }
     if (dev_ok[dev] == 0) {
-        int ma = 0;
-        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess && ma >= 12;
+        int ma = 0, mi = 0;
+        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        ma == 12 && (mi == 0 || mi == 1);
         if (!ok) (void) cudaGetLastError();
-        dev_ok[dev] = ok ? 1 : -1;
+        dev_ok[dev] = !ok ? -1 : (mi == 0 ? 1 : 2);
     }
+    if (env < 0) return dev_ok[dev] == 1;   // desktop sm_120 default only; Spark sm_121 stays opt-in
     return dev_ok[dev] > 0;
 }
 
