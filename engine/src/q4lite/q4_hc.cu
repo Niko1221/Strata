@@ -139,8 +139,7 @@ __global__ void __launch_bounds__(256) k_hc_up_mix(const float* __restrict__ t_a
     }
 }
 
-#if defined(STRATA_USE_HIP)
-// HIP: the same arithmetic as k_hc_up_mix (bit-identical), DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
+// The same arithmetic as k_hc_up_mix (bit-identical), DPB output positions per block instead of 2: the silu + FWHT of the 256 down outputs is done once per block (it was repeated by every
 // 2-position block, 1024 times) and the DPB / 2 row loads of a warp are issued together.  grid (D / DPB, N), block 256.
 template <int DPB>
 __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ hn_all, int hc, int D,
@@ -192,7 +191,6 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
         x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
     }
 }
-#endif
 
 // STRATA_Q4_D_HC (default on, =0 off), one token: norm + rotation + down + inject in ONE kernel (4 warps = the 4 branches).  Every block recomputes the group RMS and the FWHT-128 rotation of the whole 8192-vector in shared
 // memory with the very operations of the three-kernel path (the summation order of the 256-thread block of k_hc_norm_rot is emulated; the products h * r * (1 + w) are explicit __fmul_rn / __fadd_rn: the
@@ -306,6 +304,66 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_r(const float* __restrict__ t
     }
 }
 
+
+// Multi-position-per-block version of k_hc_up_mix_r (bit-identical): amortises silu + FWHT over DPB positions while issuing IT = DPB / 2 weight loads before pdl_wait().
+template <int DPB>
+__global__ void __launch_bounds__(256) k_hc_up_mix_rm(const float* __restrict__ t_all, const int8_t* __restrict__ qu, const float* __restrict__ epu, const float* __restrict__ h, const float* __restrict__ w,
+                                                      const float* __restrict__ rstd, int hc, int D, float inv_hc, float* __restrict__ x_all) {
+    constexpr int IT = DPB / 2;
+    __shared__ float trot[256];
+    __shared__ float part[DPB * 4];
+    const float* t = t_all;
+    float* x = x_all;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c = warp & 3, pj = warp >> 2;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    uint2 wq[IT];
+    float eff[IT];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const int row = c * D + d;
+        eff[it] = epu[static_cast<size_t>(row) * 4 + g];
+        wq[it] = *reinterpret_cast<const uint2*>(qu + static_cast<size_t>(row) * 256 + idx0);
+    }
+    dk::pdl_wait();
+    float hnv[IT] = {};
+    if (lane == 0) {
+        const float rc = rstd[c];
+#pragma unroll
+        for (int it = 0; it < IT; ++it) {
+            const int d = blockIdx.x * DPB + it * 2 + pj;
+            hnv[it] = __fmul_rn(__fmul_rn(h[static_cast<size_t>(c) * D + d], rc), __fadd_rn(1.0f, w[static_cast<size_t>(c) * D + d]));
+        }
+    }
+    if (warp < 2) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        dk::fwht128_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) trot[warp * 128 + lane * 4 + i] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const uint32_t ww[2] = {wq[it].x, wq[it].y};
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+        float acc = eff[it] * s;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hnv[it];
+    }
+    __syncthreads();
+    if (threadIdx.x < DPB) {
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];
+        x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
+    }
+}
+
 // ---- STRATA_Q4_D_S8F=1, one token, cards without packed copies: the same kernels as k_s8_split2 / k_hc_up_mix over the FILE form of the S8_K matrices (262-byte superblocks; see k_s8f_split in q4_gemv.cu)
 __device__ __forceinline__ void ld_s8f(const uint8_t* sbp, int g, int idx0, uint32_t ww[2], float& eff) {
     const float Dh = __half2float(__ushort_as_half(*reinterpret_cast<const unsigned short*>(sbp)));
@@ -385,6 +443,58 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_f(const float* __restrict__ t
         x[dd] = sum / static_cast<float>(hc);
     }
 }
+
+
+#if !defined(STRATA_USE_HIP)
+// Multi-position-per-block file-form S8_K up/mix (bit-identical to k_hc_up_mix_f): amortises silu + FWHT over DPB positions and issues IT = DPB / 2 file-form loads upfront.
+template <int DPB>
+__global__ void __launch_bounds__(256) k_hc_up_mix_fm(const float* __restrict__ t, const uint8_t* __restrict__ wu, const float* __restrict__ hn, int hc, int D, float inv_hc, float* __restrict__ x) {
+    constexpr int IT = DPB / 2;
+    __shared__ float trot[256];
+    __shared__ float part[DPB * 4];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int c = warp & 3, pj = warp >> 2;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    uint32_t ww0[IT], ww1[IT];
+    float eff[IT], hv[IT];
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const int d = blockIdx.x * DPB + it * 2 + pj;
+        const int row = c * D + d;
+        uint32_t ww[2];
+        ld_s8f(wu + static_cast<size_t>(row) * 262, g, idx0, ww, eff[it]);
+        ww0[it] = ww[0];
+        ww1[it] = ww[1];
+        hv[it] = hn[static_cast<size_t>(c) * D + d];
+    }
+    if (warp < 2) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = siluf_(t[warp * 128 + lane * 4 + i] * inv_hc);
+        dk::fwht128_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) trot[warp * 128 + lane * 4 + i] = v[i];
+    }
+    __syncthreads();
+#pragma unroll
+    for (int it = 0; it < IT; ++it) {
+        const uint32_t ww[2] = {ww0[it], ww1[it]};
+        float s = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+        float acc = eff[it] * s;
+#pragma unroll
+        for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
+        if (lane == 0) part[(it * 2 + pj) * 4 + c] = sigmoidf_(acc) * hv[it];
+    }
+    __syncthreads();
+    if (threadIdx.x < DPB) {
+        float sum = 0.0f;
+        for (int cc = 0; cc < 4; ++cc) sum += part[threadIdx.x * 4 + cc];
+        x[blockIdx.x * DPB + threadIdx.x] = sum / static_cast<float>(hc);
+    }
+}
+#endif
 
 // Wide windows (NT 5..16): RB rows per block share every activation load (rot[t] is read once per superblock and token for RB rows).  The arithmetic of each (row, token) is the one of k_s8_split2:
 // the superblocks split over the 4 warps by parity, the same sequence per lane, the same butterfly and the same ((p0 + p1) + p2) + p3 combine.  rows_a and rows_b are multiples of RB.
@@ -512,22 +622,27 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
                    float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s) {
 #if !defined(STRATA_USE_HIP)
-    // default on, except on a card below sm_75: on a V100 the one-kernel form is 4.7 % slower than the three launches (Compact plain decode 88.9 against 93.1 tok/s, same ids);
-    // STRATA_Q4_D_HC=1 forces it on there, =0 off everywhere
+    // default on from sm_75 when the card has >= 64 SMs: below sm_75 (V100, P40) k_hc_nd regresses 4.7-11.6 %,
+    // and on sub-64-SM cards (e.g. RTX 5060 Ti, 36 SMs) k_hc_nd runs 1 CTA/SM with 32 KiB SMEM and reloads 64 KiB/CTA
+    // (1.34 GB/tok L2 pressure), costing ~5 % against the three-launch path with k_hc_up_mix_m<8>;
+    // STRATA_Q4_D_HC=1 forces it on everywhere, =0 off everywhere.
     static const bool nd = [] {
         const char* e = std::getenv("STRATA_Q4_D_HC");
         if (e && e[0] == '0') return false;
         if (e && e[0] == '1') return true;
-        int dev = 0, major = 0, minor = 0;
+        int dev = 0, major = 0, minor = 0, sms = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess)
-            return major * 10 + minor >= 75;
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess)
+            return major * 10 + minor >= 75 && sms >= 64;
         (void) cudaGetLastError();
         return true;
     }();
     if (nd && N == 1 && hc == 4 && D == 2048 && rank == 256) {   // two launches instead of three (hn holds the four group rstd values)
         k_hc_nd<<<rank + (q_inj ? hc : 0), 128, 0, s>>>(q_down, e_down, rank, q_inj ? q_inj : q_down, q_inj ? e_inj : e_down, h, norm_w, eps, t, raw, hn);
-        strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, 1.0f / static_cast<float>(hc), x);   // programmatic launch when STRATA_Q4_D_PDL is on (sm_90+), a plain launch otherwise
+        const float inv_hc_r = 1.0f / static_cast<float>(hc);
+        if (D % 4 == 0) strata::ling32::gpu::launch_pdl(k_hc_up_mix_rm<4>, dim3(D / 4), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);
+        else strata::ling32::gpu::launch_pdl(k_hc_up_mix_r, dim3(D / 2), dim3(256), 0, s, t, q_up, e_up, h, norm_w, hn, hc, D, inv_hc_r, x);
         return;
     }
 #endif
@@ -560,7 +675,14 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     }
 #endif
     switch (N) {   // CUDA: a window of 2..4 tokens in one block (the up weights are read once for all tokens)
-        case 1: k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
+        case 1:
+#if !defined(STRATA_USE_HIP)
+            if (D % 8 == 0) k_hc_up_mix_m<8><<<dim3(D / 8, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
+            else if (D % 4 == 0) k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
+            else
+#endif
+            k_hc_up_mix<<<dim3(D / 2, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
+            break;
         case 2: k_hc_up_mix_n<2><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 3: k_hc_up_mix_n<3><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
         case 4: k_hc_up_mix_n<4><<<D / 2, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); break;
@@ -585,7 +707,12 @@ void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down,
     k_hc_norm_rot<<<dim3(hc, 1), 256, 0, s>>>(h, norm_w, hc, D, eps, hn, rot);
     const int K = hc * D;
     k_s8_split2f<<<rank + (w_inj ? hc : 0), 128, 0, s>>>(w_down, rank, w_inj ? w_inj : w_down, K, rot, t, raw);
-    k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, 1.0f / static_cast<float>(hc), x);
+    const float inv_hc_f = 1.0f / static_cast<float>(hc);
+#if !defined(STRATA_USE_HIP)
+    if (D % 4 == 0) k_hc_up_mix_fm<4><<<D / 4, 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
+    else
+#endif
+    k_hc_up_mix_f<<<D / 2, 256, 0, s>>>(t, w_up, hn, hc, D, inv_hc_f, x);
 }
 
 }  // namespace strata::q4lite::gpu
