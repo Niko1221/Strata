@@ -1731,6 +1731,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     };
     bool sg_gated_[2] = {false, false};   // per group: the combine applies the shared gate
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    struct Sh9State {
+        bool active = false;
+        bool forked = false;
+        const void* gate = nullptr;
+        const void* up = nullptr;
+        const void* down = nullptr;
+    };
+    Sh9State sh9_[2];
+#endif
     if (!batch_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
@@ -3050,7 +3060,41 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             const char* e = std::getenv("STRATA_SH_FORK_LATE");
             return !e || e[0] != '0';
         }();
-        const bool sh_fork = sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        bool sh9_want = false;
+        {
+            const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
+            if (ar_on() && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 && lfuse_on(n) && g_lfuse_gate() &&
+                lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
+                lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
+                !lay_sh9.fmt[(size_t) l].had_gu && !lay_sh9.fmt[(size_t) l].had_d &&
+#ifdef STRATA_WITH_LOOP
+                !loop_on &&
+#endif
+                strata::kernels::native_expert_sh9_enabled() &&
+                strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff)) {
+                const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
+                                *tsd = v.get("ffn_down_shexp.weight"), *tsgi = v.get("ffn_gate_inp_shexp.weight");
+                if (tsg && tsu && tsd && tsgi && tsg->native_data && tsu->native_data && tsd->native_data &&
+                    tsg->native_type == 8 && tsu->native_type == 8 && tsd->native_type == 8) {
+#if STRATA_EXPERT_NIBBLE_BUILT
+                    sh9_want = !strata::core::nibble::layer(l).on;
+#else
+                    sh9_want = true;
+#endif
+                }
+            }
+        }
+        sh9_[grp] = {};
+#endif
+        const bool sh_fork =
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            !sh9_want &&
+#endif
+            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        sh9_[grp].forked = sh_fork;
+#endif
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
         if (sh_fork && !sh_fork_late) {
@@ -3235,6 +3279,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, sh_stream);   // contiguous rows
                 else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, sh_stream);
             }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (sh9_want && sg_ready) {
+                sh9_[grp] = {true, false, wsg->native_data, wsu->native_data, wsd->native_data};
+                sg_gated_[grp] = true;
+            } else
+#endif
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
                                     sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, sh_stream,
@@ -3346,6 +3396,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (ar_on()) {
             strata::dispatch::note("experts layer: all-resident device plan, grouped experts straight into the parts (no doorbell, no CPU rows)");
             stamp(l, 19, grp);
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (sh9_[grp].active) {
+                bool sh9_ran = false;
+                if (lay.native) {
+                    const auto& f = lay.fmt[(size_t) l];
+                    NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                    sh9_ran = native_expert_grouped_sh9(L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap,
+                                                        nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, parts_out,
+                                                        sh9_[grp].gate, sh9_[grp].up, sh9_[grp].down,
+                                                        xq_, shared_ + tb * N, n, cs);
+                }
+                if (!sh9_ran) {
+                    err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
+                    return false;
+                }
+            } else
+#endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
             stamp(l, 20, grp);
         } else if (dev_hits) {
@@ -3468,9 +3535,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
         // Same condition as `sh_fork` above, which is per group and out of scope here: wait only when the fork
         // actually ran (a wait on an event never recorded is a no-op, but saying it outright reads better).
-        if (sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
+        if (
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            sh9_[grp].forked &&
+#endif
+            sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        sh9_[grp] = {};
+#endif
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
             try {

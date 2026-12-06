@@ -43544,6 +43544,49 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MOE_SH9",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 390,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7306,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 393
+    },
+    {
+     "file": "engine/src/kernels/native_grouped_parity.cpp",
+     "line": 592
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "",
+   "note": "9th-route Q8_0 shared expert folded into q4_lite MoE fused gate/up and down PDL launches (default ON desktop sm_120, 0-ULP exact to shared_expert_multi; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_BATCH",
    "backends": [
     "cuda-hip",
