@@ -71,9 +71,16 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
-        gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
-        gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
+        if (d_xr_q8 && d_act_q8) {
+            gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
+            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s);
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
+            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s);
+        } else {
+            gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+            gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
+        }
     } else if (d_xr_q8 && d_act_q8) {
         // Blackwell FAST mode (Defect B1 fix): 72-byte Q8Blk __dp4a path for routed MoE decode
         gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
@@ -603,7 +610,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
-        } else if (!no_fuse && N > 1 && N <= 16 && bw::s8f_on(opt.device) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        } else if (!no_fuse && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
         } else if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
@@ -656,10 +663,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const uint8_t* const* eff_slabs = (I.lru.active() && !m_->stager && N <= 4) ? I.lru.admit_and_fill(il, N * c.top_k, I.ridx, m_->d_slab_ptrs, m_->d_experts, st) : nullptr;
         gpu::Q8Blk* q8_in = (I.xr_q8 && N <= 64) ? I.xr_q8 : nullptr;
         gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
-        moe_routed(*m_, I.moe, I.win_mode ? 0 : opt.moe_tc_min_n, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);
+        const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : (I.win_mode ? 0 : opt.moe_tc_min_n);
+        moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
-        if (fuse_inject) gpu::moe_merge_inject(I.ye, I.rw, I.sh_y, I.sg, I.raw, c.top_k, D, c.hc, I.h, st);   // decode graph, one token: h += y * inject weights directly
+        if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 16 && !I.seg && logits == nullptr &&
@@ -769,9 +777,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
-                f_moe(il, st);
-                if (!stage_err.empty()) { err = stage_err; return false; }
-                f_inject(st);
+                if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+                    f_moe(il, st, true);
+                    if (!stage_err.empty()) { err = stage_err; return false; }
+                } else {
+                    f_moe(il, st);
+                    if (!stage_err.empty()) { err = stage_err; return false; }
+                    f_inject(st);
+                }
             }
             f_final(st);
             if (!I.win_sample) {   // greedy window: the argmax of every row and the accepted count on the device; a sampling window leaves the logits to the host
@@ -967,9 +980,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (!okm) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
-                f_moe(il, st);
-                if (!stage_err.empty()) { err = stage_err; return false; }
-                f_inject(st);
+                if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+                    f_moe(il, st, true);
+                    if (!stage_err.empty()) { err = stage_err; return false; }
+                } else {
+                    f_moe(il, st);
+                    if (!stage_err.empty()) { err = stage_err; return false; }
+                    f_inject(st);
+                }
             }
             f_final(st);
             if (want_am && !use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, st);

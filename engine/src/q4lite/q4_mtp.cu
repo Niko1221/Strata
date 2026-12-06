@@ -166,7 +166,7 @@ struct Q4Mtp::Impl {
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
-        if (n >= 16 && have_gw) {
+        if ((n >= 16 || (n >= 2 && bw::win_group_on(device))) && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
             gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
             gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);

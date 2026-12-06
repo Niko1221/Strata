@@ -774,7 +774,7 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
 #else
     if (!bw::cublaslt_on(dev)) return false;
     const bool ok_code = (code == 8 && ((qp && ep) || W)) || (code == 6 && W);
-    const bool ok_shape = (N >= 1024 && rows >= 256 && K >= 256) || (N >= 512 && rows >= 512 && K >= 1024);
+    const bool ok_shape = (N >= 512 && rows >= 256 && K >= 256);
     if (!ok_code || !ok_shape || (K & 255) != 0) return false;
 
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);

@@ -131,29 +131,28 @@ __global__ void set_keep_kernel(int32_t* keep, int n) { keep[0] = n; }
 void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 0, st>>>(sc.keep, n); }   // no host copy: nothing synchronises the stream
 
 #if !defined(STRATA_USE_HIP)
-// Blackwell 8-way split-CTA GDN recurrence (h_v * 8 = 256 CTAs saturating all 170-188 SMs vs stock's 32 CTAs).
+// Blackwell 16-way single-warp split-CTA GDN recurrence (h_v * 16 = 512 CTAs saturating all 170-188 SMs vs stock's 32 CTAs).
+// Single-warp (32 threads = 8 cols x 4 row-groups) eliminates all __syncthreads() and uses exact warp-shuffle reductions.
 // Each column's arithmetic is 100% bitwise identical to fused_gdn_step_norm / gdn_step_norm_multi.
 constexpr int kBwGdnRg = 4;
 constexpr int kBwGdnRpg = S / kBwGdnRg;      // 32 rows/thread
-constexpr int kBwGdnCols = 16;               // 8 column-blocks per 128-col head -> 256 CTAs for h_v=32
+constexpr int kBwGdnCols = 8;                // 16 column-blocks per 128-col head -> 512 CTAs for h_v=32
 
 template <bool OUT, bool WRITE_STATE>
-__global__ void __launch_bounds__(kBwGdnCols * kBwGdnRg)
+__global__ void __launch_bounds__(32)
 k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, int C,
                     const float* __restrict__ gate, const float* __restrict__ beta,
                     float* __restrict__ y, int h_k, int h_v, int T,
                     const int32_t* __restrict__ n_keep) {
     const int n = n_keep ? *n_keep : T;
     if (n <= 0) return;
-    __shared__ float sk[S];
-    __shared__ float sq[OUT ? S : 1];
-    __shared__ float red_kv[kBwGdnRg][kBwGdnCols];
-    __shared__ float red_o[OUT ? kBwGdnRg : 1][OUT ? kBwGdnCols : 1];
+    __shared__ __align__(16) float sk[S];
+    __shared__ __align__(16) float sq[OUT ? S : 4];
     const int head = blockIdx.x;
-    const int lc = threadIdx.x;
+    const int lane = threadIdx.x;            // 0..31 (1 single warp!)
+    const int lc = lane & 7;                 // 0..7
+    const int rg = lane >> 3;                // 0..3
     const int col = blockIdx.y * kBwGdnCols + lc;
-    const int rg = threadIdx.y;
-    const int tid = rg * kBwGdnCols + lc;
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int value_dim = S * h_v;
@@ -166,21 +165,20 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
     }
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t)t * C;
-        if (t > 0) __syncthreads();
-        sk[tid] = ht[qk + qh * S + tid];
-        sk[tid + 64] = ht[qk + qh * S + tid + 64];
+        *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
         if constexpr (OUT) {
-            sq[tid] = ht[qh * S + tid];
-            sq[tid + 64] = ht[qh * S + tid + 64];
+            *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
         }
-        __syncthreads();
+        __syncwarp();
         const float g = __expf(gate[(size_t)t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < kBwGdnRpg; ++r) kv = fmaf(s[r], sk[rg * kBwGdnRpg + r], kv);
-        red_kv[rg][lc] = kv;
-        __syncthreads();
-        const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
+        const float kv0 = __shfl_sync(0xffffffffu, kv, lc + 0);
+        const float kv1 = __shfl_sync(0xffffffffu, kv, lc + 8);
+        const float kv2 = __shfl_sync(0xffffffffu, kv, lc + 16);
+        const float kv3 = __shfl_sync(0xffffffffu, kv, lc + 24);
+        const float kv_col = ((kv0 + kv1) + kv2) + kv3;
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t)t * h_v + head];
         if constexpr (!OUT) {
 #pragma unroll
@@ -192,10 +190,12 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
                 s[r] = fmaf(g, s[r], sk[rg * kBwGdnRpg + r] * delta);
                 o = fmaf(s[r], sq[rg * kBwGdnRpg + r], o);
             }
-            red_o[rg][lc] = o;
-            __syncthreads();
+            const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
+            const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
+            const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
+            const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
             if (rg == 0) {
-                const float oc = (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float)S);
+                const float oc = (((o0 + o1) + o2) + o3) * rsqrtf((float)S);
                 y[(size_t)t * value_dim + head * S + col] = oc;
             }
         }
@@ -206,27 +206,22 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
     }
 }
 
-__global__ void __launch_bounds__(S * kBwGdnRg)
+__global__ void __launch_bounds__(S)
 k_bw_gdn_out_norm(const float* __restrict__ z, const float* __restrict__ gamma,
                   float eps, float* __restrict__ y, int h_v) {
-    __shared__ float wsum[S * kBwGdnRg / 32];
-    const int head = blockIdx.x, t = blockIdx.y, col = threadIdx.x, rg = threadIdx.y;
-    const int tid = rg * S + col;
+    __shared__ float wsum[S / 32];
+    const int head = blockIdx.x, t = blockIdx.y, col = threadIdx.x;
     const int value_dim = S * h_v;
-    float oc = 0.0f, sq_part = 0.0f;
-    if (rg == 0) {
-        oc = y[(size_t)t * value_dim + head * S + col];
-        sq_part = oc * oc;
-    }
+    const float oc = y[(size_t)t * value_dim + head * S + col];
+    float sq_part = oc * oc;
+#pragma unroll
     for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
-    if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    if ((col & 31) == 0) wsum[col >> 5] = sq_part;
     __syncthreads();
-    if (rg == 0) {
-        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
-        const float scale = rsqrtf(ss / (float)S + eps);
-        const float zz = z[(size_t)t * value_dim + head * S + col];
-        y[(size_t)t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
-    }
+    const float ss = ((wsum[0] + wsum[1]) + wsum[2]) + wsum[3];
+    const float scale = rsqrtf(ss / (float)S + eps);
+    const float zz = z[(size_t)t * value_dim + head * S + col];
+    y[(size_t)t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
 }
 
 inline bool bw_gdn_split_active() {
@@ -289,9 +284,9 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         K::fused_gdn_conv_l2(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps, stream);
 #if !defined(STRATA_USE_HIP)
         if (bw_gdn_split_active()) {
-            k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+            k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
                 st.S, sc.h, C, sc.gate, sc.beta, y, s.hk, s.hv, 1, nullptr);
-            k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, 1u), dim3(S, kBwGdnRg), 0, stream>>>(z, w.norm, kEps, y, s.hv);
+            k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, 1u), S, 0, stream>>>(z, w.norm, kEps, y, s.hv);
             return launch_ok(err, "gdn_run(decode_bw)");
         }
 #endif
@@ -341,10 +336,10 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         const int n = std::min(kGdnVerifyMax, N - t0);
 #if !defined(STRATA_USE_HIP)
         if (bw_gdn_split_active()) {
-            k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+            k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
                 st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv,
                 y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, nullptr);
-            k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, (unsigned)n), dim3(S, kBwGdnRg), 0, stream>>>(
+            k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, (unsigned)n), S, 0, stream>>>(
                 z + (size_t) t0 * s.val_dim(), w.norm, kEps, y + (size_t) t0 * s.val_dim(), s.hv);
             continue;
         }
@@ -369,9 +364,9 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
 #if !defined(STRATA_USE_HIP)
     if (bw_gdn_split_active()) {
-        k_bw_gdn_step_split<true, false><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+        k_bw_gdn_step_split<true, false><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, y, s.hk, s.hv, N, nullptr);
-        k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, (unsigned)N), dim3(S, kBwGdnRg), 0, stream>>>(z, w.norm, kEps, y, s.hv);
+        k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, (unsigned)N), S, 0, stream>>>(z, w.norm, kEps, y, s.hv);
         vb.n = N;
         (void) sc;
         return launch_ok(err, "gdn_verify(bw)");
@@ -394,7 +389,7 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
 #if !defined(STRATA_USE_HIP)
     if (bw_gdn_split_active()) {
-        k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+        k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, n, keep_dev);
         return launch_ok(err, "gdn_commit_dev(bw)");
     }
@@ -413,7 +408,7 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
 #if !defined(STRATA_USE_HIP)
     if (bw_gdn_split_active()) {
-        k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+        k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
             st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, vb.n, sc.keep);
         vb.n = 0;
         return launch_ok(err, "gdn_commit(bw)");
