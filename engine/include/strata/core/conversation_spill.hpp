@@ -112,8 +112,8 @@ inline std::string persist_name(const SessionFileIdentity& id) {
     }
     return name;
 }
-inline bool is_persist_name(const std::string& n) {
-    if ((n.size() != 19 && n.size() != 67) || n.compare(0, 3, "fp-") != 0) return false;
+inline bool is_legacy_persist_name(const std::string& n) {
+    if (n.size() != 19 || n.compare(0, 3, "fp-") != 0) return false;
     for (size_t i = 3; i < n.size(); ++i)
         if (!((n[i] >= '0' && n[i] <= '9') || (n[i] >= 'a' && n[i] <= 'f'))) return false;
     return true;
@@ -186,8 +186,8 @@ public:
     ~SpillNamespace() { close(); }
 
     /// `persist_fp`: the model fingerprint whose stable folder `<root>/fp-<hex>` is taken instead of a per-process one (it and its
-    /// files outlive the process).  The folders of other fingerprints nobody holds are removed; when the stable folder is held by a
-    /// live engine, this one falls back to its own per-process folder (persistent() false).
+    /// files outlive the process). A deployment manifest keeps other durable namespaces on the same root.
+    /// When a live engine holds the requested namespace, this one uses a per-process folder.
     bool open(const std::filesystem::path& root, std::string& error, size_t* cleaned = nullptr,
               const uint64_t* persist_fp = nullptr, const SessionFileIdentity* identity = nullptr) {
         close();
@@ -199,21 +199,21 @@ public:
         }
         const std::string keep = identity ? spill_detail::persist_name(*identity) :
                                  persist_fp ? spill_detail::persist_name(*persist_fp) : std::string();
+        const bool durable = identity && identity->manifest != SessionDigest{};
 #ifndef _WIN32
-        if (identity && identity->manifest != SessionDigest{} && ::chmod(root.c_str(), 0700) != 0) {
+        if (durable && ::chmod(root.c_str(), 0700) != 0) {
             error = "cannot make the spill folder private";
             return false;
         }
 #endif
-        const size_t n = clean_dead(root, persist_fp != nullptr, keep);
+        const size_t n = clean_dead(root, persist_fp && !durable, keep);
         if (cleaned) *cleaned = n;
         if (persist_fp) {
             const std::filesystem::path pdir = root / keep;
             std::error_code e3;
             if (!std::filesystem::is_symlink(pdir, e3) && (std::filesystem::is_directory(pdir, e3) || std::filesystem::create_directory(pdir, e3))) {
-                #ifndef _WIN32
-                if (identity && identity->manifest != SessionDigest{} &&
-                    (::chmod(pdir.c_str(), 0700) != 0 || !sync_folder(root))) {
+#ifndef _WIN32
+                if (durable && (::chmod(pdir.c_str(), 0700) != 0 || !sync_folder(root))) {
                     error = "cannot publish the private spill namespace";
                     return false;
                 }
@@ -279,15 +279,15 @@ public:
 
     /// Removes the folders under `root` that are named like a namespace, are real folders (not links) and whose lock can be
     /// taken - no process holds them.  Returns how many went.  Everything else under `root` is left alone.
-    /// With `persist`, the unheld `fp-<hex>` folders other than `keep` go too (another model's spilled conversations).
-    static size_t clean_dead(const std::filesystem::path& root, bool persist = false, const std::string& keep = {}) {
+    /// Legacy persistence also cleans unheld 64-bit fingerprint folders for other models.
+    static size_t clean_dead(const std::filesystem::path& root, bool legacy_persist = false, const std::string& keep = {}) {
         size_t n = 0;
         std::error_code ec;
         for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
             const std::filesystem::path p = it->path();
             std::error_code e2;
             if (it->is_symlink(e2) || !it->is_directory(e2) || !(spill_detail::is_namespace_name(p.filename().string()) ||
-                (persist && spill_detail::is_persist_name(p.filename().string()) && p.filename().string() != keep))) continue;
+                (legacy_persist && spill_detail::is_legacy_persist_name(p.filename().string()) && p.filename().string() != keep))) continue;
             const spill_detail::LockHandle h = spill_detail::try_lock(p / ".lock");
             if (h == spill_detail::no_lock()) continue;   // a live engine holds it (or it cannot be checked): kept
             std::filesystem::remove_all(p, e2);
@@ -542,6 +542,10 @@ public:
         wait_quiescent(lk);
         if (!ns_.persistent()) while (!entries_.empty()) drop_locked(entries_.size() - 1);   // (a stable folder keeps its entries)
         entries_.clear();
+        prefix_index_.clear();
+        prefix_lengths_.clear();
+        budget_ = {};
+        roots_ = {};
         ns_.close();
     }
 

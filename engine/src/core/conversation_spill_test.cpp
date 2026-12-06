@@ -421,7 +421,14 @@ int main() {
         std::memcpy(&strong.config, strong.manifest.data() + 8, 8);
         std::string error;
         ConversationSpill store;
-        check(store.open(directory, 64u << 20, error, nullptr, &strong), "open strong namespace");
+        const uint64_t legacy_fingerprint = 0xa1;
+        SpillNamespace legacy;
+        check(legacy.open(directory, error, nullptr, &legacy_fingerprint), "open legacy namespace for rollback");
+        const auto legacy_file = legacy.file_for(1);
+        touch(legacy_file);
+        legacy.close();
+        check(store.open(directory, 64u << 20, error, nullptr, &strong) && fs::exists(legacy_file),
+              "strong namespace leaves the legacy cache available for rollback");
         SavedConversation old;
         old.cvec = false;
         old.live.ids = {1, 2, 3};
@@ -473,7 +480,18 @@ int main() {
         touch(ns / "conv-11000.session");
         touch(ns / ".conv-11000.session.writing");
         store.close();
+        check(store.best(prompt, old.live.imgs, false).tokens == 0 && store.budget().used == 0,
+              "closed store releases its in-memory prefix index and accounting");
+        SessionFileIdentity other = strong;
+        other.manifest.back() ^= 1;
         size_t adopted = 0;
+        check(store.open(directory, 64u << 20, error, nullptr, &other, &adopted) &&
+              adopted == 0 && fs::exists(root_file),
+              "another deployment scope finds no entries and keeps the first scope on disk");
+        store.close();
+        check(legacy.open(directory, error, nullptr, &legacy_fingerprint) && fs::exists(root_file),
+              "legacy cleanup leaves strong namespaces on disk");
+        legacy.close();
         check(store.open(directory, 64u << 20, error, nullptr, &strong, &adopted) && adopted == 2 &&
               !fs::exists(ns / "conv-11000.session") && !fs::exists(ns / ".conv-11000.session.writing"),
               "restart removes uncommitted snapshot and temporary file");

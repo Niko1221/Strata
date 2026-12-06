@@ -15343,7 +15343,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n", spill.dir().string().c_str(),
                              (unsigned long long) (cap >> 20),
                              cleaned ? (", " + std::to_string(cleaned) + " folder" + (cleaned == 1 ? "" : "s") +
-                                        (persist_id ? " of other models or ended engines removed" : " of ended engines removed")).c_str() : "",
+                                        (persist_id && persist_id->manifest == strata::core::SessionDigest{}
+                                            ? " of other models or ended engines removed" : " of ended engines removed")).c_str() : "",
                              spill.persistent() ? (", kept across restarts: " + std::to_string(adopted) + " conversation" +
                                                    (adopted == 1 ? "" : "s") + " adopted from the last run, " +
                                                    std::to_string(spill.bytes() >> 20) + " MiB").c_str() : "");
