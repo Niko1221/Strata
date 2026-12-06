@@ -6795,12 +6795,17 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
             return false;
         }
     }
+#if defined(_WIN32)
 #ifdef STRATA_WITH_LOOP
     const bool sentinel_ok = !cyclic();
 #else
     constexpr bool sentinel_ok = true;
 #endif
-    sentinel_armed_ = sentinel_ok && le_ == g_->n_layers && h_out_ != nullptr && T > 0;
+    sentinel_armed_ = sentinel_ok && le_ == g_->n_layers && h_out_ != nullptr && T > 0 &&
+                      (hflag_in_h_ != nullptr || hflag_out_h_ != nullptr);
+#else
+    sentinel_armed_ = false;
+#endif
     if (sentinel_armed_) ((volatile int32_t*) h_out_)[T - 1] = -1;
     if (hflag_out_h_ != nullptr || herr_h_ != nullptr || hdrop_h_ != nullptr || sentinel_armed_) {
         if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0u;
