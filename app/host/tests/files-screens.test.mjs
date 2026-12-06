@@ -146,6 +146,18 @@ test('the picker starts plain: a path field, Choose folder, Check, Back and no e
   assert.doesNotMatch(html, /Start|Download the missing/);
 });
 
+test('a Qwen4 file that differs from the published model goes through custom-file validation', () => {
+  const { customStartTarget } = files.exports;
+  const path = 'C:\\models\\Balanced-abliterated.strata';
+  const scan = { kind: 'folder', files: [{ path, role: 'model', verified: 'mismatch' }],
+    use: { family: 'qwen4-35b-a3b', model: 'Balanced', gguf_dir: 'C:\\models', files: { model: path } } };
+  assert.equal(customStartTarget(scan), path);
+  assert.equal(customStartTarget({ ...scan, files: [{ ...scan.files[0], verified: 'size' }] }), null);
+  assert.equal(customStartTarget({ ...scan, use: { ...scan.use, family: 'other' } }), null);
+  assert.equal(customStartTarget({ ...scan, use: { ...scan.use, model: 'UD-Q4_K_XL' } }), null);
+  assert.equal(customStartTarget({ ...scan, files: [] }), null);
+});
+
 test('the strings of the new screens are in the English catalog with a translation in every language', async () => {
   const { readFileSync } = await import('node:fs');
   const dir = resolve(root, 'src/locales');

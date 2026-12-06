@@ -6,7 +6,7 @@ import { useImeKeys } from '../lib/ime-keys';
 import { nativeAction, useNative, type NativeJob } from '../lib/native';
 import { NativeProgress } from './NativeModels';
 import { DownloadRow } from './DownloadsPanel';
-import { bytesLabel, downloadAction, ROLE_LABEL, startDownload, useDownloads, VERIFIED_LABEL, type ScanBuild, type ScanResult } from '../lib/files';
+import { bytesLabel, customStartTarget, downloadAction, ROLE_LABEL, startDownload, useDownloads, VERIFIED_LABEL, type ScanBuild, type ScanResult } from '../lib/files';
 
 interface VerifyStatus { id: string; state: 'running' | 'done' | 'error' | 'cancelled'; name: string | null; percent: number; result: ScanResult | null; error: string | null }
 const QWEN4 = 'qwen4-35b-a3b';
@@ -79,6 +79,8 @@ export function UseModelFiles({ onBack, onCustom, initialPath = '' }: { onBack: 
     }
     async function start() {
         if (!scan?.use || !build) return;
+        const custom = customStartTarget(scan);
+        if (custom) { onCustom(custom); return; }
         setPending(true); setError('');
         try {
             const roles = scan.use.files, pictures = !!(roles.mmproj || roles.vision) && native?.visionReader === true;
