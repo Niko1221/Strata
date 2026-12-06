@@ -1924,6 +1924,11 @@ class OutputParser:
         self.recover = recover
         self.bare = False            # the call being read opened with <function= alone (no <tool_call> around it)
         self.rbare = False           # #5804: the call held in the reasoning ("rcall") opened with <function= alone
+        self._rtail = ""             # #8057: the last 64 characters of reasoning text that went out
+        self.rwrapped = False        # ... the bare call in the reasoning came right after a real `<tool_call>` opener
+        self.closer_due = False      # ... so the `</tool_call>` left after it is its closer, not quoted text
+        self.saw_written_end = False # #8057: the model wrote the end-of-thinking marker as reasoning text (the 6 prose shapes)
+        self.after_closer = False    # #8057: the last skipped `</tool_call>` was followed directly by another call (a chain)
         self.batch = False           # the call being finished is followed by another in the same wrapper
         self._final = False          # #4701: the turn has ended: a call held for what might follow it is decided now
         self._held = ""              # #5276/#5409: the end of a misspelt opener or a prefixed name still arriving (see _prefixed)
@@ -2092,6 +2097,8 @@ class OutputParser:
     def _track(self, text: str) -> str:
         """Follow the reasoning text that has gone out: the open code fence, the current line and the inline-code
         parity of the paragraph.  Returns the text."""
+        if text:
+            self._rtail = (self._rtail + text)[-64:]      # #8057: what the bare-call recovery just followed
         # Most token fragments stay on the current line. Fence and line
         # bookkeeping happens only when a newline completes that line.
         if "\n" not in text:
@@ -2153,8 +2160,11 @@ class OutputParser:
 
     def _opener_ok(self) -> bool:
         """The reasoning text so far puts a `<tool_call>` at the start of a line, outside a code fence and outside
-        inline code (`_in_code`)."""
-        return not self.fence and not self.line.strip() and self.ticks % 2 == 0 and not self._in_indented_block()
+        inline code (`_in_code`) - or right after the end-of-thinking marker the model wrote as text (`response`),
+        which Qwen4 does before a call it means to run."""
+        tail = self.line.rstrip()
+        return (not self.fence and self.ticks % 2 == 0 and not self._in_indented_block()
+                and (not self.line.strip() or tail.endswith(THINK_END.strip()) or tail.endswith(CALL_END)))
 
     def _in_indented_block(self) -> bool:
         """#4703: the current line is part of an indented code block: four spaces or a tab, after a blank line or another such line."""
@@ -2187,7 +2197,7 @@ class OutputParser:
         if before not in ('"', "'", "`"):
             # #6218: a backtick span the model opened (an odd count in the paragraph so far) that the tag sits inside, written on its own line:
             # "the marker `" + line break + tag + line break + "`" - the backtick after the tag closes the span the tag is quoted in
-            if (head.rstrip().endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
+            if (head.rstrip("\r\n").endswith("`") or not head.strip()) and (self.ticks + head.count("`")) % 2 == 1:
                 if not after.strip():
                     return None
                 return after.lstrip().startswith("`")
@@ -2637,6 +2647,8 @@ class OutputParser:
                     except ValueError:
                         pass
                     raw = self.buf[:lead + end + drop]
+                    self.closer_due = self.rbare and self.rwrapped and drop == 0 and call is not None
+                    self.rwrapped = False
                     if call is not None or self.pending:
                         self.pending.append([raw, call])    # settled by what follows it (see __init__)
                     else:
@@ -2665,6 +2677,43 @@ class OutputParser:
                         self.buf = stripped
                     if not self.buf:
                         return out
+                    if self.closer_due:                    # #8057: the closer of a bare call after a real opener
+                        if self.buf.startswith(CALL_END):
+                            after = self.buf[len(CALL_END):]
+                            if self.saw_written_end:     # #8057: the marker the model wrote makes the held call an act
+                                self.buf = after
+                                self.closer_due = False
+                                out += self._release(True)
+                                self.after_closer = False
+                                continue
+                            nxt = after.lstrip()
+                            if nxt.startswith(CALL_START):       # the next call follows this closer: a chain of acts
+                                self.buf = after
+                                self.closer_due = False
+                                out += self._release(True)
+                                self.after_closer = True
+                                continue
+                            if nxt.startswith(THINK_END):       # the written end marker follows: the held call is an act
+                                self.buf = after
+                                self.closer_due = False
+                                out += self._release(True)
+                                self.after_closer = False
+                                continue
+                            if not nxt or CALL_START.startswith(nxt) or THINK_END.startswith(nxt):
+                                if self._final and self.after_closer:   # the chain's last call, and the turn has ended
+                                    self.buf = after
+                                    self.closer_due = False
+                                    out += self._release(True)
+                                    self.after_closer = False
+                                    continue
+                                return out                  # a split next call / end marker: wait (the closer stays)
+                            self.closer_due = False
+                            self.after_closer = False
+                        elif CALL_END.startswith(self.buf):
+                            return out                      # a split closer: wait
+                        else:
+                            self.closer_due = False
+                            self.after_closer = False
                     bare = self._bare_in_reasoning() if self.recover and self.schemas else None
                     if self.buf.startswith(CALL_START):
                         self.state = "rcall"
@@ -2691,6 +2740,7 @@ class OutputParser:
                     if not bare[1]:                  # the name has not arrived: held
                         return out
                     self.state, self.rbare = "rcall", True
+                    self.rwrapped = self._rtail.rstrip().endswith(CALL_START)
                     continue
                 if tool >= 0 and (i < 0 or tool < i):
                     if tool:
@@ -2716,6 +2766,7 @@ class OutputParser:
                         self.buf = self.buf[i:]
                     return out
                 if quoted:                           # #537: a quoted `</think>` is reasoning text
+                    self.saw_written_end = True      # #8057: the model wrote the marker; the calls around it are acts
                     out.append(Event("reasoning", self._track(self.buf[:i + len(THINK_END)])))
                     self.buf = self.buf[i + len(THINK_END):]
                     continue
