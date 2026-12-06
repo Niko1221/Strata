@@ -3934,7 +3934,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
         static const bool logits_dump = std::getenv("STRATA_LOGITS_DUMP") != nullptr;
         const bool use_bitplane = head_ != nullptr && head_->loaded() && head_->bitplane() != nullptr &&
-                                  T <= 16 && (head_->type() == 8 || T >= 4) && !logits_dump;
+                                  T <= 16 && (head_->type() == 8 || head_->type() == 14 || T >= 4) && !logits_dump;
         // Single-pass wide LM head + output_hc: read output_hc & output.weight ONCE for all T <= kVerifyMaxT rows!
         const bool single_pass_head = head_ != nullptr && head_->loaded() && T > kFusedGrMaxT && T <= kVerifyMaxT &&
                                       !(head_->is_split() && T <= head_->max_split_t());
