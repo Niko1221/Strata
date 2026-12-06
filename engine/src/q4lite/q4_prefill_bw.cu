@@ -320,7 +320,10 @@ using CublasLtMatmulPreference = void*;
 
 constexpr int kCudaR32F = 0;
 constexpr int kCudaR16F = 2;
+constexpr int kCudaR8I  = 3;
+constexpr int kCudaR32I = 10;
 constexpr int kCublasCompute32F = 68;
+constexpr int kCublasCompute32I = 72;
 constexpr int kCublasOpN = 0;
 constexpr int kCublasOpT = 1;
 constexpr int kDescTransA = 3;
@@ -493,6 +496,156 @@ k_bw_s8k_wire_to_f16(const uint8_t* __restrict__ W, size_t n_sb, __half* __restr
     }
 }
 
+// =====================================================================================================================
+// 2B. Strata-native Per-Token x Per-Row Symmetric INT8 Quantization + Dequant Epilogue for cublasLt CUBLAS_COMPUTE_32I
+//     Exact algebra: Y[t, r] = s_x[t] * s_w[r] * sum_k x_i8[t, k] * w_i8[r, k]  (1,676 TOPS native sm_120 INT8 TC!)
+// =====================================================================================================================
+__global__ void __launch_bounds__(256)
+k_bw_f32_to_i8_row(const float* __restrict__ x, int N, int K, int8_t* __restrict__ x_i8, float* __restrict__ s_x) {
+    const int t = static_cast<int>(blockIdx.x);
+    if (t >= N) return;
+    const int tid = threadIdx.x;
+    const float4* src = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K);
+    const int k4 = K >> 2;
+
+    float am = 0.0f;
+    for (int i = tid; i < k4; i += 256) {
+        const float4 v = __ldg(src + i);
+        am = fmaxf(am, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+    }
+    __shared__ float sm[8];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    if ((tid & 31) == 0) sm[tid >> 5] = am;
+    __syncthreads();
+    if (tid < 8) {
+        float v = sm[tid];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
+        sm[0] = v;
+    }
+    __syncthreads();
+    const float max_abs = sm[0];
+    const float scale = max_abs * (1.0f / 127.0f);
+    const float inv = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+    if (tid == 0) s_x[t] = scale;
+
+    uint32_t* dst = reinterpret_cast<uint32_t*>(x_i8 + static_cast<size_t>(t) * K);
+    for (int i = tid; i < k4; i += 256) {
+        const float4 v = __ldg(src + i);
+        const int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
+        const int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
+        const int q2 = max(-127, min(127, __float2int_rn(v.z * inv)));
+        const int q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
+        dst[i] = (static_cast<uint32_t>(q0) & 0xFFu) |
+                 ((static_cast<uint32_t>(q1) & 0xFFu) << 8) |
+                 ((static_cast<uint32_t>(q2) & 0xFFu) << 16) |
+                 ((static_cast<uint32_t>(q3) & 0xFFu) << 24);
+    }
+}
+
+// Weight row quantizer: MODE 0 = packed S8_K (qp+ep), MODE 1 = wire S8_K, MODE 2 = wire S6_K.
+// Grid: (rows), Block: 256 (1 CTA per weight row -> exact per-row amax + vectorized int8 output).
+template <int MODE>
+__global__ void __launch_bounds__(256)
+k_bw_w_to_i8_row(const uint8_t* __restrict__ W, const int8_t* __restrict__ qp, const float* __restrict__ ep,
+                 int rows, int K, int8_t* __restrict__ w_i8, float* __restrict__ s_w) {
+    const int r = static_cast<int>(blockIdx.x);
+    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int nsb = K >> 8;
+
+    auto load8 = [&](int sb, int lane, float out8[8]) {
+        const int g = lane >> 3;
+        const int idx0 = lane * 8;
+        if constexpr (MODE == 0) {
+            const float eff = ep[(static_cast<size_t>(r) * nsb + sb) * 4 + g];
+            const int8_t* qs = qp + (static_cast<size_t>(r) * K + sb * 256 + idx0);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) out8[j] = static_cast<float>(qs[j]) * eff;
+        } else if constexpr (MODE == 1) {
+            const uint8_t* blk = W + (static_cast<size_t>(r) * nsb + sb) * 262u;
+            const uint16_t dh_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+            const float eff = __half2float(__ushort_as_half(dh_bits)) * (static_cast<float>(blk[2 + g]) * (1.0f / 255.0f));
+            const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 6 + idx0);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) out8[j] = static_cast<float>(qs[j]) * eff;
+        } else {
+            const uint8_t* blk = W + (static_cast<size_t>(r) * nsb + sb) * 198u;
+            const uint16_t dh_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+            const float eff = __half2float(__ushort_as_half(dh_bits)) * (static_cast<float>(blk[2 + g]) * (0.5f / 255.0f));
+            const uint8_t* pl = blk + 6;
+            const int nb = idx0 >> 1;
+            const uint32_t b0 = pl[nb], b1 = pl[nb + 1], b2 = pl[nb + 2], b3 = pl[nb + 3];
+            const uint32_t h0 = pl[128 + (idx0 >> 2)], h1 = pl[128 + (idx0 >> 2) + 1];
+            out8[0] = static_cast<float>(static_cast<int>((b0 & 0x0Fu) | ((h0 & 3u) << 4)) * 2 - 63) * eff;
+            out8[1] = static_cast<float>(static_cast<int>((b0 >> 4)    | (((h0 >> 2) & 3u) << 4)) * 2 - 63) * eff;
+            out8[2] = static_cast<float>(static_cast<int>((b1 & 0x0Fu) | (((h0 >> 4) & 3u) << 4)) * 2 - 63) * eff;
+            out8[3] = static_cast<float>(static_cast<int>((b1 >> 4)    | (((h0 >> 6) & 3u) << 4)) * 2 - 63) * eff;
+            out8[4] = static_cast<float>(static_cast<int>((b2 & 0x0Fu) | ((h1 & 3u) << 4)) * 2 - 63) * eff;
+            out8[5] = static_cast<float>(static_cast<int>((b2 >> 4)    | (((h1 >> 2) & 3u) << 4)) * 2 - 63) * eff;
+            out8[6] = static_cast<float>(static_cast<int>((b3 & 0x0Fu) | (((h1 >> 4) & 3u) << 4)) * 2 - 63) * eff;
+            out8[7] = static_cast<float>(static_cast<int>((b3 >> 4)    | (((h1 >> 6) & 3u) << 4)) * 2 - 63) * eff;
+        }
+    };
+
+    const int nchunks = nsb * 32;  // 8 weights per chunk
+    float am = 0.0f;
+    for (int c = tid; c < nchunks; c += 256) {
+        float w8[8];
+        load8(c >> 5, c & 31, w8);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(w8[j]));
+    }
+    __shared__ float sm[8];
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    if ((tid & 31) == 0) sm[tid >> 5] = am;
+    __syncthreads();
+    if (tid < 8) {
+        float v = sm[tid];
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffu, v, o));
+        sm[0] = v;
+    }
+    __syncthreads();
+    const float max_abs = sm[0];
+    const float scale = max_abs * (1.0f / 127.0f);
+    const float inv = (max_abs > 0.0f) ? (127.0f / max_abs) : 0.0f;
+    if (tid == 0) s_w[r] = scale;
+
+    uint2* dst = reinterpret_cast<uint2*>(w_i8 + static_cast<size_t>(r) * K);
+    for (int c = tid; c < nchunks; c += 256) {
+        float w8[8];
+        load8(c >> 5, c & 31, w8);
+        uint32_t lo = 0, hi = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int q0 = max(-127, min(127, __float2int_rn(w8[j] * inv)));
+            const int q1 = max(-127, min(127, __float2int_rn(w8[j + 4] * inv)));
+            lo |= (static_cast<uint32_t>(q0) & 0xFFu) << (j * 8);
+            hi |= (static_cast<uint32_t>(q1) & 0xFFu) << (j * 8);
+        }
+        dst[c] = make_uint2(lo, hi);
+    }
+}
+
+// In-place INT32 accumulator -> FP32 output epilogue: out[t, r] = float(acc_i32[t, r]) * (s_x[t] * s_w[r]).
+__global__ void __launch_bounds__(256)
+k_bw_dequant_i32_to_f32_inplace(float* __restrict__ out, int rows, int N, int out_stride,
+                                const float* __restrict__ s_x, const float* __restrict__ s_w) {
+    const size_t total = static_cast<size_t>(N) * rows;
+    int32_t* acc = reinterpret_cast<int32_t*>(out);
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t t = i / static_cast<size_t>(rows);
+        const size_t r = i - t * static_cast<size_t>(rows);
+        const size_t idx = t * static_cast<size_t>(out_stride) + r;
+        const int32_t iv = acc[idx];
+        out[idx] = static_cast<float>(iv) * (s_x[t] * s_w[r]);
+    }
+}
+
 struct BwPrefillWs {
     float* part = nullptr;
     size_t part_cap = 0;
@@ -503,14 +656,19 @@ struct BwPrefillWs {
     size_t w_cap = 0;
     __half* x_f16 = nullptr;
     size_t x_cap = 0;
-    // Cache heuristics by (rows, K, N, out_stride) so cublasLtMatmulAlgoGetHeuristic runs ONCE per shape!
+    float* sw = nullptr;
+    size_t sw_cap = 0;
+    float* sx = nullptr;
+    size_t sx_cap = 0;
+    // Cache heuristics by (rows, K, N, out_stride, is_i8) so cublasLtMatmulAlgoGetHeuristic runs ONCE per shape!
     struct Key {
-        int rows, K, N, out_stride;
+        int rows, K, N, out_stride, is_i8;
         bool operator<(const Key& o) const {
             if (rows != o.rows) return rows < o.rows;
             if (K != o.K) return K < o.K;
             if (N != o.N) return N < o.N;
-            return out_stride < o.out_stride;
+            if (out_stride != o.out_stride) return out_stride < o.out_stride;
+            return is_i8 < o.is_i8;
         }
     };
     struct Plan {
@@ -649,18 +807,23 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
         ws.x_cap = x_elems;
     }
 
-    const BwPrefillWs::Key key{rows, K, N, out_stride};
-    auto it = ws.plans.find(key);
-    if (it == ws.plans.end()) {
+    auto get_or_build_plan = [&](bool want_i8) -> const BwPrefillWs::Plan& {
+        const BwPrefillWs::Key key{rows, K, N, out_stride, want_i8 ? 1 : 0};
+        auto it = ws.plans.find(key);
+        if (it != ws.plans.end()) return it->second;
         BwPrefillWs::Plan pl{};
         CublasLtMatmulPreference pref = nullptr;
         const int opT = kCublasOpT, opN = kCublasOpN;
-        if (g_lt_api.matmul_desc_create(&pl.desc, kCublasCompute32F, kCudaR32F) == 0 &&
+        const int comp = want_i8 ? kCublasCompute32I : kCublasCompute32F;
+        const int sctype = want_i8 ? kCudaR32I : kCudaR32F;
+        const int abtype = want_i8 ? kCudaR8I : kCudaR16F;
+        const int ctype = want_i8 ? kCudaR32I : kCudaR32F;
+        if (g_lt_api.matmul_desc_create(&pl.desc, comp, sctype) == 0 &&
             g_lt_api.matmul_desc_set_attr(pl.desc, kDescTransA, &opT, sizeof(opT)) == 0 &&
             g_lt_api.matmul_desc_set_attr(pl.desc, kDescTransB, &opN, sizeof(opN)) == 0 &&
-            g_lt_api.layout_create(&pl.la, kCudaR16F, K, rows, K) == 0 &&
-            g_lt_api.layout_create(&pl.lb, kCudaR16F, K, N, K) == 0 &&
-            g_lt_api.layout_create(&pl.lc, kCudaR32F, rows, N, out_stride) == 0 &&
+            g_lt_api.layout_create(&pl.la, abtype, K, rows, K) == 0 &&
+            g_lt_api.layout_create(&pl.lb, abtype, K, N, K) == 0 &&
+            g_lt_api.layout_create(&pl.lc, ctype, rows, N, out_stride) == 0 &&
             g_lt_api.pref_create(&pref) == 0) {
             g_lt_api.pref_set_attr(pref, kPrefMaxWorkspaceBytes, &ws.lt_ws_bytes, sizeof(ws.lt_ws_bytes));
             CublasLtMatmulHeuristicResult heur{};
@@ -679,9 +842,50 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
             if (pl.desc) g_lt_api.matmul_desc_destroy(pl.desc);
             pl = BwPrefillWs::Plan{};
         }
-        it = ws.plans.emplace(key, pl).first;
+        return ws.plans.emplace(key, pl).first->second;
+    };
+
+    // Prefer Strata-native per-token x per-row INT8 cublasLtMatmul (CUBLAS_COMPUTE_32I, 1,676 TOPS) when enabled & 4-aligned
+    const bool try_i8 = bw::lt_i8_on(dev) && ((rows & 3) == 0) && ((N & 3) == 0) && ((out_stride & 3) == 0);
+    if (try_i8) {
+        const BwPrefillWs::Plan& pl_i8 = get_or_build_plan(true);
+        if (pl_i8.valid) {
+            if (static_cast<size_t>(rows) > ws.sw_cap) {
+                cudaFree(ws.sw); ws.sw = nullptr; ws.sw_cap = 0;
+                if (cudaMalloc(&ws.sw, static_cast<size_t>(rows) * sizeof(float)) == cudaSuccess) ws.sw_cap = rows;
+                else (void)cudaGetLastError();
+            }
+            if (static_cast<size_t>(N) > ws.sx_cap) {
+                cudaFree(ws.sx); ws.sx = nullptr; ws.sx_cap = 0;
+                if (cudaMalloc(&ws.sx, static_cast<size_t>(N) * sizeof(float)) == cudaSuccess) ws.sx_cap = N;
+                else (void)cudaGetLastError();
+            }
+            if (ws.sw && ws.sx) {
+                int8_t* w_i8 = reinterpret_cast<int8_t*>(ws.w_f16);
+                int8_t* x_i8 = reinterpret_cast<int8_t*>(ws.x_f16);
+                if (code == 8 && qp && ep) {
+                    k_bw_w_to_i8_row<0><<<static_cast<unsigned>(rows), 256, 0, s>>>(W, qp, ep, rows, K, w_i8, ws.sw);
+                } else if (code == 6) {
+                    k_bw_w_to_i8_row<2><<<static_cast<unsigned>(rows), 256, 0, s>>>(W, qp, ep, rows, K, w_i8, ws.sw);
+                } else {
+                    k_bw_w_to_i8_row<1><<<static_cast<unsigned>(rows), 256, 0, s>>>(W, qp, ep, rows, K, w_i8, ws.sw);
+                }
+                k_bw_f32_to_i8_row<<<static_cast<unsigned>(N), 256, 0, s>>>(x, N, K, x_i8, ws.sx);
+
+                const int32_t alpha_i32 = 1, beta_i32 = 0;
+                const CublasStatus st = g_lt_api.matmul(
+                    ws.lt, pl_i8.desc, &alpha_i32, w_i8, pl_i8.la, x_i8, pl_i8.lb,
+                    &beta_i32, out, pl_i8.lc, out, pl_i8.lc, &pl_i8.algo, ws.lt_ws, ws.lt_ws_bytes, s);
+                if (st == 0) {
+                    const unsigned blk_ep = static_cast<unsigned>(std::min<size_t>((static_cast<size_t>(N) * rows + 255) / 256, 2048));
+                    k_bw_dequant_i32_to_f32_inplace<<<blk_ep, 256, 0, s>>>(out, rows, N, out_stride, ws.sx, ws.sw);
+                    return true;
+                }
+            }
+        }
     }
-    const BwPrefillWs::Plan& pl = it->second;
+
+    const BwPrefillWs::Plan& pl = get_or_build_plan(false);
     if (!pl.valid) return false;
 
     if (code == 8 && qp && ep) {
@@ -707,6 +911,54 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
 #endif
 }
 
+void bw_prefill_warmup(int dev) {
+#if defined(STRATA_USE_HIP)
+    (void)dev;
+#else
+    if (!bw::cublaslt_on(dev)) return;
+    std::lock_guard<std::mutex> lk(g_bw_pf_mu);
+    g_lt_api.init();
+    if (!g_lt_api.ok) return;
+    BwPrefillWs& ws = bw_pf_map()[dev];
+    if (!ws.lt) {
+        if (g_lt_api.create(&ws.lt) != 0 || !ws.lt) return;
+        ws.lt_ws_bytes = 32ull * 1024 * 1024;
+        if (cudaMalloc(&ws.lt_ws, ws.lt_ws_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ws.lt_ws = nullptr;
+            ws.lt_ws_bytes = 0;
+        }
+    }
+    // Warm cublasLt's internal heuristic/SASS loader on a tiny descriptor so first prefill chunk pays 0 cold-load time
+    const bool want_i8 = bw::lt_i8_on(dev);
+    const int comp = want_i8 ? kCublasCompute32I : kCublasCompute32F;
+    const int sctype = want_i8 ? kCudaR32I : kCudaR32F;
+    const int abtype = want_i8 ? kCudaR8I : kCudaR16F;
+    const int ctype = want_i8 ? kCudaR32I : kCudaR32F;
+    const int opT = kCublasOpT, opN = kCublasOpN;
+    CublasLtMatmulDesc desc = nullptr;
+    CublasLtMatrixLayout la = nullptr, lb = nullptr, lc = nullptr;
+    CublasLtMatmulPreference pref = nullptr;
+    if (g_lt_api.matmul_desc_create(&desc, comp, sctype) == 0 &&
+        g_lt_api.matmul_desc_set_attr(desc, kDescTransA, &opT, sizeof(opT)) == 0 &&
+        g_lt_api.matmul_desc_set_attr(desc, kDescTransB, &opN, sizeof(opN)) == 0 &&
+        g_lt_api.layout_create(&la, abtype, 256, 256, 256) == 0 &&
+        g_lt_api.layout_create(&lb, abtype, 256, 256, 256) == 0 &&
+        g_lt_api.layout_create(&lc, ctype, 256, 256, 256) == 0 &&
+        g_lt_api.pref_create(&pref) == 0) {
+        g_lt_api.pref_set_attr(pref, kPrefMaxWorkspaceBytes, &ws.lt_ws_bytes, sizeof(ws.lt_ws_bytes));
+        CublasLtMatmulHeuristicResult heur{};
+        int found = 0;
+        (void)g_lt_api.get_heuristic(ws.lt, desc, la, lb, lc, lc, pref, 1, &heur, &found);
+    }
+    if (pref) g_lt_api.pref_destroy(pref);
+    if (lc) g_lt_api.layout_destroy(lc);
+    if (lb) g_lt_api.layout_destroy(lb);
+    if (la) g_lt_api.layout_destroy(la);
+    if (desc) g_lt_api.matmul_desc_destroy(desc);
+#endif
+}
+
 void bw_prefill_release() {
 #if !defined(STRATA_USE_HIP)
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
@@ -726,6 +978,8 @@ void bw_prefill_release() {
         cudaFree(ws.lt_ws);
         cudaFree(ws.w_f16);
         cudaFree(ws.x_f16);
+        cudaFree(ws.sw);
+        cudaFree(ws.sx);
         if (ws.lt && g_lt_api.destroy) g_lt_api.destroy(ws.lt);
     }
     bw_pf_map().clear();

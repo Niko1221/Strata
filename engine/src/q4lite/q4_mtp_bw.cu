@@ -114,18 +114,20 @@ k_bw_mtp_gemv_q8(const int8_t* __restrict__ Wq, const uint16_t* __restrict__ Wsc
 // [uint16 Dh][uint8 s0, s1, s2, s3][int8 q[256]]).
 // Grid: (head_rows, K / 64), Block: 64 threads (1 thread per weight in the 64-group!).
 __global__ void __launch_bounds__(64)
-k_bw_s8k_to_q4g64(const uint8_t* __restrict__ s8k, int head_rows, int K,
+k_bw_s8k_to_q4g64(const uint8_t* __restrict__ s8k, const int32_t* __restrict__ id_map,
+                  int head_rows, int K,
                   uint8_t* __restrict__ q4_out, uint16_t* __restrict__ sc_out) {
     const int row = static_cast<int>(blockIdx.x);
     const int g   = static_cast<int>(blockIdx.y);
     const int tid = threadIdx.x;  // 0..63
     if (row >= head_rows) return;
+    const int src_row = id_map ? id_map[row] : row;
 
     const int nsb = K >> 8;
     const int ngr = K >> 6;
     const int sb  = g >> 2;
     const int sg  = g & 3;
-    const uint8_t* blk = s8k + (static_cast<size_t>(row) * nsb + sb) * 262u;
+    const uint8_t* blk = s8k + (static_cast<size_t>(src_row) * nsb + sb) * 262u;
     const uint16_t dh_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
     const float eff = __half2float(__ushort_as_half(dh_bits)) * (static_cast<float>(blk[2 + sg]) * (1.0f / 255.0f));
     const int8_t qi = reinterpret_cast<const int8_t*>(blk + 6 + sg * 64)[tid];
@@ -345,24 +347,35 @@ void bw_mtp_gemv_q8(const BwMtpQ8Mat& w, const float* x, int N, float* out, cuda
     }
 }
 
-bool bw_mtp_build_shortlist_q4(const uint8_t* head_s8k, int head_rows, int cols, BwMtpShortlistQ4& out, cudaStream_t s, std::string& err) {
+bool bw_mtp_build_shortlist_q4(const uint8_t* head_s8k, int head_rows, int cols, BwMtpShortlistQ4& out, cudaStream_t s, std::string& err, const int32_t* h_id_map) {
     bw_mtp_free_shortlist_q4(out);
     if (!head_s8k || head_rows <= 0 || (cols & 255) != 0) return false;
     const size_t q4_b = (static_cast<size_t>(head_rows) * (cols / 2) + 255) & ~size_t(255);
     const size_t sc_b = (static_cast<size_t>(head_rows) * (cols / 64) * 2 + 255) & ~size_t(255);
+    const size_t id_b = h_id_map ? ((static_cast<size_t>(head_rows) * sizeof(int32_t) + 255) & ~size_t(255)) : 0;
+    const size_t idx_b = h_id_map ? 256 : 0;
     uint8_t* buf = nullptr;
-    if (cudaMalloc(&buf, q4_b + sc_b) != cudaSuccess) {
+    if (cudaMalloc(&buf, q4_b + sc_b + id_b + idx_b) != cudaSuccess) {
         (void)cudaGetLastError();
         err = "bw_mtp_build_shortlist_q4: cudaMalloc failed";
         return false;
     }
     out.q4 = buf;
     out.sc = reinterpret_cast<uint16_t*>(buf + q4_b);
+    out.id_map = h_id_map ? reinterpret_cast<int32_t*>(buf + q4_b + sc_b) : nullptr;
+    out.d_idx = h_id_map ? reinterpret_cast<int32_t*>(buf + q4_b + sc_b + id_b) : nullptr;
     out.rows = head_rows;
     out.cols = cols;
-    out.bytes = q4_b + sc_b;
+    out.bytes = q4_b + sc_b + id_b + idx_b;
+    if (h_id_map) {
+        if (cudaMemcpyAsync(out.id_map, h_id_map, static_cast<size_t>(head_rows) * sizeof(int32_t), cudaMemcpyHostToDevice, s) != cudaSuccess) {
+            bw_mtp_free_shortlist_q4(out);
+            err = "bw_mtp_build_shortlist_q4: id_map H2D failed";
+            return false;
+        }
+    }
     k_bw_s8k_to_q4g64<<<dim3(static_cast<unsigned>(head_rows), static_cast<unsigned>(cols / 64)), 64, 0, s>>>(
-        head_s8k, head_rows, cols, out.q4, out.sc);
+        head_s8k, out.id_map, head_rows, cols, out.q4, out.sc);
     return true;
 }
 

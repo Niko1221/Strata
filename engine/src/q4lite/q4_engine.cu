@@ -4,6 +4,7 @@
 #include "q4_bw.hpp"
 #include "q4_elastic.hpp"
 #include "q4_lru_bw.hpp"
+#include "q4_prefill_bw.hpp"
 #include "q4_vhead_bw.hpp"
 
 #include "q4_glue.hpp"
@@ -227,6 +228,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         cudaDeviceGetAttribute(&ccmaj, cudaDevAttrComputeCapabilityMajor, opt.device);
         if ((pd && pd[0] == '1' && ccmaj >= 9) || (!pd && bw::pdl_on(opt.device) && ccmaj >= 9)) strata::ling32::gpu::g_pdl_on = true;
     }
+    gpu::bw_prefill_warmup(opt.device);
 #endif
 #if defined(STRATA_USE_HIP)
     {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;

@@ -4,6 +4,7 @@
 #include "q4_attn.hpp"
 #include "q4_bw.hpp"
 #include "q4_qsa_bw.hpp"
+#include "q4_qsa_tc_bw.hpp"
 #include "q4_sealkv_bw.hpp"
 
 #include "strata/core/geometry.hpp"
@@ -540,13 +541,19 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
                 K::qsa_block_topk(sc.sel_scores, steps0, nb, sc.max_blocks, sc.cap, q, sc.sel_ids + (size_t) t0 * sc.cap, stream, active);
         }
         // 5. attention over the selected tokens
+        bool gated_done = false;
         if (kv_is_seal(st.kv_fmt)) {
             sealkv_attention(st.seal, sc.q, sc.sel_ids, sc.steps, K::kStepCount, sc.cap, N, s.nh, s.nkv, s.hd, sc.attn_scratch, sc.attn, stream);
         } else {
             if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);   // <Hq, Hk> = <q, k>
             const K::QsaAttnPools pools = pools_of(st);
             bool done = false;
-            if (opt.prompt_tc && N >= 8)
+            if (opt.prompt_tc && N >= 8 && have_dev && bw::qsa_tc_on(dev_bw)) {
+                done = gpu::bw_qsa_prompt_tc_gqa16(sc.q, pools, st.kv_fmt, sc.sel_ids, sc.steps, sc.cap, q, N,
+                                                   q_proj, out, bw::exact_mode(dev_bw), stream);
+                if (done) gated_done = true;
+            }
+            if (!done && opt.prompt_tc && N >= 8)
                 done = K::qsa_prompt_attn_batch(sc.q, pools, sc.sel_ids, sc.steps, sc.cap, q, sc.attn, N, stream);
             if (!done) {
                 for (int t0 = 0; t0 < N; t0 += sc.attn_batch) {
@@ -558,7 +565,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) N * s.nh, stream);   // the values are stored rotated: rotate the mix back
         }
         // 6. sigmoid output gate (second half of each q_proj head row)
-        K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, stream);
+        if (!gated_done) K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, stream);
     } catch (const std::exception& e) {
         err = std::string("attn_run: ") + e.what();
         return false;

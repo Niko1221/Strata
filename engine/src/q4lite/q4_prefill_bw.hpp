@@ -18,11 +18,14 @@ bool bw_dense_gemm_qp(const int8_t* qp, const float* ep, int rows, int K, int N,
                       const int8_t* x1, const int8_t* x2, const float* xs,
                       float* out, int out_stride, int dev, cudaStream_t s);
 
-// Optional dynamic cublasLt FP8 E4M3 dense trunk GEMM (loaded via dlopen/LoadLibraryA on first use).
+// Optional dynamic cublasLt INT8/FP16 dense trunk GEMM (loaded via dlopen/LoadLibraryA).
 // Fails soft (returns false) if cublasLt is unavailable or shape is below threshold.
 bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, const float* ep,
                                 int rows, int K, const float* x, int N,
                                 float* out, int out_stride, int dev, cudaStream_t s);
+
+// Eagerly load cublasLt and initialize device workspace during engine init so the first prompt chunk has zero cold-load penalty.
+void bw_prefill_warmup(int dev);
 
 void bw_prefill_release();
 

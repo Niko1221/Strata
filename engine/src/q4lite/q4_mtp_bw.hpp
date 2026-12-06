@@ -23,8 +23,10 @@ struct BwMtpQ8Mat {
 };
 
 struct BwMtpShortlistQ4 {
-    uint8_t*  q4 = nullptr;    // [rows][cols / 2] packed 4-bit signed offset codes (0..15 -> 2*q - 15)
-    uint16_t* sc = nullptr;    // [rows][cols / 64] fp16 group scales (carries 0.5 factor)
+    uint8_t*  q4 = nullptr;     // [rows][cols / 2] packed 4-bit signed offset codes (0..15 -> 2*q - 15)
+    uint16_t* sc = nullptr;     // [rows][cols / 64] fp16 group scales (carries 0.5 factor)
+    int32_t*  id_map = nullptr; // optional [rows] mapping shortlist index -> true vocab ID (nullptr = identity 0..rows-1)
+    int32_t*  d_idx = nullptr;  // device scratch int for argmax -> id_map gather
     int rows = 0;
     int cols = 0;
     size_t bytes = 0;
@@ -45,9 +47,10 @@ size_t bw_mtp_quantize_q8_h2d(const float* h_w, int rows, int cols, uint8_t* d_d
 // Uses on-the-fly Q8_G64 activation quantization + __dp4a + 0x4B400000 fast I2F.
 void bw_mtp_gemv_q8(const BwMtpQ8Mat& w, const float* x, int N, float* out, cudaStream_t s);
 
-// Build a GPU-quantized Q4_G64 shortlist draft head from the first `head_rows` rows of target's S8_K `lm_head`.
+// Build a GPU-quantized Q4_G64 shortlist draft head from target's wire S8_K `lm_head`.
+// When `h_id_map != nullptr`, gathers the `head_rows` specified vocab IDs; otherwise uses 0..head_rows-1.
 // Works directly from wire S8_K (`head_s8k`) EVEN WHEN `head.qp == nullptr` (RTX 5090 / 5080 / 5070 Ti)!
-bool bw_mtp_build_shortlist_q4(const uint8_t* head_s8k, int head_rows, int cols, BwMtpShortlistQ4& out, cudaStream_t s, std::string& err);
+bool bw_mtp_build_shortlist_q4(const uint8_t* head_s8k, int head_rows, int cols, BwMtpShortlistQ4& out, cudaStream_t s, std::string& err, const int32_t* h_id_map = nullptr);
 void bw_mtp_free_shortlist_q4(BwMtpShortlistQ4& sl);
 
 // Fast Q4_G64 shortlist head GEMV for N == 1 (MTP draft step): out_logits[rows] = x[cols] @ W_q4^T.

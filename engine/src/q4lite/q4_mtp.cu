@@ -523,11 +523,18 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             if (conf_dst) gpu::top1_prob(lg, screen_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, screen_rows, d_screen_idx, 2048, s);
             gather_token_kernel<<<1, 32, 0, s>>>(d_screen_ids, d_screen_idx, d_tok_out);
-        } else if (shortlist_q4.valid() && ((head_rows > 0 && head_rows == shortlist_q4_rows) || (head_rows == 0 && shortlist_q4_rows == c.V))) {
-            // Blackwell GPU-quantized Q4_G64 draft head (full 248,320 vocab = 258 MiB or explicit --mtp-vocab shortlist; 3.6x faster than S8_K!)
+        } else if (shortlist_q4.valid() && ((head_rows > 0 && head_rows == shortlist_q4_rows) || (head_rows == 0 && (shortlist_q4_rows == c.V || shortlist_q4.id_map != nullptr)))) {
+            // Blackwell GPU-quantized Q4_G64 draft head:
+            //   - BPE-frequency + special-token shortlist (49,472 rows = ~51 MiB, ~16x less BW than S8_K, fits 16 GB GPUs, 100% lossless greedy verify)
+            //   - Or full 248,320 vocab (258 MiB) / explicit --mtp-vocab prefix shortlist.
             gpu::bw_mtp_shortlist_gemv_q4(shortlist_q4, xlast, lg, s);
             if (conf_dst) gpu::top1_prob(lg, shortlist_q4.rows, conf_dst, s);
-            gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, d_tok_out, 2048, s);
+            if (shortlist_q4.id_map && shortlist_q4.d_idx) {
+                gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, shortlist_q4.d_idx, 2048, s);
+                gather_token_kernel<<<1, 32, 0, s>>>(shortlist_q4.id_map, shortlist_q4.d_idx, d_tok_out);
+            } else {
+                gpu::argmax_rows_q4(lg, 1, shortlist_q4.rows, d_tok_out, 2048, s);
+            }
         } else if (head_rows > 0 && head_rows < c.V && tgt->head.qp && tgt->head.ep) {
             // draft head over the first head_rows token ids only (the packed S8_K rows are contiguous): the lm_head read is the biggest part of a drafter pass
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
@@ -603,16 +610,30 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
     if (!I.arena) { err = "Q4Mtp::spec_init before init"; return false; }
     if (K < 1 || K > 8) { err = "spec_init: 1 <= K <= 8"; return false; }
     I.K = K;
-    // Build Blackwell Q4_G64 draft head (full 248,320 vocab = 258 MiB when head_rows == 0, or explicit --mtp-vocab shortlist).
-    // Preserves 100% vocab coverage (no 0..65535 truncation!) while slashing draft head read bandwidth 3.6x!
+    // Build Strata-native Blackwell Q4_G64 draft head:
+    //   - Default when head_rows == 0 & V == 248,320: BPE merge-order base (0..49151) + Qwen special tokens (151640..151679, 248040..248319)
+    //     = 49,472 rows (~51.4 MiB, ~16x less BW than S8_K, fits 16 GB GPUs, 100% lossless greedy verification against full 248K target!).
+    //   - Override STRATA_BW_Q4_MTP_BPE=0: full 248,320 vocab (~258 MiB, 3.6x faster than S8_K).
+    //   - Explicit --mtp-vocab N: prefix N rows.
     if (bw::mtp_q8_on(I.device) && !I.use_screen && I.tgt && I.tgt->head.p && I.tgt->head.code == 8) {
-        const int want_rows = (I.head_rows > 0 && I.head_rows < I.c.V) ? I.head_rows : I.c.V;
-        if (I.shortlist_q4_rows != want_rows) {
+        const bool use_bpe = (I.head_rows == 0) && bw::mtp_bpe_on(I.device) && (I.c.V == 248320);
+        const int want_rows = use_bpe ? (49152 + 40 + 280) : ((I.head_rows > 0 && I.head_rows < I.c.V) ? I.head_rows : I.c.V);
+        if (I.shortlist_q4_rows != want_rows || ((I.shortlist_q4.id_map != nullptr) != use_bpe)) {
             size_t freeb = 0, totalb = 0;
-            const uint64_t need = static_cast<uint64_t>(want_rows) * static_cast<uint64_t>(I.tgt->head.cols) * 17ull / 32ull;
-            if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess && freeb > need + (384ull << 20)) {
+            const uint64_t need = static_cast<uint64_t>(want_rows) * static_cast<uint64_t>(I.tgt->head.cols) * 17ull / 32ull +
+                                  (use_bpe ? static_cast<uint64_t>(want_rows) * 4ull : 0ull);
+            const uint64_t headroom = use_bpe ? (128ull << 20) : (384ull << 20);
+            if (cudaMemGetInfo(&freeb, &totalb) == cudaSuccess && freeb > need + headroom) {
                 std::string serr;
-                if (gpu::bw_mtp_build_shortlist_q4(I.tgt->head.p, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr)) {
+                std::vector<int32_t> id_vec;
+                if (use_bpe) {
+                    id_vec.reserve(want_rows);
+                    for (int id = 0; id < 49152; ++id) id_vec.push_back(id);
+                    for (int id = 151640; id < 151680; ++id) id_vec.push_back(id);
+                    for (int id = 248040; id < 248320; ++id) id_vec.push_back(id);
+                }
+                const int32_t* id_ptr = use_bpe ? id_vec.data() : nullptr;
+                if (gpu::bw_mtp_build_shortlist_q4(I.tgt->head.p, want_rows, I.tgt->head.cols, I.shortlist_q4, I.s, serr, id_ptr)) {
                     I.shortlist_q4_rows = want_rows;
                     cudaStreamSynchronize(I.s);
                 }

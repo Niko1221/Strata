@@ -3,9 +3,11 @@
 // a prefill-form conv + silu + l2 kernel, the gated norm of the chunk path).  Plain CUDA: no tensor cores, no PTX, warp size 32 only in the reductions.
 #include "q4_gdn.hpp"
 #include "q4_gdn_tc.hpp"
+#include "q4_bw.hpp"
 
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/fused_gdn.hpp"
+#include "strata/kernels/gdn_pairing.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 
@@ -128,6 +130,111 @@ void gates(const GdnShape& s, const GdnWeights& w, const float* a, const float* 
 __global__ void set_keep_kernel(int32_t* keep, int n) { keep[0] = n; }
 void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 0, st>>>(sc.keep, n); }   // no host copy: nothing synchronises the stream
 
+#if !defined(STRATA_USE_HIP)
+// Blackwell 8-way split-CTA GDN recurrence (h_v * 8 = 256 CTAs saturating all 170-188 SMs vs stock's 32 CTAs).
+// Each column's arithmetic is 100% bitwise identical to fused_gdn_step_norm / gdn_step_norm_multi.
+constexpr int kBwGdnRg = 4;
+constexpr int kBwGdnRpg = S / kBwGdnRg;      // 32 rows/thread
+constexpr int kBwGdnCols = 16;               // 8 column-blocks per 128-col head -> 256 CTAs for h_v=32
+
+template <bool OUT, bool WRITE_STATE>
+__global__ void __launch_bounds__(kBwGdnCols * kBwGdnRg)
+k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, int C,
+                    const float* __restrict__ gate, const float* __restrict__ beta,
+                    float* __restrict__ y, int h_k, int h_v, int T,
+                    const int32_t* __restrict__ n_keep) {
+    const int n = n_keep ? *n_keep : T;
+    if (n <= 0) return;
+    __shared__ float sk[S];
+    __shared__ float sq[OUT ? S : 1];
+    __shared__ float red_kv[kBwGdnRg][kBwGdnCols];
+    __shared__ float red_o[OUT ? kBwGdnRg : 1][OUT ? kBwGdnCols : 1];
+    const int head = blockIdx.x;
+    const int lc = threadIdx.x;
+    const int col = blockIdx.y * kBwGdnCols + lc;
+    const int rg = threadIdx.y;
+    const int tid = rg * kBwGdnCols + lc;
+    const int qh = STRATA_GDN_QH(head, h_k, h_v);
+    const int qk = S * h_k;
+    const int value_dim = S * h_v;
+    float s[kBwGdnRpg];
+    float* base = state + ((size_t)(rg * kBwGdnRpg) * h_v + head) * S + col;
+    const size_t row_stride = (size_t)h_v * S;
+#pragma unroll
+    for (int r = 0; r < kBwGdnRpg; ++r) {
+        s[r] = WRITE_STATE ? base[r * row_stride] : __ldg(&base[r * row_stride]);
+    }
+    for (int t = 0; t < n; ++t) {
+        const float* ht = hbuf + (size_t)t * C;
+        if (t > 0) __syncthreads();
+        sk[tid] = ht[qk + qh * S + tid];
+        sk[tid + 64] = ht[qk + qh * S + tid + 64];
+        if constexpr (OUT) {
+            sq[tid] = ht[qh * S + tid];
+            sq[tid + 64] = ht[qh * S + tid + 64];
+        }
+        __syncthreads();
+        const float g = __expf(gate[(size_t)t * h_v + head]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < kBwGdnRpg; ++r) kv = fmaf(s[r], sk[rg * kBwGdnRpg + r], kv);
+        red_kv[rg][lc] = kv;
+        __syncthreads();
+        const float kv_col = red_kv[0][lc] + red_kv[1][lc] + red_kv[2][lc] + red_kv[3][lc];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t)t * h_v + head];
+        if constexpr (!OUT) {
+#pragma unroll
+            for (int r = 0; r < kBwGdnRpg; ++r) s[r] = fmaf(g, s[r], sk[rg * kBwGdnRpg + r] * delta);
+        } else {
+            float o = 0.0f;
+#pragma unroll
+            for (int r = 0; r < kBwGdnRpg; ++r) {
+                s[r] = fmaf(g, s[r], sk[rg * kBwGdnRpg + r] * delta);
+                o = fmaf(s[r], sq[rg * kBwGdnRpg + r], o);
+            }
+            red_o[rg][lc] = o;
+            __syncthreads();
+            if (rg == 0) {
+                const float oc = (red_o[0][lc] + red_o[1][lc] + red_o[2][lc] + red_o[3][lc]) * rsqrtf((float)S);
+                y[(size_t)t * value_dim + head * S + col] = oc;
+            }
+        }
+    }
+    if constexpr (WRITE_STATE) {
+#pragma unroll
+        for (int r = 0; r < kBwGdnRpg; ++r) base[r * row_stride] = s[r];
+    }
+}
+
+__global__ void __launch_bounds__(S * kBwGdnRg)
+k_bw_gdn_out_norm(const float* __restrict__ z, const float* __restrict__ gamma,
+                  float eps, float* __restrict__ y, int h_v) {
+    __shared__ float wsum[S * kBwGdnRg / 32];
+    const int head = blockIdx.x, t = blockIdx.y, col = threadIdx.x, rg = threadIdx.y;
+    const int tid = rg * S + col;
+    const int value_dim = S * h_v;
+    float oc = 0.0f, sq_part = 0.0f;
+    if (rg == 0) {
+        oc = y[(size_t)t * value_dim + head * S + col];
+        sq_part = oc * oc;
+    }
+    for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+    if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+    __syncthreads();
+    if (rg == 0) {
+        const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+        const float scale = rsqrtf(ss / (float)S + eps);
+        const float zz = z[(size_t)t * value_dim + head * S + col];
+        y[(size_t)t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+    }
+}
+
+inline bool bw_gdn_split_active() {
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && bw::gdn_split_on(dev);
+}
+#endif
+
 }  // namespace
 
 size_t gdn_state_bytes(const GdnShape& s) { return (size_t) s.hv * s.S * s.S * sizeof(float); }
@@ -178,8 +285,16 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     namespace K = strata::kernels;
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
-    if (N == 1) {   // decode: the fused Flash-Next kernels
+    if (N == 1) {   // decode: the fused Flash-Next kernels (or Blackwell 8-way split-CTA 256-CTA recurrence)
         K::fused_gdn_conv_l2(st.hist, qkv, w.conv, sc.h, C, qk_heads, kEps, stream);
+#if !defined(STRATA_USE_HIP)
+        if (bw_gdn_split_active()) {
+            k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+                st.S, sc.h, C, sc.gate, sc.beta, y, s.hk, s.hv, 1, nullptr);
+            k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, 1u), dim3(S, kBwGdnRg), 0, stream>>>(z, w.norm, kEps, y, s.hv);
+            return launch_ok(err, "gdn_run(decode_bw)");
+        }
+#endif
         K::fused_gdn_step_norm(st.S, sc.h, sc.h + (size_t) s.hk * S, sc.h + (size_t) 2 * s.hk * S, sc.gate, sc.beta, z, w.norm, kEps, y, s.hk, s.hv, stream);
         return launch_ok(err, "gdn_run(decode)");
     }
@@ -224,6 +339,16 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     }
     for (int t0 = T64; t0 < N; t0 += kGdnVerifyMax) {
         const int n = std::min(kGdnVerifyMax, N - t0);
+#if !defined(STRATA_USE_HIP)
+        if (bw_gdn_split_active()) {
+            k_bw_gdn_step_split<true, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+                st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv,
+                y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, nullptr);
+            k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, (unsigned)n), dim3(S, kBwGdnRg), 0, stream>>>(
+                z + (size_t) t0 * s.val_dim(), w.norm, kEps, y + (size_t) t0 * s.val_dim(), s.hv);
+            continue;
+        }
+#endif
         set_keep(sc, n, stream);
         K::gdn_step_norm_multi(st.S, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
                                kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, nullptr, stream);       // outputs, state untouched
@@ -241,8 +366,18 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     namespace K = strata::kernels;
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
     cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-    cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
+#if !defined(STRATA_USE_HIP)
+    if (bw_gdn_split_active()) {
+        k_bw_gdn_step_split<true, false><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+            st.S, vb.h, C, vb.gate, vb.beta, y, s.hk, s.hv, N, nullptr);
+        k_bw_gdn_out_norm<<<dim3((unsigned)s.hv, (unsigned)N), dim3(S, kBwGdnRg), 0, stream>>>(z, w.norm, kEps, y, s.hv);
+        vb.n = N;
+        (void) sc;
+        return launch_ok(err, "gdn_verify(bw)");
+    }
+#endif
+    cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
     vb.n = N;
     (void) sc;
@@ -257,6 +392,13 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
     namespace K = strata::kernels;
     const int C = s.conv_dim();
     K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
+#if !defined(STRATA_USE_HIP)
+    if (bw_gdn_split_active()) {
+        k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+            st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, n, keep_dev);
+        return launch_ok(err, "gdn_commit_dev(bw)");
+    }
+#endif
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
     return launch_ok(err, "gdn_commit_dev");
 }
@@ -269,6 +411,14 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
     const int C = s.conv_dim();
     set_keep(sc, n_keep, stream);
     K::gdn_conv_commit(st.hist, vb.qkv, C, sc.keep, stream);
+#if !defined(STRATA_USE_HIP)
+    if (bw_gdn_split_active()) {
+        k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), dim3(kBwGdnCols, kBwGdnRg), 0, stream>>>(
+            st.S, vb.h, C, vb.gate, vb.beta, nullptr, s.hk, s.hv, vb.n, sc.keep);
+        vb.n = 0;
+        return launch_ok(err, "gdn_commit(bw)");
+    }
+#endif
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, vb.n, sc.keep, stream);
     vb.n = 0;
     return launch_ok(err, "gdn_commit");

@@ -268,6 +268,12 @@ inline bool mtp_q8_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_
 inline bool mtp_tree_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_TREE", true); } // 1-graph verify+commit + Zero-Doorbell MTP/Tree16
 inline bool batch_graph_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_BATCH_GRAPH", true); } // single-stream batched GDN/QSA + bucketed C8..C64 graphs
 
+// Stage 5B switches (100% Strata-native Blackwell sm_120 kernels)
+inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_SPLIT", true); } // 8-way split-CTA GDN decode/verify/commit (256 CTAs, bitwise identical)
+inline bool qsa_tc_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_Q4_QSA_TC", true); }    // GQA-16 (2 tok x 8 heads) m16n8k16 TC QSA prompt attention + fused gate
+inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", true); }         // cublasLtMatmul CUBLAS_COMPUTE_32I per-token x per-row INT8 dense prefill (FAST)
+inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true); }   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
+
 // =====================================================================================================================
 // Blackwell sm_120 / sm_120a Host + Device Primitives
 // =====================================================================================================================
