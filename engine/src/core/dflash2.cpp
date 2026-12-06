@@ -7,6 +7,7 @@
 #include "strata/core/on_device.hpp"
 #include "strata/core/weights.hpp"
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/tree_verify_kernels.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/native_qsa.hpp"
@@ -47,6 +48,8 @@ Dflash2Drafter::~Dflash2Drafter() {
     const OnDevice on_device(device_);
     if (cs_) cudaStreamSynchronize(cs_);
     for (cudaGraphExec_t& e : exec_)
+        if (e) cudaGraphExecDestroy(e);
+    for (cudaGraphExec_t& e : exec_tree_)
         if (e) cudaGraphExecDestroy(e);
     auto fr = [](void* p) { if (p) cudaFree(p); };
     if (h_logq_) cudaFreeHost(h_logq_);
@@ -414,7 +417,7 @@ bool Dflash2Drafter::alloc(std::string& err) {
     if (!mapped(32 * 4, (void**) &hd, &dd)) { err = "dflash2: mapped staging"; return false; }
     h_meta_ = (int32_t*) hd;
     m_meta_ = (int32_t*) dd;
-    if (!mapped(64 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
+    if (!mapped(128 * 4, &hd, &dd)) { err = "dflash2: mapped output"; return false; }
     h_out_ = (int32_t*) hd;
     out_tok_ = (int32_t*) dd;            // the select kernel writes the 7 picks here (host-visible) ...
     out_prob_ = (float*) dd + 16;        // ... and their probabilities at +16 ints
@@ -718,9 +721,42 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
         else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, xqp_, xdp_);
         stamp("gemm:candidate_selector.hidden_projection");
-        df2_select(hsel_, topval_, toptok_, reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
-                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off), rank_, ndraft_, d_meta_ + 16, out_tok_,
-                   out_prob_, cs, find("candidate_selector.predecessor_codebook").dtype == "q4_0", reinterpret_cast<float*>(topscratch_));
+        const auto& pred_t = find("candidate_selector.predecessor_codebook");
+        const auto& succ_t = find("candidate_selector.successor_codebook");
+        const bool cb_q4 = pred_t.dtype == "q4_0";
+        // Overlap tree tail-sink + df2_select_tree on cs2_ concurrently with linear df2_select on cs
+        // (fn_ is dead after line 699 and disjoint from topscratch_; out_tok_[32..79] is disjoint from out_tok_[0..31]).
+        const bool tree_fork = tree_mode_ && cs2_ != nullptr && ev_hs_[0] != nullptr && ev_hs_[1] != nullptr && prof_ == nullptr;
+        if (tree_fork) {
+            cudaEventRecord(ev_hs_[0], cs);
+            cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
+        }
+        df2_select(hsel_, topval_, toptok_,
+                   reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                   reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                   rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
+                   reinterpret_cast<float*>(topscratch_));
+        if (tree_mode_) {
+            cudaStream_t tcs = tree_fork ? cs2_ : cs;
+            float* d_lzt = nullptr;
+            if (tree_sink_) {
+                d_lzt = reinterpret_cast<float*>(out_tok_ + 72);
+                df2_logits_tail_sink(logits_, (int) n_dvocab_, topval_, ndraft_, d_lzt, tcs,
+                                     tree_fork ? fn_ : reinterpret_cast<float*>(topscratch_));
+            }
+            df2_select_tree(hsel_, topval_, toptok_,
+                            reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
+                            reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
+                            rank_, ndraft_, d_meta_ + 16,
+                            out_tok_ + 32, out_tok_ + 40, out_tok_ + 48,
+                            reinterpret_cast<uint32_t*>(out_tok_ + 56),
+                            reinterpret_cast<float*>(out_tok_ + 64),
+                            nullptr, nullptr, tcs, cb_q4, d_lzt);
+            if (tree_fork) {
+                cudaEventRecord(ev_hs_[1], cs2_);
+                cudaStreamWaitEvent(cs, ev_hs_[1], 0);
+            }
+        }
     } catch (const std::exception& e) {
         err = e.what();
         return false;
@@ -729,7 +765,8 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
 }
 
 bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
-    if (exec_[n]) return true;
+    cudaGraphExec_t& slot = tree_mode_ ? exec_tree_[n] : exec_[n];
+    if (slot) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "dflash2: begin capture"; return false; }
     struct Df2PdlScope {
         bool prev;
@@ -768,14 +805,14 @@ bool Dflash2Drafter::capture(int n, const float* taps, std::string& err) {
     cudaGraph_t graph = nullptr;
     cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
     if (!ok) { if (graph) cudaGraphDestroy(graph); return false; }
-    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&exec_[n], graph, 0);
+    if (ce == cudaSuccess) ce = cudaGraphInstantiate(&slot, graph, 0);
     if (graph) cudaGraphDestroy(graph);
     if (ce != cudaSuccess) {
         err = std::string("dflash2: capture: ") + cudaGetErrorString(ce);
         return false;
     }
     // Upload is optional; the first launch uploads a graph if the warm-up could not.
-    if (cudaGraphUpload(exec_[n], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
+    if (cudaGraphUpload(slot, cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess)
         (void) cudaGetLastError();
     return true;
 }
@@ -870,8 +907,39 @@ void Dflash2Drafter::set_max_drafts(int n) {
     cudaDeviceSynchronize();
     for (auto& e : exec_)
         if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    for (auto& e : exec_tree_)
+        if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     graph_taps_ = nullptr;
     ndraft_ = n;
+}
+
+void Dflash2Drafter::set_tree_mode(bool on, bool tail_sink) {
+    if (on == tree_mode_ && tail_sink == tree_sink_) return;
+    if (tail_sink != tree_sink_) {
+        const OnDevice on_device(device_);
+        cudaDeviceSynchronize();
+        for (auto& e : exec_tree_)
+            if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+    }
+    tree_mode_ = on;
+    tree_sink_ = tail_sink;
+}
+
+void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const {
+    plan = {};
+    if (!tree_mode_ || h_out_ == nullptr) return;
+    const int n_nodes = std::min(ndraft_ + 1, strata::spec::TreePlan::kMaxT);
+    plan.T = n_nodes;
+    const volatile int32_t* pi = h_out_;
+    const volatile uint32_t* pu = reinterpret_cast<const volatile uint32_t*>(h_out_);
+    const volatile float* pf = reinterpret_cast<const volatile float*>(h_out_);
+    for (int u = 0; u < n_nodes; ++u) {
+        plan.tok[u] = pi[32 + u];
+        plan.parent[u] = pi[40 + u];
+        plan.depth[u] = pi[48 + u];
+        plan.anc_mask[u] = pu[56 + u];
+        plan.reach[u] = pf[64 + u];
+    }
 }
 
 bool Dflash2Drafter::prepare(const float* taps, std::string& err) {
@@ -1346,7 +1414,8 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         return false;
     }
     const int g_idx = wide ? 0 : n_new;
-    if (!prof_ && !exec_[g_idx]) {
+    cudaGraphExec_t& ex = tree_mode_ ? exec_tree_[g_idx] : exec_[g_idx];
+    if (!prof_ && !ex) {
         // the staging must hold valid positions while the capture runs the (empty) kernels' parameter checks
         for (int i = 0; i < 8; ++i) { h_meta_[i] = (int32_t) (pos0 + i); h_meta_[8 + i] = (int32_t) (pos0 + n_new + i); }
         if (!capture(g_idx, taps, err)) return false;
@@ -1373,7 +1442,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         if ((!wide && !record_context(taps, n_new, cs_, err)) || !record_block(cs_, err)) return false;
         prof_collect();
     } else
-    if (cudaGraphLaunch(exec_[g_idx], cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+    if (cudaGraphLaunch(ex, cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);
     launch_t0_ = t0;

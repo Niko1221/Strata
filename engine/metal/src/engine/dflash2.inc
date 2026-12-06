@@ -1172,6 +1172,9 @@ bool Dflash2Drafter::debug_rows(std::vector<float>& rows, std::string& err) {
     return false;
 }
 
+void Dflash2Drafter::set_tree_mode(bool, bool) {}
+void Dflash2Drafter::last_tree(strata::spec::TreePlan& plan) const { plan = {}; }
+
 }  // namespace strata::core
 
 namespace strata::metal_engine {
