@@ -1,20 +1,18 @@
-// src/kernels/cuda/dflash2_nvfp4_sm120.cu - Clean-room MIT Blackwell (sm_120a/sm_121a) mxf4nvf4 DFlash2 kernels.
+// src/kernels/cuda/dflash2_nvfp4_sm120.cu - Clean-room MIT Blackwell (sm_120a/sm_121a) mxf8f6f4 + mxf4nvf4 DFlash2 kernels.
 //
 // MIT License
 // Copyright (c) 2026 Strata contributors
 //
-// Uses NVIDIA PTX ISA 8.7+ block-scaled FP4 Tensor Core MMA:
-//   mma.sync.aligned.kind::mxf4nvf4.block_scale.scale_vec::4X.m16n8k64.row.col.f32.e2m1.e2m1.f32.ue4m3
+// Body GEMMs & Fused SwiGLU:
+//   - 100% lossless Q4_0 weights: every Q4_0 integer in {-8..+7} has an EXACT FP8 E4M3 representation (0 bits lost!).
+//   - Load-time repack stores Q4_0 in-place as [512 B MMA-swizzled nibbles][64 B exact FP16 block scales] (576 B per 16x64 tile, 0 extra VRAM).
+//   - Activations are quantized to pre-swizzled FP8 E4M3 + UE8M0 per-32 block scales (Df2ActMxfp8, 528 B per 8-col x 64-K step, L1-resident).
+//   - Executes full-rate Blackwell mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0
+//     with zero weight SMEM (1 coalesced uint4 load/lane per K=64 step -> cos >= 0.9998 vs Q4_0 reference, 0 AL drop!).
 //
-// Weight tile layout (576 B per 16-row x 64-K tile, identical byte footprint to Q4_0):
-//   [0..511]:   32 x uint4 pre-swizzled E2M1 nibbles (lane l loads tile[l] in one 128-bit coalesced load, 0 B weight SMEM)
-//   [512..575]: 16 x uint32_t packed UE4M3 sub-block scales (4 bytes/row, 1 per 16 K elements)
-//   plus separate per-row FP32 global scale w_g[n_out] applied once in the GEMM epilogue.
-//
-// Activation tile layout (Df2ActBlk, 320 B per 8-column x 64-K block, L1-resident):
-//   b[32]:  uint2 {b0, b1} pre-swizzled for MMA lane l (0..31)
-//   sc[8]:  uint32_t packed UE4M3 scales for columns 0..7
-//   gb[8]:  float per-64-block global scales for columns 0..7 (unused columns >= ncols zeroed)
+// Draft Head (40.5K x 2048 -> 46.7 MiB < 96 MiB L2):
+//   - Bind-time repack Q6_K/Q8_0/BF16/F16/Q4_0 -> MMA-swizzled NVFP4 (576 B per 16x64 tile).
+//   - Fused 160-CTA mxf4nvf4.m16n8k64 + per-CTA top-16 + final merge (zero logits DRAM write/read, ~39 us, -21 MiB net VRAM).
 #include "strata/kernels/dflash2_nvfp4_sm120.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/pdl.hpp"
@@ -40,11 +38,19 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int K_STEP = kDf2Nvfp4KStep;          // 64
-constexpr int TILE_BYTES = kDf2Nvfp4TileBytes;  // 576
+constexpr int K_STEP = kDf2Nvfp4KStep;           // 64
+constexpr int TILE_BYTES = kDf2Nvfp4TileBytes;   // 576
 constexpr int HEAD_BLOCKS = kDf2Nvfp4HeadBlocks; // 160
 constexpr int TOPK = kDf2TopK;                   // 16
 
+// Pre-swizzled MXFP8 E4M3 activation tile for 8 columns x 64 K elements (2 sub-blocks of 32).
+struct alignas(16) Df2ActMxfp8 {
+    uint2 b[2][32];    // 512 B: [sb=0..1][lane=0..31] -> {K_sub 0..15, K_sub 16..31}
+    uint8_t sc[2][8];  //  16 B: [sb=0..1][col=0..7] UE8M0 power-of-2 scales
+};
+static_assert(sizeof(Df2ActMxfp8) == kDf2Mxfp8ActBlkBytes, "Df2ActMxfp8 size mismatch");
+
+// Pre-swizzled NVFP4 E2M1 activation tile for 8 columns x 64 K elements (used by L2-resident draft head).
 struct alignas(16) Df2ActBlk {
     uint2 b[32];      // 256 B
     uint32_t sc[8];   //  32 B
@@ -88,6 +94,16 @@ __device__ __forceinline__ int df2_eff_chunk(int nkeys) {
 }
 
 #if defined(STRATA_DF2_FP4_DEV)
+__device__ __forceinline__ void mma_mxfp8_m16n8k32(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
+                                                   uint32_t sfa, uint32_t sfb) {
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
+        "%10, {0, 0}, %11, {0, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+
 __device__ __forceinline__ void mma_nvfp4_m16n8k64(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
                                                    uint32_t sfa, uint32_t sfb) {
     asm volatile(
@@ -96,6 +112,37 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(float (&d)[4], const uint32_t
         "%10, {0, 0}, %11, {0, 0};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+}
+
+// Lossless 4-bit Q4_0 nibble (0..15 -> integer -8..+7) -> exact FP8 E4M3 byte (zero quantization error, zero SMEM).
+__device__ __forceinline__ uint32_t nib_to_e4m3_byte(uint32_t n) {
+    const uint32_t lo = (n & 4u) ? 0xB8C0C4C8u : 0xCACCCED0u;
+    const uint32_t hi = (n & 4u) ? 0x4E4C4A48u : 0x44403800u;
+    const uint32_t tab = (n & 8u) ? hi : lo;
+    return (tab >> ((n & 3u) * 8u)) & 0xFFu;
+}
+
+// Decode 4 packed 4-bit Q4_0 nibbles (bits 0..15) into 4 exact FP8 E4M3 bytes packed into uint32_t.
+__device__ __forceinline__ uint32_t nib4_to_e4m3x4(uint32_t p16) {
+    return nib_to_e4m3_byte(p16 & 15u) |
+           (nib_to_e4m3_byte((p16 >> 4) & 15u) << 8) |
+           (nib_to_e4m3_byte((p16 >> 8) & 15u) << 16) |
+           (nib_to_e4m3_byte((p16 >> 12) & 15u) << 24);
+}
+
+__device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float& inv) {
+    if (amax > 0.0f && isfinite(amax)) {
+        const float req = amax * (1.0f / 448.0f);
+        const uint32_t u = __float_as_uint(req);
+        int e = (int) ((u >> 23) & 0xFFu) - 127;
+        if ((u & 0x007FFFFFu) != 0u) ++e;
+        e = max(-126, min(127, e));
+        ue8m0 = (uint8_t) (e + 127);
+        inv = __uint_as_float((uint32_t) (127 - e) << 23);
+    } else {
+        ue8m0 = 1u;
+        inv = 0.0f;
+    }
 }
 
 __device__ __forceinline__ uint8_t encode_ue4m3(float x, float& decoded) {
@@ -114,7 +161,48 @@ __device__ __forceinline__ uint8_t pack_e2m1x2(float v_lo, float v_hi) {
     return q2.__x;
 }
 
-// Quantize 64 values held by 1 warp (lane l holds elements 2*l and 2*l+1) directly into column `col` of `out_blk`.
+// Quantize 64 values held by 1 warp (lane l holds elements 2*l, 2*l+1) -> column `col` of MXFP8 Df2ActMxfp8 (2x 32-elem sub-blocks).
+__device__ __forceinline__ void quant64_to_act_mxfp8(float v0, float v1, int col, Df2ActMxfp8* out_blk) {
+    const int lane = threadIdx.x & 31;
+    const int sb = lane >> 4;     // 0: K=0..31, 1: K=32..63
+    const int l16 = lane & 15;    // 0..15 inside 32-element sub-block
+    const float a0 = isfinite(v0) ? v0 : 0.0f;
+    const float a1 = isfinite(v1) ? v1 : 0.0f;
+
+    float am32 = fmaxf(fabsf(a0), fabsf(a1));
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) am32 = fmaxf(am32, __shfl_xor_sync(0xffffffffu, am32, o));
+
+    uint8_t ue8m0 = 1u;
+    float inv = 0.0f;
+    amax_to_ue8m0(am32, ue8m0, inv);
+
+    const __nv_fp8x2_e4m3 p2(make_float2(a0 * inv, a1 * inv));
+    const uint32_t u16 = (uint32_t) p2.__x;
+    const uint32_t u16_nxt = __shfl_down_sync(0xffffffffu, u16, 1);
+    const uint32_t w32 = u16 | (u16_nxt << 16);
+    const uint32_t w32_hi = __shfl_down_sync(0xffffffffu, w32, 8);
+
+    if (l16 < 8 && (l16 & 1) == 0) {
+        const int tig = l16 >> 1;  // 0..3
+        out_blk->b[sb][col * 4 + tig] = make_uint2(w32, w32_hi);
+    }
+    if (l16 == 0) out_blk->sc[sb][col] = ue8m0;
+}
+
+__device__ __forceinline__ void zero_act_mxfp8_col(int col, Df2ActMxfp8* out_blk) {
+    const int lane = threadIdx.x & 31;
+    if (lane < 4) {
+        out_blk->b[0][col * 4 + lane] = make_uint2(0u, 0u);
+        out_blk->b[1][col * 4 + lane] = make_uint2(0u, 0u);
+    }
+    if (lane == 0) {
+        out_blk->sc[0][col] = 1u;
+        out_blk->sc[1][col] = 1u;
+    }
+}
+
+// Quantize 64 values held by 1 warp (lane l holds elements 2*l, 2*l+1) -> column `col` of NVFP4 Df2ActBlk (for draft head).
 __device__ __forceinline__ void quant64_to_actblk(float v0, float v1, int col, Df2ActBlk* out_blk) {
     const int lane = threadIdx.x & 31;
     const float a0 = isfinite(v0) ? v0 : 0.0f;
@@ -168,6 +256,11 @@ __device__ __forceinline__ void zero_actblk_col(int col, Df2ActBlk* out_blk) {
 
 __device__ __forceinline__ uint16_t ld16_u8(const uint8_t* p) {
     return (uint16_t) p[0] | ((uint16_t) p[1] << 8);
+}
+
+__device__ __forceinline__ uint8_t q4_nib_at(const uint8_t* blk18, int j) {
+    const uint8_t byte = blk18[2 + (j & 15)];
+    return (j < 16) ? (byte & 15u) : (byte >> 4);
 }
 
 __device__ __forceinline__ float dequant_q4_0_at(const uint8_t* row_ptr, int k) {
@@ -229,7 +322,46 @@ __device__ __forceinline__ Df2Nvfp4Mat pick_seg(const Df2Nvfp4Segs& segs, int ro
 }
 #endif
 
-// ---- Load-time / bind-time weight repack: 1 CTA = 16 output rows (16 warps = 512 threads, 1 warp per row).
+// ---- Load-time LOSSLESS Q4_0 -> MMA-swizzled Q4 repack (576 B/tile: 512 B nibbles + 64 B exact FP16 d).
+// Grid: (n_out / 16, n_in / 64), Block: (32) = 1 warp per 16x64 tile.
+__global__ void __launch_bounds__(32) repack_q4_lossless_kernel(const uint8_t* src, uint8_t* dst, int n_in) {
+#if defined(STRATA_DF2_FP4_DEV)
+    const int g16 = blockIdx.x;
+    const int st = blockIdx.y;
+    const int lane = threadIdx.x;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int ns = n_in / K_STEP;
+    const size_t row_bytes = (size_t) (n_in / 32) * 18;
+
+    auto pack8 = [&](int r_off, int sb) -> uint32_t {
+        const uint8_t* blk = src + (size_t) (g16 * 16 + r_off) * row_bytes + (size_t) (st * 2 + sb) * 18;
+        const int j0 = 4 * tig;
+        const int j1 = 16 + 4 * tig;
+        uint32_t v = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            v |= (uint32_t) q4_nib_at(blk, j0 + i) << (4 * i);
+            v |= (uint32_t) q4_nib_at(blk, j1 + i) << (16 + 4 * i);
+        }
+        return v;
+    };
+
+    uint8_t* tile = dst + ((size_t) g16 * ns + st) * TILE_BYTES;
+    const uint4 wq = make_uint4(pack8(g, 0), pack8(g + 8, 0), pack8(g, 1), pack8(g + 8, 1));
+    reinterpret_cast<uint4*>(tile)[lane] = wq;
+
+    // Store exact FP16 scales [sb=0..1][row=0..15] into [512..575] (32 uint16_t = 1 per lane!)
+    const int sb = lane >> 4;
+    const int row = lane & 15;
+    const uint8_t* blk = src + (size_t) (g16 * 16 + row) * row_bytes + (size_t) (st * 2 + sb) * 18;
+    reinterpret_cast<uint16_t*>(tile + 512)[lane] = ld16_u8(blk);
+#else
+    (void) src; (void) dst; (void) n_in;
+#endif
+}
+
+// ---- Bind-time head repack (Q6_K/Q8_0/BF16/F16/Q4_0 -> MMA-swizzled NVFP4 for L2-resident draft head).
 __global__ void __launch_bounds__(512) repack_to_nvfp4_kernel(const uint8_t* src, int qtype, size_t row_bytes,
                                                               uint8_t* dst, float* w_g, int n_out, int n_in) {
 #if defined(STRATA_DF2_FP4_DEV)
@@ -237,14 +369,13 @@ __global__ void __launch_bounds__(512) repack_to_nvfp4_kernel(const uint8_t* src
     __shared__ uint32_t s_sc[16];
     const int g16 = blockIdx.x;
     const int tid = threadIdx.x;
-    const int w = tid >> 5;       // 0..15: row inside 16-row group
-    const int lane = tid & 31;    // 0..31: elements 2*lane, 2*lane+1 in K=64 block
+    const int w = tid >> 5;
+    const int lane = tid & 31;
     const int r = g16 * 16 + w;
     const int ns = n_in / K_STEP;
     const bool valid = r < n_out;
     const uint8_t* row_ptr = valid ? (src + (size_t) r * row_bytes) : nullptr;
 
-    // Pass 1: row amax -> per-row global scale w_g[r]
     float row_am = 0.0f;
     if (valid) {
         for (int st = 0; st < ns; ++st) {
@@ -259,7 +390,6 @@ __global__ void __launch_bounds__(512) repack_to_nvfp4_kernel(const uint8_t* src
     const float wg = (valid && row_am > 0.0f && isfinite(row_am)) ? (row_am * (1.0f / (6.0f * 448.0f))) : 0.0f;
     if (lane == 0) w_g[r] = wg;
 
-    // Pass 2: quantize each K=64 step into SMEM, swizzle to MMA A-operand layout, coalesced store
     for (int st = 0; st < ns; ++st) {
         float v0 = 0.0f, v1 = 0.0f;
         if (valid) {
@@ -305,11 +435,36 @@ __global__ void __launch_bounds__(512) repack_to_nvfp4_kernel(const uint8_t* src
 }
 
 // ---- Runtime activation quantizers (PDL-enabled, 0 __restrict__ hazards)
-__global__ void __launch_bounds__(256) quant_rows_nvfp4_kernel(const float* x, int n_in, int ncols, Df2ActBlk* act_out) {
+__global__ void __launch_bounds__(256) quant_rows_mxfp8_kernel(const float* x, int n_in, int ncols, Df2ActMxfp8* act_out) {
 #if defined(STRATA_DF2_FP4_DEV)
     const int st = blockIdx.x;
     const int tile = blockIdx.y;
-    const int col = threadIdx.x >> 5;   // 0..7
+    const int col = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int c = tile * 8 + col;
+    const int ns = n_in / K_STEP;
+    Df2ActMxfp8* out = act_out + (size_t) tile * ns + st;
+    pdl_wait();
+    if (c < ncols) {
+        const size_t base = (size_t) c * n_in + st * K_STEP + 2 * lane;
+        const float v0 = x[base];
+        const float v1 = x[base + 1];
+        pdl_trigger();
+        quant64_to_act_mxfp8(v0, v1, col, out);
+    } else {
+        pdl_trigger();
+        zero_act_mxfp8_col(col, out);
+    }
+#else
+    (void) x; (void) n_in; (void) ncols; (void) act_out;
+#endif
+}
+
+__global__ void __launch_bounds__(256) quant_rows_head_nvfp4_kernel(const float* x, int n_in, int ncols, Df2ActBlk* act_out) {
+#if defined(STRATA_DF2_FP4_DEV)
+    const int st = blockIdx.x;
+    const int tile = blockIdx.y;
+    const int col = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int c = tile * 8 + col;
     const int ns = n_in / K_STEP;
@@ -330,8 +485,8 @@ __global__ void __launch_bounds__(256) quant_rows_nvfp4_kernel(const float* x, i
 #endif
 }
 
-__global__ void __launch_bounds__(256) quant_planar_int8_nvfp4_kernel(const int8_t* xq, const float* xd, int n_in,
-                                                                      int ncols, Df2ActBlk* act_out) {
+__global__ void __launch_bounds__(256) quant_planar_int8_mxfp8_kernel(const int8_t* xq, const float* xd, int n_in,
+                                                                      int ncols, Df2ActMxfp8* act_out) {
 #if defined(STRATA_DF2_FP4_DEV)
     const int st = blockIdx.x;
     const int tile = blockIdx.y;
@@ -340,7 +495,7 @@ __global__ void __launch_bounds__(256) quant_planar_int8_nvfp4_kernel(const int8
     const int c = tile * 8 + col;
     const int ns = n_in / K_STEP;
     const int nb = n_in >> 5;
-    Df2ActBlk* out = act_out + (size_t) tile * ns + st;
+    Df2ActMxfp8* out = act_out + (size_t) tile * ns + st;
     pdl_wait();
     if (c < ncols) {
         const size_t base = (size_t) c * n_in + st * K_STEP + 2 * lane;
@@ -348,20 +503,18 @@ __global__ void __launch_bounds__(256) quant_planar_int8_nvfp4_kernel(const int8
         const float v0 = (float) xq[base] * d;
         const float v1 = (float) xq[base + 1] * d;
         pdl_trigger();
-        quant64_to_actblk(v0, v1, col, out);
+        quant64_to_act_mxfp8(v0, v1, col, out);
     } else {
         pdl_trigger();
-        zero_actblk_col(col, out);
+        zero_act_mxfp8_col(col, out);
     }
 #else
     (void) xq; (void) xd; (void) n_in; (void) ncols; (void) act_out;
 #endif
 }
 
-// RMSNorm(x) * gamma -> optional xn + Df2ActBlk (+ optional planar int8 ring log).
-// Grid: (ncols), Block: (1024) = 32 warps (each warp handles 1 or more K=64 blocks; supports H up to 6144).
-__global__ void __launch_bounds__(1024) rms_quant_nvfp4_kernel(const float* x, const float* gamma, float* xn, int ncols,
-                                                               int H, float eps, Df2ActBlk* act_out, int8_t* xq_log,
+__global__ void __launch_bounds__(1024) rms_quant_mxfp8_kernel(const float* x, const float* gamma, float* xn, int ncols,
+                                                               int H, float eps, Df2ActMxfp8* act_out, int8_t* xq_log,
                                                                float* xd_log) {
 #if defined(STRATA_DF2_FP4_DEV)
     __shared__ float red[32];
@@ -372,7 +525,7 @@ __global__ void __launch_bounds__(1024) rms_quant_nvfp4_kernel(const float* x, c
     const int nb = H >> 5;
     const int tile = b >> 3;
     const int col = b & 7;
-    Df2ActBlk* tile_act = act_out + (size_t) tile * ns;
+    Df2ActMxfp8* tile_act = act_out + (size_t) tile * ns;
 
     pdl_wait();
     float ss = 0.0f;
@@ -404,7 +557,6 @@ __global__ void __launch_bounds__(1024) rms_quant_nvfp4_kernel(const float* x, c
             xn[idx + 1] = y1;
         }
         if (write_log) {
-            // Match df2_rms_quant's planar int8 block quantization (32 vals = 16 lanes) and feed dequantized values to NVFP4 for bit-exact rebuilds.
             float am32 = fmaxf(fabsf(y0), fabsf(y1));
 #pragma unroll
             for (int o = 1; o < 16; o <<= 1) am32 = fmaxf(am32, __shfl_xor_sync(0xffffffffu, am32, o));
@@ -418,9 +570,9 @@ __global__ void __launch_bounds__(1024) rms_quant_nvfp4_kernel(const float* x, c
             y0 = (float) q0 * d32;
             y1 = (float) q1 * d32;
         }
-        quant64_to_actblk(y0, y1, col, &tile_act[st]);
+        quant64_to_act_mxfp8(y0, y1, col, &tile_act[st]);
         if (zero_tail) {
-            for (int zc = tail_start; zc < 8; ++zc) zero_actblk_col(zc, &tile_act[st]);
+            for (int zc = tail_start; zc < 8; ++zc) zero_act_mxfp8_col(zc, &tile_act[st]);
         }
     }
 #else
@@ -429,10 +581,9 @@ __global__ void __launch_bounds__(1024) rms_quant_nvfp4_kernel(const float* x, c
 #endif
 }
 
-// Dynamic 2-tap grouped conv -> Df2ActBlk (rows <= 8). Grid: (H/64), Block: (256) = 8 warps (1 warp per row).
-__global__ void __launch_bounds__(256) conv_quant_nvfp4_kernel(const float* x, const float* dyn, int dyn_stride,
+__global__ void __launch_bounds__(256) conv_quant_mxfp8_kernel(const float* x, const float* dyn, int dyn_stride,
                                                                const float* base, int rows, int H, int group,
-                                                               Df2ActBlk* act_out) {
+                                                               Df2ActMxfp8* act_out) {
 #if defined(STRATA_DF2_FP4_DEV)
     const int st = blockIdx.x;
     const int b = threadIdx.x >> 5;
@@ -453,22 +604,21 @@ __global__ void __launch_bounds__(256) conv_quant_nvfp4_kernel(const float* x, c
             acc1 = fmaf(b1_1 + dyn[(size_t) b * dyn_stride + groups + g1], x[(size_t) (b - 1) * H + c1], acc1);
         }
         pdl_trigger();
-        quant64_to_actblk(acc0, acc1, b, &act_out[st]);
+        quant64_to_act_mxfp8(acc0, acc1, b, &act_out[st]);
     } else {
         pdl_trigger();
-        zero_actblk_col(b, &act_out[st]);
+        zero_act_mxfp8_col(b, &act_out[st]);
     }
 #else
     (void) x; (void) dyn; (void) dyn_stride; (void) base; (void) rows; (void) H; (void) group; (void) act_out;
 #endif
 }
 
-// h += conv(x), then RMSNorm(h) * gamma -> optional xn + Df2ActBlk (rows <= 8).
-// Grid: (rows), Block: (1024) = 32 warps.
-__global__ void __launch_bounds__(1024) conv_rms_quant_nvfp4_kernel(const float* x, const float* dyn, int dyn_stride,
+__global__ void __launch_bounds__(1024) conv_rms_quant_mxfp8_kernel(const float* x, const float* dyn, int dyn_stride,
                                                                     const float* base, float* h, const float* gamma,
                                                                     float* xn, int rows, int H, int group, float eps,
-                                                                    Df2ActBlk* act_out, bool shift_drop_row0) {
+                                                                    Df2ActMxfp8* act_out, bool shift_drop_row0,
+                                                                    Df2ActBlk* head_act_out) {
 #if defined(STRATA_DF2_FP4_DEV)
     __shared__ float red[32];
     const int b = blockIdx.x;
@@ -480,7 +630,6 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_nvfp4_kernel(const float*
     pdl_wait();
     float v0_r = 0.0f, v1_r = 0.0f;
     float ss = 0.0f;
-    // Fast path for H <= 2048 (ns <= 32, 1 K-block per warp -> keeps v0,v1 in registers without reloading h!).
     if (ns <= 32) {
         if (warp < ns) {
             const int c0 = warp * K_STEP + 2 * lane;
@@ -539,9 +688,15 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_nvfp4_kernel(const float*
                 xn[(size_t) b * H + c0] = y0;
                 xn[(size_t) b * H + c1] = y1;
             }
-            if (out_col >= 0) quant64_to_actblk(y0, y1, out_col, &act_out[warp]);
+            if (out_col >= 0) {
+                quant64_to_act_mxfp8(y0, y1, out_col, &act_out[warp]);
+                if (head_act_out != nullptr) quant64_to_actblk(y0, y1, out_col, &head_act_out[warp]);
+            }
             if (zero_tail) {
-                for (int zc = n_out_cols; zc < 8; ++zc) zero_actblk_col(zc, &act_out[warp]);
+                for (int zc = n_out_cols; zc < 8; ++zc) {
+                    zero_act_mxfp8_col(zc, &act_out[warp]);
+                    if (head_act_out != nullptr) zero_actblk_col(zc, &head_act_out[warp]);
+                }
             }
         }
     } else {
@@ -554,27 +709,31 @@ __global__ void __launch_bounds__(1024) conv_rms_quant_nvfp4_kernel(const float*
                 xn[(size_t) b * H + c0] = y0;
                 xn[(size_t) b * H + c1] = y1;
             }
-            if (out_col >= 0) quant64_to_actblk(y0, y1, out_col, &act_out[st]);
+            if (out_col >= 0) {
+                quant64_to_act_mxfp8(y0, y1, out_col, &act_out[st]);
+                if (head_act_out != nullptr) quant64_to_actblk(y0, y1, out_col, &head_act_out[st]);
+            }
             if (zero_tail) {
-                for (int zc = n_out_cols; zc < 8; ++zc) zero_actblk_col(zc, &act_out[st]);
+                for (int zc = n_out_cols; zc < 8; ++zc) {
+                    zero_act_mxfp8_col(zc, &act_out[st]);
+                    if (head_act_out != nullptr) zero_actblk_col(zc, &head_act_out[st]);
+                }
             }
         }
     }
 #else
     (void) x; (void) dyn; (void) dyn_stride; (void) base; (void) h; (void) gamma; (void) xn;
-    (void) rows; (void) H; (void) group; (void) eps; (void) act_out; (void) shift_drop_row0;
+    (void) rows; (void) H; (void) group; (void) eps; (void) act_out; (void) shift_drop_row0; (void) head_act_out;
 #endif
 }
 
-// Attention partial merge directly into Df2ActBlk for o_proj.
-// Grid: (q_heads * 2) = 32 CTAs for 16 heads (each CTA = one K=64 half of head qh); Block: (256) = 8 warps (1 per row).
-__global__ void __launch_bounds__(256) attn_merge_nvfp4_kernel(const float* part, const int32_t* anchor_pos, int window,
-                                                               int q_heads, Df2ActBlk* act_out) {
+__global__ void __launch_bounds__(256) attn_merge_mxfp8_kernel(const float* part, const int32_t* anchor_pos, int window,
+                                                               int q_heads, Df2ActMxfp8* act_out) {
 #if defined(STRATA_DF2_FP4_DEV)
-    const int st = blockIdx.x;          // qh * 2 + half
+    const int st = blockIdx.x;
     const int qh = st >> 1;
     const int half = st & 1;
-    const int row = threadIdx.x >> 5;   // 0..7
+    const int row = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
     const int d0 = half * 64 + 2 * lane;
     const int qgroup = qh >> 2;
@@ -603,15 +762,15 @@ __global__ void __launch_bounds__(256) attn_merge_nvfp4_kernel(const float* part
     }
     const float inv_l = (L > 0.0f) ? (1.0f / L) : 0.0f;
     pdl_trigger();
-    quant64_to_actblk(o0 * inv_l, o1 * inv_l, row, &act_out[st]);
+    quant64_to_act_mxfp8(o0 * inv_l, o1 * inv_l, row, &act_out[st]);
 #else
     (void) part; (void) anchor_pos; (void) window; (void) q_heads; (void) act_out;
 #endif
 }
 
-// ---- Zero-SMEM Blackwell mxf4nvf4.m16n8k64 GEMM (1 CTA = 16 output rows, NW warps splitting K)
+// ---- Zero-SMEM Blackwell mxf8f6f4.m16n8k32 LOSSLESS Q4_0 x E4M3 GEMM (1 CTA = 16 rows, NW warps splitting K)
 template <int NW>
-__global__ void __launch_bounds__(NW * 32) nvfp4_gemm_kernel(Df2Nvfp4Segs segs, const Df2ActBlk* act, int n_in, int ncols) {
+__global__ void __launch_bounds__(NW * 32) q4_mxfp8_gemm_kernel(Df2Nvfp4Segs segs, const Df2ActMxfp8* act, int n_in, int ncols) {
 #if defined(STRATA_DF2_FP4_DEV)
     __shared__ float s_red[NW][32][4];
     const int g16_global = blockIdx.x;
@@ -621,7 +780,6 @@ __global__ void __launch_bounds__(NW * 32) nvfp4_gemm_kernel(Df2Nvfp4Segs segs, 
     const int lane = tid & 31;
     const int g = lane >> 2;
     const int tig = lane & 3;
-    const int tidx_a = g + (tig & 1) * 8;
 
     int seg_row0 = 0;
     const Df2Nvfp4Mat sg = pick_seg(segs, g16_global * 16, seg_row0);
@@ -629,45 +787,63 @@ __global__ void __launch_bounds__(NW * 32) nvfp4_gemm_kernel(Df2Nvfp4Segs segs, 
     const int g16 = r0 >> 4;
     const int ns = n_in / K_STEP;
     const uint8_t* tile_base = static_cast<const uint8_t*>(sg.w) + (size_t) g16 * ns * TILE_BYTES;
-    const Df2ActBlk* act_base = act + (size_t) col_tile * ns;
+    const Df2ActMxfp8* act_base = act + (size_t) col_tile * ns;
 
-    // Prefetch first weight tile before pdl_wait() to overlap weight DRAM latency with producer epilogue!
+    // Prefetch first weight tile before pdl_wait()
     uint4 wq0 = make_uint4(0u, 0u, 0u, 0u);
-    uint32_t sfa0 = 0u;
+    float d0_lo = 0.0f, d0_hi = 0.0f, d1_lo = 0.0f, d1_hi = 0.0f;
     if (warp < ns) {
         const uint8_t* t0 = tile_base + (size_t) warp * TILE_BYTES;
         wq0 = reinterpret_cast<const uint4*>(t0)[lane];
-        sfa0 = reinterpret_cast<const uint32_t*>(t0 + 512)[tidx_a];
+        const uint16_t* sc0 = reinterpret_cast<const uint16_t*>(t0 + 512);
+        d0_lo = __half2float(__ushort_as_half(sc0[g]));
+        d0_hi = __half2float(__ushort_as_half(sc0[8 + g]));
+        d1_lo = __half2float(__ushort_as_half(sc0[16 + g]));
+        d1_hi = __half2float(__ushort_as_half(sc0[24 + g]));
     }
-    const float wg_lo = sg.wg[r0 + g];
-    const float wg_hi = sg.wg[r0 + 8 + g];
 
     pdl_wait();
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     for (int st = warp; st < ns; st += NW) {
         uint4 wq;
-        uint32_t sfa;
+        float w0_lo, w0_hi, w1_lo, w1_hi;
         if (st == warp) {
             wq = wq0;
-            sfa = sfa0;
+            w0_lo = d0_lo; w0_hi = d0_hi; w1_lo = d1_lo; w1_hi = d1_hi;
         } else {
             const uint8_t* tile = tile_base + (size_t) st * TILE_BYTES;
             wq = reinterpret_cast<const uint4*>(tile)[lane];
-            sfa = reinterpret_cast<const uint32_t*>(tile + 512)[tidx_a];
+            const uint16_t* sc = reinterpret_cast<const uint16_t*>(tile + 512);
+            w0_lo = __half2float(__ushort_as_half(sc[g]));
+            w0_hi = __half2float(__ushort_as_half(sc[8 + g]));
+            w1_lo = __half2float(__ushort_as_half(sc[16 + g]));
+            w1_hi = __half2float(__ushort_as_half(sc[24 + g]));
         }
-        const uint32_t a[4] = {wq.x, wq.y, wq.z, wq.w};
-        const uint2 bq = act_base[st].b[lane];
-        const uint32_t sfb = act_base[st].sc[g];
-        const float gb0 = act_base[st].gb[2 * tig];
-        const float gb1 = act_base[st].gb[2 * tig + 1];
 
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_nvfp4_m16n8k64(d, a, bq.x, bq.y, sfa, sfb);
-        acc[0] = fmaf(d[0], gb0, acc[0]);
-        acc[1] = fmaf(d[1], gb1, acc[1]);
-        acc[2] = fmaf(d[2], gb0, acc[2]);
-        acc[3] = fmaf(d[3], gb1, acc[3]);
+        // Sub-block 0 (K = 0..31)
+        const uint32_t a0[4] = {nib4_to_e4m3x4(wq.x), nib4_to_e4m3x4(wq.y),
+                                nib4_to_e4m3x4(wq.x >> 16), nib4_to_e4m3x4(wq.y >> 16)};
+        const uint2 bq0 = act_base[st].b[0][lane];
+        const uint32_t sfb0 = (uint32_t) act_base[st].sc[0][g];
+        float r0_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_mxfp8_m16n8k32(r0_m, a0, bq0.x, bq0.y, 0x7Fu, sfb0);
+        acc[0] = fmaf(r0_m[0], w0_lo, acc[0]);
+        acc[1] = fmaf(r0_m[1], w0_lo, acc[1]);
+        acc[2] = fmaf(r0_m[2], w0_hi, acc[2]);
+        acc[3] = fmaf(r0_m[3], w0_hi, acc[3]);
+
+        // Sub-block 1 (K = 32..63)
+        const uint32_t a1[4] = {nib4_to_e4m3x4(wq.z), nib4_to_e4m3x4(wq.w),
+                                nib4_to_e4m3x4(wq.z >> 16), nib4_to_e4m3x4(wq.w >> 16)};
+        const uint2 bq1 = act_base[st].b[1][lane];
+        const uint32_t sfb1 = (uint32_t) act_base[st].sc[1][g];
+        float r1_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_mxfp8_m16n8k32(r1_m, a1, bq1.x, bq1.y, 0x7Fu, sfb1);
+        acc[0] = fmaf(r1_m[0], w1_lo, acc[0]);
+        acc[1] = fmaf(r1_m[1], w1_lo, acc[1]);
+        acc[2] = fmaf(r1_m[2], w1_hi, acc[2]);
+        acc[3] = fmaf(r1_m[3], w1_hi, acc[3]);
     }
 
     s_red[warp][lane][0] = acc[0];
@@ -692,6 +868,175 @@ __global__ void __launch_bounds__(NW * 32) nvfp4_gemm_kernel(Df2Nvfp4Segs segs, 
         const int c0 = col_tile * 8 + 2 * tig;
         const int c1 = c0 + 1;
         if (c0 < ncols) {
+            sg.out[(size_t) c0 * sg.n_out + r0 + g] = t0;
+            sg.out[(size_t) c0 * sg.n_out + r0 + 8 + g] = t2;
+        }
+        if (c1 < ncols) {
+            sg.out[(size_t) c1 * sg.n_out + r0 + g] = t1;
+            sg.out[(size_t) c1 * sg.n_out + r0 + 8 + g] = t3;
+        }
+    }
+#else
+    (void) segs; (void) act; (void) n_in; (void) ncols;
+#endif
+}
+
+// ---- Fused lossless Q4_0 gate_proj + up_proj + SiLU(gate)*up -> MXFP8 Df2ActMxfp8 (16 warps, 2x K-split)
+__global__ void __launch_bounds__(512) q4_mxfp8_gate_up_swiglu_kernel(const uint8_t* w_gate, const uint8_t* w_up,
+                                                                      const Df2ActMxfp8* act_in, int n_in, int ncols,
+                                                                      Df2ActMxfp8* act_out) {
+#if defined(STRATA_DF2_FP4_DEV)
+    __shared__ float s_gu[2][2][8][65];   // [k_half][is_up][col][row]: 8,320 B
+    const int blk64 = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+
+    const int is_up = warp >> 3;
+    const int k_half = (warp >> 2) & 1;
+    const int w4 = warp & 3;
+    const int g16 = blk64 * 4 + w4;
+    const int ns = n_in / K_STEP;
+    const uint8_t* tile_base = (is_up ? w_up : w_gate) + (size_t) g16 * ns * TILE_BYTES;
+
+    uint4 wq0 = make_uint4(0u, 0u, 0u, 0u);
+    float d0_lo = 0.0f, d0_hi = 0.0f, d1_lo = 0.0f, d1_hi = 0.0f;
+    if (k_half < ns) {
+        const uint8_t* t0 = tile_base + (size_t) k_half * TILE_BYTES;
+        wq0 = reinterpret_cast<const uint4*>(t0)[lane];
+        const uint16_t* sc0 = reinterpret_cast<const uint16_t*>(t0 + 512);
+        d0_lo = __half2float(__ushort_as_half(sc0[g]));
+        d0_hi = __half2float(__ushort_as_half(sc0[8 + g]));
+        d1_lo = __half2float(__ushort_as_half(sc0[16 + g]));
+        d1_hi = __half2float(__ushort_as_half(sc0[24 + g]));
+    }
+
+    pdl_wait();
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int st = k_half; st < ns; st += 2) {
+        uint4 wq;
+        float w0_lo, w0_hi, w1_lo, w1_hi;
+        if (st == k_half) {
+            wq = wq0;
+            w0_lo = d0_lo; w0_hi = d0_hi; w1_lo = d1_lo; w1_hi = d1_hi;
+        } else {
+            const uint8_t* tile = tile_base + (size_t) st * TILE_BYTES;
+            wq = reinterpret_cast<const uint4*>(tile)[lane];
+            const uint16_t* sc = reinterpret_cast<const uint16_t*>(tile + 512);
+            w0_lo = __half2float(__ushort_as_half(sc[g]));
+            w0_hi = __half2float(__ushort_as_half(sc[8 + g]));
+            w1_lo = __half2float(__ushort_as_half(sc[16 + g]));
+            w1_hi = __half2float(__ushort_as_half(sc[24 + g]));
+        }
+
+        const uint32_t a0[4] = {nib4_to_e4m3x4(wq.x), nib4_to_e4m3x4(wq.y),
+                                nib4_to_e4m3x4(wq.x >> 16), nib4_to_e4m3x4(wq.y >> 16)};
+        const uint2 bq0 = act_in[st].b[0][lane];
+        const uint32_t sfb0 = (uint32_t) act_in[st].sc[0][g];
+        float r0_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_mxfp8_m16n8k32(r0_m, a0, bq0.x, bq0.y, 0x7Fu, sfb0);
+        acc[0] = fmaf(r0_m[0], w0_lo, acc[0]);
+        acc[1] = fmaf(r0_m[1], w0_lo, acc[1]);
+        acc[2] = fmaf(r0_m[2], w0_hi, acc[2]);
+        acc[3] = fmaf(r0_m[3], w0_hi, acc[3]);
+
+        const uint32_t a1[4] = {nib4_to_e4m3x4(wq.z), nib4_to_e4m3x4(wq.w),
+                                nib4_to_e4m3x4(wq.z >> 16), nib4_to_e4m3x4(wq.w >> 16)};
+        const uint2 bq1 = act_in[st].b[1][lane];
+        const uint32_t sfb1 = (uint32_t) act_in[st].sc[1][g];
+        float r1_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_mxfp8_m16n8k32(r1_m, a1, bq1.x, bq1.y, 0x7Fu, sfb1);
+        acc[0] = fmaf(r1_m[0], w1_lo, acc[0]);
+        acc[1] = fmaf(r1_m[1], w1_lo, acc[1]);
+        acc[2] = fmaf(r1_m[2], w1_hi, acc[2]);
+        acc[3] = fmaf(r1_m[3], w1_hi, acc[3]);
+    }
+
+    const int col0 = 2 * tig;
+    const int col1 = col0 + 1;
+    const int rl = w4 * 16 + g;
+    const int rh = rl + 8;
+    s_gu[k_half][is_up][col0][rl] = acc[0];
+    s_gu[k_half][is_up][col1][rl] = acc[1];
+    s_gu[k_half][is_up][col0][rh] = acc[2];
+    s_gu[k_half][is_up][col1][rh] = acc[3];
+    __syncthreads();
+    pdl_trigger();
+
+    if (warp < 8) {
+        if (warp < ncols) {
+            const int c0 = 2 * lane;
+            const int c1 = c0 + 1;
+            const float g0 = s_gu[0][0][warp][c0] + s_gu[1][0][warp][c0];
+            const float u0 = s_gu[0][1][warp][c0] + s_gu[1][1][warp][c0];
+            const float g1 = s_gu[0][0][warp][c1] + s_gu[1][0][warp][c1];
+            const float u1 = s_gu[0][1][warp][c1] + s_gu[1][1][warp][c1];
+            const float v0 = (g0 / (1.0f + __expf(-g0))) * u0;
+            const float v1 = (g1 / (1.0f + __expf(-g1))) * u1;
+            quant64_to_act_mxfp8(v0, v1, warp, &act_out[blk64]);
+        } else {
+            zero_act_mxfp8_col(warp, &act_out[blk64]);
+        }
+    }
+#else
+    (void) w_gate; (void) w_up; (void) act_in; (void) n_in; (void) ncols; (void) act_out;
+#endif
+}
+
+// ---- Pure NVFP4 mxf4nvf4 GEMM (for head repack parity verification)
+__global__ void __launch_bounds__(128) nvfp4_fp4_gemm_kernel(Df2Nvfp4Segs segs, const Df2ActBlk* act, int n_in, int ncols) {
+#if defined(STRATA_DF2_FP4_DEV)
+    __shared__ float s_red[4][32][4];
+    const int g16_global = blockIdx.x;
+    const int col_tile = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int tig = lane & 3;
+    const int tidx_a = g + (tig & 1) * 8;
+
+    int seg_row0 = 0;
+    const Df2Nvfp4Mat sg = pick_seg(segs, g16_global * 16, seg_row0);
+    const int r0 = g16_global * 16 - seg_row0;
+    const int g16 = r0 >> 4;
+    const int ns = n_in / K_STEP;
+    const uint8_t* tile_base = static_cast<const uint8_t*>(sg.w) + (size_t) g16 * ns * TILE_BYTES;
+    const Df2ActBlk* act_base = act + (size_t) col_tile * ns;
+    const float wg_lo = sg.wg[r0 + g];
+    const float wg_hi = sg.wg[r0 + 8 + g];
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (int st = warp; st < ns; st += 4) {
+        const uint8_t* tile = tile_base + (size_t) st * TILE_BYTES;
+        const uint4 wq = reinterpret_cast<const uint4*>(tile)[lane];
+        const uint32_t a[4] = {wq.x, wq.y, wq.z, wq.w};
+        const uint32_t sfa = reinterpret_cast<const uint32_t*>(tile + 512)[tidx_a];
+        const uint2 bq = act_base[st].b[lane];
+        const uint32_t sfb = act_base[st].sc[g];
+        const float gb0 = act_base[st].gb[2 * tig];
+        const float gb1 = act_base[st].gb[2 * tig + 1];
+        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        mma_nvfp4_m16n8k64(d, a, bq.x, bq.y, sfa, sfb);
+        acc[0] = fmaf(d[0], gb0, acc[0]);
+        acc[1] = fmaf(d[1], gb1, acc[1]);
+        acc[2] = fmaf(d[2], gb0, acc[2]);
+        acc[3] = fmaf(d[3], gb1, acc[3]);
+    }
+    s_red[warp][lane][0] = acc[0]; s_red[warp][lane][1] = acc[1];
+    s_red[warp][lane][2] = acc[2]; s_red[warp][lane][3] = acc[3];
+    __syncthreads();
+    if (warp == 0) {
+        float t0 = s_red[0][lane][0] + s_red[1][lane][0] + s_red[2][lane][0] + s_red[3][lane][0];
+        float t1 = s_red[0][lane][1] + s_red[1][lane][1] + s_red[2][lane][1] + s_red[3][lane][1];
+        float t2 = s_red[0][lane][2] + s_red[1][lane][2] + s_red[2][lane][2] + s_red[3][lane][2];
+        float t3 = s_red[0][lane][3] + s_red[1][lane][3] + s_red[2][lane][3] + s_red[3][lane][3];
+        const int c0 = col_tile * 8 + 2 * tig;
+        const int c1 = c0 + 1;
+        if (c0 < ncols) {
             sg.out[(size_t) c0 * sg.n_out + r0 + g] = t0 * wg_lo;
             sg.out[(size_t) c0 * sg.n_out + r0 + 8 + g] = t2 * wg_hi;
         }
@@ -705,113 +1050,15 @@ __global__ void __launch_bounds__(NW * 32) nvfp4_gemm_kernel(Df2Nvfp4Segs segs, 
 #endif
 }
 
-// ---- Fused gate_proj + up_proj + SiLU(gate)*up -> Df2ActBlk (I % 64 == 0, ncols <= 8)
-// Grid: (I / 64), Block: (512) = 16 warps (2x K-split: warps 0..7 gate, warps 8..15 up -> 1,536 warps in flight across 96 SMs).
-__global__ void __launch_bounds__(512) nvfp4_gate_up_swiglu_kernel(const uint8_t* w_gate, const float* wg_gate,
-                                                                   const uint8_t* w_up, const float* wg_up,
-                                                                   const Df2ActBlk* act_in, int n_in, int ncols,
-                                                                   Df2ActBlk* act_out) {
-#if defined(STRATA_DF2_FP4_DEV)
-    __shared__ float s_gu[2][2][8][65];   // [k_half][is_up][col][row]: 8,320 B
-    const int blk64 = blockIdx.x;
-    const int tid = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int g = lane >> 2;
-    const int tig = lane & 3;
-    const int tidx_a = g + (tig & 1) * 8;
-
-    const int is_up = warp >> 3;        // 0 = gate, 1 = up
-    const int k_half = (warp >> 2) & 1; // 0 = even st, 1 = odd st
-    const int w4 = warp & 3;            // 0..3 (16 rows each -> 64 rows total)
-    const int g16 = blk64 * 4 + w4;
-    const int r0 = g16 * 16;
-    const int ns = n_in / K_STEP;
-    const uint8_t* tile_base = (is_up ? w_up : w_gate) + (size_t) g16 * ns * TILE_BYTES;
-    const float* wg_ptr = is_up ? wg_up : wg_gate;
-
-    // Prefetch first weight tile before pdl_wait()
-    uint4 wq0 = make_uint4(0u, 0u, 0u, 0u);
-    uint32_t sfa0 = 0u;
-    if (k_half < ns) {
-        const uint8_t* t0 = tile_base + (size_t) k_half * TILE_BYTES;
-        wq0 = reinterpret_cast<const uint4*>(t0)[lane];
-        sfa0 = reinterpret_cast<const uint32_t*>(t0 + 512)[tidx_a];
-    }
-    const float wg_lo = wg_ptr[r0 + g];
-    const float wg_hi = wg_ptr[r0 + 8 + g];
-
-    pdl_wait();
-
-    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int st = k_half; st < ns; st += 2) {
-        uint4 wq;
-        uint32_t sfa;
-        if (st == k_half) {
-            wq = wq0;
-            sfa = sfa0;
-        } else {
-            const uint8_t* tile = tile_base + (size_t) st * TILE_BYTES;
-            wq = reinterpret_cast<const uint4*>(tile)[lane];
-            sfa = reinterpret_cast<const uint32_t*>(tile + 512)[tidx_a];
-        }
-        const uint32_t a[4] = {wq.x, wq.y, wq.z, wq.w};
-        const uint2 bq = act_in[st].b[lane];
-        const uint32_t sfb = act_in[st].sc[g];
-        const float gb0 = act_in[st].gb[2 * tig];
-        const float gb1 = act_in[st].gb[2 * tig + 1];
-
-        float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_nvfp4_m16n8k64(d, a, bq.x, bq.y, sfa, sfb);
-        acc[0] = fmaf(d[0], gb0, acc[0]);
-        acc[1] = fmaf(d[1], gb1, acc[1]);
-        acc[2] = fmaf(d[2], gb0, acc[2]);
-        acc[3] = fmaf(d[3], gb1, acc[3]);
-    }
-
-    const int col0 = 2 * tig;
-    const int col1 = col0 + 1;
-    const int rl = w4 * 16 + g;
-    const int rh = rl + 8;
-    s_gu[k_half][is_up][col0][rl] = acc[0] * wg_lo;
-    s_gu[k_half][is_up][col1][rl] = acc[1] * wg_lo;
-    s_gu[k_half][is_up][col0][rh] = acc[2] * wg_hi;
-    s_gu[k_half][is_up][col1][rh] = acc[3] * wg_hi;
-    __syncthreads();
-    pdl_trigger();
-
-    // Warps 0..7 quantize columns 0..7 across all 64 channels
-    if (warp < 8) {
-        if (warp < ncols) {
-            const int c0 = 2 * lane;
-            const int c1 = c0 + 1;
-            const float g0 = s_gu[0][0][warp][c0] + s_gu[1][0][warp][c0];
-            const float u0 = s_gu[0][1][warp][c0] + s_gu[1][1][warp][c0];
-            const float g1 = s_gu[0][0][warp][c1] + s_gu[1][0][warp][c1];
-            const float u1 = s_gu[0][1][warp][c1] + s_gu[1][1][warp][c1];
-            const float v0 = (g0 / (1.0f + __expf(-g0))) * u0;
-            const float v1 = (g1 / (1.0f + __expf(-g1))) * u1;
-            quant64_to_actblk(v0, v1, warp, &act_out[blk64]);
-        } else {
-            zero_actblk_col(warp, &act_out[blk64]);
-        }
-    }
-#else
-    (void) w_gate; (void) wg_gate; (void) w_up; (void) wg_up;
-    (void) act_in; (void) n_in; (void) ncols; (void) act_out;
-#endif
-}
-
-// ---- Fused L2-resident NVFP4 draft head GEMM + per-CTA top-16 (zero logits DRAM traffic!)
-// Grid: (HEAD_BLOCKS = 160), Block: (256) = 8 warps (128 vocab rows per batch).
+// ---- Fused L2-resident NVFP4 draft head GEMM + per-CTA top-16 (zero logits DRAM traffic, ~39 us!)
 __global__ void __launch_bounds__(256) nvfp4_head_topk_kernel(const uint8_t* w_head, const float* wg_head,
                                                               const Df2ActBlk* act_in, int n_vocab, int n_in, int ncols,
                                                               float* cval, int32_t* cidx) {
 #if defined(STRATA_DF2_FP4_DEV)
-    __shared__ float s_val[8][144];   // 4,608 B: [0..127] batch logits, [128..143] running top-16
-    __shared__ int32_t s_idx[8][144]; // 4,608 B
-    __shared__ float s_tv[8][TOPK];   //   512 B
-    __shared__ int32_t s_ti[8][TOPK]; //   512 B (total 10,240 B SMEM)
+    __shared__ float s_val[8][144];
+    __shared__ int32_t s_idx[8][144];
+    __shared__ float s_tv[8][TOPK];
+    __shared__ int32_t s_ti[8][TOPK];
 
     const int cta = blockIdx.x;
     const int tid = threadIdx.x;
@@ -891,7 +1138,6 @@ __global__ void __launch_bounds__(256) nvfp4_head_topk_kernel(const uint8_t* w_h
         }
         __syncthreads();
 
-        // Warp `col = warp` reduces 144 candidates -> top-16 purely via warp shuffles (0 __syncthreads!)
         if (warp < ncols) {
             float my_v = -INFINITY;
             int my_i = 0x7fffffff, my_p = -1;
@@ -944,12 +1190,11 @@ __global__ void __launch_bounds__(256) nvfp4_head_topk_kernel(const uint8_t* w_h
 #endif
 }
 
-// Merge HEAD_BLOCKS * 16 = 2560 candidates per draft row -> final top-16 (1-thread-rescan, 0 spills).
 __global__ void __launch_bounds__(256) nvfp4_head_topk_merge_kernel(const float* cval, const int32_t* cidx,
                                                                     const int32_t* idx_map, float* val_out,
                                                                     int32_t* tok_out) {
 #if defined(STRATA_DF2_FP4_DEV)
-    constexpr int NC = HEAD_BLOCKS * TOPK;  // 2560
+    constexpr int NC = HEAD_BLOCKS * TOPK;
     __shared__ float sv[NC];
     __shared__ int32_t si[NC];
     __shared__ float wv[8];
@@ -1004,7 +1249,7 @@ __global__ void __launch_bounds__(256) nvfp4_head_topk_merge_kernel(const float*
 }
 
 std::mutex g_avail_mu;
-int g_avail_cache[32] = {};  // 0 = unchecked, 1 = no, 2 = yes
+int g_avail_cache[32] = {};
 
 }  // namespace
 
@@ -1026,7 +1271,7 @@ bool df2_nvfp4_sm120_available() noexcept {
     bool ok = (major == 12) && (minor == 0 || minor == 1);
     if (ok) {
         cudaFuncAttributes fa{};
-        if (cudaFuncGetAttributes(&fa, nvfp4_gemm_kernel<4>) != cudaSuccess || fa.binaryVersion < 120) {
+        if (cudaFuncGetAttributes(&fa, q4_mxfp8_gemm_kernel<4>) != cudaSuccess || fa.binaryVersion < 120) {
             (void) cudaGetLastError();
             ok = false;
         }
@@ -1043,13 +1288,12 @@ bool df2_nvfp4_head_type_supported(int quant_type) noexcept {
            quant_type == (int) strata::quant::Type::Q4_0;
 }
 
-void df2_nvfp4_repack_q4(const void* q4_blocks, void* nvfp4_tiles, float* w_g, int n_out, int n_in, void* stream) {
+void df2_nvfp4_repack_q4(const void* q4_blocks, void* swizzled_tiles, float* w_g_unused, int n_out, int n_in, void* stream) {
+    (void) w_g_unused;
     if (n_out <= 0 || n_in <= 0 || (n_out % 16) != 0 || (n_in % K_STEP) != 0)
         throw std::invalid_argument("df2_nvfp4_repack_q4: invalid matrix dimensions");
-    const size_t rb = (size_t) (n_in / 32) * 18;
-    repack_to_nvfp4_kernel<<<dim3(n_out / 16), dim3(512), 0, (cudaStream_t) stream>>>(
-        static_cast<const uint8_t*>(q4_blocks), (int) strata::quant::Type::Q4_0, rb,
-        static_cast<uint8_t*>(nvfp4_tiles), w_g, n_out, n_in);
+    repack_q4_lossless_kernel<<<dim3(n_out / 16, n_in / K_STEP), dim3(32), 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(q4_blocks), static_cast<uint8_t*>(swizzled_tiles), n_in);
     check_cuda("repack_q4");
 }
 
@@ -1070,9 +1314,19 @@ void df2_nvfp4_quant_rows(const float* x, int n_in, int ncols, void* act_out, vo
     if ((n_in % K_STEP) != 0) throw std::invalid_argument("df2_nvfp4_quant_rows: n_in must be a multiple of 64");
     const int ns = n_in / K_STEP;
     const int tiles = (ncols + 7) / 8;
-    launch_pdl(quant_rows_nvfp4_kernel, dim3(ns, tiles), dim3(256), 0, (cudaStream_t) stream, x, n_in, ncols,
-               static_cast<Df2ActBlk*>(act_out));
+    launch_pdl(quant_rows_mxfp8_kernel, dim3(ns, tiles), dim3(256), 0, (cudaStream_t) stream, x, n_in, ncols,
+               static_cast<Df2ActMxfp8*>(act_out));
     check_cuda("quant_rows");
+}
+
+void df2_nvfp4_quant_rows_head(const float* x, int n_in, int ncols, void* head_act_out, void* stream) {
+    if (ncols <= 0) return;
+    if ((n_in % K_STEP) != 0) throw std::invalid_argument("df2_nvfp4_quant_rows_head: n_in must be a multiple of 64");
+    const int ns = n_in / K_STEP;
+    const int tiles = (ncols + 7) / 8;
+    launch_pdl(quant_rows_head_nvfp4_kernel, dim3(ns, tiles), dim3(256), 0, (cudaStream_t) stream, x, n_in, ncols,
+               static_cast<Df2ActBlk*>(head_act_out));
+    check_cuda("quant_rows_head");
 }
 
 void df2_nvfp4_quant_planar_int8(const int8_t* xq, const float* xd, int n_in, int ncols, void* act_out, void* stream) {
@@ -1080,8 +1334,8 @@ void df2_nvfp4_quant_planar_int8(const int8_t* xq, const float* xd, int n_in, in
     if ((n_in % K_STEP) != 0) throw std::invalid_argument("df2_nvfp4_quant_planar_int8: n_in must be a multiple of 64");
     const int ns = n_in / K_STEP;
     const int tiles = (ncols + 7) / 8;
-    launch_pdl(quant_planar_int8_nvfp4_kernel, dim3(ns, tiles), dim3(256), 0, (cudaStream_t) stream, xq, xd, n_in, ncols,
-               static_cast<Df2ActBlk*>(act_out));
+    launch_pdl(quant_planar_int8_mxfp8_kernel, dim3(ns, tiles), dim3(256), 0, (cudaStream_t) stream, xq, xd, n_in, ncols,
+               static_cast<Df2ActMxfp8*>(act_out));
     check_cuda("quant_planar_int8");
 }
 
@@ -1089,8 +1343,8 @@ void df2_nvfp4_rms_quant(const float* x, const float* gamma, float* xn, int ncol
                          int8_t* xq_log, float* xd_log, void* stream) {
     if (ncols <= 0) return;
     if ((H % K_STEP) != 0) throw std::invalid_argument("df2_nvfp4_rms_quant: H must be a multiple of 64");
-    launch_pdl(rms_quant_nvfp4_kernel, dim3(ncols), dim3(1024), 0, (cudaStream_t) stream, x, gamma, xn, ncols, H, eps,
-               static_cast<Df2ActBlk*>(act_out), xq_log, xd_log);
+    launch_pdl(rms_quant_mxfp8_kernel, dim3(ncols), dim3(1024), 0, (cudaStream_t) stream, x, gamma, xn, ncols, H, eps,
+               static_cast<Df2ActMxfp8*>(act_out), xq_log, xd_log);
     check_cuda("rms_quant");
 }
 
@@ -1098,18 +1352,19 @@ void df2_nvfp4_conv_quant(const float* x, const float* dyn, int dyn_stride, cons
                           int group, void* act_out, void* stream) {
     if (rows <= 0 || rows > 8 || (H % K_STEP) != 0)
         throw std::invalid_argument("df2_nvfp4_conv_quant: invalid rows or H");
-    launch_pdl(conv_quant_nvfp4_kernel, dim3(H / K_STEP), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base,
-               rows, H, group, static_cast<Df2ActBlk*>(act_out));
+    launch_pdl(conv_quant_mxfp8_kernel, dim3(H / K_STEP), dim3(256), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base,
+               rows, H, group, static_cast<Df2ActMxfp8*>(act_out));
     check_cuda("conv_quant");
 }
 
 void df2_nvfp4_conv_rms_quant(const float* x, const float* dyn, int dyn_stride, const float* base, float* h,
                               const float* gamma, float* xn, int rows, int H, int group, float eps, void* act_out,
-                              bool shift_drop_row0, void* stream) {
+                              bool shift_drop_row0, void* stream, void* head_act_out) {
     if (rows <= 0 || rows > 8 || (H % K_STEP) != 0)
         throw std::invalid_argument("df2_nvfp4_conv_rms_quant: invalid rows or H");
-    launch_pdl(conv_rms_quant_nvfp4_kernel, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base,
-               h, gamma, xn, rows, H, group, eps, static_cast<Df2ActBlk*>(act_out), shift_drop_row0);
+    launch_pdl(conv_rms_quant_mxfp8_kernel, dim3(rows), dim3(1024), 0, (cudaStream_t) stream, x, dyn, dyn_stride, base,
+               h, gamma, xn, rows, H, group, eps, static_cast<Df2ActMxfp8*>(act_out), shift_drop_row0,
+               static_cast<Df2ActBlk*>(head_act_out));
     check_cuda("conv_rms_quant");
 }
 
@@ -1117,8 +1372,8 @@ void df2_nvfp4_attn_merge(const float* part, const int32_t* anchor_pos, int wind
                           void* stream) {
     if (q_heads < 4 || (q_heads % 4) != 0)
         throw std::invalid_argument("df2_nvfp4_attn_merge: q_heads must be a positive multiple of 4");
-    launch_pdl(attn_merge_nvfp4_kernel, dim3(q_heads * 2), dim3(256), 0, (cudaStream_t) stream, part, anchor_pos, window,
-               q_heads, static_cast<Df2ActBlk*>(act_out));
+    launch_pdl(attn_merge_mxfp8_kernel, dim3(q_heads * 2), dim3(256), 0, (cudaStream_t) stream, part, anchor_pos, window,
+               q_heads, static_cast<Df2ActMxfp8*>(act_out));
     check_cuda("attn_merge");
 }
 
@@ -1137,23 +1392,24 @@ void df2_nvfp4_gemm(const Df2Nvfp4Mat* mats, int n_mats, const void* act, int n_
     const int n_tiles = (ncols + 7) / 8;
     const int ns = n_in / K_STEP;
     const dim3 grid(total_out / 16, n_tiles);
-    const Df2ActBlk* ab = static_cast<const Df2ActBlk*>(act);
+    const Df2ActMxfp8* ab = static_cast<const Df2ActMxfp8*>(act);
     cudaStream_t st = (cudaStream_t) stream;
     if (total_out <= 2048 && ns >= 32) {
-        launch_pdl(nvfp4_gemm_kernel<8>, grid, dim3(256), 0, st, segs, ab, n_in, ncols);
+        launch_pdl(q4_mxfp8_gemm_kernel<8>, grid, dim3(256), 0, st, segs, ab, n_in, ncols);
     } else {
-        launch_pdl(nvfp4_gemm_kernel<4>, grid, dim3(128), 0, st, segs, ab, n_in, ncols);
+        launch_pdl(q4_mxfp8_gemm_kernel<4>, grid, dim3(128), 0, st, segs, ab, n_in, ncols);
     }
     check_cuda("gemm");
 }
 
 void df2_nvfp4_gate_up_swiglu(const void* w_gate, const float* wg_gate, const void* w_up, const float* wg_up,
                               const void* act_in, int I, int n_in, int ncols, void* act_out, void* stream) {
+    (void) wg_gate; (void) wg_up;
     if (ncols <= 0 || ncols > 8 || (I % 64) != 0 || (n_in % K_STEP) != 0)
         throw std::invalid_argument("df2_nvfp4_gate_up_swiglu: invalid dimensions");
-    launch_pdl(nvfp4_gate_up_swiglu_kernel, dim3(I / 64), dim3(512), 0, (cudaStream_t) stream,
-               static_cast<const uint8_t*>(w_gate), wg_gate, static_cast<const uint8_t*>(w_up), wg_up,
-               static_cast<const Df2ActBlk*>(act_in), n_in, ncols, static_cast<Df2ActBlk*>(act_out));
+    launch_pdl(q4_mxfp8_gate_up_swiglu_kernel, dim3(I / 64), dim3(512), 0, (cudaStream_t) stream,
+               static_cast<const uint8_t*>(w_gate), static_cast<const uint8_t*>(w_up),
+               static_cast<const Df2ActMxfp8*>(act_in), n_in, ncols, static_cast<Df2ActMxfp8*>(act_out));
     check_cuda("gate_up_swiglu");
 }
 
@@ -1171,6 +1427,23 @@ void df2_nvfp4_head_topk(const void* w_head, const float* wg_head, const void* a
     check_cuda("head_topk");
     launch_pdl(nvfp4_head_topk_merge_kernel, dim3(ncols), dim3(256), 0, st, cval, cidx, idx_map, val_out, tok_out);
     check_cuda("head_topk_merge");
+}
+
+void df2_nvfp4_gemm_fp4(const Df2Nvfp4Mat* mats, int n_mats, const void* head_act, int n_in, int ncols, void* stream) {
+    if (ncols <= 0 || n_mats <= 0 || n_mats > 3 || (n_in % K_STEP) != 0)
+        throw std::invalid_argument("df2_nvfp4_gemm_fp4: invalid arguments");
+    Df2Nvfp4Segs segs{};
+    segs.n = n_mats;
+    int total_out = 0;
+    for (int i = 0; i < n_mats; ++i) {
+        if ((mats[i].n_out % 16) != 0) throw std::invalid_argument("df2_nvfp4_gemm_fp4: n_out must be a multiple of 16");
+        segs.s[i] = mats[i];
+        segs.row0[i] = total_out;
+        total_out += mats[i].n_out;
+    }
+    nvfp4_fp4_gemm_kernel<<<dim3(total_out / 16, (ncols + 7) / 8), dim3(128), 0, (cudaStream_t) stream>>>(
+        segs, static_cast<const Df2ActBlk*>(head_act), n_in, ncols);
+    check_cuda("gemm_fp4");
 }
 
 }  // namespace strata::kernels

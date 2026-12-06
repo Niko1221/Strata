@@ -240,7 +240,8 @@ private:
     float* xdc_ = nullptr;
     void* act_blk_ = nullptr;       ///< pre-swizzled NVFP4 block activations (L1-resident)
     void* act_mlp_ = nullptr;       ///< pre-swizzled NVFP4 fused SwiGLU output for mlp.down_proj
-    void* act_ctx_ = nullptr;       ///< pre-swizzled NVFP4 context activations (runs beside act_blk_ on cs2_)
+    void* act_ctx_ = nullptr;       ///< pre-swizzled MXFP8 context activations (runs beside act_blk_ on cs2_)
+    void* act_head_ = nullptr;      ///< pre-swizzled NVFP4 activations for L2-resident draft head (10.2 KiB)
     cudaStream_t cs2_ = nullptr;    ///< the context update's branch of the round graph
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]

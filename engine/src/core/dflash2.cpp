@@ -55,7 +55,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(rb_q_); fr(rb_d_); fr(rb_pos_);
     if (!blob_shared_) { fr(blob_); fr(w_g_); }
     fr(landing_); if (dpend_) cudaFreeHost(dpend_); fr(tag_); fr(d_meta_); fr(xq_); fr(xil_); fr(xqp_); fr(xdp_); fr(xqc_); fr(xdc_); fr(rt_ctx_); fr(rope_inv_);
-    fr(act_blk_); fr(act_mlp_); fr(act_ctx_); fr(head_top_scratch_);
+    fr(act_blk_); fr(act_mlp_); fr(act_ctx_); fr(act_head_); fr(head_top_scratch_);
     for (int l = 0; l < kMaxLayers; ++l) { fr(kring_[l]); fr(vring_[l]); }
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
@@ -444,14 +444,17 @@ bool Dflash2Drafter::alloc(std::string& err) {
         const size_t blk_bytes = kernels::df2_nvfp4_act_bytes((int) std::max<size_t>((size_t) N_, (size_t) NH_ * (size_t) HD_), kRows);
         const size_t mlp_bytes = kernels::df2_nvfp4_act_bytes((int) std::max<size_t>((size_t) I_, (size_t) 64), kRows);
         const size_t ctx_bytes = kernels::df2_nvfp4_act_bytes((int) std::max<size_t>(context_width, (size_t) N_), kRows);
+        const size_t head_bytes = kernels::df2_nvfp4_head_act_bytes(N_, kRows);
         ok = cudaMalloc(&act_blk_, blk_bytes) == cudaSuccess &&
              cudaMalloc(&act_mlp_, mlp_bytes) == cudaSuccess &&
-             cudaMalloc(&act_ctx_, ctx_bytes) == cudaSuccess;
+             cudaMalloc(&act_ctx_, ctx_bytes) == cudaSuccess &&
+             cudaMalloc(&act_head_, head_bytes) == cudaSuccess;
         if (ok) {
-            vram_ += blk_bytes + mlp_bytes + ctx_bytes;
+            vram_ += blk_bytes + mlp_bytes + ctx_bytes + head_bytes;
             cudaMemset(act_blk_, 0, blk_bytes);
             cudaMemset(act_mlp_, 0, mlp_bytes);
             cudaMemset(act_ctx_, 0, ctx_bytes);
+            cudaMemset(act_head_, 0, head_bytes);
         }
     }
     ring_bf16_ = kernels::df2_bf16_ring_supported();
@@ -504,7 +507,7 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     }
     const bool head_nvfp4_env = [] { const char* e = std::getenv("STRATA_DF2_HEAD_NVFP4"); return !(e && e[0] == '0'); }();
     head_nvfp4_on_ = false;
-    if (head_nvfp4_env && act_blk_ != nullptr && kernels::df2_nvfp4_sm120_available() &&
+    if (head_nvfp4_env && act_head_ != nullptr && kernels::df2_nvfp4_sm120_available() &&
         kernels::df2_nvfp4_head_type_supported(head_type_) && (N_ % 64 == 0) && head_w_ != nullptr) {
         const size_t w_bytes = kernels::df2_nvfp4_weight_bytes(n_dvocab_, N_);
         const size_t wg_count = (size_t) ((n_dvocab_ + 15) / 16) * 16;
@@ -659,7 +662,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                                 ? (double) kernels::df2_nvfp4_weight_bytes(n_dvocab_, N_) / 1048576.0
                                 : (double) (n_dvocab_ * row_bytes) / 1048576.0;
     const char* head_tag = head_nvfp4_on_ ? ", NVFP4 sm_120a fused top-16" : (dhead_shared_ ? ", the MTP drafter's copy, no second one" : "");
-    const char* body_tag = nvfp4_ ? "NVFP4 sm_120a" : (q4_ ? "Q4_0" : "Q8_0");
+    const char* body_tag = nvfp4_ ? "Q4_0xMXFP8 sm_120a" : (q4_ ? "Q4_0" : "Q8_0");
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  head_mib, head_tag, (double) vram_ / 1048576.0, body_tag);
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
@@ -824,7 +827,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
                 if (!skip_part("mlp")) gemm_nvfp4({dp.c_str()}, {mlp_}, B, cs, act_mlp_);
                 stamp("gemm:mlp.down_proj");
                 const std::string next_gamma = !last ? "layers." + std::to_string(l + 1) + ".input_layernorm.weight" : std::string("norm.weight");
-                if (!skip_part("small")) df2_nvfp4_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), last ? fn_ : xn_, B, N_, group_, eps_, act_blk_, last, cs);
+                if (!skip_part("small")) df2_nvfp4_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), last ? fn_ : xn_, B, N_, group_, eps_, act_blk_, last, cs, (last && head_nvfp4_on_) ? act_head_ : nullptr);
                 stamp("df2_conv_rms_quant");
             }
         } else {
@@ -876,7 +879,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         if (!head_nvfp4_on_) native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);
         if (!nvfp4_) {
             df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);
-            if (head_nvfp4_on_) df2_nvfp4_quant_rows(fn_ + N_, N_, ndraft_, act_blk_, cs);
+            if (head_nvfp4_on_) df2_nvfp4_quant_rows_head(fn_ + N_, N_, ndraft_, act_head_, cs);
         }
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
         if (hs_fork) {
@@ -888,7 +891,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         if (head_nvfp4_on_) {
             if (!skip_part("head"))
-                df2_nvfp4_head_topk(head_nvfp4_, head_wg_, act_blk_, (int) n_dvocab_, N_, dvocab_, ndraft_, head_top_scratch_, topval_, toptok_, cs);
+                df2_nvfp4_head_topk(head_nvfp4_, head_wg_, act_head_, (int) n_dvocab_, N_, dvocab_, ndraft_, head_top_scratch_, topval_, toptok_, cs);
             stamp("nvfp4_head_topk");
         } else {
             if (!skip_part("head")) {

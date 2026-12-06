@@ -191,7 +191,7 @@ int main() {
         }
         const double us = bench_us([&] { df2_nvfp4_gemm(mats, s.nm, dact, s.n_in, s.ncols, nullptr); });
         const double gbps = (total_bytes / 1e9) / (us / 1e6);
-        const bool ok = min_cos >= 0.990;
+        const bool ok = min_cos >= 0.998;
         if (!ok) ++bad;
         std::printf("gemm %-10s cos=%.5f  %.2f us (%.0f GB/s)  %s\n", s.name, min_cos, us, gbps, ok ? "PASS" : "FAIL");
         for (int m = 0; m < s.nm; ++m) { cudaFree(dw[m]); cudaFree(dwg[m]); cudaFree(dy[m]); }
@@ -266,7 +266,7 @@ int main() {
         const double cos = cosine_sim(got_sub, ref_sub);
         const double us_gu = bench_us([&] { df2_nvfp4_gate_up_swiglu(dwg_w, dwg_s, dwu_w, dwu_s, dact_in, I, K, B, dact_mlp, nullptr); });
         const double us_dn = bench_us([&] { df2_nvfp4_gemm(&dmat, 1, dact_mlp, I, B, nullptr); });
-        const bool ok = cos >= 0.985;
+        const bool ok = cos >= 0.997;
         if (!ok) ++bad;
         std::printf("fused_mlp  cos=%.5f  gu_swiglu=%.2f us (%.0f GB/s)  down=%.2f us (%.0f GB/s)  %s\n",
                     cos, us_gu, (2.0 * q4_gu / 1e9) / (us_gu / 1e6), us_dn, (q4_dn / 1e9) / (us_dn / 1e6), ok ? "PASS" : "FAIL");
@@ -339,14 +339,14 @@ int main() {
         cudaMalloc(&dw, w_bytes);
         cudaMalloc(&dwg, wg_cnt * 4);
         cudaMalloc(&dx, hx.size() * 4);
-        cudaMalloc(&dact, df2_nvfp4_act_bytes(K, B));
+        cudaMalloc(&dact, df2_nvfp4_head_act_bytes(K, B));
         cudaMalloc(&dscr, (size_t) B * kDf2Nvfp4HeadBlocks * 16 * 2 * 4);
         cudaMalloc(&dval, (size_t) B * 16 * 4);
         cudaMalloc(&dtok, (size_t) B * 16 * 4);
         cudaMemcpy(dsrc, hw_bf16.data(), hw_bf16.size() * 2, cudaMemcpyHostToDevice);
         cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
         df2_nvfp4_repack_head(dsrc, (int) strata::quant::Type::BF16, dw, dwg, V, K, nullptr);
-        df2_nvfp4_quant_rows(dx, K, B, dact, nullptr);
+        df2_nvfp4_quant_rows_head(dx, K, B, dact, nullptr);
         df2_nvfp4_head_topk(dw, dwg, dact, V, K, nullptr, B, dscr, dval, dtok, nullptr);
         cudaDeviceSynchronize();
 
@@ -412,14 +412,14 @@ int main() {
         cudaMalloc(&dw, df2_nvfp4_weight_bytes(V, K));
         cudaMalloc(&dwg, (size_t) V * 4);
         cudaMalloc(&dx, hx.size() * 4);
-        cudaMalloc(&dact, df2_nvfp4_act_bytes(K, B));
+        cudaMalloc(&dact, df2_nvfp4_head_act_bytes(K, B));
         cudaMalloc(&dy, (size_t) B * V * 4);
         cudaMemcpy(dsrc, hq6.data(), hq6.size(), cudaMemcpyHostToDevice);
         cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
         df2_nvfp4_repack_head(dsrc, (int) strata::quant::Type::Q6_K, dw, dwg, V, K, nullptr);
-        df2_nvfp4_quant_rows(dx, K, B, dact, nullptr);
+        df2_nvfp4_quant_rows_head(dx, K, B, dact, nullptr);
         Df2Nvfp4Mat m{dw, dwg, dy, V};
-        df2_nvfp4_gemm(&m, 1, dact, K, B, nullptr);
+        df2_nvfp4_gemm_fp4(&m, 1, dact, K, B, nullptr);
         cudaDeviceSynchronize();
         std::vector<float> got((size_t) B * V), ref((size_t) B * V, 0.0f);
         cudaMemcpy(got.data(), dy, got.size() * 4, cudaMemcpyDeviceToHost);
