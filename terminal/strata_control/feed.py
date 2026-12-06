@@ -784,6 +784,12 @@ def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[
                                        ec.hip_preference(p.archs) if p.backend == "hip" else 1,
                                        ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else False))
     kept = str(hardware.get("installed_variant") or "")
+    cards = [str(a) for a in (hardware.get("cuda_archs") or []) if str(a).startswith("sm_")]
+    serves_every_card = bool(cards) and all(ec.arch_covers(best.archs, [card]) for card in cards)
+    if best.backend == "cuda" and kept and best.variant != kept and serves_every_card:
+        # The stickiness below protects a card the newer build has no code for. When the best build holds code for EVERY card of this PC the reason is gone: a PC that
+        # got the CUDA 12 build first (an old driver) moves to CUDA 13 once the driver allows it (an RTX 5090 measured 28 tok/s on CUDA 12.8 against 249 on CUDA 13)
+        kept = ""
     if best.backend == "cuda" and kept and best.variant != kept:
         # An update never switches the CUDA build (#3835): a model on the CUDA 12 engine (its card is one CUDA 13 has no code for) must not
         # be given CUDA 13 because ANOTHER card in the PC fits it. The same version of the build that runs here is kept when the feed has it.

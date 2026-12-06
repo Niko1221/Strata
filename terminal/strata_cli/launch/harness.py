@@ -111,6 +111,10 @@ def _display_name(t: Target) -> str:
         return "Tencent Hy4-Flash (Strata, local)"
     if m.startswith("inkling-2-mini"):
         return "Inkling-2-Mini (Strata, local)"
+    if m.startswith("qwen4"):
+        return "Qwen4-35B-A3B (Strata, local)"
+    if m.startswith("ling-3.2") or m.startswith("ling32"):
+        return "Ling-3.2-Air (Strata, local)"
     if m.startswith("qwen3.6") or m.startswith("qwen36"):
         return "Qwen3.6-35B-A3B (Strata, local)"
     if m.startswith("ornith-1.5"):

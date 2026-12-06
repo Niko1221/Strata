@@ -74,6 +74,13 @@ class Rule(unittest.TestCase):
         (self.pkg / "strata.exe").write_bytes(make_pe(["cublas64_13.dll", "KERNEL32.dll", "ADVAPI32.dll", "nvcuda.dll", "api-ms-win-crt-heap-l1-1-0.dll"]))
         self.assertEqual(binary_deps.uncovered(self.pkg), [("strata.exe", "cublas64_13.dll")])
 
+    def test_the_openmp_runtime_imports_of_the_windows_sycl_package_are_os_libraries(self):
+        # libiomp5md.dll (bundled by the Windows SYCL packages) imports WINTRUST.dll and imagehlp.dll from System32.
+        (self.pkg / "libiomp5md.dll").write_bytes(make_pe(["KERNEL32.dll", "WINTRUST.dll", "imagehlp.dll", "ADVAPI32.dll"]))
+        self.assertEqual(binary_deps.uncovered(self.pkg), [])
+        (self.pkg / "libiomp5md.dll").write_bytes(make_pe(["WINTRUST.dll", "libmmd.dll"]))
+        self.assertEqual(binary_deps.uncovered(self.pkg), [("libiomp5md.dll", "libmmd.dll")])
+
     def test_the_visual_cpp_runtime_is_not_an_os_library(self):
         (self.pkg / "strata.exe").write_bytes(make_pe(["VCRUNTIME140.dll", "MSVCP140.dll"]))
         self.assertEqual({n for _, n in binary_deps.uncovered(self.pkg)}, {"VCRUNTIME140.dll", "MSVCP140.dll"})

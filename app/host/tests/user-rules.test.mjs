@@ -65,7 +65,7 @@ test('no rules add nothing to the prompt; rules add one block', t => {
 
 test('every plain chat path of the host adds the rules block', () => {
   const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
-  assert.equal((src.match(/userRules\.promptBlock\(\)/g) ?? []).length, 3);
+  assert.equal((src.match(/userRules\.promptBlock\(\)/g) ?? []).length, 4);
   assert.equal((src.match(/\[SYSTEM_PROMPT, *skillInstructions/g) ?? []).length, 0);
 });
 

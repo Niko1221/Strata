@@ -158,7 +158,7 @@ const deferred = () => { let resolve; const promise = new Promise(r => { resolve
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
+export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
@@ -215,6 +215,36 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   const questions = new Map();     // `${sessionId}:${callId}` -> the agent's own question waiting for the person: { eventId, sessionId, callId, items, at, clientId } (#4244)
   const chatOfSession = sessionId => Object.keys(sessionMap).find(id => sessionMap[id]?.sessionId === sessionId) ?? null;
   const idleWaiters = new Set();
+  const MAX_RETAINED_LAST = 4;
+  const lastLru = [];
+  function evictLastPayload(last) {
+    if (!last || last.evicted) return;
+    last.content = '';
+    last.reasoning = '';
+    last.cards = [];
+    last.followUps = [];
+    last.closingNotes = [];
+    last.evicted = true;
+  }
+  function noteRetainedLast(chatId) {
+    const existing = lastLru.indexOf(chatId);
+    if (existing >= 0) lastLru.splice(existing, 1);
+    lastLru.push(chatId);
+    while (lastLru.length > MAX_RETAINED_LAST) {
+      const oldestId = lastLru.shift();
+      const oldestChat = chats.get(oldestId);
+      if (oldestChat && !oldestChat.turn) evictLastPayload(oldestChat.last);
+    }
+  }
+  const resolvedIdleMs = idleMs !== undefined
+    ? Math.max(0, Number(idleMs) || 0)
+    : env.STRATA_AGENT_IDLE_MS !== undefined && env.STRATA_AGENT_IDLE_MS !== ''
+      ? Math.max(0, Number(env.STRATA_AGENT_IDLE_MS) || 0)
+      : 15 * 60_000;
+  let idleReapTimer = null;
+  const clearIdleReap = () => { if (idleReapTimer) { clearTimeout(idleReapTimer); idleReapTimer = null; } };
+  const hasActiveWakeWatches = () => [...chats.values()].some(c => c.wake && c.wake.active !== false);
+  const hasActiveIdleHelpers = () => [...chats.values()].some(c => c.idleHelpers && [...c.idleHelpers.values()].some(h => !h.done));
 
   const chat = id => { let c = chats.get(id); if (!c) { c = { id, turn: null, route: null, routeGeneration: -1 }; chats.set(id, c); } return c; };
   // A cancel with no confirmation may leave work running on the old session.
@@ -231,7 +261,39 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   // A restart of the Harness waits for every chat that works on the running one: a turn, and also a chat that already holds the running Harness
   // (c.holding: from the moment ensureRuntime handed it over until the chat's turn exists) but is not a turn yet, which a restart would close under it.
   const busyChats = () => [...chats.values()].filter(c => c.turn || c.holding).length;
-  const notifyIdle = () => { if (busyChats() === 0) { for (const w of idleWaiters) w(); idleWaiters.clear(); } };
+  function canReapRuntime() {
+    return !!rt && !starting && !preparation
+      && busyChats() === 0
+      && [...chats.values()].every(c => !c.starting)
+      && pending.size === 0
+      && questions.size === 0
+      && !hasActiveWakeWatches()
+      && !hasActiveIdleHelpers();
+  }
+  function scheduleIdleReap() {
+    clearIdleReap();
+    if (!(resolvedIdleMs > 0) || !rt) return;
+    idleReapTimer = after(resolvedIdleMs, () => {
+      idleReapTimer = null;
+      if (!canReapRuntime()) {
+        if (rt) scheduleIdleReap();
+        return;
+      }
+      const old = rt;
+      rt = null;
+      log('agent · stopping idle Harness runtime to free memory');
+      old.events?.close();
+      old.gw?.close();
+      void Promise.resolve(old.hp?.stop?.()).catch(() => {});
+    });
+  }
+  const notifyIdle = () => {
+    if (busyChats() === 0) {
+      for (const w of idleWaiters) w();
+      idleWaiters.clear();
+      scheduleIdleReap();
+    }
+  };
   /** FIX-APP A5: what the person is told when the restart of the Harness cannot start because another chat is working. A change in Settings -> Tools is not "the list of models". */
   const BUSY_WORDS = {
     tools: 'Another chat is still working, so your new Tools settings are not in use yet. Send your message again when that chat has finished.',
@@ -253,7 +315,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const optimizer = contextOptimizer();
     const profile = buildProfile({
       local: localInstances(), connections: connections(), gate, tools: toolSettings, skillsDir: skillsDir(),
-      proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY === '1', contextOptimizer: optimizer,
+      proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY !== '0', contextOptimizer: optimizer,
+      visualBrowser: typeof visualBrowser === 'function' ? visualBrowser() : visualBrowser,
+      cognitiveMemory: typeof cognitiveMemory === 'function' ? cognitiveMemory() : cognitiveMemory,
     });
     profile.optimizerKey = optimizer?.enabled ? JSON.stringify(optimizer) : null;
     shapeTargets = profile.shapeTargets ?? {};
@@ -322,6 +386,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     });
     rt = next;
     lastError = null;
+    scheduleIdleReap();
     log(`agent · Harness ${h.version ?? ''} ready (pid ${hp.pid}, ${profile.routes.length} route(s))`);
     return next;
   }
@@ -360,6 +425,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
           // (tests) a runtime made by the caller, installed the way startRuntime installs its own
           const made = await startRuntimeImpl(profile);
           made.generation ??= ++generation; rt = made; lastError = null;
+          scheduleIdleReap();
           return made;
         } catch (e) {
           lastError = redact(String(e.message ?? e), Object.values(profile.env));
@@ -383,8 +449,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       const turn = chatId ? chats.get(chatId)?.turn : null;
       const helper = turn?.children.get(r.strataHelperId ?? value.agentId);
       const items = parseQuestions(r.questions);
-      // A goal or a plan step runs without anyone there: a question would stall it, so it is declined at once (the model reads "could not be answered" and goes on).
-      if (!turn || turn.finished || turn.stopping || turn.goalRun || turn.plan || !turn.announceQuestion || !items.length) {
+      // An unattended plan step cannot answer a UI question; interactive chats and /goal runs route questions to the user (#7265).
+      if (!turn || turn.finished || turn.stopping || turn.plan || !turn.announceQuestion || !items.length) {
         void runtime.gw.answerEvent({ clientId: runtime.clientId, eventId: value.eventId, outcome: 'next' }).catch(() => {});
       } else {
         const id = String(r.wait?.callId ?? value.eventId);
@@ -396,6 +462,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     } else if (value.type === 'cancel') {
       for (const [k, v] of questions) if (v.eventId === value.eventId) { questions.delete(k); chats.get(v.chatId)?.turn?.announceQuestion?.({ type: 'agent-question-end', callId: v.callId }); }
       for (const [k, v] of pending) if (v.eventId === value.eventId) pending.delete(k);
+      if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
     }
   }
 
@@ -468,9 +535,11 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const c = chat(options.chatId);
     if (c.turn || c.starting) throw new AgentUnavailable('This chat is still working. Stop it or wait for it to finish.', 'turn-active');
     // From here until the Harness has the prompt, Stop has no session to cancel; it cancels the start.
+    clearIdleReap();
     c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
     // Our own turn follows the session from here: the idle watch for a turn the Harness starts by itself ends, and arms again when this one ends.
     c.wake?.close(); c.wake = null;
+    if (c.last) { evictLastPayload(c.last); const li = lastLru.indexOf(c.id); if (li >= 0) lastLru.splice(li, 1); }
     c.wakeOptions = { workspacePath: options.workspacePath, choice: options.choice ?? null, mode: options.mode ?? null, thinking: options.thinking ?? null, thinkingBudget: options.thinkingBudget ?? 0 };
     try { return await runTurnInner(c, options); }
     catch (e) {
@@ -480,7 +549,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     } finally {
       c.starting = false;
       c.startAbort = null;
-      if (c.holding) { c.holding = false; notifyIdle(); }
+      if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap();
       c.startFinished.resolve();
     }
   }
@@ -491,13 +560,14 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
    */
   async function startWakeTurn(c, seq) {
     if (updatePaused || c.turn || c.starting || !c.wakeOptions) return;
+    clearIdleReap();
     c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
     try { await runTurnInner(c, { ...c.wakeOptions, chatId: c.id, message: '', onFrame: () => {}, requestId: `wake-${randomUUID()}`, adopt: { seq } }); }
     catch (e) { log(`agent · a turn the agent started by itself could not be followed: ${e?.message ?? e}`); }
     finally {
       c.starting = false;
       c.startAbort = null;
-      if (c.holding) { c.holding = false; notifyIdle(); }
+      if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap();
       c.startFinished.resolve();
     }
   }
@@ -505,7 +575,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     c.wake?.close();
     if (updatePaused) return;
     // `after`: the last event our turn saw, so a turn that began before the watch's first snapshot still wakes the chat (#6070 review)
-    c.wake = watchForWake({ gw: runtime.gw, sessionId, after, onWake: seq => { c.wake = null; void startWakeTurn(c, seq); } });
+    const watch = watchForWake({ gw: runtime.gw, sessionId, after, onWake: seq => { c.wake = null; void startWakeTurn(c, seq); }, onClose: () => { if (c.wake === watch) { c.wake = null; scheduleIdleReap(); } } });
+    c.wake = watch;
   }
 
   async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], onFrame, requestId = `req-${randomUUID()}`, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, adopt = null }) {
@@ -582,7 +653,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // not have (an API model with its own vocabulary) is dropped and the model's own default stands: never an error for the person.
     const isHy4Route = route.kind === 'local' && /^hy4-flash/i.test(String(route.modelId ?? '')) || (route.kind === 'local' && route.arch === 'hy4flash');
     const isInklingRoute = route.kind === 'local' && (/^inkling-2-mini/i.test(String(route.modelId ?? '')) || route.arch === 'inkling2_loop');
-    const rawLevel = effortOf(thinking ?? (isHy4Route ? 'High' : isInklingRoute ? 'Low' : 'Medium'));   // Inkling's default level is Low (0.2.21)
+    const isLingRoute = route.kind === 'local' && (/^ling-3\.2-air/i.test(String(route.modelId ?? '')) || route.arch === 'ling32');   // Ling-3.2-Air thinks only when asked: its default level is Off
+    const isQwen4Route = route.kind === 'local' && (/^qwen4-35b-a3b/i.test(String(route.modelId ?? '')) || route.arch === 'qwen4exp_q4_lite');   // Qwen4-35B-A3B: four levels (profile.mjs QWEN4_LOCAL_EFFORTS), High is its own default
+    const rawLevel = effortOf(thinking ?? (isQwen4Route ? 'High' : isHy4Route ? 'High' : isInklingRoute ? 'Low' : isLingRoute ? 'Off' : 'Medium'));   // Inkling's default level is Low (0.2.21)
     const level = (isHy4Route && (rawLevel === 'low' || rawLevel === 'medium' || rawLevel === 'minimal') ? 'high' : rawLevel);
     // Response settings the Harness cannot send itself (the thinking budget, the Expert sampling) go through this host's forwarding
     // endpoint, on a copy of the route; with every setting at its default the route is used directly, as before.
@@ -791,12 +864,13 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       for (const f of frames.slice(-1)) emit(f);
       c.turn = null;
       // What a page that was away needs to show the end of this turn (attach, below).
-      c.last = { wake: !!adopt, taken: isAttached(), requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
+      c.last = { wake: !!adopt, taken: isAttached(), replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
       // every reply the agent started by itself that no page took is kept, not only the last one: two background commands that finish while the app is closed both reach the chat
       if (c.last.wake && !c.last.taken) c.woken = [...(c.woken ?? []).filter(w => !w.taken), c.last].slice(-WOKEN_KEPT);
+      noteRetainedLast(chatId);
       turn.ended.resolve({ reason: projector.ended, failure: failure ?? null });
-      notifyIdle();
       if (!failure && !turn.stopping && !goal && !planTask && !researchTopic && rt === runtime) armWake(c, runtime, sessionId, turn.lastSeq);
+      notifyIdle();
       // The Harness recovers from actual context refusal, and the next prompt
       // checks fit before it is sent. Avoid a second, unsolicited summary here.
       if (noteReason === 'searches' || noteReason === 'searches-failed' || noteReason === 'rewrites') void compactSession(runtime, sessionId);
@@ -912,6 +986,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     function loseChild(child, message) {
       child.follow?.close();
+      child.follow = null;
       if (turn.finished || child.done) return;
       child.noticed = true; // The lost stream can no longer confirm a report.
       if (!child.stopTask) void interruptChild(runtime, sessionId, child.id).catch(() => {});
@@ -934,9 +1009,23 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     function openChild(d) {
       const id = d.childId;
-      if (!id || turn.children.has(id)) return;
+      if (!id) return;
+      const existing = turn.children.get(id);
+      if (existing) {
+        if ((d.mode ?? existing.mode) === 'continuable' && existing.done) {
+          existing.done = false;
+          existing.confirmedEnd = false;
+          existing.cp.status = 'queued';
+          existing.cp.endedAt = null;
+          existing.guard.newInstruction();
+          emitRow(existing, true);
+          if (!existing.follow) existing.reattach?.();
+        }
+        return;
+      }
+      const mode = d.mode ?? 'unknown';
       const cp = new ChildProjector({ id, name: d.label || 'Helper' });
-      const child = { id, cp, guard: new ProgressGuard(), follow: null, noticed: false, done: false, lastRow: 0, rowPending: false, endedAt: 0, lastSeq: -1 };
+      const child = { id, mode, cp, guard: new ProgressGuard(), follow: null, noticed: false, done: false, lastRow: 0, rowPending: false, endedAt: 0, lastSeq: -1, emitRow: null, reattach: null };
       turn.children.set(id, child);
       emitRow(child, true);
       const fold = (item, replay = false) => {
@@ -970,16 +1059,22 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         }
         if (row) emitRow(child);
       };
-      child.follow = runtime.gw.openStream('session/follow', {
-        request: { address: { kind: 'subagent', parentSessionId: sessionId, childSessionId: id, mode: d.mode ?? 'unknown' }, assistantStream: true },
-      }, {
-        onItem: item => {
-          if (item.type === 'snapshot') { for (const r of item.records ?? []) if (r.type === 'event') fold({ type: 'event', event: r.event }, true); return; }
-          fold(item);
-        },
-        onEnd: () => loseChild(child, 'Lost contact with this helper.'),
-        onError: e => { log(`agent · helper stream ended: ${e.message}`); loseChild(child, 'Lost contact with this helper.'); },
-      });
+      const attachFollow = () => {
+        child.follow?.close();
+        child.follow = runtime.gw.openStream('session/follow', {
+          request: { address: { kind: 'subagent', parentSessionId: sessionId, childSessionId: id, mode: child.mode }, assistantStream: true },
+        }, {
+          onItem: item => {
+            if (item.type === 'snapshot') { for (const r of item.records ?? []) if (r.type === 'event') fold({ type: 'event', event: r.event }, true); return; }
+            fold(item);
+          },
+          onEnd: () => loseChild(child, 'Lost contact with this helper.'),
+          onError: e => { log(`agent · helper stream ended: ${e.message}`); loseChild(child, 'Lost contact with this helper.'); },
+        });
+      };
+      child.emitRow = (force = false) => emitRow(child, force);
+      child.reattach = attachFollow;
+      attachFollow();
       // A late reader still gets the final row: flush any row held back by the throttle.
       child.flush = after(500, function tick() { if (turn.finished) return; if (child.rowPending) emitRow(child, true); child.flush = after(500, tick); });
     }
@@ -1649,6 +1744,7 @@ ${note.text}
     const outcome = skip ? 'next' : buildAnswer(entry.items, answers);
     await rt.gw.answerEvent({ clientId: entry.clientId ?? rt.clientId, eventId: entry.eventId, outcome });
     questions.delete(key);
+    if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
     chats.get(chatId)?.turn?.announceQuestion?.({ type: 'agent-question-end', callId });
     return { ok: true, skipped: !!skip };
   }
@@ -1670,7 +1766,9 @@ ${note.text}
     const cp = new ChildProjector({ id: helperId, name: prev?.name ?? 'Helper', task: prev?.description ?? '' });
     if (Array.isArray(prev?.steps)) cp.steps = prev.steps.slice(-20);
     if (Array.isArray(prev?.replies)) cp.replies = prev.replies.slice(-50);
-    const entry = { id: helperId, parentSessionId, cp, done: false, close: null };
+    cp.status = 'queued';
+    cp.endedAt = null;
+    const entry = { id: helperId, parentSessionId, cp, done: false, sawLiveEvent: false, close: null };
     c.idleHelpers.set(helperId, entry);
     const syncLast = () => {
       const snap = cp.agent();
@@ -1680,11 +1778,28 @@ ${note.text}
         c.last.agents = at >= 0 ? list.map((a, i) => i === at ? snap : a) : [...list, snap];
       }
     };
-    const stream = runtime.gw.follow(helperId, item => {
+    syncLast();
+    const handleItem = (item, replay = false) => {
+      if (item.type === 'snapshot') {
+        for (const r of item.records ?? []) if (r.type === 'event') handleItem({ type: 'event', event: r.event }, true);
+        return;
+      }
+      if (!replay && (item.type === 'assistant-stream' || (item.type === 'event' && ['turn/start', 'step/start', 'tool/call'].includes(item.event?.type)))) {
+        entry.sawLiveEvent = true;
+      }
       cp.consume(item);
       syncLast();
-      if (cp.finished) { entry.done = true; stream?.close?.(); }
-    }, () => { entry.done = true; });
+      if (!replay && entry.sawLiveEvent && cp.finished) { entry.done = true; stream?.close?.(); }
+    };
+    const stream = typeof runtime.gw.openStream === 'function'
+      ? runtime.gw.openStream('session/follow', {
+          request: { address: { kind: 'subagent', parentSessionId, childSessionId: helperId, mode: 'continuable' }, assistantStream: true },
+        }, {
+          onItem: item => handleItem(item),
+          onEnd: () => { entry.done = true; },
+          onError: () => { entry.done = true; },
+        })
+      : runtime.gw.follow?.(helperId, item => handleItem(item), () => { entry.done = true; });
     entry.close = () => { entry.done = true; stream?.close?.(); };
     return entry;
   }
@@ -1700,8 +1815,19 @@ ${note.text}
       const receipt = await rt.gw.rpc('subagents/prompt', { request: { requestId: `helper-${randomUUID()}`, parentSessionId: parent, childSessionId: String(helperId), mode: 'continuable', delivery: delivery === 'steer' ? 'steer' : 'queue', content: [{ type: 'text', text: clean }] } });
       const c = chat(chatId);
       const liveChild = c.turn?.children.get(String(helperId));
-      if (liveChild) liveChild.guard.newInstruction();
-      else if (typeof rt.gw.follow === 'function') watchIdleHelper(c, rt, parent, String(helperId));
+      if (liveChild) {
+        liveChild.guard.newInstruction();
+        if (liveChild.done) {
+          liveChild.done = false;
+          liveChild.confirmedEnd = false;
+          liveChild.cp.status = 'queued';
+          liveChild.cp.endedAt = null;
+          liveChild.emitRow?.(true);
+          if (!liveChild.follow) liveChild.reattach?.();
+        }
+      } else if (typeof rt.gw.openStream === 'function' || typeof rt.gw.follow === 'function') {
+        watchIdleHelper(c, rt, parent, String(helperId));
+      }
       return { ok: true, messageId: receipt?.messageId ?? null, delivery: delivery === 'steer' ? 'steer' : 'queue' };
     } catch (e) {
       log(`agent · message for a helper refused: ${String(e?.message ?? e).slice(0, 200)}`);
@@ -1799,6 +1925,7 @@ ${note.text}
         for (const [key, entry] of [...pending.entries()]) {
           if (entry.sessionId !== sessionId && !helpers?.has(entry.sessionId)) continue;
           pending.delete(key);
+    if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
           try { await rt.gw.answerEvent({ clientId: entry.clientId ?? rt.clientId, eventId: entry.eventId, outcome: want === 'bypass' ? 'allowed-once' : 'rejected' }); settled++; } catch { /* already answered */ }
         }
       }
@@ -1825,6 +1952,7 @@ ${note.text}
     if (!entry) throw new AgentUnavailable('That question is no longer waiting for an answer.', 'approval-gone');
     if (!rt?.hp.running) throw new AgentUnavailable('That question expired because the coding assistant restarted. Ask again.', 'approval-gone');
     pending.delete(key);
+    if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
     try {
       await rt.gw.answerEvent({ clientId: entry.clientId ?? rt.clientId, eventId: entry.eventId, outcome: decision === 'approve' ? 'allowed-once' : 'rejected' });
     } catch (e) {
@@ -2012,9 +2140,10 @@ ${note.text}
       turn.reattach({ onFrame, signal });
       return { ended: turn.ended.promise.then(() => undefined), live: true };
     }
-    const last = requestId ? [c?.last, ...(c?.woken ?? [])].find(l => l && l.requestId === requestId) : null;
+    const last = requestId ? [c?.last, ...(c?.woken ?? [])].find(l => l && l.requestId === requestId && !l.evicted && !l.replayed) : null;
     if (!last) return null;
     last.taken = true;
+    last.replayed = true;
     if (c.woken) c.woken = c.woken.filter(w => !w.taken);
     onFrame({ type: 'start', model: last.model, contextMax: last.contextMax, demo: false, remoteModel: last.remoteModel, agent: true, mode: last.mode, sessionId: last.sessionId, requestId: last.requestId, skills: [], resumed: true });
     onFrame({ type: 'resync', content: last.content, reasoning: last.reasoning });
@@ -2023,6 +2152,11 @@ ${note.text}
     for (const agent of last.agents ?? []) onFrame({ type: 'agent', agent });
     for (const frame of last.closingNotes ?? []) onFrame(frame);
     if (last.terminal) onFrame(last.terminal);
+    if (!c?.turn) {
+      evictLastPayload(last);
+      const li = lastLru.indexOf(chatId);
+      if (li >= 0) lastLru.splice(li, 1);
+    }
     return { ended: Promise.resolve(), live: false };
   }
   function pendingFor(chatId) {
@@ -2140,13 +2274,23 @@ ${note.text}
   }
 
   async function close() {
+    clearIdleReap();
     for (const c of chats.values()) { c.wake?.close(); c.wake = null; }
     const r = rt; rt = null;
     if (r) { r.events?.close(); r.gw.close(); await r.hp.stop(); }
   }
 
   /** Let go of a chat's Harness session mapping (a task starts every run in a session of its own). */
-  function forget(chatId) { if (chats.get(chatId)?.turn) return; chats.get(chatId)?.wake?.close(); delete sessionMap[chatId]; chats.delete(chatId); persist(); }
+  function forget(chatId) {
+    if (chats.get(chatId)?.turn) return;
+    chats.get(chatId)?.wake?.close();
+    const li = lastLru.indexOf(chatId);
+    if (li >= 0) lastLru.splice(li, 1);
+    delete sessionMap[chatId];
+    chats.delete(chatId);
+    persist();
+    scheduleIdleReap();
+  }
 
   function helperState(chatId, helperId) {
     const c = chats.get(chatId);
@@ -2156,7 +2300,7 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap }) };
+  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
 }
 
 /** A goal that stopped by itself, in words. */
@@ -2183,10 +2327,16 @@ export function plainGoalError(e) {
   return 'The goal could not be changed right now. Try again in a moment.';
 }
 
-/** The Harness session of a chat that existed before the agent did knows nothing; carry a bounded summary. */
+/** The Harness session of a chat that existed before the agent did (or moved folders) knows nothing; carry a bounded summary including prior tool actions. */
 export function withEarlierConversation(history, message) {
-  const rows = history.filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim()).slice(-12);
+  const rows = history.filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && (m.content.trim() || (Array.isArray(m.agentTools) && m.agentTools.length))).slice(-12);
   if (!rows.length) return message;
-  const text = rows.map(m => `${m.role}: ${m.content.length > 1500 ? `${m.content.slice(0, 1499)}…` : m.content}`).join('\n');
+  const text = rows.map(m => {
+    const toolsNote = m.role === 'assistant' && Array.isArray(m.agentTools) && m.agentTools.length
+      ? ` [tools: ${m.agentTools.slice(0, 8).map(t => `${t.name}${t.preview ? ` ${String(t.preview).slice(0, 80)}` : ''} (${t.state ?? 'done'})`).join(', ')}]`
+      : '';
+    const body = m.content.length > 1500 ? `${m.content.slice(0, 1499)}…` : m.content;
+    return `${m.role}:${toolsNote} ${body}`.replace(':  ', ': ');
+  }).join('\n');
   return `Earlier in this conversation, before you were given tools:\n${text}\n\nCurrent message:\n${message}`;
 }

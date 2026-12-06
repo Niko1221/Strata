@@ -23,7 +23,7 @@ class FamilyName(unittest.TestCase):
     def test_old_configs(self):
         self.assertEqual(default_model_name({}), "qwen3.8-flash-next")
         self.assertEqual(default_model_name({"arch": "something-else"}), "qwen3.8-flash-next")
-        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe"})
+        self.assertEqual(set(FAMILY_MODEL_NAMES), {"qwen4exp", "qwen35moe", "hy4-flash", "qwen4exp_q4_lite"})   # hy4-flash: the Hy4-Flash GGUF engine's config names its model; qwen4exp_q4_lite: Qwen4-35B-A3B (qwen4_family.ARCH)
 
 
 if __name__ == "__main__":

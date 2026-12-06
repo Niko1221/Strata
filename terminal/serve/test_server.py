@@ -6228,6 +6228,7 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("running out of RAM", engine.death_note())
 
     def test_death_note_names_a_finite_rttime_limit_on_signal_9(self):
+        self._as_a_posix_pc()
         # #3238: a hard RLIMIT_RTTIME of 0 (PipeWire without rtkit) kills with -9 and no OOM; say so, not "out of RAM"
         import sys
         import tempfile
@@ -6254,6 +6255,7 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("SIGSEGV", note)
 
     def test_a_crash_the_system_reports_is_not_blamed_on_ram(self):
+        self._as_a_posix_pc()
         # #7245: the 0.1.69 Windows host-copy overrun ended the engine with 0xC0000005 (an access violation); the note told the reporter it was
         # "running out of RAM" and to close programs. A crash code, a signal that is a crash and an exit nobody can read on Windows are not RAM.
         import tempfile
@@ -6282,6 +6284,24 @@ class SilentEngine(unittest.TestCase):
         with mock.patch.object(sys, "platform", "win32"):
             return engine.death_note()
 
+    def _as_a_posix_pc(self):
+        """For the rest of the test the engine's exit status is read as a Linux / macOS PC reads it: a negative status is a signal (-11 SIGSEGV, -9 the kernel's kill).  Windows has no
+        signals, so there the same numbers are plain numbers (engines.engine_exit_words / engine_crashed look at os.name, and death_note at sys.platform), which is right for a
+        Windows PC and why the tests that pin the signal wording have to describe the Linux PC on every host, as the tests for the Windows words describe the Windows one (_on_windows)."""
+        from unittest import mock
+        from serve.server_parts import engines
+        real_os = engines.os
+
+        class PosixOs:
+            name = "posix"
+
+            def __getattr__(self, attr):
+                return getattr(real_os, attr)
+
+        for patch in (mock.patch.object(sys, "platform", "linux"), mock.patch.object(engines, "os", PosixOs())):
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_an_exit_nobody_can_read_is_not_called_ram_on_windows(self):
         # the reporter's text said "status unavailable": nothing points at memory, and Windows does not end programs for it
         import tempfile
@@ -6299,6 +6319,7 @@ class SilentEngine(unittest.TestCase):
             self.assertIn("running out of RAM", engine.death_note() if sys.platform != "win32" else "running out of RAM")   # Linux keeps its hint
 
     def test_ram_is_still_named_when_the_log_or_the_kill_says_so(self):
+        self._as_a_posix_pc()
         import tempfile
         engine = self.bare(0.3)
         with tempfile.TemporaryDirectory() as d:

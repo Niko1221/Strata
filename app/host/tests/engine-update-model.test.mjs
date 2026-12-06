@@ -199,14 +199,14 @@ test('the notice for a newer engine stays an ordinary quiet card: no toast, no b
 
 test('offline, the update says nothing by itself: the dialog opens only from a button and shows only what the host reports', () => {
   const settings = src('src/components/SettingsUpdates.tsx');
-  assert.match(settings, /onClick=\{\(\) => setConfirm\(name === 'Strata' \? 'update-strata' : 'update-engine'\)\}/, 'the button opens the confirmation; nothing opens it on a timer or on a failed check');
+  assert.match(settings, /onClick=\{\(\) => \{ setConfirmError\(''\); setConfirm\(name === 'Strata' \? 'update-strata' : 'update-engine'\); \}\}/,'the button opens the confirmation; nothing opens it on a timer or on a failed check');
 });
 
 test('all nine languages carry the dialog\'s words with the same slots', () => {
   const langs = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
   const catalogs = Object.fromEntries(langs.map(l => [l, JSON.parse(src(`src/locales/upd-${l}.json`))]));
   const keys = Object.keys(catalogs.en);
-  assert.equal(keys.length, 17);
+  assert.equal(keys.length, 19);
   for (const l of langs) {
     assert.deepEqual(Object.keys(catalogs[l]), keys, l);
     for (const k of keys) {

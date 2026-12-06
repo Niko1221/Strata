@@ -369,24 +369,30 @@ def footprint(cfg: dict, config: Path | None = None) -> Footprint:
         v = _flag_value(args, flag)
         if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights and flag != "--ple-gguf":
             fp.weights.append(Path(v))
-    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop"):
-        for flag in ("--native", "--engram"):
+    if not fp.weights and str(cfg.get("arch") or "").lower() in ("hy4flash", "inkling2_loop", "ling32", "qwen4exp_q4_lite"):
+        for flag in ("--native", "--model", "--engram"):
             v = _flag_value(args, flag)
             if v and v.lower().endswith(".strata") and Path(v) not in fp.weights:
                 fp.weights.append(Path(v))
+    if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":      # Qwen4-35B-A3B: the PLE table is part of the model (a missing one is a missing weight)
+        v = _flag_value(args, "--ple-gguf")
+        if v and v.lower().endswith(".gguf") and Path(v) not in fp.weights:
+            fp.weights.append(Path(v))
     if not fp.weights:
         fp.weights = [Path(a) for a in args if a.lower().endswith(".gguf")][:1]
     pack = _flag_value(args, "--pack")
     fp.pack = Path(pack) if pack else None
     mtp = _flag_value(args, "--mtp")
-    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() else None
+    fp.mtp = Path(mtp) if mtp and not mtp.isdigit() and not mtp.startswith("--") else None      # a Hy4-Flash GGUF's --mtp is a switch (--draft-tokens 3 follows), not a folder
+    if str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite":
+        fp.mtp = None                                                                            # Qwen4's sidecar (a file, or the GGUF build's rt folder) is a config key serve turns into flags, not a Flash-Next draft layer
     vision = cfg.get("vision")
     if isinstance(vision, dict) and vision.get("mmproj"):
         fp.mmproj = Path(str(vision["mmproj"]))
         fp.pictures_wanted = True
     elif "--vision" in args:
         v = _flag_value(args, "--vision")
-        if v and not v.startswith("--") and v.lower().endswith(".strata"):
+        if v and not v.startswith("--") and (v.lower().endswith(".strata") or (v.lower().endswith(".gguf") and str(cfg.get("arch") or "").lower() == "qwen4exp_q4_lite")):
             fp.mmproj = Path(v)
         fp.pictures_wanted = True
     fp.data_dir = data_dir_of(fp)

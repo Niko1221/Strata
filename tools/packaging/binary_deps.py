@@ -31,6 +31,10 @@ WINDOWS_OS = (
     "userenv.dll", "netapi32.dll", "wininet.dll", "winhttp.dll", "dxgi.dll", "d3d11.dll", "d3d12.dll", "dwmapi.dll",
     "dxcore.dll", "wtsapi32.dll", "ncrypt.dll", "normaliz.dll", "api-ms-win-*.dll", "ext-ms-win-*.dll", "hid.dll",
     "opengl32.dll", "glu32.dll", "wldap32.dll", "authz.dll", "msi.dll", "propsys.dll", "uxtheme.dll", "dnsapi.dll",
+    # Intel's OpenMP runtime (libiomp5md.dll, bundled with the Windows SYCL packages) imports these two Windows System32 DLLs
+    # (code-signature verification and image-help); every Windows 10/11 has them. package_engine --verify refused the Windows
+    # SYCL Inkling package for them (0.2.25 lane).
+    "wintrust.dll", "imagehlp.dll",
 )
 # Installed by the GPU driver into System32 (never redistributable by us): the CUDA driver API, the NVIDIA management library,
 # and the AMD / Intel user-mode driver pieces the driver package owns.

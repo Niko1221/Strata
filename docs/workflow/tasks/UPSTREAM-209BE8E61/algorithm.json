@@ -1,0 +1,58 @@
+{
+ "taskId": "UPSTREAM-209BE8E61",
+ "title": "Алгоритм проверки кандидата мержа",
+ "nodes": [
+  {
+   "id": "start",
+   "label": "Кандидат f0343f3d2 на G2",
+   "shape": "start"
+  },
+  {
+   "id": "build",
+   "label": "cmake q4_lite geom: сборка strata.exe",
+   "shape": "process"
+  },
+  {
+   "id": "parity",
+   "label": "parity/smoke: Qwen3.6 KAT и Qwen4 Abiray",
+   "shape": "process"
+  },
+  {
+   "id": "fast",
+   "label": "fast 32k повтор x3 через агентный сценарий",
+   "shape": "process"
+  },
+  {
+   "id": "patch",
+   "label": "PATCH.diff = git diff upstream..candidate",
+   "shape": "process"
+  },
+  {
+   "id": "finish",
+   "label": "G4 FAST_RUN_REPORT готов",
+   "shape": "end"
+  }
+ ],
+ "edges": [
+  {
+   "from": "start",
+   "to": "build"
+  },
+  {
+   "from": "build",
+   "to": "parity"
+  },
+  {
+   "from": "parity",
+   "to": "fast"
+  },
+  {
+   "from": "fast",
+   "to": "patch"
+  },
+  {
+   "from": "patch",
+   "to": "finish"
+  }
+ ]
+}

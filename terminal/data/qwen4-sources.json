@@ -1,0 +1,7 @@
+{
+ "note": "Download sources for Qwen4-35B-A3B (Qwen4-35B-A3B-Compact / Balanced / Ultra.strata, the PLE-Q4 / PLE-Q8_0 .gguf tables, -MTP.strata, -Vision.strata and -Loop.safetensors). THE RELEASE SWITCH is the word `released`: true (0.2.26, flipped for the release) = the family is in every model list and these sources are used in order; false = the model is not published, the sources below are ignored, and the family is offered only for files on the disk, a source set by hand (STRATA_QWEN4_SOURCE, the config key qwen4_source) or STRATA_QWEN4_SHOW=1. The Hugging Face repo is public. Never the owner's R2 bucket: it is internal only.",
+ "released": true,
+ "sources": [
+  {"kind": "http", "base": "https://huggingface.co/strata-engine/Qwen4-35B-A3B-Strata/resolve/main"}
+ ]
+}

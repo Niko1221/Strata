@@ -401,6 +401,7 @@ class PreTokenizerType(unittest.TestCase):
 
     def test_known_types(self):
         self.assertEqual(ST.pre_tokenizer_kind("qwen35"), "qwen35")
+        self.assertEqual(ST.pre_tokenizer_kind("qwen4"), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind("qwen2"), "qwen2")
         self.assertEqual(ST.pre_tokenizer_kind(None), "qwen35")
         self.assertEqual(ST.pre_tokenizer_kind(""), "qwen35")
@@ -419,7 +420,7 @@ class PreTokenizerType(unittest.TestCase):
         self.assertEqual(q2, ["a", "\u0301-"])
 
     def test_unknown_types_are_refused_with_the_name(self):
-        for p in ("qwen3", "qwen4", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
+        for p in ("qwen3", "qwen5", "default", "gpt2", "llama-bpe", "joyai-llm", "Qwen35", " qwen35"):
             with self.subTest(p):
                 self.assertIsNone(ST.pre_tokenizer_kind(p))
                 with self.assertRaises(ST.UnknownPreTokenizer) as cm:
@@ -434,7 +435,7 @@ class PreTokenizerType(unittest.TestCase):
         from gguf_writer import GGUFWriter
         w = GGUFWriter()
         w.add("tokenizer.ggml.model", "gpt2")
-        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.pre", "qwen5")
         w.add("tokenizer.ggml.tokens", ["a", "b"], "array:string")
         w.add("tokenizer.ggml.merges", ["a b"], "array:string")
         with tempfile.TemporaryDirectory() as d:
@@ -446,7 +447,36 @@ class PreTokenizerType(unittest.TestCase):
             w.add("tokenizer.ggml.merges", ["a b"], "array:string")
             ok = ST.Tokenizer.from_gguf(w.write(Path(d) / "y.gguf"))
             self.assertEqual(ok.pre, "qwen35")
+            self.assertFalse(ok.ignore_merges)
             self.assertEqual(ok.encode("ab"), [2])
+
+    def test_qwen4_uses_qwen35_split_with_ignore_merges(self):
+        import tempfile
+        from gguf_writer import GGUFWriter
+        toks = ["a", "b", "c", "ab", "abc", "a\u0301", "\u0301-"]
+        q4 = ST.Tokenizer(toks, ["a b"], None, "qwen4")
+        q35 = ST.Tokenizer(toks, ["a b"], None, "qwen35")
+        self.assertTrue(q4.ignore_merges)
+        self.assertFalse(q35.ignore_merges)
+        self.assertEqual(q4._split("a\u0301-"), ["a\u0301", "-"])
+        # Whole piece "abc" is in vocab: qwen4 takes it directly without running BPE merges; qwen35 runs merges ("ab", "c").
+        self.assertEqual(q4.encode("abc"), [4])
+        self.assertEqual(q35.encode("abc"), [3, 2])
+        w = GGUFWriter()
+        w.add("tokenizer.ggml.model", "gpt2")
+        w.add("tokenizer.ggml.pre", "qwen4")
+        w.add("tokenizer.ggml.tokens", ["a", "b", "c", "ab", "abc"], "array:string")
+        w.add("tokenizer.ggml.merges", ["a b"], "array:string")
+        with tempfile.TemporaryDirectory() as d:
+            gp = w.write(Path(d) / "qwen4.gguf")
+            ok = ST.Tokenizer.from_gguf(gp)
+            self.assertEqual(ok.pre, "qwen4")
+            self.assertTrue(ok.ignore_merges)
+            self.assertEqual(ok.encode("abc"), [4])
+            cfg = ST.extract(gp, Path(d) / "pack")
+            self.assertEqual(cfg["pre"], "qwen4")
+            self.assertTrue(cfg["ignore_merges"])
+            self.assertEqual(cfg["pre_pattern"], ST.QWEN35_PATTERN)
 
     def test_accepted_types_split_as_before(self):
         rnd = random.Random(7)

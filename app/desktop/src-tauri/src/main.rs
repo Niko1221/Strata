@@ -181,6 +181,21 @@ mod job {
         pub fn assign_current(&self) -> bool {
             self.assign_raw(unsafe { GetCurrentProcess() })
         }
+
+        /// Stop ending the job's processes when its last handle closes: they keep running after this app exits. Only the app updater asks,
+        /// when the installer could not be started outside the job and must outlive the app.
+        pub fn disarm(&self) -> bool {
+            unsafe {
+                let mut info = ExtendedLimits::default();
+                info.basic.limit_flags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+                SetInformationJobObject(
+                    self.0,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    &mut info as *mut ExtendedLimits as *mut c_void,
+                    std::mem::size_of::<ExtendedLimits>() as u32,
+                ) != 0
+            }
+        }
     }
 
     impl Drop for Job {
@@ -196,6 +211,12 @@ mod job {
 /// process ends, by any route, and that is the moment the job ends what is left in it.
 #[cfg(windows)]
 static APP_JOB: std::sync::OnceLock<job::Job> = std::sync::OnceLock::new();
+
+/// Make the app's kill-on-close job leave its processes alone when the app exits (the installer is one of them). False if there is no such job.
+#[cfg(windows)]
+pub(crate) fn disarm_app_job() -> bool {
+    APP_JOB.get().map(|job| job.disarm()).unwrap_or(false)
+}
 
 /// Is the app inside a job object right now? Always false off Windows.
 fn app_is_contained() -> bool {
@@ -297,6 +318,24 @@ const PREFERRED_PORT: u16 = 47831;
 /// person (the chats and settings saved on the page belong to the port, so a different port starts empty) (#3402).
 static PORT_NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+fn port_conflict_notice(wanted: u16, used: u16, bind_kind: std::io::ErrorKind) -> String {
+    match bind_kind {
+        // WSAEACCES on Windows Hyper-V / WSL reserved port ranges (#7244): nobody listens on it; skip HTTP connect and holder_of timeouts!
+        std::io::ErrorKind::PermissionDenied => shell::reserved_notice(wanted, used),
+        std::io::ErrorKind::AddrInUse => {
+            // A model started from the Terminal (`strata launch`, port 8080 unless told otherwise) is the usual holder: say so (#6278).
+            if health_answer(wanted) == identity::Answer::ModelServer {
+                identity::terminal_notice(wanted, used)
+            } else if shell::holder_of(wanted) == shell::Holder::Nobody {
+                shell::reserved_notice(wanted, used)
+            } else {
+                shell::busy_notice(wanted, used)
+            }
+        }
+        _ => shell::reserved_notice(wanted, used),
+    }
+}
+
 fn pick_stable_port() -> Result<u16, String> {
     // The person may have chosen a port in Settings (shell-prefs.json); otherwise the app's usual one.
     let wanted = shell::wanted_port(&shell::read_prefs(), PREFERRED_PORT);
@@ -306,7 +345,7 @@ fn pick_stable_port() -> Result<u16, String> {
             drop(listener);
             Ok(wanted)
         }
-        Err(_) => {
+        Err(bind_err) => {
             // #7244: the port used the last time this one could not be bound, if it is free now (the page's chats and settings belong to the
             // port, so one fallback port kept across starts keeps them in one place); else a new free one, remembered for the next start.
             let remembered = shell::read_fallback(wanted).filter(|p| TcpListener::bind(("127.0.0.1", *p)).is_ok());
@@ -318,16 +357,7 @@ fn pick_stable_port() -> Result<u16, String> {
                     port
                 }
             };
-            // A model started from the Terminal (`strata launch`, port 8080 unless told otherwise) is the usual holder: say so (#6278).
-            let by_terminal = health_answer(wanted) == identity::Answer::ModelServer;
-            // Nobody listens on it (the connection is refused): the system keeps that port back (WSL mirrored networking, Hyper-V, Docker), #7244.
-            let notice = if by_terminal {
-                identity::terminal_notice(wanted, used)
-            } else if shell::holder_of(wanted) == shell::Holder::Nobody {
-                shell::reserved_notice(wanted, used)
-            } else {
-                shell::busy_notice(wanted, used)
-            };
+            let notice = port_conflict_notice(wanted, used, bind_err.kind());
             *PORT_NOTICE.lock().unwrap() = Some(notice);
             Ok(used)
         }
@@ -409,6 +439,18 @@ fn hide_console(cmd: &mut Command) {
 #[cfg(not(windows))]
 fn hide_console(_cmd: &mut Command) {}
 
+/// Fast occupancy check (<0.1 ms) without sending a TCP SYN: if `bind` succeeds, nobody has bound the port yet, avoiding
+/// Windows' 500 ms loopback TCP SYN retransmission stall when `connect_timeout` hits an unbound socket.
+fn port_is_bound(port: u16) -> bool {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(listener) => {
+            drop(listener);
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 /// Wait until the host answers `/api/health`, or give up.
 fn wait_for_health(
     port: u16,
@@ -423,6 +465,11 @@ fn wait_for_health(
         if let Some(why) = exited() {
             return Err(format!("the Strata App Host stopped before it became healthy: {why}"));
         }
+        if !port_is_bound(port) {
+            last = "the host has not bound the port yet".into();
+            std::thread::sleep(Duration::from_millis(15));
+            continue;
+        }
         // The App Host's own answer only (#6278): the Terminal's model server also answers 200 on /api/health.
         match ureq_get(&url) {
             Ok((status, body)) => match identity::classify_health(&status, &body) {
@@ -432,7 +479,7 @@ fn wait_for_health(
             },
             Err(e) => last = e,
         }
-        std::thread::sleep(Duration::from_millis(250));
+        std::thread::sleep(Duration::from_millis(50));
     }
     Err(format!("the Strata App Host did not become healthy at {url}: {last}"))
 }
@@ -595,17 +642,28 @@ fn start_host(app: &tauri::AppHandle) -> Result<u16, String> {
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("could not start the App Host on {}: {e}", node.display()))?;
-    if let Some(log) = log {
-        let ring = desktoplog::Ring::default();
+    let ready_rx = if let Some(log) = log {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
         if let Some(out) = child.stdout.take() {
-            desktoplog::tee(out, "host", false, ring.clone(), log.clone());
+            desktoplog::tee_with_wake(out, "host", false, None, log.clone(), Some(tx));
         }
         if let Some(err) = child.stderr.take() {
-            desktoplog::tee(err, "host", true, ring, log);
+            desktoplog::tee(err, "host", true, None, log);
         }
-    }
+        Some(rx)
+    } else {
+        None
+    };
     *app.state::<HostProcess>().0.lock().unwrap() = Some(child);
     *app.state::<HostPort>().0.lock().unwrap() = Some(port);
+
+    // Give Node ~60 ms to initialize and bind (or wake immediately once it prints its ready line) before probing.
+    match ready_rx {
+        Some(rx) => {
+            let _ = rx.recv_timeout(Duration::from_millis(60));
+        }
+        None => std::thread::sleep(Duration::from_millis(60)),
+    }
 
     let state_app = app.clone();
     wait_for_health(port, Duration::from_secs(60), move || {
@@ -629,7 +687,7 @@ const HOST_STOP_SECONDS: u64 = 60;
 /// Terminal's `strata runtime start`) are not touched. If the host does not finish in time it is ended, and the
 /// engines are ended by the job object (Windows) or by their owners following the host (`--die-with-pid`).
 #[cfg(not(target_os = "linux"))]
-fn stop_host(app: &tauri::AppHandle) {
+pub(crate) fn stop_host(app: &tauri::AppHandle) {
     let port = app.try_state::<HostPort>().and_then(|s| *s.0.lock().unwrap());
     let token = app.try_state::<ShutdownToken>().and_then(|s| s.0.lock().unwrap().clone());
     if let Some(state) = app.try_state::<HostProcess>() {
@@ -981,11 +1039,7 @@ fn run_embedded() {
     builder
         // First, as the plugin requires: a second launch ends here after telling the running app to show itself.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            shell::show_main(app);
         }))
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -1588,5 +1642,19 @@ mod tests {
         // a layout without the built UI or the host is refused in plain words
         assert!(host_command(&scratch("empty"), 1, "x").unwrap_err().contains("App Host entry is missing"));
         let _ = std::fs::remove_dir_all(&res);
+    }
+
+    #[test]
+    fn permission_denied_port_skips_tcp_probes_and_fast_occupancy_check_works() {
+        let t0 = Instant::now();
+        let notice = port_conflict_notice(47831, 51234, std::io::ErrorKind::PermissionDenied);
+        assert_eq!(notice, "reserved:47831:51234");
+        assert!(t0.elapsed() < Duration::from_millis(20));
+
+        let held = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = held.local_addr().unwrap().port();
+        assert!(port_is_bound(port));
+        drop(held);
+        assert!(!port_is_bound(port));
     }
 }

@@ -125,5 +125,7 @@ node_modules/
 /terminal/.venv-build/
 /.venv-build/
 
+# scratch folder of local audit scripts (never committed)
+_tmp_audit/
 # локальная копия llama.cpp для сборки (1,2 ГБ; в онлайн не нужна)
 /third_party/llama.cpp

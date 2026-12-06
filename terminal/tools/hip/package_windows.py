@@ -89,6 +89,7 @@ def main() -> int:
     ap.add_argument("--vision-cpu", type=Path, help="strata-vision.exe built for the CPU (tools/vision, STRATA_PORTABLE=ON)")
     ap.add_argument("--vision-hip", type=Path, help="strata-vision-hip.exe built for the same archs (STRATA_VISION_HIP=ON)")
     ap.add_argument("--split-2", type=Path, help="strata-split-2.exe built with STRATA_BUILD_SPLIT=ON (packaged as strata-split-2-amd.exe)")
+    ap.add_argument("--extra-exe", type=Path, action="append", default=[], help="one more program for the zip (e.g. strata-q4-lite.exe of a SHAPE=q4_lite package): copied beside the others, its ROCm DLL imports followed too")
     a = ap.parse_args()
     archs = [x for x in re.split(r"[;, ]+", a.archs) if x]
     rbin = a.rocm / "bin"
@@ -107,6 +108,7 @@ def main() -> int:
             split2 = cand
     if split2 is not None and split2.is_file():
         extras.append((split2, "strata-split-2-amd.exe"))
+    extras += [(src, src.name) for src in a.extra_exe]
     for src, name in extras:
         shutil.copy2(src, stage / name)
 

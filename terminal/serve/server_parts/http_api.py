@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 import os
 import re
 import socket
@@ -363,7 +364,7 @@ def load_shared_settings(path, warn=print, *, hy4: bool = False) -> dict:
     return out
 
 
-def clean_shared_defaults(d, hy4: bool = False) -> dict:
+def clean_shared_defaults(d, hy4: bool = False, qwen4: bool = False, ling32: bool = False) -> dict:
     """The Chat settings other apps get (POST /settings): only known keys, each checked; ValueError names a bad one."""
     if d is None:
         return {}
@@ -375,13 +376,18 @@ def clean_shared_defaults(d, hy4: bool = False) -> dict:
             continue
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
         if key == "reasoning_effort":
-            if hy4 and value == "xhigh":
+            if value is False or (isinstance(value, str) and value.strip().lower() in ("off", "false", "disabled")):
+                value = "none"                                  # Off in the words a config or a client writes (the run-config check of the app accepts off): the one word the server keeps is none
+            elif hy4 and value == "xhigh":
                 value = "max"
             elif hy4 and value == "no_think":
                 value = "none"
-            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 else ()):    # Hy4's template also has max
-                raise ValueError("reasoning_effort: none, low, medium, high or max" if hy4
-                                 else "reasoning_effort: none, low, medium or high")
+            elif qwen4 and value == "max":
+                value = "xhigh"                                 # (the app's check accepts max for Qwen4; the request side maps it the same way, qwen4_dialect.EFFORT)
+            if value not in ("none", "low", "medium", "high") + (("max",) if hy4 or ling32 else ()) + (("xhigh",) if qwen4 else ()):    # Hy4's template also has max (so does Ling's config check), Qwen4-35B-A3B's thinking effort has xhigh
+                raise ValueError("reasoning_effort: none, off, low, medium, high or max" if hy4 or ling32
+                                 else "reasoning_effort: none, off, low, medium, high or xhigh" if qwen4
+                                 else "reasoning_effort: none, off, low, medium or high")
         elif key == "temperature":
             if not number or not 0 <= value <= 2:
                 raise ValueError("temperature: 0..2")
@@ -578,6 +584,18 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
                 raise SystemExit(f"[strata] config sampling.experimental_speed_projection={value!r}: expected true or "
                                  "false (the default for requests that leave it out, when the engine has the vector)")
             out[key] = value
+        elif key == "loop_passes":
+            if not number or not math.isfinite(float(value)) or value != int(value) or int(value) < 1:
+                raise SystemExit(f"[strata] config sampling.loop_passes={value!r}: expected an integer >= 1")
+            out[key] = int(value)
+        elif key == "loop_cd_omega":
+            if not number or not math.isfinite(float(value)):
+                raise SystemExit(f"[strata] config sampling.loop_cd_omega={value!r}: expected a finite number")
+            out[key] = float(value)
+        elif key == "loop_cd_thinking":
+            if not isinstance(value, bool):
+                raise SystemExit(f"[strata] config sampling.loop_cd_thinking={value!r}: expected true or false")
+            out[key] = value
         else:
             print(f"[strata] config sampling.{key}={value!r}: unknown key, ignored", flush=True)
     return out
@@ -601,7 +619,7 @@ def check_request_sampling(req) -> None:
             req["penalty_last_n"] = rl      # 0 and -1 (off / the whole context) keep the engine's default window
     for key, integer in (("temperature", False), ("top_p", False), ("min_p", False), ("presence_penalty", False),
                          ("frequency_penalty", False), ("repetition_penalty", False), ("top_k", True),
-                         ("penalty_last_n", True), ("seed", True)):
+                         ("penalty_last_n", True), ("seed", True), ("loop_passes", True), ("loop_cd_omega", False)):
         value = (req or {}).get(key)
         if value is None:
             continue
@@ -620,10 +638,17 @@ def check_request_sampling(req) -> None:
             req[key] = value = num
         if isinstance(value, bool) or not isinstance(value, int if integer else (int, float)):
             raise ValueError(f"{key}: {'an integer' if integer else 'a number'}")
+        if not integer and not math.isfinite(float(value)):
+            raise ValueError(f"{key}: a finite number")
+        if key == "loop_passes" and value < 1:
+            raise ValueError("loop_passes: an integer >= 1")
+    lct = (req or {}).get("loop_cd_thinking")
+    if lct is not None and not isinstance(lct, bool):
+        raise ValueError("loop_cd_thinking: true or false")
 
 
 # the API's model name per model family (the GGUF architecture, "arch" in the config) when the config names none
-FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b"}
+FAMILY_MODEL_NAMES = {"qwen4exp": "qwen3.8-flash-next", "qwen35moe": "qwen3.6-35b-a3b", "hy4-flash": "hy4-flash", "qwen4exp_q4_lite": "qwen4-35b-a3b"}
 
 
 # The sampling each model card recommends ("Best Practices"), used when neither the request, the Chat settings nor the
@@ -639,7 +664,13 @@ MODEL_CARD_SAMPLING = {
     # Hy4-Flash (HY-4-Flash-200B): HuggingFace model card defaults when request/config omits sampling
     "hy4flash": {"thinking": {"temperature": 0.9, "top_p": 1.0},
                  "instruct": {"temperature": 0.9, "top_p": 1.0}},
+    # Ling-3.2-Air: the sampling of the engine's run mode (tools/ling32_tokenizer.py SAMPLING_DEFAULTS, P1-RESULTS.md): temperature 0.6, top_p 0.95, top_k 20, both thinking states
+    "ling32": {"thinking": {"temperature": 0.6, "top_p": 0.95, "top_k": 20},
+               "instruct": {"temperature": 0.6, "top_p": 0.95, "top_k": 20}},
 }
+# Qwen4-35B-A3B (arch qwen4exp_q4_lite; serve/qwen4_dialect.py SAMPLING_THINKING / SAMPLING_NON_THINKING): thinking 1.0 / 0.95 / 20, non-thinking 0.7 / 0.8 / 20 with presence penalty 1.5
+MODEL_CARD_SAMPLING["qwen4exp_q4_lite"] = {"thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 20},
+                                           "instruct": {"temperature": 0.7, "top_p": 0.8, "top_k": 20, "presence_penalty": 1.5}}
 # Inkling-2-Mini (#7092): the model card's own sampling is the generation_config.json of thinkingmachines/Inkling-2-Mini (read 2026-11-25):
 # {"do_sample": true, "temperature": 1.0}.  The README names no other sampling value (no top_p, top_k, min_p or penalty), so only the temperature is set here and the
 # engine keeps its own top_k 64 / top_p 1.0.  Before, a request that named nothing got the engine's temperature 0 (greedy), which can loop.
@@ -751,10 +782,63 @@ _ON_DEMAND_NOT_WITH = ("--kv-grow", "--batch", "--slots", "--peer-device", "--ex
                        "--expert-cache-device3")
 
 
+#: The engine flags that switch the picture reader on (a bare `--vision`, or `--vision <file>` of a .strata build) and the two that tune it.
+_VISION_FLAGS_WITH_VALUE = ("--vision-device", "--vision-max-pixels")
+
+
+def _say_line(line: str) -> None:
+    print(line, flush=True)
+
+
+def strip_vision_flags(args) -> list:
+    """`args` without --vision (and its file, when it has one) and without --vision-device / --vision-max-pixels (and their values)."""
+    out, items, i = [], [str(a) for a in args or []], 0
+    while i < len(items):
+        item = items[i]
+        nxt = items[i + 1] if i + 1 < len(items) else None
+        if item == "--vision":
+            i += 2 if nxt is not None and not nxt.startswith("--") else 1
+        elif item in _VISION_FLAGS_WITH_VALUE:
+            i += 2 if nxt is not None else 1
+        else:
+            out.append(item)
+            i += 1
+    return out
+
+
+def vision_policy(cfg: dict, say=None) -> dict:
+    """The Models page's Read pictures box is the person's word (GitHub #5266: a run config with "ui_vision_enabled": false still carried --vision and a "vision" section, so every start, and an engine
+    update's test start, started the picture reader).  With the box off the engine starts WITHOUT --vision and without a reader whatever the args and the section say; the section stays in the file for when
+    the box is ticked again.  A config without the key (or with it true) is untouched."""
+    if cfg.get("ui_vision_enabled") is not False:
+        return cfg
+    args = list(cfg.get("args") or [])
+    if not cfg.get("vision") and "--vision" not in args:
+        return cfg
+    out = {k: v for k, v in cfg.items() if k != "vision"}
+    out["args"] = strip_vision_flags(args)
+    (say or _say_line)("[strata] images: Read pictures is off for this model: no picture reader is started")
+    return out
+
+
+def text_only_after_reader_failure(cfg: dict, error, say=None) -> dict:
+    """The picture reader did not start (GPU, then CPU: it crashed, its file is gone, the card refused it): the engine never stops for that.  The config without the reader and without --vision, and one plain line."""
+    why = " ".join(str(error).split())[:240]
+    out = {k: v for k, v in cfg.items() if k != "vision"}
+    out["args"] = strip_vision_flags(list(cfg.get("args") or []))
+    line = (f"[strata] images: the picture reader did not start ({why}); the model starts without it and answers text only. "
+            "Turn Read pictures off in the Models page to stop this message")
+    (say or _say_line)(line)
+    return out
+
+
 def with_component_engine(cfg: dict) -> dict:
     """A run config that names "component:strata-engine" gets the engine package for this PC: the path in `exe`, and
     the package's own folder first on the library path (the GPU runtime libraries ship beside the binary)."""
     if not engine_component.is_reference(cfg.get("exe")):
+        exe = cfg.get("exe")
+        if isinstance(exe, str) and exe and os.path.isabs(exe) and isinstance(cfg.get("vision"), dict):          # an absolute engine path: its own package's reader, never an older engine's (#5266)
+            return with_current_reader(cfg, Path(exe).parent)
         return cfg
     cfg = dict(cfg)
     cfg["exe"] = _component_exe(cfg["exe"], cfg)

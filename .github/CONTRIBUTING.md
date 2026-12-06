@@ -67,6 +67,29 @@ an AI-generated summary of the diff is not a substitute for this explanation.
 - Prefer a small relevant regression check over tests that only restate the implementation. Documentation-only
   changes need link, example, and consistency checks; they do not require GPU builds.
 
+## Run the whole check before you merge
+
+`python tools/check` runs what GitHub's **Checks** workflow runs (Linux, Windows and macOS), one step at a time, and prints one table of
+passed, failed, skipped and not run. Run the **whole** step set, or at least every step your change can reach, on the platforms that differ:
+
+| Step | What it runs |
+|---|---|
+| `py-tests` | `pytest terminal/tests` (without `snapshot`) |
+| `py-serve` | `pytest terminal/serve` |
+| `py-tools` | `pytest terminal/tools/test_*.py tools/test_*.py` |
+| `host-typecheck`, `host-test`, `host-build` | `npm run typecheck`, `npm test`, `npm run build` in `app/host` |
+| `cmake-cpu` | the CPU CMake preset (MSVC on Windows), build and CTest |
+| `snapshot`, `docs` | the config snapshot (needs Node 24) and the documentation checks |
+
+- Running only the test folder next to the code you changed is not enough. A switch, a default, a model table or a data file
+  (for example a model's release word) changes tests in `terminal/tools`, `terminal/serve` and `app/host` too. A red check on `main` that
+  nobody looks at is worse than none: when a push goes red, fix the cause or the wrong test in the next change.
+- A test that is wrong for one platform is fixed for that platform (a fixture that describes the Linux PC pins it, a Windows
+  checkout reads its files with CRLF line ends). Never delete or skip a test to get green, and say in the commit why a test changed.
+- Windows: use a checkout with `core.autocrlf=true` (GitHub's runner has it) and the MSVC compiler; `python tools/check --only py-tests --shard 1/4`
+  runs a third of the test files for a machine that only allows short jobs. macOS: `py-tools` and the host steps (Chrome or Edge installed).
+- Report what you ran: the command, the platform and the table it printed.
+
 ## Show the validation you actually performed
 
 List exact commands, the revision and environment tested, and observed outcomes. Keep **passed**, **failed**,

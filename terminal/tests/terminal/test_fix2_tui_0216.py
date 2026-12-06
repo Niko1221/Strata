@@ -300,7 +300,7 @@ class FakeDrafterRunner:
 
     def run(self) -> list[str]:
         want = {"data_dir": "D", "mode": "auto", "model_name": "m", "backend": "cuda", "archs": [], "family": "qwen", "klass": "other", "mtp_here": True, "args": []}
-        r = Runner(S.LaunchSettings(family="qwen", model="Q2_0"), catalog=catalog(HW_12), emit=lambda e: self.events.append(e.text))
+        r = Runner(S.LaunchSettings(family="qwen", model="Q2_0", drafting="dflash2"), catalog=catalog(HW_12), emit=lambda e: self.events.append(e.text))      # a named drafter: the explicit download these words are about (#7918: Auto only offers it)
         with mock.patch.object(runner, "read_config", return_value={}), mock.patch.object(Runner, "drafting_inputs", return_value=want), \
                 mock.patch.object(Runner, "drafting_signals", return_value={}), mock.patch.object(drafting, "needs_conversion", return_value=False), \
                 mock.patch.object(drafting, "needs_pack", return_value=self.stock_missing), mock.patch.object(drafting, "needs_tuned", return_value=self.tuned_missing), \
@@ -464,7 +464,7 @@ class S7OneTerm(unittest.TestCase):
 
     def test_a_failed_drafter_download_does_not_say_mtp(self):
         with Home():
-            r = Runner(S.LaunchSettings(family="qwen", model="Q2_0"), catalog=catalog(HW_12), emit=lambda e: None)
+            r = Runner(S.LaunchSettings(family="qwen", model="Q2_0", drafting="dflash2"), catalog=catalog(HW_12), emit=lambda e: None)
             want = {"data_dir": "D", "mode": "auto", "model_name": "m", "backend": "cuda", "archs": [], "family": "qwen", "klass": "other", "mtp_here": True, "args": []}
             with mock.patch.object(runner, "read_config", return_value={}), mock.patch.object(Runner, "drafting_inputs", return_value=want), \
                     mock.patch.object(Runner, "drafting_signals", return_value={}), mock.patch.object(drafting, "needs_conversion", return_value=False), \

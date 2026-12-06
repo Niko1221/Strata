@@ -563,6 +563,10 @@ def install(argv) -> None:
             spec_note = intel_spec.apply_to_config(cfg, cards_used)
             if spec_note:
                 S.say("  " + spec_note)
+        if not split:                                       # one B-series card, no draft layer: --spec 2 (strata_control/intel_spec.py)
+            spec_note = intel_spec.apply_to_config(cfg, [sel])
+            if spec_note:
+                S.say("  " + spec_note)
         need = S.MODELS.get(model, {}).get("ram_gb", 0)
         sel_alch = sel["driver"] == "i915" or sel.get("devid") in ALCHEMIST_IDS
         if sel_alch and need and real_ram < need:

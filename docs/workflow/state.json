@@ -2289,6 +2289,84 @@
       },
       "createdAt": "2026-11-30T06:56:15+00:00",
       "updatedAt": "2026-11-30T12:09:43+00:00"
+    },
+    "UPSTREAM-209BE8E61": {
+      "taskId": "UPSTREAM-209BE8E61",
+      "gate": "G3",
+      "baseSha": "209be8e612f987e3f1ccb76f74e2dd16368106eb",
+      "branch": "sync/upstream-209be8e61",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "dffd11706a0ee85eaea746d2b7dad67a3058606de229db338a7e073879a7685b",
+          "status": null,
+          "recordedAt": "2026-12-06T01:42:52+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/idea.json",
+          "author": "A",
+          "sha256": "d3efe51c78617fc239ce658d749d0bbfafe534768252466c7ddea4d66257f5c3",
+          "status": null,
+          "recordedAt": "2026-12-06T01:43:14+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/idea-flow.mmd",
+          "author": "A",
+          "sha256": "1274ab81529faeb77670a3581c95eb67313c03b0ca3d61d3441ecde74ff6c0a0",
+          "status": null,
+          "recordedAt": "2026-12-06T01:43:14+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/merge-plan.json",
+          "author": "H",
+          "sha256": "bb85280d67058f23dd9a62133736c33fd7a5cf12c97bbc1ea09522989bab0109",
+          "status": null,
+          "recordedAt": "2026-12-06T01:43:21+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/algorithm.json",
+          "author": "H",
+          "sha256": "667a02c56b7166980e0fec2e37a98488e421fe1d9435354b5390c6356023d004",
+          "status": null,
+          "recordedAt": "2026-12-06T01:43:41+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/algorithm.mmd",
+          "author": "H",
+          "sha256": "94630628494c1947f55f130a03ab54b8d1621b89aeca2753fd4d8754e69aa281",
+          "status": null,
+          "recordedAt": "2026-12-06T01:43:41+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "8bee0ee3949c603e26ec22e7578376599fc917443e0fc0561f9352b5442cb599",
+          "status": null,
+          "recordedAt": "2026-12-06T01:43:41+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/UPSTREAM-209BE8E61/PATCH.diff",
+          "author": "H",
+          "sha256": "0c533540122a1f0cb8cf36f09ca5b598ebf823663d24cc42557bbe0b50b8316f",
+          "status": null,
+          "recordedAt": "2026-12-06T01:43:50+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "pending",
+        "criteria": {}
+      },
+      "integration": {
+        "verdict": "pending"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-12-06T01:41:05+00:00",
+      "updatedAt": "2026-12-06T01:43:50+00:00"
     }
   }
 }
