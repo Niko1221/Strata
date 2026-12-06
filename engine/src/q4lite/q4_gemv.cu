@@ -269,8 +269,8 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
     if constexpr (NT <= 4) {
 #if defined(STRATA_USE_HIP)
     if constexpr (NT >= 2) {
-        // Large matrices (e.g. lm_head 248K x 2048) at NT = 2..4: share x[0..NT-1] across RB = 2 rows per warp (lower VGPRs than RB=4, 2x fewer blocks & activation loads, bit-identical)
-        if (rows >= 16384 && nsb >= 4 && nsb < 16) {
+        // Large matrices (rows >= 4096: lm_head 248K x 2048, W.q/W.o 8192 x 2048) at NT = 2..4: share x[0..NT-1] across RB = 2 rows per warp (bit-identical)
+        if (rows >= 4096 && nsb >= 4 && nsb < 16) {
             k_s8_nt<2, NT, 2, false><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
             return;
         }

@@ -664,14 +664,17 @@ void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, co
     }
     const float inv_hc = 1.0f / static_cast<float>(hc);
 #if defined(STRATA_USE_HIP)
-    if (D % 4 == 0 && N <= 4) {
+    if (D % 8 == 0 && N >= 2 && N <= 4) {
         switch (N) {
-        case 1: k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-        case 2: k_hc_up_mix_mn<4, 2><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-        case 3: k_hc_up_mix_mn<4, 3><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
-        case 4: k_hc_up_mix_mn<4, 4><<<D / 4, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+        case 2: k_hc_up_mix_mn<8, 2><<<D / 8, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+        case 3: k_hc_up_mix_mn<8, 3><<<D / 8, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
+        case 4: k_hc_up_mix_mn<8, 4><<<D / 8, 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x); return;
         default: break;
         }
+    }
+    if (D % 4 == 0 && N == 1) {
+        k_hc_up_mix_m<4><<<dim3(D / 4, 1), 256, 0, s>>>(t, q_up, e_up, hn, hc, D, inv_hc, x);
+        return;
     }
 #endif
     switch (N) {   // CUDA: a window of 2..4 tokens in one block (the up weights are read once for all tokens)
