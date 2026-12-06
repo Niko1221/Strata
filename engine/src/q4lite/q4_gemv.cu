@@ -267,6 +267,19 @@ void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, f
         return;
     }
     if constexpr (NT <= 4) {
+#if defined(STRATA_USE_HIP)
+    if constexpr (NT >= 2) {
+        // Large matrices (rows >= 4096: lm_head 248K x 2048, W.q/W.o 8192 x 2048) and K >= 4096 (nsb >= 16, rows >= 1024) at NT = 2..4: share x[0..NT-1] across RB = 2 rows/warp (bit-identical)
+        if (nsb >= 16 && rows >= 1024) {
+            k_s8_nt<4, NT, 2, false><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+            return;
+        }
+        if (rows >= 4096 && nsb >= 4 && nsb < 16) {
+            k_s8_nt<2, NT, 2, false><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+            return;
+        }
+    }
+#endif
     if (nsb >= 16) k_s8_split<4, 8, NT><<<rows, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else if (nsb >= 4) k_s8_split<2, 8, NT><<<(rows + 1) / 2, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
     else k_s8_split<1, 4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);

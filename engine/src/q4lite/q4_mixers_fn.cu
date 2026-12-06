@@ -289,7 +289,7 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
+        gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s, true);
         if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
         if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
@@ -312,9 +312,9 @@ public:
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, B, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
+        gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s, true);
+        gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s, true);
+        gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s, true);
         if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
                 const int sl = il + slots_of[r] * nl_ * T_;
                 A& a = attn_[sl];
@@ -345,8 +345,8 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn_seg: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        const bool qkv_f = gemv_dense_fwht(W.qkv, x, const_cast<float*>(xr), N, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, qkv_f ? x : xr, N, pj_z_, c.val_dim(), s, true);
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
         for (int j = 0; j < nseg; ++j) {
@@ -368,10 +368,11 @@ public:
         if (N < 1 || N > maxn_) { err = "attn_seg: N out of range"; return false; }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        const bool q_f = gemv_dense_fwht(W.q, x, const_cast<float*>(xr), N, pj_q_, 2 * c.q_dim(), s);
+        const float* xq = q_f ? x : xr;
+        gemv_dense(W.k, xq, N, pj_k_, c.kv_dim(), s, true);
+        gemv_dense(W.v, xq, N, pj_v_, c.kv_dim(), s, true);
+        gemv_dense(W.ix_qk, xq, N, pj_ix_, as_.ix_width(), s, true);
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             A& a = attn_[sl];
@@ -401,8 +402,8 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        const bool qkv_f = gemv_dense_fwht(W.qkv, x, const_cast<float*>(xr), N, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, qkv_f ? x : xr, N, pj_z_, c.val_dim(), s, true);
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
@@ -417,8 +418,7 @@ public:
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
-        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
-        gemv_dense(W.out, pj_r_, N, y, D_, s);
+        gemv_dense_fwht(W.out, pj_y_, pj_r_, N, y, D_, s);
         return true;
     }
 
@@ -432,16 +432,16 @@ public:
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        const bool q_f = gemv_dense_fwht(W.q, x, const_cast<float*>(xr), N, pj_q_, 2 * c.q_dim(), s);
+        const float* xq = q_f ? x : xr;
+        gemv_dense(W.k, xq, N, pj_k_, c.kv_dim(), s, true);
+        gemv_dense(W.v, xq, N, pj_v_, c.kv_dim(), s, true);
+        gemv_dense(W.ix_qk, xq, N, pj_ix_, as_.ix_width(), s, true);
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
-        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, N, y, D_, s);
+        gemv_dense_fwht(W.o, pj_o_, pj_r_, N, y, D_, s);
         return true;
     }
 
@@ -491,7 +491,7 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s, true);
         if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
         else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
@@ -508,9 +508,9 @@ public:
         const Q4Cfg& c = m_->cfg;
         (void) x;
         gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s, true);
+        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s, true);
+        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s, true);
         if (!attn_window_dev(as_, a.w, a.st, asc_, win_, a.vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
         L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
         gemv_dense(W.o, pj_r_, n, y, D_, s);

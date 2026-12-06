@@ -12,6 +12,8 @@ namespace strata::q4lite::gpu {
 
 // hn[t] = groupRMS(h[t]; groups of D over hcD = hc * D values; weight 1 + w, eps) (Qwen4MoeTextRMSNorm with group_size D)
 void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, cudaStream_t s);
+void hc_norm_rot(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, float* rot, cudaStream_t s);
+void hc_inject_norm_rot(float* h, const float* y, const float* raw_inj, const float* w, int N, int hc, int D, float eps, float* hn, float* rot, cudaStream_t s);
 // t = silu(t / hc), in place; t [N, rank]
 void hc_down_act(float* t, int N, int rank, int hc, cudaStream_t s);
 // x[t][d] = mean over the hc branches c of sigmoid(u[t][c*D + d]) * hn[t][c*D + d]   (u = input_mix_weight_up output, pre-sigmoid)
@@ -33,7 +35,7 @@ void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cuda
 void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s);
 
 // one token: moe_merge and hc_inject in one launch (h[c][d] += y[d] * 2 * sigmoid(raw[c] / hc), y as moe_merge builds it); STRATA_Q4_D_MI (default on, =0 off) in the decode graph
-void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int top_k, int D, int hc, float* h, cudaStream_t s);
+void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s);
 
 // ---- PLE (Qwen4MoeTextPLELayer).  key_n / q_n: group-normed key projection / residual stream [N, hc*D]; value [N, D]
 // gv[t][c*D + d] = sigmoid(g) * value[t][d] with g = sqrt(max(|gate|, 1e-6)) * sign(gate), gate = sum_d key_n[t][c][d] * q_n[t][c][d] / sqrt(D)

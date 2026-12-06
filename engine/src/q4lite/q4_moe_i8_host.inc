@@ -9,18 +9,30 @@ bool tc8_available(int dev) {
 }
 #endif
 
+// Ensure GroupWork's int8 activation split buffers are large enough for `elems` floats.
+bool tc8_ensure(GroupWork& w, size_t elems) {
+    if (elems <= w.x_cap && w.xh && w.xl && w.xs) return true;
+    cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
+    w.xh = w.xl = w.xm = nullptr;
+    w.xs = nullptr;
+    const size_t cap = std::max(elems, w.x_cap);
+    const bool ok = cudaMalloc(reinterpret_cast<void**>(&w.xh), cap * 2) == cudaSuccess && cudaMalloc(reinterpret_cast<void**>(&w.xl), cap * 2) == cudaSuccess &&
+                    cudaMalloc(reinterpret_cast<void**>(&w.xs), cap / 64 * 4) == cudaSuccess;
+    if (!ok) { cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs); w.xh = w.xl = w.xm = nullptr; w.xs = nullptr; w.x_cap = 0; return false; }
+    w.x_cap = cap;
+    return true;
+}
+
 // x [n_rows][K] floats -> the int8 slices (w.xh, w.xl reused as int8 buffers: the fp16 allocation has twice the room) and the scale of every 64-group (w.xs)
-bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaStream_t s) {
+bool tc8_split(GroupWork& w, const float* x, size_t n_rows, int K, int ns, cudaStream_t s, bool fwht = false) {
     const size_t elems = n_rows * static_cast<size_t>(K);
-    if (elems > w.x_cap || !w.xh || !w.xl || !w.xs) {
-        cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
-        w.xh = w.xl = w.xm = nullptr;
-        w.xs = nullptr;
-        const size_t cap = std::max(elems, w.x_cap);
-        const bool ok = cudaMalloc(reinterpret_cast<void**>(&w.xh), cap * 2) == cudaSuccess && cudaMalloc(reinterpret_cast<void**>(&w.xl), cap * 2) == cudaSuccess &&
-                        cudaMalloc(reinterpret_cast<void**>(&w.xs), cap / 64 * 4) == cudaSuccess;
-        if (!ok) { cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs); w.xh = w.xl = w.xm = nullptr; w.xs = nullptr; w.x_cap = 0; return false; }
-        w.x_cap = cap;
+    if (!tc8_ensure(w, elems)) return false;
+    if (fwht) {
+        const size_t n_b128 = elems / 128;
+        const unsigned blocks = static_cast<unsigned>((n_b128 + 7) / 8);
+        if (ns >= 2) k_fwht128_split_act_i8<2><<<blocks, 256, 0, s>>>(x, n_b128, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs);
+        else k_fwht128_split_act_i8<1><<<blocks, 256, 0, s>>>(x, n_b128, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs);
+        return true;
     }
     const size_t n_groups = elems / 64;
     const unsigned blocks = static_cast<unsigned>((n_groups + 7) / 8);
@@ -79,9 +91,9 @@ void tc8_tn(const TcArgs& a) {
 }
 // ns: 1 or 2 int8 activation slices
 bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int ns,
-            unsigned mask, cudaStream_t s) {
+            unsigned mask, cudaStream_t s, bool fwht_x = false, bool pre_split = false) {
     const int K = dn ? I : D;
-    if (!tc8_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, ns, s)) return false;
+    if (!pre_split && !tc8_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, ns, s, fwht_x)) return false;
     TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s};
     if (dn) {
         if (ns >= 2) tc8_tn<true, 2>(a);

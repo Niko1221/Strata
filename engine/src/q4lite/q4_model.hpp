@@ -75,11 +75,21 @@ inline bool d_s8f_on() { static const bool on = [] { const char* e = std::getenv
 // STRATA_Q4_D_WIN=1: windows of 5..16 tokens (a speculative verify of K up to 15 drafts) run on the same GEMV as 1..4 (the per-token arithmetic is identical for every N) instead of Ling's generic gemv_sk
 inline bool g_win_gemv = false;   // set by the engine while it builds / runs a verify window (STRATA_Q4_D_WIN=0 keeps Ling's generic GEMV for windows of 5..16)
 inline int d_gemv_nmax() { static const int on = [] { const char* e = std::getenv("STRATA_Q4_D_WIN"); return e && e[0] == '0' ? 0 : (e && e[0] == '1' ? 2 : 1); }(); return (on == 2 || (on == 1 && g_win_gemv)) ? 16 : 4; }
-inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x = false) {
     if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
     else if (d_s8f_on() && N <= d_gemv_nmax() && m.code == 8 && m.p && (m.cols & 255) == 0 && !(N <= 4 && s8f_skip().count(m.p))) gpu::gemv_s8f(m.p, m.rows, m.cols, x, N, out, out_stride, s);
-    else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
+    else if (N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s, reuse_x)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
+}
+
+// Fused FWHT-128 + dense_gemm for prefill batches when the int8 tensor-core path is active; falls back to separate fwht128 + gemv_dense otherwise.
+// Returns true if the fused path ran (so a back-to-back gemv_dense on the same x_unrot can pass reuse_x=true).
+inline bool gemv_dense_fwht(const DevMat& m, const float* x_unrot, float* x_rot_tmp, int N, float* out, int out_stride, cudaStream_t s) {
+    if (N > d_gemv_nmax() && N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+        gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x_unrot, N, out, out_stride, s, false, true)) return true;
+    ling32::gpu::fwht128(x_unrot, x_rot_tmp, N, m.cols, s);
+    gemv_dense(m, x_rot_tmp, N, out, out_stride, s);
+    return false;
 }
 
 struct LoadOptions {
