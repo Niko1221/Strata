@@ -2,6 +2,8 @@
 
 Measured December 5, 2026. Increasing Ultra's expert-swap budget from 64 to 512 cut a 640-token coding response from 23.47 to 12.98 seconds. A 5,939-token lookup with an eight-token answer took 5.03 seconds, up from 4.02. On UD-Q4_K_XL, a calibrated expert profile combined with moving the CPU host thread improved six-prompt median decode by about 3%. These are single-client comparisons against previously tuned configurations on the same release.
 
+[Single-GPU follow-up: Q4 and Q8 affinity, draft settings, exact-format quality and shared-prefix reuse](single-gpu/README.md).
+
 ## Machine and method
 
 - Ryzen 9 9950X3D, 16 physical cores, 32 logical processors, 61.6 GiB visible RAM. RTX 5080 on PCIe Gen5 x8. The installed RTX 3060 was disabled for these runs.

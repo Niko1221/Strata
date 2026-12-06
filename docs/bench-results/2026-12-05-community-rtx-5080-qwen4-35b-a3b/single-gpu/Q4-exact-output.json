@@ -1,0 +1,18 @@
+{
+  "model": "qwen4-35b-a3b-ud-q4_k_xl",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Follow the user's requested output format exactly. When only a value, letter, JSON, or SQL is requested, return only that answer, without Markdown fences, bold styling, or an explanation."
+    },
+    {
+      "role": "user",
+      "content": "Return only a JSON object with the key total for the result of 19 times 11."
+    }
+  ],
+  "reasoning_effort": "low",
+  "temperature": 0,
+  "seed": 41,
+  "max_tokens": 2048,
+  "strata_checkpoint": false
+}
