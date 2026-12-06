@@ -1493,7 +1493,11 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
 #endif
             if (!moe_win_tc_done) {
+#if defined(STRATA_USE_HIP)
+                int eff_grp_min = opt.moe_tc_min_n > 0 ? std::min(opt.moe_tc_min_n, 2) : 0;   // HIP: grouped experts deduplicate shared experts across verify-window tokens (N >= 2); STRATA_Q4_D_GRP=0 turns off
+#else
                 int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && (N <= 16 || bw::exact_mode(opt.device))) ? 0 : opt.moe_tc_min_n);
+#endif
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
                 moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, moe_fwht_fused ? I.x : I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready, moe_fwht_fused);
