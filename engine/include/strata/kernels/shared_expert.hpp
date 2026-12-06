@@ -26,6 +26,11 @@ namespace strata::kernels {
 void shared_expert_set_native_bf16(bool enabled);
 bool shared_expert_native_bf16_enabled();
 
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+/// Whether the wide-window (T>=9) fused Q8_0 INT8-TC shared expert path is enabled on the active device.
+bool shared_expert_w64_tc_enabled();
+#endif
+
 /// Optional native GGUF projections. Each supported type with nonnull data
 /// replaces only that canonical projection; absent or unsupported entries fall
 /// back independently. Any active entry selects pinned FP32 SwiGLU arithmetic.
