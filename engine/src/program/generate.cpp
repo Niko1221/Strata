@@ -19135,10 +19135,18 @@ int main(int argc, char** argv) {
                 }
             }
             // a STOP that arrived between requests is stale.  A GEN / GENI line had it cleared as it was queued (one
-            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before
-            if (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0)) {
-                stop_req.store(false);
-                g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+            // sent after it is for it); a BGEN (admit_slot set) and every other line are cleared here as before, unless
+            // a GEN / GENI already waits behind this line (SAVE, GEN, STOP all read before SAVE is handled): its STOP is
+            // then in the flags.  Checked and cleared under the reader's lock, so a GEN it queues now is seen or comes after
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                bool gen_waits = false;
+                for (const std::string& q : in_lines)
+                    if (q.rfind("GEN ", 0) == 0 || q.rfind("GENI ", 0) == 0) { gen_waits = true; break; }
+                if (!gen_waits && (admit_slot >= 0 || (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0))) {
+                    stop_req.store(false);
+                    g_prompt_stop_req.store(false);   // the prompt read's cancel flag resets with it (#962/#3675)
+                }
             }
             err.clear();
             // Disk sessions: SAVE <path> | RESTORE <path>, between requests (the path runs to the end of the line,
