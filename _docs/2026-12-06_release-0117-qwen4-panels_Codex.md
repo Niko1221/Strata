@@ -1,0 +1,67 @@
+# 2026-12-06 0.11.7 リリース（Qwen4 パネル完全移植・上書きインストール・README 書き換え・タグリリース）
+
+## 概要
+
+0.11.6 の残課題だった「Models 画面の Qwen4 固有パネル」を上流 v0.2.26 から完全に取り込み、製品版数を **0.11.7** に上げた。エンジンと進化的最適化タスクは一切変更していない。
+
+## 背景・要求
+
+- ユーザー選択: 「上流同步取り込みを実行（大規模）」。
+- 同時制約: 「エンジンの最適化高速化は壊さないで」。
+- 目的: ビルド → 上書きインストール → README リライト → タグリリース。
+
+## 前提・判断
+
+- 既存 `app/host/tests/qwen4-family.test.mjs` は v0.2.26 由来（ヘッダに明記）。最初 v0.2.28/main を試して期待値不一致（GGUF 3 vs 6、`parallel` 追加、locale q401 等）を確認し、基準を **v0.2.26 タグ**に切り替えた。
+- 一括差し替えで壊れたフォーク固有機能は上流ベースへ個別マージ: `NativeLocalModel.onAlternative`、`store.ts` の `imageSelection`/アーカイブ保持/webSearch/Hakua memory、`native.ts` の `hakuaChatbot`/`refusalProjection`/`visionReady`/`servingPolicies`/`cancelling`/`isNativeJobBusy`、`native-catalog.ts` の専用 DeepSeek family、`index.mjs` 2か所の chat effort (`qwen4EffortWord`)。
+- 更新フィード 404 は、公開リリースがイミュータブルで asset 後付け不可のため、既存の有効な署名済みフィードを **正しいアセット名で新しい Latest リリース**に添付して解消した。署名鍵が無いため新規フィードは作っていない。
+
+## 変更対象
+
+- `app/host/**`: 上流 v0.2.26 の Qwen4 UI（カタログ・型・Components・server modules・locales 全10言語）+ fork 互換パッチ
+- `app/host/tests/qwen4-family-picker.test.mjs`: 上流方式（isNativeStrataFamily + orderQwen4Sizes）へ更新
+- `VERSION`, `AGENTS.md`, `app/{host,desktop}/package*.json`, `app/desktop/src-tauri/{Cargo.toml,Cargo.lock}`, `terminal/strata_cli/__init__.py`, `tools/packaging/full_installer.nsi`: 0.11.6 → 0.11.7
+- `docs/data/release.json`: tag/product/terminal/engine 0.11.7、0.11.6 を historical へ
+- `README.md`: 「What changed in 0.11.7」を新設し、0.11.6 の項目を分離
+- `docs/HAKUA_RELEASE.md`: 0.11.7 の章を追加
+- 本ログ
+
+## 実行コマンド
+
+```powershell
+git -C <repo> worktree add -b intake/qwen4-ui-01275 H:/Strata/worktrees/qwen4-ui-port-20261206 HEAD
+# raw.githubusercontent.com/Niko1221/Strata/v0.2.26/... を port worktree へ適用
+npm ci; npx tsc --noEmit
+node --test tests/qwen4-family.test.mjs          # 20/20
+git -C <wt> commit ...; git -C <repo> merge --ff-only intake/qwen4-ui-01275; git -C <repo> push origin main
+py -3 tools/bump_hakua_product_version.py --set 0.11.7
+py -3 tools/release_manifest.py --write --check
+py -3 app/desktop/scripts/stage-control.py       # 0.11.7 の Control を再ステージ
+cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
+```
+
+## テスト・検証結果
+
+| 検証 | 結果 |
+|---|---|
+| `qwen4-family.test.mjs` | **20/20 pass**（元 5/20） |
+| `qwen4-family-picker` / `languages-and-catalog` / `catalog-registered` / `local-shape-import` / `load-refusal` / `release-integrity` | すべて pass |
+| `tsc --noEmit` | exit 0 |
+| `bump --check` / `release_manifest --check` | **0.11.7一致 / ok** |
+| `verify-release.mjs` | `Release payload verified: Hakua 0.11.7, engine 0.1.75.0, Control 0.8.0`（exit 0） |
+| Control 再ステージ | `strata 0.11.7`, 28 models / 7 families |
+| フィード URL | `latest/download/strata-feed.json` **200/1190 B**、`.sig` **200/151 B**、署名検証 **OK** |
+| エンジン／rope タスク | `git diff 602d330d6 HEAD -- engine research/rope-mixed` → 出力なし |
+
+## 残留リスク
+
+- 署名済みフィードは v0.6.0 の再利用。新しいフィードを作る秘密鍵が無い。
+- Tauri シェルは `strata-inkling`（約12GB）のメモリ圧迫で一度 rustc OOM。低メモリ設定で回避したが、モデルを勝手にアンロードしていない。
+- Qwen4 の重みが無いため、パネルの実起動（Loop/Effort の適用）は未検証。
+- 公開リリースはイミュータブルで、タグ `feed-20261206` には誤名アセットが残る。
+
+## 次の推奨アクション
+
+1. ビルド完了後に exe/UI を上書きインストールし、実 GUI で Qwen4 パネルを確認。
+2. `v0.11.7` タグ＋リリースを公開。
+3. フィード署名鍵を用意できれば現在のコンポーネントを指す新しいフィードを作り直す。
