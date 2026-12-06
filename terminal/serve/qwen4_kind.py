@@ -12,6 +12,7 @@ The engine's flags are PROVISIONAL until Q4-CORE's CORE-API.md: they are read fr
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -25,6 +26,10 @@ _PROBES: dict = {}
 
 NO_IMAGES_NOTE = ("Qwen4-35B-A3B: this engine does not read images yet (no images=1 in its --info --kv line), so it starts without the picture reader; "
                   "update Strata to get pictures")
+MISSING_MTP_NOTE = "the draft layer is not complete on this computer (a file is missing), so the model runs without drafting; turn Drafting to MTP to make it again"
+MAC_NO_DRAFT_NOTE = "Drafting is not available for this build on a Mac yet; the model runs without it."
+MISSING_MMPROJ_NOTE = "the picture reader's file is missing, so the model runs without picture reading; turn Read pictures on to download it again"
+MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start until it is prepared again (Load the model from the Models page, or run `strata install --model <build>`)"
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
 
 
@@ -43,6 +48,51 @@ def parse_info(text: str) -> dict:
         if line.startswith("arch="):
             return dict(p.split("=", 1) for p in line.split() if "=" in p)
     return {}
+
+
+NO_IMAGES_REPLY = ("this Qwen4-35B-A3B engine does not read images; send the text of the picture, or update Strata (an engine that reads images says images=1 at its start)")
+_FEATURES: dict = {}
+
+
+def parse_features(text: str) -> dict:
+    """The `key=value` words of the engine's `--features` line (`features vision=1 mtp=1 ...`); {} when there is none."""
+    for line in str(text or "").splitlines():
+        if line.startswith("features "):
+            return dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+    return {}
+
+
+def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) -> dict | None:
+    """What the standalone engine says it can do: `exe --features` (no model, no card).  None when it cannot be asked: an engine older than the question exits 2 (unknown option) and a failure
+    of any kind is the same answer, so the caller starts without the feature and never refuses a load.  Asked once per program file."""
+    import subprocess
+    if not exe or not Path(str(exe)).is_file():
+        return None
+    try:
+        st = Path(str(exe)).stat()
+        key = (str(exe), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if key in _FEATURES:
+        return _FEATURES[key]
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    try:
+        done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        found = parse_features(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        found = None
+    _FEATURES[key] = found or None
+    return _FEATURES[key]
+
+
+def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
+    """The standalone engine says it reads pictures (`--features`: vision=1).  An older engine (no such flag) and an engine that cannot be asked: False."""
+    return str((features(exe, cfg) or {}).get("vision")) == "1"
 
 
 def _model_of(args: list) -> str | None:
@@ -90,6 +140,35 @@ def _without(args: list, flags: tuple) -> list:
     return out
 
 
+def bare_vision(args: list) -> list:
+    """`--vision` as the program `strata` takes it: a switch.  A value after it (a picture file path an older Load wrote) is dropped; the next flag is kept."""
+    out, i = [], 0
+    while i < len(args):
+        out.append(args[i])
+        if args[i] == "--vision" and i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+            i += 1
+        i += 1
+    return out
+
+
+def draft_layer_off(cfg: dict) -> bool:
+    """The run config says the draft layer is off: the app's own switch (`"mtp": false`, strata_control/draft_layer.py) or the sidecar's mode word `off`."""
+    from strata_control import draft_layer, qwen4_family
+    return draft_layer.is_off(cfg) or str((cfg or {}).get(qwen4_family.MTP_MODE_KEY) or "").lower() == "off"
+
+
+def mmproj_gone(cfg: dict) -> bool:
+    """The run config's picture file (the "vision" section's mmproj) is named but not on the disk."""
+    section = (cfg or {}).get("vision")
+    return isinstance(section, dict) and bool(section.get("mmproj")) and not Path(str(section["mmproj"])).is_file()
+
+
+def has_vision_block(cfg: dict) -> bool:
+    """The run config has a usable reader: a "vision" section that names the reader program and the picture file (mmproj)."""
+    section = (cfg or {}).get("vision")
+    return isinstance(section, dict) and bool(section.get("exe")) and bool(section.get("mmproj"))
+
+
 def split_config(cfg: dict) -> dict:
     """The config the generic (Flash-Next) engine_args sees: without this module's keys, marked so it is not unpacked again."""
     inner = {k: v for k, v in cfg.items() if k not in CONFIG_KEYS}
@@ -106,11 +185,35 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     build = qwen4_family.build_of_model_name(cfg.get("model_name"))
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
-    if "--vision" in args and (not qwen4_family.vision_ready(build, be) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
+    on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
+    if on_strata and "--vision" in args:
+        args = bare_vision(args)                                          # an older Load wrote `--vision <Vision.strata>` (issue 7905): the engine would stop at "unknown argument"
+    if on_strata and has_vision_block(cfg) and mmproj_gone(cfg):        # the picture file is gone (deleted, moved): the model starts without the picture reader
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_MMPROJ_NOTE}", flush=True)
+        args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
+        cfg = {**cfg, "vision": None}
+    block = on_strata and has_vision_block(cfg)                           # a valid reader (exe + mmproj) keeps the switch whatever the quant is called (Q8_0, a custom name); the engine's own answer below still decides
+    if "--vision" in args and ((not qwen4_family.vision_ready(build, be) and not block) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
+    if announce:
+        for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
+    if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
+        mtp = None
+        if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
+            args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+    if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
+        gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal")       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder, whatever the build is
+        if gone:                                                        # a derived file setup marked done is not there any more (deleted, cleaned, moved): the optional layer is left out, the model starts
+            if announce:
+                print(f"[strata] Qwen4-35B-A3B: {MAC_NO_DRAFT_NOTE if be == 'metal' else MISSING_MTP_NOTE}", flush=True)
+            mtp = None
+            if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
+                args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
     if mtp and not qwen4_family.mtp_ready(build, be):                    # a .strata build on the standalone host: the engine takes no --mtp yet (it would exit 2): the key is ignored
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.STRATA_COMING_NOTE}", flush=True)
@@ -131,7 +234,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
-            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal)
+            args += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto", gguf=gguf, spec_k=spec_k if isinstance(spec_k, int) and not isinstance(spec_k, bool) else None, metal=metal,
+                                                 mac_gguf=bool(gguf) and be == "metal")
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     backend = cfg.get("backend") or "cuda"
     if not qwen4_family.loop_ready(build, backend):                      # Loop is coming for this build on this backend: an old config's key and flags are ignored
@@ -140,6 +244,8 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.loop_coming_note(build, backend)}", flush=True)
         loop = None
+    if not loop:                                                        # Loop is OFF (the key is the one switch: absent = off): no Loop flag of either spelling reaches the engine, whoever wrote it (args, user_args, an earlier On)
+        args = _without(args, qwen4_family.ALL_LOOP_FLAGS)
     args = _without(args, (qwen4_family.ENGINE_LOOP_DIRECT_FLAG,))       # no engine takes --loop-direct-t1 (an older setup wrote it into the arguments): it is the server's own option (loop_direct_default)
     if loop and Path(str(loop)).is_file():                               # (setup also writes the flags into the arguments: then they are there already, once; a flag the person wrote is kept)
         add = qwen4_family.loop_engine_args(loop, build, be)
@@ -177,10 +283,22 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     mine = user_args.capture(cfg)
     if mine:
         args = [str(a) for a in user_args.merge(args, mine)]
+    if announce:
+        for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
+            print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     out, dropped, i = [], [], 0
-    known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
-             if k not in qwen4_family.STRATA_SERVE_GATED or (qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))}      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
+    wants_pictures = "--vision" in args
+    pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend")) and engine_reads_pictures(exe, cfg))
+    if wants_pictures and not pictures_ok and announce:
+        print(f"[strata] {NO_IMAGES_NOTE}", flush=True)                 # the model loads and answers text: one line, never a refused start
+    known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
+             if k not in qwen4_family.STRATA_SERVE_GATED
+             or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend")))
+             or (k == "--ram-reserve-mib" and qwen4_family.ram_reserve_flag_ready())
+             or (k == qwen4_family.VISION_RESERVE_FLAG and pictures_ok and str(cfg.get("backend") or "cuda").lower() == "cuda" and qwen4_family.engine_has("vision"))      # the person's own value; CUDA only (a Mac never gets it)
+             or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
+             or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
     while i < len(args):
         a = args[i]
         if a in known:
@@ -228,10 +346,82 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 out += qwen4_family.mtp_engine_args(mtp, cfg.get(qwen4_family.MTP_MODE_KEY) or "auto")
             elif announce:
                 print(f"[strata] Qwen4-35B-A3B: the draft layer file {mtp} is not there, so the model starts without it", flush=True)
+    if draft_layer_off(cfg):                                            # the draft layer is OFF: authoritative over the sidecar key and any --mtp / --spec an earlier On left in the arguments
+        out = _without(out, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp"))
+    if not cfg.get(qwen4_family.LOOP_CONFIG_KEY):                       # Loop is OFF (no key): no Loop flag of either spelling reaches the engine
+        out = _without(out, qwen4_family.ALL_LOOP_FLAGS)
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
-    return out
+    return _with_parallel(_with_vision_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce)
+
+
+def _with_vision_reserve(out: list, cfg: dict, build, *, announce: bool = True) -> list:
+    """`--vision-reserve-mib 0` where qwen4_fit.VISION_RESERVE_ZERO_BUILDS says so: pictures are in the start (`--vision`), the engine takes the flag (ENGINE_FEATURE_MIN["vision"]), the card is a discrete NVIDIA one
+    (not GB10 and the like) that holds less than the build with the picture reader.  Nothing else changes; the person's own `--vision-reserve-mib` and `--vision-device cpu` stay as they are.  Not on a Mac or AMD."""
+    from strata_control import qwen4_family, qwen4_fit
+    backend = str(cfg.get("backend") or "cuda").lower()
+    if backend != "cuda" or "--vision" not in out or qwen4_family.VISION_RESERVE_FLAG in out or not qwen4_family.engine_has("vision"):
+        return out
+    if "--vision-device" in out[:-1] and out[out.index("--vision-device") + 1] == "cpu":
+        return out
+    device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
+    if qwen4_family.card_is_unified(device):
+        return out
+    try:
+        ctx = int(out[out.index("--max-ctx") + 1]) if "--max-ctx" in out[:-1] else None
+    except (TypeError, ValueError):
+        ctx = None
+    kv = out[out.index("--kv") + 1] if "--kv" in out[:-1] else None
+    vram = qwen4_family.card_vram_gib(device)
+    if qwen4_fit.vision_reserve_zero_why(build, vram, backend, ctx, kv or "fp16", "--mtp" in out) is None:
+        return out
+    if announce:
+        print("[strata] Qwen4-35B-A3B: this card cannot hold the model and the picture reader together, so nothing is kept free for the reader (--vision-reserve-mib 0): it goes to the card at the first picture if it fits, else the CPU reads it", flush=True)
+    return out + [qwen4_family.VISION_RESERVE_FLAG, "0"]
+
+
+def _requested_parallel(out: list, cfg: dict):
+    """The number of requests asked for: an explicit --parallel / --batch / --slots of the arguments (a person's own), else the config's "parallel" key (the Terminal's --parallel, the app's Concurrent requests)."""
+    from strata_control import qwen4_family
+    for k in qwen4_family.PARALLEL_FLAGS:
+        if k in out and out.index(k) + 1 < len(out):
+            try:
+                return int(out[out.index(k) + 1])
+            except ValueError:
+                return None
+    n = cfg.get("parallel")
+    return n if isinstance(n, int) and not isinstance(n, bool) else None
+
+
+def _with_parallel(out: list, cfg: dict, build, *, announce: bool = True) -> list[str]:
+    """`--parallel N` once, where the engine takes it: not before Q4-CORE's batching is ready (the flags go, quietly), and never with the Loop on (one request at a time: said once)."""
+    from strata_control import qwen4_family
+    asked = _requested_parallel(out, cfg)
+    out = _without(out, qwen4_family.PARALLEL_FLAGS)
+    if not qwen4_family.parallel_offered(build, cfg.get("backend")):
+        return out
+    loop_on = qwen4_family.ENGINE_FILE_FLAGS["loop"] in out
+    if loop_on:
+        if announce and (asked or 0) > 1:
+            print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_ONE_REQUEST_NOTE}", flush=True)
+        return out
+    device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
+    ctx = out[out.index("--max-ctx") + 1] if "--max-ctx" in out[:-1] else None
+    try:
+        ctx = int(ctx)
+    except (TypeError, ValueError):
+        ctx = None
+    vram = qwen4_family.card_vram_gib(device) if cfg.get("backend") in (None, "cuda") else None
+    if asked is None:                                                    # nobody chose: the measured rule for this card and context (1 on a card it cannot read, and on AMD: not measured)
+        asked = qwen4_family.parallel_for(build, vram, ctx, False, backend=cfg.get("backend"))
+        if announce and asked > 1:
+            print(f"[strata] Qwen4-35B-A3B: {asked} requests at once (what this card holds at {int(ctx or qwen4_family.qwen4_fit.DEFAULT_CONTEXT) // 1024}K context; Concurrent requests changes it)", flush=True)
+    elif announce:
+        note = qwen4_family.parallel_note(build, asked, vram, ctx)
+        if note:
+            print(f"[strata] Qwen4-35B-A3B: {note}", flush=True)
+    return out + qwen4_family.parallel_args(asked, build, cfg.get("backend"))
 
 
 def loop_direct_default(cfg: dict | None) -> bool:
@@ -282,13 +472,48 @@ def serve_blocked(cfg: dict, exe: str | None = None) -> str | None:
     return None if engine_serves(cfg, exe) else qwen4_family.STRATA_SERVE_NOTE
 
 
+def _config_level(cfg: dict) -> str | None:
+    """The level the config's `effort` and `thinking` keys say, as one of qwen4_family.EFFORTS: `effort`, else `thinking` (on = high, off).  The one exception is the person's own `thinking` off (or false)
+    beside an `effort` that is not off: it wins (a leftover `effort: "high"` must not keep a model that was switched off thinking).  It counts as the person's own only when it is not the switch setup
+    wrote (`ui_thinking_written`, qwen4_family.effort_keys): a `thinking: "off"` that setup wrote with `effort: "off"` and that an app saving `effort` alone (0.2.28) left behind is only the level's shadow,
+    and the effort chosen after it wins; so does a config with no `ui_thinking_written` (an install older than this rule: the pair cannot be told from the person's edit, and `effort` was always read first).
+    None when neither key is set."""
+    from strata_control import qwen4_family
+    effort = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY))
+    switch = qwen4_family.effort_of(cfg.get("thinking"))
+    if switch == "off" and effort not in (None, "off") and _thinking_is_the_persons(cfg):
+        return "off"
+    return effort or switch
+
+
+def _thinking_is_the_persons(cfg: dict) -> bool:
+    """`thinking` off differs from the switch setup / `strata launch` wrote (ui_thinking_written was on), so someone changed it since."""
+    from strata_control import qwen4_family
+    written = qwen4_family.effort_of(cfg.get(qwen4_family.THINKING_WRITTEN_KEY))
+    return written is not None and written != "off"
+
+
+def effort_source(cfg: dict) -> str | None:
+    """Where the thinking level of requests that name none comes from, in words for the start line (None when nothing in the config sets it)."""
+    from strata_control import qwen4_family
+    if cfg.get("reasoning_effort") not in (None, ""):
+        return "reasoning_effort in the config"
+    effort_raw, thinking_raw = cfg.get(qwen4_family.EFFORT_CONFIG_KEY), cfg.get("thinking")
+    effort, switch = qwen4_family.effort_of(effort_raw), qwen4_family.effort_of(thinking_raw)
+    if switch == "off" and effort not in (None, "off") and _thinking_is_the_persons(cfg):
+        return f'thinking {json.dumps(thinking_raw)} in the config, which wins over effort {json.dumps(effort_raw)}'
+    if effort:
+        return f'effort {json.dumps(effort_raw)} in the config'
+    return f'thinking {json.dumps(thinking_raw)} in the config' if switch else None
+
+
 def effort_default(cfg: dict) -> str | None:
-    """The thinking level of requests that name none, as the config's `reasoning_effort` words: the config's own `reasoning_effort` when it has one (it wins), else the `effort` key through
-    qwen4_family.EFFORT_TEMPLATE_VALUE (None there = the level word itself; off is "none"), else the plain `thinking` switch (on = high, off = none).  None when nothing is set."""
+    """The thinking level of requests that name none, as the config's `reasoning_effort` words: the config's own `reasoning_effort` when it has one (it wins), else the config's level (`_config_level`: `thinking`
+    off wins, else the `effort` key, else `thinking` on = high) through qwen4_family.EFFORT_TEMPLATE_VALUE (None there = the level word itself; off is "none").  None when nothing is set."""
     from strata_control import qwen4_family
     if cfg.get("reasoning_effort") not in (None, ""):
         return None
-    level = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY)) or qwen4_family.effort_of(cfg.get("thinking"))
+    level = _config_level(cfg)
     if level is None:
         return None
     if level == "off":

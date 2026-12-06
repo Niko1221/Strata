@@ -8,7 +8,10 @@ const { etaMinutes, etaLabel, installProgress } = await import(`data:text/javasc
 
 test('the time left comes from the recent rate, and says nothing until there is one', () => {
   assert.equal(etaMinutes([{ at: 0, done: 1 }], 50), null);
-  assert.equal(etaMinutes([{ at: 0, done: 1 }, { at: 5000, done: 3 }], 50), null, 'under ten seconds of samples');
+  assert.equal(etaMinutes([{ at: 0, done: 1 }, { at: 5000, done: 3 }], 50), null, 'under fifteen seconds of samples');
+  assert.equal(etaMinutes([{ at: 0, done: 0 }, { at: 12000, done: 6 }], 60), null, 'twelve seconds is still too early');
+  assert.equal(etaMinutes([{ at: 0, done: 0 }, { at: 20000, done: 0.01 }], 60), null, 'an answer of more than a day needs thirty seconds of samples: no "26 hours" from a slow start');
+  assert.equal(etaMinutes([{ at: 0, done: 0 }, { at: 40000, done: 0.02 }], 60) > 24 * 60, true, 'and is given once they are there');
   assert.equal(etaMinutes([{ at: 0, done: 1 }, { at: 20000, done: 1 }], 50), null, 'nothing moved');
   assert.equal(etaMinutes([{ at: 0, done: 0 }, { at: 20000, done: 10 }], 60), 2, '0.5 GB/s, 60 GB left: 120 s');
   assert.equal(etaMinutes([{ at: 0, done: 0 }, { at: 60000, done: 1 }], 0.1), 1, 'never below one minute');

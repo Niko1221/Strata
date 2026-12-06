@@ -14,6 +14,8 @@ namespace strata::q4lite::gpu {
 
 extern int g_dense_tc_min_n;   // 0 = off; batches with at least this many tokens use dense_gemm
 extern int g_dense_tc_mode;    // activation split: 0 / 1 / 4 (see above)
+extern int g_pf_i8_moe;        // STRATA_Q4_PF_I8: routed experts of prefill batches on the int8 tensor cores (CUDA sm_80+): 0 = off (fp16 tensor cores), 1 = one int8 activation slice, 2 = two slices
+extern int g_pf_i8_dense;      // the same for the dense projections (dense_gemm)
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 // out[i] = silu(g[i]) * u[i] (the shared expert's SwiGLU after two dense_gemm calls)

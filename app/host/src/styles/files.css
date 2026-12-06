@@ -1,0 +1,20 @@
+/* "Use model files I have" and the Downloads panel: plain lists, no cards inside cards. */
+.files-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.files-list li { display: grid; grid-template-columns: 18px minmax(120px, 1.2fr) 64px minmax(0, 2fr) minmax(0, 1.2fr); align-items: center; gap: 10px; }
+.files-list li[data-verified='missing'] { color: var(--st-ink-soft, inherit); }
+.files-list li[data-verified='mismatch'] .files-list__state { font-weight: 600; }
+.files-list__size { text-align: right; font-variant-numeric: tabular-nums; }
+.files-list__name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@media (max-width: 720px) {
+  .files-list li { grid-template-columns: 18px 1fr auto; }
+  .files-list__name, .files-list__state { grid-column: 2 / -1; }
+}
+.check-row { display: flex; align-items: center; gap: 8px; }
+.dl-list { display: grid; gap: 14px; min-width: min(560px, 80vw); }
+.dl-rows { list-style: none; margin: 0; padding: 0; display: grid; gap: 14px; }
+.dl-row { display: grid; gap: 6px; }
+.dl-row__head { display: flex; justify-content: space-between; gap: 12px; }
+.dl-row__file { margin: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dl-row__numbers { margin: 0; font-variant-numeric: tabular-nums; }
+.dl-row__actions { display: flex; gap: 8px; }
+.dl-row[data-state='paused'] .native-progress__bar, .dl-row[data-state='failed'] .native-progress__bar { opacity: 0.55; }

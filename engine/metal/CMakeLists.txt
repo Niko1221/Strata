@@ -68,6 +68,10 @@ foreach(src ${STRATA_METAL_TESTS})
   if(t STREQUAL "moe_tile_grid_test")
     add_test(NAME moe_tile_grid COMMAND moe_tile_grid_test)
   endif()
+  # arena_budget_test: the streaming arena's size rule (src/engine/arena_budget.h) on the sizes of the Macs it was measured on; plain arithmetic, no device
+  if(t STREQUAL "arena_budget_test")
+    add_test(NAME arena_budget COMMAND arena_budget_test)
+  endif()
 endforeach()
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
@@ -90,7 +94,7 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME prompt_workspace_growth
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_prompt_workspace.py"
-      --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>"
+      --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>" --runtime-core "$<TARGET_FILE:mtl_rt_core>"
       --build-dir "${CMAKE_BINARY_DIR}/prompt-workspace-test")
   set_tests_properties(prompt_workspace_growth PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
 endif()
@@ -226,7 +230,7 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: generate.cpp names the loop adapter
 endif()
 add_library(strata_metal_host STATIC ${STRATA_METAL_HOST_SOURCES})
 target_include_directories(strata_metal_host PUBLIC ${STRATA_ROOT}/include ${S}/core ${STRATA_ROOT}/third_party/ggml)
-target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="0.1.74-metal")
+target_compile_definitions(strata_metal_host PUBLIC STRATA_NATIVE_EXPERTS=1 STRATA_HAVE_DFLASH2=1 STRATA_VERSION="0.1.75.1-metal")
 target_compile_options(strata_metal_host PRIVATE -Wno-unused-parameter -Wno-deprecated-declarations)
 target_link_libraries(strata_metal_host PUBLIC strata_gpu_metal)
 if(TARGET ggml-base)   # the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF) or a test build: ggml's headers and libraries, as before
@@ -245,6 +249,10 @@ target_compile_definitions(strata_metal_kernels PRIVATE
   STRATA_METAL_ENGINE_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/engine/msl"
   STRATA_METAL_DATA_DEFAULT="${STRATA_ROOT}/../terminal/data")
 target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt)
+option(STRATA_METAL_DEV_TOOLS "Debug aids in the Metal window (tools/NANSCAN.md); never in a release build" OFF)
+if(STRATA_METAL_DEV_TOOLS)
+  target_compile_definitions(strata_metal_kernels PRIVATE STRATA_METAL_DEV_TOOLS=1)
+endif()
 
 add_executable(strata ${S}/program/generate.cpp)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)

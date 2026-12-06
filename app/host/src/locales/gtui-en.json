@@ -93,5 +93,13 @@
  "q425": "Draft layer (MTP) - coming with the engine",
  "q426": "Coming with the engine: the draft layer (MTP) and picture reading are not in the engine for this build yet. They stay off for now.",
  "q433": "Auto turns the draft layer on for graphics cards of 6 GB or more. On forces it, Off never loads it. The file is 0.4 GB.",
- "q440": "Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking."
+ "q437": "Loop (2 steps) runs one request at a time.",
+ "q438": "Keeps 20% of memory free for other programs.",
+ "q439": "Keeps 2 GB of memory free for the system.",
+ "q440": "Looped transformer loops over each word twice. Performance will be slower but the quality of response will be higher with much less thinking.",
+ "q441": "Download the draft layer ({0} GB) for faster replies",
+ "q442": "Download",
+ "q443": "Not now",
+ "q444": "{0} (download {1} GB)",
+ "q445": "Picture reading for this version comes later."
 }

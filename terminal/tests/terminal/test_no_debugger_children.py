@@ -169,6 +169,7 @@ STRATA_PROGRAMS = {
     "strata_control/inkling_probe.py": 1,   # the launch-time drafting probe: the engine (quiet_crash_env on its environment)
     "strata_control/strata_manifest.py": 1,  # `strata-inkling|strata-hy4 --info FILE` for a .strata whose manifest Python cannot unpack (quiet_crash_env on its environment, short timeout)
     "strata_control/runtime.py": 4,    # the runtime host (inherits) and the server (quiet_crash_env on its environment); taskkill
+    "strata_control/download_service.py": 5,   # the download worker and its downloader child (both through quiet_crash_env) + taskkill
     "strata_control/tune_api.py": 1,   # tuning worker (wrapped)
     "strata_control/tune_engine.py": 2,  # tuning engine (wrapped) + ps
     "strata_control/tune_session.py": 1,  # tuning worker (quiet_crash_env)
@@ -178,7 +179,7 @@ STRATA_PROGRAMS = {
     "serve/inkling_kind.py": 1,        # `strata-inkling --info <model>` before an Inkling-2-Mini start (drafter, images); env through quiet_crash_env
     "strata_control/ling32_fit.py": 1,   # `strata-ling32 --probe-cap` (how much one process can allocate for a Windows integrated GPU; setup asks it once); env through quiet_crash_env
     "serve/ling32_kind.py": 1,         # `strata-ling32 --info <model> --kv` before a Ling-3.2-Air start (drafter, images, tiers); env through quiet_crash_env
-    "serve/qwen4_kind.py": 1,          # `<q4_lite engine> --info <model> --kv` before a Qwen4-35B-A3B start (drafter, images); env through quiet_crash_env
+    "serve/qwen4_kind.py": 2,          # `<q4_lite engine> --info <model> --kv` before a Qwen4-35B-A3B start (drafter, images) and `<engine> --features` (the picture flag: which options the engine takes); env through quiet_crash_env
     "strata_control/native_helpers.py": 1,  # an opted-in native helper (strata-<name>, no ggml; inherits)
     "strata_control/local_engine.py": 1,  # the added build's --version check (#5114, quiet_crash_env)
     "strata_control/updater.py": 4,       # --version probes and the AMD test start's strata-device probe (inherit)

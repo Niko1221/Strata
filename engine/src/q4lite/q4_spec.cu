@@ -47,13 +47,60 @@ __global__ void select_row_kernel(const float* __restrict__ R, const int* __rest
 __global__ void scalar_sum_kernel(int* dst, const int* a, const int* b, int add) {
     if (threadIdx.x == 0) *dst = *a + (b ? *b : 0) + add;
 }
-__global__ void pack_report_kernel(const int* keep, const int* am, const int* dr, int* report) {
+__global__ void pack_report_kernel(const int* keep, const int* am, const int* dr, const float* conf, int* report) {
     const int i = threadIdx.x;
     if (i == 0) report[0] = *keep;
-    if (i < 4) report[1 + i] = am[i];
-    if (i < 3) report[5 + i] = dr[i];
+    if (i < 16) report[1 + i] = am[i];
+    if (i < 8) report[17 + i] = dr[i];
+    if (i < 8) report[25 + i] = __float_as_int(conf[i]);
+}
+// out = the largest softmax probability of one logits row of n values (the draft head's confidence in its argmax); one block of 1024 threads
+__global__ void top1_prob_kernel(const float* __restrict__ lg, int n, float* __restrict__ out) {
+    __shared__ float sh[32];
+    float mx = -3.0e38f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) mx = fmaxf(mx, lg[i]);
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = mx;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v = threadIdx.x < (blockDim.x >> 5) ? sh[threadIdx.x] : -3.0e38f;
+        for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+        if (threadIdx.x == 0) sh[0] = v;
+    }
+    __syncthreads();
+    mx = sh[0];
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += __expf(lg[i] - mx);
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if ((threadIdx.x & 31) == 0) sh[threadIdx.x >> 5] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float t = 0.f;
+        for (int w = 0; w < (blockDim.x >> 5); ++w) t += sh[w];
+        *out = 1.0f / t;
+    }
+}
+// the drafter's tail refresh: of the `*keep` kept rows of an N-row window only the last T are fed to the drafter (--mtp-tail).  grid (ceil(HD / 256), T).
+// s = max(0, keep - T); row i of the tail is window row s + i (clamped for the padding rows past keep); ids as build_refresh_ids; aux[0] = p0 + s, aux[1] = keep - s
+__global__ void tail_prep_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, const float* __restrict__ R, int N, int T, int HD,
+                                 const int* __restrict__ p0, int* __restrict__ ids_out, float* __restrict__ R_out, int* __restrict__ aux) {
+    const int k = *keep;
+    const int s = k > T ? k - T : 0;
+    const int i = blockIdx.y;
+    const int r = s + i < N - 1 ? s + i : N - 1;
+    for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < HD; c += gridDim.x * blockDim.x) R_out[static_cast<size_t>(i) * HD + c] = R[static_cast<size_t>(r) * HD + c];
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        const int rr = s + i;
+        ids_out[i] = rr < k - 1 ? win[rr + 1] : (rr == k - 1 ? am[k - 1] : 0);
+        if (i == 0) { aux[0] = *p0 + s; aux[1] = k - s; }
+    }
 }
 }  // namespace
+
+void tail_prep(const int* win, const int* am, const int* keep, const float* R, int N, int T, int HD, const int* p0, int* ids_out, float* R_out, int* aux, cudaStream_t s) {
+    tail_prep_kernel<<<dim3((HD + 255) / 256, T), 256, 0, s>>>(win, am, keep, R, N, T, HD, p0, ids_out, R_out, aux);
+}
 
 void spec_accept(const int* am, const int* ids, int N, int* keep, cudaStream_t s) { accept_kernel<<<1, 32, 0, s>>>(am, ids, N, keep); }
 void ple_conv_only(float* h, const float* gv, const float* gvn, const float* w, const float* hist, int N, int ch, int K, int dil, cudaStream_t s) {
@@ -67,6 +114,7 @@ void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* k
 void build_refresh_ids(const int* win, const int* am, const int* keep, int n, int* out, cudaStream_t s) { refresh_ids_kernel<<<1, 32, 0, s>>>(win, am, keep, n, out); }
 void select_row(const float* R, const int* keep, int n, int HD, float* out, cudaStream_t s) { select_row_kernel<<<(HD + 255) / 256, 256, 0, s>>>(R, keep, n, HD, out); }
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s) { scalar_sum_kernel<<<1, 32, 0, s>>>(dst, a, b, add); }
-void pack_report(const int* keep, const int* am, const int* dr, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, report); }
+void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s) { pack_report_kernel<<<1, 32, 0, s>>>(keep, am, dr, conf, report); }
+void top1_prob(const float* lg, int n, float* out, cudaStream_t s) { top1_prob_kernel<<<1, 1024, 0, s>>>(lg, n, out); }
 
 }  // namespace strata::q4lite::gpu

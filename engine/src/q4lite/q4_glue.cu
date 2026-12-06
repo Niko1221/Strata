@@ -2,6 +2,9 @@
 #include "q4_glue.hpp"
 
 #include <cstdint>
+#include <cstdlib>
+
+#include "ling32_kernels.hpp"
 
 namespace strata::q4lite::gpu {
 
@@ -188,6 +191,99 @@ void route_topk(const float* logits, int N, int E, int top_k, bool norm_topk, in
 }
 void moe_merge(const float* ye, const float* w, const float* sh, const float* sg, int N, int top_k, int D, float* y, cudaStream_t s) {
     moe_merge_kernel<<<dim3((D + 255) / 256, N), 256, 0, s>>>(ye, w, sh, sg, top_k, D, y);
+}
+
+// moe_merge + hc_inject for one token: h[c*D + d] += y[d] * 2 * sigmoid(raw[c] / hc) with y = sum_k w_k ye_k + sigmoid(sg) * sh (the same float operations as the two kernels)
+namespace {
+__global__ void moe_merge_inject_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, const float* __restrict__ raw, int top_k, int D, int hc,
+                                        float* __restrict__ h) {
+    const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= D) return;
+    float s = 0.0f;
+    for (int k = 0; k < top_k; ++k) s += w[k] * ye[static_cast<size_t>(k) * D + d];
+    const float yv = s + sigmoidf_(sg[0]) * sh[d];
+    for (int c = 0; c < hc; ++c) {
+        const float wgt = 2.0f * sigmoidf_(raw[c] / static_cast<float>(hc));
+        h[static_cast<size_t>(c) * D + d] += yv * wgt;
+    }
+}
+}  // namespace
+void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int top_k, int D, int hc, float* h, cudaStream_t s) {
+    moe_merge_inject_kernel<<<(D + 255) / 256, 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
+}
+
+// ---- multi-block argmax
+namespace {
+constexpr int kArgSlots = 4096, kArgNb = 64, kArgThr = 256;
+__device__ float g_arg_v[kArgSlots * kArgNb];
+__device__ int g_arg_i[kArgSlots * kArgNb];
+__device__ unsigned g_arg_ctr[kArgSlots];
+
+__device__ __forceinline__ void arg_better(float& bv, int& bi, float ov, int oi) {
+    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+}
+
+// grid (nb, N), block 256: block b scans [b * per_block, +per_block) of its row (thread-strided: the first index of a thread's equal maxima wins), the last block to finish merges the nb partials
+__global__ void __launch_bounds__(kArgThr) k_argmax_par(const float* __restrict__ logits, int V, int per_block, int* __restrict__ out, int slot) {
+    const int row = blockIdx.y, b = blockIdx.x, nb = gridDim.x;
+    const int sl = slot + row;
+    const float* r = logits + static_cast<size_t>(row) * V;
+    const int lo = b * per_block, hi = min(V, lo + per_block);
+    float bv = -3.402823466e+38f;
+    int bi = 0;
+    for (int i = lo + threadIdx.x; i < hi; i += kArgThr)
+        if (r[i] > bv) { bv = r[i]; bi = i; }
+#pragma unroll
+    for (int o = 16; o >= 1; o >>= 1) {
+        const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, o);
+        const int oi = __shfl_xor_sync(0xFFFFFFFFu, bi, o);
+        arg_better(bv, bi, ov, oi);
+    }
+    __shared__ float sv[kArgThr / 32];
+    __shared__ int si[kArgThr / 32];
+    __shared__ bool last;
+    if ((threadIdx.x & 31) == 0) { sv[threadIdx.x >> 5] = bv; si[threadIdx.x >> 5] = bi; }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float v = sv[0];
+        int i = si[0];
+        for (int w = 1; w < kArgThr / 32; ++w) arg_better(v, i, sv[w], si[w]);
+        g_arg_v[sl * kArgNb + b] = v;
+        g_arg_i[sl * kArgNb + b] = i;
+        __threadfence();
+        last = atomicAdd(&g_arg_ctr[sl], 1u) == static_cast<unsigned>(nb - 1);
+    }
+    __syncthreads();
+    if (!last) return;
+    __threadfence();
+    if (threadIdx.x < 32) {   // warp 0 merges the nb (<= 64) partials: lane l takes l and l + 32
+        float v = -3.402823466e+38f;
+        int i = 0;
+        for (int k = threadIdx.x; k < nb; k += 32) arg_better(v, i, ((volatile const float*)g_arg_v)[sl * kArgNb + k], ((volatile const int*)g_arg_i)[sl * kArgNb + k]);
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, v, o);
+            const int oi = __shfl_xor_sync(0xFFFFFFFFu, i, o);
+            arg_better(v, i, ov, oi);
+        }
+        if (threadIdx.x == 0) {
+            out[row] = i;
+            g_arg_ctr[sl] = 0;
+        }
+    }
+}
+}  // namespace
+
+void argmax_rows_par(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
+    const int nb = min(kArgNb, max(1, (V + 4095) / 4096));
+    const int per_block = (V + nb - 1) / nb;
+    k_argmax_par<<<dim3(nb, N), kArgThr, 0, s>>>(logits, V, per_block, out, slot);
+}
+
+void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaStream_t s) {
+    static const bool par = [] { const char* e = std::getenv("STRATA_Q4_D_ARGMAX"); return !(e && e[0] == '0'); }();
+    if (par) argmax_rows_par(logits, N, V, out, slot, s);
+    else strata::ling32::gpu::argmax_rows(logits, N, V, out, s);
 }
 
 }  // namespace strata::q4lite::gpu

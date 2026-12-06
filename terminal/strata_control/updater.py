@@ -1391,6 +1391,20 @@ TEST_ENV = {"STRATA_PLE_AUTO_RAM": "0"}
 _TEST_DROP_FLAGS = ("--vision",)
 
 
+def text_only_test_config(cfg: dict) -> dict:
+    """The run config of an engine update's test start, text only (GitHub #5266: on a Blackwell card the new engine's picture reader crashed at its start, and every engine update on that PC was rejected,
+    because the config's "vision" section made the server start the reader even with --vision taken out of the args).  The test asks one thing: does the engine start and answer a token.  So: no "vision" section
+    and the Read pictures box off (the server then adds no --vision), no draft layer ("mtp": false, drafting off) and none of the Qwen4 sidecar keys.  The run config on disk is not changed."""
+    out = dict(cfg)
+    out.pop("vision", None)
+    out["ui_vision_enabled"] = False
+    out["mtp"] = False
+    out["drafting"] = "off"
+    for key in ("qwen4_mtp", "qwen4_mtp_mode", "qwen4_mtp_spec"):
+        out.pop(key, None)
+    return out
+
+
 def light_test_args(args: list) -> list:
     """The saved model's engine options made light for the test start (#3842): a short context, no KV kept in VRAM and no picture reader. The
     test asks whether the NEW engine loads and answers one token, not whether this card holds the model's 262,144-token settings next to the
@@ -1560,6 +1574,7 @@ def default_test_start(stage_root: Path, component: ec.EngineComponent, ctx: Con
         cfg["exe"] = ec.program_reference(target_comp, program)
         cfg["backend"] = component.backend
         cfg.pop("lib_dirs", None)
+        cfg = text_only_test_config(cfg)                             # the test proves the engine starts and answers: no picture reader, no draft layer, whatever the run config says (GitHub #5266)
         if isinstance(cfg.get("args"), list):
             cfg["args"] = light_test_args(cfg["args"])
         mine = sorted(str(k) for k in (cfg.get("env") if isinstance(cfg.get("env"), dict) else {}))
@@ -1966,6 +1981,7 @@ def switch_engine(ctx: Context, state: State, name: str, target: ec.EngineCompon
     previous / skipped bookkeeping: `strata components rollback` and `use_engine` (Settings > Engine, `strata components use`) both come here."""
     section = state.section("engine")
     section.pop("unproven", None)                     # (#5400) an engine the person chose, or went back to, is never switched away from by itself
+    section.pop("pin_by", None)                       # whoever pins through here is a person (fall_back_from_unproven marks its own pin "fallback" afterwards)
     current, _ = installed_engine(ctx.components, ctx.hardware)
     leaving = current.root.name if current else None
     before_identity = preset_marks.identity_of(current, _manifest_sha(current.root)) if current else None
@@ -2070,6 +2086,55 @@ def mark_proven(root: Path | None = None, hardware: dict | None = None) -> bool:
         return False
 
 
+def expire_fallback_pin(root: Path | None = None, *, hardware: dict | None = None) -> dict | None:
+    """A pin that Strata made itself (fall_back_from_unproven: the engine it went back to) does not outlive a NEWER engine on this computer.  Before, such a pin stayed until
+    the person ran an update by hand, whatever app or Control update brought the newer engine, and the app kept saying "the engine you chose".  The newer engine becomes the one in
+    use again and "unproven": its first real start is its test (a failure goes back once more and remembers the version in failed_unproven, so this never loops).  Left alone: a pin
+    the person made (rollback, `components use`: no pin_by), a newer engine that already failed (failed / failed_unproven), no newer engine.  Returns what changed, else None."""
+    root = Path(root) if root else ec.components_dir()
+    # Every start comes through here: looking is read-only and cheap (no `.updates` folder is made for a computer that never updated, no lock, no hardware probe)
+    # until the file says there is a pin of Strata's own to judge.
+    if not (updates_dir(root) / "state.json").is_file():
+        return None
+    peek = State(root).data.get("engine")
+    if not isinstance(peek, dict) or not peek.get("pinned") or peek.get("pin_by") != "fallback":
+        return None
+    hardware = hardware if hardware is not None else detect_hardware()
+    try:
+        with update_lock(root):
+            state = State(root)
+            section = state.section("engine")
+            pin = section.get("pinned")
+            if not pin or section.get("pin_by") != "fallback":
+                return None
+            try:
+                pinned = ec.read_manifest(ec.engine_dir(root) / pin)
+            except (ec.ComponentProblem, OSError):
+                return None
+            section.pop("pinned", None)
+            state.save()                                  # a pick reads the pin from the file: judged without it
+            best = None
+            try:
+                best, _ = installed_engine(root, hardware)
+            except Exception:                             # noqa: BLE001
+                best = None
+            failed = set(section.get("failed_unproven") or {}) | set(section.get("failed") or {})
+            if best is None or best.root.name == pin or feedmod.version_key(best.version) <= feedmod.version_key(pinned.version) or best.version in failed:
+                section["pinned"] = pin                  # nothing newer that may be tried: the pin stays
+                state.save()
+                return None
+            now = dt.datetime.now(dt.timezone.utc).isoformat()
+            section.pop("pin_by", None)
+            section["previous"] = pin
+            section["unproven"] = {"version": best.version, "folder": best.root.name, "previous": pin, "at": now}
+            state.history({"at": now, "action": "expire-fallback-pin", "from": pinned.version, "to": best.version, "ok": True,
+                           "detail": "a newer engine is installed: the automatic fallback to the older one ends; the newer one is tried by the next start"})
+            state.save()
+            return {"from": pinned.version, "to": best.version}
+    except (UpdateError, Busy, OSError):
+        return None
+
+
 def fall_back_from_unproven(root: Path | None = None, *, hardware: dict | None = None, emit: Callable[[dict], None] = lambda event: None,
                             serving: Callable[[], list[dict]] = serving_now) -> dict | None:
     """The first real start with an unproven engine failed (#5400): go back to the previous engine (rollback_engine: nothing downloaded), once.
@@ -2090,6 +2155,8 @@ def fall_back_from_unproven(root: Path | None = None, *, hardware: dict | None =
         section = state.section("engine")
         section.pop("unproven", None)
         section.setdefault("failed_unproven", {})[u["version"]] = (dt.datetime.now(dt.timezone.utc)).isoformat()
+        if section.get("pinned"):
+            section["pin_by"] = "fallback"             # Strata's own pin, not the person's: expire_fallback_pin lets a newer engine through
         section["skipped"] = [v for v in section.get("skipped", []) if v != u["version"]]
         state.history({"at": dt.datetime.now(dt.timezone.utc).isoformat(), "action": "fallback-engine", "from": u["version"], "to": out.get("to"),
                        "ok": True, "detail": "the first start with an engine switched to without a test load failed"})

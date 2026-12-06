@@ -146,7 +146,7 @@ class CatalogRules(unittest.TestCase):
             cat = catalog(hw)
             rows = {r.model: r for r in cat.rows()}
             self.assertEqual(set(rows), {"Q2_0", "IQ3_XXS", "IQ3_S", "Gyro-S", "Gyro-M", "UD-IQ1_M",
-                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL",
+                                "UD-Q2_0", "UD-IQ2_XS", "UD-Q2_K_XL", "UD-IQ3_XXS", "UD-Q3_K_XL", "UD-IQ4_XS-v31", "UD-Q4_K_XL", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL",
                                 "SQ-64", "SQ-96", "SQ-128",
                                 "SQ-20", "SQ-15", "SQ-10", "GSQ-RCO-IQ3_S",
                                 "Compact", "Balanced", "Ultra", "UD-IQ4_XS"})   # 0.2.26: Qwen4-35B-A3B's tiers and its UD-IQ4_XS (released); Unsloth's sets + Hy4-Flash + Inkling-2-Mini's offered builds on Mac (UD-Q4_K_XL is both Qwen's Unsloth size and Inkling's); the other Inkling quants are not offered
@@ -339,6 +339,51 @@ class RunConfig(unittest.TestCase):
         lazy = derive_config({**self.BASE, "vision": True}, S.LaunchSettings(), bool_flags=frozenset(),
                              prev={**self.BASE, "lazy_load": True})
         self.assertNotIn("lazy_load", lazy)                                       # lazy loading is text-only; the page itself refuses it for a picture model
+
+    Q4_BASE = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact", "port": 8095, "env": {}, "drafting": "off",
+               "args": ["--model", "Qwen4-35B-A3B-Compact.strata", "--max-ctx", "32768", "--kv", "int8"], "effort": "high", "thinking": "on"}
+
+    def test_thinking_level_survives_a_bare_launch_and_a_restart(self):
+        # `strata launch --effort off` ran with Off; the next `strata launch` (no flag, or a preset without one) rebuilds the config from the installed one
+        # (effort high) and used to think again: the report "the settings in Strata do not stop it from thinking".
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="off"), bool_flags=frozenset())
+        self.assertEqual((off["effort"], off["thinking"]), ("off", "off"))
+        bare = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((bare["effort"], bare["thinking"]), ("off", "off"))
+        again = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=bare)
+        self.assertEqual((again["effort"], again["thinking"]), ("off", "off"))          # and the next one after that
+        plain = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset())
+        self.assertEqual((plain["effort"], plain["thinking"]), ("high", "on"))          # no earlier start: the installed config's own level
+
+    def test_a_launch_flag_beats_the_level_of_the_earlier_start(self):
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="off"), bool_flags=frozenset())
+        low = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", effort="low"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((low["effort"], low["thinking"]), ("low", "on"))
+        on = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="on"), bool_flags=frozenset(), prev=off)
+        self.assertEqual((on["effort"], on["thinking"]), ("high", "on"))
+
+    def test_effort_high_after_a_carried_thinking_off_thinks_in_the_terminal_and_the_app(self):
+        # (c) `strata launch --thinking off` (or --effort off), then `strata launch --effort high`: the level the launch names wins over what was carried.
+        from serve import qwen4_kind
+        off = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", thinking="off"), bool_flags=frozenset())
+        self.assertEqual((off["effort"], off["thinking"], off["ui_thinking_written"]), ("off", "off", "off"))
+        self.assertEqual(qwen4_kind.effort_default(off), "none")
+        bare = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=off)
+        self.assertEqual(qwen4_kind.effort_default(bare), "none")                         # a bare launch keeps Off (the carry-over)
+        for flag in ({"effort": "high"}, {"thinking": "on"}, {"effort": "xhigh"}):
+            high = derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b", **flag), bool_flags=frozenset(), prev=off)
+            self.assertEqual(qwen4_kind.effort_default(high), flag.get("effort", "high"), flag)
+        # (b) the app's Load starts from the INSTALLED config (native-control.mjs recordFile), which `strata launch` never writes: the carried Off is not in it.
+        self.assertEqual(qwen4_kind.effort_default(self.Q4_BASE), "high")
+        # a hand-edited switch in the carried launch config still wins over the level setup wrote
+        edited = {**off, "effort": "high", "thinking": "off", "ui_thinking_written": "on"}
+        self.assertEqual(qwen4_kind.effort_default(derive_config(self.Q4_BASE, S.LaunchSettings(family="qwen4-35b-a3b"), bool_flags=frozenset(), prev=edited)), "none")
+
+    def test_a_config_reasoning_effort_of_the_earlier_start_is_kept(self):
+        prev = {**self.BASE, "reasoning_effort": "none"}
+        cfg = derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset(), prev=prev)
+        self.assertEqual(cfg["reasoning_effort"], "none")
+        self.assertNotIn("reasoning_effort", derive_config(self.BASE, S.LaunchSettings(), bool_flags=frozenset()))
 
     def test_idle_unload_from_a_flag_is_a_server_setting_not_an_engine_option(self):
         # The engine knows no --idle-unload: given one it stops with "unknown argument: --idle-unload" and restarts forever.

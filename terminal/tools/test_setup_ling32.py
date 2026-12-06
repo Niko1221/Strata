@@ -481,7 +481,7 @@ class Install(unittest.TestCase):
         for flag in ("--tier", "--turbo-ssd", "--cpu-coexec"):
             self.assertNotIn(flag, cfg["args"])                                   # nothing the person did not ask for
         self.assertEqual(w["path"].name, "strata-ling-3.2-air-sq-96.json")
-        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s for s in says), says)        # the owner's rule: setup prints no memory-plan paragraph
 
     def test_an_intel_arc_install_uses_the_sycl_engine_words_and_no_cuda_flags(self):
         with mock.patch.object(ling32_family, "SYCL_ENGINE_SHIPPED", True):
@@ -503,7 +503,7 @@ class Install(unittest.TestCase):
             _, w3, _, _ = self.run_install(backend="sycl", gpu_name="Intel Arc Pro B70", vram_gb=32.0, mtp_beside=True)
         self.assertNotIn(ling32_family.MTP_CONFIG_KEY, w3["cfg"])                 # the switch off: off unless asked
         self.assertFalse(any(s.startswith("warn Intel Arc") for s in says))        # the B70 is the tested card
-        self.assertTrue(any("Memory plan for this PC: tier" in s for s in says))
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s for s in says), says)        # the owner's rule: setup prints no memory-plan paragraph
 
     def test_the_cpu_picture_encoder_gets_the_one_megapixel_cap_and_the_gpu_encoder_does_not(self):
         def cap(**kw):
@@ -616,7 +616,7 @@ class Install(unittest.TestCase):
         key = ling32_family.MTP_CONFIG_KEY
         for vram, ram, tier in ((96.0, 128, "A"), (24.0, 128, "B"), (24.0, 16, "C")):
             _, w, says, _ = self.run_install(mtp_beside=True, vram_gb=vram, ram=ram)
-            self.assertTrue(any(f"Memory plan for this PC: tier {tier}" in s for s in says), (tier, says))
+            self.assertFalse(any("Memory plan" in s or "never wrong" in s for s in says), says)        # the owner's rule: setup prints no memory-plan paragraph
             self.assertIn(key, w["cfg"], tier)                                              # on by default, also in tier B and C
             _, w, _, _ = self.run_install(mtp="on", mtp_beside=True, vram_gb=vram, ram=ram)
             self.assertIn(key, w["cfg"])
@@ -665,7 +665,7 @@ class Install(unittest.TestCase):
         self.assertNotIn("--graph", cfg["args"])
         self.assertIn("--vision", cfg["args"])                                        # the Metal engine reads pictures (images=1): on by default, as everywhere
         self.assertNotIn("--vision-max-pixels", cfg["args"])                          # the Metal engine encodes on the GPU: no pixel cap
-        self.assertTrue(any("Memory plan for this Mac" in x for x in says))
+        self.assertFalse(any("Memory plan" in x for x in says), says)
         _, w2, _, _ = self.run_install(backend="metal", ram=128, vision="no")
         self.assertNotIn("--vision", w2["cfg"]["args"])                              # --vision no leaves the shard out here too
         self.assertFalse([x for x in cfg["args"] if x in ("--tier", "--vram-budget-gib", "--ram-budget-gib", "--turbo-ssd", "--map-experts")])      # no tiers

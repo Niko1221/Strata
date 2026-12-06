@@ -93,5 +93,13 @@
  "q425": "Capa de borrador (MTP) - llegará con el motor",
  "q426": "Llegará con el motor: la capa de borrador (MTP) y la lectura de imágenes aún no están en el motor para esta variante. Por ahora siguen desactivadas.",
  "q433": "Auto activa la capa de borrador en tarjetas gráficas de 6 GB o más. Activado la fuerza, Desactivado nunca la carga. El archivo ocupa 0,4 GB.",
- "q440": "Un transformador en bucle recorre cada palabra dos veces. El rendimiento será más lento, pero la calidad de la respuesta será mayor con mucho menos razonamiento."
+ "q437": "Loop (2 pasos) atiende una solicitud a la vez.",
+ "q438": "Mantiene libre el 20 % de la memoria para otros programas.",
+ "q439": "Mantiene libres 2 GB de memoria para el sistema.",
+ "q440": "Un transformador en bucle recorre cada palabra dos veces. El rendimiento será más lento, pero la calidad de la respuesta será mayor con mucho menos razonamiento.",
+ "q441": "Descargar la capa de borrador ({0} GB) para respuestas más rápidas",
+ "q442": "Descargar",
+ "q443": "Ahora no",
+ "q444": "{0} (descargar {1} GB)",
+ "q445": "La lectura de imágenes para esta versión llegará más tarde."
 }

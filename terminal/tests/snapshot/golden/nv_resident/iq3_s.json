@@ -122,15 +122,7 @@
   "launch": {
    "entry": "launch",
    "command": "strata launch --model IQ3_S --yes --no-tui --context 131072",
-   "fetches": [
-    {
-     "call": "ensure_tuned",
-     "file": "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-     "variant": "selq4",
-     "backend": "cuda",
-     "gb": 0.34
-    }
-   ],
+   "fetches": [],
    "setup_args": [
     "--yes",
     "--no-start",
@@ -203,23 +195,17 @@
      "auto",
      "--prefill",
      "auto",
+     "--spec",
+     "4",
+     "--spec-min-p",
+     "0.5",
+     "--mtp",
+     "<ROOT>/data/mtp/rt",
      "--max-context",
      "131072",
      "--kv",
      "int8",
-     "--prompt-cache-spread",
-     "--draft",
-     "dflash2",
-     "--draft-model",
-     "<ROOT>/data/dflash2/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-     "--draft-fallback",
-     "none",
-     "--mtp-draft-vocab",
-     "<ROOT>/data/mtp/rt/draft_vocab.bin",
-     "--spec",
-     "8",
-     "--draft-conf",
-     "0.55"
+     "--prompt-cache-spread"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
@@ -227,23 +213,14 @@
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": [
-     "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.55)",
-     "[strata] drafting: draft vocabulary: draft_vocab.bin (the default)"
+     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
     ]
    }
   },
   "app_plain": {
    "entry": "app_plain",
    "command": "plain Load iq3_s",
-   "fetches": [
-    {
-     "call": "ensure_tuned",
-     "file": "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-     "variant": "selq4",
-     "backend": "cuda",
-     "gb": 0.34
-    }
-   ],
+   "fetches": [],
    "control_calls": [
     {
      "call": "draftingPlan",
@@ -256,27 +233,6 @@
       "gb": 0.34,
       "line": "Drafting: MTP (the DFlash2 drafter isn't downloaded yet)",
       "note": "the DFlash2 drafter isn't downloaded yet",
-      "split": false,
-      "mtp_needed": false,
-      "mtp_here": true
-     }
-    },
-    {
-     "call": "draftingFetch",
-     "mode": "auto",
-     "noSplit": false
-    },
-    {
-     "call": "draftingPlan",
-     "mode": null,
-     "noSplit": false,
-     "result": {
-      "needed": false,
-      "choice": "dflash2",
-      "drafter": "dflash2",
-      "gb": 0,
-      "line": "Drafting: DFlash2",
-      "note": "",
       "split": false,
       "mtp_needed": false,
       "mtp_here": true
@@ -348,23 +304,17 @@
      "auto",
      "--prefill",
      "auto",
+     "--spec",
+     "4",
+     "--spec-min-p",
+     "0.5",
+     "--mtp",
+     "<ROOT>/data/mtp/rt",
      "--max-context",
      "131072",
      "--kv",
      "int8",
-     "--prompt-cache-spread",
-     "--draft",
-     "dflash2",
-     "--draft-model",
-     "<ROOT>/data/dflash2/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-     "--draft-fallback",
-     "none",
-     "--mtp-draft-vocab",
-     "<ROOT>/data/mtp/rt/draft_vocab.bin",
-     "--spec",
-     "8",
-     "--draft-conf",
-     "0.55"
+     "--prompt-cache-spread"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
@@ -372,23 +322,14 @@
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": [
-     "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.55)",
-     "[strata] drafting: draft vocabulary: draft_vocab.bin (the default)"
+     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
     ]
    }
   },
   "app_models": {
    "entry": "app_models",
    "command": "Models screen: Load iq3_s with Drafting = Auto",
-   "fetches": [
-    {
-     "call": "ensure_tuned",
-     "file": "qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-     "variant": "selq4",
-     "backend": "cuda",
-     "gb": 0.34
-    }
-   ],
+   "fetches": [],
    "control_calls": [
     {
      "call": "draftingPlan",
@@ -405,11 +346,6 @@
       "mtp_needed": false,
       "mtp_here": true
      }
-    },
-    {
-     "call": "draftingFetch",
-     "mode": "auto",
-     "noSplit": false
     },
     {
      "call": "saveProfile"
@@ -478,23 +414,17 @@
      "auto",
      "--prefill",
      "auto",
+     "--spec",
+     "4",
+     "--spec-min-p",
+     "0.5",
+     "--mtp",
+     "<ROOT>/data/mtp/rt",
      "--max-context",
      "131072",
      "--kv",
      "int8",
-     "--prompt-cache-spread",
-     "--draft",
-     "dflash2",
-     "--draft-model",
-     "<ROOT>/data/dflash2/qwen3.8-flash-next-dflash2.strata1.q4_0-selq4.pack",
-     "--draft-fallback",
-     "none",
-     "--mtp-draft-vocab",
-     "<ROOT>/data/mtp/rt/draft_vocab.bin",
-     "--spec",
-     "8",
-     "--draft-conf",
-     "0.55"
+     "--prompt-cache-spread"
     ],
     "env_set": {
      "GGML_NO_BACKTRACE": "1",
@@ -502,8 +432,7 @@
      "STRATA_ROUTE_TAIL_SKIP": "0"
     },
     "notes": [
-     "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.55)",
-     "[strata] drafting: draft vocabulary: draft_vocab.bin (the default)"
+     "[strata] Drafting: MTP (the DFlash2 drafter isn't downloaded yet)"
     ]
    }
   }

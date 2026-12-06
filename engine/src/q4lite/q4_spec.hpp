@@ -17,9 +17,14 @@ void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* k
 void build_refresh_ids(const int* win, const int* am, const int* keep, int n, int* out, cudaStream_t s);
 // out[HD] = row (keep ? *keep - 1 : n - 1) of R [n][HD]
 void select_row(const float* R, const int* keep, int n, int HD, float* out, cudaStream_t s);
+// drafter tail refresh (--mtp-tail T): the last T of the *keep kept rows of an N-row window: ids_out[T] (as build_refresh_ids), R_out[T][HD] (rows clamped to N - 1),
+// aux[0] = *p0 + max(0, *keep - T) (position of the first tail row), aux[1] = *keep - max(0, *keep - T) (rows to keep among the T)
+void tail_prep(const int* win, const int* am, const int* keep, const float* R, int N, int T, int HD, const int* p0, int* ids_out, float* R_out, int* aux, cudaStream_t s);
 // *dst = *a + *b + add
 void scalar_sum(int* dst, const int* a, const int* b, int add, cudaStream_t s);
-// report[0] = *keep, report[1 + i] = am[i] (i < 4), report[5 + j] = dr[j] (j < 3)
-void pack_report(const int* keep, const int* am, const int* dr, int* report, cudaStream_t s);
+// report[0] = *keep, report[1 + i] = am[i] (i < 16), report[17 + j] = dr[j] (j < 8), report[25 + j] = float bits of conf[j]   (40 ints; am must hold 16 readable ints, dr 8)
+void pack_report(const int* keep, const int* am, const int* dr, const float* conf, int* report, cudaStream_t s);
+// *out = the largest softmax probability of the logits row lg[n] (the draft head's confidence in its argmax)
+void top1_prob(const float* lg, int n, float* out, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu
