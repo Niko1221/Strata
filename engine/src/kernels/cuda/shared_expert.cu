@@ -32,6 +32,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
+#include "strata/core/sm120_series.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include <atomic>
 
@@ -611,14 +612,14 @@ static int mode() {
         cudaFuncAttributes fa{};
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        maj >= 8 &&
+                        strata::cc_major_of(maj) >= 8 &&
                         cudaFuncGetAttributes(&fa, sh_gu_swiglu_q8_tc_w64_kernel) == cudaSuccess &&
                         fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
         if (!ok) {
             (void) cudaGetLastError();
             c = -1;
         } else {
-            c = (maj == 12 && mnr == 0) ? 2 : 1;   // Desktop sm_120 default ON; sm_121 Spark opt-in only
+            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026()) ? 2 : 1;   // Desktop sm_120 default ON; sm_121 Spark opt-in only
         }
         cap[dev].store(c, std::memory_order_release);
     }

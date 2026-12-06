@@ -25627,7 +25627,7 @@ int main(int argc, char** argv) {
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    maj == 12 && min == 0) {
+                    strata::sm120_default(maj, min) && !strata::qwen_defaults_026()) {
                     ureq = 1;
                 }
             }
