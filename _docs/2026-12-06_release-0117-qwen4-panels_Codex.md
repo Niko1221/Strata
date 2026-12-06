@@ -120,3 +120,11 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - README 冒頭に「Qwen4-35B-A3B engine: the CUDA 13.5 q4_lite component (0.9.0)」節を新設（実測値・言語ガード・切り替え方法）。Antigravity の実装ログを本ワークツリー `_docs` へ複製して同梱。
 - 公開: コンポーネントタグ `q4lite-0.9.0-windows-x86_64-cuda-cuda13-20261206` ＋ tarball（.bak 除外）添付リリース。commit `20a344288`。
 - アプリ最終検証（再起動後）: health 200 after 8s、**`hardware.gpus: 2`**、**Qwen4 全 7 サイズ `needsNewerEngine=False`**（6 サイズ `on_this_pc=fits`、BF16 のみ may run slower）— q4_lite 専用エンジンの存在がアプリに認識され、「needs a newer engine」は解消。
+
+## 追記8（プリフィル 1,000 tok/s 突破の実測 — ユーザー側計測）
+
+- 3,937 トークンの長文プロンプト＋`--prefill 4096` の実測（ユーザー側 Antigravity 計測、`GEN` プロトコル直叩き）:
+  - **8K 構成（`--layer-split 15 --kv q4_0 --prefill 4096`、10,240/10,240 常駐）: プリフィル 1,162.4 tok/s（3,386.9 ms）、デコード 173.91 tok/s** — 1,000 tok/s 突破を確認。
+  - **131K 構成（`--max-context 131072 --kv-resident 20480`、9,951/10,240 = 97.2% 常駐）: プリフィル 821.1 tok/s、デコード 39.39 tok/s** — 131K は KV+QSA インデクサで約 7.5 GiB を消費しエキスパート常駐が 59.5%（kv-resident なし）まで落ちたが、KV ストリーミングで 97.2% を回復。
+- ユーザー側で配備も更新: 既定 run config を `--prefill 2048`→`4096` に、131K プロファイル（`strata-qwen4-35b-a3b-uncensored-q4_k_m-131k.json` + `.bat`）を新設。
+- README 冒頭節の数値を新実測に更新、Antigravity ログの更新版を同梱（`9b1befb59` push 済み）。
