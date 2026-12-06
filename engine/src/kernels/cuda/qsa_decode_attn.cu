@@ -899,15 +899,15 @@ __global__ void __launch_bounds__(THREADS) attn_prompt_rdna2_kernel(const float*
             float v[DPT];
 #pragma unroll
             for (int j = 0; j < DPT; ++j) v[j] = (float) (int8_t) (raw >> (8 * j)) * vs;
+            // G / 4 broadcast float4 loads of the cell's weights (G is a multiple of 4, see the
+            // static_assert at the top): 3 for Flash-Next (24:2 heads), 2 for q4_lite (16:2).
+            // Form from aiordanescu/Strata@9aec6406.
+            const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
             float w[G];
-            if constexpr (G == 12) {   // Flash-Next (24:2 heads): three float4 loads, as before
-                const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
-                const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
-                w[0] = w0.x; w[1] = w0.y; w[2] = w0.z; w[3] = w0.w; w[4] = w1.x; w[5] = w1.y;
-                w[6] = w1.z; w[7] = w1.w; w[8] = w2.x; w[9] = w2.y; w[10] = w2.z; w[11] = w2.w;
-            } else {                   // other head ratios (q4_lite 16:2, G = 8): one weight per head
 #pragma unroll
-                for (int h = 0; h < G; ++h) w[h] = spt[c][h];
+            for (int h4 = 0; h4 < G / 4; ++h4) {
+                const float4 x = w4[h4];
+                w[4 * h4] = x.x; w[4 * h4 + 1] = x.y; w[4 * h4 + 2] = x.z; w[4 * h4 + 3] = x.w;
             }
 #pragma unroll
             for (int h = 0; h < G; ++h)
