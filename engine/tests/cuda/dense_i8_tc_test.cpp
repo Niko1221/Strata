@@ -356,7 +356,7 @@ int main(int argc, char** argv) {
             std::vector<float> h_x((size_t) 64 * (size_t) n_in);
             std::normal_distribution<float> nd(0.0f, 1.0f);
             for (float& v : h_x) v = nd(rng);
-            const size_t xbytes = strata::kernels::native_q8_1_bytes(n_in, 64);
+            const size_t xbytes = 64u * strata::kernels::native_q8_1_bytes(n_in, 1);
             uint8_t *d_w = nullptr, *d_xq = nullptr, *d_xq_unaligned = nullptr;
             float *d_x = nullptr, *d_ref = nullptr, *d_got = nullptr;
             ck(cudaMalloc(&d_w, h_w.size()), "malloc w");
@@ -438,7 +438,7 @@ int main(int argc, char** argv) {
             uint8_t *dw_gu = nullptr, *dw_up = nullptr, *dw_dn = nullptr, *dw_qkv = nullptr;
             uint8_t *dxq = nullptr, *dxq_u = nullptr;
             float *dx = nullptr, *dg = nullptr, *du = nullptr, *dy_ref = nullptr, *dy_got = nullptr, *dqkv = nullptr;
-            const size_t xqb = strata::kernels::native_q8_1_bytes(2048, T);
+            const size_t xqb = (size_t) T * strata::kernels::native_q8_1_bytes(2048, 1);
             ck(cudaMalloc(&dw_gu, hw_gu.size()), "m"); ck(cudaMalloc(&dw_up, hw_up.size()), "m");
             ck(cudaMalloc(&dw_dn, hw_dn.size()), "m"); ck(cudaMalloc(&dw_qkv, hw_qkv.size()), "m");
             ck(cudaMalloc(&dxq, xqb), "m"); ck(cudaMalloc(&dxq_u, xqb + 4), "m");
@@ -455,15 +455,25 @@ int main(int argc, char** argv) {
             ck(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice), "cp");
 
             auto run_chain = [&](uint8_t* qbuf, float* out_y, bool use_graph) {
+                auto q8_chunked = [&](const float* src, uint8_t* dst, int n_in) {
+                    const size_t row_b = strata::kernels::native_q8_1_bytes(n_in, 1);
+                    for (int t0 = 0; t0 < T; t0 += 8)
+                        strata::kernels::native_quantize_q8_1(src + (size_t) t0 * n_in, dst + (size_t) t0 * row_b, n_in, std::min(8, T - t0), s);
+                };
+                auto swiglu_q8_chunked = [&](const float* g, const float* u, uint8_t* dst, int n_in) {
+                    const size_t row_b = strata::kernels::native_q8_1_bytes(n_in, 1);
+                    for (int t0 = 0; t0 < T; t0 += 8)
+                        strata::kernels::native_swiglu_quantize_q8_1(g + (size_t) t0 * n_in, u + (size_t) t0 * n_in, dst + (size_t) t0 * row_b, n_in, std::min(8, T - t0), s);
+                };
                 auto rec = [&]() {
-                    strata::kernels::native_quantize_q8_1(dx, qbuf, 2048, T, s);
+                    q8_chunked(dx, qbuf, 2048);
                     for (int rep = 0; rep < 8; ++rep) {
                         strata::kernels::dense_i8_tc_mmvq(8, dw_qkv, qbuf, dqkv, 2048, 6144, T, s);
                         strata::kernels::dense_i8_tc_mmvq(8, dw_gu, qbuf, dg, 2048, 512, T, s);
                         strata::kernels::dense_i8_tc_mmvq(8, dw_up, qbuf, du, 2048, 512, T, s);
-                        strata::kernels::native_swiglu_quantize_q8_1(dg, du, qbuf, 512, T, s);
+                        swiglu_q8_chunked(dg, du, qbuf, 512);
                         strata::kernels::dense_i8_tc_mmvq(8, dw_dn, qbuf, out_y, 512, 2048, T, s);
-                        if (rep + 1 < 8) strata::kernels::native_quantize_q8_1(out_y, qbuf, 2048, T, s);
+                        if (rep + 1 < 8) q8_chunked(out_y, qbuf, 2048);
                     }
                 };
                 if (!use_graph) {
@@ -524,7 +534,7 @@ int main(int argc, char** argv) {
             for (float& v : hx) v = nd(rng);
             uint8_t *dw_ref = nullptr, *dw_raw = nullptr, *dxq_raw = nullptr;
             float *dx = nullptr, *dy_ref = nullptr, *dy_got = nullptr;
-            const size_t xqb = strata::kernels::native_q8_1_bytes(ec.n_in, ec.T);
+            const size_t xqb = (size_t) ec.T * strata::kernels::native_q8_1_bytes(ec.n_in, 1);
             ck(cudaMalloc(&dw_ref, hw.size()), "m wr");
             ck(cudaMalloc(&dw_raw, hw.size() + 16), "m w");
             ck(cudaMalloc(&dxq_raw, xqb + 16), "m xq");
@@ -632,7 +642,7 @@ int main(int argc, char** argv) {
             for (float& v : hx) v = nd(rng);
             uint8_t *dw = nullptr, *dxq = nullptr;
             float *dx = nullptr, *dy0 = nullptr, *dy1 = nullptr;
-            const size_t xqb = strata::kernels::native_q8_1_bytes(sc.n_in, 64);
+            const size_t xqb = 64u * strata::kernels::native_q8_1_bytes(sc.n_in, 1);
             ck(cudaMalloc(&dw, hw.size()), "m");
             ck(cudaMalloc(&dxq, xqb), "m");
             ck(cudaMalloc(&dx, hx.size() * 4), "m");
