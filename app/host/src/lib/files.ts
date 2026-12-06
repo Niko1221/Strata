@@ -19,6 +19,14 @@ export interface ScanResult {
   files: ScanFile[]; builds: ScanBuild[]; problems: string[]; choices: string[];
   use?: { family: string; model: string; gguf_dir: string; files: Record<string, string> } | null;
 }
+
+/** A Qwen4 .strata file that differs from the published build needs the own-build check and name. */
+export function customStartTarget(scan: ScanResult): string | null {
+  const use = scan.use;
+  if (!use || use.family !== 'qwen4-35b-a3b' || /^UD-/.test(use.model)) return null;
+  const path = use.files.model;
+  return path && scan.files.some(f => f.path === path && f.verified === 'mismatch') ? path : null;
+}
 export interface DownloadFile { name: string; to: string; state: string; done_bytes: number; total_bytes: number; verify_done?: number }
 export interface DownloadItem {
   id: string; title: string; state: 'queued' | 'running' | 'verifying' | 'paused' | 'done' | 'failed' | 'cancelled';
