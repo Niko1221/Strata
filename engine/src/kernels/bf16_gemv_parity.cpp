@@ -14,6 +14,7 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
 #endif
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/window_limits.hpp"
@@ -252,6 +253,7 @@ int main(int argc, char** argv) {
         int dsm_dev = 0, dsm_cc_maj = 0;
         check(cudaGetDevice(&dsm_dev), "dsm dev");
         check(cudaDeviceGetAttribute(&dsm_cc_maj, cudaDevAttrComputeCapabilityMajor, dsm_dev), "dsm cc");
+        dsm_cc_maj = strata::cc_major_of(dsm_cc_maj);
         cudaStream_t st1 = nullptr, st2 = nullptr;
         check(cudaStreamCreate(&st1), "dsm st1");
         check(cudaStreamCreate(&st2), "dsm st2");

@@ -21,6 +21,7 @@
 //      Asserted as a property, not as a value, because that is what the source comment claims.
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
@@ -902,6 +903,7 @@ int fused_wide_hc_parity(const float* d_norm, const uint16_t* d_down, const uint
         int dev = 0, cc_maj = 0;
         check(cudaGetDevice(&dev), "wide get dev");
         check(cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, dev), "wide cc");
+        cc_maj = strata::cc_major_of(cc_maj);
         if (cc_maj < 8) {
             std::printf("  fused GR wide-64 K11-A (STRATA_HC_WIDE_FUSED): skipped (cc %d < 8)\n", cc_maj);
             return 0;
