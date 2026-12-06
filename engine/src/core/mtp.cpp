@@ -1172,7 +1172,6 @@ bool mtp_qfuse_hc_on() {
         return -1;
     }();
     if (env >= 0) return env != 0;
-    if (strata::core::halo_q4_active()) return true;
 #if defined(STRATA_USE_HIP)
     static int per_dev[64];
     int dev = 0;

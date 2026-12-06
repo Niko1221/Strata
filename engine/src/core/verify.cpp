@@ -47,6 +47,7 @@
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
 #endif
+#include "strata/core/halo_q4.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/router_top10.hpp"
 #endif
@@ -470,7 +471,8 @@ bool head_mix_multi_enabled() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
         const char* v = std::getenv("STRATA_HEAD_MIX_MULTI");
-        return v != nullptr && std::atoi(v) != 0;
+        if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+        return strata::core::halo_q4_active();
     }();
     return on;
 #else
@@ -570,8 +572,9 @@ bool fuse_hits_on() {
 bool one_token_self_commit() {
 #if defined(STRATA_USE_HIP)
     static const bool on = [] {
-        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1)
-        return v != nullptr && std::atoi(v) != 0;
+        const char* v = std::getenv("STRATA_ONE_TOKEN_COMMIT");   // HIP: opt-in (=1), or STRATA_HALO_Q4=1 on gfx1151
+        if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+        return strata::core::halo_q4_active();
     }();
     return on;
 #else

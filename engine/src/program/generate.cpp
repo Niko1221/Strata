@@ -6652,25 +6652,6 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if (allowed && need > 0 && halo_ple_unlocked_mmap) {
-                // Tight Windows 96/32 RAM with a large PLE table (e.g. 21.76 GiB PLE-Q8_0): never VirtualLock,
-                // but map unlocked so the OS page cache serves hot rows instead of random 4 KiB direct SSD reads.
-                ple_table.close();
-                pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = false;
-                pio.keepalive_ms = 0;
-                std::string map_err;
-                if (ple_table.open(o.ple_gguf, map_err, pio)) {
-                    std::fprintf(stderr, "strata generate: --ple-io mmap (unlocked, STRATA_HALO_Q4=1) chosen for %.1f GiB PLE table "
-                                         "on tight Windows UMA RAM (avoids VirtualLock quota and random direct SSD reads)\n",
-                                 (double) need / (1ull << 30));
-                } else {
-                    pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
-                    }
-                }
             }
         }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
