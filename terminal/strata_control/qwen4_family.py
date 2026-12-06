@@ -1004,6 +1004,16 @@ def build_of_file(path) -> str | None:
     return None
 
 
+def custom_strata_build(cfg: dict) -> str | None:
+    """The declared tier of an imported native Qwen4 file, not a custom GGUF."""
+    model = model_arg(cfg.get("args"))
+    build = cfg.get("base_model")
+    if (cfg.get("custom") is True and cfg.get("base_family") == FAMILY
+            and build in BUILDS and str(model or "").lower().endswith(".strata")):
+        return build
+    return None
+
+
 def is_qwen4_model_path(path) -> bool:
     """True when a path names a Qwen4-35B-A3B file of the family (a build, the sidecar, the Vision shard, a PLE table or the Loop file)."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].lower()

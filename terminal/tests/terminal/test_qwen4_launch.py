@@ -153,6 +153,23 @@ class Sidecars(unittest.TestCase):
     def d(self, **kw):
         return R.derive_config(self.base, S.LaunchSettings(family=FAM, **kw), bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
 
+    def test_custom_native_launch_preserves_selected_sidecar(self):
+        model = self.td / "fine-tuned.strata"
+        model.write_bytes(b"model")
+        mtp = self.td / F.MTP_FILE
+        base = {**self.base, "custom": True, "base_family": FAM, "base_model": "Compact",
+                "model_name": "qwen4-35b-a3b-custom-fine-tuned", "args": ["--model", str(model)],
+                F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "on"}
+        same = R.derive_config(base, S.LaunchSettings(family=FAM), bool_flags=tune_knobs.BOOL_FLAGS)
+        self.assertEqual(same[F.MTP_CONFIG_KEY], str(mtp))
+        from serve import server
+        args = server.engine_args(same, "C:/engine/strata-q4-lite.exe", announce=False)
+        self.assertEqual(value(args, "--mtp"), str(mtp))
+        self.assertEqual(value(args, "--spec"), "2")
+        off = R.derive_config(base, S.LaunchSettings(family=FAM, mtp="off"), bool_flags=tune_knobs.BOOL_FLAGS)
+        self.assertNotIn(F.MTP_CONFIG_KEY, off)
+        self.assertNotIn("--mtp", server.engine_args(off, "C:/engine/strata-q4-lite.exe", announce=False))
+
     @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_mtp_on_and_auto_write_the_path_and_the_mode_and_off_takes_both_out(self):
         on = self.d(mtp="on")
