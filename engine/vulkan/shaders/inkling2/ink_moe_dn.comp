@@ -1,0 +1,55 @@
+// ink_moe_dn.comp - mixed-codec MoE down projection. grid (144, n_uniq), 256 thr.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
+
+void main() {
+    const int yy = int(gl_WorkGroupID.y);
+    if (yy >= int(meta[0])) return;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const int rp = int(gl_WorkGroupID.x) * 8 + int(sg);
+    if (rp >= 1152) return;
+
+    const int e = uexp[yy], off = uoff[yy], n = ucnt[yy];
+    const uint dn_code = ED_DN(exb, e);
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const uint dn_off = ED_DNOFF(exb, e);
+
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        const int mm = min(4, n - t0);
+        uint pid[4];
+        for (int i = 0; i < mm; ++i) pid[i] = uint(pair_list[off + t0 + i]);
+        float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
+        float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+        if (dn_code == 15u)
+            sf4_w2(c, body, dn_off, rp, pid[0], pid[1], pid[2], pid[3], mm, int(lane),
+                   a00, a01, a02, a03, a10, a11, a12, a13);
+        else if (dn_code == 16u)
+            mx8_w2(c, body, dn_off, rp, pid[0], pid[1], pid[2], pid[3], mm, int(lane),
+                   a00, a01, a02, a03, a10, a11, a12, a13);
+        else if (dn_code == 20u)
+            gguf_w2(c, body, dn_off, rp, pid[0], pid[1], pid[2], pid[3], mm, int(lane),
+                    a00, a01, a02, a03, a10, a11, a12, a13);
+        else
+            sk_w2(c, body, dn_off, rp, int(dn_code), pid[0], pid[1], pid[2], pid[3], mm, int(lane),
+                  a00, a01, a02, a03, a10, a11, a12, a13);
+        for (int i = 0; i < mm; ++i) {
+            const float a0i = (i == 0) ? a00 : (i == 1) ? a01 : (i == 2) ? a02 : a03;
+            const float a1i = (i == 0) ? a10 : (i == 1) ? a11 : (i == 2) ? a12 : a13;
+            const float v0 = simd_sum(a0i);
+            const float v1 = simd_sum(a1i);
+            if (lane == 0) {
+                const float rw = topk_w[pid[i]];
+                const uint yb = pid[i] * 2304 + uint(2 * rp);
+                y_pairs[yb] = v0 * rw;
+                y_pairs[yb + 1] = v1 * rw;
+            }
+        }
+    }
+}

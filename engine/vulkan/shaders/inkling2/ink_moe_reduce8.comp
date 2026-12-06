@@ -1,0 +1,12 @@
+// ink_moe_reduce8.comp - grid (M, 9, 1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer YPairs { float yp[]; };
+layout(set=0, binding=1) writeonly buffer MoeOut { float mo[]; };
+void main() {
+    const int m = int(gl_WorkGroupID.x);
+    const int d = int(gl_WorkGroupID.y) * 256 + int(gl_LocalInvocationIndex);
+    if (d >= 2304) return;
+    float s = 0.0;
+    for (int k = 0; k < 8; ++k) s += yp[(uint(m) * 8 + uint(k)) * 2304 + uint(d)];
+    mo[uint(m) * 2304 + uint(d)] = s;
+}

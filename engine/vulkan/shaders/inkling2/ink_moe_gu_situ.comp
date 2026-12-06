@@ -1,0 +1,56 @@
+// ink_moe_gu_situ.comp - mixed-codec MoE gate/up+activation. grid (144, n_uniq), 256 thr.
+// sec4 chunk buffers declared in ink_moe_common.glsl as sec4[4] @ binding 0.
+layout(local_size_x = 256) in;
+layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
+layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
+layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
+layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
+layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
+
+
+void main() {
+    const int y = int(gl_WorkGroupID.y);
+    if (y >= int(meta[0])) return;
+    const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;
+    const int r = int(gl_WorkGroupID.x) * 8 + int(sg);
+    if (r >= 1152) return;
+
+    const int e = uexp[y], off = uoff[y], n = ucnt[y];
+    const uint gu_code = ED_GU(exb, e);
+    const uint dn_code = ED_DN(exb, e);
+    const int c = int(ED_CHUNK(exb, e));
+    const uint body = ED_BODY(exb, e);
+    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u);
+    const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
+
+    for (int t0 = 0; t0 < n; t0 += 4) {
+        const int mm = min(4, n - t0);
+        uint pid[4], tk[4];
+        for (int i = 0; i < mm; ++i) {
+            const uint p = uint(pair_list[off + t0 + i]);
+            pid[i] = p; tk[i] = p >> 3;
+        }
+        float ag0 = 0.0, ag1 = 0.0, ag2 = 0.0, ag3 = 0.0;
+        float au0 = 0.0, au1 = 0.0, au2 = 0.0, au3 = 0.0;
+        if (gu_code == 15u)
+            sf4_w13(c, body, r, tk[0], tk[1], tk[2], tk[3], mm, int(lane),
+                    ag0, ag1, ag2, ag3, au0, au1, au2, au3);
+        else if (gu_code == 16u)
+            mx8_w13(c, body, r, tk[0], tk[1], tk[2], tk[3], mm, int(lane),
+                    ag0, ag1, ag2, ag3, au0, au1, au2, au3);
+        else if (gu_code == 20u)
+            gguf_w13(c, body, r, tk[0], tk[1], tk[2], tk[3], mm, int(lane),
+                     ag0, ag1, ag2, ag3, au0, au1, au2, au3);
+        else
+            sk_w13(c, body, r, int(gu_code), tk[0], tk[1], tk[2], tk[3], mm, int(lane),
+                   ag0, ag1, ag2, ag3, au0, au1, au2, au3);
+        for (int i = 0; i < mm; ++i) {
+            const float ai_g = (i == 0) ? ag0 : (i == 1) ? ag1 : (i == 2) ? ag2 : ag3;
+            const float ai_u = (i == 0) ? au0 : (i == 1) ? au1 : (i == 2) ? au2 : au3;
+            const float g = simd_sum(ai_g);
+            const float u = simd_sum(ai_u);
+            if (lane == 0) h_act[pid[i] * 1152 + uint(r)] = situ_act(g, u) * inv_sq;
+        }
+    }
+}
