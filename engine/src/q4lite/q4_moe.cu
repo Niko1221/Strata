@@ -1574,6 +1574,8 @@ struct DenseWs {
     GroupWork g;   // only the pre-split activation buffers are used
     float* part = nullptr;
     size_t part_cap = 0;
+    const float* last_x = nullptr;
+    int last_n = 0, last_k = 0, last_i8 = -1, last_mode = -1;
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWs>& dense_map() {
@@ -1650,7 +1652,7 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
 }
 }  // namespace
 
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x) {
     if (!W || (K & 255) || N < 1 || rows < 1) return false;
     {
         int dv = 0;
@@ -1686,7 +1688,10 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (bw::cublaslt_on(dev) && (code == 8 || code == 6) && (N >= 512 && rows >= 256 && K >= 256)) {
         if (bw_dense_gemm_cublaslt_fp8(W, code, qp, ep, rows, K, x, N, out, out_stride, dev, s)) return true;
     }
-    if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    if (!(reuse_x && ws->last_x == x && ws->last_n == N && ws->last_k == K && ws->last_i8 == i8 && ws->last_mode == mode)) {
+        if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) { ws->last_x = nullptr; return false; }
+        ws->last_x = x; ws->last_n = N; ws->last_k = K; ws->last_i8 = i8; ws->last_mode = mode;
+    }
     if (i8 && bw::pf_i8_bw_on(dev) && code == 8 && qp && ep && N >= 16) {
         if (bw_dense_gemm_qp(qp, ep, rows, K, N, i8, reinterpret_cast<const int8_t*>(ws->g.xh),
                              reinterpret_cast<const int8_t*>(ws->g.xl), ws->g.xs, out, out_stride, dev, s)) {
@@ -1792,6 +1797,8 @@ struct DenseWsH {
     int8_t* dq = nullptr;   // k_i8_dir: planar int8 weights / group scales decoded per call for matrices without a packed copy
     float* de = nullptr;
     size_t dq_cap = 0, de_cap = 0;
+    const float* last_x = nullptr;
+    int last_n = 0, last_k = 0, last_i8 = -1;
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWsH>& dense_map() {
@@ -1807,12 +1814,58 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
     out[t * out_stride + r] = a;
 }
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 WMMA dense GEMM launchers
+
+// R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations (mirrors CUDA k_s8_rows_tok; avoids Ling's fp16 WMMA + split_x for hyper-connection inject)
+template <int R>
+__global__ void __launch_bounds__(128) k_s8_rows_tok_h(const int8_t* __restrict__ q, const float* __restrict__ ep, int K, int N, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    const int t = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= N) return;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const float* xr = x + static_cast<size_t>(t) * K;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float4 xa = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0), xb = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0 + 4);
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint2 w = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(r) * K + sb * 256 + idx0);
+            const float eff = ep[static_cast<size_t>(r) * (K >> 6) + sb * 4 + g];
+            const uint32_t ww[2] = {w.x, w.y};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s = fmaf(static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], s);
+            acc[r] = fmaf(eff, s, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
+        if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
+    }
+}
 }  // namespace
 
 // Internal helper for HIP dense_gemm: split_mode 0 = normal tc8_split, 1 = reuse existing split in ws->g,
 // 2 = fused FWHT-128 + split (FP32 x), 3 = fused FP16->FWHT-128 + split (y16).
 static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep,
-                                const void* x_in, int N, float* out, int out_stride, cudaStream_t s, int split_mode) {
+                                const void* x_in, int N, float* out, int out_stride, cudaStream_t s, int split_mode, bool reuse_x = false) {
+    if (split_mode == 0 && rows <= 8 && code == 8 && qp && ep && (K & 255) == 0 && N >= 1) {
+        const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
+        const float* xf = static_cast<const float*>(x_in);
+        switch (rows) {
+        case 1: k_s8_rows_tok_h<1><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
+        case 2: k_s8_rows_tok_h<2><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
+        case 3: k_s8_rows_tok_h<3><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
+        case 4: k_s8_rows_tok_h<4><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
+        default: k_s8_rows_tok_h<8><<<blocks, 128, 0, s>>>(qp, ep, K, N, xf, out, out_stride); break;
+        }
+        return true;
+    }
     if (!W || (K & 255) || N < 1 || rows < 1) return false;
     int dev = 0;
     cudaGetDevice(&dev);
@@ -1857,9 +1910,11 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     const size_t elems = static_cast<size_t>(N) * static_cast<size_t>(K);
     if (split_mode == 1) {
         if (halo_m == 0 || elems > ws->g.x_cap || !ws->g.xh || !ws->g.xs) {
-            if (!tc8_split(ws->g, static_cast<const float*>(x_in), static_cast<size_t>(N), K, i8, s)) return false;
+            if (!tc8_split(ws->g, static_cast<const float*>(x_in), static_cast<size_t>(N), K, i8, s)) { ws->last_x = nullptr; return false; }
+            ws->last_x = static_cast<const float*>(x_in); ws->last_n = N; ws->last_k = K; ws->last_i8 = i8;
         }
     } else if (split_mode == 2 || split_mode == 3) {
+        ws->last_x = nullptr;
         if (elems > ws->g.x_cap || !ws->g.xh || !ws->g.xl || !ws->g.xs) {
             cudaFree(ws->g.xh); cudaFree(ws->g.xl); cudaFree(ws->g.xm); cudaFree(ws->g.xs);
             ws->g.xh = ws->g.xl = ws->g.xm = nullptr;
@@ -1885,7 +1940,11 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             else k_halo_fwht_split_i8<false, 1><<<blocks, 128, 0, s>>>(x_in, n128, reinterpret_cast<int8_t*>(ws->g.xh), reinterpret_cast<int8_t*>(ws->g.xl), ws->g.xs);
         }
     } else {
-        if (!tc8_split(ws->g, static_cast<const float*>(x_in), static_cast<size_t>(N), K, i8, s)) return false;
+        const float* xf = static_cast<const float*>(x_in);
+        if (!(reuse_x && ws->last_x == xf && ws->last_n == N && ws->last_k == K && ws->last_i8 == i8)) {
+            if (!tc8_split(ws->g, xf, static_cast<size_t>(N), K, i8, s)) { ws->last_x = nullptr; return false; }
+            ws->last_x = xf; ws->last_n = N; ws->last_k = K; ws->last_i8 = i8;
+        }
     }
     static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
     if (use_dir && N >= 16) {
@@ -2000,8 +2059,8 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     if (nz > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, nz, zstride, N, rows, out, out_stride);
     return true;
 }
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 0);
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x) {
+    return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 0, reuse_x);
 }
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
     return dense_gemm_hip_impl(W, code, rows, K, qp, ep, x, N, out, out_stride, s, 1);

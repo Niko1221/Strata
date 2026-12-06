@@ -1221,7 +1221,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
 #endif
         const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
-                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2, true);
         bool xr_q8_ready = false;
         if (sh_win_tc || sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // verify & prefill batches: tensor-core GEMMs + SwiGLU
@@ -1579,7 +1579,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
         gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
         gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
-        gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+        gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st, true);
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
         gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);
