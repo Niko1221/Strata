@@ -457,7 +457,7 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         impl_->file = nullptr;
         impl_->data = nullptr;
         if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
-                                impl_->rb)) {
+                                impl_->rb, io.os_cache)) {
             close();
             return false;
         }

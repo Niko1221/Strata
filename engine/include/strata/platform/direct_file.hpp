@@ -38,7 +38,10 @@ public:
     DirectFile(const DirectFile&) = delete;
     DirectFile& operator=(const DirectFile&) = delete;
 
-    bool open(const std::string& path, std::string& err);
+    /// `os_cache`: the reads go through the OS file cache (no FILE_FLAG_NO_BUFFERING / O_DIRECT; same aligned requests, still
+    /// overlapped).  Measured on a BitLocker'd Windows NVMe (XboxAllyX): unbuffered random 4 KiB reads cap at ~5k IOPS at any
+    /// queue depth, cached overlapped ones run ~100k IOPS.  The pages land on the reclaimable standby list.
+    bool open(const std::string& path, std::string& err, bool os_cache = false);
     void close();
     bool is_open() const;
     uint64_t size() const;

@@ -179,6 +179,9 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    /// Direct mode: read through the OS file cache (DirectFile os_cache: same overlapped aligned reads, no
+    /// NO_BUFFERING / O_DIRECT).  Off by default; strata-q4-lite turns it on on Windows (STRATA_Q4_PLE_OSCACHE).
+    bool os_cache = false;
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every
