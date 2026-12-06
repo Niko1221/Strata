@@ -63,18 +63,28 @@ int main() {
         CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -5000.0f, 1073152) == -1);
         // Moving expert larger than every tail slot -> no move
         CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), 1000.0f, 2097152) == -1);
-        // Exact-heat tie prefers tightest fitting slot so small experts preserve larger tail slots
+        // Exact-heat tie prefers tightest fitting slot, never jumps to a hotter tighter slot, and ignores too-small ties
         std::vector<KvColdCandidate> tied = {
-            {-5000.0f, 20, 600, 1073152},
-            {-5000.0f, 21, 601, 1253376},
+            {-4000.0f, 19, 599, 1073152},   // strictly hotter tighter slot: must NOT displace colder fitting group
+            {-5000.0f, 20, 600, 1253376},   // colder large slot
+            {-5000.0f, 21, 601, 1122304},   // colder tighter fitting slot -> MUST be picked for 1073152
+            {-5000.0f, 22, 602, 1048576},   // colder non-fitting small slot interleaved in tie group
         };
-        CHECK(kv_ensure_pick_cold_victim(tied.data(), tied.size(), -1000.0f, 1073152) == 0);
+        CHECK(kv_ensure_pick_cold_victim(tied.data(), tied.size(), -1000.0f, 1073152) == 2);
         CHECK(kv_ensure_pick_cold_victim(tied.data(), tied.size(), -1000.0f, 1253376) == 1);
-        // Null, empty, zero-byte, and NaN moving_heat guards
+        // Equal-heat, equal-room tie keeps highest index so uniform-layer cold.erase() stays O(1) at back
+        std::vector<KvColdCandidate> uniform_tied = {
+            {-5000.0f, 30, 700, 1253376},
+            {-5000.0f, 31, 701, 1253376},
+        };
+        CHECK(kv_ensure_pick_cold_victim(uniform_tied.data(), uniform_tied.size(), -1000.0f, 1253376) == 1);
+        // Null, empty, zero-byte, and NaN heat (both moving_heat and candidate heat) guards
         CHECK(kv_ensure_pick_cold_victim(nullptr, 1, 0.0f, 1073152) == -1);
         CHECK(kv_ensure_pick_cold_victim(cold.data(), 0, 0.0f, 1073152) == -1);
         CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), 0.0f, 0) == -1);
         CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), std::numeric_limits<float>::quiet_NaN(), 1073152) == -1);
+        std::vector<KvColdCandidate> nan_cand = {{std::numeric_limits<float>::quiet_NaN(), 40, 800, 1253376}};
+        CHECK(kv_ensure_pick_cold_victim(nan_cand.data(), nan_cand.size(), 0.0f, 1073152) == -1);
     }
 
     // kv_lend_min_first: keep #2090 prompt loans >= kvg_top while [kvg_lo, kvg_top) holds unmapped VMM chunks
