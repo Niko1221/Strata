@@ -12,6 +12,7 @@ namespace strata::q4lite::gpu {
 
 // hn[t] = groupRMS(h[t]; groups of D over hcD = hc * D values; weight 1 + w, eps) (Qwen4MoeTextRMSNorm with group_size D)
 void hc_norm(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, cudaStream_t s);
+void hc_norm_rot(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, float* rot, cudaStream_t s);
 // t = silu(t / hc), in place; t [N, rank]
 void hc_down_act(float* t, int N, int rank, int hc, cudaStream_t s);
 // x[t][d] = mean over the hc branches c of sigmoid(u[t][c*D + d]) * hn[t][c*D + d]   (u = input_mix_weight_up output, pre-sigmoid)

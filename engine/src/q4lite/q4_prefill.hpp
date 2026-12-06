@@ -17,7 +17,7 @@ extern int g_dense_tc_mode;    // activation split: 0 / 1 / 4 (see above)
 extern int g_pf_i8_moe;        // STRATA_Q4_PF_I8: routed experts of prefill batches on the int8 tensor cores (CUDA sm_80+): 0 = off (fp16 tensor cores), 1 = one int8 activation slice, 2 = two slices
 extern int g_pf_i8_dense;      // the same for the dense projections (dense_gemm)
 
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x = false);
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x = false, bool fwht_x = false);
 // STRATA_HALO_Q4: dense_gemm reusing the activation split already in stream s's workspace (same x, N, K as the immediately preceding dense_gemm call)
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 // STRATA_HALO_Q4: fused FWHT-128 + INT8 activation split + dense_gemm (eliminates intermediate rotated float buffer)

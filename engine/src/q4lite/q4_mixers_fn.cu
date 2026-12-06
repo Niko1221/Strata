@@ -672,8 +672,7 @@ public:
             pos_[il] = pos0 + N;
         }
         if (!(reuse_n && gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, N, y, D_, s))) {
-            L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
-            gemv_dense(W.out, pj_r_, N, y, D_, s);
+            gemv_dense_fwht(W.out, pj_y_, pj_r_, N, y, D_, s);
         }
         return true;
     }
@@ -704,8 +703,7 @@ public:
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
         if (!(reuse_n && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {
-            L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
-            gemv_dense(W.o, pj_r_, N, y, D_, s);
+            gemv_dense_fwht(W.o, pj_o_, pj_r_, N, y, D_, s);
         }
         return true;
     }
