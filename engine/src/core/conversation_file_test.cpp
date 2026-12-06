@@ -823,16 +823,19 @@ int main() {
     {
         const auto weights = dir / "weights.gguf";
         const auto template_file = dir / "chat_template.jinja";
+        const auto cached_hashes = (dir / "deployment.hashes").string();
         std::vector<char> bytes(3u << 20, 'w');
         spit(weights, bytes);
         spit(template_file, {'t'});
         const std::vector<SessionModelFile> inputs{{"weights", weights.string()}, {"template", template_file.string()}};
         SessionConfig settings;
         SessionFileIdentity before, after, rope, changed_template;
-        check(session_deployment_identity(inputs, settings, before, error), "hash every byte of the manifest inputs");
+        check(session_deployment_identity(inputs, settings, before, error, cached_hashes), "hash every byte of the manifest inputs");
+        check(session_deployment_identity(inputs, settings, after, error, cached_hashes) && before.manifest == after.manifest,
+              "unchanged files retain the same cached input hashes");
         bytes[bytes.size() / 2] = 'x';
         spit(weights, bytes);
-        check(session_deployment_identity(inputs, settings, after, error) && before.manifest != after.manifest,
+        check(session_deployment_identity(inputs, settings, after, error, cached_hashes) && before.manifest != after.manifest,
               "a byte outside the sampled ends changes the manifest");
         settings.rope.factor = 2.0;
         check(session_deployment_identity(inputs, settings, rope, error) && after.manifest != rope.manifest,

@@ -15520,11 +15520,15 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
-        auto spill_source = [&](const ParkSource& src, const char* reason, bool shallow = false) {
+        std::function<bool()> quiet_interrupted;
+        auto spill_source = [&](const ParkSource& src, const char* reason, bool shallow = false, bool quiet = false) {
             using namespace strata::core;
+            const auto cancelled = [&] {
+                return cancel_spill.load() || (quiet && quiet_interrupted && quiet_interrupted());
+            };
             if (!spill_id || !spill.persistent() || spill_id->manifest == SessionDigest{} ||
                 !src.stage_sessions.empty() || !conversations.wants((int64_t) src.ids.size()) ||
-                cancel_spill.load()) return;
+                cancelled()) return;
 #ifdef STRATA_WITH_LOOP
             const uint64_t loop = src.loop_key;
 #else
@@ -15543,7 +15547,7 @@ int main(int argc, char** argv) {
                                                live_bytes + staging, floor)) return;
                 auto write_boundary = [&](const auto& ids, const auto& images, const auto& checkpoints,
                                           const ConversationCheckpoint* boundary) {
-                    if (spill.contains(ids, images, src.cvec, loop, boundary != nullptr)) return;
+                    if (cancelled() || spill.contains(ids, images, src.cvec, loop, boundary != nullptr)) return;
                     uint64_t bytes = live_bytes;
                     for (const auto& c : checkpoints) bytes += c.bytes();
                     for (int64_t i = 0; i < src.session.qsa_alloc; ++i)
@@ -15563,8 +15567,7 @@ int main(int argc, char** argv) {
                     std::vector<SessionKvSource> sources;
                     const auto start = Clock::now();
                     if (conversation_snapshot_sources(meta, sources, view, src.session, g, src.draft0, why, boundary) &&
-                        spill.put_stream(meta, sources, *spill_id, why, boundary != nullptr, {},
-                                         [&] { return cancel_spill.load(); })) {
+                        spill.put_stream(meta, sources, *spill_id, why, boundary != nullptr, {}, cancelled)) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
                         {
                             std::lock_guard<std::mutex> lk(spill_cost_mu);
@@ -15573,7 +15576,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "strata serve: conversation cache: durable %s%zu tokens (%s) in %.1f ms; on SSD %zu, %llu MiB\n",
                                      boundary ? "root " : "", ids.size(), reason, ms, spill.size(),
                                      (unsigned long long) (spill.bytes() >> 20));
-                    } else {
+                    } else if (!cancelled()) {
                         std::fprintf(stderr, "strata serve: conversation cache: durable write skipped (%s): %s\n",
                                      reason, why.c_str());
                     }
@@ -17626,6 +17629,10 @@ int main(int argc, char** argv) {
             st->cv.notify_one();
         }).detach();
         std::function<void()> quiet_spill;
+        quiet_interrupted = [&] {
+            std::lock_guard<std::mutex> lk(in_mu);
+            return !in_lines.empty();
+        };
         auto next_line = [&](std::string& out) -> bool {
             std::unique_lock<std::mutex> lk(in_mu);
             const auto ready = [&] { return !in_lines.empty() || in_eof; };
@@ -18861,7 +18868,7 @@ int main(int argc, char** argv) {
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
                 if (durable_only) {
-                    spill_source(src, "quiet batch slot");
+                    spill_source(src, "quiet batch slot", false, true);
                     return;
                 }
                 if (park_source(src, 0)) return;
@@ -20422,7 +20429,7 @@ int main(int argc, char** argv) {
                 ParkSource src{live, live_imgs, checks, cvec_cached, ss, {},
 #endif
                                use_mtp ? &mtp.kv_state() : nullptr, nullptr, true, ""};
-                spill_source(src, "quiet session");
+                spill_source(src, "quiet session", false, true);
             }
             for (size_t b = 0; b < bs.size() && !cancel_spill.load(); ++b) {
                 {
@@ -26469,6 +26476,7 @@ int main(int argc, char** argv) {
             }
         }
         if (quiet_spill) {
+            quiet_interrupted = {};
             // A wedged filesystem may block even after the streaming cancellation check.
             // The durable namespace will recover the previous commit on the next start.
             constexpr auto quit_budget = std::chrono::seconds(8);

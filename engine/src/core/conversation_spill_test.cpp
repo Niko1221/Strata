@@ -454,6 +454,22 @@ int main() {
               "read cancellation preserves a committed file");
         const auto ns = store.dir();
         const auto root_file = store.find(root_hit.serial)->file;
+        SavedConversation collision = old;
+        collision.live.ids[0] = 91;
+        uint64_t collision_serial = 0;
+        check(store.put(collision, strong, error, &collision_serial), "commit a distinct prefix");
+        const auto collision_file = store.find(collision_serial)->file;
+        auto collision_index = collision_file;
+        collision_index.replace_extension(".meta");
+        {
+            std::ifstream input(collision_index, std::ios::binary);
+            std::string index((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            const auto key = store.find(root_hit.serial)->keys.front();
+            std::memcpy(index.data() + index.size() - sizeof(key) - 8, key.data(), sizeof(key));
+            const uint64_t checksum = session_hash64(index.data(), index.size() - 8, 0);
+            std::memcpy(index.data() + index.size() - 8, &checksum, 8);
+            check(session_publish_index(collision_index.string(), index), "inject a checksummed sidecar hash collision");
+        }
         touch(ns / "conv-11000.session");
         touch(ns / ".conv-11000.session.writing");
         store.close();
@@ -461,6 +477,7 @@ int main() {
         check(store.open(directory, 64u << 20, error, nullptr, &strong, &adopted) && adopted == 2 &&
               !fs::exists(ns / "conv-11000.session") && !fs::exists(ns / ".conv-11000.session.writing"),
               "restart removes uncommitted snapshot and temporary file");
+        check(!fs::exists(collision_file) && !fs::exists(collision_index), "restart rejects a forged prefix index");
         check(store.take_serial(root_hit.serial, strong, {}, out, error), "root reads after restart");
         // A legitimate V1 file with a different prefix can otherwise have
         // identical size and manifest. Its IDs still must match the index.
