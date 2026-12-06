@@ -371,6 +371,12 @@ public:
     std::vector<int> exp_slot_of;   // [41*512] -> slot index or -1
     std::vector<int> exp_owner;     // [exp_n_slots] -> global expert id or -1
     std::vector<uint64_t> exp_lru;  // [exp_n_slots] -> last-used tick
+    // Eviction is LFU with aging: the victim is the resident expert with the fewest uses, ties to the least recent.
+    // Use counts outlive eviction, and all are halved each time the cache has seen 16 uses per slot (the replayed
+    // trace was flat from 8 to 32 per slot): a 512-expert prefill sweep then evicts its own one-off experts first,
+    // instead of the decode working set LRU would drop.
+    std::vector<uint32_t> exp_uses;  // [41*512] -> aged use count
+    uint64_t exp_uses_since_age = 0;
     uint64_t exp_tick = 0;
     uint64_t exp_cache_hits = 0, exp_cache_misses = 0;
     uint64_t exp_bytes = 0;      // expert body bytes read from the SSD
@@ -674,6 +680,7 @@ public:
             exp_slot_of.assign(41 * 512, -1);
             exp_owner.assign(exp_n_slots, -1);
             exp_lru.assign(exp_n_slots, 0);
+            exp_uses.assign(41 * 512, 0);
             if (const char* e = getenv("STRATA_HY4_EXPTRACE")) exp_trace_path = e;
             // Pre-populate hot experts (first exp_n_slots entries in directory hotness order)
             int preload = std::min(exp_n_slots, (int) g.expert_hot_order.size());
@@ -690,7 +697,7 @@ public:
                     ((ExpertDev*) d_experts.ptr)[gid].body_off = (uint64_t) s * exp_slot_bytes;
                 }
             }
-            fprintf(stderr, "[cold-experts] LRU cache %.2f GB (%d slots x %.2f MB, preloaded %d)\n",
+            fprintf(stderr, "[cold-experts] LFU cache %.2f GB (%d slots x %.2f MB, preloaded %d)\n",
                     (size_t) exp_n_slots * exp_slot_bytes / 1e9, exp_n_slots, exp_slot_bytes / 1e6, eager);
         }
         // engram
@@ -941,6 +948,11 @@ public:
             needed[e] = 1;
             int gid = base_gid + e;
             int sl = exp_slot_of[gid];
+            ++exp_uses[gid];
+            if (++exp_uses_since_age >= (uint64_t) 16 * exp_n_slots) {
+                for (uint32_t& u : exp_uses) u >>= 1;
+                exp_uses_since_age = 0;
+            }
             if (tracing) {
                 exp_trace.push_back(exp_fwd);
                 exp_trace.push_back(il);
@@ -957,17 +969,19 @@ public:
         }
         if (misses.empty()) return;
         const double ta0 = now_s();
-        // Allocate free or LRU slots (never evicting any expert needed by this layer!)
+        // Allocate free or least-used slots (never evicting any expert needed by this layer!)
         std::vector<std::pair<int, int>> loads;  // (gid, slot)
         loads.reserve(misses.size());
         for (int gid : misses) {
             int best = -1;
+            uint32_t best_uses = UINT32_MAX;
             uint64_t best_tick = UINT64_MAX;
             for (int s = 0; s < exp_n_slots; ++s) {
                 int own = exp_owner[s];
                 if (own < 0) { best = s; break; }
                 if (own >= base_gid && own < base_gid + 512 && needed[own - base_gid]) continue;
-                if (exp_lru[s] < best_tick) { best_tick = exp_lru[s]; best = s; }
+                const uint32_t u = exp_uses[own];
+                if (u < best_uses || (u == best_uses && exp_lru[s] < best_tick)) { best_uses = u; best_tick = exp_lru[s]; best = s; }
             }
             if (exp_owner[best] >= 0) exp_slot_of[exp_owner[best]] = -1;
             exp_owner[best] = gid;
