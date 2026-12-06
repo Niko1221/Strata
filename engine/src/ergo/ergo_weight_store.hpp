@@ -7,10 +7,16 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <filesystem>
+#include <functional>
+#include <thread>
 #include <fstream>
 #include <list>
 #include <memory>
@@ -25,7 +31,106 @@
 #include "ergo_config.hpp"
 #include "ergo_mxfp4.hpp"
 
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
 namespace strata::ergo {
+
+// Small fixed thread pool for parallel shard reads (expert slices, layer trunks).
+class ErgoIoPool {
+public:
+    // One group of jobs that the caller waits for together.
+    struct Batch {
+        std::mutex mu;
+        std::condition_variable cv;
+        int pending = 0;
+        std::string err;
+        void wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv.wait(lk, [&] { return pending == 0; });
+        }
+    };
+
+    explicit ErgoIoPool(int n_threads) {
+        const int n = std::max(1, n_threads);
+        for (int i = 0; i < n; ++i) {
+            workers_.emplace_back([this] { run(); });
+        }
+    }
+    ~ErgoIoPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        for (auto& t : workers_) t.join();
+    }
+    ErgoIoPool(const ErgoIoPool&) = delete;
+    ErgoIoPool& operator=(const ErgoIoPool&) = delete;
+
+    // `fn` returns false and fills its string on failure; the first error of a batch is kept.
+    void submit(Batch& b, std::function<bool(std::string&)> fn) {
+        {
+            std::lock_guard<std::mutex> lk(b.mu);
+            ++b.pending;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            jobs_.push_back(Job{&b, std::move(fn)});
+        }
+        cv_.notify_one();
+    }
+
+private:
+    struct Job {
+        Batch* batch;
+        std::function<bool(std::string&)> fn;
+    };
+    void run() {
+        for (;;) {
+            Job j;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return stop_ || !jobs_.empty(); });
+                if (jobs_.empty()) return;
+                j = std::move(jobs_.front());
+                jobs_.pop_front();
+            }
+            std::string e;
+            const bool ok = j.fn(e);
+            {
+                std::lock_guard<std::mutex> lk(j.batch->mu);
+                if (!ok && j.batch->err.empty()) j.batch->err = e;
+                --j.batch->pending;
+            }
+            j.batch->cv.notify_all();
+        }
+    }
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::deque<Job> jobs_;
+    std::vector<std::thread> workers_;
+    bool stop_ = false;
+};
+
+// Where the five parts of one routed expert sit inside a flat expert slot. The same layout is used in
+// host RAM and in VRAM, so a slot is uploaded with one copy. Each part starts in its own 4096-aligned
+// region so that it can be read straight from the shard with direct I/O.
+struct ErgoExpertLayout {
+    bool     is_mxfp4        = true;
+    uint64_t up_packed_off   = 0;
+    uint64_t up_scale_off    = 0;
+    uint64_t down_packed_off = 0;
+    uint64_t down_scale_off  = 0;
+    uint64_t out_norm_off    = 0;
+    uint64_t total_bytes     = 0;
+    // Start of each part's 4096-aligned region and the file misalignment kept in front of the data.
+    uint64_t region_off[5]   = {0, 0, 0, 0, 0};
+    uint64_t lead[5]         = {0, 0, 0, 0, 0};
+    uint64_t bytes[5]        = {0, 0, 0, 0, 0};
+};
 
 struct ErgoLayerTrunkHost {
     int layer_idx = -1;
@@ -144,6 +249,19 @@ public:
             for (const auto& kv : shards_[i].st.tensors) {
                 tensor_map_[kv.first] = TensorLoc{i, &kv.second};
             }
+#if !defined(_WIN32)
+            shards_[i].fd = ::open(shards_[i].path.c_str(), O_RDONLY | O_CLOEXEC);
+            if (shards_[i].fd < 0) {
+                err = "Cannot open shard: " + shards_[i].path;
+                return false;
+            }
+#if defined(O_DIRECT)
+            if (use_direct_io_) {
+                // Fails on file systems without direct I/O (tmpfs); reads then go through the page cache.
+                shards_[i].fd_direct = ::open(shards_[i].path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            }
+#endif
+#endif
         }
 
         // Validate essential top-level tensors exist.
@@ -163,7 +281,12 @@ public:
                 std::fclose(s.fp);
                 s.fp = nullptr;
             }
+#if !defined(_WIN32)
+            if (s.fd >= 0) { ::close(s.fd); s.fd = -1; }
+            if (s.fd_direct >= 0) { ::close(s.fd_direct); s.fd_direct = -1; }
+#endif
         }
+        layouts_.clear();
         shards_.clear();
         tensor_map_.clear();
         ram_lru_.clear();
@@ -336,11 +459,151 @@ public:
         return true;
     }
 
+    // Call before open(). Direct I/O keeps expert reads out of the page cache (the engine has its own
+    // RAM tier, so caching them twice wastes RAM).
+    void set_direct_io(bool on) noexcept { use_direct_io_ = on; }
+    bool direct_io_active() const noexcept {
+        for (const auto& s : shards_) if (s.fd_direct >= 0) return true;
+        return false;
+    }
+
+    // Host copy of one layer's router bias only.
+    bool read_router_bias(int il, std::vector<float>& out, std::string& err) {
+        return read_f32_tensor("layers." + std::to_string(il) + ".feed_forward.router_bias", out, err);
+    }
+
+    // Whole Layer-0 dense FFN: up [I_dense, H] and down [H, I_dense], both already row-major [out, in].
+    bool read_dense_ffn_full(int il, std::vector<uint16_t>& up_bf16, std::vector<uint16_t>& down_bf16, std::string& err) {
+        const std::string pfx = "layers." + std::to_string(il) + ".feed_forward.";
+        if (!read_bf16_tensor(pfx + "up.weight", up_bf16, err)) return false;
+        return read_bf16_tensor(pfx + "down.weight", down_bf16, err);
+    }
+
+    // Largest flat expert slot over all MoE layers (the slot stride for RAM and VRAM caches).
+    uint64_t max_expert_slot_bytes(std::string& err) {
+        uint64_t m = 0;
+        for (int il = cfg_.num_dense_blocks; il < cfg_.num_hidden_layers; ++il) {
+            const ErgoExpertLayout* lay = expert_layout(il, err);
+            if (!lay) return 0;
+            m = std::max(m, lay->total_bytes);
+        }
+        return m;
+    }
+
+    // Layout of layer `il`'s routed experts inside a flat slot. Not thread-safe on first use per layer:
+    // call it for every MoE layer once before reading from threads (max_expert_slot_bytes does).
+    const ErgoExpertLayout* expert_layout(int il, std::string& err) {
+        if (layouts_.empty()) layouts_.resize(static_cast<size_t>(cfg_.num_hidden_layers));
+        ErgoExpertLayout& lay = layouts_[static_cast<size_t>(il)];
+        if (lay.total_bytes != 0) return &lay;
+
+        const std::string pfx = "layers." + std::to_string(il) + ".feed_forward.";
+        const uint64_t H = static_cast<uint64_t>(cfg_.hidden_size);
+        const uint64_t I = static_cast<uint64_t>(cfg_.moe_intermediate_size);
+        lay.is_mxfp4 = cfg_.is_mxfp4;
+        const char* names[5] = {"up_proj", "up_proj_scale", "down_proj", "down_proj_scale", "expert_output_norm.scale"};
+        if (cfg_.is_mxfp4) {
+            lay.bytes[0] = I * (H / 2);
+            lay.bytes[1] = I * (H / 32);
+            lay.bytes[2] = H * (I / 2);
+            lay.bytes[3] = H * (I / 32);
+        } else {
+            lay.bytes[0] = I * H * sizeof(uint16_t);
+            lay.bytes[1] = 0;
+            lay.bytes[2] = H * I * sizeof(uint16_t);
+            lay.bytes[3] = 0;
+        }
+        lay.bytes[4] = H * sizeof(float);
+
+        uint64_t off = 0;
+        for (int p = 0; p < 5; ++p) {
+            lay.region_off[p] = off;
+            lay.lead[p] = 0;
+            if (cfg_.is_mxfp4 && lay.bytes[p] > 0) {
+                const auto* loc = find_tensor(pfx + names[p], err);
+                if (!loc) return nullptr;
+                const Shard& s = shards_[loc->shard_idx];
+                // The data keeps its position within a 4096-byte page when every expert's slice starts at
+                // the same page offset and that offset keeps 8-byte alignment for the GPU kernels (safetensors pads its header to 8 bytes).
+                const uint64_t mis = (s.st.data_start + loc->tensor->begin) % 4096ULL;
+                if (s.fd_direct >= 0 && (lay.bytes[p] % 4096ULL) == 0 && (mis % 8ULL) == 0) {
+                    lay.lead[p] = mis;
+                }
+            }
+            off += align_up_u64(lay.lead[p] + lay.bytes[p], 4096ULL);
+        }
+        lay.up_packed_off   = lay.region_off[0] + lay.lead[0];
+        lay.up_scale_off    = lay.region_off[1] + lay.lead[1];
+        lay.down_packed_off = lay.region_off[2] + lay.lead[2];
+        lay.down_scale_off  = lay.region_off[3] + lay.lead[3];
+        lay.out_norm_off    = lay.region_off[4] + lay.lead[4];
+        lay.total_bytes     = off;
+        return &lay;
+    }
+
+    // Read part `part` (0..4) of routed expert (il, e) into a flat slot (`slot` must be 4096-aligned and
+    // hold layout.total_bytes). Thread-safe; different parts may be read by different threads.
+    bool read_expert_part(int il, int e, int part, uint8_t* slot, std::string& err) {
+        const ErgoExpertLayout& lay = layouts_[static_cast<size_t>(il)];
+        if (lay.bytes[part] == 0) return true;
+        const std::string pfx = "layers." + std::to_string(il) + ".feed_forward.";
+        static const char* names[5] = {"up_proj", "up_proj_scale", "down_proj", "down_proj_scale", "expert_output_norm.scale"};
+
+        if (!lay.is_mxfp4 && part != 4) {
+            // BF16 experts are stored [E, in, out]; transpose to row-major [out, in].
+            const auto* loc = find_tensor(pfx + names[part], err);
+            if (!loc) return false;
+            const int H = cfg_.hidden_size, I = cfg_.moe_intermediate_size;
+            std::vector<uint16_t> raw(static_cast<size_t>(lay.bytes[part] / sizeof(uint16_t))), tr;
+            if (!read_tensor_slice(*loc, static_cast<uint64_t>(e) * lay.bytes[part], raw.data(), static_cast<size_t>(lay.bytes[part]), err)) return false;
+            if (part == 0) transpose_bf16(raw.data(), H, I, tr);
+            else           transpose_bf16(raw.data(), I, H, tr);
+            std::memcpy(slot + lay.region_off[part], tr.data(), static_cast<size_t>(lay.bytes[part]));
+            return true;
+        }
+
+        const auto* loc = find_tensor(pfx + names[part], err);
+        if (!loc) return false;
+        const uint64_t rel = static_cast<uint64_t>(e) * lay.bytes[part];
+        if (rel + lay.bytes[part] > (loc->tensor->end - loc->tensor->begin)) {
+            err = "Expert slice out of bounds: " + pfx + names[part];
+            return false;
+        }
+        uint8_t* dst = slot + lay.region_off[part] + lay.lead[part];
+#if !defined(_WIN32)
+        Shard& s = shards_[loc->shard_idx];
+        const uint64_t abs_off = s.st.data_start + loc->tensor->begin + rel;
+        if (s.fd_direct >= 0 && (abs_off % 4096ULL) == lay.lead[part] && (lay.lead[part] != 0 || (abs_off % 4096ULL) == 0)) {
+            // Direct read of the whole pages that cover the slice, straight into the slot region.
+            const uint64_t a_off = abs_off - lay.lead[part];
+            const uint64_t want  = lay.lead[part] + lay.bytes[part];
+            const uint64_t a_len = align_up_u64(want, 4096ULL);
+            uint8_t* a_dst = slot + lay.region_off[part];
+            uint64_t got = 0;
+            while (got < want) {
+                const ssize_t r = ::pread(s.fd_direct, a_dst + got, static_cast<size_t>(a_len - got), static_cast<off_t>(a_off + got));
+                if (r <= 0) break;
+                got += static_cast<uint64_t>(r);
+                if ((got % 4096ULL) != 0) break;  // end of file inside the last page
+            }
+            if (got >= want) { direct_reads_.fetch_add(1, std::memory_order_relaxed); return true; }
+            // fall through to a buffered read
+        }
+#endif
+        buffered_reads_.fetch_add(1, std::memory_order_relaxed);
+        return read_tensor_slice(*loc, rel, dst, static_cast<size_t>(lay.bytes[part]), err);
+    }
+
+    uint64_t expert_direct_reads() const noexcept { return direct_reads_.load(); }
+    uint64_t expert_buffered_reads() const noexcept { return buffered_reads_.load(); }
+
 private:
     struct Shard {
         std::string path;
         strata::image::StFile st;
         std::FILE* fp = nullptr;
+        int fd = -1;
+        int fd_direct = -1;
     };
     struct TensorLoc {
         size_t shard_idx = 0;
@@ -359,6 +622,19 @@ private:
 #endif
     }
 
+#if !defined(_WIN32)
+    static bool pread_exact(int fd, void* dst, size_t bytes, uint64_t off) noexcept {
+        uint8_t* p = static_cast<uint8_t*>(dst);
+        size_t done = 0;
+        while (done < bytes) {
+            const ssize_t r = ::pread(fd, p + done, bytes - done, static_cast<off_t>(off + done));
+            if (r <= 0) return false;
+            done += static_cast<size_t>(r);
+        }
+        return true;
+    }
+#endif
+
     const TensorLoc* find_tensor(const std::string& name, std::string& err) const {
         auto it = tensor_map_.find(name);
         if (it == tensor_map_.end()) {
@@ -373,8 +649,18 @@ private:
             err = "Safetensors read out of bounds";
             return false;
         }
-        std::lock_guard<std::mutex> lk(io_mu_);
         Shard& s = shards_[loc.shard_idx];
+#if !defined(_WIN32)
+        if (s.fd >= 0) {
+            // pread needs no lock, so slices are read from many threads at once.
+            if (!pread_exact(s.fd, dst, bytes, s.st.data_start + loc.tensor->begin + rel_off)) {
+                err = "Short read in shard: " + s.path;
+                return false;
+            }
+            return true;
+        }
+#endif
+        std::lock_guard<std::mutex> lk(io_mu_);
         if (!s.fp) {
             s.fp = std::fopen(s.path.c_str(), "rb");
             if (!s.fp) {
@@ -444,12 +730,21 @@ private:
         return false;
     }
 
+    // Cache-blocked transpose: [rows, cols] -> [cols, rows].
     static void transpose_bf16(const uint16_t* src, int rows, int cols, std::vector<uint16_t>& dst) {
         dst.resize(static_cast<size_t>(rows) * static_cast<size_t>(cols));
-        for (int r = 0; r < rows; ++r) {
-            const uint16_t* srow = src + static_cast<size_t>(r) * cols;
-            for (int c = 0; c < cols; ++c) {
-                dst[static_cast<size_t>(c) * rows + r] = srow[c];
+        constexpr int B = 64;
+        uint16_t* d = dst.data();
+        for (int r0 = 0; r0 < rows; r0 += B) {
+            const int r1 = std::min(rows, r0 + B);
+            for (int c0 = 0; c0 < cols; c0 += B) {
+                const int c1 = std::min(cols, c0 + B);
+                for (int r = r0; r < r1; ++r) {
+                    const uint16_t* srow = src + static_cast<size_t>(r) * cols;
+                    for (int c = c0; c < c1; ++c) {
+                        d[static_cast<size_t>(c) * rows + r] = srow[c];
+                    }
+                }
             }
         }
     }
@@ -548,6 +843,10 @@ private:
     std::unordered_map<uint64_t, std::list<LruEntry>::iterator> ram_map_;
     uint64_t ram_hits_   = 0;
     uint64_t ram_misses_ = 0;
+    bool use_direct_io_  = true;
+    std::atomic<uint64_t> direct_reads_{0};
+    std::atomic<uint64_t> buffered_reads_{0};
+    std::vector<ErgoExpertLayout> layouts_;
 };
 
 }  // namespace strata::ergo

@@ -26,6 +26,20 @@ struct ErgoCudaTelemetry {
     uint64_t    vram_cache_misses     = 0;
     int         vram_expert_slots     = 0;
     double      last_step_ms          = 0.0;
+
+    int         n_devices             = 1;
+    int         resident_layers       = 0;    // layers whose trunk stays in VRAM
+    bool        lm_head_resident      = false;
+    int         ram_expert_slots      = 0;
+    bool        ram_pinned            = false;
+    uint64_t    ram_cache_hits        = 0;    // expert found in the host RAM tier
+    uint64_t    ram_cache_misses      = 0;    // expert read from disk
+    uint64_t    expert_h2d_bytes      = 0;
+    double      init_ms               = 0.0;
+    double      last_io_wait_ms       = 0.0;  // time the last step waited for expert reads (GPU experts)
+    double      last_cpu_wait_ms      = 0.0;  // time the last step waited for CPU experts (incl. their reads)
+    bool        cpu_experts           = false;
+    std::string layout;                       // per-device summary, one line each
 };
 
 class ErgoCudaEngine {

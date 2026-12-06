@@ -13,7 +13,10 @@ endif()
 
 add_executable(strata-ergo
   "${CMAKE_CURRENT_SOURCE_DIR}/ergo_main.cpp"
+  "${CMAKE_CURRENT_SOURCE_DIR}/ergo_cpu_experts.cpp"
 )
+find_package(Threads REQUIRED)
+target_link_libraries(strata-ergo PRIVATE Threads::Threads)
 target_include_directories(strata-ergo PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_SOURCE_DIR}/.."

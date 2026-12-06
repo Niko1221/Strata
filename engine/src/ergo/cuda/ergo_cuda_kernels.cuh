@@ -231,6 +231,130 @@ __global__ void k_gqa_attn_decode_f32(const float* __restrict__ q,
     }
 }
 
+// 4b. Two-pass GQA decode attention for long contexts. The single-kernel version above does one block
+// reduction and one barrier per context token, so its time grows with a large constant per token.
+// Pass 1: scores[h, t] = <q_h, k_t> / sqrt(head_dim). One thread per (token, Q head).
+// Grid: (ceil(n_ctx / blockDim.x), n_heads). `scores` holds n_heads * n_ctx floats.
+__global__ void k_gqa_attn_scores_f32(const float* __restrict__ q,
+                                      const void* __restrict__ k_cache,
+                                      const float* __restrict__ k_scales,
+                                      float* __restrict__ scores,
+                                      int n_kv_heads, int kv_groups, int head_dim,
+                                      int start_pos, int n_ctx, int kv_cap,
+                                      int is_swa, int is_fp8) {
+    __shared__ float s_q[256];
+    __shared__ float s_fp8[256];
+    const int h = blockIdx.y;
+    const int kvh = h / kv_groups;
+    const int kv_dim = n_kv_heads * head_dim;
+    for (int i = threadIdx.x; i < head_dim; i += blockDim.x) s_q[i] = q[h * head_dim + i];
+    if (is_fp8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            s_fp8[i] = __half2float(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(i), __NV_E4M3));
+        }
+    }
+    __syncthreads();
+
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t >= n_ctx) return;
+    const int p_abs = start_pos + t;
+    const int slot = is_swa ? (p_abs % kv_cap) : p_abs;
+    const size_t base = static_cast<size_t>(slot) * kv_dim + static_cast<size_t>(kvh) * head_dim;
+    float dot = 0.0f;
+    if (is_fp8) {
+        const uint8_t* kc = static_cast<const uint8_t*>(k_cache) + base;
+        for (int d = 0; d < head_dim; ++d) dot += s_q[d] * s_fp8[kc[d]];
+        dot *= k_scales[static_cast<size_t>(slot) * n_kv_heads + kvh];
+    } else {
+        const __half* kc = static_cast<const __half*>(k_cache) + base;
+        for (int d = 0; d < head_dim; ++d) dot += s_q[d] * __half2float(kc[d]);
+    }
+    scores[static_cast<size_t>(h) * n_ctx + t] = dot * rsqrtf(static_cast<float>(head_dim));
+}
+
+// Pass 2: maxv[h] = max_t scores[h, t]. Grid: (n_heads).
+__global__ void k_gqa_attn_max_f32(const float* __restrict__ scores, float* __restrict__ maxv, int n_ctx) {
+    __shared__ float s_red[32];
+    const int h = blockIdx.x;
+    const float* sc = scores + static_cast<size_t>(h) * n_ctx;
+    float m = -1e30f;
+    for (int t = threadIdx.x; t < n_ctx; t += blockDim.x) m = fmaxf(m, sc[t]);
+    for (int off = 16; off > 0; off >>= 1) m = fmaxf(m, __shfl_down_sync(0xFFFFFFFFu, m, off));
+    if ((threadIdx.x & 31) == 0) s_red[threadIdx.x >> 5] = m;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float mm = -1e30f;
+        const int nwarps = (blockDim.x + 31) >> 5;
+        for (int w = 0; w < nwarps; ++w) mm = fmaxf(mm, s_red[w]);
+        maxv[h] = mm;
+    }
+}
+
+// Pass 3: partial softmax sums over one chunk of tokens. Grid: (n_chunks, n_heads), one thread per output
+// dimension (blockDim.x >= head_dim). part_acc: [n_heads, n_chunks, head_dim], part_l: [n_heads, n_chunks].
+__global__ void k_gqa_attn_mix_part_f32(const float* __restrict__ scores,
+                                        const float* __restrict__ maxv,
+                                        const void* __restrict__ v_cache,
+                                        const float* __restrict__ v_scales,
+                                        float* __restrict__ part_acc,
+                                        float* __restrict__ part_l,
+                                        int n_kv_heads, int kv_groups, int head_dim,
+                                        int start_pos, int n_ctx, int kv_cap,
+                                        int is_swa, int is_fp8, int chunk, int n_chunks) {
+    __shared__ float s_fp8[256];
+    const int ch = blockIdx.x;
+    const int h = blockIdx.y;
+    const int kvh = h / kv_groups;
+    const int kv_dim = n_kv_heads * head_dim;
+    const float* sc = scores + static_cast<size_t>(h) * n_ctx;
+    if (is_fp8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            s_fp8[i] = __half2float(__nv_cvt_fp8_to_halfraw(static_cast<__nv_fp8_storage_t>(i), __NV_E4M3));
+        }
+        __syncthreads();
+    }
+    const int d = threadIdx.x;
+    if (d >= head_dim) return;
+    const float mx = maxv[h];
+    const int t0 = ch * chunk;
+    const int t1 = min(n_ctx, t0 + chunk);
+    float l = 0.0f;
+    float acc = 0.0f;
+    for (int t = t0; t < t1; ++t) {
+        const int p_abs = start_pos + t;
+        const int slot = is_swa ? (p_abs % kv_cap) : p_abs;
+        const size_t idx = static_cast<size_t>(slot) * kv_dim + static_cast<size_t>(kvh) * head_dim + d;
+        const float w = expf(sc[t] - mx);
+        float vd;
+        if (is_fp8) {
+            vd = s_fp8[static_cast<const uint8_t*>(v_cache)[idx]] * v_scales[static_cast<size_t>(slot) * n_kv_heads + kvh];
+        } else {
+            vd = __half2float(static_cast<const __half*>(v_cache)[idx]);
+        }
+        acc += w * vd;
+        l += w;
+    }
+    part_acc[(static_cast<size_t>(h) * n_chunks + ch) * head_dim + d] = acc;
+    if (d == 0) part_l[static_cast<size_t>(h) * n_chunks + ch] = l;
+}
+
+// Pass 4: add the chunks in order and normalise. Grid: (n_heads), blockDim.x >= head_dim.
+__global__ void k_gqa_attn_reduce_f32(const float* __restrict__ part_acc,
+                                      const float* __restrict__ part_l,
+                                      float* __restrict__ out,
+                                      int head_dim, int n_chunks) {
+    const int h = blockIdx.x;
+    const int d = threadIdx.x;
+    if (d >= head_dim) return;
+    float acc = 0.0f;
+    float l = 0.0f;
+    for (int ch = 0; ch < n_chunks; ++ch) {
+        acc += part_acc[(static_cast<size_t>(h) * n_chunks + ch) * head_dim + d];
+        l   += part_l[static_cast<size_t>(h) * n_chunks + ch];
+    }
+    out[h * head_dim + d] = (l > 0.0f) ? (acc / l) : 0.0f;
+}
+
 // 5. Folded Post-Norm + Residual Gate:
 //    out = RMSNorm(branch) * folded_post_norm + resid_scale * residual
 __global__ void k_post_norm_resid_gate_f32(const float* __restrict__ branch,
@@ -320,9 +444,54 @@ __global__ void k_bf16_gemv_f32(const uint16_t* __restrict__ w,
     }
 }
 
+// 8b. Warp-reduced int8 GEMV with one scale per row: y[rows] = scale[row] * (W_i8[rows, cols] * x[cols]).
+// Used for trunk matrices that were quantised to 8 bits at load time (--trunk-dtype int8).
+// Grid: ((rows + 3) / 4), Block: 128 (4 warps per block, 1 row per warp).
+__global__ void k_i8_gemv_f32(const int8_t* __restrict__ w,
+                              const float* __restrict__ scale,
+                              const float* __restrict__ x,
+                              float* __restrict__ y,
+                              int rows, int cols, int accum) {
+    const int warp_in_blk = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + warp_in_blk;
+    if (row >= rows) return;
+
+    const int8_t* wr = w + static_cast<size_t>(row) * cols;
+    float sum = 0.0f;
+    if ((cols & 3) == 0) {
+        // Rows start on a 4-byte boundary: 4 weights per load.
+        for (int c = lane * 4; c + 3 < cols; c += 128) {
+            const uint32_t v = *reinterpret_cast<const uint32_t*>(wr + c);
+            const float4 xf = *reinterpret_cast<const float4*>(x + c);
+            sum += static_cast<float>(static_cast<int8_t>(v & 0xFFu)) * xf.x
+                 + static_cast<float>(static_cast<int8_t>((v >> 8) & 0xFFu)) * xf.y
+                 + static_cast<float>(static_cast<int8_t>((v >> 16) & 0xFFu)) * xf.z
+                 + static_cast<float>(static_cast<int8_t>(v >> 24)) * xf.w;
+        }
+    } else {
+        for (int c = lane; c < cols; c += 32) sum += static_cast<float>(wr[c]) * x[c];
+    }
+    sum = warp_reduce_sum(sum);
+    if (lane == 0) {
+        const float r = sum * scale[row];
+        if (accum) y[row] += r;
+        else       y[row]  = r;
+    }
+}
+
+// E2M1 nibble -> twice its value (so that it is a small integer): 0,1,2,3,4,6,8,12 with bit 3 as the sign.
+// The table sits in one register constant, so decoding needs no memory load.
+__device__ __forceinline__ float d_e2m1_x2(uint32_t nibble) {
+    const int mag = static_cast<int>((0xC8643210u >> ((nibble & 7u) << 2)) & 15u);
+    return static_cast<float>((nibble & 8u) ? -mag : mag);
+}
+
 // 9. Warp-reduced OCP MXFP4 (E2M1 + UE8M0 block-32) GEMV:
 //    packed: [rows, cols/2] U8, scales: [rows, cols/32] U8, x: [cols] F32 -> y[rows] F32
 // Grid: ((rows + 3) / 4), Block: 128 (4 warps per block, 1 row per warp).
+// One lane takes one 32-column block per step: two 8-byte loads for the 32 nibbles and eight 16-byte
+// loads for x. `packed` must be 8-byte aligned, `x` 16-byte aligned, and cols a multiple of 32.
 __global__ void k_mxfp4_gemv_f32(const uint8_t* __restrict__ packed,
                                  const uint8_t* __restrict__ scales,
                                  const float* __restrict__ x,
@@ -339,15 +508,20 @@ __global__ void k_mxfp4_gemv_f32(const uint8_t* __restrict__ packed,
 
     float sum = 0.0f;
     for (int b = lane; b < n_blocks; b += 32) {
-        const float sc = d_ue8m0(s_row[b]);
-        const uint8_t* pb = p_row + (b << 4);
-        const float* xb = x + (b << 5);
+        const float sc = 0.5f * d_ue8m0(s_row[b]);
+        const uint64_t* pw = reinterpret_cast<const uint64_t*>(p_row + (b << 4));
+        const float4* xb = reinterpret_cast<const float4*>(x + (b << 5));
         float bsum = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            const uint8_t byte = pb[i];
-            bsum += d_e2m1(byte & 0x0FU) * xb[2 * i]
-                  + d_e2m1((byte >> 4) & 0x0FU) * xb[2 * i + 1];
+        for (int h = 0; h < 2; ++h) {
+            const uint64_t w = pw[h];  // nibble j of the little-endian word is column 16*h + j
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const uint32_t n = static_cast<uint32_t>(w >> (16 * q)) & 0xFFFFu;
+                const float4 xv = xb[h * 4 + q];
+                bsum += d_e2m1_x2(n & 15u) * xv.x + d_e2m1_x2((n >> 4) & 15u) * xv.y;
+                bsum += d_e2m1_x2((n >> 8) & 15u) * xv.z + d_e2m1_x2(n >> 12) * xv.w;
+            }
         }
         sum += sc * bsum;
     }

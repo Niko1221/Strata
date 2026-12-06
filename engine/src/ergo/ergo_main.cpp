@@ -4,6 +4,7 @@
 // engine/src/ergo/ergo_main.cpp - CLI entrypoint for `strata-ergo` (Amazon-FMR/Ergo 12 GB VRAM engine).
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -43,6 +44,19 @@ void print_usage(const char* prog) {
         "  --lm-head-chunk <N>     Vocab rows per LM-head stream chunk (default: 32768)\n"
         "  --dense-ffn-chunk <N>   Intermediate rows per Layer-0 dense FFN chunk (default: 8192)\n"
         "  --device <N>            CUDA device index (default: 0)\n"
+        "  --devices <a,b,...>     Split the layers over several CUDA devices (budget is per device)\n"
+        "  --trunk <auto|stream|resident>  Keep layer trunks in VRAM when they fit (default: auto)\n"
+        "  --layers-per-device <N> Cap on layers per device in the resident layout (default: fill by VRAM)\n"
+        "  --cpu-experts           Compute routed experts that are not in VRAM on the CPU from host RAM\n"
+        "  --trunk-dtype <bf16|int8|mxfp4>  Resident trunk + LM head precision; int8 halves and mxfp4 (4-bit)\n"
+        "                          quarters their VRAM (both lossy, default: bf16)\n"
+        "  --no-split-experts      With --cpu-experts and several GPUs: keep a layer's experts on its own GPU\n"
+        "  --cpu-threads <N>       Threads for --cpu-experts (default: all hardware threads)\n"
+        "  --upload-per-layer <N>  With --cpu-experts: also upload N experts per layer to the GPU (default: 0)\n"
+        "  --io-threads <N>        Parallel shard read threads (default: 16)\n"
+        "  --no-direct-io          Read experts through the page cache instead of O_DIRECT\n"
+        "  --no-host-trunk-cache   Re-read streamed trunks from disk on every token\n"
+        "  (--vram-budget-mib 0 uses all free VRAM minus 512 MiB on each device)\n"
         "  --cpu                   Force CPU reference engine\n",
         prog);
 }
@@ -154,6 +168,29 @@ int main(int argc, char** argv) {
         else if (a == "--lm-head-chunk") opts.lm_head_chunk = std::atoi(need("--lm-head-chunk"));
         else if (a == "--dense-ffn-chunk") opts.dense_ffn_chunk = std::atoi(need("--dense-ffn-chunk"));
         else if (a == "--device") opts.device_id = std::atoi(need("--device"));
+        else if (a == "--devices") opts.devices = parse_tokens(need("--devices"));
+        else if (a == "--io-threads") opts.io_threads = std::atoi(need("--io-threads"));
+        else if (a == "--layers-per-device") opts.layers_per_device = std::atoi(need("--layers-per-device"));
+        else if (a == "--cpu-experts") opts.cpu_experts = 1;
+        else if (a == "--no-split-experts") opts.split_experts = 0;
+        else if (a == "--trunk-dtype") {
+            const std::string v = need("--trunk-dtype");
+            if (v == "bf16") opts.trunk_dtype = 0;
+            else if (v == "int8") opts.trunk_dtype = 1;
+            else if (v == "mxfp4" || v == "int4") opts.trunk_dtype = 2;
+            else { std::fprintf(stderr, "--trunk-dtype must be bf16, int8 or mxfp4\n"); return 2; }
+        }
+        else if (a == "--cpu-threads") opts.cpu_threads = std::atoi(need("--cpu-threads"));
+        else if (a == "--upload-per-layer") opts.upload_per_layer = std::atoi(need("--upload-per-layer"));
+        else if (a == "--no-direct-io") opts.direct_io = false;
+        else if (a == "--no-host-trunk-cache") opts.host_trunk_cache = false;
+        else if (a == "--trunk") {
+            const std::string v = need("--trunk");
+            if (v == "auto") opts.trunk_mode = 0;
+            else if (v == "stream") opts.trunk_mode = 1;
+            else if (v == "resident") opts.trunk_mode = 2;
+            else { std::fprintf(stderr, "Unknown --trunk: %s\n", v.c_str()); return 2; }
+        }
         else if (a == "--cpu") opts.use_cpu = true;
         else if (a == "--kv-dtype") {
             const std::string v = need("--kv-dtype");
@@ -209,10 +246,11 @@ int main(int argc, char** argv) {
     }
 
     const ErgoVramPlan p = plan_ergo_vram(cfg, opts);
-    std::printf("%s", format_vram_plan(cfg, opts, p).c_str());
+    if (opts.use_cpu) std::printf("%s", format_vram_plan(cfg, opts, p).c_str());
 
     ErgoWeightStore store;
     std::string err;
+    store.set_direct_io(opts.direct_io && !opts.use_cpu);
     if (!store.open(model_dir, p.ram_expert_cache_slots, err)) {
         std::fprintf(stderr, "Failed to open model: %s\n", err.c_str());
         return 1;
@@ -224,18 +262,44 @@ int main(int argc, char** argv) {
     std::vector<float> logits;
     int pos = 0;
 
+    std::vector<double> step_ms;
+    auto timed_forward = [&](auto& engine, int tok) -> bool {
+        const auto ta = std::chrono::steady_clock::now();
+        const bool ok = engine.forward_token(tok, pos++, logits, err);
+        step_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ta).count());
+        return ok;
+    };
     auto run_greedy = [&](auto& engine) -> bool {
         for (size_t i = 0; i < prompt.size(); ++i) {
-            if (!engine.forward_token(prompt[i], pos++, logits, err)) return false;
+            if (!timed_forward(engine, prompt[i])) return false;
         }
         for (int g = 0; g < max_tokens; ++g) {
             int best = static_cast<int>(std::max_element(logits.begin(), logits.end()) - logits.begin());
             std::printf("gen[%d]: token_id=%d logit=%.6f\n", g, best, logits[best]);
             if (g + 1 < max_tokens) {
-                if (!engine.forward_token(best, pos++, logits, err)) return false;
+                if (!timed_forward(engine, best)) return false;
             }
         }
         return true;
+    };
+    auto print_steps = [&]() {
+        if (step_ms.empty()) return;
+        double sum = 0.0;
+        std::printf("step ms:");
+        for (size_t i = 0; i < step_ms.size(); ++i) {
+            sum += step_ms[i];
+            if (i < 12 || i + 4 >= step_ms.size()) std::printf(" %.1f", step_ms[i]);
+            else if (i == 12) std::printf(" ...");
+        }
+        std::vector<double> sorted = step_ms;
+        std::sort(sorted.begin(), sorted.end());
+        const size_t tail_n = std::min<size_t>(8, step_ms.size());
+        double tail = 0.0;
+        for (size_t i = step_ms.size() - tail_n; i < step_ms.size(); ++i) tail += step_ms[i];
+        tail /= static_cast<double>(tail_n);
+        std::printf("\nsteps=%zu total=%.1f ms mean=%.1f ms median=%.1f ms (%.2f tokens/s mean); last %zu steps: %.1f ms (%.2f tokens/s)\n",
+                    step_ms.size(), sum, sum / static_cast<double>(step_ms.size()), sorted[sorted.size() / 2],
+                    1000.0 * static_cast<double>(step_ms.size()) / sum, tail_n, tail, 1000.0 / tail);
     };
 
 #ifdef STRATA_ERGO_ENABLE_CUDA
@@ -245,11 +309,28 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "CUDA init failed: %s\n", err.c_str());
             return 1;
         }
+        {
+            const auto t = cuda_eng.telemetry();
+            std::printf("Ergo CUDA layout (%d GPU%s, %d of %d layer trunks resident, LM head %s, direct I/O %s):\n%s"
+                        "  Host RAM expert tier: %d slots (%s), init %.1f s\n",
+                        t.n_devices, t.n_devices == 1 ? "" : "s", t.resident_layers, cfg.num_hidden_layers,
+                        t.lm_head_resident ? "resident" : "streamed", store.direct_io_active() ? "on" : "off",
+                        t.layout.c_str(), t.ram_expert_slots, t.ram_pinned ? "pinned" : "pageable", t.init_ms / 1000.0);
+            std::fflush(stdout);
+        }
         if (!run_greedy(cuda_eng)) {
             std::fprintf(stderr, "CUDA forward failed: %s\n", err.c_str());
             return 1;
         }
+        print_steps();
         const auto tel = cuda_eng.telemetry();
+        std::printf("Expert tiers: vram_hits=%llu ram_hits=%llu disk_reads=%llu uploaded=%.1f GiB last_step_io_wait=%.1f ms last_step_cpu_experts=%.1f ms part_reads direct=%llu buffered=%llu\n",
+                    static_cast<unsigned long long>(tel.vram_cache_hits),
+                    static_cast<unsigned long long>(tel.ram_cache_hits),
+                    static_cast<unsigned long long>(tel.ram_cache_misses),
+                    static_cast<double>(tel.expert_h2d_bytes) / (1024.0 * 1024.0 * 1024.0), tel.last_io_wait_ms, tel.last_cpu_wait_ms,
+                    static_cast<unsigned long long>(store.expert_direct_reads()),
+                    static_cast<unsigned long long>(store.expert_buffered_reads()));
         std::printf("CUDA telemetry: device=%s allocated=%.1f MiB measured=%.1f MiB cache_hits=%llu cache_misses=%llu step=%.2f ms\n",
                     tel.device_name.c_str(),
                     static_cast<double>(tel.vram_allocated_bytes) / (1024.0 * 1024.0),

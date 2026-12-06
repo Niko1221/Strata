@@ -9,9 +9,11 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include "../inkling2/ink_json.h"
 
@@ -114,6 +116,22 @@ struct ErgoRuntimeOpts {
     KvDtype  kv_dtype        = KvDtype::FP8_E4M3;
     int      device_id       = 0;
     bool     use_cpu         = false;
+
+    // CUDA devices to split the layers over (empty = only device_id). vram_budget_mib is per device;
+    // 0 means all free VRAM minus 512 MiB.
+    std::vector<int> devices;
+    // 0 = auto (keep every layer's trunk in VRAM when it fits, else as many layers as fit),
+    // 1 = stream every layer per token through the double buffer, 2 = resident or fail.
+    int      trunk_mode      = 0;
+    int      io_threads      = 16;     // parallel shard reads
+    bool     direct_io       = true;   // read experts with O_DIRECT where the file system allows it
+    bool     host_trunk_cache = true;  // keep streamed layers' trunk in host RAM instead of re-reading per token
+    int      cpu_experts     = 0;      // 1 = compute experts that are not in VRAM on the CPU from host RAM
+    int      trunk_dtype     = 0;      // 0 = BF16 as stored, 1 = int8 per row, 2 = MXFP4, for resident trunks and LM head (lossy)
+    int      split_experts   = 1;      // with cpu_experts and several GPUs: run a layer's experts on all GPUs at once
+    int      cpu_threads     = 0;      // threads for CPU experts (0 = all hardware threads)
+    int      upload_per_layer = 0;     // with cpu_experts: experts per layer sent to the GPU for one use
+    int      layers_per_device = 0;    // cap on layers per device in the resident layout (0 = fill by VRAM)
 };
 
 struct ErgoVramPlan {
