@@ -43,7 +43,7 @@ References (Qwen3.8 family, not Qwen4):
 | --- | --- |
 | fn-iq3s-4070 | Qwen3.8-Flash-Next IQ3_S on the same RTX 4070, Strata engine 0.1.69, DFlash2, `STRATA_ROUTE_TAIL_SKIP=7` (skips low-weight experts: not lossless) |
 | fn-udiq4xs-2x5070ti | Qwen3.8-Flash-Next Unsloth UD-IQ4_XS on 2x RTX 5070 Ti, Ryzen 9 9950X, Windows, Strata 0.2.23 / engine 0.1.70 |
-| 27b-nvfp4-5090 | Qwen3.8-27B NVFP4 (dense) on an RTX 5090 with vLLM 0.30, `--reasoning-parser qwen3`; vLLM has no thinking budget, so 12 answers hit 16,384 tokens with no final answer and count as wrong |
+| 27b-nvfp4-5090 | Qwen3.8-27B NVFP4 (dense) on an RTX 5090 with vLLM 0.34.0, `--reasoning-parser qwen3`; vLLM has no thinking budget, so 12 answers hit 16,384 tokens with no final answer and count as wrong |
 
 ## Results (454 questions)
 
