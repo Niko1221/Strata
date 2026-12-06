@@ -75,3 +75,11 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - フィード署名をリポジトリの `strata_control.signing` で再検証: エンベロープ `{"alg":"ed25519","key_id":"1daf8588d50b1049"}`、**verify with 1daf8588d50b1049: True**。
 - エンジンコンポーネント無変更の証跡: `engine-bundle/0.1.75.0-windows-x86_64-cuda-cuda13/engine-component.json` → `version 0.1.75.0`, `archs [sm_86, sm_120]`, `strata.exe sha256 e4c04552…`。`git diff 602d330d6 HEAD -- engine research/rope-mixed` → 差分なし。
 - 上書きインストールは事前に `app-full-backup-20261206-153436` を作成してから robocopy `/E`（パージなし、ユーザーファイル保持）。
+
+## 追記2（ライブ GUI で発見した欠陥と修正）
+
+- 0.11.7 を実機に上書きインストールして Playwright 検証したところ、ファミリーメニューに **Qwen4 が現れない**（6 グループのみ、`pageerrors=[]`）。一方 `/api/native` は 13 ファミリー中 `qwen4exp_q4_lite`（7 sizes）を返す。
+- 原因: 上流 v0.2.26 の `nativeCatalogModels` は `isNativeStrataFamily`（`QWEN4_FAMILY='qwen4-35b-a3b'`）で判定するが、本フォークの Control カタログは Qwen4 を **エンジン arch 由来の id `qwen4exp_q4_lite`** で返す。ブリッジが無いとタイトルの "35B-A3B" が Qwen3.6 分類子に一致し、Qwen4 の 7 sizes が Qwen3.6-35B-A3B グループに畳まれて自グループも自パネルも出ない。ポート前コードにあった `/qwen4/i` 専用分岐が上流取り込みで失われていた。
+- 修正（`523536ebc`）: `app/host/src/lib/native-catalog.ts` にブリッジを追加 — フィード系を除く `/^qwen4/i` のカタログ family を `QWEN4_FAMILY` 表示グループへ正規化し、`orderQwen4Sizes` で並べる。`sourceFamily` も上流 id にそろえるため `isQ4Selected` が成立し Qwen4Plan が描画される。
+- 回帰テストを `languages-and-catalog.test.mjs` に追加（arch id が自グループになり Qwen3.6 に畳まれないこと）。`tsc --noEmit` exit 0、`qwen4-family` + `qwen4-family-picker` **22/22**、`languages-and-catalog` 8/8（新テスト込み）、`catalog-registered` / `local-shape-import` / `load-refusal` / `family-menu-feed` 合計 **43/43 pass**。
+- フィードファミリーはブリッジ対象外（`!family.feed`）— 最初の実装で `qwen4-test` フィード fixture が失敗し修正済み。
