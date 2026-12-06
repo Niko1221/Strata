@@ -5812,7 +5812,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 1714,
+     "line": 1842,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5834,6 +5834,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "code_default=0 in engine/src/kernels/cuda/dense_i8_tc.cu:1246; opt-in INT8 tensor-core dense GEMM override",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_I8_TC_CPASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2327,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "w4-dense-i8-cpasync",
+   "first_date": "2026-12-06",
+   "since": "v0.2.20",
+   "last_commit": "w4-dense-i8-cpasync",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "Double-buffered cp.async + PDL Q8_0 INT8 Tensor Core dense decode kernel for T=1..64 on sm_80+ (0 disables for A/B).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -5930,7 +5963,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2185,
+     "line": 2412,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5996,7 +6029,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2181,
+     "line": 2408,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6029,7 +6062,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2177,
+     "line": 2404,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15284,7 +15317,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2191,
+     "line": 2418,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53849,7 +53882,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 1724,
+     "line": 1852,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59984,13 +60017,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2162,
+     "line": 2367,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
