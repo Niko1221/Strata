@@ -645,7 +645,7 @@ int main(int argc, char** argv) {
             std::printf("bench: plain decode step %.3f ms\n", std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() / 64.0);
         }
         for (int n : ns) {
-            if (n < 2 || n > 16 || !eng.window_ok(n)) { std::printf("bench: window N=%d not available\n", n); continue; }
+            if (n < 2 || n > 64 || !eng.window_ok(n)) { std::printf("bench: window N=%d not available\n", n); continue; }
             if (!prefill(cur)) return 1;
             size_t at = 0;   // g[at] is the token the next window starts with
             double tot = 0;

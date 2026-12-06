@@ -30,17 +30,20 @@ __global__ void k_suffix_ingest(int32_t* __restrict__ ring, int ring_cap, int pr
 }
 
 __global__ void k_suffix_index(const int32_t* __restrict__ ring, int ring_cap, int prev_len, int n,
-                               int32_t* __restrict__ tab3, int32_t* __restrict__ tab2) {
+                               int32_t* __restrict__ tab3, uint32_t* __restrict__ cnt3,
+                               int32_t* __restrict__ tab2, uint32_t* __restrict__ cnt2) {
     const int i = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
     const int pos = prev_len + i;
     if (i >= n || pos >= ring_cap) return;
     if (pos >= 2) {
         const uint32_t h3 = hash3(ring[pos - 2], ring[pos - 1], ring[pos]);
-        tab3[h3] = pos;
+        const uint32_t slot = atomicAdd(&cnt3[h3], 1u) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays - 1);
+        tab3[static_cast<size_t>(h3) * BwGpuSuffixIndex::kWays + slot] = pos;
     }
     if (pos >= 1) {
         const uint32_t h2 = hash2(ring[pos - 1], ring[pos]);
-        tab2[h2] = pos;
+        const uint32_t slot = atomicAdd(&cnt2[h2], 1u) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays2 - 1);
+        tab2[static_cast<size_t>(h2) * BwGpuSuffixIndex::kWays2 + slot] = pos;
     }
 }
 
@@ -48,15 +51,16 @@ __global__ void k_suffix_set_len(int32_t* __restrict__ d_len, int val) {
     if (threadIdx.x == 0 && blockIdx.x == 0) *d_len = val;
 }
 
-// Single-CTA 100% CUDA-Graph-safe dynamic ingest of *d_keep (<= 16) committed tokens into the rolling ring.
+// Single-CTA 100% CUDA-Graph-safe dynamic ingest of (*d_keep or max_n) committed tokens into the rolling ring.
 __global__ void k_suffix_ingest_keep(int32_t* __restrict__ ring, int ring_cap,
                                      int32_t* __restrict__ d_ring_len,
                                      const int32_t* __restrict__ toks,
                                      const int32_t* __restrict__ d_keep, int max_n,
-                                     int32_t* __restrict__ tab3, int32_t* __restrict__ tab2) {
+                                     int32_t* __restrict__ tab3, uint32_t* __restrict__ cnt3,
+                                     int32_t* __restrict__ tab2, uint32_t* __restrict__ cnt2) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
     const int prev = *d_ring_len;
-    const int n = min(max_n, max(0, *d_keep));
+    const int n = d_keep ? min(max_n, max(0, *d_keep)) : max_n;
     const int avail = min(n, max(0, ring_cap - prev));
     if (avail <= 0) return;
     for (int i = 0; i < avail; ++i) ring[prev + i] = toks[i];
@@ -64,55 +68,93 @@ __global__ void k_suffix_ingest_keep(int32_t* __restrict__ ring, int ring_cap,
     const int start_p = max(0, prev - 1);
     const int end_p   = prev + avail - 1;
     for (int pos = start_p; pos < end_p; ++pos) {
-        if (pos >= 2) tab3[hash3(ring[pos - 2], ring[pos - 1], ring[pos])] = pos;
-        if (pos >= 1) tab2[hash2(ring[pos - 1], ring[pos])] = pos;
+        if (pos >= 2) {
+            const uint32_t h3 = hash3(ring[pos - 2], ring[pos - 1], ring[pos]);
+            const uint32_t slot = (cnt3[h3]++) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays - 1);
+            tab3[static_cast<size_t>(h3) * BwGpuSuffixIndex::kWays + slot] = pos;
+        }
+        if (pos >= 1) {
+            const uint32_t h2 = hash2(ring[pos - 1], ring[pos]);
+            const uint32_t slot = (cnt2[h2]++) & static_cast<uint32_t>(BwGpuSuffixIndex::kWays2 - 1);
+            tab2[static_cast<size_t>(h2) * BwGpuSuffixIndex::kWays2 + slot] = pos;
+        }
     }
     *d_ring_len = prev + avail;
 }
 
 __device__ __forceinline__ void suffix_propose_impl(const int32_t* __restrict__ ring, int ring_len,
                                                     const int32_t* __restrict__ tab3, const int32_t* __restrict__ tab2,
-                                                    int max_draft, int32_t* __restrict__ out_toks, int32_t* __restrict__ out_len) {
-    int found_pos = -1;
+                                                    int max_draft, int32_t* __restrict__ out_toks,
+                                                    int32_t* __restrict__ out_len, int32_t* __restrict__ out_ctx_len) {
+    int best_pos = -1;
+    int best_ctx = 0;
     if (ring_len >= 4) {
         const int32_t a = ring[ring_len - 3];
         const int32_t b = ring[ring_len - 2];
         const int32_t c = ring[ring_len - 1];
-        const int p = tab3[hash3(a, b, c)];
-        if (p >= 2 && p < ring_len - 1 && ring[p - 2] == a && ring[p - 1] == b && ring[p] == c) {
-            found_pos = p;
+        const int32_t* row3 = tab3 + static_cast<size_t>(hash3(a, b, c)) * BwGpuSuffixIndex::kWays;
+#pragma unroll
+        for (int w = 0; w < BwGpuSuffixIndex::kWays; ++w) {
+            const int p = row3[w];
+            if (p < 2 || p >= ring_len - 1) continue;
+            if (ring[p] != c || ring[p - 1] != b || ring[p - 2] != a) continue;
+            int ctx = 3;
+            const int lim_ctx = min(BwGpuSuffixIndex::kMaxCtxScore, min(p + 1, ring_len));
+            while (ctx < lim_ctx && ring[p - ctx] == ring[ring_len - 1 - ctx]) ++ctx;
+            const int avail = (ring_len - 1) - p;
+            const bool good_av = (avail >= 4);
+            const bool best_good = (best_pos >= 0) && (((ring_len - 1) - best_pos) >= 4);
+            if (ctx > best_ctx ||
+                (ctx == best_ctx && (good_av != best_good ? good_av : (p > best_pos)))) {
+                best_ctx = ctx;
+                best_pos = p;
+            }
         }
     }
-    if (found_pos < 0 && ring_len >= 3) {
+    if (best_pos < 0 && ring_len >= 3) {
         const int32_t b = ring[ring_len - 2];
         const int32_t c = ring[ring_len - 1];
-        const int p = tab2[hash2(b, c)];
-        if (p >= 1 && p < ring_len - 1 && ring[p - 1] == b && ring[p] == c) {
-            found_pos = p;
+        const int32_t* row2 = tab2 + static_cast<size_t>(hash2(b, c)) * BwGpuSuffixIndex::kWays2;
+#pragma unroll
+        for (int w = 0; w < BwGpuSuffixIndex::kWays2; ++w) {
+            const int p = row2[w];
+            if (p < 1 || p >= ring_len - 1) continue;
+            if (ring[p] != c || ring[p - 1] != b) continue;
+            const int avail = (ring_len - 1) - p;
+            const bool good_av = (avail >= 4);
+            const bool best_good = (best_pos >= 0) && (((ring_len - 1) - best_pos) >= 4);
+            if (best_pos < 0 || (good_av != best_good ? good_av : (p > best_pos))) {
+                best_ctx = 2;
+                best_pos = p;
+            }
         }
     }
-    if (found_pos < 0) {
+    if (best_pos < 0) {
         *out_len = 0;
+        if (out_ctx_len) *out_ctx_len = 0;
         return;
     }
     int k = 0;
-    const int lim = min(max_draft, min(BwGpuSuffixIndex::kMaxDraft, (ring_len - 1) - found_pos));
-    for (; k < lim; ++k) out_toks[k] = ring[found_pos + 1 + k];
+    const int lim = min(max_draft, min(BwGpuSuffixIndex::kMaxDraft, (ring_len - 1) - best_pos));
+    for (; k < lim; ++k) out_toks[k] = ring[best_pos + 1 + k];
     *out_len = k;
+    if (out_ctx_len) *out_ctx_len = best_ctx;
 }
 
 __global__ void k_suffix_propose(const int32_t* __restrict__ ring, int ring_len,
                                  const int32_t* __restrict__ tab3, const int32_t* __restrict__ tab2,
-                                 int max_draft, int32_t* __restrict__ out_toks, int32_t* __restrict__ out_len) {
+                                 int max_draft, int32_t* __restrict__ out_toks,
+                                 int32_t* __restrict__ out_len, int32_t* __restrict__ out_ctx_len) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    suffix_propose_impl(ring, ring_len, tab3, tab2, max_draft, out_toks, out_len);
+    suffix_propose_impl(ring, ring_len, tab3, tab2, max_draft, out_toks, out_len, out_ctx_len);
 }
 
 __global__ void k_suffix_propose_dyn(const int32_t* __restrict__ ring, const int32_t* __restrict__ d_ring_len,
                                      const int32_t* __restrict__ tab3, const int32_t* __restrict__ tab2,
-                                     int max_draft, int32_t* __restrict__ out_toks, int32_t* __restrict__ out_len) {
+                                     int max_draft, int32_t* __restrict__ out_toks,
+                                     int32_t* __restrict__ out_len, int32_t* __restrict__ out_ctx_len) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    suffix_propose_impl(ring, *d_ring_len, tab3, tab2, max_draft, out_toks, out_len);
+    suffix_propose_impl(ring, *d_ring_len, tab3, tab2, max_draft, out_toks, out_len, out_ctx_len);
 }
 
 // =====================================================================================================================
@@ -185,6 +227,7 @@ __global__ void k_tree16_build_df2(
     const int32_t* __restrict__ d_df2_alt2_0,
     const int32_t* __restrict__ d_chain_tok, const int32_t* __restrict__ d_chain_active,
     const int32_t* __restrict__ d_suf_tok, const int32_t* __restrict__ d_suf_len,
+    const int32_t* __restrict__ d_suf_ctx_len,
     int32_t* __restrict__ tokens, int32_t* __restrict__ parent,
     int32_t* __restrict__ depth, uint16_t* __restrict__ causal_mask, int32_t* __restrict__ anc,
     int32_t* __restrict__ gdn_save, int32_t* __restrict__ gdn_load,
@@ -194,14 +237,16 @@ __global__ void k_tree16_build_df2(
     if (N_max > 16) N_max = 16;
 
     const int suf_l = (d_suf_tok && d_suf_len) ? min(15, max(0, *d_suf_len)) : 0;
+    const int suf_ctx = d_suf_ctx_len ? *d_suf_ctx_len : (suf_l > 0 ? 3 : 0);
+    const bool strong_suf = (suf_l >= 4 && suf_ctx >= 3);
     const bool chain_ok = (d_chain_tok != nullptr && d_chain_active != nullptr && *d_chain_active != 0);
 
     // Adaptive width selection (matching #943/#945):
-    //   - Uncertain prose (no strong suffix & low chain confidence) stays at N=8 (half the MoE experts -> ~1.7x faster verify!).
-    //   - Strong GPU SuffixIndex match (suf_l >= 4) OR high-confidence 2-block chain widens smoothly to N_max (16)!
+    //   - Uncertain prose (no strong 3+-gram suffix & low chain confidence) stays at N=8 (half the MoE experts -> ~1.7x faster verify!).
+    //   - Strong GPU SuffixIndex match (suf_l >= 4 && suf_ctx >= 3) OR high-confidence 2-block chain widens smoothly to N_max (16)!
     int N = N_max;
     if (adaptive && N_max > 8) {
-        if (!chain_ok && suf_l < 4) N = 8;
+        if (!chain_ok && !strong_suf) N = 8;
     }
     if (d_next_n) *d_next_n = N;
 
@@ -210,8 +255,8 @@ __global__ void k_tree16_build_df2(
     parent[0] = -1;
     int cnt = 1;
 
-    // Case A: Strong GPU SuffixIndex match (suf_l >= 8 and N >= 12) -> Suffix-dominant N=16 tree (12..16 tok/rd on edit/code!)
-    if (suf_l >= 8 && N >= 12) {
+    // Case A: Strong GPU SuffixIndex match (suf_l >= 8 && suf_ctx >= 3 and N >= 12) -> Suffix-dominant N=16 tree (12..16 tok/rd on edit/code!)
+    if (suf_l >= 8 && suf_ctx >= 3 && N >= 12) {
         const int n_suf = min(suf_l, N - 1);
         for (int i = 0; i < n_suf; ++i) {
             tokens[cnt] = d_suf_tok[i];
@@ -515,11 +560,15 @@ bool BwGpuSuffixIndex::init(int max_ctx, cudaStream_t s) {
     ring_len = 0;
     const bool ok =
         cudaMalloc(&d_ring, static_cast<size_t>(ring_cap) * sizeof(int32_t)) == cudaSuccess &&
-        cudaMalloc(&d_table, static_cast<size_t>(kBuckets) * sizeof(int32_t)) == cudaSuccess &&
-        cudaMalloc(&d_table2, static_cast<size_t>(kBuckets) * sizeof(int32_t)) == cudaSuccess &&
-        cudaMalloc(&d_out_toks, 16 * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&d_table, static_cast<size_t>(kBuckets) * kWays * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&d_cnt3, static_cast<size_t>(kBuckets) * sizeof(uint32_t)) == cudaSuccess &&
+        cudaMalloc(&d_table2, static_cast<size_t>(kBuckets) * kWays2 * sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&d_cnt2, static_cast<size_t>(kBuckets) * sizeof(uint32_t)) == cudaSuccess &&
+        cudaMalloc(&d_out_toks, 64 * sizeof(int32_t)) == cudaSuccess &&
         cudaMalloc(&d_out_len, sizeof(int32_t)) == cudaSuccess &&
-        cudaMalloc(&d_ring_len, sizeof(int32_t)) == cudaSuccess;
+        cudaMalloc(&d_out_ctx_len, sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&d_ring_len, sizeof(int32_t)) == cudaSuccess &&
+        cudaMalloc(&d_stage, 64 * sizeof(int32_t)) == cudaSuccess;
     if (!ok) {
         (void)cudaGetLastError();
         destroy();
@@ -531,20 +580,28 @@ bool BwGpuSuffixIndex::init(int max_ctx, cudaStream_t s) {
 
 void BwGpuSuffixIndex::reset(cudaStream_t s) {
     ring_len = 0;
-    if (d_table)    cudaMemsetAsync(d_table,    0xFF, static_cast<size_t>(kBuckets) * sizeof(int32_t), s);
-    if (d_table2)   cudaMemsetAsync(d_table2,   0xFF, static_cast<size_t>(kBuckets) * sizeof(int32_t), s);
-    if (d_out_len)  cudaMemsetAsync(d_out_len,  0, sizeof(int32_t), s);
-    if (d_ring_len) cudaMemsetAsync(d_ring_len, 0, sizeof(int32_t), s);
+    if (d_table)       cudaMemsetAsync(d_table,       0xFF, static_cast<size_t>(kBuckets) * kWays * sizeof(int32_t), s);
+    if (d_cnt3)        cudaMemsetAsync(d_cnt3,        0,    static_cast<size_t>(kBuckets) * sizeof(uint32_t), s);
+    if (d_table2)      cudaMemsetAsync(d_table2,      0xFF, static_cast<size_t>(kBuckets) * kWays2 * sizeof(int32_t), s);
+    if (d_cnt2)        cudaMemsetAsync(d_cnt2,        0,    static_cast<size_t>(kBuckets) * sizeof(uint32_t), s);
+    if (d_out_len)     cudaMemsetAsync(d_out_len,     0, sizeof(int32_t), s);
+    if (d_out_ctx_len) cudaMemsetAsync(d_out_ctx_len, 0, sizeof(int32_t), s);
+    if (d_ring_len)    cudaMemsetAsync(d_ring_len,    0, sizeof(int32_t), s);
 }
 
 void BwGpuSuffixIndex::destroy() {
-    if (d_ring)     cudaFree(d_ring);
-    if (d_table)    cudaFree(d_table);
-    if (d_table2)   cudaFree(d_table2);
-    if (d_out_toks) cudaFree(d_out_toks);
-    if (d_out_len)  cudaFree(d_out_len);
-    if (d_ring_len) cudaFree(d_ring_len);
-    d_ring = d_table = d_table2 = d_out_toks = d_out_len = d_ring_len = nullptr;
+    if (d_ring)        cudaFree(d_ring);
+    if (d_table)       cudaFree(d_table);
+    if (d_cnt3)        cudaFree(d_cnt3);
+    if (d_table2)      cudaFree(d_table2);
+    if (d_cnt2)        cudaFree(d_cnt2);
+    if (d_out_toks)    cudaFree(d_out_toks);
+    if (d_out_len)     cudaFree(d_out_len);
+    if (d_out_ctx_len) cudaFree(d_out_ctx_len);
+    if (d_ring_len)    cudaFree(d_ring_len);
+    if (d_stage)       cudaFree(d_stage);
+    d_ring = d_table = d_table2 = d_out_toks = d_out_len = d_out_ctx_len = d_ring_len = d_stage = nullptr;
+    d_cnt3 = d_cnt2 = nullptr;
     ring_cap = ring_len = 0;
 }
 
@@ -555,13 +612,22 @@ void BwGpuSuffixIndex::ingest_host(const int32_t* h_toks, int n, cudaStream_t s)
     cudaMemcpyAsync(d_ring + ring_len, h_toks, static_cast<size_t>(avail) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
     const int idx_n = std::max(0, avail - 1);
     if (idx_n > 0) {
-        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_table2);
+        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_cnt3, d_table2, d_cnt2);
     }
     if (ring_len > 0) {
-        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_table2);
+        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_cnt3, d_table2, d_cnt2);
     }
     ring_len += avail;
     if (d_ring_len) k_suffix_set_len<<<1, 1, 0, s>>>(d_ring_len, ring_len);
+}
+
+void BwGpuSuffixIndex::ingest_host_dyn(const int32_t* h_toks, int n, cudaStream_t s) {
+    if (!d_ring || !d_ring_len || !d_stage || !h_toks || n <= 0) return;
+    for (int off = 0; off < n; off += 64) {
+        const int nb = std::min(64, n - off);
+        cudaMemcpyAsync(d_stage, h_toks + off, static_cast<size_t>(nb) * sizeof(int32_t), cudaMemcpyHostToDevice, s);
+        k_suffix_ingest_keep<<<1, 32, 0, s>>>(d_ring, ring_cap, d_ring_len, d_stage, nullptr, nb, d_table, d_cnt3, d_table2, d_cnt2);
+    }
 }
 
 void BwGpuSuffixIndex::ingest_dev(const int32_t* d_toks, int n, cudaStream_t s) {
@@ -571,10 +637,10 @@ void BwGpuSuffixIndex::ingest_dev(const int32_t* d_toks, int n, cudaStream_t s) 
     k_suffix_ingest<<<static_cast<unsigned>((avail + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, d_toks, avail);
     const int idx_n = std::max(0, avail - 1);
     if (idx_n > 0) {
-        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_table2);
+        k_suffix_index<<<static_cast<unsigned>((idx_n + 255) / 256), 256, 0, s>>>(d_ring, ring_cap, ring_len, idx_n, d_table, d_cnt3, d_table2, d_cnt2);
     }
     if (ring_len > 0) {
-        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_table2);
+        k_suffix_index<<<1, 32, 0, s>>>(d_ring, ring_cap, ring_len - 1, 1, d_table, d_cnt3, d_table2, d_cnt2);
     }
     ring_len += avail;
     if (d_ring_len) k_suffix_set_len<<<1, 1, 0, s>>>(d_ring_len, ring_len);
@@ -582,28 +648,29 @@ void BwGpuSuffixIndex::ingest_dev(const int32_t* d_toks, int n, cudaStream_t s) 
 
 void BwGpuSuffixIndex::ingest_dev_keep(const int32_t* d_toks, const int32_t* d_keep, int max_n, cudaStream_t s) {
     if (!d_ring || !d_ring_len || !d_toks || !d_keep || max_n <= 0) return;
-    k_suffix_ingest_keep<<<1, 32, 0, s>>>(d_ring, ring_cap, d_ring_len, d_toks, d_keep, max_n, d_table, d_table2);
+    k_suffix_ingest_keep<<<1, 32, 0, s>>>(d_ring, ring_cap, d_ring_len, d_toks, d_keep, max_n, d_table, d_cnt3, d_table2, d_cnt2);
 }
 
 void BwGpuSuffixIndex::propose_dev(int max_draft, cudaStream_t s) {
     if (!d_ring) return;
-    k_suffix_propose<<<1, 32, 0, s>>>(d_ring, ring_len, d_table, d_table2, max_draft, d_out_toks, d_out_len);
+    k_suffix_propose<<<1, 32, 0, s>>>(d_ring, ring_len, d_table, d_table2, max_draft, d_out_toks, d_out_len, d_out_ctx_len);
 }
 
 void BwGpuSuffixIndex::propose_dev_dyn(int max_draft, cudaStream_t s) {
     if (!d_ring || !d_ring_len) return;
-    k_suffix_propose_dyn<<<1, 32, 0, s>>>(d_ring, d_ring_len, d_table, d_table2, max_draft, d_out_toks, d_out_len);
+    k_suffix_propose_dyn<<<1, 32, 0, s>>>(d_ring, d_ring_len, d_table, d_table2, max_draft, d_out_toks, d_out_len, d_out_ctx_len);
 }
 
 int BwGpuSuffixIndex::propose_host(int max_draft, int32_t* h_out, cudaStream_t s) {
     if (!d_ring || !h_out || max_draft <= 0) return 0;
     propose_dev_dyn(max_draft, s);
     int32_t len = 0;
-    int32_t tmp[16] = {};
+    int32_t tmp[64] = {};
+    const int lim = std::min(max_draft, kMaxDraft);
     cudaMemcpyAsync(&len, d_out_len, sizeof(int32_t), cudaMemcpyDeviceToHost, s);
-    cudaMemcpyAsync(tmp, d_out_toks, static_cast<size_t>(std::min(max_draft, kMaxDraft)) * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
+    cudaMemcpyAsync(tmp, d_out_toks, static_cast<size_t>(lim) * sizeof(int32_t), cudaMemcpyDeviceToHost, s);
     cudaStreamSynchronize(s);
-    len = std::max(0, std::min(len, std::min(max_draft, kMaxDraft)));
+    len = std::max(0, std::min(len, lim));
     if (len > 0) std::memcpy(h_out, tmp, static_cast<size_t>(len) * sizeof(int32_t));
     return len;
 }
@@ -720,11 +787,12 @@ void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
                              const int32_t* d_suf_tok, const int32_t* d_suf_len,
                              cudaStream_t s,
                              bool adaptive,
-                             float draft_conf) {
+                             float draft_conf,
+                             const int32_t* d_suf_ctx_len) {
     if (!tr.arena || N < 2 || N > 16) return;
     k_tree16_build_df2<<<1, 32, 0, s>>>(
         N, adaptive, draft_conf, d_anchor, d_df2_tok, d_df2_prob, d_df2_alt, d_df2_alt_prob, d_df2_alt2_0,
-        d_chain_tok, d_chain_active, d_suf_tok, d_suf_len,
+        d_chain_tok, d_chain_active, d_suf_tok, d_suf_len, d_suf_ctx_len,
         tr.d_tokens, tr.d_parent, tr.d_depth, tr.d_causal_mask, tr.d_anc, tr.d_gdn_save, tr.d_gdn_load,
         tr.d_next_n);
 }

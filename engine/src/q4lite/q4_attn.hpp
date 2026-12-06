@@ -35,6 +35,7 @@ struct AttnShape {
 };
 
 inline constexpr int kAttnVerifyMax = 16;
+inline constexpr int kAttnVerifyWideMax = 64;
 
 // caches of one attention layer for max_ctx positions (max_ctx a multiple of 4)
 struct AttnState {
@@ -113,16 +114,17 @@ void attn_global_release();
 // what a speculative window needs to be undone: the indexer's raw tail (an accepted prefix's tokens share its slots with later tokens) and the window's raw keys
 struct AttnVerifyBuf {
     float* tail_save = nullptr;        // [3][ixd]
-    float* raw = nullptr;              // [kAttnVerifyMax][ixd]
+    float* raw = nullptr;              // [cap][ixd]
     float* k_save = nullptr;           // [kAttnVerifyMax][nkv*hd] normed+roped K for tree commit
     float* v_save = nullptr;           // [kAttnVerifyMax][nkv*hd] raw V for tree commit
     float* k_win = nullptr;            // [kAttnVerifyMax][nkv*hd] gathered winning K
     float* v_win = nullptr;            // [kAttnVerifyMax][nkv*hd] gathered winning V
     float* raw_win = nullptr;          // [kAttnVerifyMax][ixd]    gathered winning raw indexer keys
     int n = 0, pos0 = 0;
+    int cap = kAttnVerifyMax;
 };
-size_t attn_verify_bytes(const AttnShape& s);
-bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& out);
+size_t attn_verify_bytes(const AttnShape& s, int max_n = kAttnVerifyMax);
+bool attn_verify_assign(const AttnShape& s, void* base, AttnVerifyBuf& out, int max_n = kAttnVerifyMax);
 
 struct AttnOptions {
     bool score_tc = true;              // tensor-core group scores on sm_80+ (3xTF32) when available; false: the FP32 warp kernel everywhere

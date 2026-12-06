@@ -514,6 +514,23 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_commit_tree(
 }
 #endif
 
+// Device-count linear conv history commit for Wide-32/64 windows (0-ULP identical to conv_hist_kernel).
+__global__ void k_bw_gdn_conv_commit_lin(float* __restrict__ hist, const float* __restrict__ qkv,
+                                         int C, const int32_t* __restrict__ n_keep) {
+    const int c = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    const int n = *n_keep;
+    if (n <= 0) return;
+    float nh[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = n + j;
+        nh[j] = (i < 3) ? hist[static_cast<size_t>(c) * 3 + i] : qkv[static_cast<size_t>(i - 3) * C + c];
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) hist[static_cast<size_t>(c) * 3 + j] = nh[j];
+}
+
 }  // namespace
 
 size_t gdn_state_bytes(const GdnShape& s) { return (size_t) s.hv * s.S * s.S * sizeof(float); }
@@ -533,13 +550,14 @@ bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& o)
     o.keep = (int32_t*) p;
     return true;
 }
-size_t gdn_verify_bytes(const GdnShape& s) {
-    const size_t n = kGdnVerifyMax;
-    return 2 * al16(n * s.conv_dim() * 4) + 2 * al16(n * s.hv * 4) + al16(n * s.val_dim() * 4);
+size_t gdn_verify_bytes(const GdnShape& s, int max_n) {
+    const size_t n = static_cast<size_t>(std::max(kGdnVerifyMax, max_n));
+    return 2 * al16(n * s.conv_dim() * 4) + 2 * al16(n * s.hv * 4) + al16(static_cast<size_t>(kGdnVerifyMax) * s.val_dim() * 4);
 }
-bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o) {
+bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o, int max_n) {
     if (!base) return false;
-    const size_t n = kGdnVerifyMax;
+    const int cap = std::max(kGdnVerifyMax, max_n);
+    const size_t n = static_cast<size_t>(cap);
     uint8_t* p = (uint8_t*) base;
     o.qkv = (float*) p;  p += al16(n * s.conv_dim() * 4);
     o.h = (float*) p;    p += al16(n * s.conv_dim() * 4);
@@ -547,6 +565,7 @@ bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& o) {
     o.beta = (float*) p; p += al16(n * s.hv * 4);
     o.z = (float*) p;
     o.n = 0;
+    o.cap = cap;
     return true;
 }
 
@@ -640,12 +659,17 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
 bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, const float* qkv, const float* z, const float* a,
                 const float* b, int N, float* y, cudaStream_t stream, std::string& err) {
     if (!shape_ok(s, err)) return false;
-    if (N < 1 || N > kGdnVerifyMax) return fail(err, "gdn_verify: N out of range");
+    if (N < 1 || N > vb.cap) return fail(err, "gdn_verify: N out of range");
     const int C = s.conv_dim(), qk_heads = 2 * s.hk;
     namespace K = strata::kernels;
     gates(s, w, a, b, vb.gate, vb.beta, N, stream);
     cudaMemcpyAsync(vb.qkv, qkv, (size_t) N * C * sizeof(float), cudaMemcpyDeviceToDevice, stream);
-    K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
+    if (N <= kGdnVerifyMax) {
+        K::gdn_conv_l2_multi(st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps, N, stream);     // history NOT written
+    } else {
+        conv_l2_kernel<<<dim3(static_cast<unsigned>(N), static_cast<unsigned>(C / S)), S, 0, stream>>>(
+            st.hist, qkv, w.conv, vb.h, C, qk_heads, kEps);                                 // history NOT written
+    }
 #if !defined(STRATA_USE_HIP)
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<true, false><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
@@ -656,6 +680,7 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
         return launch_ok(err, "gdn_verify(bw)");
     }
 #endif
+    if (N > kGdnVerifyMax) return fail(err, "gdn_verify: wide window requires Blackwell split GDN");
     cudaMemcpyAsync(vb.z, z, (size_t) N * s.val_dim() * sizeof(float), cudaMemcpyDeviceToDevice, stream);
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, z, w.norm, kEps, y, s.hk, s.hv, N, nullptr, stream);   // state NOT written
     vb.n = N;
@@ -667,10 +692,14 @@ bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
 bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb, int n, const int32_t* keep_dev, cudaStream_t stream,
                     std::string& err) {
     if (!shape_ok(s, err)) return false;
-    if (n < 1 || n > kGdnVerifyMax) return fail(err, "gdn_commit_dev: n out of range");
+    if (n < 1 || n > vb.cap) return fail(err, "gdn_commit_dev: n out of range");
     namespace K = strata::kernels;
     const int C = s.conv_dim();
-    K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
+    if (n <= kGdnVerifyMax) {
+        K::gdn_conv_commit(st.hist, vb.qkv, C, keep_dev, stream);
+    } else {
+        k_bw_gdn_conv_commit_lin<<<(C + 127) / 128, 128, 0, stream>>>(st.hist, vb.qkv, C, keep_dev);
+    }
 #if !defined(STRATA_USE_HIP)
     if (bw_gdn_split_active()) {
         k_bw_gdn_step_split<false, true><<<dim3((unsigned)s.hv, S / kBwGdnCols), 32, 0, stream>>>(
@@ -678,6 +707,7 @@ bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, 
         return launch_ok(err, "gdn_commit_dev(bw)");
     }
 #endif
+    if (n > kGdnVerifyMax) return fail(err, "gdn_commit_dev: wide window requires Blackwell split GDN");
     K::gdn_step_norm_multi(st.S, vb.h, C, vb.gate, vb.beta, vb.z, w.norm, kEps, sc.oc, s.hk, s.hv, n, keep_dev, stream);
     return launch_ok(err, "gdn_commit_dev");
 }

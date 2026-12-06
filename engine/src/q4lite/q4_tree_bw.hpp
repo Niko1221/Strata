@@ -18,16 +18,23 @@
 namespace strata::q4lite::gpu {
 
 struct BwGpuSuffixIndex {
-    static constexpr int kBuckets = 65536;
-    static constexpr int kMask    = kBuckets - 1;
-    static constexpr int kMaxDraft = 15;
+    static constexpr int kBuckets     = 65536;
+    static constexpr int kMask        = kBuckets - 1;
+    static constexpr int kWays        = 8;
+    static constexpr int kWays2       = 4;
+    static constexpr int kMaxDraft    = 63;
+    static constexpr int kMaxCtxScore = 16;
 
-    int32_t* d_ring = nullptr;      // [ring_cap] rolling token history on device
-    int32_t* d_table = nullptr;     // [kBuckets] last ring position where 3-gram hash occurred (-1 = empty)
-    int32_t* d_table2 = nullptr;    // [kBuckets] last ring position where 2-gram hash occurred (-1 = empty)
-    int32_t* d_out_toks = nullptr;  // [16] proposed draft tokens
-    int32_t* d_out_len = nullptr;   // [1] proposed draft length (0..15)
-    int32_t* d_ring_len = nullptr;  // [1] device-resident ring_len (for zero-sync graph capture!)
+    int32_t*  d_ring        = nullptr;  // [ring_cap] rolling token history on device
+    int32_t*  d_table       = nullptr;  // [kBuckets * kWays] 8-way ring positions for 3-gram hash (-1 = empty)
+    uint32_t* d_cnt3        = nullptr;  // [kBuckets] write counters for 8-way 3-gram buckets
+    int32_t*  d_table2      = nullptr;  // [kBuckets * kWays2] 4-way ring positions for 2-gram hash (-1 = empty)
+    uint32_t* d_cnt2        = nullptr;  // [kBuckets] write counters for 4-way 2-gram buckets
+    int32_t*  d_out_toks    = nullptr;  // [64] proposed draft tokens
+    int32_t*  d_out_len     = nullptr;  // [1] proposed draft length (0..63)
+    int32_t*  d_out_ctx_len = nullptr;  // [1] exact matched trailing context length (0, 2..16)
+    int32_t*  d_ring_len    = nullptr;  // [1] device-resident ring_len (single source of truth!)
+    int32_t*  d_stage       = nullptr;  // [64] staging buffer for dynamic host ingest
     int ring_cap = 0;
     int ring_len = 0;
 
@@ -36,13 +43,15 @@ struct BwGpuSuffixIndex {
     void destroy();
 
     // Append `n` committed tokens (host or device) into the GPU rolling suffix table.
+    // Note: use ingest_host for bulk prefill after reset(); use ingest_host_dyn (n <= 64) after any ingest_dev_keep!
     void ingest_host(const int32_t* h_toks, int n, cudaStream_t s);
+    void ingest_host_dyn(const int32_t* h_toks, int n, cudaStream_t s);
     void ingest_dev(const int32_t* d_toks, int n, cudaStream_t s);
 
     // 100% CUDA-Graph capturable ingest of `*d_keep` (<= max_n) committed tokens from device memory (0 host syncs!).
     void ingest_dev_keep(const int32_t* d_toks, const int32_t* d_keep, int max_n, cudaStream_t s);
 
-    // Propose up to `max_draft` (<= 15) continuation tokens matching the trailing 3-gram (or 2-gram fallback).
+    // Propose up to `max_draft` (<= 63) continuation tokens matching the longest trailing context suffix (3..16, or 2-gram fallback).
     void propose_dev(int max_draft, cudaStream_t s);
     void propose_dev_dyn(int max_draft, cudaStream_t s);   // reads *d_ring_len on device (CUDA-Graph safe!)
     int  propose_host(int max_draft, int32_t* h_out, cudaStream_t s);
@@ -117,7 +126,8 @@ void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
                              const int32_t* d_suf_tok, const int32_t* d_suf_len,
                              cudaStream_t s,
                              bool adaptive = false,
-                             float draft_conf = 0.35f);
+                             float draft_conf = 0.35f,
+                             const int32_t* d_suf_ctx_len = nullptr);
 
 // Build N-node (N in [2, 16]) MTP + GPU SuffixIndex hybrid tree on GPU!
 void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,

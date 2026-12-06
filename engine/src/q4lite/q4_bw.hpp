@@ -288,6 +288,7 @@ inline bool adapt_tree_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW
 inline bool win_tc_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_TC", true); }     // m16n8k32 INT8 TC N=2..16 verify (dense trunk + expert-dedup MoE)
 inline bool cond_loop_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_COND_LOOP", false); } // Opt-in fixed-N Zero-Doorbell WHILE loop (default off to allow adaptive N=8/16!)
 inline bool df2_chain_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2_CHAIN", false); } // Opt-in 2-block chained DFlash2 (default off: avoids unconditional 2nd block cost)
+inline bool wide_win_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_WIDE_WIN", true) && device_profile(dev).vram_bytes >= 24ULL * kGiB; } // Wide-32/64 linear suffix verify (24+ GiB cards; 0 extra VRAM on 16 GB RTX 5080)
 inline int  win_tc_ns(int dev = -1) {
     const int ov = env_int_val("STRATA_BW_Q4_WIN_NS", 0);
     if (ov >= 1 && ov <= 3) return ov;

@@ -31,6 +31,7 @@ struct GdnShape {
 };
 
 inline constexpr int kGdnVerifyMax = 16;   // tokens of a verify window (kernels/window_limits.hpp: kWindowMaxT on CUDA)
+inline constexpr int kGdnVerifyWideMax = 64;   // Blackwell Wide-32/64 linear suffix verify window (24+ GiB cards)
 
 // bytes of the carried state of one layer
 size_t gdn_state_bytes(const GdnShape& s);   // recurrent S: hv * S * S * 4
@@ -62,15 +63,16 @@ bool gdn_scratch_assign(const GdnShape& s, int max_n, void* base, GdnScratch& ou
 
 // the inputs a commit needs again (one per layer while a verify window is pending)
 struct GdnVerifyBuf {
-    float* qkv = nullptr;                    // [kGdnVerifyMax][conv_dim]
-    float* h = nullptr;                      // [kGdnVerifyMax][conv_dim]
-    float* gate = nullptr;                   // [kGdnVerifyMax][hv]
-    float* beta = nullptr;                   // [kGdnVerifyMax][hv]
-    float* z = nullptr;                      // [kGdnVerifyMax][val_dim]
+    float* qkv = nullptr;                    // [cap][conv_dim]
+    float* h = nullptr;                      // [cap][conv_dim]
+    float* gate = nullptr;                   // [cap][hv]
+    float* beta = nullptr;                   // [cap][hv]
+    float* z = nullptr;                      // [kGdnVerifyMax][val_dim] (only used when !bw_gdn_split_active)
     int n = 0;                               // tokens of the pending window
+    int cap = kGdnVerifyMax;                 // allocated max window size (16 or 64)
 };
-size_t gdn_verify_bytes(const GdnShape& s);
-bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& out);
+size_t gdn_verify_bytes(const GdnShape& s, int max_n = kGdnVerifyMax);
+bool gdn_verify_assign(const GdnShape& s, void* base, GdnVerifyBuf& out, int max_n = kGdnVerifyMax);
 
 // load-time transform: ssm_a = -exp(A_log)
 void gdn_ssm_a_from_alog(const float* A_log, float* ssm_a, int hv, cudaStream_t st);

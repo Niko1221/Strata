@@ -468,13 +468,15 @@ __global__ void k_q4_df2_blk2_toks(const int32_t* __restrict__ d_b1_tok,
     }
 }
 
-// Pack {keep, next_anchor, accepted_toks[16], next_tokens[16], next_parent[16], next_n} into 51 contiguous ints for 1 D2H copy.
+// Pack {keep, next_anchor, accepted_toks[16], next_tokens[16], next_parent[16], next_n, suf_len, suf_ctx} into 53 contiguous ints for 1 D2H copy.
 __global__ void k_q4_df2_pack_rb(const int32_t* __restrict__ d_keep,
                                  const int32_t* __restrict__ d_next_anchor,
                                  const int32_t* __restrict__ d_accepted,
                                  const int32_t* __restrict__ d_next_toks,
                                  const int32_t* __restrict__ d_next_par,
                                  const int32_t* __restrict__ d_next_n,
+                                 const int32_t* __restrict__ d_suf_len,
+                                 const int32_t* __restrict__ d_suf_ctx,
                                  int32_t* __restrict__ d_rb) {
     const int i = threadIdx.x;
     if (i == 0) d_rb[0] = *d_keep;
@@ -483,6 +485,8 @@ __global__ void k_q4_df2_pack_rb(const int32_t* __restrict__ d_keep,
     else if (i >= 18 && i < 34) d_rb[i] = d_next_toks[i - 18];
     else if (i >= 34 && i < 50) d_rb[i] = d_next_par[i - 34];
     else if (i == 50) d_rb[50] = d_next_n ? *d_next_n : 16;
+    else if (i == 51) d_rb[51] = d_suf_len ? *d_suf_len : 0;
+    else if (i == 52) d_rb[52] = d_suf_ctx ? *d_suf_ctx : 0;
 }
 
 // Extract 2nd runner-up token at draft step 0 (distinct from primary out_tok[0] and runner-up alt_tok[0]).
@@ -1184,22 +1188,15 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
         return true;
     }
 
-    // Ingest first_tok into suffix index (propose up to 15 tokens!), run initial DFlash2 block, and build initial Tree on GPU.
+    // Ingest first_tok into 8-way GPU suffix index (propose up to 63 tokens for Wide-32/64!).
     const int32_t ft32 = first_tok;
-    suffix_.ingest_host(&ft32, 1, st);
-    suffix_.propose_dev_dyn(15, st);
-    if (!df2.draft_initial(first_tok, eng.pos(), st, err)) return false;
-    gpu::bw_tree16_build_df2_dev(
-        tree_, N_max, df2.d_anchor1_tok(),
-        df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
-        df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
-        df2.chain_enabled() ? df2.d_chain_active() : nullptr,
-        suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf);
+    suffix_.ingest_host_dyn(&ft32, 1, st);
+    suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
 
     auto make_post_commit = [&](int cur_N) {
         return [&, cur_N](cudaStream_t s, std::string& perr) -> bool {
             suffix_.ingest_dev_keep(tree_.d_accepted_toks, tree_.d_keep, cur_N, s);
-            suffix_.propose_dev_dyn(15, s);
+            suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, s);
             if (!df2.record_round_dev(eng.taps_win_dev(), tree_.d_keep, eng.spec_dev().p0, tree_.d_next_anchor, cur_N, s, perr)) {
                 return false;
             }
@@ -1208,16 +1205,24 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
                 df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
                 df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
                 df2.chain_enabled() ? df2.d_chain_active() : nullptr,
-                suffix_.d_out_toks, suffix_.d_out_len, s, adaptive, draft_conf);
+                suffix_.d_out_toks, suffix_.d_out_len, s, adaptive, draft_conf, suffix_.d_out_ctx_len);
             if (!use_cond) {
                 k_q4_df2_pack_rb<<<1, 64, 0, s>>>(tree_.d_keep, tree_.d_next_anchor, tree_.d_accepted_toks,
-                                                  tree_.d_tokens, tree_.d_parent, tree_.d_next_n, d_rb_);
+                                                  tree_.d_tokens, tree_.d_parent, tree_.d_next_n,
+                                                  suffix_.d_out_len, suffix_.d_out_ctx_len, d_rb_);
             }
             return true;
         };
     };
 
     if (use_cond) {
+        if (!df2.draft_initial(first_tok, eng.pos(), st, err)) return false;
+        gpu::bw_tree16_build_df2_dev(
+            tree_, N_max, df2.d_anchor1_tok(),
+            df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
+            df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
+            df2.chain_enabled() ? df2.d_chain_active() : nullptr,
+            suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len);
         stats.used_cond_loop = true;
         auto post_commit = make_post_commit(N_max);
         while (static_cast<int>(out.size()) < max_new && eng.pos() + N_max <= eng.opt.max_ctx) {
@@ -1237,21 +1242,101 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
         return true;
     }
 
-    // Single-Graph Adaptive Tree8/Tree16 per round (works identically with PLE-Q4.gguf active, 1 cudaGraphLaunch + 204B D2H/round!)
+    // Hybrid Adaptive Tree8/Tree16 (DFlash2) + Wide-32/64 Linear Suffix Fast Path (100% greedy bit-exact!).
+    const int wide_cap = eng.wide_window_max();
+    int32_t suf_len = 0, suf_ctx = 0;
+    int32_t h_suf[64] = {};
+    bool h_suf_valid = false;
+    bool tree_ready = false;
     int32_t h_ids[16] = {};
     int32_t h_par[16] = {};
-    int32_t h_cur_n = N_max;
-    cudaMemcpyAsync(h_ids, tree_.d_tokens, static_cast<size_t>(N_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(h_par, tree_.d_parent, static_cast<size_t>(N_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    if (tree_.d_next_n) cudaMemcpyAsync(&h_cur_n, tree_.d_next_n, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
-    if (cudaStreamSynchronize(st) != cudaSuccess) { err = "q4_dflash2_runner: init tree D2H failed"; return false; }
-    int cur_N = std::max(2, std::min(N_max, static_cast<int>(h_cur_n)));
+    int cur_N = N_max;
+
+    if (wide_cap >= 32) {
+        cudaMemcpyAsync(&suf_len, suffix_.d_out_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        cudaMemcpyAsync(&suf_ctx, suffix_.d_out_ctx_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        if (cudaStreamSynchronize(st) != cudaSuccess) { err = "q4_dflash2_runner: init suffix D2H failed"; return false; }
+    }
 
     int prev_anchor = first_tok;
-    while (static_cast<int>(out.size()) < max_new && eng.pos() + cur_N <= eng.opt.max_ctx) {
+    while (static_cast<int>(out.size()) < max_new) {
+        const int rem = max_new - static_cast<int>(out.size());
+        const bool use_wide = (wide_cap >= 32) && (suf_ctx >= 4) && (suf_len >= 20) &&
+                              (rem >= 16) && (eng.pos() + 32 <= eng.opt.max_ctx);
+        if (use_wide) {
+            const int wide_N = (wide_cap >= 64 && suf_len >= 40 && rem >= 32 && eng.pos() + 64 <= eng.opt.max_ctx) ? 64 : 32;
+            if (!h_suf_valid) {
+                if (cudaMemcpyAsync(h_suf, suffix_.d_out_toks, static_cast<size_t>(wide_N - 1) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                    cudaStreamSynchronize(st) != cudaSuccess) {
+                    err = "q4_dflash2_runner: wide suffix toks D2H failed";
+                    return false;
+                }
+            }
+            int32_t wide_ids[64];
+            wide_ids[0] = prev_anchor;
+            for (int i = 1; i < wide_N; ++i) {
+                wide_ids[i] = (i - 1 < suf_len) ? h_suf[i - 1] : prev_anchor;
+            }
+            const int pos0 = eng.pos();
+            if (!eng.spec_launch(wide_ids, wide_N, err, false)) return false;
+            int32_t h_keep = 1;
+            int32_t h_am[64] = {};
+            if (cudaMemcpyAsync(&h_keep, eng.spec_dev().keep, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaMemcpyAsync(h_am, eng.spec_dev().am, static_cast<size_t>(wide_N) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "q4_dflash2_runner: wide round D2H failed";
+                return false;
+            }
+            const int keep = std::max(1, std::min(wide_N, static_cast<int>(h_keep)));
+            eng.spec_finish(keep);
+
+            ++stats.rounds;
+            if (keep > stats.max_accept) stats.max_accept = keep;
+            bool stopped = false;
+            for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
+                out.push_back(h_am[i]);
+                if (is_stop(h_am[i])) { stopped = true; break; }
+            }
+            prev_anchor = h_am[keep - 1];
+            if (stopped || static_cast<int>(out.size()) >= max_new) break;
+
+            // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 is lossless when novel text begins!
+            if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
+            suffix_.ingest_host_dyn(h_am, keep, st);
+            suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
+            if (cudaMemcpyAsync(&suf_len, suffix_.d_out_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaMemcpyAsync(&suf_ctx, suffix_.d_out_ctx_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaMemcpyAsync(h_suf, suffix_.d_out_toks, static_cast<size_t>(gpu::BwGpuSuffixIndex::kMaxDraft) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+                cudaStreamSynchronize(st) != cudaSuccess) {
+                err = "q4_dflash2_runner: wide re-propose D2H failed";
+                return false;
+            }
+            h_suf_valid = true;
+            tree_ready = false;
+            continue;
+        }
+
+        if (!tree_ready) {
+            if (!df2.draft_initial(prev_anchor, eng.pos(), st, err)) return false;
+            gpu::bw_tree16_build_df2_dev(
+                tree_, N_max, df2.d_anchor1_tok(),
+                df2.d_b1_tok(), df2.d_b1_prob(), df2.d_b1_alt(), df2.d_b1_alt_prob(), df2.d_b1_alt2_0(),
+                df2.chain_enabled() ? df2.d_b2_tok() : nullptr,
+                df2.chain_enabled() ? df2.d_chain_active() : nullptr,
+                suffix_.d_out_toks, suffix_.d_out_len, st, adaptive, draft_conf, suffix_.d_out_ctx_len);
+            int32_t h_cur_n = N_max;
+            cudaMemcpyAsync(h_ids, tree_.d_tokens, static_cast<size_t>(N_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            cudaMemcpyAsync(h_par, tree_.d_parent, static_cast<size_t>(N_max) * sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            if (tree_.d_next_n) cudaMemcpyAsync(&h_cur_n, tree_.d_next_n, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+            if (cudaStreamSynchronize(st) != cudaSuccess) { err = "q4_dflash2_runner: init tree D2H failed"; return false; }
+            cur_N = std::max(2, std::min(N_max, static_cast<int>(h_cur_n)));
+            tree_ready = true;
+        }
+        if (eng.pos() + cur_N > eng.opt.max_ctx) break;
+
         auto post_commit = make_post_commit(cur_N);
         if (!eng.spec_launch_tree(tree_, cur_N, h_ids, h_par, post_commit, err, 0)) return false;
-        if (cudaMemcpyAsync(h_rb_, d_rb_, 51 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+        if (cudaMemcpyAsync(h_rb_, d_rb_, 53 * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
             cudaStreamSynchronize(st) != cudaSuccess) {
             err = "q4_dflash2_runner: round D2H failed";
             return false;
@@ -1274,6 +1359,9 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
         if (stopped) break;
         prev_anchor = next_anc;
         cur_N = std::max(2, std::min(N_max, static_cast<int>(h_rb_[50])));
+        suf_len = h_rb_[51];
+        suf_ctx = h_rb_[52];
+        h_suf_valid = false;
         std::memcpy(h_ids, h_rb_ + 18, static_cast<size_t>(cur_N) * sizeof(int32_t));
         std::memcpy(h_par, h_rb_ + 34, static_cast<size_t>(cur_N) * sizeof(int32_t));
     }

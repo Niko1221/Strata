@@ -71,19 +71,20 @@ public:
         const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
-        size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_));
+        max_ver_n_ = (bw::wide_win_on(opt.device) && maxn_ >= kGdnVerifyWideMax) ? kGdnVerifyWideMax : kGdnVerifyMax;
+        size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
         ke_ = opt.kv_elastic;
         device_ = opt.device;
         elastic_ix_ = (ke_ != nullptr) && bw::elastic_on(opt.device);
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
-        size_t per_attn = al(ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_));
+        size_t per_attn = al(ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
         // slots 1.. need no verify buffers (MTP runs in slot 0 only)
-        const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_));
+        const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_, max_ver_n_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_, max_ver_n_));
         KW_ = S_ > 1 ? std::min(8, S_) : 0;   // worker streams of the batched recurrences, each with its own N = 1 scratch
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
         total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
@@ -145,7 +146,7 @@ public:
                 const GdnLayer& L = m.layers[il].gdn;
                 gdn_ssm_a_from_alog(L.A_log, ssm_a, gs_.hv, 0);
                 g.w = GdnWeights{L.conv, ssm_a, L.dt_bias, L.norm};
-                if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
+                if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_, max_ver_n_)), g.vb, max_ver_n_)) { err = "gdn verify"; return false; }
             } else {
                 A& a = attn_[il];
                 if (ke_) {
@@ -164,7 +165,7 @@ public:
                 attn_gamma_1pw(L.ix_q_ln, gam + 2 * as_.hd, as_.ixd, 0);
                 attn_gamma_1pw(L.ix_k_ln, gam + 2 * as_.hd + as_.ixd, as_.ixd, 0);
                 a.w = AttnWeights{gam, gam + as_.hd, gam + 2 * as_.hd, gam + 2 * as_.hd + as_.ixd};
-                if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
+                if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
             }
         }
         for (int p = 1; p < T_; ++p)
@@ -175,7 +176,7 @@ public:
                     g.st.S = (float*) take(gdn_state_bytes(gs_));
                     g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                     g.w = gdn_[il].w;
-                    if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_)), g.vb)) { err = "gdn verify"; return false; }
+                    if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_, max_ver_n_)), g.vb, max_ver_n_)) { err = "gdn verify"; return false; }
                 } else {
                     A& a = attn_[sl];
                     if (ke_) {
@@ -188,7 +189,7 @@ public:
                         ++n_attn_seen;
                     } else if (!attn_state_assign(as_, max_ctx_, take(attn_state_bytes(as_, max_ctx_)), a.st)) { err = "attn state"; return false; }
                     a.w = attn_[il].w;
-                    if (!attn_verify_assign(as_, take(attn_verify_bytes(as_)), a.vb)) { err = "attn verify"; return false; }
+                    if (!attn_verify_assign(as_, take(attn_verify_bytes(as_, max_ver_n_)), a.vb, max_ver_n_)) { err = "attn verify"; return false; }
                 }
             }
         for (int k = 1; k < S_; ++k) {   // the batch slots 1..S-1: the same layers again, no verify buffers (T_ == 1 here: no Loop)
@@ -271,15 +272,17 @@ public:
                 for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
                 const int32_t one = 1;
                 cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
-                cudaMemset(pj_qkv_, 0, (size_t) kGdnVerifyMax * c.conv_dim() * 4);
-                cudaMemset(pj_z_, 0, (size_t) kGdnVerifyMax * c.val_dim() * 4);
-                cudaMemset(pj_a_, 0, (size_t) kGdnVerifyMax * gs_.hv * 4);
-                cudaMemset(pj_b_, 0, (size_t) kGdnVerifyMax * gs_.hv * 4);
-                cudaMemset(pj_q_, 0, (size_t) kAttnVerifyMax * 2 * c.q_dim() * 4);
-                cudaMemset(pj_k_, 0, (size_t) kAttnVerifyMax * c.kv_dim() * 4);
-                cudaMemset(pj_v_, 0, (size_t) kAttnVerifyMax * c.kv_dim() * 4);
-                cudaMemset(pj_ix_, 0, (size_t) kAttnVerifyMax * as_.ix_width() * 4);
-                const int warm_ns[] = {2, 3, 4, 8, 12, 16};
+                cudaMemset(pj_qkv_, 0, (size_t) max_ver_n_ * c.conv_dim() * 4);
+                cudaMemset(pj_z_, 0, (size_t) max_ver_n_ * c.val_dim() * 4);
+                cudaMemset(pj_a_, 0, (size_t) max_ver_n_ * gs_.hv * 4);
+                cudaMemset(pj_b_, 0, (size_t) max_ver_n_ * gs_.hv * 4);
+                cudaMemset(pj_q_, 0, (size_t) max_ver_n_ * 2 * c.q_dim() * 4);
+                cudaMemset(pj_k_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
+                cudaMemset(pj_v_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
+                cudaMemset(pj_ix_, 0, (size_t) max_ver_n_ * as_.ix_width() * 4);
+                std::vector<int> warm_ns = {2, 3, 4, 8, 12, 16};
+                if (max_ver_n_ >= 32) warm_ns.push_back(32);
+                if (max_ver_n_ >= 64) warm_ns.push_back(64);
                 for (int n : warm_ns) {
                     if (!win_ok_) break;
                     std::string e2;
@@ -613,10 +616,10 @@ public:
     void set_pass(int p) override { pass_ = p; }
 
     // ---- graph-capturable speculative windows (see q4_mixers.hpp)
-    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= kGdnVerifyMax; }
+    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= max_ver_n_; }
 
     bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
-        if (!m_ || n < 1 || n > kGdnVerifyMax || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
+        if (!m_ || n < 1 || n > max_ver_n_ || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }
         if (bw::l2_on(device_) && gdn_l2_base_ && gdn_l2_bytes_ > 0 && l2_pin_stream_ != s) {
             bw::configure_blackwell_l2_window(s, gdn_l2_base_, gdn_l2_bytes_, device_);
             l2_pin_stream_ = s;
@@ -923,6 +926,7 @@ private:
         for (int k = 0; k < std::min(KW_, B); ++k) { cudaEventRecord(wev_[k], wst_[k]); cudaStreamWaitEvent(s, wev_[k], 0); }
     }
     int maxn_ = 0, max_ctx_ = 0, D_ = 0;
+    int max_ver_n_ = kGdnVerifyMax;
     int device_ = 0;
     bool elastic_ix_ = false;
     void* gdn_l2_base_ = nullptr;

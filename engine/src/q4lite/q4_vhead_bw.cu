@@ -1190,27 +1190,32 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
 #if defined(STRATA_USE_HIP)
     (void)bp; (void)sc; (void)x; (void)N; (void)d_argmax; (void)s;
 #else
-    if (!bp.valid() || !sc.arena || N < 1 || N > sc.max_n) return;
-    if (N == 1) {
-        k_bp_prep<<<1, 256, 0, s>>>(x, 1, bp.V, sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
-        launch_bp_stage1<1>(bp, sc, x, 1, s);
-    } else {
-        k_bp_prep_tc<<<N, 256, 0, s>>>(x, N, bp.V, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
-                                       sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
-        const unsigned grid_tc = static_cast<unsigned>((bp.V + 63) / 64);
-        if (N <= 8) {
-            k_bp_stage1_tc<8><<<grid_tc, 128, 0, s>>>(bp.hi_nibbles, bp.ep_view, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
-                                                      sc.p_pos, sc.p_neg, bp.V, N, sc.ub, sc.seed_pack, sc.max_lb);
+    if (!bp.valid() || !sc.arena || N < 1 || sc.max_n < 1) return;
+    const unsigned grid_tc = static_cast<unsigned>((bp.V + 63) / 64);
+    for (int off = 0; off < N; off += sc.max_n) {
+        const int nb = std::min(sc.max_n, N - off);
+        const float* x_sub = x + static_cast<size_t>(off) * kK;
+        int* am_sub = d_argmax + off;
+        if (nb == 1) {
+            k_bp_prep<<<1, 256, 0, s>>>(x_sub, 1, bp.V, sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
+            launch_bp_stage1<1>(bp, sc, x_sub, 1, s);
         } else {
-            k_bp_stage1_tc<16><<<grid_tc, 128, 0, s>>>(bp.hi_nibbles, bp.ep_view, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
-                                                       sc.p_pos, sc.p_neg, bp.V, N, sc.ub, sc.seed_pack, sc.max_lb);
+            k_bp_prep_tc<<<nb, 256, 0, s>>>(x_sub, nb, bp.V, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
+                                            sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
+            if (nb <= 8) {
+                k_bp_stage1_tc<8><<<grid_tc, 128, 0, s>>>(bp.hi_nibbles, bp.ep_view, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
+                                                          sc.p_pos, sc.p_neg, bp.V, nb, sc.ub, sc.seed_pack, sc.max_lb);
+            } else {
+                k_bp_stage1_tc<16><<<grid_tc, 128, 0, s>>>(bp.hi_nibbles, bp.ep_view, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
+                                                           sc.p_pos, sc.p_neg, bp.V, nb, sc.ub, sc.seed_pack, sc.max_lb);
+            }
         }
+        k_bp_seed_exact<<<nb, 64, 0, s>>>(bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.seed_pack, sc.max_lb, nb, bp.V, sc.thresh);
+        k_bp_filter<<<dim3(static_cast<unsigned>((bp.V + 255) / 256), nb), 256, 0, s>>>(sc.ub, sc.thresh, bp.V, sc.surv_idx, sc.surv_cnt);
+        k_bp_stage2_exact<<<dim3(kStage2Blocks, nb), 128, 0, s>>>(
+            bp.wire_s8k, bp.qp_view, bp.ep_view, x_sub, sc.surv_idx, sc.surv_cnt, sc.seed_pack,
+            bp.V, sc.part_v, sc.part_i, sc.part_ctr, am_sub);
     }
-    k_bp_seed_exact<<<N, 64, 0, s>>>(bp.wire_s8k, bp.qp_view, bp.ep_view, x, sc.seed_pack, sc.max_lb, N, bp.V, sc.thresh);
-    k_bp_filter<<<dim3(static_cast<unsigned>((bp.V + 255) / 256), N), 256, 0, s>>>(sc.ub, sc.thresh, bp.V, sc.surv_idx, sc.surv_cnt);
-    k_bp_stage2_exact<<<dim3(kStage2Blocks, N), 128, 0, s>>>(
-        bp.wire_s8k, bp.qp_view, bp.ep_view, x, sc.surv_idx, sc.surv_cnt, sc.seed_pack,
-        bp.V, sc.part_v, sc.part_i, sc.part_ctr, d_argmax);
 #endif
 }
 
