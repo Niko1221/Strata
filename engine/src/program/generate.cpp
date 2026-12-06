@@ -831,6 +831,13 @@ struct Options {
     /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
     std::string ple_io = "direct";
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
+    std::string ple_aple;              ///< --ple-aple PATH: Adaptive PLE hot RAM cache (.aple; auto-loaded if present, built from --ple-mask if absent)
+    std::string ple_mask;              ///< --ple-mask PATH[,PATH...]: language bitmasks (bitwise OR) for Adaptive PLE
+    std::string ple_bundles;           ///< --ple-bundles PATH[,PATH...]: optional .plebundle files for mix2/mix3 cache-line bursts
+    bool ple_miss_zero = false;        ///< --ple-miss-zero: RAM-only Adaptive PLE (misses return 0.0 instead of SSD read)
+    bool ple_cold_q2 = false;          ///< --ple-cold-q2: mixed-precision RAM-only Adaptive PLE (Hot + Q2_NL Cold in RAM, 0 SSD)
+    std::string cjk_ban_file;          ///< --cjk-ban-file PATH: binary uint32_t[] list of CJK token IDs to ban when prompt has no CJK
+    std::string ban_cjk = "auto";      ///< --ban-cjk auto|on|off (default auto when --cjk-ban-file is given)
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -1253,6 +1260,13 @@ void usage() {
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
                  "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
+        "  --ple-aple PATH      Adaptive PLE (.aple) hot RAM tier (loaded if present; built from --ple-mask if absent)\n"
+        "  --ple-mask PATH,...  one or more .plemask bitmasks (bitwise OR, e.g. en.plemask,ru.plemask) for Adaptive PLE\n"
+        "  --ple-bundles P,...  optional .plebundle files for mix2/mix3 8-head cache-line bursts\n"
+        "  --ple-miss-zero      RAM-only Adaptive PLE: misses return 0.0 instead of reading from SSD\n"
+        "  --ple-cold-q2        Mixed-precision RAM-only Adaptive PLE: Hot rows + 2.5-bit Q2_NL Cold rows in RAM (0 SSD)\n"
+        "  --cjk-ban-file PATH  uint32_t[] token IDs to suppress (e.g. CJK) via GPU logit bias\n"
+        "  --ban-cjk auto|on|off  when to apply --cjk-ban-file (default: auto = ban unless prompt contains CJK)\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
                  "                       mlock elsewhere), so no SSD read sits on the prompt or token path\n"
@@ -4069,6 +4083,13 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
+        else if (a == "--ple-aple") o.ple_aple = next("--ple-aple");
+        else if (a == "--ple-mask") o.ple_mask = next("--ple-mask");
+        else if (a == "--ple-bundles") o.ple_bundles = next("--ple-bundles");
+        else if (a == "--ple-miss-zero") o.ple_miss_zero = true;
+        else if (a == "--ple-cold-q2") o.ple_cold_q2 = true;
+        else if (a == "--cjk-ban-file") o.cjk_ban_file = next("--cjk-ban-file");
+        else if (a == "--ban-cjk") o.ban_cjk = next("--ban-cjk");
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
@@ -6545,6 +6566,45 @@ int main(int argc, char** argv) {
         pio.max_inflight = (uint32_t) o.ple_inflight;
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
+        // Adaptive PLE (.aple + --ple-mask): use explicit paths, or auto-detect sibling <ple_gguf_stem>.aple when --ple-io was not forced to ram/mmap.
+        if (!o.ple_mask.empty()) {
+            size_t start = 0;
+            while (start < o.ple_mask.size()) {
+                const size_t comma = o.ple_mask.find(',', start);
+                const std::string item = o.ple_mask.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                if (!item.empty()) pio.mask_paths.push_back(item);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
+        if (!o.ple_bundles.empty()) {
+            size_t start = 0;
+            while (start < o.ple_bundles.size()) {
+                const size_t comma = o.ple_bundles.find(',', start);
+                const std::string item = o.ple_bundles.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+                if (!item.empty()) pio.bundle_paths.push_back(item);
+                if (comma == std::string::npos) break;
+                start = comma + 1;
+            }
+        }
+        if (!o.ple_aple.empty()) {
+            pio.aple_path = o.ple_aple;
+        } else if (!pio.mask_paths.empty()) {
+            pio.aple_path = std::filesystem::path(o.ple_gguf).replace_extension(".aple").string();
+        } else if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+            std::filesystem::path auto_aple = std::filesystem::path(o.ple_gguf).replace_extension(".aple");
+            std::error_code ec;
+            if (std::filesystem::is_regular_file(auto_aple, ec)) {
+                pio.aple_path = auto_aple.string();
+                std::fprintf(stderr, "strata generate: Adaptive PLE auto-detected %s\n", pio.aple_path.c_str());
+            }
+        }
+        if (!pio.aple_path.empty() || !pio.mask_paths.empty()) {
+            pio.mode = strata::kernels::PleIo::Direct;
+            pio.lock = false;
+            pio.miss_zero = o.ple_miss_zero;
+            pio.cold_q2 = o.ple_cold_q2;
+        }
         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
         // reads 50-150 ms after ~250 ms without a command.  STRATA_SSD_KEEPALIVE = ms without a read before one
         // page is read anyway (default 100, 0 = off), STRATA_SSD_KEEPALIVE_WINDOW = seconds after the last row
@@ -6572,7 +6632,7 @@ int main(int argc, char** argv) {
         // (2026-10-26): table + 8 GiB alone admitted it, the table's lock took the lockable memory and the expert load
         // died with error 1453 (ERROR_WORKING_SET_QUOTA).
         bool ple_auto_ram = false;
-        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !o.ple_io_explicit && !ple_table.has_hot_tier()) {
             const strata::kernels::PleIoOptions direct_pio = pio;
             const char* auto_ram = std::getenv("STRATA_PLE_AUTO_RAM");
             bool allowed = strata::core::ple_auto_ram_allowed(auto_ram, strata::qwen_defaults_026());
@@ -6635,7 +6695,7 @@ int main(int argc, char** argv) {
         }
         // Recommend, never force: when the default direct reads measure slow, switch to the mapped reads (40-100x
         // faster on the reporters' drives); an explicit --ple-io direct is kept and only warned about.
-        if (pio.mode == strata::kernels::PleIo::Direct && std::getenv("STRATA_PLE_PROBE") == nullptr) {
+        if (pio.mode == strata::kernels::PleIo::Direct && !ple_table.ram_only_aple() && std::getenv("STRATA_PLE_PROBE") == nullptr) {
             constexpr double kSlowRowsPerS = 15000.0;   // ~60 MB/s of 4 KiB pages; a healthy NVMe is >100k
             const double rps = ple_direct_rows_per_s(ple_table);
             if (rps >= kSlowRowsPerS)
@@ -8769,6 +8829,29 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    std::vector<uint32_t> cjk_ban_ids;
+    std::vector<uint8_t> cjk_ban_mask;
+    if (!o.cjk_ban_file.empty() && o.ban_cjk != "off") {
+        std::ifstream bf(o.cjk_ban_file, std::ios::binary | std::ios::ate);
+        if (!bf) {
+            std::fprintf(stderr, "strata generate: warning: cannot open --cjk-ban-file %s\n", o.cjk_ban_file.c_str());
+        } else {
+            const size_t bytes = (size_t) bf.tellg();
+            bf.seekg(0, std::ios::beg);
+            std::vector<uint32_t> raw(bytes / sizeof(uint32_t));
+            if (!raw.empty()) bf.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) (raw.size() * sizeof(uint32_t)));
+            cjk_ban_mask.assign((size_t) n_vocab, 0);
+            cjk_ban_ids.reserve(raw.size());
+            for (uint32_t id : raw) {
+                if ((int64_t) id < n_vocab && !cjk_ban_mask[(size_t) id]) {
+                    cjk_ban_mask[(size_t) id] = 1;
+                    cjk_ban_ids.push_back(id);
+                }
+            }
+            std::fprintf(stderr, "strata generate: CJK token filter loaded (%zu tokens, mode=%s) from %s\n",
+                         cjk_ban_ids.size(), o.ban_cjk.c_str(), o.cjk_ban_file.c_str());
+        }
+    }
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -19591,6 +19674,21 @@ int main(int argc, char** argv) {
                 continue;
             }
             const int64_t n = (int64_t) ids.size();
+            if (!cjk_ban_ids.empty() && o.ban_cjk != "off") {
+                bool prompt_has_cjk = false;
+                if (o.ban_cjk == "auto") {
+                    for (int64_t tid : ids) {
+                        if (tid >= 0 && tid < (int64_t) cjk_ban_mask.size() && cjk_ban_mask[(size_t) tid]) {
+                            prompt_has_cjk = true;
+                            break;
+                        }
+                    }
+                }
+                if (!prompt_has_cjk) {
+                    if (req_bias.empty()) req_bias.assign((size_t) n_vocab, 0.0f);
+                    for (uint32_t cid : cjk_ban_ids) req_bias[(size_t) cid] = -std::numeric_limits<float>::infinity();
+                }
+            }
             // --draft auto: this request's drafter.  Without the DFlash2 drafter loaded every request uses the MTP, as before.
             uint64_t bandit_key = 0;
             if (use_df2 && o.draft_auto) {
@@ -25271,6 +25369,25 @@ int main(int argc, char** argv) {
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
+        if (!cjk_ban_ids.empty() && o.ban_cjk != "off") {
+            bool prompt_has_cjk = false;
+            if (o.ban_cjk == "auto") {
+                for (int64_t tid : o.tokens) {
+                    if (tid >= 0 && tid < (int64_t) cjk_ban_mask.size() && cjk_ban_mask[(size_t) tid]) {
+                        prompt_has_cjk = true;
+                        break;
+                    }
+                }
+            }
+            if (!prompt_has_cjk) {
+                std::vector<float> cli_bias((size_t) n_vocab, 0.0f);
+                for (uint32_t cid : cjk_ban_ids) cli_bias[(size_t) cid] = -std::numeric_limits<float>::infinity();
+                if (!ver.set_logit_bias(cli_bias, err)) {
+                    std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                    return 1;
+                }
+            }
+        }
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
@@ -25605,6 +25722,10 @@ int main(int argc, char** argv) {
         }
         std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
         std::vector<uint8_t> fdiff((size_t) o.spec, 0);
+        const bool follow_ppl_on = !follow.empty() && std::getenv("STRATA_FOLLOW_PPL") != nullptr && std::atoi(std::getenv("STRATA_FOLLOW_PPL")) != 0;
+        double follow_nll_sum = 0.0;
+        int64_t follow_nll_cnt = 0;
+        std::vector<float> follow_logits;
         std::FILE* hashes = o.window_hashes.empty() ? nullptr : std::fopen(o.window_hashes.c_str(), "w");
         if (!o.window_hashes.empty() && hashes == nullptr) {
             std::fprintf(stderr, "strata generate: cannot write %s\n", o.window_hashes.c_str());
@@ -25918,6 +26039,23 @@ int main(int argc, char** argv) {
             }
             int a = 0;
             while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
+            if (follow_ppl_on) {
+                const size_t k0 = produced.size();
+                const int V = (int) ver.vocab();
+                follow_logits.resize((size_t) V);
+                for (int i = 0; i <= a && k0 + (size_t) i < follow.size() && (int64_t) (k0 + (size_t) i) < max_new; ++i) {
+                    const int tgt = (int) follow[k0 + (size_t) i];
+                    if (tgt >= 0 && tgt < V && ver.copy_logits(i, follow_logits.data())) {
+                        float mx = -1e30f;
+                        for (int v = 0; v < V; ++v) if (follow_logits[(size_t) v] > mx) mx = follow_logits[(size_t) v];
+                        double sum_exp = 0.0;
+                        for (int v = 0; v < V; ++v) sum_exp += std::exp((double) (follow_logits[(size_t) v] - mx));
+                        const double nll = (double) (mx - follow_logits[(size_t) tgt]) + std::log(sum_exp);
+                        follow_nll_sum += nll;
+                        ++follow_nll_cnt;
+                    }
+                }
+            }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
                 first_window = false;
@@ -26013,6 +26151,15 @@ int main(int argc, char** argv) {
         if (!follow.empty())
             std::printf("%-24s %lld of %lld emitted tokens differ from the argmax\n", "follow",
                         (long long) follow_differ, (long long) follow_emitted);
+        if (follow_nll_cnt > 0) {
+            const double mean_nll = follow_nll_sum / (double) follow_nll_cnt;
+            std::printf("%-24s mean_nll=%.5f  ppl=%.4f  (%lld tokens)\n", "follow ppl",
+                        mean_nll, std::exp(mean_nll), (long long) follow_nll_cnt);
+        }
+        if (ple_table.has_hot_tier()) {
+            if (const std::string io = ple_table.io_report(); !io.empty())
+                std::printf("%-24s %s\n", "ple hot", io.c_str());
+        }
         if (o.spec_min_p > 0.0 || o.draft_conf > 0.0 || spec_cost) {   // (any rule that sets the width)
             std::printf("%-24s", "window sizes");
             for (size_t i = 1; i < window_hist.size(); ++i) std::printf(" T%zu:%lld", i, (long long) window_hist[i]);

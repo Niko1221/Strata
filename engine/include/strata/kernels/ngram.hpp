@@ -179,6 +179,14 @@ struct PleIoOptions {
     /// (see PleReader::set_keepalive).
     double keepalive_ms = 0;
     double keepalive_window_s = 60;
+    /// Adaptive PLE (.aple + language masks): when aple_path exists and matches the GGUF table, loads the hot
+    /// rows into RAM in O(1) via bitmap+rank; otherwise builds the hot tier from mask_paths (bitwise OR) by
+    /// streaming the GGUF once and writes aple_path for instant subsequent startups. Misses fall back to Direct SSD.
+    std::string aple_path;
+    std::vector<std::string> mask_paths;
+    std::vector<std::string> bundle_paths;  ///< optional .plebundle files for mix2/mix3 8-head cache-line bursts
+    bool miss_zero = false;          ///< RAM-only Adaptive PLE: misses return +0.0f instead of reading from SSD
+    bool cold_q2 = false;            ///< Mixed-precision RAM-only Adaptive PLE: cold rows quantized to Q2_NL (2.5 bpw) in RAM
 };
 
 /// The PLE table.  Held by pointer-to-impl so this header does not drag `<windows.h>` into every
@@ -222,6 +230,11 @@ public:
     bool is_open() const;
     /// True when `PleIoOptions::lock` was asked for and the OS lock succeeded (false: pages only pre-touched).
     bool locked() const;
+    /// True when an Adaptive PLE (.aple / --ple-mask) hot RAM tier is active alongside Direct SSD fallback.
+    bool has_hot_tier() const;
+    bool miss_zero() const;
+    bool ram_only_aple() const;
+    uint64_t hot_bytes() const;
     /// Gives a resident lock back (Mmap mode): the pages stay mapped and cached, but the OS may reclaim them again, so the RAM counts as
     /// available.  False when the table was not locked.  Used by the residency policy when the table's lock would leave the
     /// conversation cache no room (#4518).

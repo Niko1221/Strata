@@ -22,6 +22,9 @@
 #endif
 #include <algorithm>
 #include <atomic>
+#include <bit>
+#include <chrono>
+#include <filesystem>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -277,6 +280,157 @@ std::string ple_format_list() {
 
 static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
 
+namespace {
+
+constexpr char kPleMaskMagic[8]   = {'P', 'L', 'M', 'A', 'S', 'K', '0', '1'};
+constexpr char kPleBundleMagic[8] = {'P', 'L', 'B', 'N', 'D', 'L', '0', '1'};
+constexpr char kApleMagic[8]      = {'S', 'T', 'R', 'A', 'T', 'A', 'P', '1'};
+constexpr uint32_t kApleVersionV1 = 1u;
+constexpr uint32_t kApleVersionV2 = 2u;
+
+// Mixed-precision Cold Tier: Lloyd-Max optimal 2-bit symmetric Gaussian quantizer (10 B per 32 values = 2.50 bpw).
+constexpr uint32_t kQ2NlBlockBytes = 10u;
+constexpr uint32_t kQ2NlRowBytes = (PLE_HEAD_DIM / 32) * kQ2NlBlockBytes;  // 40 B for 128-dim
+constexpr float kQ2NlLevels[4] = {-1.0f, -0.30f, 0.30f, 1.0f};
+
+inline void q2nl_quant_row(const float* in, uint8_t* out) {
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const float* x = in + b * 32;
+        uint8_t* blk = out + (size_t) b * kQ2NlBlockBytes;
+        float sum_sq = 0.0f;
+        for (int j = 0; j < 32; ++j) sum_sq += x[j] * x[j];
+        const float rms = std::sqrt(sum_sq * (1.0f / 32.0f));
+        if (!(rms > 1e-12f)) {
+            std::memset(blk, 0, kQ2NlBlockBytes);
+            continue;
+        }
+        const float s0 = 1.51f * rms;
+        const float thr = 0.65f * s0;
+        uint8_t codes[32];
+        float num = 0.0f, den = 0.0f;
+        for (int j = 0; j < 32; ++j) {
+            const float v = x[j];
+            const uint8_t c = (v < -thr) ? 0u : (v < 0.0f) ? 1u : (v < thr) ? 2u : 3u;
+            codes[j] = c;
+            const float q = kQ2NlLevels[c];
+            num += v * q;
+            den += q * q;
+        }
+        const float d = den > 0.0f ? (num / den) : s0;
+        const uint16_t dbits = f16_from_f32(d);
+        std::memcpy(blk, &dbits, 2);
+        uint8_t* qs = blk + 2;
+        for (int j = 0; j < 8; ++j) {
+            qs[j] = (uint8_t) (codes[j * 4] | (codes[j * 4 + 1] << 2) |
+                               (codes[j * 4 + 2] << 4) | (codes[j * 4 + 3] << 6));
+        }
+    }
+}
+
+inline void q2nl_dequant_row(const uint8_t* row, float* out) {
+    for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * kQ2NlBlockBytes;
+        uint16_t dbits;
+        std::memcpy(&dbits, blk, 2);
+        const float d = f32_from_f16(dbits);
+        const float lut[4] = {-d, -0.30f * d, 0.30f * d, d};
+        const uint8_t* qs = blk + 2;
+        float* dst = out + b * 32;
+        for (int j = 0; j < 8; ++j) {
+            const uint8_t byte = qs[j];
+            dst[j * 4 + 0] = lut[byte & 3u];
+            dst[j * 4 + 1] = lut[(byte >> 2) & 3u];
+            dst[j * 4 + 2] = lut[(byte >> 4) & 3u];
+            dst[j * 4 + 3] = lut[(byte >> 6) & 3u];
+        }
+    }
+}
+
+struct PleMaskHeader {
+    char magic[8];
+    uint64_t n_rows;
+    uint64_t n_set;
+    uint64_t reserved;
+};
+static_assert(sizeof(PleMaskHeader) == 32, "PleMaskHeader must be 32 bytes");
+
+struct PleBundleHeader {
+    char magic[8];
+    uint64_t n2;
+    uint64_t n3;
+    uint64_t reserved;
+};
+static_assert(sizeof(PleBundleHeader) == 32, "PleBundleHeader must be 32 bytes");
+
+struct ApleHeader {
+    char magic[8];
+    uint32_t version;
+    uint32_t row_bytes;
+    uint64_t n_rows;
+    uint64_t n_hot;
+    uint64_t src_file_size;
+    uint64_t mask_hash;
+    uint32_t cold_row_bytes;   // 0 for v1; kQ2NlRowBytes (40) for v2
+    uint8_t pad[12];
+};
+static_assert(sizeof(ApleHeader) == 64, "ApleHeader must be 64 bytes");
+
+uint64_t fnv1a_64(const void* data, size_t n) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < n; ++i) {
+        h ^= (uint64_t) p[i];
+        h *= 1099511628211ull;
+    }
+    return h == 0 ? 1ull : h;
+}
+
+bool read_exact_chunked(std::ifstream& f, void* dst, uint64_t bytes) {
+    uint8_t* out = static_cast<uint8_t*>(dst);
+    uint64_t rem = bytes;
+    constexpr uint64_t kChunk = 64ull << 20;
+    while (rem > 0) {
+        const uint64_t take = std::min(rem, kChunk);
+        f.read(reinterpret_cast<char*>(out), static_cast<std::streamsize>(take));
+        if ((uint64_t) f.gcount() != take) return false;
+        out += take;
+        rem -= take;
+    }
+    return true;
+}
+
+bool write_exact_chunked(std::ofstream& f, const void* src, uint64_t bytes) {
+    const uint8_t* in = static_cast<const uint8_t*>(src);
+    uint64_t rem = bytes;
+    constexpr uint64_t kChunk = 64ull << 20;
+    while (rem > 0) {
+        const uint64_t take = std::min(rem, kChunk);
+        f.write(reinterpret_cast<const char*>(in), static_cast<std::streamsize>(take));
+        if (!f) return false;
+        in += take;
+        rem -= take;
+    }
+    return true;
+}
+
+bool replace_file_atomic(const std::string& tmp_path, const std::string& dst_path, std::string& err) {
+#if defined(_WIN32)
+    if (!MoveFileExA(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        err = "MoveFileExA failed with error " + std::to_string(GetLastError());
+        return false;
+    }
+    return true;
+#else
+    if (std::rename(tmp_path.c_str(), dst_path.c_str()) != 0) {
+        err = std::string("rename failed: ") + std::strerror(errno);
+        return false;
+    }
+    return true;
+#endif
+}
+
+}  // namespace
+
 struct PleTable::Impl {
     GgufFile* file = nullptr;
     const uint8_t* data = nullptr;
@@ -291,6 +445,65 @@ struct PleTable::Impl {
     bool pending = false;
     bool locked = false;
     bool faulted = false;   // true when --ple-io ram already touched/locked every page in RAM (skip per-row madvise!)
+    // Adaptive PLE hot RAM tier (.aple + --ple-mask): O(1) bitmap+rank lookup into dense `hot_data`;
+    // misses either fall back to Direct SSD, decode from in-RAM Q2_NL `cold_data` (v2), or return 0.0.
+    bool hot_active = false;
+    bool hot_miss_zero = false;
+    bool cold_active = false;
+    uint32_t cold_rb = 0;
+    uint64_t hot_n_rows = 0;
+    uint64_t cold_n_rows = 0;
+    std::vector<uint64_t> hot_bm;
+    std::vector<uint32_t> hot_rank;
+    std::vector<uint8_t> hot_data;
+    std::vector<uint8_t> cold_data;
+    // Cache-line Bundle Table (mix2 / mix3): packs all 8 heads of top n-grams contiguously (1 DRAM burst instead of 8 random misses)
+    struct BundleTable {
+        static constexpr uint64_t kEmpty = 0xFFFFFFFFFFFFFFFFull;
+        uint32_t mask = 0;
+        uint32_t row_bytes = 0;
+        uint32_t count = 0;
+        std::vector<uint64_t> keys;
+        std::vector<uint32_t> vals;
+        std::vector<uint8_t> data;
+        bool active() const { return count > 0 && !keys.empty(); }
+        uint64_t bytes() const {
+            return (uint64_t) data.size() + (uint64_t) keys.size() * sizeof(uint64_t) +
+                   (uint64_t) vals.size() * sizeof(uint32_t);
+        }
+        void clear() {
+            mask = 0; row_bytes = 0; count = 0;
+            keys.clear(); keys.shrink_to_fit();
+            vals.clear(); vals.shrink_to_fit();
+            data.clear(); data.shrink_to_fit();
+        }
+        static inline uint64_t mix64(uint64_t k) {
+            k ^= k >> 33; k *= 0xff51afd7ed558ccdull;
+            k ^= k >> 33; k *= 0xc4ceb9fe1a85ec53ull;
+            k ^= k >> 33; return k;
+        }
+        const uint8_t* find(uint32_t r0, uint32_t r1) const {
+            if (!active()) return nullptr;
+            const uint64_t key = ((uint64_t) r0 << 32) | (uint64_t) r1;
+            uint32_t slot = (uint32_t) mix64(key) & mask;
+            for (;;) {
+                const uint64_t k = keys[slot];
+                if (k == key) return data.data() + (size_t) vals[slot] * 8u * row_bytes;
+                if (k == kEmpty) return nullptr;
+                slot = (slot + 1u) & mask;
+            }
+        }
+    };
+    BundleTable bundle2, bundle3;
+    mutable uint64_t bundle_hits = 0;
+    mutable uint64_t hot_hits = 0;
+    mutable uint64_t hot_misses = 0;
+    uint32_t issue_miss_rows[PLE_N_HEADS] = {};
+    uint8_t issue_miss_pos[PLE_N_HEADS] = {};
+    uint8_t issue_miss_raw[PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
+    int issue_miss_count = 0;
+    uint32_t issue_zero_mask = 0;
+    float issue_decoded[PLE_N_HEADS * PLE_HEAD_DIM] = {};
     // the table is shared by the prompt path and the decode windows; they can use it at once (one on a worker thread)
     std::recursive_mutex mu;
     uint32_t rows[PLE_N_HEADS] = {};
@@ -299,10 +512,399 @@ struct PleTable::Impl {
     size_t n_prefetch = 0;
     strata::ngram::PleReader::Ticket prefetch_tickets[kMaxPrefetch] = {};
     uint32_t prefetch_keys[kMaxPrefetch][PLE_N_HEADS] = {};
+    uint32_t prefetch_miss_rows[kMaxPrefetch][PLE_N_HEADS] = {};
     uint8_t prefetch_raw[kMaxPrefetch][PLE_N_HEADS * PLE_ROW_BYTES_MAX] = {};
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+
+    uint32_t hot_rank_before(uint64_t row) const {
+        const size_t w_idx = (size_t) (row >> 6);
+        const uint64_t bit = 1ull << (row & 63);
+        const size_t sb = w_idx >> 3;
+        uint32_t idx = hot_rank[sb];
+        const size_t base = sb << 3;
+        for (size_t k = base; k < w_idx; ++k) idx += (uint32_t) std::popcount(hot_bm[k]);
+        idx += (uint32_t) std::popcount(hot_bm[w_idx] & (bit - 1));
+        return idx;
+    }
+
+    const uint8_t* hot_lookup(uint32_t row) const {
+        if (!hot_active || row >= n_rows) return nullptr;
+        const size_t w_idx = (size_t) (row >> 6);
+        const uint64_t bit = 1ull << (row & 63);
+        const uint64_t w = hot_bm[w_idx];
+        if ((w & bit) == 0) return nullptr;
+        const size_t sb = w_idx >> 3;
+        uint32_t idx = hot_rank[sb];
+        const size_t base = sb << 3;
+        for (size_t k = base; k < w_idx; ++k) idx += (uint32_t) std::popcount(hot_bm[k]);
+        idx += (uint32_t) std::popcount(w & (bit - 1));
+        return hot_data.data() + (size_t) idx * rb;
+    }
+
+    bool decode_hot_or_cold(uint32_t row, float* out160, bool& was_hot) const {
+        if (!hot_active || row >= n_rows) {
+            was_hot = false;
+            return false;
+        }
+        const size_t w_idx = (size_t) (row >> 6);
+        const uint64_t bit = 1ull << (row & 63);
+        const uint64_t w = hot_bm[w_idx];
+        const size_t sb = w_idx >> 3;
+        uint32_t h_idx = hot_rank[sb];
+        const size_t base = sb << 3;
+        for (size_t k = base; k < w_idx; ++k) h_idx += (uint32_t) std::popcount(hot_bm[k]);
+        h_idx += (uint32_t) std::popcount(w & (bit - 1));
+        if ((w & bit) != 0) {
+            decode(hot_data.data() + (size_t) h_idx * rb, out160);
+            was_hot = true;
+            return true;
+        }
+        was_hot = false;
+        if (cold_active) {
+            const uint32_t c_idx = row - h_idx;
+            q2nl_dequant_row(cold_data.data() + (size_t) c_idx * cold_rb, out160);
+            return true;
+        }
+        return false;
+    }
+
+    void build_hot_rank() {
+        const size_t n_words = hot_bm.size();
+        const size_t n_super = (n_words + 7) / 8;
+        hot_rank.resize(n_super);
+        uint32_t acc = 0;
+        for (size_t sb = 0; sb < n_super; ++sb) {
+            hot_rank[sb] = acc;
+            const size_t lo = sb << 3;
+            const size_t hi = std::min(n_words, lo + 8);
+            for (size_t k = lo; k < hi; ++k) acc += (uint32_t) std::popcount(hot_bm[k]);
+        }
+        hot_n_rows = acc;
+    }
+
+    void clear_hot() {
+        hot_active = false;
+        hot_miss_zero = false;
+        cold_active = false;
+        cold_rb = 0;
+        hot_n_rows = 0;
+        cold_n_rows = 0;
+        hot_hits = 0;
+        hot_misses = 0;
+        issue_miss_count = 0;
+        issue_zero_mask = 0;
+        hot_bm.clear(); hot_bm.shrink_to_fit();
+        hot_rank.clear(); hot_rank.shrink_to_fit();
+        hot_data.clear(); hot_data.shrink_to_fit();
+        cold_data.clear(); cold_data.shrink_to_fit();
+        bundle2.clear();
+        bundle3.clear();
+        bundle_hits = 0;
+    }
+
+    void load_bundles_from_hot(const std::vector<std::string>& bundle_paths) {
+        if (!hot_active || bundle_paths.empty()) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint32_t> raw2, raw3;
+        for (const std::string& bp : bundle_paths) {
+            std::ifstream f(bp, std::ios::binary | std::ios::ate);
+            if (!f) {
+                std::fprintf(stderr, "strata ple: warning: cannot open bundle file %s\n", bp.c_str());
+                continue;
+            }
+            const uint64_t fsize = (uint64_t) f.tellg();
+            if (fsize < sizeof(PleBundleHeader)) continue;
+            f.seekg(0, std::ios::beg);
+            PleBundleHeader hdr{};
+            if (!read_exact_chunked(f, &hdr, sizeof(hdr)) ||
+                std::memcmp(hdr.magic, kPleBundleMagic, sizeof(kPleBundleMagic)) != 0) {
+                std::fprintf(stderr, "strata ple: warning: invalid bundle header in %s\n", bp.c_str());
+                continue;
+            }
+            const uint64_t want = sizeof(PleBundleHeader) + (hdr.n2 + hdr.n3) * 8ull * sizeof(uint32_t);
+            if (fsize != want) {
+                std::fprintf(stderr, "strata ple: warning: bundle size mismatch in %s\n", bp.c_str());
+                continue;
+            }
+            const size_t o2 = raw2.size(), o3 = raw3.size();
+            raw2.resize(o2 + (size_t) hdr.n2 * 8u);
+            raw3.resize(o3 + (size_t) hdr.n3 * 8u);
+            if (hdr.n2 > 0) read_exact_chunked(f, raw2.data() + o2, hdr.n2 * 8ull * sizeof(uint32_t));
+            if (hdr.n3 > 0) read_exact_chunked(f, raw3.data() + o3, hdr.n3 * 8ull * sizeof(uint32_t));
+        }
+        auto build_one = [&](const std::vector<uint32_t>& raw, BundleTable& bt) {
+            const size_t n_in = raw.size() / 8u;
+            if (n_in == 0) return;
+            size_t cap = 1024;
+            while (cap < n_in * 2u) cap <<= 1;
+            bt.mask = (uint32_t) (cap - 1u);
+            bt.row_bytes = rb;
+            bt.keys.assign(cap, BundleTable::kEmpty);
+            bt.vals.assign(cap, 0u);
+            bt.data.reserve(n_in * 8u * rb);
+            bt.count = 0;
+            for (size_t i = 0; i < n_in; ++i) {
+                const uint32_t* r8 = raw.data() + i * 8u;
+                const uint8_t* ptrs[8];
+                bool all_hot = true;
+                for (int g = 0; g < 8; ++g) {
+                    ptrs[g] = hot_lookup(r8[g]);
+                    if (ptrs[g] == nullptr) { all_hot = false; break; }
+                }
+                if (!all_hot) continue;
+                const uint64_t key = ((uint64_t) r8[0] << 32) | (uint64_t) r8[1];
+                uint32_t slot = (uint32_t) BundleTable::mix64(key) & bt.mask;
+                bool dup = false;
+                while (bt.keys[slot] != BundleTable::kEmpty) {
+                    if (bt.keys[slot] == key) { dup = true; break; }
+                    slot = (slot + 1u) & bt.mask;
+                }
+                if (dup) continue;
+                const uint32_t idx = bt.count++;
+                bt.keys[slot] = key;
+                bt.vals[slot] = idx;
+                const size_t off = bt.data.size();
+                bt.data.resize(off + 8u * rb);
+                for (int g = 0; g < 8; ++g)
+                    std::memcpy(bt.data.data() + off + (size_t) g * rb, ptrs[g], rb);
+            }
+            bt.data.shrink_to_fit();
+        };
+        build_one(raw2, bundle2);
+        build_one(raw3, bundle3);
+        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        const double gib = (double) (bundle2.bytes() + bundle3.bytes()) / 1073741824.0;
+        std::fprintf(stderr, "strata ple: cache-line bundles loaded (%u 2-gram + %u 3-gram = %.2f GiB contiguous) in %.2f s\n",
+                     bundle2.count, bundle3.count, gib, dt);
+    }
+
+    static bool load_masks(const std::vector<std::string>& mask_paths, uint64_t expected_rows,
+                           std::vector<uint64_t>& out_bm, uint64_t& out_hash, std::string& err) {
+        const size_t n_words = (size_t) ((expected_rows + 63ull) / 64ull);
+        out_bm.assign(n_words, 0ull);
+        std::vector<uint64_t> tmp(n_words);
+        for (const std::string& mp : mask_paths) {
+            std::ifstream f(mp, std::ios::binary | std::ios::ate);
+            if (!f) {
+                err = "cannot open PLE mask " + mp;
+                return false;
+            }
+            const uint64_t fsize = (uint64_t) f.tellg();
+            const uint64_t want_size = sizeof(PleMaskHeader) + (uint64_t) n_words * sizeof(uint64_t);
+            if (fsize != want_size) {
+                err = "PLE mask " + mp + " size mismatch (" + std::to_string(fsize) + " B, expected " +
+                      std::to_string(want_size) + " B for " + std::to_string(expected_rows) + " rows)";
+                return false;
+            }
+            f.seekg(0, std::ios::beg);
+            PleMaskHeader hdr{};
+            if (!read_exact_chunked(f, &hdr, sizeof(hdr))) {
+                err = "failed reading header of PLE mask " + mp;
+                return false;
+            }
+            if (std::memcmp(hdr.magic, kPleMaskMagic, sizeof(kPleMaskMagic)) != 0 || hdr.n_rows != expected_rows) {
+                err = "PLE mask " + mp + " has bad magic or n_rows (" + std::to_string(hdr.n_rows) + " != " +
+                      std::to_string(expected_rows) + ")";
+                return false;
+            }
+            if (!read_exact_chunked(f, tmp.data(), (uint64_t) n_words * sizeof(uint64_t))) {
+                err = "failed reading bitmap of PLE mask " + mp;
+                return false;
+            }
+            for (size_t i = 0; i < n_words; ++i) out_bm[i] |= tmp[i];
+        }
+        const unsigned rem_bits = (unsigned) (expected_rows & 63ull);
+        if (rem_bits != 0 && n_words > 0) out_bm[n_words - 1] &= (1ull << rem_bits) - 1ull;
+        out_hash = fnv1a_64(out_bm.data(), n_words * sizeof(uint64_t));
+        return true;
+    }
+
+    bool try_load_aple(const std::string& aple_path, uint64_t expected_rows, uint32_t expected_rb,
+                       uint64_t expected_src_size, uint64_t expected_mask_hash, bool want_cold_q2, std::string& why) {
+        std::ifstream f(aple_path, std::ios::binary | std::ios::ate);
+        if (!f) { why = "cannot open"; return false; }
+        const uint64_t fsize = (uint64_t) f.tellg();
+        if (fsize < sizeof(ApleHeader)) { why = "truncated header"; return false; }
+        f.seekg(0, std::ios::beg);
+        ApleHeader hdr{};
+        if (!read_exact_chunked(f, &hdr, sizeof(hdr))) { why = "header read failed"; return false; }
+        if (std::memcmp(hdr.magic, kApleMagic, sizeof(kApleMagic)) != 0 ||
+            (hdr.version != kApleVersionV1 && hdr.version != kApleVersionV2)) {
+            why = "bad magic or version";
+            return false;
+        }
+        if (hdr.n_rows != expected_rows || hdr.row_bytes != expected_rb || hdr.src_file_size != expected_src_size) {
+            why = "source GGUF mismatch";
+            return false;
+        }
+        if (expected_mask_hash != 0 && hdr.mask_hash != expected_mask_hash) {
+            why = "mask hash changed";
+            return false;
+        }
+        const bool has_cold = (hdr.version == kApleVersionV2 && hdr.cold_row_bytes == kQ2NlRowBytes);
+        if (want_cold_q2 && !has_cold) {
+            why = "v1 aple has no Q2_NL cold tier";
+            return false;
+        }
+        if (hdr.version == kApleVersionV2 && !has_cold) {
+            why = "unsupported v2 cold_row_bytes";
+            return false;
+        }
+        const size_t n_words = (size_t) ((expected_rows + 63ull) / 64ull);
+        const size_t n_super = (n_words + 7) / 8;
+        const uint64_t n_cold = has_cold ? (expected_rows - hdr.n_hot) : 0ull;
+        const uint64_t hot_bytes_sz = hdr.n_hot * (uint64_t) expected_rb;
+        const uint64_t cold_bytes_sz = n_cold * (uint64_t) hdr.cold_row_bytes;
+        const uint64_t want_size = sizeof(ApleHeader) + (uint64_t) n_words * sizeof(uint64_t) +
+                                   (uint64_t) n_super * sizeof(uint32_t) + hot_bytes_sz + cold_bytes_sz;
+        if (fsize != want_size) { why = "file size mismatch"; return false; }
+        hot_bm.resize(n_words);
+        hot_rank.resize(n_super);
+        hot_data.resize((size_t) hot_bytes_sz);
+        if (has_cold) cold_data.resize((size_t) cold_bytes_sz);
+        if (!read_exact_chunked(f, hot_bm.data(), (uint64_t) n_words * sizeof(uint64_t)) ||
+            !read_exact_chunked(f, hot_rank.data(), (uint64_t) n_super * sizeof(uint32_t)) ||
+            !read_exact_chunked(f, hot_data.data(), hot_bytes_sz) ||
+            (has_cold && !read_exact_chunked(f, cold_data.data(), cold_bytes_sz))) {
+            clear_hot();
+            why = "body read failed";
+            return false;
+        }
+        hot_n_rows = hdr.n_hot;
+        hot_active = hot_n_rows > 0;
+        cold_active = has_cold && n_cold > 0;
+        cold_rb = cold_active ? kQ2NlRowBytes : 0u;
+        cold_n_rows = cold_active ? n_cold : 0ull;
+        return hot_active;
+    }
+
+    bool build_hot_from_gguf(const std::string& gguf_path, uint64_t tbl_off, uint64_t expected_rows,
+                             uint32_t expected_rb, bool build_cold_q2, std::string& err) {
+        if (hot_n_rows == 0) {
+            clear_hot();
+            return true;
+        }
+        std::ifstream f(gguf_path, std::ios::binary);
+        if (!f) {
+            err = "cannot open " + gguf_path + " for Adaptive PLE scan";
+            clear_hot();
+            return false;
+        }
+        f.seekg((std::streamoff) tbl_off, std::ios::beg);
+        if (!f) {
+            err = "seek failed in " + gguf_path + " for Adaptive PLE scan";
+            clear_hot();
+            return false;
+        }
+        const uint64_t rows_per_chunk = std::max<uint64_t>(64ull, (((64ull << 20) / expected_rb) / 64ull) * 64ull);
+        std::vector<uint8_t> buf((size_t) (rows_per_chunk * expected_rb));
+        hot_data.resize((size_t) (hot_n_rows * (uint64_t) expected_rb));
+        const uint64_t want_cold = build_cold_q2 ? (expected_rows - hot_n_rows) : 0ull;
+        if (build_cold_q2 && want_cold > 0) {
+            cold_data.resize((size_t) (want_cold * (uint64_t) kQ2NlRowBytes));
+        }
+        const unsigned n_thr = build_cold_q2 ? std::max(1u, std::min(16u, std::thread::hardware_concurrency())) : 1u;
+        uint64_t out_idx = 0;
+        for (uint64_t r0 = 0; r0 < expected_rows; r0 += rows_per_chunk) {
+            const uint64_t cnt = std::min(rows_per_chunk, expected_rows - r0);
+            const uint64_t bytes = cnt * (uint64_t) expected_rb;
+            if (!read_exact_chunked(f, buf.data(), bytes)) {
+                err = "short read scanning " + gguf_path + " for Adaptive PLE";
+                clear_hot();
+                return false;
+            }
+            if (!build_cold_q2) {
+                const size_t w0 = (size_t) (r0 >> 6);
+                const size_t w1 = (size_t) ((r0 + cnt + 63ull) >> 6);
+                for (size_t wi = w0; wi < w1; ++wi) {
+                    uint64_t w = hot_bm[wi];
+                    while (w != 0) {
+                        const unsigned b = (unsigned) std::countr_zero(w);
+                        w &= w - 1;
+                        const uint64_t row = ((uint64_t) wi << 6) + b;
+                        if (row < r0 || row >= r0 + cnt) continue;
+                        std::memcpy(hot_data.data() + (size_t) out_idx * expected_rb,
+                                    buf.data() + (size_t) (row - r0) * expected_rb, expected_rb);
+                        ++out_idx;
+                    }
+                }
+            } else {
+                const uint64_t words_in_chunk = (cnt + 63ull) >> 6;
+                const unsigned use_thr = std::min<unsigned>(n_thr, (unsigned) std::max<uint64_t>(1ull, words_in_chunk / 64ull));
+                std::vector<std::thread> workers;
+                workers.reserve(use_thr > 1 ? use_thr - 1 : 0);
+                auto work = [&](unsigned tid) {
+                    const uint64_t w_lo = (words_in_chunk * tid) / use_thr;
+                    const uint64_t w_hi = (words_in_chunk * (tid + 1u)) / use_thr;
+                    const uint64_t tr0 = r0 + (w_lo << 6);
+                    const uint64_t tr1 = std::min(r0 + cnt, r0 + (w_hi << 6));
+                    if (tr0 >= tr1) return;
+                    uint64_t h_out = hot_rank_before(tr0);
+                    uint64_t c_out = tr0 - h_out;
+                    float tmp[PLE_HEAD_DIM];
+                    for (uint64_t row = tr0; row < tr1; ++row) {
+                        const uint8_t* src = buf.data() + (size_t) (row - r0) * expected_rb;
+                        const uint64_t w = hot_bm[(size_t) (row >> 6)];
+                        if ((w & (1ull << (row & 63))) != 0) {
+                            std::memcpy(hot_data.data() + (size_t) h_out * expected_rb, src, expected_rb);
+                            ++h_out;
+                        } else {
+                            decode(src, tmp);
+                            q2nl_quant_row(tmp, cold_data.data() + (size_t) c_out * kQ2NlRowBytes);
+                            ++c_out;
+                        }
+                    }
+                };
+                for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                work(0u);
+                for (auto& th : workers) th.join();
+            }
+            strata::core::progress_beat();
+        }
+        f.close();
+        if (!build_cold_q2 && out_idx != hot_n_rows) {
+            err = "Adaptive PLE scan row count mismatch (" + std::to_string(out_idx) + " != " +
+                  std::to_string(hot_n_rows) + ")";
+            clear_hot();
+            return false;
+        }
+        hot_active = true;
+        cold_active = build_cold_q2 && want_cold > 0;
+        cold_rb = cold_active ? kQ2NlRowBytes : 0u;
+        cold_n_rows = cold_active ? want_cold : 0ull;
+        return true;
+    }
+
+    bool save_aple(const std::string& aple_path, uint64_t expected_src_size, uint64_t mask_hash,
+                   std::string& err) const {
+        const std::string tmp_path = aple_path + ".tmp";
+        {
+            std::ofstream f(tmp_path, std::ios::binary | std::ios::trunc);
+            if (!f) { err = "cannot create " + tmp_path; return false; }
+            ApleHeader hdr{};
+            std::memcpy(hdr.magic, kApleMagic, sizeof(kApleMagic));
+            hdr.version = cold_active ? kApleVersionV2 : kApleVersionV1;
+            hdr.row_bytes = rb;
+            hdr.n_rows = n_rows;
+            hdr.n_hot = hot_n_rows;
+            hdr.src_file_size = expected_src_size;
+            hdr.mask_hash = mask_hash;
+            hdr.cold_row_bytes = cold_active ? cold_rb : 0u;
+            if (!write_exact_chunked(f, &hdr, sizeof(hdr)) ||
+                !write_exact_chunked(f, hot_bm.data(), (uint64_t) hot_bm.size() * sizeof(uint64_t)) ||
+                !write_exact_chunked(f, hot_rank.data(), (uint64_t) hot_rank.size() * sizeof(uint32_t)) ||
+                !write_exact_chunked(f, hot_data.data(), (uint64_t) hot_data.size()) ||
+                (cold_active && !write_exact_chunked(f, cold_data.data(), (uint64_t) cold_data.size()))) {
+                err = "write failed on " + tmp_path;
+                return false;
+            }
+            f.flush();
+            if (!f) { err = "flush failed on " + tmp_path; return false; }
+        }
+        return replace_file_atomic(tmp_path, aple_path, err);
+    }
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
@@ -450,18 +1052,99 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
         // The parse above is the validated source of the offset; the mapping itself is not kept, so no page of
         // the table can enter this process's working set or the file cache through it.
         const uint64_t table_offset = impl_->file->data_start() + t->offset;
+        const uint64_t src_file_size = impl_->file->file_size();
         const uint64_t n_rows = impl_->n_rows;
         impl_->path = gguf_path;
         impl_->table_offset = table_offset;
         delete impl_->file;
         impl_->file = nullptr;
         impl_->data = nullptr;
-        if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
-                                impl_->rb)) {
-            close();
-            return false;
+        // Adaptive PLE hot RAM tier (.aple / --ple-mask): built/loaded BEFORE PleReader opens so no second handle
+        // or mapping overlaps Direct unbuffered SSD I/O.
+        if (!io.aple_path.empty() || !io.mask_paths.empty()) {
+            const auto t_aple0 = std::chrono::steady_clock::now();
+            std::vector<uint64_t> merged_bm;
+            uint64_t mask_hash = 0;
+            if (!io.mask_paths.empty()) {
+                if (!Impl::load_masks(io.mask_paths, n_rows, merged_bm, mask_hash, err)) {
+                    close();
+                    return false;
+                }
+            }
+            bool loaded_aple = false;
+            if (!io.aple_path.empty()) {
+                std::error_code ec;
+                const bool aple_exists = std::filesystem::is_regular_file(io.aple_path, ec);
+                if (aple_exists) {
+                    std::string why;
+                    if (impl_->try_load_aple(io.aple_path, n_rows, impl_->rb, src_file_size, mask_hash, io.cold_q2, why)) {
+                        loaded_aple = true;
+                        const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_aple0).count();
+                        const double gib = (double) (impl_->hot_data.size() + impl_->cold_data.size() +
+                                                     impl_->hot_bm.size() * sizeof(uint64_t) +
+                                                     impl_->hot_rank.size() * sizeof(uint32_t)) / 1073741824.0;
+                        std::fprintf(stderr, "strata ple: Adaptive PLE%s loaded from %s (%llu hot%s = %.2f GiB, %.1f%% hot) in %.2f s\n",
+                                     impl_->cold_active ? " [v2 +Q2_NL cold]" : "",
+                                     io.aple_path.c_str(), (unsigned long long) impl_->hot_n_rows,
+                                     impl_->cold_active ? " + Q2_NL cold" : " rows", gib,
+                                     100.0 * (double) impl_->hot_n_rows / (double) n_rows, dt);
+                    } else if (!io.mask_paths.empty()) {
+                        std::fprintf(stderr, "strata ple: rebuilding %s (%s)\n", io.aple_path.c_str(), why.c_str());
+                    } else {
+                        std::fprintf(stderr, "strata ple: warning: skipping %s (%s); using direct SSD reads\n",
+                                     io.aple_path.c_str(), why.c_str());
+                    }
+                } else if (io.mask_paths.empty()) {
+                    err = "Adaptive PLE file not found: " + io.aple_path + " (pass --ple-mask to build it)";
+                    close();
+                    return false;
+                }
+            }
+            if (!loaded_aple && !io.mask_paths.empty()) {
+                impl_->hot_bm = std::move(merged_bm);
+                impl_->build_hot_rank();
+                if (!impl_->build_hot_from_gguf(gguf_path, table_offset, n_rows, impl_->rb, io.cold_q2, err)) {
+                    close();
+                    return false;
+                }
+                std::string saved_note;
+                if (impl_->hot_active && !io.aple_path.empty()) {
+                    std::string save_err;
+                    if (impl_->save_aple(io.aple_path, src_file_size, mask_hash, save_err)) {
+                        saved_note = " (saved " + io.aple_path + ")";
+                    } else {
+                        std::fprintf(stderr, "strata ple: warning: could not save %s (%s)\n",
+                                     io.aple_path.c_str(), save_err.c_str());
+                    }
+                }
+                const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_aple0).count();
+                const double gib = (double) (impl_->hot_data.size() + impl_->cold_data.size() +
+                                             impl_->hot_bm.size() * sizeof(uint64_t) +
+                                             impl_->hot_rank.size() * sizeof(uint32_t)) / 1073741824.0;
+                std::fprintf(stderr, "strata ple: Adaptive PLE%s built from %zu mask(s) (%llu hot%s = %.2f GiB, %.1f%% hot) in %.2f s%s\n",
+                             impl_->cold_active ? " [v2 +Q2_NL cold]" : "",
+                             io.mask_paths.size(), (unsigned long long) impl_->hot_n_rows,
+                             impl_->cold_active ? " + Q2_NL cold" : " rows", gib,
+                             100.0 * (double) impl_->hot_n_rows / (double) n_rows, dt, saved_note.c_str());
+            }
         }
-        impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+        if (impl_->hot_active && !io.bundle_paths.empty()) {
+            impl_->load_bundles_from_hot(io.bundle_paths);
+        }
+        impl_->hot_miss_zero = io.miss_zero && impl_->hot_active && !impl_->cold_active;
+        if (impl_->cold_active) {
+            std::fprintf(stderr, "strata ple: Mixed-precision RAM-only PLE active (Hot %s + Cold Q2_NL in RAM, 0 SSD reads)\n",
+                         impl_->fmt->name);
+        } else if (impl_->hot_miss_zero) {
+            std::fprintf(stderr, "strata ple: RAM-only Adaptive PLE (--ple-miss-zero): SSD fallback disabled (misses -> 0.0)\n");
+        } else {
+            if (!impl_->reader.open(gguf_path, table_offset, n_rows, io.max_inflight, io.cache_rows, err, io.io_thread,
+                                    impl_->rb)) {
+                close();
+                return false;
+            }
+            impl_->reader.set_keepalive(io.keepalive_ms, io.keepalive_window_s);
+        }
         impl_->n_rows = n_rows;
     }
     if (io.mode == PleIo::Mmap && io.lock && impl_->data != nullptr) {
@@ -557,9 +1240,24 @@ void PleTable::wait_prefetches() {
 
 void PleTable::prefetch_rows(const uint32_t* rows16) {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+    if (impl_->mode == PleIo::Direct) {
+        if (impl_->hot_miss_zero || impl_->cold_active || !impl_->reader.is_open()) return;
         for (size_t i = 0; i < impl_->n_prefetch; ++i)
             if (std::memcmp(impl_->prefetch_keys[i], rows16, sizeof(uint32_t) * PLE_N_HEADS) == 0) return;
+        if (impl_->hot_active) {
+            uint32_t misses[PLE_N_HEADS];
+            size_t mc = 0;
+            for (int h = 0; h < PLE_N_HEADS; ++h)
+                if (rows16[h] < impl_->n_rows && impl_->hot_lookup(rows16[h]) == nullptr)
+                    misses[mc++] = rows16[h];
+            if (mc == 0) return;   // all 16 rows are already in the Adaptive PLE RAM tier
+            if (impl_->n_prefetch >= Impl::kMaxPrefetch) wait_prefetches();
+            const size_t slot = impl_->n_prefetch++;
+            std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
+            std::memcpy(impl_->prefetch_miss_rows[slot], misses, sizeof(uint32_t) * mc);
+            impl_->prefetch_tickets[slot] = impl_->reader.issue(impl_->prefetch_miss_rows[slot], mc, impl_->prefetch_raw[slot]);
+            return;
+        }
         if (impl_->n_prefetch >= Impl::kMaxPrefetch) wait_prefetches();
         const size_t slot = impl_->n_prefetch++;
         std::memcpy(impl_->prefetch_keys[slot], rows16, sizeof(uint32_t) * PLE_N_HEADS);
@@ -584,6 +1282,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
 void PleTable::close() {
     wait_prefetches();
     impl_->reader.close();
+    impl_->clear_hot();
     impl_->pending = false;
     impl_->locked = false;   // the unmap below releases the lock
     impl_->faulted = false;
@@ -598,8 +1297,19 @@ void PleTable::close() {
     impl_->bytes_read = 0;
 }
 
-bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open(); }
+bool PleTable::is_open() const { return impl_->data != nullptr || impl_->reader.is_open() || (impl_->hot_active && (impl_->hot_miss_zero || impl_->cold_active)); }
 bool PleTable::locked() const { return impl_->locked; }
+bool PleTable::has_hot_tier() const { return impl_->hot_active; }
+bool PleTable::miss_zero() const { return impl_->hot_miss_zero; }
+bool PleTable::ram_only_aple() const { return impl_->hot_active && (impl_->hot_miss_zero || impl_->cold_active); }
+uint64_t PleTable::hot_bytes() const {
+    if (!impl_->hot_active) return 0;
+    return (uint64_t) impl_->hot_data.size() +
+           (uint64_t) impl_->cold_data.size() +
+           impl_->bundle2.bytes() + impl_->bundle3.bytes() +
+           (uint64_t) impl_->hot_bm.size() * sizeof(uint64_t) +
+           (uint64_t) impl_->hot_rank.size() * sizeof(uint32_t);
+}
 bool PleTable::unlock() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (!impl_->locked || impl_->data == nullptr) return false;
@@ -615,7 +1325,31 @@ uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
 void PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {
+    if (impl_->mode == PleIo::Direct && (impl_->reader.is_open() || impl_->hot_miss_zero || impl_->cold_active)) {
+        if (impl_->hot_active) {
+            if (impl_->cold_active) {
+                bool was_hot = false;
+                if (impl_->decode_hot_or_cold(row, out160, was_hot)) {
+                    if (was_hot) ++impl_->hot_hits; else ++impl_->hot_misses;
+                } else {
+                    std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                }
+                impl_->bytes_read += impl_->rb;
+                return;
+            }
+            if (const uint8_t* hp = impl_->hot_lookup(row); hp != nullptr) {
+                impl_->decode(hp, out160);
+                ++impl_->hot_hits;
+                impl_->bytes_read += impl_->rb;
+                return;
+            }
+            ++impl_->hot_misses;
+            if (impl_->hot_miss_zero) {
+                std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                impl_->bytes_read += impl_->rb;
+                return;
+            }
+        }
         uint8_t raw[PLE_ROW_BYTES_MAX];
         std::string err;
         const auto t = impl_->reader.issue(&row, 1, raw);
@@ -642,6 +1376,70 @@ bool PleTable::issue(const uint32_t* rows16) {
     std::memcpy(impl_->rows, rows16, sizeof impl_->rows);
     if (impl_->mode == PleIo::Direct) {
         if (impl_->pending) return false;              // one token in flight per table
+        if (impl_->hot_active && impl_->cold_active) {
+            if (const uint8_t* bp2 = impl_->bundle2.find(rows16[0], rows16[1]); bp2 != nullptr) {
+                for (int h = 0; h < 8; ++h)
+                    impl_->decode(bp2 + (size_t) h * impl_->rb, impl_->issue_decoded + (size_t) h * PLE_HEAD_DIM);
+                impl_->hot_hits += 8;
+                impl_->bundle_hits += 8;
+            } else {
+                for (int h = 0; h < 8; ++h) {
+                    bool was_hot = false;
+                    float* dst = impl_->issue_decoded + (size_t) h * PLE_HEAD_DIM;
+                    if (impl_->decode_hot_or_cold(rows16[h], dst, was_hot)) {
+                        if (was_hot) ++impl_->hot_hits; else ++impl_->hot_misses;
+                    } else {
+                        std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                    }
+                }
+            }
+            if (const uint8_t* bp3 = impl_->bundle3.find(rows16[8], rows16[9]); bp3 != nullptr) {
+                for (int g = 0; g < 8; ++g)
+                    impl_->decode(bp3 + (size_t) g * impl_->rb, impl_->issue_decoded + (size_t) (8 + g) * PLE_HEAD_DIM);
+                impl_->hot_hits += 8;
+                impl_->bundle_hits += 8;
+            } else {
+                for (int h = 8; h < PLE_N_HEADS; ++h) {
+                    bool was_hot = false;
+                    float* dst = impl_->issue_decoded + (size_t) h * PLE_HEAD_DIM;
+                    if (impl_->decode_hot_or_cold(rows16[h], dst, was_hot)) {
+                        if (was_hot) ++impl_->hot_hits; else ++impl_->hot_misses;
+                    } else {
+                        std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                    }
+                }
+            }
+            impl_->issue_miss_count = 0;
+            impl_->issue_zero_mask = 0;
+            impl_->pending = true;
+            return true;
+        }
+        if (impl_->hot_active) {
+            int mc = 0;
+            uint32_t zmask = 0;
+            for (int h = 0; h < PLE_N_HEADS; ++h) {
+                const uint8_t* hp = impl_->hot_lookup(rows16[h]);
+                if (hp != nullptr) {
+                    std::memcpy(impl_->raw + (size_t) h * impl_->rb, hp, impl_->rb);
+                    ++impl_->hot_hits;
+                } else {
+                    ++impl_->hot_misses;
+                    if (impl_->hot_miss_zero) {
+                        zmask |= (1u << h);
+                    } else {
+                        impl_->issue_miss_rows[mc] = rows16[h];
+                        impl_->issue_miss_pos[mc] = (uint8_t) h;
+                        ++mc;
+                    }
+                }
+            }
+            impl_->issue_miss_count = mc;
+            impl_->issue_zero_mask = zmask;
+            if (mc > 0)
+                impl_->ticket = impl_->reader.issue(impl_->issue_miss_rows, (size_t) mc, impl_->issue_miss_raw);
+            impl_->pending = true;
+            return true;
+        }
         impl_->ticket = impl_->reader.issue(impl_->rows, PLE_N_HEADS, impl_->raw);
         impl_->pending = true;
         return true;
@@ -668,12 +1466,34 @@ bool PleTable::collect(float* out2560, std::string& err) {
     if (!impl_->pending) { err = "PleTable::collect without issue"; return false; }
     impl_->pending = false;
     if (impl_->mode == PleIo::Direct) {
-        if (!impl_->reader.collect(impl_->ticket, err)) return false;
-        for (int h = 0; h < PLE_N_HEADS; ++h)
-            impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+        if (impl_->hot_active && impl_->cold_active) {
+            std::memcpy(out2560, impl_->issue_decoded, (size_t) PLE_N_HEADS * PLE_HEAD_DIM * sizeof(float));
+            impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
+            return true;
+        }
+        if (impl_->hot_active) {
+            if (impl_->issue_miss_count > 0) {
+                if (!impl_->reader.collect(impl_->ticket, err)) return false;
+                for (int k = 0; k < impl_->issue_miss_count; ++k) {
+                    std::memcpy(impl_->raw + (size_t) impl_->issue_miss_pos[k] * impl_->rb,
+                                impl_->issue_miss_raw + (size_t) k * impl_->rb, impl_->rb);
+                }
+            }
+            for (int h = 0; h < PLE_N_HEADS; ++h) {
+                if ((impl_->issue_zero_mask & (1u << h)) != 0)
+                    std::memset(out2560 + (size_t) h * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                else
+                    impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+            }
+        } else {
+            if (!impl_->reader.collect(impl_->ticket, err)) return false;
+            for (int h = 0; h < PLE_N_HEADS; ++h)
+                impl_->decode(impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+        }
         if (Impl::check_on())
             for (int h = 0; h < PLE_N_HEADS; ++h)
-                impl_->check_row("collect", impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
+                if ((impl_->issue_zero_mask & (1u << h)) == 0)
+                    impl_->check_row("collect", impl_->rows[h], impl_->raw + (size_t) h * impl_->rb, out2560 + (size_t) h * PLE_HEAD_DIM);
         impl_->bytes_read += (uint64_t) PLE_N_HEADS * impl_->rb;
         return true;
     }
@@ -686,6 +1506,159 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     if (impl_->pending) { err = "PleTable::gather_batch while a token is in flight"; return false; }
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
     if (impl_->mode == PleIo::Direct) {
+        if (impl_->hot_active && impl_->cold_active) {
+            std::atomic<uint64_t> a_hits{0}, a_misses{0}, a_bhits{0};
+            const unsigned max_thr = std::thread::hardware_concurrency();
+            const unsigned use_thr = (n >= 2048 && max_thr > 1) ? std::min<unsigned>(8u, max_thr) : 1u;
+            const bool has_b2 = impl_->bundle2.active(), has_b3 = impl_->bundle3.active();
+            auto work = [&](unsigned tid) {
+                const size_t t_lo = (n_tokens * tid) / use_thr;
+                const size_t t_hi = (n_tokens * (tid + 1u)) / use_thr;
+                uint64_t lh = 0, lm = 0, lb = 0;
+                for (size_t t = t_lo; t < t_hi; ++t) {
+                    const uint32_t* r16 = rows + t * PLE_N_HEADS;
+                    float* o16 = out + t * (size_t) PLE_N_HEADS * PLE_HEAD_DIM;
+                    if (has_b2) {
+                        if (const uint8_t* bp2 = impl_->bundle2.find(r16[0], r16[1]); bp2 != nullptr) {
+                            for (int h = 0; h < 8; ++h) impl_->decode(bp2 + (size_t) h * impl_->rb, o16 + (size_t) h * PLE_HEAD_DIM);
+                            lh += 8; lb += 8;
+                            goto do_trigram;
+                        }
+                    }
+                    for (int h = 0; h < 8; ++h) {
+                        bool was_hot = false;
+                        if (impl_->decode_hot_or_cold(r16[h], o16 + (size_t) h * PLE_HEAD_DIM, was_hot)) {
+                            if (was_hot) ++lh; else ++lm;
+                        } else {
+                            std::memset(o16 + (size_t) h * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                        }
+                    }
+                do_trigram:
+                    if (has_b3) {
+                        if (const uint8_t* bp3 = impl_->bundle3.find(r16[8], r16[9]); bp3 != nullptr) {
+                            for (int g = 0; g < 8; ++g) impl_->decode(bp3 + (size_t) g * impl_->rb, o16 + (size_t) (8 + g) * PLE_HEAD_DIM);
+                            lh += 8; lb += 8;
+                            continue;
+                        }
+                    }
+                    for (int h = 8; h < PLE_N_HEADS; ++h) {
+                        bool was_hot = false;
+                        if (impl_->decode_hot_or_cold(r16[h], o16 + (size_t) h * PLE_HEAD_DIM, was_hot)) {
+                            if (was_hot) ++lh; else ++lm;
+                        } else {
+                            std::memset(o16 + (size_t) h * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                        }
+                    }
+                }
+                a_hits.fetch_add(lh, std::memory_order_relaxed);
+                a_misses.fetch_add(lm, std::memory_order_relaxed);
+                a_bhits.fetch_add(lb, std::memory_order_relaxed);
+            };
+            if (use_thr > 1u) {
+                std::vector<std::thread> workers;
+                workers.reserve(use_thr - 1u);
+                for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                work(0u);
+                for (auto& th : workers) th.join();
+            } else {
+                work(0u);
+            }
+            impl_->hot_hits += a_hits.load(std::memory_order_relaxed);
+            impl_->hot_misses += a_misses.load(std::memory_order_relaxed);
+            impl_->bundle_hits += a_bhits.load(std::memory_order_relaxed);
+            impl_->bytes_read += (uint64_t) n * impl_->rb;
+            return true;
+        }
+        if (impl_->hot_active) {
+            wait_prefetches();
+            const bool mz = impl_->hot_miss_zero;
+            std::vector<uint32_t> miss_rows;
+            std::vector<size_t> miss_pos;
+            std::atomic<uint64_t> z_misses{0};
+            const unsigned max_thr = std::thread::hardware_concurrency();
+            const unsigned use_thr = (n >= 2048 && max_thr > 1) ? std::min<unsigned>(8u, max_thr) : 1u;
+            if (use_thr > 1u) {
+                std::vector<std::vector<uint32_t>> t_rows(use_thr);
+                std::vector<std::vector<size_t>> t_pos(use_thr);
+                std::vector<std::thread> workers;
+                workers.reserve(use_thr - 1u);
+                auto work = [&](unsigned tid) {
+                    const size_t lo = (n * tid) / use_thr;
+                    const size_t hi = (n * (tid + 1u)) / use_thr;
+                    auto& lr = t_rows[tid];
+                    auto& lp = t_pos[tid];
+                    uint64_t lm = 0;
+                    if (!mz) { lr.reserve((hi - lo) / 4); lp.reserve((hi - lo) / 4); }
+                    for (size_t i = lo; i < hi; ++i) {
+                        const uint32_t r = rows[i];
+                        if (r >= impl_->n_rows) {
+                            std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                            continue;
+                        }
+                        if (const uint8_t* hp = impl_->hot_lookup(r); hp != nullptr) {
+                            impl_->decode(hp, out + i * PLE_HEAD_DIM);
+                        } else if (mz) {
+                            std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                            ++lm;
+                        } else {
+                            lr.push_back(r);
+                            lp.push_back(i);
+                        }
+                    }
+                    if (lm) z_misses.fetch_add(lm, std::memory_order_relaxed);
+                };
+                for (unsigned tid = 1u; tid < use_thr; ++tid) workers.emplace_back(work, tid);
+                work(0u);
+                for (auto& th : workers) th.join();
+                if (!mz) {
+                    size_t total_m = 0;
+                    for (unsigned tid = 0u; tid < use_thr; ++tid) total_m += t_rows[tid].size();
+                    miss_rows.reserve(total_m);
+                    miss_pos.reserve(total_m);
+                    for (unsigned tid = 0u; tid < use_thr; ++tid) {
+                        miss_rows.insert(miss_rows.end(), t_rows[tid].begin(), t_rows[tid].end());
+                        miss_pos.insert(miss_pos.end(), t_pos[tid].begin(), t_pos[tid].end());
+                    }
+                }
+            } else {
+                uint64_t lm = 0;
+                if (!mz) { miss_rows.reserve(n / 4); miss_pos.reserve(n / 4); }
+                for (size_t i = 0; i < n; ++i) {
+                    const uint32_t r = rows[i];
+                    if (r >= impl_->n_rows) {
+                        std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                        continue;
+                    }
+                    if (const uint8_t* hp = impl_->hot_lookup(r); hp != nullptr) {
+                        impl_->decode(hp, out + i * PLE_HEAD_DIM);
+                    } else if (mz) {
+                        std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                        ++lm;
+                    } else {
+                        miss_rows.push_back(r);
+                        miss_pos.push_back(i);
+                    }
+                }
+                z_misses.store(lm, std::memory_order_relaxed);
+            }
+            const uint64_t nm = mz ? z_misses.load(std::memory_order_relaxed) : (uint64_t) miss_rows.size();
+            impl_->hot_hits += (uint64_t) n - nm;
+            impl_->hot_misses += nm;
+            if (!mz && !miss_rows.empty()) {
+                std::vector<uint8_t> raw(miss_rows.size() * impl_->rb);
+                const auto ticket = impl_->reader.issue(miss_rows.data(), miss_rows.size(), raw.data());
+                if (!impl_->reader.collect(ticket, err)) return false;
+                for (size_t k = 0; k < miss_rows.size(); ++k) {
+                    const size_t pos = miss_pos[k];
+                    impl_->decode(raw.data() + k * impl_->rb, out + pos * PLE_HEAD_DIM);
+                    if (Impl::check_on())
+                        impl_->check_row("gather_batch (aple miss)", miss_rows[k], raw.data() + k * impl_->rb,
+                                         out + pos * PLE_HEAD_DIM);
+                }
+            }
+            impl_->bytes_read += (uint64_t) n * impl_->rb;
+            return true;
+        }
         // Fast path: match each requested token to any in-flight/completed prefetch slot, then collect directly
         // without issuing a second PleReader ticket or copying through RowCache.
         if (n_tokens <= Impl::kMaxPrefetch) {
@@ -842,8 +1815,32 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
 
 bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* out) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
-    if (impl_->data == nullptr || impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
+    if (impl_->fmt->id != PleFormat::IQ4_NL || impl_->rb != PLE_ROW_BYTES) return false;
     const size_t n = n_tokens * (size_t) PLE_N_HEADS;
+    if (impl_->data == nullptr) {
+        if (!impl_->hot_active || !impl_->hot_miss_zero) return false;
+        uint8_t zero_row[PLE_ROW_BYTES];
+        for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+            uint8_t* blk = zero_row + (size_t) b * 18;
+            std::memset(blk, 0, 2);
+            std::memset(blk + 2, 0x88, 16);
+        }
+        uint64_t hits = 0, misses = 0;
+        for (size_t i = 0; i < n; ++i) {
+            uint8_t* o = out + i * PLE_ROW_BYTES;
+            if (const uint8_t* hp = impl_->hot_lookup(rows[i]); hp != nullptr) {
+                std::memcpy(o, hp, PLE_ROW_BYTES);
+                ++hits;
+            } else {
+                std::memcpy(o, zero_row, PLE_ROW_BYTES);
+                ++misses;
+            }
+        }
+        impl_->hot_hits += hits;
+        impl_->hot_misses += misses;
+        impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
+        return true;
+    }
     for (size_t i = 0; i < n; ++i) {
         uint8_t* o = out + i * PLE_ROW_BYTES;
         if (rows[i] >= impl_->n_rows) {
@@ -863,16 +1860,32 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
 void PleTable::set_injected_delay_us(double us) { impl_->reader.set_injected_delay_us(us); }
 
 std::string PleTable::io_report() const {
-    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return {};
+    if (impl_->mode != PleIo::Direct || (!impl_->reader.is_open() && !impl_->hot_miss_zero && !impl_->cold_active)) return {};
+    char buf[512];
+    int n = 0;
+    if (impl_->hot_active) {
+        const uint64_t tot = impl_->hot_hits + impl_->hot_misses;
+        const double gib = (double) hot_bytes() / 1073741824.0;
+        const char* tag = impl_->cold_active ? " [+Q2_NL cold]" : (impl_->hot_miss_zero ? " [miss=0]" : "");
+        n = std::snprintf(buf, sizeof buf,
+                          "aple hot%s: %.2f GiB (%.1f%% hot), %.1f%% RAM hits (%llu/%llu, %.1f%% bundle bursts)",
+                          tag, gib, impl_->n_rows ? 100.0 * (double) impl_->hot_n_rows / (double) impl_->n_rows : 0.0,
+                          tot ? 100.0 * (double) impl_->hot_hits / (double) tot : 0.0,
+                          (unsigned long long) impl_->hot_hits, (unsigned long long) tot,
+                          tot ? 100.0 * (double) impl_->bundle_hits / (double) tot : 0.0);
+        if (n < 0 || n >= (int) sizeof buf) n = 0;
+        if (impl_->hot_miss_zero || impl_->cold_active) return buf;
+        if (n + 2 < (int) sizeof buf) { buf[n++] = ';'; buf[n++] = ' '; buf[n] = '\0'; }
+    }
     const strata::ngram::ReaderStats s = impl_->reader.snapshot();
-    char buf[400];
-    int n = std::snprintf(buf, sizeof buf,
+    int m = std::snprintf(buf + n, sizeof buf - (size_t) n,
                   "ple io: %llu rows, %.1f%% row-cache hits, %llu SSD reads (%.1f MB), read p50 %.0f us p99 %.0f us, "
                   "blocked %.3f ms total (submit %.3f ms), cache %llu/%llu rows",
                   (unsigned long long) s.requests, s.requests ? 100.0 * (double) s.cache_hits / (double) s.requests : 0.0,
                   (unsigned long long) s.reads, (double) s.bytes / 1e6, s.percentile(0.5), s.percentile(0.99),
                   s.wait_us / 1000.0, s.submit_us / 1000.0, (unsigned long long) impl_->reader.cache_size(),
                   (unsigned long long) impl_->reader.cache_capacity());
+    if (m > 0) n += m;
     if (s.keepalive_reads > 0 && n > 0 && n < (int) sizeof buf)
         std::snprintf(buf + n, sizeof buf - (size_t) n, ", SSD kept awake by %llu reads (slowest %.1f ms)",
                       (unsigned long long) s.keepalive_reads, s.keepalive_us_max / 1000.0);
