@@ -184,7 +184,7 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight",
         // Include the split MLA query and KV projection weights.
@@ -216,7 +216,31 @@ struct Pending {
     DevicePtr data;
     DevicePtr packed;   // STRATA_Q8_PACKED=1 copy, or null
     bool inplace_packed = false;
+    /// A merged weight's second half (blk.N.attn_qkv_gate -> attn_qkv | attn_gate): the same allocation, at a row
+    /// offset.  One owner in `weights_`, two refs served from it.
+    WeightRef* ref2 = nullptr;
+    uint64_t ref2_off = 0;
+    uint64_t ref2_bytes = 0;
 };
+
+// llama.cpp writes the two GDN projections that read the same input as one weight, [attn_qkv | attn_gate] along ne1
+// (conversion/qwen4exp.py's _SHARED_INPUT_MERGES).  The engine reads them apart, so both halves are served from the
+// one payload by row offset.  The qkv half is 2*state*k_heads wider than the gate half; geometry_checks.hpp pins the
+// two constants (ssm.state_size 128, ssm.group_count 16), so the split needs no metadata.
+constexpr int64_t kQkvGateFixed = 2 * 128 * 16;
+bool split_qkv_gate(const std::string& name, int64_t ne1, std::string& qkv, std::string& gate,
+                    int64_t& rows_qkv, int64_t& rows_gate) {
+    static const std::string tail = ".attn_qkv_gate.weight";
+    if (name.size() <= tail.size() || name.compare(name.size() - tail.size(), tail.size(), tail) != 0) return false;
+    const int64_t rest = ne1 - kQkvGateFixed;
+    if (rest <= 0 || (rest & 1)) return false;   // not the shape this merge has: let the caller refuse it
+    rows_gate = rest / 2;
+    rows_qkv = ne1 - rows_gate;
+    const std::string prefix = name.substr(0, name.size() - tail.size());
+    qkv = prefix + ".attn_qkv.weight";
+    gate = prefix + ".attn_gate.weight";
+    return true;
+}
 }
 
 bool NativeDense::served_names(const std::vector<std::string>& shards, bool include_ple_key,
@@ -224,10 +248,20 @@ bool NativeDense::served_names(const std::vector<std::string>& shards, bool incl
     try {
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
-            for (const auto& tensor : gguf.tensors())
-                if (eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
-                    tensor.shape.size() == 2)
+            for (const auto& tensor : gguf.tensors()) {
+                if (!(eligible(tensor, include_ple_key) && strata::kernels::native_mmvq_supported(tensor.type) &&
+                      tensor.shape.size() == 2))
+                    continue;
+                // a merged weight serves two names, and the pack holds two shape-only rows for it
+                std::string qkv, gate;
+                int64_t rows_qkv = 0, rows_gate = 0;
+                if (split_qkv_gate(tensor.name, (int64_t) tensor.shape[1], qkv, gate, rows_qkv, rows_gate)) {
+                    out.insert(qkv);
+                    out.insert(gate);
+                } else {
                     out.insert(tensor.name);
+                }
+            }
         }
         return true;
     } catch (const std::exception& error) {
@@ -273,6 +307,27 @@ bool NativeDense::weight_bytes_for(const std::vector<std::string>& shards, Weigh
                     if (l < lb || l >= le) continue;
                 }
                 if (!seen.insert(tensor.name).second) continue;
+                {
+                    std::string qkv_name, gate_name;
+                    int64_t rows_qkv = 0, rows_gate = 0;
+                    if (split_qkv_gate(tensor.name, (int64_t) tensor.shape[1], qkv_name, gate_name, rows_qkv, rows_gate)) {
+                        if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                        const auto a = table.table_.find(qkv_name), b = table.table_.find(gate_name);
+                        if (a == table.table_.end() || b == table.table_.end()) {
+                            err = "native dense: tensor absent from canonical table: " + tensor.name;
+                            return false;
+                        }
+                        if (!a->second.quantized() || !b->second.quantized() ||
+                            a->second.ne0 != (int64_t) tensor.shape[0] || b->second.ne0 != (int64_t) tensor.shape[0] ||
+                            a->second.ne1 != rows_qkv || b->second.ne1 != rows_gate) {
+                            err = "native dense: incompatible split " + tensor.name;
+                            return false;
+                        }
+                        total += alloc_bytes(strata::kernels::native_mmvq_weight_bytes(
+                            tensor.type, (int) tensor.shape[0], (int) tensor.shape[1]));
+                        continue;
+                    }
+                }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
                     err = "native dense: tensor absent from canonical table: " + tensor.name;
@@ -440,6 +495,52 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (!in_range(tensor.name) && tensor.name.find("ple") == std::string::npos) continue;
                 if (!seen.insert(tensor.name).second) {
                     err = "native dense: duplicate tensor " + tensor.name; return false;
+                }
+                {
+                    // blk.N.attn_qkv_gate: one payload, two refs (see split_qkv_gate)
+                    std::string qkv_name, gate_name;
+                    int64_t rows_qkv = 0, rows_gate = 0;
+                    if (split_qkv_gate(tensor.name, (int64_t) tensor.shape[1], qkv_name, gate_name, rows_qkv, rows_gate)) {
+                        if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
+                        auto a = table.table_.find(qkv_name), b = table.table_.find(gate_name);
+                        if (a == table.table_.end() || b == table.table_.end()) {
+                            err = "native dense: tensor absent from canonical table: " + tensor.name; return false;
+                        }
+                        auto& ra = a->second;
+                        auto& rb = b->second;
+                        if (ra.native_data || rb.native_data) { err = "native dense: override already attached"; return false; }
+                        const int64_t ne0 = (int64_t) tensor.shape[0], ne1 = (int64_t) tensor.shape[1];
+                        if (!ra.quantized() || !rb.quantized() || ra.ne0 != ne0 || rb.ne0 != ne0 ||
+                            ra.ne1 != rows_qkv || rb.ne1 != rows_gate) {
+                            err = "native dense: incompatible split " + tensor.name; return false;
+                        }
+                        const uint64_t bytes = strata::kernels::native_mmvq_weight_bytes(tensor.type, (int) ne0, (int) ne1);
+                        void* allocation = nullptr;
+                        auto status = cudaMalloc(&allocation, bytes);
+                        DevicePtr data(allocation);
+                        if (status == cudaSuccess)
+                            status = cudaMemcpy(data.get(), gguf.tensor_data(tensor), bytes, cudaMemcpyHostToDevice);
+                        if (status != cudaSuccess) {
+                            err = "native dense upload " + tensor.name + ": " + cudaGetErrorString(status); return false;
+                        }
+                        max_in = (std::max)(max_in, (int) ne0);
+                        total += bytes;
+                        allocated += alloc_bytes(bytes);
+                        const int64_t layer = layer_of(tensor.name);
+                        if (layer >= 0) {
+                            if (per_layer.size() <= (size_t) layer) per_layer.resize((size_t) layer + 1, 0);
+                            per_layer[(size_t) layer] += bytes;
+                        }
+                        if (strata::core::manifest::enabled())
+                            strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
+                        const uint64_t row = bytes / (uint64_t) ne1;
+                        Pending item{&ra, (int) tensor.type, row * (uint64_t) rows_qkv, std::move(data), DevicePtr(), false};
+                        item.ref2 = &rb;
+                        item.ref2_off = row * (uint64_t) rows_qkv;
+                        item.ref2_bytes = row * (uint64_t) rows_gate;
+                        pending.push_back(std::move(item));
+                        continue;
+                    }
                 }
                 auto found = table.table_.find(tensor.name);
                 if (found == table.table_.end()) {
@@ -641,6 +742,12 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
             item.ref->native_type = item.type;
             item.ref->native_bytes = item.bytes;
             item.ref->native_q8_1 = scratch.get();
+            if (item.ref2 != nullptr) {   // the merged weight's second half: same allocation, later rows
+                item.ref2->native_data = static_cast<const char*>(item.data.get()) + item.ref2_off;
+                item.ref2->native_type = item.type;
+                item.ref2->native_bytes = item.ref2_bytes;
+                item.ref2->native_q8_1 = scratch.get();
+            }
             if (item.inplace_packed) {
                 strata::kernels::native_q8_0_packed_register(item.data.get(), item.data.get(), (int) item.ref->ne0,
                                                              (int) item.ref->ne1);
