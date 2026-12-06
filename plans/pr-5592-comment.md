@@ -1,0 +1,9 @@
+**What changed since the previous push (`dc15bda04`)** — the branch is now on current `main`, and the numbers were finished rather than started:
+
+- Merged `main` at `f60fcb314` (**v0.2.28**): clean, no measured engine file touched, `terminal/setup.py` merged around the Thor code. The PR diff went from a stale-base 10,352 files to **252 files**.
+- **Hy4-Flash SQ-64 arms re-run against each other** (interleaved, twice each, warm cache). The earlier single-pass table was misleading — the 9.0 tok/s baseline row was a cold-page-cache artifact. Real numbers: 17.2 tok/s serial / 16.5 four-up at 32K; `--draft off` −19.5 %, expert budget 40→24 GiB −27 %, Engram shard on −17 % serial, `--max-context 131072` free (+0.7 %), `--chunk 2048` no effect. The new `hy4-sq64/README.md` says which rows are controlled and which is the first pass kept as run.
+- **Spill guard counted, not widened**: 76 instances not allowed on the fat ARM build (34 `sm_110`, 42 `sm_121`), mostly q36 fused-prefill kernels; `cuda_spill_baseline.json` has no arm64 entry, and the guard skips in the test build. Per-library table plus the raw census in the December report.
+- **Raw test outputs kept** in `docs/bench-results/2026-12-05-community-jetson-thor-sm110-0227/tests/` (test transcripts, feed tests, spill census), including 81 passed / 2 skipped on the v0.2.28 merge.
+- Two claims softened to what was actually done: the four `ctest` failures are **not** re-baselined against unmodified `main` in this pass, and `STRATA_PF_FUSED` is the integrated-device default (`arch_defaults.igpu_fused_prompt_default`), not this table owning it — with a question for whoever gates the fused prompt experts on integrated parts: dropping it measured +2.3 % serial in a single round here, against the +11 % prefill gain measured in November on a much smaller engine.
+
+Nothing here is re-measured on a v0.2.28 build; the report headers say which revision each number belongs to.
