@@ -9910,6 +9910,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_FORK_QDEDUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 202,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "570e71a2fd",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "570e71a2fd",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "core",
+   "note": "[auto] on unless set to 0 (src/core/verify.cpp:202)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_FS_ADMIT",
    "backends": [
     "cuda-hip"
@@ -59644,6 +59677,39 @@
    "status": "research",
    "owner": "core",
    "note": "[reviewed] Neutral prefill, decode slower on R9700; experiment without shipped verdict. [phaseA-tests/r9700/notes-r9700.md:624]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QIL_Z",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 206,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "8d8be5d1a7",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "8d8be5d1a7",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "core",
+   "note": "[auto] on unless set to 0 (src/core/verify.cpp:206)",
    "retire_after": "",
    "retired_in": ""
   },
