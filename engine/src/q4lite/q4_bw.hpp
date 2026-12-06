@@ -281,6 +281,18 @@ inline bool hc_prefill_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW
 inline bool spec_boost_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_SPEC_BOOST", false) && !sub_lossless_on(dev, "STRATA_BW_Q4_FIXED_SPEC", false); } // Opt-in adaptive MTP K=4 (default OFF: K=2 is faster & 100% IDENTICAL)
 inline bool host_stage_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HOST_STAGE", true); } // H2D DMA staging of host-overflow MoE experts during prefill (16GB cards, bitwise identical)
 
+// Stage 9 switches (1,000+ tok/s C1: native DFlash2, m=16 Hybrid Tree verify, m16n8k32 verify dense/MoE, Zero-Doorbell WHILE graph)
+inline bool df2_on(int dev = -1)        { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2", true); }        // Native DFlash2 sm_120 drafter reusing q4_vhead_bw
+inline bool tree16_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_TREE16", true); }     // m=16 Hybrid Tree (DFlash2/MTP + runner-up forks + GPU SuffixIndex)
+inline bool win_tc_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_TC", true); }     // m16n8k32 INT8 TC N=2..16 verify (dense trunk + expert-dedup MoE)
+inline bool cond_loop_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_COND_LOOP", true); }  // Zero-Doorbell cudaGraphConditionalHandle WHILE loop (kill: =0)
+inline bool df2_chain_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2_CHAIN", true); }  // 2-block chained DFlash2 (K=14..15) when block-1 confidence is high
+inline int  win_tc_ns(int dev = -1) {
+    const int ov = env_int_val("STRATA_BW_Q4_WIN_NS", 0);
+    if (ov >= 1 && ov <= 3) return ov;
+    return exact_mode(dev) ? 2 : 1;   // NS=2 exact in EXACT=1 (override =3 for 23-bit), NS=1 in FAST
+}
+
 // =====================================================================================================================
 // Blackwell sm_120 / sm_120a Host + Device Primitives
 // =====================================================================================================================

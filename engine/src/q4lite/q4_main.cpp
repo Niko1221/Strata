@@ -16,6 +16,7 @@
 
 #include "q4_engine.hpp"
 #include "q4_bw.hpp"
+#include "q4_dflash2_bw.hpp"
 #include "q4_serve.hpp"
 #include "q4_tier.hpp"
 #include "q4_mtp.hpp"
@@ -58,6 +59,11 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
+    std::string draft_kind, dflash2, draft_vocab, draft_tap, lookup_sizes;
+    float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
+    int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
+    int suffix_draft = 4;               // --suffix-draft N
+    int draft_cap = 16;                 // --draft-cap N
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
     int mtp_vocab = 65536;
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
@@ -174,6 +180,15 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--bench-window") o.bench_win = next();
         else if (a == "--reps") o.reps = std::atoi(next());
         else if (a == "--mtp") o.mtp = next();
+        else if (a == "--draft") o.draft_kind = next();
+        else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
+        else if (a == "--draft-vocab") o.draft_vocab = next();
+        else if (a == "--draft-tap") o.draft_tap = next();
+        else if (a == "--draft-conf") o.draft_conf = static_cast<float>(std::atof(next()));
+        else if (a == "--draft-cap") o.draft_cap = std::atoi(next());
+        else if (a == "--tree") { const int v = std::atoi(next()); o.df2_tree_n = (v <= 0) ? 8 : (v == 1 ? 16 : std::min(16, std::max(2, v))); }
+        else if (a == "--suffix-draft") o.suffix_draft = std::atoi(next());
+        else if (a == "--lookup-sizes") o.lookup_sizes = next();
         else if (a == "--spec") o.spec = std::atoi(next());
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
@@ -285,6 +300,11 @@ int main(int argc, char** argv) {
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
+    const bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
+    if (want_df2 && o.mtp.empty()) {
+        const uint64_t df2_res = q4_dflash2_reserve_mib(o.max_tokens, std::max(1, o.parallel));
+        if (o.vram_reserve_mb < df2_res) o.vram_reserve_mb = df2_res;
+    }
 #if defined(STRATA_USE_HIP)
     // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
     // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
@@ -564,6 +584,17 @@ int main(int argc, char** argv) {
         if (o.mtp_screen && !mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
         std::printf("%s\n", mtp.report().c_str());
     }
+    Q4Dflash2 df2;
+    Q4Dflash2Runner df2_runner;
+    const bool use_df2 = want_df2;
+    const int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : (bw::tree16_on(o.device) ? 16 : 8);
+    const float eff_draft_conf = (o.draft_conf >= 0.0f) ? o.draft_conf : (bw::enabled(o.device) ? 0.35f : 0.0f);
+    if (use_df2) {
+        if (!df2.load(o.dflash2, o.device, err)) { std::fprintf(stderr, "DFlash2 load: %s\n", err.c_str()); return 1; }
+        if (!df2.init(model, eng.stream(), err)) { std::fprintf(stderr, "DFlash2 init: %s\n", err.c_str()); return 1; }
+        if (!o.serve && !df2_runner.init(eng, df2, err)) { std::fprintf(stderr, "DFlash2 runner: %s\n", err.c_str()); return 1; }
+        std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+    }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
         if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }
@@ -656,6 +687,11 @@ int main(int argc, char** argv) {
             sc.mtp = &mtp; sc.spec_k = eff_spec; sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = eff_tau;
             if (eff_tau > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1);
         }
+        if (use_df2) {
+            sc.dflash2 = &df2;
+            sc.df2_tree_n = eff_df2_tree_n;
+            sc.draft_conf = eff_draft_conf;
+        }
         sc.slots = eng.slots();
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
@@ -720,11 +756,51 @@ int main(int argc, char** argv) {
             }
             const double dg = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
             std::printf("prompt %zu (%zu tokens): prefill %.2f s; plain decode %d tokens %.2f s (%.2f tok/s)\n", pi, ids.size(), pf, o.gen, dg, (o.gen - 1) / std::max(1e-9, dg));
-            if (plist.size() == 1 && !use_mtp) {
+            if (plist.size() == 1 && !use_mtp && !use_df2) {
                 std::printf("ids:");
                 for (int t : out) std::printf(" %d", t);
                 std::printf("\n");
                 if (eo.profile) std::printf("decode profile:\n%s", eng.profile_report(true).c_str());
+            }
+            if (use_df2) {
+                int first_tok = -1;
+                double df2_pf_ms = 0.0;
+                Q4Dflash2Runner::Stats dst;
+                if (eo.profile) eng.profile_report(true);
+                if (!df2_runner.prefill(eng, df2, ids.data(), static_cast<int>(ids.size()), first_tok, df2_pf_ms, err)) {
+                    std::fprintf(stderr, "dflash2 prefill: %s\n", err.c_str()); return 1;
+                }
+                const std::vector<int> no_stops;
+                if (!df2_runner.decode_greedy(eng, df2, first_tok, o.gen, no_stops, eff_df2_tree_n, eff_draft_conf, sout, dst, err)) {
+                    std::fprintf(stderr, "dflash2 decode: %s\n", err.c_str()); return 1;
+                }
+                size_t first_diff = 0;
+                while (first_diff < out.size() && first_diff < sout.size() && out[first_diff] == sout[first_diff]) ++first_diff;
+                const bool same = (out == sout);
+                const double tps = (dst.tokens - 1) / std::max(1e-9, dst.ms_decode / 1000.0);
+                const double tpr = dst.rounds ? (dst.tokens - 1.0) / dst.rounds : 0.0;
+                const double ms_rd = dst.rounds ? dst.ms_decode / dst.rounds : 0.0;
+                std::printf("  dflash2 N=%d: %d tokens, %d rounds (%.2f tok/round, max_acc=%d), decode %.2f s (%.2f tok/s; %.2f ms/round, cond=%d), prefill+taps %.2f s -> %s",
+                            eff_df2_tree_n, dst.tokens, dst.rounds, tpr, dst.max_accept, dst.ms_decode / 1000.0, tps, ms_rd,
+                            dst.used_cond_loop ? 1 : 0, df2_pf_ms / 1000.0, same ? "IDENTICAL" : "DIFFERENT");
+                if (!same) std::printf(" (first difference at token %zu: plain %d, df2 %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
+                std::printf("\n");
+                if (eo.profile) std::printf("dflash2 profile:\n%s", eng.profile_report(true).c_str());
+                if (plist.size() == 1) {
+                    std::printf("ids:");
+                    for (int t : sout) std::printf(" %d", t);
+                    std::printf("\n");
+                }
+                ++n_run;
+                n_same += same;
+                sum_plain_ms += dg * 1000.0;
+                plain_toks += o.gen - 1;
+                sum_spec_ms += dst.ms_decode;
+                spec_toks += dst.tokens - 1;
+                tot.rounds += dst.rounds;
+                tot.emitted += dst.tokens - 1;
+                std::fflush(stdout);
+                continue;
             }
             if (!use_mtp) continue;
             SpecStats st;
@@ -767,7 +843,13 @@ int main(int argc, char** argv) {
             tot.emitted += st.emitted - 1;
             std::fflush(stdout);
         }
-        if (use_mtp) {
+        if (use_df2) {
+            std::printf("SUMMARY: %d / %d prompts identical; plain %.2f tok/s, dflash2 N=%d %.2f tok/s (x%.2f); %.2f tokens/round\n",
+                        n_same, n_run, plain_toks / std::max(1e-9, sum_plain_ms / 1000.0),
+                        eff_df2_tree_n, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0),
+                        (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),
+                        tot.rounds ? double(tot.emitted) / tot.rounds : 0.0);
+        } else if (use_mtp) {
             const int show_k = tot.K > 0 ? tot.K : o.spec;
             std::printf("SUMMARY: %d / %d prompts identical; plain %.2f tok/s, spec K=%d %.2f tok/s (x%.2f); %.2f tokens/round; acceptance per step:", n_same, n_run, plain_toks / std::max(1e-9, sum_plain_ms / 1000.0),
                         show_k, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0), (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),

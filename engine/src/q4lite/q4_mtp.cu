@@ -921,13 +921,13 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
     mtp_.set_need_conf(lk_.mtp_tau > 0.0f);
-    // Avoid per-round host syncs from GPU suffix probing in the hot MTP loop (host --lookup handles suffix drafting)
-    const bool gpu_suf_on = false;
+    // Blackwell Stage 9: enable BwGpuSuffixIndex for MTP + Suffix hybrid m=12..16 windows when m16n8k32 verify TC is active!
+    const bool gpu_suf_on = !host_src && !sampled && bw::tree16_on(eng_.opt.device) && bw::win_tc_on(eng_.opt.device) && eng_.window_ok(12);
     gpu::BwGpuSuffixIndex gpu_suf;
     if (gpu_suf_on && gpu_suf.init(eng_.opt.max_ctx, eng_.stream())) {
         gpu_suf.ingest_host(seq.data(), static_cast<int>(seq.size()), eng_.stream());
     }
-    const int maxN = host_src ? std::max(K + 1, lk_.max_t) : (gpu_suf.d_ring ? std::max(K + 1, 12) : K + 1);
+    const int maxN = host_src ? std::max(K + 1, lk_.max_t) : (gpu_suf.d_ring ? std::max(K + 1, 16) : K + 1);
     int win[16], rep[40];
     std::vector<float> win_lg, copy;
     std::vector<int> scratch, hist;
@@ -953,8 +953,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         } else if (gpu_suf.d_ring) {
             const int room = std::min(std::min(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());
             int32_t tmp[16];
-            const int nd = room >= 3 ? gpu_suf.propose_host(std::min(room - 1, 11), tmp, eng_.stream()) : 0;
-            if (nd >= 2 && eng_.window_ok(nd + 1)) {
+            const int nd = room >= 3 ? gpu_suf.propose_host(std::min(room - 1, 15), tmp, eng_.stream()) : 0;
+            if (nd >= std::max(2, K) && eng_.window_ok(nd + 1)) {
                 N = nd + 1;
                 src = kSrcLookup;
                 for (int j = 0; j < nd; ++j) win[1 + j] = tmp[j];

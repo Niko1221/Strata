@@ -48,6 +48,15 @@ inline uint64_t q4_mtp_reserve_mib_bw(int chunk, long long ctx, int slots, bool 
     return static_cast<uint64_t>(std::max(850.0, r));
 }
 
+// Blackwell DFlash2 reserve: pack weights (~145 MiB) + 5-layer KV ring & scratch (~85 MiB) = ~230 MiB
+// (0 MiB extra draft head VRAM because Ultra.strata's q4_vhead_bw S8_K bit-plane head is reused!), plus engine graphs/margin.
+constexpr double kDflash2WeightsAndScratchMib = 230.0;
+inline uint64_t q4_dflash2_reserve_mib(int chunk, int slots = 1) {
+    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
+    const double r = std::ceil(kDflash2WeightsAndScratchMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
+    return static_cast<uint64_t>(std::max(720.0, r));
+}
+
 // What must stay on the card besides the experts: the dense trunk and the engine's own buffers (measured on a 4090: 3273 MiB + 0.72 MiB per chunk token, about 350 MiB per extra slot) plus the reserve.
 inline uint64_t q4_mtp_resident_mib(int chunk, long long ctx, int slots) {
     return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_mtp_reserve_mib(chunk, ctx, slots);

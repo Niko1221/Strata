@@ -45,6 +45,12 @@ struct BwVheadScratch {
     float* part_v = nullptr;          // [max_n][kStage2Blocks]
     int* part_i = nullptr;            // [max_n][kStage2Blocks]
     unsigned int* part_ctr = nullptr; // [max_n]
+    // DFlash2 draft top-16 scratch (reuses resident hi_nibbles + exact S8_K Stage-2 rescore -> 0 MiB extra draft head VRAM!)
+    int8_t* draft_xq = nullptr;       // [8][2048]
+    float* draft_xd = nullptr;        // [8][32]
+    float* draft_xbias = nullptr;     // [8][32]
+    float* draft_cval = nullptr;      // [8][128 * 32]
+    int32_t* draft_cidx = nullptr;    // [8][128 * 32]
     int max_n = 0;
     int V = 0;
     void* arena = nullptr;
@@ -64,5 +70,12 @@ void bw_vhead_scratch_free(BwVheadScratch& sc);
 // Writes greedy token IDs to d_argmax[0..N-1], bit-identical to gemv_s8_split/gemv_s8f + argmax_rows_q4.
 void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x, int N,
                      int* d_argmax, cudaStream_t s);
+
+// 100% CUDA-Graph capturable DFlash2 draft head top-16 reusing resident BwVheadBitplane (0 MiB extra head VRAM!).
+// x_rot [ndraft][2048] MUST be in the FWHT-128 domain (caller runs fwht128 first).
+// Scans 4-bit hi_nibbles via sm_120 m16n8k32 INT8 TC, keeps top-32 per block, merges and re-scores top-32 with
+// exact S8_K dot, writing sorted descending top-16 logits & token ids to out_val[ndraft*16], out_tok[ndraft*16].
+void bw_vhead_draft_topk16(const BwVheadBitplane& bp, BwVheadScratch& sc, const float* x_rot, int ndraft,
+                           float* out_val, int32_t* out_tok, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu

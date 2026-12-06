@@ -114,6 +114,11 @@ void attn_global_release();
 struct AttnVerifyBuf {
     float* tail_save = nullptr;        // [3][ixd]
     float* raw = nullptr;              // [kAttnVerifyMax][ixd]
+    float* k_save = nullptr;           // [kAttnVerifyMax][nkv*hd] normed+roped K for tree commit
+    float* v_save = nullptr;           // [kAttnVerifyMax][nkv*hd] raw V for tree commit
+    float* k_win = nullptr;            // [kAttnVerifyMax][nkv*hd] gathered winning K
+    float* v_win = nullptr;            // [kAttnVerifyMax][nkv*hd] gathered winning V
+    float* raw_win = nullptr;          // [kAttnVerifyMax][ixd]    gathered winning raw indexer keys
     int n = 0, pos0 = 0;
 };
 size_t attn_verify_bytes(const AttnShape& s);
@@ -149,11 +154,14 @@ bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
 // attn_window_commit_dev = the rollback with the accepted count read from device memory (restores the indexer's raw tail and re-appends the kept tokens).
 // Warm each n up once eagerly before capturing it.
 struct AttnWinDev {
-    int32_t* pos_q = nullptr;   // [16 * nh]   rope positions of the query rows
-    int32_t* pos_k = nullptr;   // [16 * nkv]
-    int32_t* pos_i = nullptr;   // [16 * ixh]
-    int32_t* steps = nullptr;   // [16][4] step records
-    int32_t* posc = nullptr;    // [16] positions of the commit's re-append (-1 = skipped)
+    int32_t* pos_q = nullptr;     // [16 * nh]   rope positions of the query rows
+    int32_t* pos_k = nullptr;     // [16 * nkv]
+    int32_t* pos_i = nullptr;     // [16 * ixh]
+    int32_t* steps = nullptr;     // [16][4] step records (logical pos = pos0 + depth[t])
+    int32_t* posc = nullptr;      // [16] positions of the commit's re-append (-1 = skipped)
+    int32_t* steps_kv = nullptr;  // [16][4] provisional KV cell step records (cell = pos0 + t)
+    int32_t* steps_win = nullptr; // [16][4] winning KV cell step records (cell = pos0 + min(t, keep-1))
+    int32_t* pos0_save = nullptr; // [1]     saved *pos0_dev from attn_win_set_tree_dev
 };
 size_t attn_win_dev_bytes(const AttnShape& s);
 bool attn_win_dev_assign(const AttnShape& s, void* base, AttnWinDev& out);
@@ -164,6 +172,14 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
                      const float* k_proj, const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
 bool attn_window_commit_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, const AttnWinDev& d, const AttnVerifyBuf& vb, int n, const int32_t* keep_dev,
                             cudaStream_t stream, std::string& err);
+
+// Blackwell Stage 9: graph-capturable m<=16 tree verify + commit (100% greedy bit-identical to T=1).
+void attn_win_set_tree_dev(const AttnShape& s, const AttnWinDev& d, const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t stream);
+bool attn_window_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n,
+                          const int32_t* d_anc, const float* q_proj, const float* k_proj, const float* v_proj, const float* idx_qk, float* out,
+                          cudaStream_t stream, std::string& err);
+bool attn_window_commit_tree_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnWinDev& d, const AttnVerifyBuf& vb, int n,
+                                 const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t stream, std::string& err);
 
 // the state after the first n_keep tokens of the window attn_run(..., vb) processed (0 <= n_keep <= vb.n): KV needs nothing (positions are overwritten), the indexer's
 // tail is restored and the kept tokens' raw keys re-appended

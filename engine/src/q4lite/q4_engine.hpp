@@ -22,6 +22,7 @@ namespace strata::kernels { class PleTable; }
 namespace strata::q4lite {
 
 class KvElastic;   // q4_kv_elastic.hpp
+namespace gpu { struct BwTree16Dev; }   // q4_tree_bw.hpp
 
 struct EngineOptions {
     int max_tokens = 256;        // tokens per forward() call
@@ -115,6 +116,26 @@ public:
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
     SpecDev spec_dev() const;
+    // Blackwell Stage 9: DFlash2 block-input tap capture, m<=16 Tree16 single-graph verify+commit, and Zero-Doorbell Conditional WHILE Graph.
+    bool enable_taps(const std::vector<int>& layers, std::string& err);
+    const float* taps_dev() const;
+    float* taps_win_dev() const;
+    int taps_width() const;
+    bool has_ple() const;
+    bool spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
+                          const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag = 0);
+    void spec_tree_finish(int keep, const int* accepted_toks);
+    struct CondLoopResult {
+        int n_emitted = 0;
+        int n_rounds = 0;
+        int total_accepted = 0;
+        int next_anchor = 0;
+        bool hit_eos = false;
+    };
+    bool spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_new, int max_iters,
+                            const int* stop_ids, int n_stop,
+                            const std::function<bool(cudaStream_t, std::string&)>& post_commit,
+                            std::vector<int>& out_tokens, CondLoopResult& res, std::string& err);
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
     cudaStream_t stream() const;

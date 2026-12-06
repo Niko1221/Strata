@@ -265,14 +265,22 @@ public:
                 } else {
                     MX_CK(cudaDeviceSynchronize(), err);
                 }
-                // the window kernels (n = 2..4), eagerly once: verify + commit of one GDN and one attention layer
+                // the window kernels (n = 2..4, 8, 12, 16), eagerly once: verify + commit of one GDN and one attention layer
                 int gfirst = -1;
                 for (int il = 0; il < nl && gfirst < 0; ++il) if (!c.is_full[il]) gfirst = il;
                 const int32_t one = 1;
                 cudaMemcpy(gsc_.keep, &one, 4, cudaMemcpyHostToDevice);
-                cudaMemset(pj_qkv_, 0, (size_t) 4 * c.conv_dim() * 4); cudaMemset(pj_z_, 0, (size_t) 4 * c.val_dim() * 4);
-                cudaMemset(pj_a_, 0, (size_t) 4 * gs_.hv * 4); cudaMemset(pj_b_, 0, (size_t) 4 * gs_.hv * 4);
-                for (int n = 2; n <= 4 && win_ok_; ++n) {
+                cudaMemset(pj_qkv_, 0, (size_t) kGdnVerifyMax * c.conv_dim() * 4);
+                cudaMemset(pj_z_, 0, (size_t) kGdnVerifyMax * c.val_dim() * 4);
+                cudaMemset(pj_a_, 0, (size_t) kGdnVerifyMax * gs_.hv * 4);
+                cudaMemset(pj_b_, 0, (size_t) kGdnVerifyMax * gs_.hv * 4);
+                cudaMemset(pj_q_, 0, (size_t) kAttnVerifyMax * 2 * c.q_dim() * 4);
+                cudaMemset(pj_k_, 0, (size_t) kAttnVerifyMax * c.kv_dim() * 4);
+                cudaMemset(pj_v_, 0, (size_t) kAttnVerifyMax * c.kv_dim() * 4);
+                cudaMemset(pj_ix_, 0, (size_t) kAttnVerifyMax * as_.ix_width() * 4);
+                const int warm_ns[] = {2, 3, 4, 8, 12, 16};
+                for (int n : warm_ns) {
+                    if (!win_ok_) break;
                     std::string e2;
                     attn_win_set_pos(as_, win_, 8, n, own_);
                     bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
@@ -659,6 +667,61 @@ public:
 
     void window_committed(int pos0, int n_keep) override {
         for (int il = 0; il < nl_ * T_; ++il) { pos_[il] = pos0 + n_keep; gdn_[il].pending = false; attn_[il].pending = false; }
+    }
+
+    // ---- Blackwell Stage 9: graph-capturable m<=16 tree verify + commit
+    bool set_window_tree_dev(const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t s, std::string& err) override {
+        if (!m_ || n < 1 || n > kGdnVerifyMax) { err = "set_window_tree_dev: out of range"; return false; }
+        if (bw::l2_on(device_) && gdn_l2_base_ && gdn_l2_bytes_ > 0 && l2_pin_stream_ != s) {
+            bw::configure_blackwell_l2_window(s, gdn_l2_base_, gdn_l2_bytes_, device_);
+            l2_pin_stream_ = s;
+        }
+        attn_win_set_tree_dev(as_, win_, pos0_dev, d_depth, n, s);
+        return true;
+    }
+
+    bool gdn_window_tree(int il, const float* x, const float* xr, int n, const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        G& g = gdn_[il];
+        if (!g.st.S) { err = "gdn_window_tree: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        const GdnLayer& W = m_->layers[il].gdn;
+        const Q4Cfg& c = m_->cfg;
+        gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
+        gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
+        if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+        else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
+        if (!gdn_verify_tree(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, d_parent, d_gdn_save, d_gdn_load, pj_y_, s, err)) return false;
+        L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
+        gemv_dense(W.out, pj_r_, n, y, D_, s);
+        return true;
+    }
+
+    bool attn_window_tree(int il, const float* x, const float* xr, int n, const int32_t* d_anc, float* y, cudaStream_t s, std::string& err) override {
+        namespace L = strata::ling32::gpu;
+        A& a = attn_[il];
+        if (!attn_state_present(a.st)) { err = "attn_window_tree: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+        const AttnLayer& W = m_->layers[il].attn;
+        const Q4Cfg& c = m_->cfg;
+        (void) x;
+        gemv_dense(W.q, xr, n, pj_q_, 2 * c.q_dim(), s);
+        gemv_dense(W.k, xr, n, pj_k_, c.kv_dim(), s);
+        gemv_dense(W.v, xr, n, pj_v_, c.kv_dim(), s);
+        gemv_dense(W.ix_qk, xr, n, pj_ix_, as_.ix_width(), s);
+        if (!attn_window_tree_dev(as_, a.w, a.st, asc_, win_, a.vb, n, d_anc, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, s, err)) return false;
+        L::fwht128(pj_o_, pj_r_, n, c.q_dim(), s);
+        gemv_dense(W.o, pj_r_, n, y, D_, s);
+        return true;
+    }
+
+    bool commit_window_tree(int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {
+        for (int il = 0; il < nl_ * T_; ++il) {
+            if (gdn_[il].st.S) {
+                if (!gdn_commit_tree_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, d_win_slots, keep_dev, s, err)) return false;
+            } else if (attn_state_present(attn_[il].st)) {
+                if (!attn_window_commit_tree_dev(as_, attn_[il].w, attn_[il].st, asc_, win_, attn_[il].vb, n, d_win_slots, keep_dev, s, err)) return false;
+            }
+        }
+        return true;
     }
 
     void sync_gdn_pos(int pos) override {

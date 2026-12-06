@@ -1,11 +1,13 @@
 // src/q4lite/q4_tree_bw.hpp - Blackwell sm_120 GPU SuffixIndex / PLD + 16-Node Confidence-Fork Tree Verifier.
 //
 // Provides:
-//   1. BwGpuSuffixIndex: Lock-free device-resident 65,536-bucket rolling 2/3/4-gram suffix hash table
-//      for zero-CPU-overhead prompt-lookup drafting (PLD) up to N <= 16.
-//   2. BwSpecTree16: 16-node Blackwell Hybrid Tree (Slot 0 = anchor, Slots 1..7 = MTP chain,
-//      Slots 8..11 = top-2 runner-up confidence forks, Slots 12..15 = GPU SuffixIndex/PLD graft)
-//      with lossless longest-path greedy verification (100% bit-identical to target T=1!).
+//   1. BwGpuSuffixIndex: Lock-free device-resident 65,536-bucket rolling 2/3-gram suffix hash table
+//      with device-resident d_ring_len for 100% CUDA-Graph capturable zero-sync PLD up to N <= 16.
+//   2. BwSpecTree16 / BwTree16Dev: 16-node Blackwell Hybrid Tree
+//      (Slot 0 = anchor, Slots 1..7 = DFlash2/MTP chain, Slots 8..11 = runner-up confidence forks,
+//       Slots 12..15 = GPU SuffixIndex/PLD graft, OR 2-block chained DFlash2 K=14..15)
+//      with 100% GPU-resident tree build, longest-path greedy accept, GDN SMEM-checkpoint scheduling,
+//      and winning-path tap compaction (100% bit-identical to target T=1!).
 #pragma once
 
 #include <cuda_runtime.h>
@@ -20,12 +22,12 @@ struct BwGpuSuffixIndex {
     static constexpr int kMask    = kBuckets - 1;
     static constexpr int kMaxDraft = 15;
 
-    // Each bucket stores [tag_u32, next_tok_0..3] packed into 5 int32s (or ring position into d_ring)
     int32_t* d_ring = nullptr;      // [ring_cap] rolling token history on device
     int32_t* d_table = nullptr;     // [kBuckets] last ring position where 3-gram hash occurred (-1 = empty)
     int32_t* d_table2 = nullptr;    // [kBuckets] last ring position where 2-gram hash occurred (-1 = empty)
     int32_t* d_out_toks = nullptr;  // [16] proposed draft tokens
     int32_t* d_out_len = nullptr;   // [1] proposed draft length (0..15)
+    int32_t* d_ring_len = nullptr;  // [1] device-resident ring_len (for zero-sync graph capture!)
     int ring_cap = 0;
     int ring_len = 0;
 
@@ -37,8 +39,12 @@ struct BwGpuSuffixIndex {
     void ingest_host(const int32_t* h_toks, int n, cudaStream_t s);
     void ingest_dev(const int32_t* d_toks, int n, cudaStream_t s);
 
+    // 100% CUDA-Graph capturable ingest of `*d_keep` (<= max_n) committed tokens from device memory (0 host syncs!).
+    void ingest_dev_keep(const int32_t* d_toks, const int32_t* d_keep, int max_n, cudaStream_t s);
+
     // Propose up to `max_draft` (<= 15) continuation tokens matching the trailing 3-gram (or 2-gram fallback).
     void propose_dev(int max_draft, cudaStream_t s);
+    void propose_dev_dyn(int max_draft, cudaStream_t s);   // reads *d_ring_len on device (CUDA-Graph safe!)
     int  propose_host(int max_draft, int32_t* h_out, cudaStream_t s);
 };
 
@@ -53,11 +59,7 @@ struct BwSpecTree16Window {
     std::array<BwSpecTree16Node, 16> nodes{};
 };
 
-// Build the 16-node Blackwell Hybrid Verify Tree:
-//   - Slot 0:        committed anchor token
-//   - Slots 1..7:    primary MTP chain (0->1->2->3->4->5->6->7)
-//   - Slots 8..11:   top-2 runner-up confidence forks (0->8->9, 1->10, 2->11)
-//   - Slots 12..15:  GPU SuffixIndex / PLD graft (0->12->13->14->15)
+// Build the 16-node Blackwell Hybrid Verify Tree (host helper).
 BwSpecTree16Window bw_build_tree16(int32_t anchor_tok,
                                    const int32_t mtp_chain[7],
                                    const int32_t runner_up_forks[4],
@@ -68,7 +70,63 @@ struct BwTreeVerifyOutcome {
     std::vector<int32_t> winning_slots;    // exact slot path [0, s1, ...] to commit
 };
 
-// Lossless greedy tree verifier: picks the longest path matching target_argmax[u] (100% bit-exact!).
+// Lossless greedy tree verifier (host helper): picks the longest path matching target_argmax[u] (100% bit-exact!).
 BwTreeVerifyOutcome bw_verify_tree16(const BwSpecTree16Window& win, const int32_t target_argmax[16]);
+
+// =====================================================================================================================
+// 100% GPU-Resident Tree16 State & Kernels (CUDA-Graph & Zero-Doorbell Conditional-Loop Safe!)
+// =====================================================================================================================
+static constexpr int kBwTreeMaxGdnSave = 6;   // max distinct branch parents in a 16-node tree (6 * 4 KiB = 24 KiB SMEM)
+
+struct BwTree16Dev {
+    int32_t*  d_tokens        = nullptr;  // [16] token ids of tree nodes 0..N-1
+    int32_t*  d_parent        = nullptr;  // [16] parent[0] = -1, 0 <= parent[t] < t
+    int32_t*  d_depth         = nullptr;  // [16] depth[0] = 0, depth[t] = depth[parent[t]] + 1
+    uint16_t* d_causal_mask   = nullptr;  // [16] bitmask of ancestors of t (incl. t)
+    int32_t*  d_anc           = nullptr;  // [16 * 16] anc[t*16 + d] = ancestor slot at depth d
+    int32_t*  d_gdn_save      = nullptr;  // [16] SMEM checkpoint slot (0..5) to save GDN S after node t, or -1
+    int32_t*  d_gdn_load      = nullptr;  // [16] SMEM checkpoint slot (0..5) to restore GDN S before node t, or -1
+    int32_t*  d_keep          = nullptr;  // [1]  winning path length (1..N)
+    int32_t*  d_win_slots     = nullptr;  // [16] winning slot indices [0, s1, ..., s_{keep-1}]
+    int32_t*  d_accepted_toks = nullptr;  // [16] accepted tokens emitted this round (incl. bonus token at keep-1)
+    int32_t*  d_next_anchor   = nullptr;  // [1]  target_argmax[win_slots[keep-1]]
+    int32_t*  d_is_linear     = nullptr;  // [1]  1 iff win_slots[i] == i for all i < keep
+    void*     arena           = nullptr;
+
+    bool alloc();
+    void destroy();
+};
+
+// Recompute d_depth, d_causal_mask, d_anc, d_gdn_save, d_gdn_load from d_parent[0..N-1] on GPU (< 0.5 us).
+void bw_tree16_finalize_meta_dev(const BwTree16Dev& tr, int N, cudaStream_t s);
+
+// Upload host tokens[N] and parent[N] into tr and finalize all device metadata (for eager / host-driven tests).
+void bw_tree16_upload_host(const BwTree16Dev& tr, const int32_t* h_tokens, const int32_t* h_parent, int N, cudaStream_t s);
+
+// Build N-node (N in [2, 16]) DFlash2 + Runner-Up Forks + GPU SuffixIndex (or 2-block chained DFlash2) tree on GPU!
+// chain_tok / chain_active may be nullptr when 2-block chaining is inactive.
+void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
+                             const int32_t* d_anchor,
+                             const int32_t* d_df2_tok, const float* d_df2_prob,
+                             const int32_t* d_df2_alt, const float* d_df2_alt_prob,
+                             const int32_t* d_df2_alt2_0,
+                             const int32_t* d_chain_tok, const int32_t* d_chain_active,
+                             const int32_t* d_suf_tok, const int32_t* d_suf_len,
+                             cudaStream_t s);
+
+// Build N-node (N in [2, 16]) MTP + GPU SuffixIndex hybrid tree on GPU!
+void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,
+                             const int32_t* d_anchor,
+                             const int32_t* d_mtp_tok, int K_mtp,
+                             const int32_t* d_suf_tok, const int32_t* d_suf_len,
+                             cudaStream_t s);
+
+// Lossless greedy tree verification on GPU: finds exact longest path matching d_target_argmax[u].
+// Writes d_keep, d_win_slots, d_accepted_toks, d_next_anchor, d_is_linear (100% bit-identical to T=1!).
+void bw_tree16_accept_dev(const BwTree16Dev& tr, const int32_t* d_target_argmax, int N, cudaStream_t s);
+
+// Compact winning rows' taps: taps_out[i][0..tap_width-1] = taps_in[win_slots[i]][0..tap_width-1] for i < *d_keep.
+void bw_tree16_gather_taps_dev(const float* taps_in, const int32_t* d_win_slots, const int32_t* d_keep,
+                               int max_keep, int tap_width, float* taps_out, cudaStream_t s);
 
 }  // namespace strata::q4lite::gpu

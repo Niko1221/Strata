@@ -91,4 +91,15 @@ bool gdn_commit(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnS
 bool gdn_commit_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb, int n, const int32_t* keep_dev, cudaStream_t stream,
                     std::string& err);
 
+// Blackwell Tree16 verify & commit (100% bit-exact to T=1 along every root-to-leaf path, 100% CUDA-Graph capturable):
+//   d_parent[16]: parent[0]=-1, 0<=parent[t]<t
+//   d_gdn_save[16], d_gdn_load[16]: SMEM checkpoint slots (0..5 or -1) computed by bw_tree16_finalize_meta_dev
+//   d_win_slots[16]: winning root-to-leaf slots [0, s1, ..., s_{keep-1}] for commit
+bool gdn_verify_tree(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb,
+                     const float* qkv, const float* z, const float* a, const float* b, int N,
+                     const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load,
+                     float* y, cudaStream_t stream, std::string& err);
+bool gdn_commit_tree_dev(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const GdnVerifyBuf& vb,
+                         int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t stream, std::string& err);
+
 }  // namespace strata::q4lite

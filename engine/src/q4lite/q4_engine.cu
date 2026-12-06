@@ -5,6 +5,8 @@
 #include "q4_elastic.hpp"
 #include "q4_lru_bw.hpp"
 #include "q4_prefill_bw.hpp"
+#include "q4_tree_bw.hpp"
+#include "q4_verify_bw.hpp"
 #include "q4_vhead_bw.hpp"
 
 #include "q4_glue.hpp"
@@ -39,6 +41,58 @@ template <class T>
 bool dalloc(T** p, size_t n, const char* what, std::string& err) {
     return cu_ok(cudaMalloc(reinterpret_cast<void**>(p), n * sizeof(T)), what, err);
 }
+
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+// Zero-Doorbell device loop controller for cudaGraphConditionalHandle WHILE loop.
+// state[5]: {0: n_emitted, 1: n_rounds, 2: total_accepted, 3: next_anchor, 4: hit_eos}
+// params[4]: {0: max_new, 1: max_iters, 2: n_stop, 3: max_ctx}
+__global__ void k_bw_cond_loop_step(cudaGraphConditionalHandle handle,
+                                    const int32_t* __restrict__ d_win_toks,
+                                    const int32_t* __restrict__ d_keep,
+                                    const int32_t* __restrict__ d_next_anchor,
+                                    int32_t* __restrict__ d_p0,
+                                    const int32_t* __restrict__ d_stops,
+                                    const int32_t* __restrict__ d_params,
+                                    int32_t* __restrict__ d_state,
+                                    int32_t* __restrict__ d_out,
+                                    int out_cap,
+                                    int N) {
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const int keep       = max(1, min(*d_keep, N));
+    const int next_anc   = *d_next_anchor;
+    const int max_new    = d_params[0];
+    const int max_iters  = d_params[1];
+    const int n_stop     = d_params[2];
+    const int max_ctx    = d_params[3];
+
+    int emitted  = d_state[0];
+    int rounds   = d_state[1] + 1;
+    int tot_acc  = d_state[2] + keep;
+    int hit_eos  = d_state[4];
+
+    // Newly generated tokens in this round: d_win_toks[0..keep-1] (= target_argmax[win_slots[0..keep-1]]).
+    for (int i = 0; i < keep; ++i) {
+        if (hit_eos || emitted >= max_new) break;
+        const int tok = d_win_toks[i];
+        if (emitted < out_cap) d_out[emitted] = tok;
+        ++emitted;
+        for (int s = 0; s < n_stop; ++s) {
+            if (tok == d_stops[s]) { hit_eos = 1; break; }
+        }
+    }
+
+    const int new_p0 = (*d_p0) + keep;
+    *d_p0 = new_p0;
+    d_state[0] = emitted;
+    d_state[1] = rounds;
+    d_state[2] = tot_acc;
+    d_state[3] = next_anc;
+    d_state[4] = hit_eos;
+
+    const unsigned int cont = (!hit_eos && emitted < max_new && rounds < max_iters && (new_p0 + N <= max_ctx)) ? 1u : 0u;
+    cudaGraphSetConditional(handle, cont);
+}
+#endif
 
 // the routed-expert math of one layer (KEXP's kernels: per-expert codes 1..8; xr is the FWHT-128 rotated input)
 struct MoeScratch {
@@ -178,6 +232,32 @@ struct Q4Engine::Impl {
     float** d_ple_hist_tab = nullptr;
     std::map<uint64_t, cudaGraphExec_t> gbatch;
     std::map<uint64_t, int> gbatch_state;
+    // Blackwell Stage 9: DFlash2 block-input taps + Tree16 single-graph verify+commit + Zero-Doorbell Conditional WHILE Graph
+    std::vector<int> tap_layers;
+    int tap_slot[64] = {};
+    int n_taps = 0;
+    float* d_taps = nullptr;
+    float* d_taps_win = nullptr;
+    bool tree_req = false;
+    bool cond_req = false;
+    const gpu::BwTree16Dev* tree_cur = nullptr;
+    const int* tree_h_ids = nullptr;
+    const int* tree_h_parent = nullptr;
+    const int32_t* active_tree_parent = nullptr;
+    int tree_tag = 0;
+    std::function<bool(cudaStream_t, std::string&)> tree_post;
+    std::map<uint64_t, cudaGraphExec_t> gtree;
+    std::map<uint64_t, int> gtree_state;
+    std::map<uint64_t, cudaGraphExec_t> gcond;
+    int32_t* d_cond_out = nullptr;
+    int32_t* d_cond_stops = nullptr;
+    int32_t* d_cond_params = nullptr;
+    int32_t* d_cond_state = nullptr;
+    int cond_out_cap = 0;
+    int cond_max_new = 0, cond_max_iters = 0, cond_n_stop = 0;
+    const int* cond_stops_host = nullptr;
+    std::vector<int>* cond_out_vec = nullptr;
+    Q4Engine::CondLoopResult* cond_res = nullptr;
     // forward_segments: the joint read of several prompts; segment j = n[j] consecutive tokens of slot sg_slot[j] from position sg_pos[j], starting at row sg_row0[j].  sg_lrow = the rows whose logits are wanted
     bool seg = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
@@ -248,6 +328,11 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         if ((pd && pd[0] == '1' && ccmaj >= 9) || (!pd && bw::pdl_on(opt.device) && ccmaj >= 9)) strata::ling32::gpu::g_pdl_on = true;
     }
     gpu::bw_prefill_warmup(opt.device);
+    if (bw::win_tc_on(opt.device)) {
+        if (!gpu::bw_verify_init(opt.device)) {
+            std::fprintf(stderr, "q4lite bw: verify TC workspace unavailable\n");
+        }
+    }
 #endif
 #if defined(STRATA_USE_HIP)
     {   // AMD wave32 WMMA (gfx11 / gfx12): the trunk projections of prompt batches go through Ling's WMMA GEMM (exact integer weights, group-scaled hi/lo activations, tc mode 2), as the Ling engine's defaults do;
@@ -455,6 +540,21 @@ void Q4Engine::destroy() {
     for (auto& kv : I.gbatch) if (kv.second) cudaGraphExecDestroy(kv.second);
     I.gbatch.clear();
     I.gbatch_state.clear();
+    for (auto& kv : I.gtree) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.gtree.clear();
+    I.gtree_state.clear();
+    for (auto& kv : I.gcond) if (kv.second) cudaGraphExecDestroy(kv.second);
+    I.gcond.clear();
+    if (I.d_taps) { cudaFree(I.d_taps); I.d_taps = nullptr; }
+    if (I.d_taps_win) { cudaFree(I.d_taps_win); I.d_taps_win = nullptr; }
+    I.tap_layers.clear();
+    I.n_taps = 0;
+    if (I.d_cond_out) { cudaFree(I.d_cond_out); I.d_cond_out = nullptr; }
+    if (I.d_cond_stops) { cudaFree(I.d_cond_stops); I.d_cond_stops = nullptr; }
+    if (I.d_cond_params) { cudaFree(I.d_cond_params); I.d_cond_params = nullptr; }
+    if (I.d_cond_state) { cudaFree(I.d_cond_state); I.d_cond_state = nullptr; }
+    I.cond_out_cap = 0;
+    gpu::bw_verify_release();
     if (I.d_bslot) { cudaFree(I.d_bslot); I.d_bslot = nullptr; }
     if (I.d_ple_hist_tab) { cudaFree(I.d_ple_hist_tab); I.d_ple_hist_tab = nullptr; }
     if (I.d_keep) { cudaFree(I.d_keep); I.d_keep = nullptr; }
@@ -695,13 +795,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     ++prof_calls_;
     if (!m_->embed.p && !m_->h_embed) { err = "embed_tokens is neither on the device nor on the host"; return false; }
-    if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
-    if (!m_->embed.p) {   // host-resident embedding table: gather the rows of the N tokens
-        for (int i = 0; i < N; ++i) {
-            if (ids[i] < 0 || ids[i] >= c.V) { err = "forward: token id out of range"; return false; }
-            std::memcpy(I.h_embstage + static_cast<size_t>(i) * I.embrow_bytes, m_->h_embed + static_cast<size_t>(ids[i]) * I.embrow_bytes, I.embrow_bytes);
+    if (ids != nullptr) {
+        if (!cu_ok(cudaMemcpyAsync(I.d_ids, ids, N * sizeof(int), cudaMemcpyHostToDevice, s), "ids H2D", err)) return false;
+        if (!m_->embed.p) {   // host-resident embedding table: gather the rows of the N tokens
+            for (int i = 0; i < N; ++i) {
+                if (ids[i] < 0 || ids[i] >= c.V) { err = "forward: token id out of range"; return false; }
+                std::memcpy(I.h_embstage + static_cast<size_t>(i) * I.embrow_bytes, m_->h_embed + static_cast<size_t>(ids[i]) * I.embrow_bytes, I.embrow_bytes);
+            }
+            if (!cu_ok(cudaMemcpyAsync(I.d_embrows, I.h_embstage, static_cast<size_t>(N) * I.embrow_bytes, cudaMemcpyHostToDevice, s), "embed rows H2D", err)) return false;
         }
-        if (!cu_ok(cudaMemcpyAsync(I.d_embrows, I.h_embstage, static_cast<size_t>(N) * I.embrow_bytes, cudaMemcpyHostToDevice, s), "embed rows H2D", err)) return false;
     }
 
     const float* const* embd_in = I.embd_rows;   // pictures: consumed by this call (set_embd_rows)
@@ -735,13 +837,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
+        const bool use_win_tc = I.win_mode && N >= 2 && N <= 16 && bw::win_tc_on(opt.device) && c.hc == 4 && D == 2048 && c.hc_rank == 256;
         if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
-        } else if (!no_fuse && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (!no_fuse && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
+        } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
@@ -759,7 +862,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
 #endif
             if (!fast_hc_done) {
-                if (!no_fuse && N >= 16 && bw::hc_prefill_on(opt.device) && D == 2048 && c.hc_rank == 256) {
+                if (!no_fuse && (N >= 16 || use_win_tc) && (bw::hc_prefill_on(opt.device) || use_win_tc) && D == 2048 && c.hc_rank == 256) {
                     gpu::hc_norm_rot_prefill(I.h, hw.norm, c.hc, D, c.eps, N, I.hn, I.rot, st);
                     gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
                     gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
@@ -794,9 +897,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #else
         const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
 #endif
-        const bool sh_tc = N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
+        const bool sh_win_tc = I.win_mode && N >= 2 && N <= 16 && bw::win_tc_on(opt.device) &&
+                               gpu::bw_verify_dense(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, opt.device, s2) &&
+                               gpu::bw_verify_dense(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, opt.device, s2);
+        const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
                            gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
-        if (sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // prefill batches: two tensor-core GEMMs + the SwiGLU
+        if (sh_win_tc || sh_tc) gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // verify & prefill batches: tensor-core GEMMs + SwiGLU
         else L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
@@ -831,8 +937,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #endif
         gpu::Q8Blk* q8_in = (I.xr_q8 && N <= 64) ? I.xr_q8 : nullptr;
         gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
-        const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : (I.win_mode ? 0 : opt.moe_tc_min_n);
-        moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);
+        bool moe_win_tc_done = false;
+#if !defined(STRATA_USE_HIP)
+        if (I.win_mode && N >= 2 && N <= 16 && bw::win_tc_on(opt.device)) {
+            unsigned cmask = 0;
+            for (int ci = 0; ci < 16; ++ci) if (m_->has_code[ci]) cmask |= (1u << ci);
+            const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
+            moe_win_tc_done = gpu::bw_verify_moe(m_->d_sec4, m_->d_experts, il * c.n_exp, sp, I.ridx,
+                                                 N, c.top_k, c.n_exp, D, c.I_moe, cmask,
+                                                 I.xr, I.gu, I.act, I.ye, opt.device, st);
+        }
+#endif
+        if (!moe_win_tc_done) {
+            const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : (I.win_mode ? 0 : opt.moe_tc_min_n);
+            moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);
+        }
 #if !defined(STRATA_USE_HIP)
         if (pf_stage_active) {
             cudaEventRecord(I.ev_moe_done[pf_slot], st);
@@ -848,7 +967,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 16 && !I.seg && logits == nullptr &&
-                              (argmax_out != nullptr || (I.win_req && !I.win_sample));
+                              (argmax_out != nullptr || (I.win_req && !I.win_sample) || I.tree_req);
     auto f_final = [&](cudaStream_t st) {
         f_hc_read(m_->mixer, false, st);
         if (n_logits > 0 && I.seg) {   // the last row of each segment that wants logits
@@ -884,6 +1003,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const int32_t* cx = k == I.cur ? I.ple_ctx : I.slots[k].ctx;
                     I.hash.rows(ids + i, 1, cx, I.ple_rows.data() + i * stride);
                 }
+            } else if (I.tree_req && I.tree_h_ids && I.tree_h_parent) {
+                const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
+                for (int t = 0; t < N; ++t) {
+                    int32_t ctx_t[2];
+                    if (t == 0) {
+                        ctx_t[0] = I.ple_ctx[0];
+                        ctx_t[1] = I.ple_ctx[1];
+                    } else {
+                        const int p1 = I.tree_h_parent[t];
+                        const int p2 = (p1 > 0) ? I.tree_h_parent[p1] : -1;
+                        ctx_t[0] = (p2 >= 0) ? I.tree_h_ids[p2] : ((p1 == 0) ? I.ple_ctx[1] : I.ple_ctx[0]);
+                        ctx_t[1] = (p1 >= 0) ? I.tree_h_ids[p1] : I.ple_ctx[1];
+                    }
+                    I.hash.rows(I.tree_h_ids + t, 1, ctx_t, I.ple_rows.data() + static_cast<size_t>(t) * stride);
+                }
             } else {
                 I.hash.rows(ids, N, I.ple_ctx, I.ple_rows.data());
             }
@@ -913,6 +1047,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 gpu::ple_conv_add(I.h + static_cast<size_t>(i) * HD, I.ple_gv + static_cast<size_t>(i) * HD, I.ple_gvn + static_cast<size_t>(i) * HD, Ly.ple.conv,
                                   k == I.cur ? I.ple_hist : I.slots[k].hist, I.ple_tmp, 1, HD, c.ple_conv_k, c.ngram, st);
             }
+        } else if (I.win_mode && I.active_tree_parent != nullptr) {
+            gpu::ple_conv_only_tree(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.active_tree_parent, N, HD, c.ple_conv_k, c.ngram, st);
         } else if (I.win_mode) gpu::ple_conv_only(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, N, HD, c.ple_conv_k, c.ngram, st);   // a verify window leaves the history to ple_hist_commit
         else gpu::ple_conv_add(I.h, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, N, HD, c.ple_conv_k, c.ngram, st);
     };
@@ -920,9 +1056,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // STRATA_Q4_D_PLE (default on, =0 off) (decode graph, one token): the PLE rows are only ISSUED here (the SSD reads run on the reader's thread) and collected just before the segment that holds the PLE layer, so the
     // GPU runs embed + the layers before it meanwhile (PleTable::issue / collect; the rows and their decode are the ones gather_batch returns)
     static const bool ple_overlap = [] { const char* e = std::getenv("STRATA_Q4_D_PLE"); return !(e && e[0] == '0'); }();
-    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.loop;
+    const bool ple_split = ple_overlap && I.ple && I.has_ple && N == 1 && n_logits <= 1 && !embd_in && I.graphs && !I.batch && !I.seg && !opt.capture && !opt.profile && !m_->stager && !I.win_req && !I.tree_req && !I.loop;
     bool ple_collected = !ple_split;
-    if (I.ple && I.has_ple) {
+    if (I.ple && I.has_ple && !(I.tree_req && !I.tree_h_ids)) {
         bool pok = true;
         const auto tg0 = std::chrono::steady_clock::now();
         if (ple_split) {
@@ -935,6 +1071,172 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (N == 1) { g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg0).count(); ++g_ple_calls; }
         if (!pok) return false;
     }
+    if (I.tree_req) {
+        // ---- Blackwell Stage 9: m<=16 Tree16 single-graph verify+commit (+ optional Zero-Doorbell Conditional WHILE Graph)
+        I.tree_req = false;
+        const bool is_cond = I.cond_req;
+        I.cond_req = false;
+        if (!I.mix->window_graph_ok(N)) { err = "tree window graphs are not available for N = " + std::to_string(N); return false; }
+        if (N < 2 || N > 16 || n_logits != N || !I.tree_cur) { err = "tree window: invalid N or null tree"; return false; }
+        const gpu::BwTree16Dev& tr = *I.tree_cur;
+        I.win_mode = true; g_win_gemv = true; g_win_dev = opt.device;
+        I.active_tree_parent = tr.d_parent;
+        auto body_tree = [&](cudaStream_t st) -> bool {
+            cudaMemcpyAsync(I.d_ids, tr.d_tokens, static_cast<size_t>(N) * sizeof(int), cudaMemcpyDeviceToDevice, st);
+            if (!I.mix->set_window_tree_dev(I.d_p0, tr.d_depth, N, st, err)) return false;
+            f_embed(st);
+            for (int il = 0; il < c.n_layers; ++il) {
+                const Layer& Ly = m_->layers[il];
+                if (Ly.ple.present && I.ple) f_ple(il, st);
+                f_hc_read(Ly.hc_attn, true, st);
+                if (I.d_taps && il < 64 && I.tap_slot[il] >= 0) {
+                    gpu::df2_capture_tap(I.x, I.d_taps, N, D, I.n_taps, I.tap_slot[il], st);
+                }
+                const bool okm = Ly.is_full
+                    ? I.mix->attn_window_tree(il, I.x, I.xr, N, tr.d_anc, I.y, st, err)
+                    : I.mix->gdn_window_tree(il, I.x, I.xr, N, tr.d_parent, tr.d_gdn_save, tr.d_gdn_load, I.y, st, err);
+                if (!okm) return false;
+                f_inject(st);
+                f_hc_read(Ly.hc_mlp, false, st);
+                if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+                    f_moe(il, st, true);
+                    if (!stage_err.empty()) { err = stage_err; return false; }
+                } else {
+                    f_moe(il, st);
+                    if (!stage_err.empty()) { err = stage_err; return false; }
+                    f_inject(st);
+                }
+            }
+            f_final(st);
+            if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, N, c.V, I.d_argmax, 0, st);
+            gpu::bw_tree16_accept_dev(tr, I.d_argmax, N, st);
+            if (!I.mix->commit_window_tree(N, tr.d_win_slots, tr.d_keep, st, err)) return false;
+            if (I.ple && I.has_ple) gpu::ple_hist_commit_tree(I.ple_gvn, I.ple_hist, I.ple_tmp, tr.d_win_slots, tr.d_keep, HD, c.ple_conv_k, c.ngram, st);
+            if (I.d_taps && I.d_taps_win) gpu::bw_tree16_gather_taps_dev(I.d_taps, tr.d_win_slots, tr.d_keep, N, I.n_taps * D, I.d_taps_win, st);
+            if (I.tree_post && !I.tree_post(st, err)) return false;
+            return true;
+        };
+        const bool use_tree_graphs = I.graphs && !opt.profile;
+        const uint64_t tkey = (static_cast<uint64_t>(I.tree_tag) << 8) | static_cast<uint64_t>(N) | (use_vhead_bp ? 0x10000ull : 0ull);
+        bool ok = true;
+        if (!is_cond) {
+            I.h_p0 = pos_;
+            ok = cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "tree p0 H2D", err);
+            int& tstate = I.gtree_state[tkey];
+            if (ok && (tstate == 0 || !use_tree_graphs)) {
+                ok = body_tree(s);
+                if (ok && use_tree_graphs) tstate = 1;
+            } else if (ok) {
+                if (tstate == 1) {
+                    if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "tree graph begin", err)) ok = false;
+                    if (ok) {
+                        const bool bok = body_tree(s);
+                        cudaGraph_t g = nullptr;
+                        cudaError_t e = cudaStreamEndCapture(s, &g);
+                        if (!bok || e != cudaSuccess) {
+                            if (g) cudaGraphDestroy(g);
+                            if (e != cudaSuccess) err = std::string("tree graph end: ") + cudaGetErrorString(e);
+                            ok = false;
+                        } else {
+                            cudaGraphExec_t ge = nullptr;
+                            e = cudaGraphInstantiate(&ge, g, 0);
+                            cudaGraphDestroy(g);
+                            if (e != cudaSuccess) { err = std::string("tree graph instantiate: ") + cudaGetErrorString(e); ok = false; }
+                            else { I.gtree[tkey] = ge; tstate = 2; }
+                        }
+                    }
+                }
+                if (ok) ok = cu_ok(cudaGraphLaunch(I.gtree[tkey], s), "tree graph launch", err);
+            }
+        } else {
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+            // Zero-Doorbell cudaGraphConditionalHandle WHILE loop (when !has_ple && bw::cond_loop_on)
+            const int need_cap = std::max(I.cond_max_new + 32, 256);
+            if (I.cond_out_cap < need_cap) {
+                if (I.d_cond_out) { cudaFree(I.d_cond_out); I.d_cond_out = nullptr; }
+                for (auto& kv : I.gcond) if (kv.second) cudaGraphExecDestroy(kv.second);
+                I.gcond.clear();
+                if (!dalloc(&I.d_cond_out, static_cast<size_t>(need_cap), "cond_out", err)) ok = false;
+                else I.cond_out_cap = need_cap;
+            }
+            if (ok && !I.d_cond_stops) ok = dalloc(&I.d_cond_stops, 16, "cond_stops", err);
+            if (ok && !I.d_cond_params) ok = dalloc(&I.d_cond_params, 4, "cond_params", err);
+            if (ok && !I.d_cond_state) ok = dalloc(&I.d_cond_state, 5, "cond_state", err);
+            if (ok) {
+                I.h_p0 = pos_;
+                const int nst = std::min(16, std::max(0, I.cond_n_stop));
+                const int32_t hparams[4] = {I.cond_max_new, I.cond_max_iters, nst, opt.max_ctx};
+                ok = cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "cond p0 H2D", err) &&
+                     cu_ok(cudaMemcpyAsync(I.d_cond_params, hparams, sizeof(hparams), cudaMemcpyHostToDevice, s), "cond params H2D", err) &&
+                     cu_ok(cudaMemsetAsync(I.d_cond_state, 0, 5 * sizeof(int32_t), s), "cond state clear", err);
+                if (ok && nst > 0 && I.cond_stops_host) {
+                    ok = cu_ok(cudaMemcpyAsync(I.d_cond_stops, I.cond_stops_host, static_cast<size_t>(nst) * sizeof(int32_t), cudaMemcpyHostToDevice, s), "cond stops H2D", err);
+                }
+            }
+            if (ok && !I.gcond.count(tkey)) {
+                cudaGraph_t root_g = nullptr;
+                cudaGraphConditionalHandle handle{};
+                cudaGraphNode_t cond_node = nullptr;
+                cudaGraph_t cap_g = nullptr;
+                cudaError_t e = cudaGraphCreate(&root_g, 0);
+                if (e == cudaSuccess) e = cudaGraphConditionalHandleCreate(&handle, root_g, 1, cudaGraphCondAssignDefault);
+                cudaGraphNodeParams cparams = {};
+                cparams.type = cudaGraphNodeTypeConditional;
+                cparams.conditional.handle = handle;
+                cparams.conditional.type = cudaGraphCondTypeWhile;
+                cparams.conditional.size = 1;
+#if CUDART_VERSION >= 13000
+                if (e == cudaSuccess) e = cudaGraphAddNode(&cond_node, root_g, nullptr, nullptr, 0, &cparams);
+#else
+                if (e == cudaSuccess) e = cudaGraphAddNode(&cond_node, root_g, nullptr, 0, &cparams);
+#endif
+                if (e == cudaSuccess) e = cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal);
+                if (e == cudaSuccess) {
+                    const bool bok = body_tree(s);
+                    if (bok) {
+                        k_bw_cond_loop_step<<<1, 1, 0, s>>>(handle, tr.d_accepted_toks, tr.d_keep, tr.d_next_anchor,
+                                                            I.d_p0, I.d_cond_stops, I.d_cond_params, I.d_cond_state,
+                                                            I.d_cond_out, I.cond_out_cap, N);
+                    }
+                    cudaError_t ce = cudaStreamEndCapture(s, &cap_g);
+                    if (!bok || ce != cudaSuccess) e = (ce != cudaSuccess) ? ce : cudaErrorUnknown;
+                }
+                cudaGraphNode_t child_node = nullptr;
+                if (e == cudaSuccess) e = cudaGraphAddChildGraphNode(&child_node, cparams.conditional.phGraph_out[0], nullptr, 0, cap_g);
+                cudaGraphExec_t ge = nullptr;
+                if (e == cudaSuccess) e = cudaGraphInstantiate(&ge, root_g, 0);
+                if (cap_g) cudaGraphDestroy(cap_g);
+                if (root_g) cudaGraphDestroy(root_g);
+                if (e != cudaSuccess) { err = std::string("cond loop graph: ") + cudaGetErrorString(e); ok = false; }
+                else I.gcond[tkey] = ge;
+            }
+            if (ok) ok = cu_ok(cudaGraphLaunch(I.gcond[tkey], s), "cond loop launch", err);
+            int32_t hstate[5] = {};
+            if (ok) ok = cu_ok(cudaMemcpyAsync(hstate, I.d_cond_state, sizeof(hstate), cudaMemcpyDeviceToHost, s), "cond state D2H", err) &&
+                         cu_ok(cudaStreamSynchronize(s), "cond loop sync", err);
+            if (ok && I.cond_res && I.cond_out_vec) {
+                I.cond_res->n_emitted      = hstate[0];
+                I.cond_res->n_rounds       = hstate[1];
+                I.cond_res->total_accepted = hstate[2];
+                I.cond_res->next_anchor    = hstate[3];
+                I.cond_res->hit_eos        = (hstate[4] != 0);
+                I.cond_out_vec->resize(static_cast<size_t>(std::max(0, hstate[0])));
+                if (hstate[0] > 0) {
+                    ok = cu_ok(cudaMemcpy(I.cond_out_vec->data(), I.d_cond_out, static_cast<size_t>(hstate[0]) * sizeof(int32_t), cudaMemcpyDeviceToHost), "cond out D2H", err);
+                }
+                I.mix->window_committed(pos_, hstate[2]);
+                pos_ += hstate[2];
+                I.gdn_pos_dirty = false;
+            }
+#else
+            err = "spec_run_cond_loop: requires CUDA >= 12.4";
+            ok = false;
+#endif
+        }
+        I.active_tree_parent = nullptr;
+        I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
+        return ok;
+    }
     if (I.win_req) {
         // ---- graph-based verify window (spec_launch): embed -> layers (window mixers: state untouched) -> head -> argmax -> accept (device keep), then the commit graph.
         // The first window of each size runs eagerly (kernel warm-up), the second one captures the two graphs, later ones launch them.  No host sync here.
@@ -944,13 +1246,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.h_p0 = pos_;
         if (!cu_ok(cudaMemcpyAsync(I.d_p0, &I.h_p0, sizeof(int), cudaMemcpyHostToDevice, s), "p0 H2D", err)) return false;
         if (!I.mix->set_window_pos(pos_, N, s, err)) return false;
-        I.win_mode = true; g_win_gemv = true;
+        I.win_mode = true; g_win_gemv = true; g_win_dev = opt.device;
         auto body_verify = [&](cudaStream_t st) -> bool {
             f_embed(st);
             for (int il = 0; il < c.n_layers; ++il) {
                 const Layer& Ly = m_->layers[il];
                 if (Ly.ple.present && I.ple) f_ple(il, st);
                 f_hc_read(Ly.hc_attn, true, st);
+                if (I.d_taps && il < 64 && I.tap_slot[il] >= 0) {
+                    gpu::df2_capture_tap(I.x, I.d_taps, N, D, I.n_taps, I.tap_slot[il], st);
+                }
                 if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
@@ -986,11 +1291,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (e != cudaSuccess) { err = std::string("window graph instantiate: ") + cudaGetErrorString(e); return false; }
             return true;
         };
+        const bool use_win_graphs = I.graphs && !opt.profile;
         bool ok = true;
         if (I.win_sample) {
-            if (I.win_stateS[N] == 0 || !I.graphs) {
+            if (I.win_stateS[N] == 0 || !use_win_graphs) {
                 ok = body_verify(s);
-                if (ok && I.graphs) I.win_stateS[N] = 1;
+                if (ok && use_win_graphs) I.win_stateS[N] = 1;
             } else {
                 if (I.win_stateS[N] == 1) {
                     ok = capture_graph(I.gwinS[N], body_verify);
@@ -998,9 +1304,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 }
                 ok = ok && cu_ok(cudaGraphLaunch(I.gwinS[N], s), "window graph launch", err);
             }
-        } else if (I.win_state[N] == 0 || !I.graphs) {
+        } else if (I.win_state[N] == 0 || !use_win_graphs) {
             ok = body_verify(s) && body_commit(s);
-            if (ok && I.graphs) I.win_state[N] = 1;
+            if (ok && use_win_graphs) I.win_state[N] = 1;
         } else if (bw::mtp_tree_on(opt.device)) {
             // Blackwell Stage 3: fuse verify + commit into ONE single CUDA Graph launch per round!
             if (I.win_state[N] == 1) {
@@ -1016,7 +1322,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
             ok = ok && cu_ok(cudaGraphLaunch(I.gwin[N], s), "window graph launch", err) && cu_ok(cudaGraphLaunch(I.gcom[N], s), "commit graph launch", err);
         }
-        I.win_mode = false; g_win_gemv = false;
+        I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
         return ok;
     }
     const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
@@ -1234,6 +1540,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         sec("ple");
         f_hc_read(Ly.hc_attn, true, s);
+        if (I.d_taps && il < 64 && I.tap_slot[il] >= 0) {
+            gpu::df2_capture_tap(I.x, I.d_taps, N, D, I.n_taps, I.tap_slot[il], s);
+        }
         sec("hc_pre");
         capture(il, "attn_x", I.x, D);
         const bool okm = I.seg ? (Ly.is_full ? I.mix->attn_seg(il, I.x, I.xr, N, static_cast<int>(I.sg_slot.size()), I.sg_slot.data(), I.sg_row0.data(), I.sg_n.data(), I.sg_pos.data(), I.y, s, err)
@@ -1495,6 +1804,101 @@ void Q4Engine::spec_finish(int keep) {
 }
 
 Q4Engine::SpecDev Q4Engine::spec_dev() const { return SpecDev{p_->d_ids, p_->d_argmax, p_->d_keep, p_->d_p0, p_->h}; }
+
+bool Q4Engine::enable_taps(const std::vector<int>& layers, std::string& err) {
+    Impl& I = *p_;
+    if (!m_) { err = "enable_taps: engine not initialized"; return false; }
+    if (layers.empty()) { err = "enable_taps: empty layer list"; return false; }
+    if (I.d_taps) { cudaFree(I.d_taps); I.d_taps = nullptr; }
+    if (I.d_taps_win) { cudaFree(I.d_taps_win); I.d_taps_win = nullptr; }
+    for (int i = 0; i < 64; ++i) I.tap_slot[i] = -1;
+    I.tap_layers = layers;
+    I.n_taps = static_cast<int>(layers.size());
+    for (int i = 0; i < I.n_taps; ++i) {
+        if (layers[i] < 0 || layers[i] >= 64) { err = "enable_taps: layer index out of range"; return false; }
+        I.tap_slot[layers[i]] = i;
+    }
+    const size_t w = static_cast<size_t>(I.n_taps) * static_cast<size_t>(m_->cfg.D);
+    if (!dalloc(&I.d_taps, static_cast<size_t>(opt.max_tokens) * w, "d_taps", err) ||
+        !dalloc(&I.d_taps_win, 16ull * w, "d_taps_win", err)) {
+        if (I.d_taps) { cudaFree(I.d_taps); I.d_taps = nullptr; }
+        if (I.d_taps_win) { cudaFree(I.d_taps_win); I.d_taps_win = nullptr; }
+        I.n_taps = 0;
+        return false;
+    }
+    return true;
+}
+
+const float* Q4Engine::taps_dev() const { return p_ ? p_->d_taps : nullptr; }
+float* Q4Engine::taps_win_dev() const { return p_ ? p_->d_taps_win : nullptr; }
+int Q4Engine::taps_width() const { return (p_ && m_) ? (p_->n_taps * m_->cfg.D) : 0; }
+bool Q4Engine::has_ple() const { return p_ && p_->ple != nullptr && p_->has_ple; }
+
+bool Q4Engine::spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
+                                const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag) {
+    Impl& I = *p_;
+    if (!window_ok(N)) { err = "spec_launch_tree: no window graphs for N = " + std::to_string(N); return false; }
+    if (I.spec_open) { err = "spec_launch_tree: eager window open"; return false; }
+    if (I.has_ple && I.ple && (!h_ids || !h_parent)) { err = "spec_launch_tree: host ids/parent required when PLE is active"; return false; }
+    I.spec_pos0 = pos_;
+    I.tree_req = true;
+    I.cond_req = false;
+    I.tree_cur = &tree;
+    I.tree_h_ids = h_ids;
+    I.tree_h_parent = h_parent;
+    I.tree_tag = graph_tag;
+    I.tree_post = post_commit;
+    const bool ok = forward(nullptr, N, N, nullptr, err, nullptr);
+    I.tree_cur = nullptr;
+    I.tree_h_ids = nullptr;
+    I.tree_h_parent = nullptr;
+    I.tree_post = nullptr;
+    I.win_n = N;
+    return ok;
+}
+
+void Q4Engine::spec_tree_finish(int keep, const int* accepted_toks) {
+    Impl& I = *p_;
+    for (int i = 0; i < keep; ++i) {
+        I.ple_ctx[0] = I.ple_ctx[1];
+        I.ple_ctx[1] = accepted_toks[i];
+    }
+    I.mix->window_committed(I.spec_pos0, keep);
+    pos_ = I.spec_pos0 + keep;
+    I.gdn_pos_dirty = false;
+}
+
+bool Q4Engine::spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_new, int max_iters,
+                                  const int* stop_ids, int n_stop,
+                                  const std::function<bool(cudaStream_t, std::string&)>& post_commit,
+                                  std::vector<int>& out_tokens, CondLoopResult& res, std::string& err) {
+    Impl& I = *p_;
+    if (!window_ok(N)) { err = "spec_run_cond_loop: no window graphs for N = " + std::to_string(N); return false; }
+    if (I.has_ple && I.ple) { err = "spec_run_cond_loop: host PLE active (use spec_launch_tree per round)"; return false; }
+    if (I.spec_open) { err = "spec_run_cond_loop: eager window open"; return false; }
+    if (opt.kv_elastic && !I.mix->ensure_ctx(std::min(opt.max_ctx, pos_ + max_iters * N + N), err)) return false;
+    I.spec_pos0 = pos_;
+    I.tree_req = true;
+    I.cond_req = true;
+    I.tree_cur = &tree;
+    I.tree_h_ids = nullptr;
+    I.tree_h_parent = nullptr;
+    I.tree_tag = 100;
+    I.tree_post = post_commit;
+    I.cond_max_new = max_new;
+    I.cond_max_iters = max_iters;
+    I.cond_stops_host = stop_ids;
+    I.cond_n_stop = n_stop;
+    I.cond_out_vec = &out_tokens;
+    I.cond_res = &res;
+    const bool ok = forward(nullptr, N, N, nullptr, err, nullptr);
+    I.tree_cur = nullptr;
+    I.tree_post = nullptr;
+    I.cond_stops_host = nullptr;
+    I.cond_out_vec = nullptr;
+    I.cond_res = nullptr;
+    return ok;
+}
 
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
