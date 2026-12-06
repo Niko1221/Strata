@@ -3,6 +3,8 @@
 #include "strata/core/kv_grow_rules.hpp"
 
 #include <cstdio>
+#include <limits>
+#include <vector>
 
 using namespace strata::core;
 
@@ -42,6 +44,45 @@ int main() {
         CHECK(t >= c && t <= 131072 && t % 8192 == 0);
     }
     for (int64_t c = 1; c <= 100000; c += 991) CHECK(kv_grow_target(c, 8192, 100000) >= c);
+
+    // kv_ensure_pick_cold_victim: skip smaller-layer cold.back() corks on heterogeneous packs instead of HoL blocking
+    {
+        std::vector<KvColdCandidate> cold = {
+            {-1000.0f, 10, 500, 1253376},   // hottest tail slot (large, hotter than moving -2000)
+            {-4000.0f, 11, 501, 1253376},   // colder large tail slot -> MUST be picked for large moving expert
+            {-4500.0f, 12, 502, 1122304},   // colder medium tail slot (too small for 1253376)
+            {-5000.0f, 13, 503, 1073152},   // coldest small tail slot (cork at cold.back())
+        };
+        // Hot large expert (-2000, 1.195 MiB) skips small/medium corks and takes coldest fitting large slot (idx 1)
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -2000.0f, 1253376) == 1);
+        // Hot small expert (-2000, 1.023 MiB) still takes the coldest slot at cold.back() (idx 3)
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -2000.0f, 1073152) == 3);
+        // Moving expert colder than the only fitting large slot (-4200 < -4000) must NOT displace a hotter expert
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -4200.0f, 1253376) == -1);
+        // Moving expert colder than all tail slots -> no move
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), -5000.0f, 1073152) == -1);
+        // Moving expert larger than every tail slot -> no move
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), 1000.0f, 2097152) == -1);
+        // Exact-heat tie prefers tightest fitting slot so small experts preserve larger tail slots
+        std::vector<KvColdCandidate> tied = {
+            {-5000.0f, 20, 600, 1073152},
+            {-5000.0f, 21, 601, 1253376},
+        };
+        CHECK(kv_ensure_pick_cold_victim(tied.data(), tied.size(), -1000.0f, 1073152) == 0);
+        CHECK(kv_ensure_pick_cold_victim(tied.data(), tied.size(), -1000.0f, 1253376) == 1);
+        // Null, empty, zero-byte, and NaN moving_heat guards
+        CHECK(kv_ensure_pick_cold_victim(nullptr, 1, 0.0f, 1073152) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), 0, 0.0f, 1073152) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), 0.0f, 0) == -1);
+        CHECK(kv_ensure_pick_cold_victim(cold.data(), cold.size(), std::numeric_limits<float>::quiet_NaN(), 1073152) == -1);
+    }
+
+    // kv_lend_min_first: keep #2090 prompt loans >= kvg_top while [kvg_lo, kvg_top) holds unmapped VMM chunks
+    CHECK(kv_lend_min_first(128, false, 400, 1800) == 128);    // static K/V or new-VRAM-only: unchanged
+    CHECK(kv_lend_min_first(128, true, 1800, 1800) == 128);    // elastic K/V not grown / fully trimmed: unchanged
+    CHECK(kv_lend_min_first(128, true, 1200, 1800) == 1800);   // grown elastic K/V: clamp at kvg_top
+    CHECK(kv_lend_min_first(128, true, 32, 64) == 128);        // never relax below lend_keep floor
+
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;
