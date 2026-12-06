@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 182 folders and 3 loose files, 2474 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
 
 
 ## 2026-09
@@ -198,6 +198,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl](2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/) | [Benchmark] LattePanda Sigma 2 (Arc B390 iGPU, Panther Lake, 61 GB shared LPDDR5, Linux) / Qwen4-35B-A3B UD-Q4_K_XL / Community — 262K context on a... | 1 |
 | [2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs](2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on Quadro P6000 | 2 |
 | [2026-12-06-community-qwen4-trunk40-split-2gpu](2026-12-06-community-qwen4-trunk40-split-2gpu/) | Community benchmark on 2x NVIDIA (RTX 5060 Ti 16 GB sm_120 + RTX 3080 10 GB sm_86) | 3 |
+| [2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco](2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/) | Community benchmark on AMD Radeon AI PRO R9700: Qwen4-35B-A3B, ISTA-DASLab GSQ-RCO IQ2_S and IQ3_XXS | 136 |
 | [2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-q4-k-xl](2026-12-06-community-rtx-4070-qwen4-35b-a3b-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce RTX 4070 | 17 |
 | [2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop](2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/) | [Benchmark] RTX 5070 12 GB: Qwen4-35B-A3B Ultra (third-party abliterated .strata, Loop on), 21 tok/s decode, 728 tok/s at 16K | 1 |
 | [2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k](2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/) | Community benchmark: Qwen4-35B-A3B Q6_K, 384K configured, on one RX 6900 XT 16 GB (gfx1030), custom build | 22 |

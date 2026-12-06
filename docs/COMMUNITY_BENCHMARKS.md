@@ -128,6 +128,14 @@ and their limits. Report what you actually measured and label estimates separate
   Qwen4-35B-A3B UD-Q4_K_XL (q4-lite engine 0.1.74) and Flash-Next IQ2_XS: `--layer-split auto` (`15,29`) against the hand-timed `16,31`,
   5 interleaved fresh-start pairs at 12K / 30K / 100K prompt tokens: prompt 2115 / 2318 / 2425 -> 2458 / 2647 / 2637 tok/s (+16% / +14% / +9%), decode not slower.
   Also 2-card and Flash-Next tuner runs (single runs). One rig; answer quality not judged. Related: #8256.
+- [2026-12-06: AMD Radeon AI PRO R9700 32 GB (gfx1201), Ryzen 9 5950X, 60.7 GiB RAM](bench-results/2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/README.md):
+  engine 0.1.75.2 (main + #7896 for the IQ2 down experts), HIP source build on ROCm 10.1.0, ISTA-DASLab GSQ-RCO Qwen4-35B-A3B
+  IQ2_S and IQ3_XXS, 32,768-token context, other programs holding about 11 GB of the card; all 10,240 experts in VRAM:
+  short-chat decode 86.8 / 83.4 tok/s, 16K prompt 3,245 / 3,202 tok/s, engine VRAM 12.9 / 14.8 GiB; with `--expert-cache 1024`
+  (1.29 GiB of experts, 4.7 / 4.8 GiB in all) 67.4 / 63.6 tok/s. Also the draft protocol runner (outside its Flash-Next
+  profile, so not standard results): sanity 8-11 of 12, every failure a correct value inside a JSON fence. With MTP from
+  the files' own draft layer (`qwen4_mtp_rt.py --experts native`, `--spec 3`): IQ2_S 128.9 short-chat / 134.2 agent decode
+  tok/s (85.9 / 85.7 without), IQ3_XXS 120.5 / 124.6, at +0.7 GB of VRAM; same text at temperature 0 with MTP on and off.
 
 ## Run the standard benchmark
 
