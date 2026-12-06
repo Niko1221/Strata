@@ -9652,16 +9652,21 @@ int main(int argc, char** argv) {
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
-        // Heterogeneous Unsloth packs (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix ~5 MiB Q8_0 outlier layers with
-        // smaller K/IQ layers (1.3-3.1 MiB). Sizing auto slots from max_blob under-counts capacity by 40-150% and can
-        // push 6-12 GB cards below min_slots. Use the mean 256B-aligned layer blob when the pack is heterogeneous.
+        // Heterogeneous packs (GSQ-RCO, UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS, etc.) mix larger outlier layers with
+        // smaller IQ/K layers. Sizing auto slots from max_blob under-counts capacity by 40-150% and can
+        // push 6-16 GB cards below min_slots or prevent full-VRAM residency.
         int64_t blob = max_blob;
-        if (native_pack && !profile.empty() && !o.expert_cache_per_layer && g.n_layers > 0) {
-            uint64_t sum_b = 0;
-            for (int64_t l = 0; l < g.n_layers; ++l)
-                sum_b += (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
+        uint64_t sum_b = 0;
+        int64_t min_b = max_blob;
+        if (native_pack && g.n_layers > 0) {
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const int64_t lb = (int64_t) (((uint64_t) nib::slot_bytes(l) + 255ull) / 256ull) * 256ull;
+                sum_b += (uint64_t) lb;
+                if (lb < min_b) min_b = lb;
+            }
             const int64_t avg_blob = (int64_t) (sum_b / (uint64_t) g.n_layers);
-            if (avg_blob > 0 && avg_blob < max_blob) blob = avg_blob;
+            if ((!profile.empty() || o.expert_cache_per_layer || min_b < max_blob) && avg_blob > 0 && avg_blob < max_blob)
+                blob = avg_blob;
         }
         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
         // 256-token chunk's buffers (plus the 128 slots a loan leaves; one slot without --prefill) makes it allocate its own on top
@@ -9692,6 +9697,15 @@ int main(int argc, char** argv) {
         }
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
+        if (native_pack && !o.expert_cache_per_layer && g.n_layers > 0 && min_b < max_blob &&
+            o.expert_cache >= g.n_layers * g.n_expert) {
+            o.expert_cache_per_layer = true;
+            std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
+                                 "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
+                         (double) (sum_b * (uint64_t) g.n_expert) / 1073741824.0,
+                         (double) ((uint64_t) g.n_layers * (uint64_t) g.n_expert * (uint64_t) max_blob) / 1073741824.0,
+                         (long long) (g.n_layers * g.n_expert));
+        }
         std::string late_note = auto_slots.late_priced
             ? (", +" + std::to_string(late_mib) + " MiB for what is allocated after the cache") : std::string();
         std::fprintf(stderr, "strata generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
@@ -9894,6 +9908,25 @@ int main(int argc, char** argv) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
+    if (native_pack && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {
+        const size_t free_b = strata::core::device_free_bytes();
+        const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
+        const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
+        uint64_t min_b = max_b, sum_b = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const uint64_t lb = (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nib::slot_bytes(l), slot_guard);
+            sum_b += lb;
+            if (lb < min_b) min_b = lb;
+        }
+        if (min_b < max_b && sum_b * (uint64_t) g.n_expert <= (uint64_t) free_room) {
+            o.expert_cache_per_layer = true;
+            std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
+                                 "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
+                         (double) (sum_b * (uint64_t) g.n_expert) / 1073741824.0,
+                         (double) ((uint64_t) g.n_layers * (uint64_t) g.n_expert * max_b) / 1073741824.0,
+                         (long long) (g.n_layers * g.n_expert));
+        }
+    }
     if (native_pack && o.expert_cache > 0 && o.expert_cache_per_layer) {
         const size_t free_b = strata::core::device_free_bytes();   // the same reading the shared-cache sizing uses
         const auto& lay = strata::kernels::cpu::expert_layout();
@@ -10206,6 +10239,16 @@ int main(int argc, char** argv) {
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
     nib_st.reserve(stages.size());
+    if (profile.empty() && native_pack && o.expert_cache_per_layer &&
+        xcache.slots() >= g.n_layers * g.n_expert && srcp != nullptr && !o.no_pool) {
+        profile.reserve((size_t) (g.n_layers * g.n_expert));
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                profile.emplace_back((int32_t) l, (int32_t) e);
+        std::fprintf(stderr, "strata generate: full-VRAM per-layer cache (%lld slots): pre-filling all %zu experts "
+                             "without --expert-profile\n",
+                     (long long) xcache.slots(), profile.size());
+    }
     if (!profile.empty() && srcp != nullptr) {
         // #369 (dag08): per layer, a full layer skips only its own pairs - each layer takes its hottest experts until
         // its range is full (one full layer used to end the whole fill, leaving most layers empty)
