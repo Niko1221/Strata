@@ -29,10 +29,14 @@ bool strata_pf_gemm_f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t 
 #if defined(STRATA_USE_HIP)
 bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
                            int64_t ni, float* lo, float* inj, int64_t T, int64_t K, void* stream = nullptr);
+bool strata_pf_hcdown_bf16_silu(const uint16_t* X, int64_t ldx, const uint16_t* Wd, const uint16_t* Wi, int64_t nd,
+                                int64_t ni, uint16_t* lo16, bool lo16_f16, float* inj, int64_t T, int64_t K, void* stream = nullptr);
 #else
 // wmma_gemm.cu is part of the AMD builds only: another build has no such kernel (prefill.cpp then stops with its error)
 inline bool strata_pf_hcdown_bf16(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t, float*, float*,
                                    int64_t, int64_t, void* = nullptr) { return false; }
+inline bool strata_pf_hcdown_bf16_silu(const uint16_t*, int64_t, const uint16_t*, const uint16_t*, int64_t, int64_t,
+                                        uint16_t*, bool, float*, int64_t, int64_t, void* = nullptr) { return false; }
 #endif
 /// S (STRATA_HCD_EXACT=1): Y[t, n] = sum_k X[t, k] W[n, k] for N 320, K 10240 (BF16, FP32 out, X token stride ldx >= K, a
 /// multiple of 8), bitwise equal to hipBLASLt solution 1176 / 1177 for that shape (its k order, StaggerU included).
@@ -41,6 +45,9 @@ bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t*
                                  int64_t K, void* stream = nullptr);
 bool strata_pf_gemm_f16_ld(const uint16_t* X, int64_t ldx, const uint16_t* W, int64_t ldw, float* Y, int64_t T,
                            int64_t N, int64_t K, int64_t ldy, float beta, void* stream = nullptr);
+bool strata_pf_gemm_f16_q8p(const uint16_t* X, int64_t ldx, const int8_t* qs, const uint16_t* d_half,
+                            float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta,
+                            void* stream = nullptr);
 /// True when the products above can run on the current device (the gfx11 matrix cores).  Host code that pads an
 /// activation's row stride for them (STRATA_PF_PAD, prefill.cpp) must ask this first: on another card no kernel takes
 /// a padded X, and Gemm::native would have to copy the rows unpadded.
