@@ -20,7 +20,7 @@ export function Sidebar() {
     <aside className={`sidebar ${collapsed ? 'is-collapsed' : ''} ${navOpen ? 'is-open' : ''}`.trim()} aria-label="Main navigation">
       <div className="sidebar__brand">
         <button type="button" className="brand" onClick={() => navigate('stats')} aria-label="The Strats home">
-          <img src={`/brand/strata-mark-${resolvedTheme}.svg`} alt="" width={30} height={30} />
+          <img src="/brand/strats-mark-dark.svg" alt="" width={30} height={30} />
           {!collapsed ? (
             <span className="brand__text">
               <strong>The Strats</strong>

@@ -1,16 +1,13 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="app/host/public/brand/strata-lockup-dark.svg">
-    <img src="app/host/public/brand/strata-lockup-light.svg" alt="The Strats" width="340">
-  </picture>
+  <img src="app/desktop/src-tauri/icons/icon.png" alt="The Strats logo: the Strata bars rotated 90 degrees, eyes on the side columns, a smile on the green middle column" width="150">
 </p>
 
 <h3 align="center">The Strats</h3>
 <p align="center">An actively developed fork of <a href="https://github.com/Niko1221/Strata">Strata</a> — with a rebuilt native macOS app, a modular interface, and a Rust safety guard that keeps your machine yours.</p>
 
 <p align="center">
-  <a href="https://github.com/Giathinh1234/Strata/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/status-v0.1.0%20pre--release-0ab887" alt="v0.1.0 pre-release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Giathinh1234/Strata" alt="MIT license"></a>
+  <a href="https://github.com/Giathinh1234/Strats/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/status-v0.1.0%20pre--release-0ab887" alt="v0.1.0 pre-release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/Giathinh1234/Strats" alt="MIT license"></a>
 </p>
 
 <p align="center"><img src="app/thestats/docs/shots/01-stats.png" alt="The Strats — Stats screen" width="860"></p>
@@ -27,7 +24,7 @@
 
 ## Install
 
-Download **v0.1.0 (pre-release)** from [Releases](https://github.com/Giathinh1234/Strata/releases/tag/v0.1.0) — `Strats_0.1.0.dmg`. The build is ad-hoc signed, not yet notarized, so first launch is right-click → Open. Signing/notarization steps live in `docs/RELEASING.md`.
+Download **v0.1.0 (pre-release)** from [Releases](https://github.com/Giathinh1234/Strats/releases/tag/v0.1.0) — `Strats_0.1.0.dmg`. The build is ad-hoc signed, not yet notarized, so first launch is right-click → Open. Signing/notarization steps live in `docs/RELEASING.md`.
 
 Run from source instead:
 

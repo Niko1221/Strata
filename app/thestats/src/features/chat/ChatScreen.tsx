@@ -83,7 +83,7 @@ function Message({ message, onCopy, copied }: { message: ChatMessage; onCopy: (m
   return (
     <article className={`message message--${message.role}`}>
       <div className="message__avatar" aria-hidden="true">
-        {message.role === 'assistant' ? <img src="/brand/strata-mark-light.svg" alt="" width={20} height={20} /> : <span>You</span>}
+        {message.role === 'assistant' ? <img src="/brand/strats-mark-dark.svg" alt="" width={20} height={20} /> : <span>You</span>}
       </div>
       <div className="message__body">
         <div className="message__meta">
