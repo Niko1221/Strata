@@ -1,10 +1,10 @@
-# Hakua / Strata 0.11.6
+# Hakua / Strata 0.11.7
 
-> This translation describes an earlier release. See the [English README](README.md) for 0.11.6 changes.
+> This translation describes an earlier release. See the [English README](README.md) for 0.11.7 changes.
 
 Hakua は Windows 向けの [Strata](https://github.com/Niko1221/Strata) フォークです。対応するローカルモデルでチャット、ファイル分析、エージェント作業ができます。デスクトップアプリと Terminal はモデルライブラリを共有し、メモリ文書をエージェントが読むタイミングは利用者が選べます。
 
-[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.6) · [English](README.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
+[配布ファイル](https://github.com/zapabob/Strata/releases/tag/v0.11.7) · [English](README.md) · [简体中文](README.zh-CN.md) · [Deutsch](README.de.md) · [Français](README.fr.md) · [Español](README.es.md) · [Português](README.pt-BR.md) · [Polski](README.pl.md)
 
 ## 0.11.2 の変更点
 
