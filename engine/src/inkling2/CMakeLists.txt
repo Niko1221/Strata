@@ -248,6 +248,9 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sycl/CMakeLists.txt" AND STRATA_ENABLE_SYCL)
   add_subdirectory(sycl)
 endif()
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vulkan/CMakeLists.txt" AND STRATA_ENABLE_VULKAN)
+  add_subdirectory(vulkan)
+endif()
 
 # Q1-13 .strata v1.1 fixture parity test
 if(EXISTS "${_ink_engine_root}/tests/quant/strata_v1_1_inkling2_test.cpp")

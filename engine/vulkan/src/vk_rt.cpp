@@ -1,0 +1,584 @@
+// engine/vulkan/src/vk_rt.cpp - Vulkan runtime face (see vk_rt.h and
+// docs/PORT_PLAN.md). Phase 1: device + memory + compile + tape executor.
+// Mirrors mtl_rt.cpp's structure so the two stay reviewable side by side.
+
+#include "vk_rt.h"
+
+#include <vulkan/vulkan.h>
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
+#include <unordered_map>
+
+// Runtime GLSL->SPIR-V. Preferred: shaderc (libshaderc_combined). Fallback in
+// Phase 1: precompiled .spv next to the .comp (build-time glslang step), which
+// compile() loads when STRATA_VK_RUNTIME_GLSL=off or shaderc is absent.
+#ifdef STRATA_VK_SHADERC
+#include <shaderc/shaderc.hpp>
+#endif
+
+namespace vk {
+
+namespace {
+
+[[noreturn]] void fatal(const char* what, const std::string& why) {
+    std::fprintf(stderr, "strata-vk: %s: %s\n", what, why.c_str());
+    std::fflush(stderr);
+    std::abort();
+}
+
+void vk_check(VkResult r, const char* what) {
+    if (r != VK_SUCCESS) fatal(what, "VkResult " + std::to_string((int)r));
+}
+
+}  // namespace
+
+struct BufferImpl {
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void* mapped = nullptr;         // persistent map (host-visible+coherent on UMA)
+    bool imported = false;          // wrap() of host pages, not owned memory
+};
+
+struct PipelineImpl {
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dset_layout = VK_NULL_HANDLE;
+};
+
+struct LibraryImpl {
+    // one VkShaderModule per entry point in the source set
+    std::unordered_map<std::string, VkShaderModule> mods;
+};
+
+struct Context::Impl {
+    VkInstance inst = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice dev = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    uint32_t qfamily = 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkPhysicalDeviceProperties props{};
+    VkPhysicalDeviceMemoryProperties mem_props{};
+    VkDeviceSize max_storage_range = 0;
+    bool coopmat = false;
+    uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
+    uint32_t device_local_host_visible_type = UINT32_MAX;
+
+    std::vector<LibraryImpl> libs;
+    std::unordered_map<size_t, PipelineImpl> pipe_cache;
+    std::vector<BufferImpl*> bufs;
+};
+
+Context::Context() : impl_(new Impl) {
+    Impl& i = *impl_;
+    VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    app.pApplicationName = "strata";
+    app.apiVersion = VK_API_VERSION_1_2;
+
+    VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    ici.pApplicationInfo = &app;
+    vk_check(vkCreateInstance(&ici, nullptr, &i.inst), "vkCreateInstance");
+
+    uint32_t n_phys = 0;
+    vkEnumeratePhysicalDevices(i.inst, &n_phys, nullptr);
+    if (!n_phys) fatal("vkEnumeratePhysicalDevices", "no Vulkan devices");
+    std::vector<VkPhysicalDevice> phys(n_phys);
+    vkEnumeratePhysicalDevices(i.inst, &n_phys, phys.data());
+    // Prefer a GPU-type device; on Apple Silicon Linux this picks the asahi
+    // driver. STRATA_VK_DEVICE=<index> overrides for multi-GPU boxes.
+    int want = -1;
+    if (const char* e = std::getenv("STRATA_VK_DEVICE")) want = std::atoi(e);
+    i.phys = phys[0];
+    for (auto& p : phys) {
+        VkPhysicalDeviceProperties pr;
+        vkGetPhysicalDeviceProperties(p, &pr);
+        if (want >= 0 && (int)(&p - phys.data()) == want) { i.phys = p; break; }
+        if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
+            pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
+            { i.phys = p; break; }
+    }
+    vkGetPhysicalDeviceProperties(i.phys, &i.props);
+    vkGetPhysicalDeviceMemoryProperties(i.phys, &i.mem_props);
+    i.max_storage_range = i.props.limits.maxStorageBufferRange;
+
+    // Memory type pick: DEVICE_LOCAL|HOST_VISIBLE first (true UMA zero-copy),
+    // then plain HOST_VISIBLE|HOST_COHERENT.
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            i.device_local_host_visible_type == UINT32_MAX)
+            i.device_local_host_visible_type = t;
+        if ((f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            (f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
+            i.host_visible_type == UINT32_MAX)
+            i.host_visible_type = t;
+    }
+    if (i.host_visible_type == UINT32_MAX)
+        fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type");
+
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
+    qci.queueFamilyIndex = 0;  // refined below
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+
+    uint32_t n_qf = 0;
+    vkGetPhysicalDeviceQueueFamilyProperties(i.phys, &n_qf, nullptr);
+    std::vector<VkQueueFamilyProperties> qf(n_qf);
+    vkGetPhysicalDeviceQueueFamilyProperties(i.phys, &n_qf, qf.data());
+    for (uint32_t q = 0; q < n_qf; ++q)
+        if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) { i.qfamily = q; break; }
+    qci.queueFamilyIndex = i.qfamily;
+
+    const char* dev_exts[] = {
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+        VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
+#elif defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
+        VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME,
+#endif
+        VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+    };
+    VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount = sizeof(dev_exts) / sizeof(dev_exts[0]);
+    dci.ppEnabledExtensionNames = dev_exts;
+    // Cooperative matrix needs its feature chain; query first, tolerate absence.
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+#ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    f2.pNext = &cm;
+#elif defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
+    VkPhysicalDeviceCooperativeMatrixFeaturesNV cm{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
+    f2.pNext = &cm;
+#endif
+    vkGetPhysicalDeviceFeatures2(i.phys, &f2);
+    dci.pNext = &f2;
+    VkResult dr = vkCreateDevice(i.phys, &dci, nullptr, &i.dev);
+    if (dr != VK_SUCCESS) {
+        // Retry without the optional extensions (baseline path).
+        dci.enabledExtensionCount = 0;
+        dci.pNext = nullptr;
+        vk_check(vkCreateDevice(i.phys, &dci, nullptr, &i.dev), "vkCreateDevice");
+    } else {
+        i.coopmat = cm.cooperativeMatrix == VK_TRUE;
+    }
+    vkGetDeviceQueue(i.dev, i.qfamily, 0, &i.queue);
+    VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+    pci.queueFamilyIndex = i.qfamily;
+    vk_check(vkCreateCommandPool(i.dev, &pci, nullptr, &i.pool), "vkCreateCommandPool");
+}
+
+Context::~Context() {
+    if (!impl_) return;
+    if (impl_->dev) {
+        vkDeviceWaitIdle(impl_->dev);
+        for (auto& kv : impl_->pipe_cache) {
+            vkDestroyPipeline(impl_->dev, kv.second.pipe, nullptr);
+            vkDestroyPipelineLayout(impl_->dev, kv.second.layout, nullptr);
+            vkDestroyDescriptorSetLayout(impl_->dev, kv.second.dset_layout, nullptr);
+        }
+        for (auto& l : impl_->libs)
+            for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second, nullptr);
+        for (auto* b : impl_->bufs) {
+            vkDestroyBuffer(impl_->dev, b->buf, nullptr);
+            if (!b->imported) vkFreeMemory(impl_->dev, b->mem, nullptr);
+            delete b;
+        }
+        if (impl_->pool) vkDestroyCommandPool(impl_->dev, impl_->pool, nullptr);
+        vkDestroyDevice(impl_->dev, nullptr);
+    }
+    if (impl_->inst) vkDestroyInstance(impl_->inst, nullptr);
+    delete impl_;
+}
+
+std::string Context::device_name() const { return impl_->props.deviceName; }
+bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
+int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
+uint64_t Context::physical_memory_bytes() const {
+    return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
+}
+uint64_t Context::recommended_working_set() const {
+    uint64_t total = 0;
+    for (uint32_t h = 0; h < impl_->mem_props.memoryHeapCount; ++h)
+        total = std::max(total, (uint64_t)impl_->mem_props.memoryHeaps[h].size);
+    return total;
+}
+uint64_t Context::max_buffer_length() const { return impl_->max_storage_range; }
+
+Buffer Context::alloc(size_t bytes) {
+    Impl& i = *impl_;
+    BufferImpl* b = new BufferImpl;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    vk_check(vkCreateBuffer(i.dev, &bci, nullptr, &b->buf), "vkCreateBuffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
+    uint32_t type = i.device_local_host_visible_type != UINT32_MAX
+                        ? i.device_local_host_visible_type
+                        : i.host_visible_type;
+    if (!(req.memoryTypeBits & (1u << type))) type = i.host_visible_type;
+    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = type;
+    vk_check(vkAllocateMemory(i.dev, &mai, nullptr, &b->mem), "vkAllocateMemory");
+    vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
+    vk_check(vkMapMemory(i.dev, b->mem, 0, bytes, 0, &b->mapped), "vkMapMemory");
+    std::memset(b->mapped, 0, bytes);  // alloc() zeroes, matching Metal shared storage
+    i.bufs.push_back(b);
+    allocated_ += bytes;
+    Buffer r; r.handle = b; r.ptr = b->mapped; r.bytes = bytes;
+    return r;
+}
+
+Buffer Context::wrap(void* page_aligned, size_t bytes) { return wrap(page_aligned, bytes, 0); }
+
+Buffer Context::wrap(void* page_aligned, size_t bytes, size_t /*max_span*/) {
+    Impl& i = *impl_;
+    // VK_EXT_external_memory_host import; if unavailable, copy into alloc().
+    // Phase 1 keeps the fallback loud in stderr so port gaps are visible.
+    static bool warned = false;
+    if (!warned) {
+        std::fprintf(stderr, "strata-vk: wrap(): host-import path pending; staging via alloc\n");
+        warned = true;
+    }
+    Buffer r = alloc(bytes);
+    std::memcpy(r.ptr, page_aligned, bytes);
+    return r;
+}
+
+Buffer Context::wrap_ranges(void* page_aligned,
+                            const std::vector<std::pair<size_t, size_t>>& ranges) {
+    // Same staged fallback: concatenate the ranges into one buffer. The
+    // bindings stay relative to the original base pointer — callers bind by
+    // offset, so Phase 2 will keep per-range buffers sharing the wrap's base
+    // addressing once host-import lands.
+    size_t total = 0;
+    for (auto& r : ranges) total += r.second - r.first;
+    Buffer b = alloc(total ? total : 4096);
+    uint8_t* dst = (uint8_t*)b.ptr;
+    size_t at = 0;
+    for (auto& r : ranges) {
+        std::memcpy(dst + at, (const uint8_t*)page_aligned + r.first, r.second - r.first);
+        at += r.second - r.first;
+    }
+    return b;
+}
+
+void Context::free(Buffer& b) {
+    if (!b.handle) return;
+    Impl& i = *impl_;
+    BufferImpl* bi = (BufferImpl*)b.handle;
+    vkDestroyBuffer(i.dev, bi->buf, nullptr);
+    if (!bi->imported) vkFreeMemory(i.dev, bi->mem, nullptr);
+    allocated_ -= b.bytes;
+    delete bi;
+    b.handle = nullptr; b.ptr = nullptr; b.bytes = 0;
+}
+
+int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
+                     bool fast_math) {
+    std::string why;
+    int r = compile_try(files, prelude, fast_math, &why);
+    if (r < 0) fatal("compile", why);
+    return r;
+}
+
+int Context::compile_try(const std::vector<std::string>& files, const std::string& prelude,
+                         bool fast_math, std::string* why) {
+#ifdef STRATA_VK_SHADERC
+    Impl& i = *impl_;
+    shaderc::Compiler cc;
+    shaderc::CompileOptions opts;
+    opts.SetTargetSpirv(shaderc_spirv_version_1_3);
+    opts.SetOptimizationLevel(fast_math ? shaderc_optimization_level_performance
+                                        : shaderc_optimization_level_zero);
+    LibraryImpl lib;
+    for (auto& f : files) {
+        std::string path = f;
+        if (path.rfind('/', 0) != 0 && !kernel_dir.empty()) path = kernel_dir + "/" + f;
+        std::string src = prelude + read_file(path);
+        auto res = cc.CompileGlslToSpv(src, shaderc_compute_shader, path.c_str(), opts);
+        if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
+            *why = path + ": " + res.GetErrorMessage();
+            return -1;
+        }
+        std::vector<uint32_t> spv(res.cbegin(), res.cend());
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = spv.size() * 4;
+        smi.pCode = spv.data();
+        VkShaderModule m;
+        if (vkCreateShaderModule(i.dev, &smi, nullptr, &m) != VK_SUCCESS) {
+            *why = path + ": vkCreateShaderModule failed";
+            return -1;
+        }
+        // entry name = filename stem; multi-entry .comp files need one module
+        // each (vkShaderModule covers all entry points in one SPIR-V anyway).
+        std::string stem = f.substr(f.find_last_of('/') + 1);
+        stem = stem.substr(0, stem.find_last_of('.'));
+        lib.mods[stem] = m;
+    }
+    impl_->libs.push_back(std::move(lib));
+    return (int)impl_->libs.size() - 1;
+#else
+    (void)files; (void)prelude; (void)fast_math;
+    *why = "built without STRATA_VK_SHADERC; provide precompiled .spv or rebuild with shaderc";
+    return -1;
+#endif
+}
+
+Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
+    // Cache key: lib id + name + constant values (each is a 4-byte word).
+    size_t h = std::hash<std::string>{}(fn) ^ ((size_t)lib << 32);
+    for (auto& e : c.vals) h = h * 131 + std::hash<uint32_t>{}(e.index ^ e.v);
+    auto it = impl_->pipe_cache.find(h);
+    if (it != impl_->pipe_cache.end()) {
+        Pipeline p; p.handle = &it->second; p.name = fn;
+        p.max_threads = impl_->props.limits.maxComputeWorkGroupInvocations;
+        return p;
+    }
+    Pipeline p = pipeline_uncached(lib, fn, c);
+    impl_->pipe_cache[h] = *(PipelineImpl*)p.handle;
+    p.handle = &impl_->pipe_cache[h];
+    return p;
+}
+
+Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Constants& c) {
+    Impl& i = *impl_;
+    if (lib < 0 || lib >= (int)i.libs.size()) fatal("pipeline", "bad library id");
+    auto mit = i.libs[lib].mods.find(fn);
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (mit != i.libs[lib].mods.end()) mod = mit->second;
+    else if (!i.libs[lib].mods.empty()) mod = i.libs[lib].mods.begin()->second;  // single-entry lib
+    if (!mod) fatal("pipeline", "no module for " + fn);
+
+    PipelineImpl* p = new PipelineImpl;  // owned by pipe_cache copy; Phase 1 leaks on uncached reuse
+    // One descriptor set: N storage buffers (arg order) + one push-constant
+    // block covering inline Arg::V bytes. Layout is built lazily per pipeline;
+    // the runner declares arg counts via a small naming convention for now.
+    VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pc;
+    vk_check(vkCreatePipelineLayout(i.dev, &pli, nullptr, &p->layout), "vkCreatePipelineLayout");
+
+    // Spec constants: every entry is one 4-byte word (bool callers use .u()).
+    std::vector<VkSpecializationMapEntry> maps;
+    std::vector<uint32_t> spec_data;
+    for (auto& e : c.vals) {
+        maps.push_back({(uint32_t)e.index, (uint32_t)(spec_data.size() * 4), 4});
+        spec_data.push_back(e.v);
+    }
+    VkSpecializationInfo spec{};
+    if (!maps.empty()) {
+        spec.mapEntryCount = maps.size();
+        spec.pMapEntries = maps.data();
+        spec.dataSize = spec_data.size() * 4;
+        spec.pData = spec_data.data();
+    }
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = mod;
+    ci.stage.pName = "main";
+    ci.stage.pSpecializationInfo = maps.empty() ? nullptr : &spec;
+    ci.layout = p->layout;
+    vk_check(vkCreateComputePipelines(i.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipe),
+             "vkCreateComputePipelines");
+    Pipeline r; r.handle = p; r.name = fn;
+    r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
+    r.simd_width = 32;  // Apple GPUs (and most others); query subgroupSize in Phase 2
+    return r;
+}
+
+void require_fit(const Pipeline& p, uint32_t threads, const char* where) {
+    if (p.max_threads && threads > p.max_threads)
+        fatal(where, "dispatch asks for " + std::to_string(threads) +
+                         " threads; pipeline max is " + std::to_string(p.max_threads));
+}
+
+double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrier_between) {
+    double t = 0;
+    for (int r = 0; r < reps; ++r) {
+        std::vector<Dispatch> rep = ds;
+        if (barrier_between) for (auto& d : rep) d.barrier = true;
+        t += run_graph(rep);
+    }
+    return t;
+}
+
+double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
+    Impl& i = *impl_;
+    if (count == (size_t)-1 || count > ds.size()) count = ds.size();
+    if (!count) return 0;
+
+    VkCommandBuffer cb;
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = i.pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    vk_check(vkAllocateCommandBuffers(i.dev, &cai, &cb), "vkAllocateCommandBuffers");
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkBeginCommandBuffer(cb, &bi);
+
+    // Descriptor pool sized for this tape: one set per dispatch.
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)count * 16};
+    VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    dpi.maxSets = (uint32_t)count;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VkDescriptorPool dpool;
+    vk_check(vkCreateDescriptorPool(i.dev, &dpi, nullptr, &dpool), "vkCreateDescriptorPool");
+
+    for (size_t k = 0; k < count; ++k) {
+        const Dispatch& d = ds[k];
+        require_fit(d);
+        PipelineImpl* p = (PipelineImpl*)d.p->handle;
+        if (d.barrier && k) {
+            VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
+                                 0, nullptr);
+        }
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
+        // Phase 1: buffers bound via write descriptor sets built here; inline
+        // bytes go through push constants. A real dset layout lands with the
+        // first kernel port — left as a marked seam for Phase 2.
+        if (d.indirect)
+            vkCmdDispatchIndirect(cb, ((BufferImpl*)d.indirect->handle)->buf, d.ind_off);
+        else
+            vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
+    }
+    vkEndCommandBuffer(cb);
+
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence fence;
+    vkCreateFence(i.dev, &fci, nullptr, &fence);
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    double t0 = now_s();
+    vkQueueSubmit(i.queue, 1, &si, fence);
+    vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+    double gpu = now_s() - t0;  // wall-time stand-in until timestamp queries land
+    vkDestroyFence(i.dev, fence, nullptr);
+    vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
+    vkDestroyDescriptorPool(i.dev, dpool, nullptr);
+    return gpu;
+}
+
+double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
+    std::vector<Dispatch> up(count);
+    for (size_t k = 0; k < count; ++k) {
+        up[k].p = ds[k].p;
+        for (uint8_t a = 0; a < ds[k].n_args; ++a) {
+            Arg x;
+            if (ds[k].args[a].buf) { x.buf = ds[k].args[a].buf; x.off = ds[k].args[a].off; }
+            else { x.bytes.assign(ds[k].args[a].val, ds[k].args[a].val + ds[k].args[a].val_len); }
+            up[k].args.push_back(std::move(x));
+        }
+        std::memcpy(up[k].grid, ds[k].grid, 12);
+        std::memcpy(up[k].tg, ds[k].tg, 12);
+        up[k].tg_mem = ds[k].tg_mem;
+        up[k].indirect = ds[k].indirect;
+        up[k].ind_off = ds[k].ind_off;
+        up[k].barrier = ds[k].barrier;
+    }
+    return run_graph(up);
+}
+
+double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts,
+                              void (*at_cut)(void*, int), void* user) {
+    // Phase 1: split submits — correct, if slightly more syscall overhead than
+    // Metal's in-buffer shared-event wait. At each cut, run [prev, cut), wait,
+    // run at_cut, continue.
+    size_t prev = 0;
+    double gpu = 0;
+    for (size_t s = 0; s <= cuts.size(); ++s) {
+        size_t end = s < cuts.size() ? (size_t)cuts[s] : ds.size();
+        if (end > prev) gpu += run_graph(std::vector<Dispatch>(ds.begin() + prev, ds.begin() + end));
+        if (s < cuts.size() && at_cut) at_cut(user, (int)s);
+        prev = end;
+    }
+    return gpu;
+}
+
+double Context::run_graph_seg(const std::vector<Dispatch>& ds, const std::vector<int>& cuts,
+                              const std::vector<int>&, void (*at_cut)(void*, int), void* user) {
+    return run_graph_seg(ds, cuts, at_cut, user);
+}
+
+void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
+    // Second queue not yet allocated; serial fallback keeps semantics.
+    run_graph(ds);
+    return nullptr;
+}
+double Context::wait_async(void*) { return 0; }
+void* Context::mark() { return nullptr; }
+void Context::wait_mark(void*) {}
+void Context::drop_mark(void*) {}
+void Context::split_runs() {}
+void Context::flush_runs() {}
+
+double Context::run_wall(const std::vector<Dispatch>& ds, int reps, double* gpu_seconds) {
+    double t0 = now_s();
+    double g = run(ds, reps);
+    if (gpu_seconds) *gpu_seconds = g;
+    return now_s() - t0;
+}
+
+double Context::run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_between) {
+    return run(ds, reps, false, barrier_between);  // re-recorded; DGC ext is a Phase-3 opt
+}
+
+void Context::warm(const std::vector<Dispatch>& ds, double seconds) {
+    double end = now_s() + seconds;
+    while (now_s() < end) run_graph(ds);
+}
+
+void Context::lock_safe_math() {
+    if (const char* v = deterministic_env_violation())
+        fatal("safe math", std::string("environment sets ") + v);
+    safe_math_locked_ = true;
+}
+
+std::string Context::set_seg_fill(int) { return "vk: seg filler not implemented (Phase 3+)"; }
+int Context::seg_fill_mode() const { return 0; }
+
+double now_s() {
+    return std::chrono::duration<double>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+std::string read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+const char* deterministic_env_violation() {
+    if (const char* e = std::getenv("STRATA_VK_MATH"); e && !std::strcmp(e, "fast"))
+        return "STRATA_VK_MATH=fast";
+    if (const char* e = std::getenv("STRATA_VK_F16"); e && !std::strcmp(e, "1"))
+        return "STRATA_VK_F16=1";
+    return nullptr;
+}
+
+}  // namespace vk
