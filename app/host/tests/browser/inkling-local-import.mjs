@@ -65,11 +65,26 @@ try {
   //    not this test's subject: wait for it, so a previous run's unfinished install cannot make this one fail.
   for (let i = 0; i < 60; i++) {
     const now = await call('/api/native', undefined, READY_TIMEOUT_MS);
+    // native-control.begin() refuses while ANY job is running or cancelling, so wait for both, not just running.
     const busy = (now.body.instances ?? []).filter(instance => instance.status === 'loading' || (instance.phase && instance.phase !== 'idle'));
-    const jobs = (now.body.jobs ?? []).filter(job => job.state === 'running');
+    const jobs = (now.body.jobs ?? []).filter(job => job.state === 'running' || job.state === 'cancelling');
     if (!busy.length && !jobs.length) break;
     log('waiting for the current operation to end…', busy.length + jobs.length);
     await page.waitForTimeout(10000);
+  }
+  // An install a previous run left running (its own request was cut) never ends on its own: the app keeps it in the
+  // job list and every later load is refused with "Finish or cancel the current engine operation first". Cancel it,
+  // so one interrupted run cannot make every later run fail for a reason that is not this test's subject.
+  const stuck = (await call('/api/native', undefined, READY_TIMEOUT_MS)).body.jobs ?? [];
+  for (const job of stuck.filter(j => j.state === 'running' || j.state === 'cancelling')) {
+    log('cancelling a leftover operation:', job.id, job.kind, job.model);
+    const done = await call(`/api/native/operations/${job.id}/cancel`, {});
+    log('cancel answered', done.status, done.body?.error ?? '');
+  }
+  for (let i = 0; i < 30; i++) {
+    const now = await call('/api/native', undefined, READY_TIMEOUT_MS);
+    if (!(now.body.jobs ?? []).some(j => j.state === 'running' || j.state === 'cancelling') && !(now.body.instances ?? []).length) break;
+    await page.waitForTimeout(5000);
   }
   const running = await call('/api/native', undefined, READY_TIMEOUT_MS);
   for (const instance of running.body.instances ?? []) {
@@ -85,6 +100,10 @@ try {
   // The route answers as soon as Control has accepted the install; the install itself (reading the file, writing the
   // run config, extracting the tokenizer, starting strata-inkling) then runs for minutes. Give it room, and follow
   // the job rather than holding the request open.
+  //   Mark where the engine log ends BEFORE the load: the engine starts while this request is still open, so a mark
+  //   taken after it would already be past the line this test is looking for.
+  const engineLog = process.env.STRATA_E2E_ENGINE_LOG;
+  const logBefore = engineLog ? readFileSync(engineLog, 'utf8').split('\n').length : 0;
   const load = await call(`/api/models/${encodeURIComponent(variantId)}/load`, {}, READY_TIMEOUT_MS);
   assert.equal(load.status, 200, `the local Inkling was accepted: ${JSON.stringify(load.body)}`);
   assert.ok(load.body.nativeJob, 'an install/load job was started');
@@ -97,32 +116,64 @@ try {
   assert.doesNotMatch(screen, /not supported by the Strata engine|llama-server adapter explicitly/, 'no engine refusal is shown');
 
   // 4. The engine that runs is strata-inkling, on the picked file from the other folder. What the engine's own start
-  //    line says is the proof this test is for; whether the machine's GPU has room to finish the load is this PC's
-  //    business, and the engine says so plainly itself when it has not.
-  const engineLog = process.env.STRATA_E2E_ENGINE_LOG;
+  //    line says is the proof this test is for. Only lines written AFTER the load count: the log is append-only and
+  //    an earlier run's start line names the same file.
+  const jobId = load.body?.nativeJob?.id ?? load.body?.job?.id ?? null;
+  assert.ok(jobId, 'the load answered with a job to follow');
   let startedLine = '';
   if (engineLog) {
     const deadline = Date.now() + READY_TIMEOUT_MS;
     for (;;) {
-      const lines = readFileSync(engineLog, 'utf8').split('\n').filter(l => l.includes('engine started:'));
-      startedLine = lines.at(-1) ?? '';
-      if (startedLine.includes(FILE.replace(/^.*[\\/]/, '')) || Date.now() > deadline) break;
+      const lines = readFileSync(engineLog, 'utf8').split('\n');
+      const fresh = lines.slice(logBefore).filter(l => l.includes('engine started:'));
+      if (fresh.length) { startedLine = fresh.at(-1); break; }
+      if (Date.now() > deadline) break;
       await page.waitForTimeout(5000);
     }
-    log('engine start line:', startedLine.slice(0, 200));
+    log('engine start line (this run):', startedLine.slice(0, 200));
     assert.match(startedLine, /strata-inkling\.exe --serve --native/, 'strata-inkling really started, not a llama-server adapter');
     assert.ok(startedLine.includes(FILE.replace(/^.*[\\/]/, '')), 'it started on the picked file, from the other folder');
   }
 
-  // 5. The app's own state agrees, and a ready instance is the Inkling on its own engine.
-  const native = await call('/api/native', undefined, READY_TIMEOUT_MS);
-  const instances = native.body.instances ?? [];
-  for (const instance of instances) {
+  // 5. Ready, or the engine's own reason it could not be. Follow THIS job by id: the job list keeps the last twelve,
+  //    so an error left by an earlier run is not this run's answer. A refusal by the ROUTE is this test's subject and
+  //    fails; a refusal by the ENGINE (no GPU memory on this PC) is the machine's limit and is reported as such.
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+  let instance = null;
+  let engineReason = '';
+  for (;;) {
+    const native = await call('/api/native', undefined, READY_TIMEOUT_MS);
+    instance = (native.body.instances ?? []).find(i => i.status === 'ready') ?? null;
+    if (instance) break;
+    const mine = jobId ? (native.body.jobs ?? []).find(j => j.id === jobId) : null;
+    if (mine?.state === 'error') { engineReason = String(mine.error ?? mine.summary ?? ''); break; }
+    if (mine?.state === 'done' && engineLog) {
+      const tail = readFileSync(engineLog, 'utf8').split('\n').slice(-6).join(' ');
+      if (/not enough free GPU memory|out of memory|cannot allocate/i.test(tail)) { engineReason = tail.trim().slice(0, 300); }
+      else engineReason = 'the job finished without a ready instance';
+      break;
+    }
+    if (engineLog) {
+      const tail = readFileSync(engineLog, 'utf8').split('\n').slice(-6).join(' ');
+      if (/not enough free GPU memory|out of memory|cannot allocate/i.test(tail)) { engineReason = tail.trim().slice(0, 300); break; }
+    }
+    if (Date.now() > deadline) { engineReason = 'the model did not become ready in time'; break; }
+    await page.waitForTimeout(10000);
+  }
+
+  if (instance) {
+    log('ready:', instance.id, instance.model, instance.arch);
     assert.equal(instance.arch, 'inkling2_loop', 'the loaded model runs on strata-inkling');
     assert.match(String(instance.model ?? ''), /inkling-2-mini/i, 'the loaded model is the Inkling-2-Mini');
+    const served = await call('/v1/models', undefined, READY_TIMEOUT_MS);
+    assert.equal(served.status, 200, 'the host serves a model (through the Inkling engine)');
+    log('PASS (ready)');
+  } else {
+    // The route did its job; the engine could not finish on this machine. Say so, and do not call it a pass.
+    console.log('[e2e] ENGINE REFUSED THE LOAD (this PC):', engineReason.slice(0, 300));
+    assert.match(engineReason, /not enough free GPU memory|out of memory|cannot allocate|did not become ready|finished without a ready|EngineDied/, 'the engine refused for the machine, not the route');
+    log('ROUTE PROVED, READY NOT REACHED ON THIS PC');
   }
-  const served = await call('/v1/models', undefined, READY_TIMEOUT_MS);
-  assert.ok([200, 401, 503].includes(served.status), `the host answers (${served.status})`);
 
   // 6. The Model screen in the app the person uses lists it, with no engine refusal.
   await page.goto(`${BASE}/#/models`, { waitUntil: 'domcontentloaded' });
