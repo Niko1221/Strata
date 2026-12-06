@@ -20,6 +20,13 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-06: AMD Radeon RX 6900 XT 16 GB (gfx1030), Ryzen 7 7800X3D, 64 GB DDR5](bench-results/2026-12-06-community-rx-6900-xt-qwen4-35b-a3b-q6k-384k/README.md):
+  custom source build (Strata `4e4ec7e28` + seven local gfx1030 patches, `cc0fa3709`; not stock `main`, not a release),
+  a `Q6_K` GGUF of a Qwen4-35B-A3B derivative, 393,216-token context configured (speed measured on prompts up to about
+  16K tokens, quality at 128K) with `--kv int8` and DFlash2 `selq4`, about half the experts in VRAM; greedy, one run per
+  arm: chat decode 103.8 tok/s, agent decode 107.9 tok/s, prompt 2,105.5 / 2,457.0 tok/s at 4K / 16K. KFD GPU pauses in
+  most runs; the end-to-end quality of its two W8A8 paths was not measured, and stock `main` was not run on this model.
+  Per-request JSON and engine logs of the final runs are attached.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
