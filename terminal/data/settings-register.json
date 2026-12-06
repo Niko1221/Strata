@@ -71545,6 +71545,41 @@
    "since": "v0.2.19"
   },
   {
+   "name": "STRATA_UBTREE_SFX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 26122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool",
+   "default_state": "default",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md:494"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "core",
+   "note": "Spec S6: when STRATA_UBTREE is active, grafts ShadowSam/SuffixDrafter root-disagreement (Mode A) and depth-1 post-edit (Mode B/C) continuations into the T<=8 DFlash2 UBTree via globally-optimal best-first selection. Default 1 (on), 0 disables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_UMA",
    "backends": [
     "sycl"

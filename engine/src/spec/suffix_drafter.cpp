@@ -401,6 +401,8 @@ struct SilenceTracker {
 
     void reset() { ring.fill(0); count = 0; pos = 0; silent_for = 0; }
 
+    bool is_silenced() const { return silent_for > 0; }
+
     bool check_and_tick() {
         if (silent_for > 0) {
             --silent_for;
@@ -951,14 +953,15 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out) {
     }
     if (!want_json && !want_diff) return nl;
 
+    const bool speculative = (committed_len < hist_.size());
     int best_src = 0;
     ShadowSam::Match best_m{};
-    if (want_json && !shadow_->json_silence.check_and_tick()) {
+    if (want_json && !(speculative ? shadow_->json_silence.is_silenced() : shadow_->json_silence.check_and_tick())) {
         shadow_->ensure_json_built(hist_);
         const ShadowSam::Match m = shadow_->json_sam.match(hist_, min_match_, max_match_);
         if (m.len > best_m.len) { best_m = m; best_src = 3; }
     }
-    if (want_diff && !shadow_->diff_silence.check_and_tick()) {
+    if (want_diff && !(speculative ? shadow_->diff_silence.is_silenced() : shadow_->diff_silence.check_and_tick())) {
         shadow_->ensure_diff_built(hist_);
         const ShadowSam::Match m = shadow_->diff_sam.match(hist_, min_match_, max_match_);
         if (m.len > best_m.len) { best_m = m; best_src = 4; }

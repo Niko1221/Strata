@@ -26163,6 +26163,12 @@ int main(int argc, char** argv) {
                                   nullptr, gated_proposal ? &generation : nullptr);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        const bool ubtree_sfx_on = [] {
+            const char* e = std::getenv("STRATA_UBTREE_SFX");
+            return e == nullptr || e[0] == '\0' || std::atoi(e) != 0;
+        }();
+        int64_t ub_sfx_rounds = 0, ub_sfx_branch_hits = 0;
+        int sfx_recent_hits = 0;
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
             bool dfr_lookup = false;
@@ -26194,6 +26200,7 @@ int main(int argc, char** argv) {
             policy.set_context(p);
             bool from_sfx = false;
             int sfx_match = 0;
+            int k_sfx_root = 0, sfx_root_src = 0;
             if (gated_proposal) {
                 source_policy.apply_costs(p);   // held round times whose draws are all committed now
                 if (!prepare_gated_window(proposal, generation, sfx, source_policy, o.suffix_draft > 0, first_window,
@@ -26222,7 +26229,9 @@ int main(int argc, char** argv) {
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
             if (o.suffix_draft > 0 && !first_window) {
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
+                k_sfx_root = k;
                 sfx_match = sfx.last_match();
+                sfx_root_src = sfx.last_source();
                 // a probabilistic window must not condition the source on the draw: the policy copy fixed at the start chooses, and the
                 // lookup is taken without asking whether the MTP's first guess agrees
                 const bool probabilistic = use_mtp && !spec_uses_df2 && mtp.prob();   // DFlash2's candidates are not draws from the MTP's q
@@ -26258,6 +26267,7 @@ int main(int argc, char** argv) {
             }
             bool round_is_tree = false;
             bool use_tree_tokens = false;
+            uint32_t sfx_tree_mask = 0u;
             if (ubtree_mode == 4 && !first_window && !from_sfx && chain_n == 0 && !gated_proposal && T >= 2) {
                 const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
                     p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, T, room}));
@@ -26284,6 +26294,42 @@ int main(int argc, char** argv) {
                 const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
                     p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, S_mtp, room}));
                 if (tree_cap >= 2) {
+                    // Spec S6: zero-cost CPU merge of ShadowSam/SuffixDrafter branches into T<=8 DFlash2 UBTree.
+                    if (ubtree_sfx_on && o.suffix_draft > 0 && cur_tree.T >= 2) {
+                        strata::spec::SuffixBranch sfx_br[3];
+                        int32_t sfx_abuf[2][6];
+                        int n_br = 0;
+                        // Mode A: root disagreement (suffix found strong match, DFlash2 disagreed on token 0)
+                        if (k_sfx_root >= 2 && sfx_match >= 3 && sbuf[0] != drafts[0]) {
+                            const float p_df2_0 = std::clamp(cur_tree.reach[1], 0.05f, 0.95f);
+                            const float alpha = std::min(0.85f, 0.30f + 0.08f * (float) (sfx_match - 2) + (sfx_root_src >= 3 ? 0.10f : 0.0f));
+                            const float p_sfx_0 = std::min(0.55f, (1.0f - p_df2_0) * alpha);
+                            sfx_br[n_br++] = {0, sbuf.data(), std::min(k_sfx_root, 6), p_sfx_0, 0.90f};
+                        }
+                        // Mode B/C: depth-1 post-edit continuation (only active on JSON/diff shadow or recent suffix hits -> 0 prose overhead)
+                        if (sfx_root_src >= 3 || sfx_recent_hits > 0) {
+                            int probed = 0;
+                            for (int u = 1; u < cur_tree.T && probed < 2 && n_br < 3; ++u) {
+                                if (cur_tree.parent[u] != 0) continue;
+                                const int ka = sfx.propose_after(&cur_tree.tok[u], 1, 6, sfx_abuf[probed]);
+                                const int ma = sfx.last_match();
+                                if (ka >= 2 && ma >= 4) {
+                                    const float alpha_b = std::min(0.75f, 0.35f + 0.08f * (float) (ma - 3));
+                                    sfx_br[n_br++] = {u, sfx_abuf[probed], std::min(ka, 6), cur_tree.reach[u] * alpha_b, 0.90f};
+                                }
+                                ++probed;
+                            }
+                        }
+                        if (n_br > 0) {
+                            strata::spec::TreePlan merged{};
+                            uint32_t smask = 0u;
+                            if (strata::spec::merge_suffix_into_tree(cur_tree, sfx_br, n_br, tree_cap, merged, &smask)) {
+                                cur_tree = merged;
+                                sfx_tree_mask = smask;
+                                ++ub_sfx_rounds;
+                            }
+                        }
+                    }
                     const int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
                         ? tree_cap
                         : cur_tree.best_prefix_for_cost(tree_cap, ubtree_c0, ubtree_slope_hi, ub_ema_rate, 0.44, ubtree_slope_lo);
@@ -26401,9 +26447,15 @@ int main(int argc, char** argv) {
                 if (!cur_tree.is_linear_prefix(T)) ++ub_fork_rounds;
                 ub_tree_T_sum += T;
                 if (a > 0 && tree_path[a] != a) ++ub_branch_hits;
+                const bool sfx_hit_tree = (sfx_tree_mask != 0u && a > 0 && (sfx_tree_mask & (1u << tree_path[a])) != 0u);
+                if (sfx_hit_tree) ++ub_sfx_branch_hits;
+                if (k_sfx_root > 0 || sfx_hit_tree) sfx_recent_hits = 16;
+                else if (sfx_recent_hits > 0) --sfx_recent_hits;
             } else {
                 while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
                 if (ubtree_mode > 0 && !first_window && !from_sfx) ++ub_lin_rounds;
+                if (from_sfx || k_sfx_root > 0) sfx_recent_hits = 16;
+                else if (sfx_recent_hits > 0) --sfx_recent_hits;
             }
             const bool initial_round = first_window;   // a single-row window: no proposal to learn from
             if (first_window) {
@@ -26627,10 +26679,11 @@ int main(int argc, char** argv) {
         (void) pool_ms0;
 #if defined(STRATA_HAVE_DFLASH2)
         if (ubtree_mode > 0)
-            std::printf("%-24s mode=%d gate=%d r0_elin=%.2f tree_rounds=%lld fork_rounds=%lld branch_hits=%lld linear_rounds=%lld avg_tree_T=%.2f\n",
+            std::printf("%-24s mode=%d gate=%d r0_elin=%.2f tree_rounds=%lld fork_rounds=%lld branch_hits=%lld sfx_rounds=%lld sfx_hits=%lld linear_rounds=%lld avg_tree_T=%.2f\n",
                         "ubtree", ubtree_mode, ub_gate.active ? 1 : 0, ub_gate.round0_elin,
                         (long long) ub_tree_rounds, (long long) ub_fork_rounds,
-                        (long long) ub_branch_hits, (long long) ub_lin_rounds,
+                        (long long) ub_branch_hits, (long long) ub_sfx_rounds, (long long) ub_sfx_branch_hits,
+                        (long long) ub_lin_rounds,
                         ub_tree_rounds > 0 ? (double) ub_tree_T_sum / (double) ub_tree_rounds : 0.0);
         if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,

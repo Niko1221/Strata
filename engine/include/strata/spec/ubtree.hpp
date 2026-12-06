@@ -338,4 +338,131 @@ struct UbTreeRegimeGate {
     }
 };
 
+
+/// Spec S6: candidate suffix continuation branch to graft onto an existing UBTree `TreePlan`.
+struct SuffixBranch {
+    int parent_slot = 0;           ///< slot index in `base` TreePlan (0 = root, or depth-1 node u)
+    const int32_t* tok = nullptr;  ///< continuation token IDs
+    int len = 0;                   ///< number of continuation tokens (>= 1)
+    float root_prob = 0.0f;        ///< reach probability of tok[0]
+    float decay = 0.90f;           ///< continuation conditional probability per step along branch
+};
+
+/// Spec S6: Globally optimal Best-First Greedy merge of `n_branches` suffix continuations into
+/// a base `T <= 8` DFlash2 `TreePlan`. Deduplicates identical `(parent, tok)` siblings, preserves
+/// monotone non-increasing reach along every root-to-leaf path, topological ordering (`parent[u] < u`),
+/// and exact `depth`/`anc_mask` invariants.
+/// Returns true iff `out` includes at least one newly grafted or suffix-boosted node (marked in `out_sfx_mask`).
+inline bool merge_suffix_into_tree(const TreePlan& base, const SuffixBranch* branches, int n_branches,
+                                   int max_T, TreePlan& out, uint32_t* out_sfx_mask = nullptr) {
+    out = {};
+    if (out_sfx_mask != nullptr) *out_sfx_mask = 0u;
+    if (base.T <= 0) return false;
+    const int base_T = std::clamp(base.T, 1, TreePlan::kMaxT);
+    const int lim = std::clamp(max_T, 1, TreePlan::kMaxT);
+
+    constexpr int kMaxCand = 48;
+    struct Cand {
+        int32_t tok = 0;
+        int parent = -1;
+        int depth = 0;
+        float reach = 0.0f;
+        bool from_sfx = false;     ///< true if newly created by a suffix branch
+        bool sfx_touched = false;  ///< true if created OR probability-boosted by a suffix branch
+    };
+    Cand cand[kMaxCand];
+    int n_cand = base_T;
+    for (int i = 0; i < base_T; ++i) {
+        cand[i].tok = base.tok[i];
+        cand[i].parent = base.parent[i];
+        cand[i].depth = base.depth[i];
+        cand[i].reach = (i == 0) ? 1.0f : std::clamp(base.reach[i], 0.0f, 1.0f);
+        if (i > 0 && cand[i].parent >= 0 && cand[i].parent < i) {
+            cand[i].reach = std::min(cand[i].reach, cand[cand[i].parent].reach);
+        }
+        cand[i].from_sfx = false;
+        cand[i].sfx_touched = false;
+    }
+
+    if (branches != nullptr && n_branches > 0) {
+        for (int b = 0; b < n_branches; ++b) {
+            const SuffixBranch& br = branches[b];
+            if (br.tok == nullptr || br.len <= 0 || br.parent_slot < 0 || br.parent_slot >= base_T ||
+                !(br.root_prob > 0.0f)) {
+                continue;
+            }
+            const float decay = std::clamp(br.decay, 0.05f, 0.99f);
+            int cur_p = br.parent_slot;
+            float cur_r = std::min(cand[cur_p].reach, std::clamp(br.root_prob, 0.0f, 1.0f));
+            const int max_len = std::min(br.len, TreePlan::kMaxT - 1);
+            for (int j = 0; j < max_len; ++j) {
+                if (cand[cur_p].depth + 1 >= TreePlan::kMaxT) break;
+                const int32_t tk = br.tok[j];
+                int found = -1;
+                for (int c = 1; c < n_cand; ++c) {
+                    if (cand[c].parent == cur_p && cand[c].tok == tk) { found = c; break; }
+                }
+                if (found >= 0) {
+                    const float nr = std::min(cand[cur_p].reach, std::max(cand[found].reach, cur_r));
+                    if (nr > cand[found].reach) {
+                        cand[found].reach = nr;
+                        cand[found].sfx_touched = true;
+                    }
+                    cur_p = found;
+                } else {
+                    if (n_cand >= kMaxCand) break;
+                    cand[n_cand].tok = tk;
+                    cand[n_cand].parent = cur_p;
+                    cand[n_cand].depth = cand[cur_p].depth + 1;
+                    cand[n_cand].reach = cur_r;
+                    cand[n_cand].from_sfx = true;
+                    cand[n_cand].sfx_touched = true;
+                    cur_p = n_cand++;
+                }
+                cur_r = std::min(cand[cur_p].reach, cur_r * decay);
+            }
+        }
+    }
+
+    int out_idx[kMaxCand];
+    for (int i = 0; i < n_cand; ++i) out_idx[i] = -1;
+    out_idx[0] = 0;
+    out.T = 1;
+    out.tok[0] = cand[0].tok;
+    out.parent[0] = -1;
+    out.depth[0] = 0;
+    out.anc_mask[0] = 0u;
+    out.reach[0] = 1.0f;
+
+    uint32_t sfx_mask = 0u;
+    bool grafted = false;
+    while (out.T < lim) {
+        int best = -1;
+        for (int i = 1; i < n_cand; ++i) {
+            if (out_idx[i] >= 0) continue;
+            const int cp = cand[i].parent;
+            if (cp < 0 || out_idx[cp] < 0) continue;
+            if (best < 0 || cand[i].reach > cand[best].reach ||
+                (cand[i].reach == cand[best].reach && !cand[i].from_sfx && cand[best].from_sfx)) {
+                best = i;
+            }
+        }
+        if (best < 0) break;
+        const int u = out.T++;
+        const int p = out_idx[cand[best].parent];
+        out_idx[best] = u;
+        out.tok[u] = cand[best].tok;
+        out.parent[u] = p;
+        out.depth[u] = out.depth[p] + 1;
+        out.anc_mask[u] = out.anc_mask[p] | (1u << p);
+        out.reach[u] = cand[best].reach;
+        if (cand[best].sfx_touched) {
+            sfx_mask |= (1u << u);
+            grafted = true;
+        }
+    }
+    if (out_sfx_mask != nullptr) *out_sfx_mask = sfx_mask;
+    return grafted;
+}
+
 }  // namespace strata::spec

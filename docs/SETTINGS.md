@@ -496,6 +496,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_TOPK_OLD` | on / off | NVIDIA and AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_TQ_ISA` | on / off | CPU | [GYRO.md](GYRO.md) |
 | `STRATA_UBTREE` | `0` / `1` / `2` / `3` / `4` | NVIDIA | Default `1` on desktop `sm_120` (opt-in elsewhere; `0` disables): zero-retrain compact `T<=8` UBTree DFlash2 selector + 0-ULP 1-warp BV=8 DFS GDN tree verify with piecewise Dinkelbach cost-aware prefix (`1`=unified tree+sink, `2`=tighter slope, `3`=no-sink, `4`=seq-GDN diag) |
+| `STRATA_UBTREE_SFX` | on / off (`1` default when `STRATA_UBTREE` active, `0` off) | NVIDIA | Spec S6: grafts ShadowSam/SuffixDrafter root-disagreement and depth-1 post-edit continuations into the `T<=8` DFlash2 UBTree (0 GPU kernels, 100% bit-exact) |
 | `STRATA_UMA_COHERENT` | number | AMD | - |
 | `STRATA_UMA_HEADROOM_GIB` | number | NVIDIA and AMD, Intel Arc | [INTEL.md](INTEL.md), [INTEL_ARC.md](INTEL_ARC.md), [STRIX_HALO.md](STRIX_HALO.md) |
 | `STRATA_UNBUFFERED_LOAD` | on / off | NVIDIA and AMD, Intel Arc | [QUANTS.md](QUANTS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [README.md](bench-results/2026-10-01-community-rtx-5090-5950x/README.md) |
