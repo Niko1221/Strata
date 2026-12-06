@@ -251,6 +251,12 @@ this does not redden the suite on an ARM build; it means the guard is not yet wa
 
 ## What raw data is in this folder
 
+The four extra Qwen4 arms (`qwen4-balanced-32k-standard`, `qwen4-ultra-32k-standard`,
+`qwen4-compact-128k-standard`, `qwen4-compact-256k-standard`) keep `results.json` (per-request metrics, sanity
+verdicts) but not their `outputs.jsonl`: those arms were run to compare tiers and context sizes, and the model text
+they produced is 0.5 MB per arm of noise. `qwen4-compact-32k-standard/outputs.jsonl` and the `qwen36-32k-standard`
+ones are kept for audit.
+
 Every table above is built from the bench tool's own JSON. What is kept per arm:
 
 | pass | raw per-request data | the tool's summary JSON |
