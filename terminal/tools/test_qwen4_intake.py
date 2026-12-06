@@ -505,6 +505,31 @@ class SyntheticSets(unittest.TestCase):
         self.assertEqual(r["verdict"]["case"], "C")
         self.assertFalse(r["split"]["complete"])
 
+    def test_a_shard_published_under_its_own_name_is_not_a_blocker(self):
+        """The GSQ-RCO packs publish the n-gram table as a file of its own (ngram/<model>-ngram-BF16.gguf): no architecture, no tokenizer, and its header
+        says it is shard 2 of 2.  The model's shard 1 is then not an incomplete set; a table of ANOTHER model (which names another tensor total) is not taken."""
+        def apart(files):
+            md, n = files[0]["metadata"], len(files[0]["tensors"])
+            md["split.count"], md["split.no"], md["split.tensors.count"] = 2, 0, n + 1
+            files.append({"file": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf",
+                          "metadata": {"split.count": 2, "split.no": 1, "split.tensors.count": n + 1},
+                          "tensors": [["per_layer_token_embd.weight", [128, 160003584], 30, 0]]})
+
+        def other_model_table(files):
+            apart(files)
+            files[-1]["metadata"]["split.tensors.count"] = 999_999
+        for mutate, complete in ((apart, True), (other_model_table, False)):
+            infos = [Q.read_local(p) for p in files_for("fn_unsloth_ud_q4_k_xl", "table-%s" % ("apart" if complete else "other"), mutate)]
+            reps = [s for s in Q.run(infos)["sets"] if s.get("architecture")]
+            with self.subTest(complete=complete):
+                v = reps[0]["verdict"]
+                self.assertEqual(reps[0]["split"]["complete"], complete, v["blockers"])
+                self.assertEqual(bool(reps[0]["split"].get("published_apart")), complete)
+                self.assertEqual(any("split set incomplete" in b for b in v["blockers"]), not complete, v["blockers"])
+                if complete:
+                    self.assertEqual(reps[0]["split"]["published_apart"]["file"], "Qwen4-35B-A3B-ngram-BF16.gguf")
+                    self.assertEqual([s["verdict"]["case"] for s in Q.run(infos)["sets"] if not s.get("architecture")], ["-"])
+
     def test_qwen35_limits(self):
         def wide(files):
             files[0]["metadata"]["qwen35moe.attention.key_length"] = 128
