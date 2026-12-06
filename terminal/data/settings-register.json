@@ -63296,14 +63296,14 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3312,
+     "line": 3491,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
-   "default_state": "off",
-   "code_default": "0",
+   "default_state": null,
+   "code_default": "-1",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
@@ -63317,9 +63317,9 @@
    "since": "v0.2.17",
    "last_commit": "49bb9b99b",
    "last_date": "2026-12-06",
-   "status": "opt-in",
+   "status": "default",
    "owner": "qsa",
-   "note": "Opt-in FP16 (=1) or BF16 (=2) m16n8k16 32x32 tensor-core QSA block scorer (sm_80+); 2x TC throughput and 2x fewer pooled key loads vs 3xTF32.",
+   "note": "QSA block scorer FP16/BF16 Tensor Core mode (sm_80+): =0 forces 3xTF32, =1 FP16, =2 BF16, =3 22-bit Ozaki 3xFP16 (default on desktop sm_120 unless STRATA_SELECT_TC_V2=0; 0 elsewhere).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -63571,7 +63571,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3308,
+     "line": 3487,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
