@@ -59764,6 +59764,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q6K_CPASYNC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_q6k_cpasync.cuh",
+     "line": 653,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "w4-q6k-cpasync-tc",
+   "first_date": "2026-12-06",
+   "since": "v0.2.26",
+   "last_commit": "w4-q6k-cpasync-tc",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "Coalesced 128-bit cp.async.cg Q6_K INT8 Tensor Core decode (T=1..64 all N) and prefill (BM=64 BN=64 XOR-swizzled) on desktop sm_120 (0 disables; 2 decode-only; 1/3 decode+prefill; sm_80+ opt-in).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q6P_GRID",
    "backends": [
     "cuda-hip",
