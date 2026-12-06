@@ -308,6 +308,30 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+/// PER-OWNER ELASTIC K/V (kv-slots).  Pools made while an owner scope is open belong to that owner (a batch slot, the main
+/// session, a stage's session) and to the device that was current when they were made.  An owner grows and shrinks on its own,
+/// each pool on its own device, so slots hold different numbers of cells.  A pool made outside a scope has owner -1 and only the
+/// global functions above touch it; nothing above changes for a start that uses no scope.
+/// `group` 0 is the session's own K/V, 1 the drafter's: both grow and shrink with the owner, the handoff moves group 0 only.
+void qsa_kv_owner_begin(int owner, int group = 0);
+void qsa_kv_owner_end();
+/// Cells every pool of the owner can hold now (INT64_MAX: it has none).
+int64_t qsa_kv_owner_cells(int owner);
+/// Chunks still to map on `device` (-1: every device) for the owner to hold `cells` cells; the same count `grow` takes from `take`.
+int64_t qsa_kv_owner_need(int owner, int64_t cells, int device = -1);
+/// Maps them: `take(device)` gives a chunk on that device (0: a new one).  Synchronous.  false: out of memory.
+bool qsa_kv_owner_grow(int owner, int64_t cells, const std::function<VmmChunk(int)>& take);
+/// Unmaps the chunks past `cells` cells, each handed to `give(device, chunk)`; the first `init` cells stay.  Returns how many.
+int64_t qsa_kv_owner_shrink(int owner, int64_t cells, const std::function<void(int, VmmChunk)>& give);
+/// Physical bytes the owner holds, on `device` (-1: all).
+uint64_t qsa_kv_owner_mapped_bytes(int owner, int device = -1);
+/// Bytes of one cell on `device`, summed over the owner's pools there (what a chunk plan is made of).
+double qsa_kv_owner_bytes_per_cell(int owner, int device);
+/// ZERO-COPY HANDOFF: the first `cells` cells of `src` become `dst`'s.  The chunks past the first `init` cells move from src's range
+/// to dst's at the same offsets (what dst held there goes to `give`), the cells below `init` are copied, and src is left with its
+/// first cells only, zeroed.  Both owners need the same pools in the same order.  Nothing may be running on the device.
+/// false: a pool pair does not match, or the copy failed.
+bool qsa_kv_owner_transfer(int src, int dst, int64_t cells, const std::function<void(int, VmmChunk)>& give);
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.

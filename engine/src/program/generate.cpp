@@ -73,6 +73,8 @@
 #include "strata/core/peer_autonomous_policy.hpp"
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
+#include "strata/core/kv_slot_budget.hpp"
+#include "strata/core/vmm.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
@@ -839,6 +841,8 @@ struct Options {
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
+    bool kv_slots = false;             ///< --kv-slots (STRATA_KV_SLOTS=1): every batch slot's K/V grows and shrinks on its own, from one shared budget
+    int64_t kv_slots_cells = 0;        ///< --kv-slots-cells N: the budget, in cells over all slots and the main session (0: (--batch + 1) x --max-context)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
     /// bf16 projections and the stream mean) recompute cheaply in Python, and only the 794 MB GEMV does not.
@@ -1276,6 +1280,11 @@ void usage() {
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
                  "                       allocated at start\n"
+                 "  --kv-slots           (--batch) every slot's K/V takes VRAM only for the cells its conversation uses,\n"
+                 "                       from one budget shared by all slots (any number of GPUs; the experts stay in\n"
+                 "                       VRAM). A 600K conversation can sit beside three of 100K. A request that does\n"
+                 "                       not fit parks the least recently used idle slot first, else it is refused.\n"
+                 "  --kv-slots-cells N   the budget of --kv-slots in cells (default (--batch + 1) x --max-context)\n"
                  "  --stream-token       enqueue token work on the session stream (experimental)\n"
                  "  --check-logits       copy and check all logits in the stream-token path\n"
                  "  --gr-fp32-activations  experimental CUDA-oracle GR activation precision\n"
@@ -4077,6 +4086,8 @@ int main(int argc, char** argv) {
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
+        else if (a == "--kv-slots") o.kv_slots = true;
+        else if (a == "--kv-slots-cells") o.kv_slots_cells = std::atoll(next("--kv-slots-cells"));
         else if (a == "--stream-token") o.stream_token = true;
         else if (a == "--check-logits") o.check_logits = true;
         else if (a == "--gr-fp32-activations") o.gr_fp32_activations = true;
@@ -8077,6 +8088,61 @@ int main(int argc, char** argv) {
                                  "follows)\n", st.dev, (double) fb / 1073741824.0);
         }
 
+    // ---- kv-slots (--kv-slots): the main session is owner 0 and batch slot b is owner 1+b.  Their K/V pools map only the
+    // cells their conversation uses, every card's chunks come from one budget (strata::core::KvSlotBudget), and a prompt
+    // read in the main session belongs to its slot by MOVING its chunks (qsa_kv_owner_transfer: no second copy).
+    struct KvSlots {
+        bool on = false;
+        std::unique_ptr<strata::core::KvSlotBudget> bud;
+        std::vector<std::vector<strata::core::VmmChunk>> spare;   // per CUDA ordinal: held by no pool, part of the budget
+        int64_t clock = 0, grows = 0, handoffs = 0, evictions = 0, refused = 0;
+        std::function<bool(int)> evict;                           // owner -> its conversation parked, its cells given back
+        std::function<void()> refresh;                            // busy flags from the slots that are decoding
+        int protect = -1;                                         // owner never taken from (the slot a request copies its conversation from)
+        std::function<bool()> shelve;                             // the main session's conversation -> an idle slot (when the conversation cache cannot hold it)
+        strata::core::VmmChunk take(int dev) {
+            if (dev < 0 || dev >= (int) spare.size() || spare[(size_t) dev].empty()) return 0;
+            const strata::core::VmmChunk h = spare[(size_t) dev].back();
+            spare[(size_t) dev].pop_back();
+            return h;
+        }
+        void give(int dev, strata::core::VmmChunk h) {
+            if (dev >= (int) spare.size()) spare.resize((size_t) dev + 1);
+            spare[(size_t) dev].push_back(h);
+        }
+    } kvs;
+    auto kvs_all_devices_idle = [&]() {
+        int nd = 0;
+        cudaGetDeviceCount(&nd);
+        const int cur = [] { int d = 0; cudaGetDevice(&d); return d; }();
+        for (int d = 0; d < nd; ++d) { cudaSetDevice(d); cudaDeviceSynchronize(); }
+        cudaSetDevice(cur);
+    };
+    // Owner `owner` holds at least `cells` cells (rounded to whole steps).  The device must be idle (a grow maps memory).
+    auto kvs_grow = [&](int owner, int64_t cells, std::string& why) -> bool {
+        cells = std::min<int64_t>(std::max<int64_t>(cells, 1), o.max_context);
+        if (kvs.refresh) kvs.refresh();
+        const strata::core::KvSlotBudget::Plan plan = kvs.bud->plan(owner, cells);
+        if (!plan.ok) {
+            ++kvs.refused;
+            why = "the K/V budget has " + std::to_string((long long) kvs.bud->free_cells()) + " free cells and the request needs " +
+                  std::to_string((long long) plan.short_cells) + " more than the idle slots can give back";
+            return false;
+        }
+        for (const int v : plan.evict)
+            if (!kvs.evict || !kvs.evict(v)) { why = "slot " + std::to_string(v - 1) + " could not give its K/V back"; return false; }
+        if (plan.cells > strata::core::qsa_kv_owner_cells(owner)) {
+            kvs_all_devices_idle();
+            if (!strata::core::qsa_kv_owner_grow(owner, plan.cells, [&](int d) { return kvs.take(d); })) {
+                why = "the K/V could not grow to " + std::to_string((long long) plan.cells) + " cells (" +
+                      cudaGetErrorString(cudaGetLastError()) + ")";
+                return false;
+            }
+            ++kvs.grows;
+        }
+        kvs.bud->set_cells(owner, strata::core::qsa_kv_owner_cells(owner));
+        return true;
+    };
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
     // held all 48 layers' state whatever layers it ran, which is the same disease the chunked-QSA-prefill PR
@@ -8099,15 +8165,26 @@ int main(int argc, char** argv) {
             if (asked && !on)
                 std::fprintf(stderr, "strata generate: --kv-grow is off (one GPU, a profile, the whole K/V in VRAM, "
                                      "every expert in RAM, no --batch, --vram-elastic or --peer-device)\n");
+            // --kv-slots: elastic pools for the main session and every slot, any number of GPUs, no expert cache giving slots
+            const char* ks = std::getenv("STRATA_KV_SLOTS");
+            const bool slots_asked = ks != nullptr && ks[0] != '\0' ? ks[0] != '0' : o.kv_slots;
+            kvs.on = slots_asked && o.batch >= 2 && !on && o.kv_resident <= 0 && strata::core::vmm_available() &&
+                     !o.vram_elastic && o.peer_device < 0;
+            if (slots_asked && !kvs.on)
+                std::fprintf(stderr, "strata generate: --kv-slots is off (it needs --batch 2 or more, the whole K/V in VRAM, a "
+                                     "driver with virtual memory management, and no --kv-grow, --vram-elastic or --peer-device)\n");
             const char* iv = std::getenv("STRATA_KV_GROW_INIT");
-            strata::core::qsa_set_kv_elastic(on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
+            strata::core::qsa_set_kv_elastic(on || kvs.on, iv != nullptr && std::atoll(iv) > 0 ? std::atoll(iv) : 16384);
             strata::core::ExpertCache::set_vmm(on);
         }
         if (cudaMalloc(&sbuf, strata::core::session_bytes(g, o.max_context, K, 0, hi0)) != cudaSuccess) {
             std::fprintf(stderr, "strata generate: session state allocation failed\n");
             return 1;
         }
-        if (strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0) == 0) {
+        if (kvs.on) strata::core::qsa_kv_owner_begin(0);
+        const uint64_t ss_init = strata::core::session_init(g, o.max_context, K, sbuf, ss, 0, hi0);
+        if (kvs.on) strata::core::qsa_kv_owner_end();
+        if (ss_init == 0) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
@@ -8139,8 +8216,11 @@ int main(int argc, char** argv) {
         GpuStage& st = *stages[i];
         const strata::core::OnDevice on(st.dev);
         void* sbuf_s = nullptr;
-        if (cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) != cudaSuccess ||
-            strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) == 0) {
+        if (kvs.on) strata::core::qsa_kv_owner_begin(0);
+        const bool st_alloc = cudaMalloc(&sbuf_s, strata::core::session_bytes(g, o.max_context, K, st.lb, st.le)) == cudaSuccess;
+        const uint64_t st_init = st_alloc ? strata::core::session_init(g, o.max_context, K, sbuf_s, st.ss, st.lb, st.le) : 0;
+        if (kvs.on) strata::core::qsa_kv_owner_end();
+        if (!st_alloc || st_init == 0) {
             std::fprintf(stderr, "strata generate: layer split, CUDA%d: the session state failed\n", st.dev);
             return 1;
         }
@@ -8445,7 +8525,11 @@ int main(int argc, char** argv) {
             for (int b = 0; b < fit; ++b) {
                 auto u = std::make_unique<strata::core::SessionState>();
                 void* buf = nullptr;
-                if (cudaMalloc(&buf, bytes) != cudaSuccess || strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) == 0) {
+                if (kvs.on) strata::core::qsa_kv_owner_begin(1 + b);
+                const bool slot_alloc = cudaMalloc(&buf, bytes) == cudaSuccess;
+                const uint64_t slot_init = slot_alloc ? strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi) : 0;
+                if (kvs.on) strata::core::qsa_kv_owner_end();
+                if (!slot_alloc || slot_init == 0) {
                     cudaGetLastError();
                     if (buf != nullptr) cudaFree(buf);
                     size_t fb = 0, tb = 0;
@@ -8633,7 +8717,10 @@ int main(int argc, char** argv) {
         // longer window up in parts)
         const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyNarrowT : std::min(o.spec, (int) strata::kernels::kVerifyNarrowT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
-        if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
+        if (kvs.on) strata::core::qsa_kv_owner_begin(0, 1);
+        const bool mtp_loaded = o.mtp.empty() || mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window);
+        if (kvs.on) strata::core::qsa_kv_owner_end();
+        if (!o.mtp.empty() && !mtp_loaded) { std::fprintf(stderr, "strata generate: %s%s%s\n", err.c_str(), vram_free_note().c_str(), vram_batch_hint(err, o.batch).c_str()); return 1; }
         if (!o.mtp.empty()) mtp.set_ple_session(&ss);
 #if defined(STRATA_HAVE_DFLASH2)
         if (o.draft == "dflash2") {
@@ -8741,7 +8828,10 @@ int main(int argc, char** argv) {
                 if (piped_mtp) d->set_force_capture(true);
                 // (mtp_first: the solo drafter is on the first stage's card, so slot b's is carved from its first-stage session)
                 strata::core::SessionState& slot_s = mtp_first ? *bslot_ss[0][(size_t) b] : *bslot_ss.back()[(size_t) b];
-                if (!d->load(o.mtp, draft_geometry, slot_s, pm_drafter_rows(), err, o.mtp_window, &mtp)) {
+                if (kvs.on) strata::core::qsa_kv_owner_begin(1 + b, 1);
+                const bool slot_mtp_ok = d->load(o.mtp, draft_geometry, slot_s, pm_drafter_rows(), err, o.mtp_window, &mtp);
+                if (kvs.on) strata::core::qsa_kv_owner_end();
+                if (!slot_mtp_ok) {
                     std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -8759,6 +8849,49 @@ int main(int argc, char** argv) {
                              (double) fb / 1073741824.0);
             }
         }
+    }
+    // --kv-slots: the budget.  Its chunks are taken from the driver NOW and held (kvs.spare), before the expert cache sizes
+    // itself from what is free: the cache then leaves exactly this room, and no slot ever finds the VRAM gone.
+    if (kvs.on && bslot_ss.empty()) {
+        std::fprintf(stderr, "strata generate: --kv-slots is off: --batch has no slot sessions\n");
+        kvs.on = false;
+    }
+    if (kvs.on) {
+        int nd = 0;
+        cudaGetDeviceCount(&nd);
+        const int n_owners = 1 + (int) bslot_ss[0].size();
+        const int64_t want_cells = o.kv_slots_cells > 0 ? o.kv_slots_cells : (int64_t) n_owners * o.max_context;
+        const uint64_t G = strata::core::vmm_granularity();
+        std::vector<double> bpc((size_t) nd, 0.0);
+        std::vector<int64_t> total((size_t) nd, 0);
+        kvs.spare.assign((size_t) nd, {});
+        for (int d = 0; d < nd; ++d) {
+            bpc[(size_t) d] = strata::core::qsa_kv_owner_bytes_per_cell(1, d);
+            if (bpc[(size_t) d] <= 0) continue;
+            int64_t mapped = 0;
+            for (int ow = 0; ow < n_owners; ++ow) mapped += (int64_t) (strata::core::qsa_kv_owner_mapped_bytes(ow, d) / G);
+            const int64_t want = (int64_t) std::ceil((double) want_cells * bpc[(size_t) d] / (double) G);
+            const strata::core::OnDevice on_d(d);
+            size_t fb = 0, tb = 0;
+            cudaMemGetInfo(&fb, &tb);
+            const int64_t room = ((int64_t) fb - (1ll << 30)) / (int64_t) G;   // keep 1 GiB for graphs and workspaces
+            const int64_t grab = std::max<int64_t>(0, std::min<int64_t>(want - mapped, room));
+            for (int64_t i = 0; i < grab; ++i) {
+                const strata::core::VmmChunk h = strata::core::vmm_chunk_new();
+                if (h == 0) break;
+                kvs.spare[(size_t) d].push_back(h);
+            }
+            total[(size_t) d] = mapped + (int64_t) kvs.spare[(size_t) d].size();
+            std::fprintf(stderr, "strata generate: --kv-slots: CUDA%d holds %.2f GiB of K/V budget (%lld chunks of %.0f MiB, %.2f KB a cell)%s\n",
+                         d, (double) total[(size_t) d] * (double) G / 1073741824.0, (long long) total[(size_t) d], (double) G / 1048576.0,
+                         bpc[(size_t) d] / 1024.0, total[(size_t) d] < want ? "  - LESS than asked: the card is full" : "");
+        }
+        kvs.bud = std::make_unique<strata::core::KvSlotBudget>(total, bpc, n_owners);
+        for (int ow = 0; ow < n_owners; ++ow) kvs.bud->set_cells(ow, strata::core::qsa_kv_owner_cells(ow));
+        std::fprintf(stderr, "strata generate: --kv-slots: %d slots + the main session share %lld cells (%.2fx --max-context %lld); "
+                             "each holds %lld cells now\n", n_owners - 1, (long long) kvs.bud->free_cells() + (long long) n_owners * kvs.bud->keep_cells,
+                     (double) want_cells / (double) o.max_context, (long long) o.max_context,
+                     (long long) strata::core::qsa_kv_owner_cells(1));
     }
     // THE HEAD BEFORE THE CACHE, AND BEFORE THE ARENA.  The expert cache takes what is free minus the reserve, so
     // everything allocated after it comes out of the reserve.  The native head (~0.5 GB with IQ3_S) was loaded after
@@ -11944,7 +12077,14 @@ int main(int argc, char** argv) {
     // cache that cannot give slots (no VMM range, residency table or expert source, or a top at or under the floor)
     // only means the K/V grows from new VRAM (kv_grow_rules.hpp).  Before, such a start left the pools at their first
     // cells and a longer prompt wrote past them (an illegal memory access).
+    auto kvs_main = [&](int64_t cells, const std::function<void()>& quiesce, std::string& why) -> bool {
+        if (!kvs.on) return true;
+        if (std::min<int64_t>(cells, o.max_context) <= strata::core::qsa_kv_owner_cells(0)) return true;
+        quiesce();
+        return kvs_grow(0, cells, why);
+    };
     auto kvg_start = [&](int64_t top) {
+        if (kvs.on) return;   // --kv-slots grows per owner (kvs_grow), not through the expert cache
         const strata::core::KvGrowStart s = strata::core::kv_grow_start(
             strata::core::qsa_kv_elastic(), xcache.vmm_range() != nullptr, d_res != nullptr && !host_res.empty(),
             srcp != nullptr, top, kvg.floor);
@@ -15056,7 +15196,15 @@ int main(int argc, char** argv) {
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                            use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
-            return park_source(src, held);
+            const bool parked_all = park_source(src, held);
+            // --kv-slots: a conversation the cache could not take (too big for it) is not thrown away: its K/V moves into an idle slot
+            if (kvs.on && kvs.shelve && live_ok && live.size() >= 1024 &&
+                !conversations.holds(live, live_imgs, cvec_cached))
+                kvs.shelve();
+            else if (kvs.on && live.size() >= 1024 && !conversations.holds(live, live_imgs, cvec_cached))
+                std::fprintf(stderr, "strata kv-slots: a conversation of %zu tokens the cache did not take is NOT shelved in a slot: live_ok=%d pictures=%zu\n",
+                             live.size(), (int) live_ok, live_imgs.size());
+            return parked_all;
         };
         // #752: the whole park (the checkpoint split included) is under one try, so a host OOM skips parking instead of
         // ending the server
@@ -17303,6 +17451,7 @@ int main(int argc, char** argv) {
         // ---- --batch: the slots of the batch windows
         struct BSlot {
             bool active = false, stop = false;
+            std::vector<ImgKey> imgs;      ///< the pictures of the conversation it holds (kv-slots: a slot keeps picture chats)
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyNarrowT> draft{}; ///< the slot's next MTP proposal
             bool draft_ready = false;
@@ -17462,12 +17611,39 @@ int main(int argc, char** argv) {
             if (!sync_all()) { e = "batch slot copy: device sync failed"; return false; }
             return true;
         };
-        auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+        auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e, int64_t reserve = 0) -> bool {
             const int64_t upto = (int64_t) ids.size();
 #if defined(STRATA_GPU_METAL)
             // the running state and the K/V of the Metal window, not the session's device buffers
             return strata::metal_engine::window_slot_copy_main(true, b, upto, false, e);
 #endif
+            if (kvs.on) {
+                // --kv-slots: the running state and the index rows are copied (small); the K/V pools MOVE to the slot as chunks, so a
+                // 600K prompt never needs room for a second copy.  The main session is empty afterwards (the caller clears `live`).
+                kvs_all_devices_idle();
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    strata::core::SessionState& from = k == 0 ? ss : stages[k - 1]->ss;
+                    strata::core::SessionState& to = *bslot_ss[k][(size_t) b];
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (!strata::core::conversation_checkpoint_copy(from, to, ids, g, e, false)) return false;
+                    for (int64_t j = 0; j < from.qsa_alloc; ++j)
+                        if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j],
+                                                                g, upto, true, e, false, true))
+                            return false;
+                }
+                kvs_all_devices_idle();
+                if (!strata::core::qsa_kv_owner_transfer(0, 1 + b, std::min<int64_t>(upto + 64, o.max_context),
+                                                         [&](int d, strata::core::VmmChunk h) { kvs.give(d, h); })) {
+                    e = "kv-slots: the K/V hand-over to the slot failed";
+                    return false;
+                }
+                kvs.bud->set_cells(0, strata::core::qsa_kv_owner_cells(0));
+                kvs.bud->set_cells(1 + b, strata::core::qsa_kv_owner_cells(1 + b));
+                kvs.bud->touch(1 + b, ++kvs.clock);
+                ++kvs.handoffs;
+                std::string why;
+                if (!kvs_grow(1 + b, std::max<int64_t>(upto + 64, reserve), why)) { e = "kv-slots: " + why; return false; }
+            } else
             if (slot_copy_direct) {
                 if (!direct_slot_copy(true, b, ids, e)) return false;
             } else
@@ -17520,6 +17696,17 @@ int main(int argc, char** argv) {
             // the main session's K/V is replaced by the slot's: K/V retained from a restore described the old one
             conversations.take_reuse();
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) bs[(size_t) b].ids.size();
+            // --kv-slots: a request that continues the conversation in the slot it is admitted to takes the K/V back as chunks
+            // (no second copy of a 400K context); the slot is empty afterwards and its next admission moves them forward again
+            // (any idle source: the conversation goes on in the main session and then in its slot, so a copy left behind would only be a stale duplicate)
+            const bool kvs_move = kvs.on && !bs[(size_t) b].active;
+            if (kvs.on && !kvs_move) {   // another slot's conversation: a copy, so the main session maps room for it first
+                std::string why;
+                kvs.protect = 1 + b;
+                const bool ok_main = kvs_main(upto + 256, [&] { kvs_all_devices_idle(); }, why);
+                kvs.protect = -1;
+                if (!ok_main) { e = "kv-slots: " + why; return false; }
+            }
             if (at != nullptr && at->stage_parts.size() != stages.size()) { e = "a checkpoint without its stage parts"; return false; }
 #if defined(STRATA_GPU_METAL)
             if (!strata::metal_engine::window_slot_copy_main(false, b, upto, at != nullptr, e)) return false;
@@ -17535,6 +17722,33 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_SLOT_CKPT_KV_DIRECT");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
+            if (kvs_move) {
+                kvs_all_devices_idle();
+                for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                    strata::core::SessionState& from = *bslot_ss[k][(size_t) b];
+                    strata::core::SessionState& to = k == 0 ? ss : stages[k - 1]->ss;
+                    const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+                    if (at != nullptr) {
+                        if (!strata::core::conversation_checkpoint_restore(k == 0 ? *at : at->stage_parts[k - 1], to, g, e)) return false;
+                    } else if (!strata::core::conversation_checkpoint_copy(from, to, bs[(size_t) b].ids, g, e, false)) {
+                        return false;
+                    }
+                    for (int64_t j = 0; j < from.qsa_alloc; ++j)
+                        if (!strata::core::conversation_kv_copy(from.qsa_states[from.qsa_ord0 + j], to.qsa_states[to.qsa_ord0 + j],
+                                                                g, upto, true, e, false, true))
+                            return false;
+                }
+                kvs_all_devices_idle();
+                if (!strata::core::qsa_kv_owner_transfer(1 + b, 0, std::min<int64_t>(upto + 64, o.max_context),
+                                                         [&](int d, strata::core::VmmChunk h) { kvs.give(d, h); })) {
+                    e = "kv-slots: the K/V hand-back from the slot failed";
+                    return false;
+                }
+                kvs.bud->set_cells(0, strata::core::qsa_kv_owner_cells(0));
+                kvs.bud->set_cells(1 + b, strata::core::qsa_kv_owner_cells(1 + b));
+                bs[(size_t) b].cached = false;   // the slot's K/V is in the main session now; admission refills it
+                ++kvs.handoffs;
+            } else
             if (slot_copy_direct && at == nullptr) {
                 if (!direct_slot_copy(false, b, bs[(size_t) b].ids, e)) return false;
             } else if (slot_copy_direct && ckpt_kv_direct) {
@@ -17609,14 +17823,14 @@ int main(int argc, char** argv) {
         // or the engine.
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
-            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+            if (!conversations.enabled() || sl.active || !sl.cached || sl.ids.empty()) return;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
-                                 imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
+                                 imgs_below(live_imgs, (int64_t) sl.ids.size()) == sl.imgs;
+            if (in_main || conversations.holds(sl.ids, sl.imgs, sl.cvec)) return;
+            if (conversations.supersedes_richer(sl.ids, sl.imgs, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
@@ -17650,7 +17864,7 @@ int main(int argc, char** argv) {
                 return;
             }
             const size_t n_st = stages.size();
-            static const std::vector<ImgKey> no_imgs;
+            const std::vector<ImgKey>& no_imgs = sl.imgs;   // (the slot's own pictures)
 #ifdef STRATA_WITH_LOOP
             ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},
 #else
@@ -17672,6 +17886,76 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking slot %d\n", b);
             }
         };
+        if (kvs.on) {
+            // the slots in use are never taken from; the main session holds the prompt being read, so it is never taken from either
+            kvs.refresh = [&]() {
+                kvs.bud->set_busy(0, true);
+                for (size_t b = 0; b < bs.size(); ++b) {
+                    // a conversation too big for the conversation cache could not be parked: taking its cells would destroy it
+                    // (~30 KB a token: the K/V, the index rows and the running state of the park), so it stays while it is cached
+                    const bool unparkable = bs[b].cached && (uint64_t) bs[b].ids.size() * 30720ull > (uint64_t) conversations.budget();
+                    kvs.bud->set_busy((int) b + 1, bs[b].active || unparkable || kvs.protect == (int) b + 1);
+                }
+            };
+            // an idle slot gives its K/V back: its conversation goes to the conversation cache (RAM, then SSD) first, as before an overwrite
+            kvs.shelve = [&]() -> bool {
+                int best = -1;
+                int64_t best_rank = INT64_MAX;
+                for (int b = 0; b < (int) bs.size(); ++b) {
+                    const BSlot& sl = bs[(size_t) b];
+                    if (sl.active || b == admit_slot) continue;
+                    const bool unparkable = sl.cached && (uint64_t) sl.ids.size() * 30720ull > (uint64_t) conversations.budget();
+                    if (unparkable) continue;
+                    const int64_t rank = sl.cached ? (int64_t) sl.ids.size() + 1 : 0;   // an empty slot first, then the smallest conversation
+                    if (rank < best_rank) { best_rank = rank; best = b; }
+                }
+                if (best < 0) {
+                    std::fprintf(stderr, "strata kv-slots: no idle slot to hold the %zu-token conversation the cache cannot park: it is dropped\n", live.size());
+                    return false;
+                }
+                const auto t0 = Clock::now();
+                park_slot(best);   // the conversation the slot holds goes to the cache first, as before an overwrite
+                std::string e;
+                if (!copy_to_slot(best, live, e, (int64_t) live.size() + 64)) {
+                    std::fprintf(stderr, "strata kv-slots: shelving the conversation in slot %d failed: %s\n", best, e.c_str());
+                    bs[(size_t) best].cached = false;
+                    live.clear(); live_imgs.clear(); checks.clear(); live_ok = false;
+                    return false;
+                }
+                BSlot& sl = bs[(size_t) best];
+                sl = BSlot{};
+                sl.ids = live;
+                sl.cached = true;
+                sl.cvec = cvec_cached;
+                sl.img = !live_imgs.empty();
+                sl.imgs = live_imgs;
+                for (const ConvCheckpoint& c : checks)   // the root, periodic and turn checkpoints: the next turn may resume from any of them
+                    if (c.ids.size() <= live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()) &&
+                        imgs_below(live_imgs, (int64_t) c.ids.size()) == c.imgs) sl.checks.push_back(c);
+                kvs.bud->touch(1 + best, ++kvs.clock);
+                std::fprintf(stderr, "strata kv-slots: the conversation of %zu tokens (too big for the conversation cache) moved into slot %d in %.1f ms\n",
+                             live.size(), best, std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                live.clear(); live_imgs.clear(); checks.clear(); live_ok = false;
+                conversations.take_reuse();
+                return true;
+            };
+            kvs.evict = [&](int owner) -> bool {
+                const int b = owner - 1;
+                if (b < 0 || b >= (int) bs.size() || bs[(size_t) b].active) return false;
+                const int64_t had = strata::core::qsa_kv_owner_cells(owner);
+                park_slot(b);
+                kvs_all_devices_idle();
+                strata::core::qsa_kv_owner_shrink(owner, 0, [&](int d, strata::core::VmmChunk h) { kvs.give(d, h); });
+                kvs.bud->set_cells(owner, strata::core::qsa_kv_owner_cells(owner));
+                bs[(size_t) b].cached = false;   // its K/V cells are gone: the next request that matches it reads from the start (or the parked copy)
+                ++kvs.evictions;
+                const bool kept = conversations.holds(bs[(size_t) b].ids, {}, bs[(size_t) b].cvec);
+                std::fprintf(stderr, "strata kv-slots: slot %d gave back %lld cells (its conversation of %zu tokens %s)\n", b,
+                             (long long) (had - strata::core::qsa_kv_owner_cells(owner)), bs[(size_t) b].ids.size(),
+                             kept ? "is parked" : "was NOT parked: the conversation cache has no room for it");
+                return true;
+            };
+        }
         // one batch window over the active slots only (row t is the t-th active slot): an idle slot is not touched,
         // so it keeps the conversation it holds
         auto batch_step = [&]() -> bool {
@@ -17899,7 +18183,7 @@ int main(int argc, char** argv) {
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, strata::program::bdone_drafts_text(sl.drafts_off, sl.drafts_acc).c_str());
                         sl.active = false;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         break;
                     }
                     sl.x = y;
@@ -18444,7 +18728,7 @@ int main(int argc, char** argv) {
                     sl.draft_ready = false;
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
-                    sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                    sl.cached = o.prompt_cache > 0 && !sl.tainted;
                     blk.ended = true;
                 };
                 if (blk.rd) {
@@ -18670,7 +18954,7 @@ int main(int argc, char** argv) {
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                     } else {
                         sl.x = y;
                         sl.p += 1;
@@ -19340,6 +19624,10 @@ int main(int argc, char** argv) {
                         refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
                         continue;
                     }
+                    if (std::string why; !kvs_main((int64_t) image.live.ids.size() + 256, adapt_quiesce, why)) {
+                        refuse("the K/V cannot grow to the saved conversation: " + why, strata::core::SessionError::memory);
+                        continue;
+                    }
                     conversations.take_reuse();   // retained K/V described the outgoing session
                     live_ok = false;
                     // host -> device in synchronous copies of the whole state: one bounded allowance
@@ -19628,6 +19916,32 @@ int main(int argc, char** argv) {
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
+            if (kvs.on) {   // --kv-slots: could the budget ever hold this request?  (a continued conversation moves, it does not need new cells)
+                if (kvs.refresh) kvs.refresh();
+                strata::core::KvSlotBudget b2 = *kvs.bud;
+                for (int i = 0; i < (int) b2.owners.size(); ++i)   // every idle, parkable slot could give its cells back
+                    if (!b2.owners[(size_t) i].busy) b2.set_cells(i, b2.keep_cells);
+                if (admit_slot >= 0) b2.set_cells(1 + admit_slot, b2.keep_cells);   // its cells move to the main session, or its old conversation is parked and overwritten
+                for (size_t b = 0; b < bs.size(); ++b) {   // an idle slot whose conversation this prompt continues hands its cells to the main session (a move)
+                    const BSlot& sl = bs[b];
+                    if (sl.active || !sl.cached || sl.ids.size() < 1024 || (int64_t) sl.ids.size() > n) continue;
+                    size_t k = 0;
+                    while (k < sl.ids.size() && (int64_t) k < n && (int64_t) sl.ids[k] == (int64_t) ids[k]) ++k;
+                    if (k >= 1024) b2.set_cells((int) b + 1, b2.keep_cells);
+                }
+                bool fits = b2.plan(0, std::min<int64_t>(n + 256, o.max_context)).ok;
+                if (fits && admit_slot >= 0) {   // after the hand-over the main session is back to its first cells
+                    b2.set_cells(0, b2.keep_cells);
+                    fits = b2.plan(1 + admit_slot, std::min<int64_t>(n + max_new + 64, o.max_context)).ok;
+                }
+                if (!fits) {
+                    ++kvs.refused;
+                    std::printf("ERR the K/V budget cannot hold this request: %lld prompt tokens + %lld to generate; %lld cells are "
+                                "free and the other slots hold conversations that are busy or too big to park. Retry when a slot has "
+                                "finished.\n", (long long) n, (long long) max_new, (long long) kvs.bud->free_cells());
+                    continue;
+                }
+            }
             if (geni || !mrope_identity) {
                 // positions for every cell this request can reach; the identity again for a text request
                 std::string ve;
@@ -19855,6 +20169,7 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            // (--kv-slots: the main session's cells for this prompt are mapped below, once the slot it continues from is known)
             nf_hit = false;
             // #879: an earlier window met non-finite logits.  The poison sits in a conversation's K/V and recurrent
             // state, so nothing that may hold it is continued: the live session, every checkpoint, every parked
@@ -19943,7 +20258,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            if (o.prompt_cache > 0 && (req_imgs.empty() || kvs.on))   // (--kv-slots: slots keep their pictures' keys, and are matched on them)
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
                     const bool idle_source = !sl.active && sl.cached;
@@ -19952,7 +20267,7 @@ int main(int argc, char** argv) {
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
-                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, sl.imgs)) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
                         slot_ck = nullptr;
@@ -20605,7 +20920,7 @@ int main(int argc, char** argv) {
                     } else {
                         live = bs[(size_t) slot_source].ids;
                     }
-                    live_imgs.clear();
+                    live_imgs = slot_ck != nullptr ? slot_ck->imgs : bs[(size_t) slot_source].imgs;
                     resume = slot_tokens;
                     from_live = true;
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
@@ -20621,6 +20936,13 @@ int main(int argc, char** argv) {
                  !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
+            }
+            if (incoming && kvs.on) {
+                std::string why;
+                if (!kvs_main((int64_t) incoming->live.ids.size() + 256, kv_quiesce, why)) {
+                    std::printf("ERR the K/V cannot grow to the parked conversation: %s\n", why.c_str());
+                    return 1;
+                }
             }
             if (borrow) {
                 const auto t0 = Clock::now();
@@ -20754,6 +21076,22 @@ int main(int argc, char** argv) {
                     std::printf("ERR the K/V could not give its VRAM back to the expert cache\n");
                     std::fflush(stdout);
                     return 1;
+                }
+            }
+            if (kvs.on) {   // --kv-slots: the main session's cells for this prompt (the admission checked that they fit)
+                std::string why;
+                kvs.protect = slot_source >= 0 ? 1 + slot_source : -1;   // the conversation this request continues from is never taken from
+                const bool ok_main = kvs_main(n + 256, kv_quiesce, why);
+                kvs.protect = -1;
+                if (!ok_main) {   // a clean refusal (nothing was taken): the main session holds nothing worth continuing
+                    std::printf("ERR the K/V cannot grow to this prompt: %s\n", why.c_str());
+                    std::fflush(stdout);
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                    live_ok = false;
+                    admit_slot = -1;
+                    continue;
                 }
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
@@ -23705,6 +24043,13 @@ int main(int argc, char** argv) {
                     std::printf("ERR the K/V cannot grow: no VRAM is left\n");
                     return 1;
                 }
+                if (kvs.on) {
+                    std::string why;
+                    if (!kvs_main(p + T + 64, adapt_quiesce, why)) {
+                        std::printf("ERR the K/V cannot grow: %s\n", why.c_str());
+                        return 1;
+                    }
+                }
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
                 // STRATA_SPEC_PROB: the MTP drafts' distributions q, judged by rejection sampling (core/spec_prob.hpp);
@@ -24315,10 +24660,11 @@ int main(int argc, char** argv) {
                             (int64_t) live.size() == p;
                 const auto tc0 = Clock::now();
                 if (cont) park_slot(admit_slot);   // the conversation the slot holds, before this one overwrites it
-                if (cont && !copy_to_slot(admit_slot, live, err)) {
+                if (cont && !copy_to_slot(admit_slot, live, err, (int64_t) live.size() + admit_max_new + 64)) {
                     std::fprintf(stderr, "strata serve: batch admission failed: %s\n", err.c_str());
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     cont = false;
+                    if (kvs.on) { live.clear(); live_imgs.clear(); checks.clear(); live_ok = false; }   // the main K/V may have moved
                 }
                 const auto tc1 = Clock::now();
                 if (cont) {
@@ -24396,13 +24742,15 @@ int main(int argc, char** argv) {
                         sl.rounds = 0;
                     }
                     sl.cvec = cvec_cached;
-                    sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    sl.img = !live_imgs.empty();
+                    sl.imgs = live_imgs;   // the slot keeps the pictures' keys, so a next turn is matched on tokens AND pictures
+                    auto ckpt_ok = [&](const ConvCheckpoint& c) { return imgs_below(live_imgs, (int64_t) c.ids.size()) == c.imgs; };
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
                     for (size_t i = 0; i < checks.size(); ++i) {
                         const ConvCheckpoint& c = checks[i];
                         if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
-                            std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
+                            std::equal(c.ids.begin(), c.ids.end(), live.begin()) && ckpt_ok(c)) {
                             best = &c;
                             best_at = i;
                         }
@@ -24412,13 +24760,13 @@ int main(int argc, char** argv) {
                     if (lent_slot >= 0 && lent_slot != admit_slot && (best == nullptr || (int64_t) best->ids.size() < resume))
                         for (const ConvCheckpoint& c : bs[(size_t) lent_slot].checks)
                             if ((int64_t) c.ids.size() == resume && c.ids.size() < live.size() &&
-                                std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
+                                std::equal(c.ids.begin(), c.ids.end(), live.begin()) && ckpt_ok(c)) {
                                 best = &c;
                                 best_lent = true;
                             }
                     // STRATA_SLOT_CKPT_MOVE: this request's own turn checkpoint (or the one it moved out of this slot)
                     // moves into the slot; a pinned prefix, a root and any other the chain shares are copied as before
-                    const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && !sl.img &&
+                    const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && sl.imgs.empty() &&
                                            !best->pinned && ((turn_at > 0 && (int64_t) best->ids.size() == turn_at) ||
                                             (int64_t) best->ids.size() == moved_in);
                     const auto tc3 = Clock::now();
@@ -24431,7 +24779,7 @@ int main(int argc, char** argv) {
                             sl.checks.push_back(src_c);
                         }
                     };
-                    if (!sl.img) {
+                    {
                         // #6533: carry every checkpoint that prefixes this conversation (not only the longest) so a
                         // branching follow-up that diverges before the final turn can still resume from an earlier
                         // message-boundary or root checkpoint held by the slot.
@@ -24439,7 +24787,7 @@ int main(int argc, char** argv) {
                             if (best != nullptr && !best_lent && i == best_at) continue;
                             const ConvCheckpoint& c = checks[i];
                             if (best != nullptr && c.ids.size() == best->ids.size()) continue;
-                            if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                            if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()) && ckpt_ok(c))
                                 push_ckpt_copy(c);
                         }
                         if (move_best) {
@@ -24467,6 +24815,13 @@ int main(int argc, char** argv) {
                                      prompt_ms - req_times.read_ms - req_times.windows_ms - ck, decode_ms, span(tc0, tc1),
                                      span(tc1, tc2), span(tc3, tc4), move_best ? " (moved)" : "");
                     }
+                }
+                if (kvs.on && cont) {   // the main session's K/V moved to the slot: nothing of it is left to continue or park
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                    live_ok = false;
+                    conversations.take_reuse();
                 }
                 std::printf("BADM %d %d\n", admit_slot, cont ? 1 : 0);
                 if (trace && piped && cont) {
