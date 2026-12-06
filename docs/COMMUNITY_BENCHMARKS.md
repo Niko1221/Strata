@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-05: AMD Radeon RX 9070 XT 16 GB (gfx1201), Ryzen 7 7800X3D, 96 GB RAM, Linux ROCm 7.2.4](bench-results/2026-12-05-community-rx-9070-xt-linux-hip/README.md):
+  release binaries across 4 engine families (`0.1.75.1` Qwen4 GGUF + Ultra `.strata`, `0.1.73` Qwen3.8 IQ3_XXS / UD-IQ4_XS and Inkling 2 Mini SQ-15 / SQv2-20, `0.1.67` Hy4-Flash SQ-64 + Engram Q8), 131,072-token context; `standard-v1` and `tools/strata_bench.py --long` up to 32K + agent sessions (Qwen4 UD-IQ3_XXS 122.3 tok/s short / 154.9 tok/s agent; UD-Q4_K_XL 113.3 tok/s short / 5,838.2 tok/s 16K prefill / 147.1 tok/s agent).
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
