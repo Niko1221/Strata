@@ -636,7 +636,18 @@ struct Up {
     }
     // per expert: every row, input blocks [b0, b1) (down), expert-major
     DW expert_cols(const Tensor& t, int b0, int b1, size_t& stride, const char** host_of = nullptr) {
+#if FNX_SM75_COMPUTE
+        // Callers express column boundaries in groups of 32 values. A native
+        // Q2_0 block stores 64 values under one scale and must stay intact.
+        const TypeInfo ti = t.type == T_Q2_0 ? type_info(t.type) : block32(t);
+        if (t.type == T_Q2_0) {
+            if ((b0 | b1) & 1) throw std::runtime_error(t.name + ": expert slice splits a Q2_0 block");
+            b0 /= 2;
+            b1 /= 2;
+        }
+#else
         const TypeInfo ti = block32(t);
+#endif
         DW w;
         w.type = t.type;
         w.n_in = (b1 - b0) * ti.block;
@@ -1282,7 +1293,11 @@ Mtp::~Mtp() { free_mtp_cards(cards); }
 // the cards (the app's rule, strata_control/split_engine.py, refuses it earlier; this is the same check for a start that skipped the rule). The
 // server then starts the normal layer split. Q2_0 is not listed: the Gguf has already repacked it to Q4_0.
 static void check_supported(const Gguf& g) {
-    const uint32_t ok[] = {T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
+    const uint32_t ok[] = {
+#if FNX_SM75_COMPUTE
+        T_IQ2_XXS, T_IQ2_XS, T_Q2_0,
+#endif
+        T_Q4_K, T_Q5_K, T_Q5_1, T_Q8_0, T_Q4_0, T_IQ4_NL, T_IQ4_XS, T_IQ3_S, T_IQ3_XXS, T_IQ2_S};
     for (const auto& kv : g.tensors()) {
         const std::string& n = kv.first;
         if (n.find("_exps.weight") == std::string::npos || n.find("shexp") != std::string::npos) continue;
