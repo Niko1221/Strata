@@ -65,25 +65,7 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
         const int r = row0 + 16 * t + l16;
         ap[t] = qp + static_cast<size_t>(r < rows ? r : rows - 1) * K + boff;
     }
-    const int8_t* b1p[NQ];
-    const int8_t* b2p[NQ];
-    const float* xsr[NQ];
-#pragma unroll
-    for (int q = 0; q < NQ; ++q) {
-        int tk = tok0 + 16 * q + l16;
-        tk = tk < N ? tk : N - 1;
-        b1p[q] = x1 + static_cast<size_t>(tk) * K + boff;
-        b2p[q] = NS >= 2 ? x2 + static_cast<size_t>(tk) * K + boff : nullptr;
-        xsr[q] = xs + static_cast<size_t>(tk) * ngr;
-    }
-    const float* epr[2][8];
-#pragma unroll
-    for (int t = 0; t < 2; ++t)
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int r = row0 + 16 * t + dk::wmma_row_of(i, lane);
-            epr[t][i] = ep + static_cast<size_t>(r < rows ? r : rows - 1) * ngr;
-        }
+    const ptrdiff_t x2_delta = NS >= 2 ? (x2 - x1) : 0;
     float tot[2][NQ][8];
 #pragma unroll
     for (int t = 0; t < 2; ++t)
@@ -102,45 +84,51 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
 #pragma unroll
         for (int t = 0; t < 2; ++t)
 #pragma unroll
-            for (int i = 0; i < 8; ++i) eff[t][i] = epr[t][i][g];
-        float is[NQ];
-#pragma unroll
-        for (int q = 0; q < NQ; ++q) is[q] = xsr[q][g];
-        iacc_t cg[2][NQ];
-#pragma unroll
-        for (int t = 0; t < 2; ++t)
-#pragma unroll
-            for (int q = 0; q < NQ; ++q) cg[t][q] = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-        for (int sl = 0; sl < NS; ++sl) {
-            if (sl == 1) {
-#pragma unroll
-                for (int t = 0; t < 2; ++t)
-#pragma unroll
-                    for (int q = 0; q < NQ; ++q) cg[t][q] = cg[t][q] * 254;
+            for (int i = 0; i < 8; ++i) {
+                const int r = min(row0 + 16 * t + dk::wmma_row_of(i, lane), rows - 1);
+                eff[t][i] = ep[static_cast<size_t>(r) * ngr + g];
             }
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) {
-                if (q < ntv) {   // wave-uniform: 16-token tiles beyond the batch are skipped
+        for (int q = 0; q < NQ; ++q) {
+            if (q < ntv) {   // wave-uniform: 16-token tiles beyond the batch are skipped; 1 q-tile at a time cuts cg from 64 -> 16 VGPRs (zero scratch spill)
+                int tk = tok0 + 16 * q + l16;
+                tk = tk < N ? tk : N - 1;
+                const int8_t* b1 = x1 + static_cast<size_t>(tk) * K + boff + g * 64;
+                const float is_q = xs[static_cast<size_t>(tk) * ngr + g];
+                iacc_t cg0 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+                iacc_t cg1 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+                {
                     uint4 vb[kDirNV];
-                    const int8_t* bp = (sl == 0 ? b1p[q] : b2p[q]) + g * 64;
 #pragma unroll
-                    for (int v = 0; v < kDirNV; ++v) vb[v] = *reinterpret_cast<const uint4*>(bp + v * 16);
+                    for (int v = 0; v < kDirNV; ++v) vb[v] = *reinterpret_cast<const uint4*>(b1 + v * 16);
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         const iu8frag_t b = dir_frag(vb, j);
-#pragma unroll
-                        for (int t = 0; t < 2; ++t) cg[t][q] = wmma_iu8(dir_frag(va[t], j), b, cg[t][q]);
+                        cg0 = wmma_iu8(dir_frag(va[0], j), b, cg0);
+                        cg1 = wmma_iu8(dir_frag(va[1], j), b, cg1);
                     }
+                }
+                if constexpr (NS >= 2) {
+                    cg0 = cg0 * 254;
+                    cg1 = cg1 * 254;
+                    uint4 vb[kDirNV];
+                    const int8_t* b2 = b1 + x2_delta;
+#pragma unroll
+                    for (int v = 0; v < kDirNV; ++v) vb[v] = *reinterpret_cast<const uint4*>(b2 + v * 16);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        const iu8frag_t b = dir_frag(vb, j);
+                        cg0 = wmma_iu8(dir_frag(va[0], j), b, cg0);
+                        cg1 = wmma_iu8(dir_frag(va[1], j), b, cg1);
+                    }
+                }
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    tot[0][q][i] += (eff[0][i] * is_q) * static_cast<float>(cg0[i]);
+                    tot[1][q][i] += (eff[1][i] * is_q) * static_cast<float>(cg1[i]);
                 }
             }
         }
-#pragma unroll
-        for (int t = 0; t < 2; ++t)
-#pragma unroll
-            for (int q = 0; q < NQ; ++q)
-#pragma unroll
-                for (int i = 0; i < 8; ++i) tot[t][q][i] += (eff[t][i] * is[q]) * static_cast<float>(cg[t][q][i]);
     }
     out += static_cast<size_t>(blockIdx.z) * zstride;
 #pragma unroll
