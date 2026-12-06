@@ -7123,8 +7123,13 @@ int main(int argc, char** argv) {
             : 0;
     if (split_ring_mib > 0) strata::prefill::Prefill::set_ring_override(96);
     if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
+    const int64_t pf_per_1k = [] {
+        const char* v = std::getenv("STRATA_SPLIT_PF_PER_1K_MIB");
+        const int n = v != nullptr ? std::atoi(v) : 0;
+        return n > 0 ? (int64_t) n : (int64_t) 680;
+    }();
     const int64_t split_pf_mib =
-        (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
+        (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * pf_per_1k) / 1024 + split_ring_mib : 0;
     // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  The flat 1 GiB this used to withhold from EVERY stage
     // after the first was booked "for its windows and the drafter", but the windows measure 75 MiB ("window up
     // to 6 tokens, 74.1 MiB of device buffers", on every boot) and the drafter is loaded on ONE stage - the
