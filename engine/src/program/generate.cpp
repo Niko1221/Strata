@@ -837,8 +837,8 @@ struct Options {
     std::string ple_bundles;           ///< --ple-bundles PATH[,PATH...]: optional .plebundle files for mix2/mix3 cache-line bursts
     bool ple_miss_zero = false;        ///< --ple-miss-zero: RAM-only Adaptive PLE (misses return 0.0 instead of SSD read)
     bool ple_cold_q2 = false;          ///< --ple-cold-q2: mixed-precision RAM-only Adaptive PLE (Hot + Q2_NL Cold in RAM, 0 SSD)
-    std::string cjk_ban_file;          ///< --cjk-ban-file PATH: binary uint32_t[] list of CJK token IDs to ban when prompt has no CJK
-    std::string ban_cjk = "auto";      ///< --ban-cjk auto|on|off (default auto when --cjk-ban-file is given)
+    std::string cjk_ban_file;          ///< --script-ban-file PATH: binary uint32_t[] list of foreign-script token IDs to ban
+    std::string ban_cjk = "on";        ///< --ban-scripts on|auto|off (default on when --script-ban-file is given)
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
@@ -1268,7 +1268,7 @@ void usage() {
         "  --ple-miss-zero      RAM-only Adaptive PLE: misses return 0.0 instead of reading from SSD\n"
         "  --ple-cold-q2        Mixed-precision RAM-only Adaptive PLE: Hot/Warm rows + 2.5-bit Q2_NL Cold rows in RAM (0 SSD)\n"
         "  --script-ban-file P  uint32_t[] foreign-script token IDs to suppress via GPU logit bias (alias: --cjk-ban-file)\n"
-        "  --ban-scripts MODE   auto|on|off for --script-ban-file (alias: --ban-cjk; default auto = ban unless prompt uses that script)\n"
+        "  --ban-scripts MODE   on|auto|off for --script-ban-file (alias: --ban-cjk; default on = always ban, auto = allow if tail has >=3 tokens)\n"
                  "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
                  "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
                  "                       mlock elsewhere), so no SSD read sits on the prompt or token path\n"
@@ -19673,10 +19673,12 @@ int main(int argc, char** argv) {
             if (!cjk_ban_ids.empty() && o.ban_cjk != "off") {
                 bool prompt_has_cjk = false;
                 if (o.ban_cjk == "auto") {
-                    for (int64_t tid : ids) {
+                    const size_t lo = ids.size() > 256 ? ids.size() - 256 : 0;
+                    int hits = 0;
+                    for (size_t i = lo; i < ids.size(); ++i) {
+                        const int64_t tid = ids[i];
                         if (tid >= 0 && tid < (int64_t) cjk_ban_mask.size() && cjk_ban_mask[(size_t) tid]) {
-                            prompt_has_cjk = true;
-                            break;
+                            if (++hits >= 3) { prompt_has_cjk = true; break; }
                         }
                     }
                 }
@@ -25368,10 +25370,12 @@ int main(int argc, char** argv) {
         if (!cjk_ban_ids.empty() && o.ban_cjk != "off") {
             bool prompt_has_cjk = false;
             if (o.ban_cjk == "auto") {
-                for (int64_t tid : o.tokens) {
+                const size_t lo = o.tokens.size() > 256 ? o.tokens.size() - 256 : 0;
+                int hits = 0;
+                for (size_t i = lo; i < o.tokens.size(); ++i) {
+                    const int64_t tid = o.tokens[i];
                     if (tid >= 0 && tid < (int64_t) cjk_ban_mask.size() && cjk_ban_mask[(size_t) tid]) {
-                        prompt_has_cjk = true;
-                        break;
+                        if (++hits >= 3) { prompt_has_cjk = true; break; }
                     }
                 }
             }
