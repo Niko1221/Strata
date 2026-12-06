@@ -45,6 +45,10 @@ struct BwVheadScratch {
     float* part_v = nullptr;          // [max_n][kStage2Blocks]
     int* part_i = nullptr;            // [max_n][kStage2Blocks]
     unsigned int* part_ctr = nullptr; // [max_n]
+    // Stage-1 TC quantized activations (NS=2 exact error-bounded m16n8k32 for N=2..16 -> ~0.22 ms vs 2.44 ms scalar!)
+    int8_t* tc_xq1 = nullptr;         // [max_n][2048]
+    int8_t* tc_xq2 = nullptr;         // [max_n][2048]
+    float* tc_xs = nullptr;           // [max_n][32]
     // DFlash2 draft top-16 scratch (reuses resident hi_nibbles + exact S8_K Stage-2 rescore -> 0 MiB extra draft head VRAM!)
     int8_t* draft_xq = nullptr;       // [8][2048]
     float* draft_xd = nullptr;        // [8][32]

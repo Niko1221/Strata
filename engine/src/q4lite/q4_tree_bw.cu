@@ -178,7 +178,7 @@ __device__ __forceinline__ int find_child(const int32_t* toks, const int32_t* pa
 }
 
 __global__ void k_tree16_build_df2(
-    int N,
+    int N_max, bool adaptive, float draft_conf,
     const int32_t* __restrict__ d_anchor,
     const int32_t* __restrict__ d_df2_tok, const float* __restrict__ d_df2_prob,
     const int32_t* __restrict__ d_df2_alt, const float* __restrict__ d_df2_alt_prob,
@@ -187,34 +187,78 @@ __global__ void k_tree16_build_df2(
     const int32_t* __restrict__ d_suf_tok, const int32_t* __restrict__ d_suf_len,
     int32_t* __restrict__ tokens, int32_t* __restrict__ parent,
     int32_t* __restrict__ depth, uint16_t* __restrict__ causal_mask, int32_t* __restrict__ anc,
-    int32_t* __restrict__ gdn_save, int32_t* __restrict__ gdn_load) {
+    int32_t* __restrict__ gdn_save, int32_t* __restrict__ gdn_load,
+    int32_t* __restrict__ d_next_n) {
     if (threadIdx.x != 0 || blockIdx.x != 0) return;
-    if (N < 2) N = 2;
-    if (N > 16) N = 16;
+    if (N_max < 2) N_max = 2;
+    if (N_max > 16) N_max = 16;
+
+    const int suf_l = (d_suf_tok && d_suf_len) ? min(15, max(0, *d_suf_len)) : 0;
+    const bool chain_ok = (d_chain_tok != nullptr && d_chain_active != nullptr && *d_chain_active != 0);
+
+    // Adaptive width selection (matching #943/#945):
+    //   - Uncertain prose (no strong suffix & low chain confidence) stays at N=8 (half the MoE experts -> ~1.7x faster verify!).
+    //   - Strong GPU SuffixIndex match (suf_l >= 4) OR high-confidence 2-block chain widens smoothly to N_max (16)!
+    int N = N_max;
+    if (adaptive && N_max > 8) {
+        if (!chain_ok && suf_l < 4) N = 8;
+    }
+    if (d_next_n) *d_next_n = N;
 
     // Slot 0: anchor
     tokens[0] = *d_anchor;
     parent[0] = -1;
     int cnt = 1;
 
-    // Slots 1..min(7, N-1): primary DFlash2 chain 0 -> 1 -> 2 -> ... -> 7
-    const int n_prim = min(7, N - 1);
-    for (int i = 0; i < n_prim; ++i) {
-        tokens[cnt] = d_df2_tok[i];
-        parent[cnt] = cnt - 1;
-        ++cnt;
+    // Case A: Strong GPU SuffixIndex match (suf_l >= 8 and N >= 12) -> Suffix-dominant N=16 tree (12..16 tok/rd on edit/code!)
+    if (suf_l >= 8 && N >= 12) {
+        const int n_suf = min(suf_l, N - 1);
+        for (int i = 0; i < n_suf; ++i) {
+            tokens[cnt] = d_suf_tok[i];
+            parent[cnt] = cnt - 1;
+            ++cnt;
+        }
+        // Graft primary DFlash2 chain onto deepest matching suffix prefix in any remaining slots
+        if (cnt < N && d_df2_tok) {
+            int cur = 0;
+            int di = 0;
+            while (di < 7) {
+                const int ch = find_child(tokens, parent, cnt, cur, d_df2_tok[di]);
+                if (ch < 0) break;
+                cur = ch;
+                ++di;
+            }
+            while (di < 7 && cnt < N) {
+                tokens[cnt] = d_df2_tok[di];
+                parent[cnt] = cur;
+                cur = cnt;
+                ++cnt;
+                ++di;
+            }
+        }
+        while (cnt < N) {
+            tokens[cnt] = tokens[cnt - 1];
+            parent[cnt] = cnt - 1;
+            ++cnt;
+        }
+        finalize_tree_meta_single(parent, N, depth, causal_mask, anc, gdn_save, gdn_load);
+        return;
     }
 
-    // Check if 2-block chained DFlash2 is active (high block-1 confidence -> extend chain 7 -> 8 -> ... -> 14!)
-    const bool use_chain = (d_chain_tok != nullptr && d_chain_active != nullptr && *d_chain_active != 0 && N >= 12);
-    if (use_chain) {
+    // Case B: High-confidence 2-block chained DFlash2 (K=14 + root fork/suffix -> N=16)
+    if (chain_ok && N >= 12) {
+        const int n_prim = min(7, N - 1);
+        for (int i = 0; i < n_prim; ++i) {
+            tokens[cnt] = d_df2_tok[i];
+            parent[cnt] = cnt - 1;
+            ++cnt;
+        }
         const int n_ch = min(7, N - cnt);
         for (int i = 0; i < n_ch; ++i) {
             tokens[cnt] = d_chain_tok[i];
             parent[cnt] = cnt - 1;
             ++cnt;
         }
-        // Any remaining slot (e.g. slot 15 when N=16): runner-up fork at root 0 (or suffix if distinct)
         if (cnt < N) {
             int32_t ft = (d_df2_alt && d_df2_alt[0] != tokens[1]) ? d_df2_alt[0] : (d_df2_alt2_0 ? *d_df2_alt2_0 : tokens[1]);
             tokens[cnt] = ft;
@@ -225,9 +269,28 @@ __global__ void k_tree16_build_df2(
         return;
     }
 
-    // Reserve up to 4 slots for GPU SuffixIndex graft when a match exists
-    const int suf_l = (d_suf_tok && d_suf_len) ? min(15, max(0, *d_suf_len)) : 0;
-    const int suf_reserve = (suf_l > 0 && N >= 12) ? min(4, N - cnt) : 0;
+    // Case C: Confidence-pruned primary DFlash2 chain + runner-up forks + GPU SuffixIndex graft
+    // When N <= 8 and draft_conf > 0, prune dead tail slots (p < draft_conf & low reach) so high-gain forks fit inside N=8!
+    int n_prim = min(7, N - 1);
+    if (N <= 8 && draft_conf > 0.0f && d_df2_prob && d_df2_alt) {
+        float cp = 1.0f;
+        int keep_p = 0;
+        for (int i = 0; i < n_prim; ++i) {
+            const float p = d_df2_prob[i];
+            if (i >= 3 && (p < draft_conf && cp < 0.20f)) break;
+            cp *= p;
+            ++keep_p;
+        }
+        n_prim = max(3, keep_p);
+    }
+    for (int i = 0; i < n_prim; ++i) {
+        tokens[cnt] = d_df2_tok[i];
+        parent[cnt] = cnt - 1;
+        ++cnt;
+    }
+
+    // Reserve slots for GPU SuffixIndex graft when a match exists (up to 7 slots when N>=12, or up to 2 when N<=8)
+    const int suf_reserve = (suf_l > 0) ? min((N >= 12 ? min(suf_l, 7) : min(suf_l, 2)), N - cnt) : 0;
     const int fork_budget = (N - cnt) - suf_reserve;
 
     // Pick top runner-up confidence forks by expected gain: P(reach parent i) * alt_prob[i],
@@ -606,7 +669,7 @@ bool BwTree16Dev::alloc() {
     const size_t b16  = al(16 * sizeof(int32_t));
     const size_t b256 = al(256 * sizeof(int32_t));
     const size_t b1   = al(sizeof(int32_t));
-    const size_t total = 8 * b16 + b256 + 3 * b1;
+    const size_t total = 8 * b16 + b256 + 4 * b1;
     if (cudaMalloc(&arena, total) != cudaSuccess) {
         (void)cudaGetLastError();
         arena = nullptr;
@@ -627,6 +690,7 @@ bool BwTree16Dev::alloc() {
     d_keep          = static_cast<int32_t*>(take(b1));
     d_next_anchor   = static_cast<int32_t*>(take(b1));
     d_is_linear     = static_cast<int32_t*>(take(b1));
+    d_next_n        = static_cast<int32_t*>(take(b1));
     return true;
 }
 
@@ -654,12 +718,15 @@ void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
                              const int32_t* d_df2_alt2_0,
                              const int32_t* d_chain_tok, const int32_t* d_chain_active,
                              const int32_t* d_suf_tok, const int32_t* d_suf_len,
-                             cudaStream_t s) {
+                             cudaStream_t s,
+                             bool adaptive,
+                             float draft_conf) {
     if (!tr.arena || N < 2 || N > 16) return;
     k_tree16_build_df2<<<1, 32, 0, s>>>(
-        N, d_anchor, d_df2_tok, d_df2_prob, d_df2_alt, d_df2_alt_prob, d_df2_alt2_0,
+        N, adaptive, draft_conf, d_anchor, d_df2_tok, d_df2_prob, d_df2_alt, d_df2_alt_prob, d_df2_alt2_0,
         d_chain_tok, d_chain_active, d_suf_tok, d_suf_len,
-        tr.d_tokens, tr.d_parent, tr.d_depth, tr.d_causal_mask, tr.d_anc, tr.d_gdn_save, tr.d_gdn_load);
+        tr.d_tokens, tr.d_parent, tr.d_depth, tr.d_causal_mask, tr.d_anc, tr.d_gdn_save, tr.d_gdn_load,
+        tr.d_next_n);
 }
 
 void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,

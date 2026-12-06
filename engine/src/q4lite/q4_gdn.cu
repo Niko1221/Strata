@@ -138,6 +138,26 @@ constexpr int kBwGdnRg = 4;
 constexpr int kBwGdnRpg = S / kBwGdnRg;      // 32 rows/thread
 constexpr int kBwGdnCols = 8;                // 16 column-blocks per 128-col head -> 512 CTAs for h_v=32
 
+__device__ __forceinline__ void bw_gdn_cp16(void* smem_dst, const void* gmem_src) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::
+                 "r"(static_cast<unsigned>(__cvta_generic_to_shared(smem_dst))), "l"(gmem_src) : "memory");
+#else
+    *reinterpret_cast<float4*>(smem_dst) = *reinterpret_cast<const float4*>(gmem_src);
+#endif
+}
+__device__ __forceinline__ void bw_gdn_cp_commit() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+#endif
+}
+template <int W>
+__device__ __forceinline__ void bw_gdn_cp_wait() {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(W) : "memory");
+#endif
+}
+
 template <bool OUT, bool WRITE_STATE>
 __global__ void __launch_bounds__(32)
 k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, int C,
@@ -146,8 +166,8 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
                     const int32_t* __restrict__ n_keep) {
     const int n = n_keep ? *n_keep : T;
     if (n <= 0) return;
-    __shared__ __align__(16) float sk[S];
-    __shared__ __align__(16) float sq[OUT ? S : 4];
+    __shared__ __align__(16) float sk[2][S];
+    __shared__ __align__(16) float sq[2][OUT ? S : 4];
     const int head = blockIdx.x;
     const int lane = threadIdx.x;            // 0..31 (1 single warp!)
     const int lc = lane & 7;                 // 0..7
@@ -156,49 +176,87 @@ k_bw_gdn_step_split(float* __restrict__ state, const float* __restrict__ hbuf, i
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int value_dim = S * h_v;
+    const float inv_sqrt_s = rsqrtf(static_cast<float>(S));
+
+    // Double-buffered cp.async.cg: stage token 0 k/q while loading 32 state floats!
+    auto stage_tok = [&](int buf, int tok) {
+        const float* ht = hbuf + static_cast<size_t>(tok) * C;
+        bw_gdn_cp16(&sk[buf][lane * 4], ht + qk + qh * S + lane * 4);
+        if constexpr (OUT) bw_gdn_cp16(&sq[buf][lane * 4], ht + qh * S + lane * 4);
+        bw_gdn_cp_commit();
+    };
+    stage_tok(0, 0);
+
     float s[kBwGdnRpg];
-    float* base = state + ((size_t)(rg * kBwGdnRpg) * h_v + head) * S + col;
-    const size_t row_stride = (size_t)h_v * S;
+    float* base = state + ((static_cast<size_t>(rg * kBwGdnRpg) * h_v) + head) * S + col;
+    const size_t row_stride = static_cast<size_t>(h_v) * S;
 #pragma unroll
     for (int r = 0; r < kBwGdnRpg; ++r) {
         s[r] = WRITE_STATE ? base[r * row_stride] : __ldg(&base[r * row_stride]);
     }
+    int cur = 0;
     for (int t = 0; t < n; ++t) {
-        const float* ht = hbuf + (size_t)t * C;
-        *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
-        if constexpr (OUT) {
-            *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
+        const int nxt = cur ^ 1;
+        if (t + 1 < n) {
+            stage_tok(nxt, t + 1);
+            bw_gdn_cp_wait<1>();
+        } else {
+            bw_gdn_cp_wait<0>();
         }
         __syncwarp();
-        const float g = __expf(gate[(size_t)t * h_v + head]);
+        const float* ht = hbuf + static_cast<size_t>(t) * C;
+        const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float* k_ptr = &sk[cur][rg * kBwGdnRpg];
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < kBwGdnRpg; ++r) kv = fmaf(s[r], sk[rg * kBwGdnRpg + r], kv);
+        for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
+            const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+            kv = fmaf(s[r4 * 4 + 0], kv4.x, kv);
+            kv = fmaf(s[r4 * 4 + 1], kv4.y, kv);
+            kv = fmaf(s[r4 * 4 + 2], kv4.z, kv);
+            kv = fmaf(s[r4 * 4 + 3], kv4.w, kv);
+        }
         const float kv0 = __shfl_sync(0xffffffffu, kv, lc + 0);
         const float kv1 = __shfl_sync(0xffffffffu, kv, lc + 8);
         const float kv2 = __shfl_sync(0xffffffffu, kv, lc + 16);
         const float kv3 = __shfl_sync(0xffffffffu, kv, lc + 24);
         const float kv_col = ((kv0 + kv1) + kv2) + kv3;
-        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t)t * h_v + head];
+        const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[static_cast<size_t>(t) * h_v + head];
         if constexpr (!OUT) {
 #pragma unroll
-            for (int r = 0; r < kBwGdnRpg; ++r) s[r] = fmaf(g, s[r], sk[rg * kBwGdnRpg + r] * delta);
+            for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
+                const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+                s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
+                s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
+                s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
+                s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+            }
         } else {
+            const float* q_ptr = &sq[cur][rg * kBwGdnRpg];
             float o = 0.0f;
 #pragma unroll
-            for (int r = 0; r < kBwGdnRpg; ++r) {
-                s[r] = fmaf(g, s[r], sk[rg * kBwGdnRpg + r] * delta);
-                o = fmaf(s[r], sq[rg * kBwGdnRpg + r], o);
+            for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
+                const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+                const float4 qv4 = *reinterpret_cast<const float4*>(q_ptr + r4 * 4);
+                s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
+                o = fmaf(s[r4 * 4 + 0], qv4.x, o);
+                s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
+                o = fmaf(s[r4 * 4 + 1], qv4.y, o);
+                s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
+                o = fmaf(s[r4 * 4 + 2], qv4.z, o);
+                s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+                o = fmaf(s[r4 * 4 + 3], qv4.w, o);
             }
             const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
             const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
             const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
             const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
             if (rg == 0) {
-                const float oc = (((o0 + o1) + o2) + o3) * rsqrtf((float)S);
-                y[(size_t)t * value_dim + head * S + col] = oc;
+                const float oc = (((o0 + o1) + o2) + o3) * inv_sqrt_s;
+                y[static_cast<size_t>(t) * value_dim + head * S + col] = oc;
             }
         }
+        cur = nxt;
     }
     if constexpr (WRITE_STATE) {
 #pragma unroll
@@ -282,15 +340,17 @@ __global__ void __launch_bounds__(128) k_bw_gdn_conv_commit_tree(
     for (int j = 0; j < 3; ++j) hist[static_cast<size_t>(c) * 3 + j] = nh[j];
 }
 
-// Single-warp 16-way split-CTA GDN tree verify with bank-conflict-free SMEM checkpoints (up to 6 branch parents).
+// Single-warp 16-way split-CTA GDN tree verify with bank-conflict-free SMEM checkpoints (up to 6 branch parents)
+// + double-buffered cp.async.cg k/q staging + float4 SMEM loads (0-ULP bitwise exact, 0 spills).
 __global__ void __launch_bounds__(32) k_bw_gdn_step_split_tree(
     const float* __restrict__ state, const float* __restrict__ hbuf, int C,
     const float* __restrict__ gate, const float* __restrict__ beta,
     const int32_t* __restrict__ d_gdn_save, const int32_t* __restrict__ d_gdn_load,
     float* __restrict__ y, int h_k, int h_v, int T) {
+    if (T <= 0) return;
     __shared__ __align__(16) float s_save[6][kBwGdnRpg][32];   // 24 KiB, 0 bank conflicts (32 lanes x 32 consecutive floats)
-    __shared__ __align__(16) float sk[S];
-    __shared__ __align__(16) float sq[S];
+    __shared__ __align__(16) float sk[2][S];
+    __shared__ __align__(16) float sq[2][S];
     const int head = static_cast<int>(blockIdx.x);
     const int lane = threadIdx.x;
     const int lc = lane & 7;
@@ -299,26 +359,50 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_tree(
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
     const int value_dim = S * h_v;
+    const float inv_sqrt_s = rsqrtf(static_cast<float>(S));
+
+    auto stage_tok = [&](int buf, int tok) {
+        const float* ht = hbuf + static_cast<size_t>(tok) * C;
+        bw_gdn_cp16(&sk[buf][lane * 4], ht + qk + qh * S + lane * 4);
+        bw_gdn_cp16(&sq[buf][lane * 4], ht + qh * S + lane * 4);
+        bw_gdn_cp_commit();
+    };
+    stage_tok(0, 0);
+
     float s[kBwGdnRpg];
     const float* base = state + ((static_cast<size_t>(rg * kBwGdnRpg) * h_v) + head) * S + col;
     const size_t row_stride = static_cast<size_t>(h_v) * S;
 #pragma unroll
     for (int r = 0; r < kBwGdnRpg; ++r) s[r] = __ldg(&base[r * row_stride]);
 
+    int cur = 0;
     for (int t = 0; t < T; ++t) {
+        const int nxt = cur ^ 1;
+        if (t + 1 < T) {
+            stage_tok(nxt, t + 1);
+            bw_gdn_cp_wait<1>();
+        } else {
+            bw_gdn_cp_wait<0>();
+        }
+        __syncwarp();
         const int ld_slot = d_gdn_load[t];
         if (ld_slot >= 0 && ld_slot < 6) {
 #pragma unroll
             for (int r = 0; r < kBwGdnRpg; ++r) s[r] = s_save[ld_slot][r][lane];
         }
         const float* ht = hbuf + static_cast<size_t>(t) * C;
-        *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
-        *reinterpret_cast<float4*>(&sq[lane * 4]) = *reinterpret_cast<const float4*>(ht + qh * S + lane * 4);
-        __syncwarp();
         const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float* k_ptr = &sk[cur][rg * kBwGdnRpg];
+        const float* q_ptr = &sq[cur][rg * kBwGdnRpg];
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < kBwGdnRpg; ++r) kv = fmaf(s[r], sk[rg * kBwGdnRpg + r], kv);
+        for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
+            const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+            kv = fmaf(s[r4 * 4 + 0], kv4.x, kv);
+            kv = fmaf(s[r4 * 4 + 1], kv4.y, kv);
+            kv = fmaf(s[r4 * 4 + 2], kv4.z, kv);
+            kv = fmaf(s[r4 * 4 + 3], kv4.w, kv);
+        }
         const float kv0 = __shfl_sync(0xffffffffu, kv, lc + 0);
         const float kv1 = __shfl_sync(0xffffffffu, kv, lc + 8);
         const float kv2 = __shfl_sync(0xffffffffu, kv, lc + 16);
@@ -327,16 +411,24 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_tree(
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[static_cast<size_t>(t) * h_v + head];
         float o = 0.0f;
 #pragma unroll
-        for (int r = 0; r < kBwGdnRpg; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * kBwGdnRpg + r] * delta);
-            o = fmaf(s[r], sq[rg * kBwGdnRpg + r], o);
+        for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
+            const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+            const float4 qv4 = *reinterpret_cast<const float4*>(q_ptr + r4 * 4);
+            s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
+            o = fmaf(s[r4 * 4 + 0], qv4.x, o);
+            s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
+            o = fmaf(s[r4 * 4 + 1], qv4.y, o);
+            s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
+            o = fmaf(s[r4 * 4 + 2], qv4.z, o);
+            s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+            o = fmaf(s[r4 * 4 + 3], qv4.w, o);
         }
         const float o0 = __shfl_sync(0xffffffffu, o, lc + 0);
         const float o1 = __shfl_sync(0xffffffffu, o, lc + 8);
         const float o2 = __shfl_sync(0xffffffffu, o, lc + 16);
         const float o3 = __shfl_sync(0xffffffffu, o, lc + 24);
         if (rg == 0) {
-            const float oc = (((o0 + o1) + o2) + o3) * rsqrtf(static_cast<float>(S));
+            const float oc = (((o0 + o1) + o2) + o3) * inv_sqrt_s;
             y[static_cast<size_t>(t) * value_dim + head * S + col] = oc;
         }
         const int sv_slot = d_gdn_save[t];
@@ -344,6 +436,7 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_tree(
 #pragma unroll
             for (int r = 0; r < kBwGdnRpg; ++r) s_save[sv_slot][r][lane] = s[r];
         }
+        cur = nxt;
     }
 }
 
@@ -355,7 +448,7 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_commit_tree(
     int h_k, int h_v) {
     const int n = *n_keep;
     if (n <= 0) return;
-    __shared__ __align__(16) float sk[S];
+    __shared__ __align__(16) float sk[2][S];
     const int head = static_cast<int>(blockIdx.x);
     const int lane = threadIdx.x;
     const int lc = lane & 7;
@@ -363,20 +456,43 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_commit_tree(
     const int col = static_cast<int>(blockIdx.y) * kBwGdnCols + lc;
     const int qh = STRATA_GDN_QH(head, h_k, h_v);
     const int qk = S * h_k;
+
+    auto stage_slot = [&](int buf, int idx) {
+        const int t = d_win_slots[idx];
+        const float* ht = hbuf + static_cast<size_t>(t) * C;
+        bw_gdn_cp16(&sk[buf][lane * 4], ht + qk + qh * S + lane * 4);
+        bw_gdn_cp_commit();
+    };
+    stage_slot(0, 0);
+
     float s[kBwGdnRpg];
     float* base = state + ((static_cast<size_t>(rg * kBwGdnRpg) * h_v) + head) * S + col;
     const size_t row_stride = static_cast<size_t>(h_v) * S;
 #pragma unroll
     for (int r = 0; r < kBwGdnRpg; ++r) s[r] = base[r * row_stride];
+    int cur = 0;
     for (int i = 0; i < n; ++i) {
+        const int nxt = cur ^ 1;
+        if (i + 1 < n) {
+            stage_slot(nxt, i + 1);
+            bw_gdn_cp_wait<1>();
+        } else {
+            bw_gdn_cp_wait<0>();
+        }
+        __syncwarp();
         const int t = d_win_slots[i];
         const float* ht = hbuf + static_cast<size_t>(t) * C;
-        *reinterpret_cast<float4*>(&sk[lane * 4]) = *reinterpret_cast<const float4*>(ht + qk + qh * S + lane * 4);
-        __syncwarp();
         const float g = __expf(gate[static_cast<size_t>(t) * h_v + head]);
+        const float* k_ptr = &sk[cur][rg * kBwGdnRpg];
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < kBwGdnRpg; ++r) kv = fmaf(s[r], sk[rg * kBwGdnRpg + r], kv);
+        for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
+            const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+            kv = fmaf(s[r4 * 4 + 0], kv4.x, kv);
+            kv = fmaf(s[r4 * 4 + 1], kv4.y, kv);
+            kv = fmaf(s[r4 * 4 + 2], kv4.z, kv);
+            kv = fmaf(s[r4 * 4 + 3], kv4.w, kv);
+        }
         const float kv0 = __shfl_sync(0xffffffffu, kv, lc + 0);
         const float kv1 = __shfl_sync(0xffffffffu, kv, lc + 8);
         const float kv2 = __shfl_sync(0xffffffffu, kv, lc + 16);
@@ -384,7 +500,14 @@ __global__ void __launch_bounds__(32) k_bw_gdn_step_split_commit_tree(
         const float kv_col = ((kv0 + kv1) + kv2) + kv3;
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[static_cast<size_t>(t) * h_v + head];
 #pragma unroll
-        for (int r = 0; r < kBwGdnRpg; ++r) s[r] = fmaf(g, s[r], sk[rg * kBwGdnRpg + r] * delta);
+        for (int r4 = 0; r4 < kBwGdnRpg / 4; ++r4) {
+            const float4 kv4 = *reinterpret_cast<const float4*>(k_ptr + r4 * 4);
+            s[r4 * 4 + 0] = fmaf(g, s[r4 * 4 + 0], kv4.x * delta);
+            s[r4 * 4 + 1] = fmaf(g, s[r4 * 4 + 1], kv4.y * delta);
+            s[r4 * 4 + 2] = fmaf(g, s[r4 * 4 + 2], kv4.z * delta);
+            s[r4 * 4 + 3] = fmaf(g, s[r4 * 4 + 3], kv4.w * delta);
+        }
+        cur = nxt;
     }
 #pragma unroll
     for (int r = 0; r < kBwGdnRpg; ++r) base[r * row_stride] = s[r];

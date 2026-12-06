@@ -284,13 +284,14 @@ inline bool host_stage_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW
 // Stage 9 switches (1,000+ tok/s C1: native DFlash2, m=16 Hybrid Tree verify, m16n8k32 verify dense/MoE, Zero-Doorbell WHILE graph)
 inline bool df2_on(int dev = -1)        { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2", true); }        // Native DFlash2 sm_120 drafter reusing q4_vhead_bw
 inline bool tree16_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_TREE16", true); }     // m=16 Hybrid Tree (DFlash2/MTP + runner-up forks + GPU SuffixIndex)
+inline bool adapt_tree_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_ADAPT_TREE", true); } // Adaptive Tree width (N=8 uncertain prose vs N=16 chained/suffix)
 inline bool win_tc_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_TC", true); }     // m16n8k32 INT8 TC N=2..16 verify (dense trunk + expert-dedup MoE)
-inline bool cond_loop_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_COND_LOOP", true); }  // Zero-Doorbell cudaGraphConditionalHandle WHILE loop (kill: =0)
-inline bool df2_chain_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2_CHAIN", true); }  // 2-block chained DFlash2 (K=14..15) when block-1 confidence is high
+inline bool cond_loop_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_COND_LOOP", false); } // Opt-in fixed-N Zero-Doorbell WHILE loop (default off to allow adaptive N=8/16!)
+inline bool df2_chain_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2_CHAIN", false); } // Opt-in 2-block chained DFlash2 (default off: avoids unconditional 2nd block cost)
 inline int  win_tc_ns(int dev = -1) {
     const int ov = env_int_val("STRATA_BW_Q4_WIN_NS", 0);
     if (ov >= 1 && ov <= 3) return ov;
-    return exact_mode(dev) ? 2 : 1;   // NS=2 exact in EXACT=1 (override =3 for 23-bit), NS=1 in FAST
+    return exact_mode(dev) ? 3 : 1;   // NS=3 (23-bit exact mantissa) in EXACT=1, NS=1 in FAST
 }
 
 // =====================================================================================================================

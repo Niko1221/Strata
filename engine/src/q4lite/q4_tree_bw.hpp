@@ -91,6 +91,7 @@ struct BwTree16Dev {
     int32_t*  d_accepted_toks = nullptr;  // [16] accepted tokens emitted this round (incl. bonus token at keep-1)
     int32_t*  d_next_anchor   = nullptr;  // [1]  target_argmax[win_slots[keep-1]]
     int32_t*  d_is_linear     = nullptr;  // [1]  1 iff win_slots[i] == i for all i < keep
+    int32_t*  d_next_n        = nullptr;  // [1]  chosen tree width for next round (in [2, N_max])
     void*     arena           = nullptr;
 
     bool alloc();
@@ -104,6 +105,8 @@ void bw_tree16_finalize_meta_dev(const BwTree16Dev& tr, int N, cudaStream_t s);
 void bw_tree16_upload_host(const BwTree16Dev& tr, const int32_t* h_tokens, const int32_t* h_parent, int N, cudaStream_t s);
 
 // Build N-node (N in [2, 16]) DFlash2 + Runner-Up Forks + GPU SuffixIndex (or 2-block chained DFlash2) tree on GPU!
+// When adaptive=true and N >= 12, chooses N_eff = 8 on uncertain prose (no strong suffix & no chain)
+// vs N_eff = N on high-confidence chain or strong GPU SuffixIndex match, writing N_eff into tr.d_next_n.
 // chain_tok / chain_active may be nullptr when 2-block chaining is inactive.
 void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
                              const int32_t* d_anchor,
@@ -112,7 +115,9 @@ void bw_tree16_build_df2_dev(const BwTree16Dev& tr, int N,
                              const int32_t* d_df2_alt2_0,
                              const int32_t* d_chain_tok, const int32_t* d_chain_active,
                              const int32_t* d_suf_tok, const int32_t* d_suf_len,
-                             cudaStream_t s);
+                             cudaStream_t s,
+                             bool adaptive = false,
+                             float draft_conf = 0.35f);
 
 // Build N-node (N in [2, 16]) MTP + GPU SuffixIndex hybrid tree on GPU!
 void bw_tree16_build_mtp_dev(const BwTree16Dev& tr, int N,
