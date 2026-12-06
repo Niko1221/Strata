@@ -65879,6 +65879,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SPLIT_PF_PER_1K_MIB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 7127,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "680",
+   "code_default": "680",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "program",
+   "note": "Opt-in: override the split-stage prefill scratch estimate (MiB per 1024 prefill chunk tokens, default 680) for narrower models such as Qwen4 q4_lite (n_embd=2048) to avoid over-reserving VRAM and needlessly evicting experts.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SPLIT_RING",
    "backends": [
     "cuda-hip",
