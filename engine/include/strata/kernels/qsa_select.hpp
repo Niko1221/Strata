@@ -25,14 +25,15 @@
 namespace strata::kernels {
 
 /// scores [nq, max_blocks]; q_idx [nq, idx_n_head, idx_dim] (normed and rotated); steps [nq, kStepCount].
-/// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= 8).
+/// Batch windows: query q's own indexer keys - pooled[q], dead[q] (q < n <= kScoreRowsMax).
+inline constexpr int kScoreRowsMax = kWindowMaxT < 16 ? kWindowMaxT : 16;
 struct QsaScoreRows {
-    const float* pooled[8] = {};
-    const float* dead[8] = {};
+    const float* pooled[kScoreRowsMax] = {};
+    const float* dead[kScoreRowsMax] = {};
     int n = 0;
 };
-/// qsa_block_scores for up to 8 queries of DIFFERENT sequences in one launch (the multi kernel, per query its own
-/// keys; the same arithmetic in the same order: bit-identical scores).
+/// qsa_block_scores for up to kScoreRowsMax queries of DIFFERENT sequences (chunked in MQ = 8 groups of the multi
+/// kernel, per query its own keys; the same arithmetic in the same order: bit-identical scores).
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream);
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,

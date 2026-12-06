@@ -2881,7 +2881,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 6739,
+     "line": 6741,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -4271,7 +4271,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4390,
+     "line": 4392,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4338,7 +4338,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5678,
+     "line": 5680,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -4377,7 +4377,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5891,
+     "line": 5893,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -5441,7 +5441,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5399,
+     "line": 5401,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -5753,7 +5753,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3190,
+     "line": 3196,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -10472,7 +10472,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5625,
+     "line": 5627,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -10893,7 +10893,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3559,
+     "line": 3561,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -38509,13 +38509,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4334,
+     "line": 4336,
      "backend": "hip",
      "fn": "env_on"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4954,
+     "line": 4956,
      "backend": "cuda-hip",
      "fn": "env_on"
     }
@@ -38929,13 +38929,13 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3935,
+     "line": 3937,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5375,
+     "line": 5377,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -39093,7 +39093,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5660,
+     "line": 5662,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -44864,7 +44864,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7314,
+     "line": 7316,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -44899,7 +44899,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 7325,
+     "line": 7327,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46902,7 +46902,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5514,
+     "line": 5516,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61157,7 +61157,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3124,
+     "line": 3126,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61219,7 +61219,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4152,
+     "line": 4168,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61430,13 +61430,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2644,
+     "line": 2650,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3342,
+     "line": 3348,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61592,13 +61592,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3063,
+     "line": 3069,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3236,
+     "line": 3242,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -61720,13 +61720,13 @@
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3187,
+     "line": 3189,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3217,
+     "line": 3219,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61808,13 +61808,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3431,
+     "line": 3447,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5037,
+     "line": 5053,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63543,7 +63543,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3368,
+     "line": 3370,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63841,7 +63841,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4268,
+     "line": 4284,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -63876,7 +63876,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3212,
+     "line": 3218,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63927,7 +63927,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 2639,
+     "line": 2645,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -63997,13 +63997,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3197,
+     "line": 3203,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3275,
+     "line": 3281,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -64053,7 +64053,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3282,
+     "line": 3288,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -64108,7 +64108,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3377,
+     "line": 3393,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -64141,7 +64141,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3475,
+     "line": 3491,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64367,13 +64367,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3367,
+     "line": 3383,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3440,
+     "line": 3456,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64414,7 +64414,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3471,
+     "line": 3487,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64468,13 +64468,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5052,
+     "line": 5068,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5165,
+     "line": 5181,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -64524,7 +64524,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5061,
+     "line": 5077,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64559,7 +64559,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 5068,
+     "line": 5084,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64632,7 +64632,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3357,
+     "line": 3373,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -64888,7 +64888,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 3264,
+     "line": 3266,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -65196,7 +65196,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3447,
+     "line": 3463,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -65745,7 +65745,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3189,
+     "line": 3195,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71232,7 +71232,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4228,
+     "line": 4244,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71266,7 +71266,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4180,
+     "line": 4196,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -71323,7 +71323,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4177,
+     "line": 4193,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -71369,7 +71369,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4334,
+     "line": 4350,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -71417,7 +71417,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4357,
+     "line": 4373,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -71452,13 +71452,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4146,
+     "line": 4162,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4389,
+     "line": 4405,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -71499,7 +71499,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4190,
+     "line": 4206,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -71541,7 +71541,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4127,
+     "line": 4143,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71585,7 +71585,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 3889,
+     "line": 3905,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -71621,7 +71621,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4214,
+     "line": 4230,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -71664,7 +71664,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_select.cu",
-     "line": 4219,
+     "line": 4235,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -72781,7 +72781,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4973,
+     "line": 4975,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -73385,19 +73385,19 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4230,
+     "line": 4232,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4258,
+     "line": 4260,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 4269,
+     "line": 4271,
      "backend": "cuda",
      "fn": "getenv"
     },
@@ -73789,7 +73789,7 @@
    "reads": [
     {
      "file": "engine/src/core/verify.cpp",
-     "line": 5115,
+     "line": 5117,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

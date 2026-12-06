@@ -69,7 +69,7 @@ void scores_case(int rows) {
         dead[r] = up(d);
         sr.pooled[r] = pooled[r];
         sr.dead[r] = dead[r];
-        const int64_t pos = 700 + 997 * r + (r % 3) * 5;   // different lengths, and an incomplete block at the tail
+        const int64_t pos = 700 + 997 * (r % 8) + (r % 3) * 5 + (r / 8) * 113;   // different lengths, and an incomplete block at the tail
         steps[(size_t) r * k::kStepCount + k::kStepPos] = (int32_t) pos;
         steps[(size_t) r * k::kStepCount + k::kStepNKv] = (int32_t) (pos + 1);
         steps[(size_t) r * k::kStepCount + k::kStepNBid] = (int32_t) ((pos + 1) / s.idx_block);
@@ -476,6 +476,7 @@ int main(int argc, char** argv) {
 #endif
     std::printf("batch rows parity (#2234 kernels against the per-row launches)\n");
     for (int r : {1, 2, 4, 8}) scores_case(r);
+    if (k::kScoreRowsMax >= 16) { scores_case(9); scores_case(16); }
     for (int r : {1, 3, 8}) {
         attn_case(r, true);
         attn_case(r, false);

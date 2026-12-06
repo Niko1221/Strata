@@ -2776,6 +2776,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             return;
                         }
                         if (rows_ok) {
+                            static_assert(strata::kernels::kAttnRowsMax <= strata::kernels::kScoreRowsMax,
+                                          "QsaScoreRows must hold at least kAttnRowsMax rows");
                             strata::kernels::QsaScoreRows sr;
                             sr.n = n_rows;
                             for (int t = tb; t < te; ++t) {
