@@ -56,6 +56,7 @@ const char* name_of(int t) {
         case 22: return "IQ2_S";
         case 42: return "Q2_0";
         case 23: return "IQ4_XS";
+        case 19: return "IQ1_S";
         case 29: return "IQ1_M";
         case 6: return "Q5_0";
         case 8: return "Q8_0";
@@ -427,7 +428,7 @@ int main() {
             if (gu == 22 || dt == 42 || gu == 18) check(gu, dt, 2560, 640, s, rng);
         }
     // second wave: gate/up IQ4_XS, IQ1_M and Q2_0, down Q5_0 and Q8_0 (after the first-wave rows, so those lines keep their place)
-    for (const auto& pr : std::vector<std::pair<int, int>>{{23, 20}, {23, 42}, {23, 6}, {29, 20}, {29, 42}, {29, 8}, {16, 6}, {21, 8}, {22, 6}, {22, 8}, {42, 42}, {42, 20}, {42, 6}}) {
+    for (const auto& pr : std::vector<std::pair<int, int>>{{23, 20}, {23, 42}, {23, 6}, {19, 20}, {19, 42}, {19, 8}, {29, 20}, {29, 42}, {29, 8}, {16, 6}, {21, 8}, {22, 6}, {22, 8}, {42, 42}, {42, 20}, {42, 6}}) {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2560, 640, s, rng);
     }
