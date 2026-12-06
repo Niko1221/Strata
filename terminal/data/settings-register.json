@@ -129,6 +129,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ADAPT_ACROSS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 2418,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1284"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "serve, one GPU, the arena, no --adapt-async, peer or helper GPUs or --expert-cache-per-layer, every layer's blob the same size and every slot room for it (across_slots_fit, basalt's rule): one ranking over all layers that never takes a layer's last resident (basalt rank_swaps(across)); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ADAPT_ALL_ON_GPUS",
    "backends": [
     "sycl"
@@ -927,6 +962,181 @@
    "status": "default",
    "owner": "program",
    "note": "[auto] tunable with a built-in default 1 (src/program/generate.cpp:13299)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SATBOOST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 2424,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1285"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "serve, no --adapt-async: after a round whose ranking had 2x --adapt-swaps swaps or more, the next takes up to 4x (at most 1024 and, in the resident RAM mode, the exchange buffers; never below --adapt-swaps; basalt kSatBoost); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 2412,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1283"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "serve, one GPU, serial windows, the adaptive tier on, no --adapt-async: the routing of the prompt's batched pieces (not the windows' pieces, not a reused prefix) seeds the tier's counts (basalt seed_usage_from_prompt) and one round's swaps are queued before the first window (with STRATA_ADAPT_NOWAIT=1 or STRATA_ADAPT_LAG > 1 a later window may be the first to use them), not for a stopped request; the host-grouping prompt paths hand on the ids they download, the GPU-grouping one reads them back (a sync per layer and chunk); off while the session tries the asynchronous tier; adapt_rank.hpp, adapt_rank_test; not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED_KEEP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15694,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1283"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_ADAPT_SEED: what is left of each earlier count (default 0.3, 0..1; read whole by strict::strtod, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED_TOKENS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15693,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1283"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_ADAPT_SEED: the prompt counts as this many decode tokens of routing (default 64, > 0 and <= 1e6; read whole by strict::strtod, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ADAPT_SEED_TOP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15695,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1283"
+   ],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_ADAPT_SEED: the experts not in VRAM that are seeded, over all layers together, most prompt entries first (default 32, >= 0; read whole by strict::strtoll, else the default; adapt_seed_valid); not measured yet (2026-12-06)",
    "retire_after": "",
    "retired_in": ""
   },
