@@ -1,13 +1,17 @@
 #!/usr/bin/env node
 /**
- * tstrat — The Strats in your terminal, opencode-style.
+ * tstrats (alias: tstrat) — The Strats in your terminal, opencode-style.
  *
- *   tstrat              full-screen terminal UI: transcript, composer box,
+ *   tstrats              full-screen terminal UI: transcript, composer box,
  *                       live-streamed answers, slash commands (/launch,
  *                       /mode, /status, /models, /unload, /stop, /help).
  *                       Ctrl-C cancels a reply, Ctrl-D or /exit leaves.
- *   tstrat status|models|launch <x>|unload <x>|stop|mode <m>|chat "<msg>"
- *                       one-liners for scripts and quick jobs.
+ *   tstrats --launch qwen3.8-flash-next | --launch qwen4 | --models |
+ *           --status | --unload <x> | --stop | --mode <m> | --chat "<msg>"
+ *                       flag one-liners for scripts and quick jobs.
+ *   tstrats status|models|launch <x>|unload <x>|stop|mode <m>|chat "<msg>"
+ *                       word-form one-liners (same thing, no dashes).
+ *   tstrats "<message>"  bare words are sent as a chat message.
  *
  * Talks to the SAME host the app uses (http://127.0.0.1:47837): one
  * settings file, one model library, one mode — GUI and CLI are one entity.
@@ -30,7 +34,13 @@ const APP_DATA = join(homedir(), 'Library', 'Application Support', 'ai.strats.de
 const SERVE_LOG = join(tmpdir(), 'strats-qwen4-serve.log');
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const display = (id) => String(id ?? '').replace(/^strata-/, '');
+// Friendly display names: the installed library names the Qwen3.8 Flash
+// Next build by its quant folder (q2_0) — never show that to the user.
+const FRIENDLY = { q2_0: 'qwen3.8-flash-next' };
+const display = (id) => {
+  const raw = String(id ?? '').replace(/^strata-/, '');
+  return FRIENDLY[raw.toLowerCase()] ?? raw;
+};
 
 async function api(path, { method = 'GET', body, timeout = 15000, signal } = {}) {
   const res = await fetch(BASE + path, {
@@ -137,10 +147,23 @@ async function cmdModels() {
   }
 }
 
+const MODEL_ALIASES = {
+  'qwen3.8': 'qwen3.8-flash-next',
+  'qwen38': 'qwen3.8-flash-next',
+  'flash-next': 'qwen3.8-flash-next',
+  'qwen-3.8-flash-next': 'qwen3.8-flash-next',
+  'qwen 3.8 flash next': 'qwen3.8-flash-next',
+  'qwen 3.8': 'qwen3.8-flash-next',
+};
+const normModel = (s) => String(s ?? '').toLowerCase().replace(/[^a-z0-9.]+/g, '');
+
 function matchModel(query, models) {
-  const q = String(query).toLowerCase();
+  const qRaw = String(query).toLowerCase().trim();
+  const q = MODEL_ALIASES[qRaw] ?? qRaw;
+  const nq = normModel(q);
   return models.find((m) => String(m.model).toLowerCase() === q)
     || models.find((m) => display(m.model).toLowerCase() === q)
+    || models.find((m) => normModel(display(m.model)) === nq)
     || models.find((m) => String(m.model).toLowerCase().includes(q) || display(m.model).toLowerCase().includes(q));
 }
 
@@ -298,6 +321,7 @@ async function cmdChat(text) {
 }
 
 const HELP = `commands (type / and a list pops up — ↑/↓ + Tab/Enter to pick):
+  one-liners: tstrats --launch <model|qwen4> · --models · --status · --mode <m> · --chat "<msg>"
   /launch <model>   load a model — name substring, or qwen4 for the sidecar
   /unload <model>   unload a loaded native model
   /stop             stop the qwen4 sidecar
@@ -768,12 +792,46 @@ async function runCommand(line) {
   }
 }
 
+const KNOWN_COMMANDS = ['status', 'models', 'model', 'launch', 'unload', 'stop', 'mode', 'chat', 'help', 'exit', 'quit'];
+
+// `--launch qwen3.8-flash-next` (or --launch=...) -> `launch qwen3.8-flash-next`
+function flagToCommand(args) {
+  const first = args[0] ?? '';
+  if (!first.startsWith('--')) return null;
+  const eq = first.indexOf('=');
+  const name = (eq > 0 ? first.slice(2, eq) : first.slice(2)).toLowerCase();
+  const val = (eq > 0 ? first.slice(eq + 1) : args.slice(1).join(' ')).trim();
+  switch (name) {
+    case 'launch': return `launch ${val}`.trim();
+    case 'unload': return `unload ${val}`.trim();
+    case 'mode': return `mode ${val}`.trim();
+    case 'chat': case 'message': return `chat ${val}`.trim();
+    case 'stop': return 'stop';
+    case 'status': return 'status';
+    case 'models': case 'model': return 'models';
+    case 'help': return 'help';
+    default: return null;
+  }
+}
+
 async function main() {
   await ensureHost();
   const args = process.argv.slice(2);
   if (args.length) {
-    try { await runCommand(args.join(' ')); }
-    catch (err) { console.error(`tstrat: ${err.message}`); process.exitCode = 1; }
+    try {
+      let line = flagToCommand(args);
+      if (!line && args[0].startsWith('--')) {
+        console.error(`unknown option "${args[0]}" — try \`tstrats --help\``);
+        process.exitCode = 2;
+        return;
+      }
+      if (!line) {
+        // Bare words are a chat message (opencode-style), known words run as commands.
+        line = KNOWN_COMMANDS.includes(args[0].toLowerCase()) ? args.join(' ') : `chat ${args.join(' ')}`;
+      }
+      await runCommand(line);
+    }
+    catch (err) { console.error(`tstrats: ${err.message}`); process.exitCode = 1; }
     return;
   }
   if (process.stdin.isTTY && process.stdout.isTTY) await tui();
