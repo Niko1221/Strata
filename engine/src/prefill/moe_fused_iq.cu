@@ -878,6 +878,30 @@ template <int T> __device__ __forceinline__ const void* grid_src() {
 // decoded (kq_lean_expand), so a thread holds 6 (Q4_K) / 10 (Q5_K) raw words across a stage instead of load_unit's 10 / 18.
 // The words kq_lean_expand gives are load_unit's: convert<WT> and so the arithmetic are unchanged.
 template <int T> __host__ __device__ constexpr int kq_lean_words() { return T == T_Q4_K ? 6 : 10; }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+__device__ __forceinline__ void kq_unpack_hdr16(uint4 hdr, int ib, uint32_t& w4, uint32_t& w5) {
+    w4 = hdr.x;
+    const int sh = (ib & 3) << 3;
+    const uint32_t b0 = (hdr.y >> sh) & 0xFFu;
+    const uint32_t b1 = (hdr.z >> sh) & 0xFFu;
+    if (ib < 4) {
+        w5 = b0 | (b1 << 8) | ((uint32_t) ib << 24);
+    } else {
+        const uint32_t b2 = (hdr.w >> sh) & 0xFFu;
+        w5 = b2 | (b0 << 8) | (b1 << 16) | ((uint32_t) ib << 24);
+    }
+}
+template <int T> __device__ __forceinline__ void kq_lean_load_al16(const uint8_t* bp, int ib, int uj, uint32_t (&w)[kq_lean_words<T>()]) {
+    constexpr int QS = T == T_Q4_K ? 16 : 48;
+    const uint4 qv = *reinterpret_cast<const uint4*>(bp + QS + 32 * (ib >> 1) + 16 * uj);
+    w[0] = qv.x; w[1] = qv.y; w[2] = qv.z; w[3] = qv.w;
+    kq_unpack_hdr16(*reinterpret_cast<const uint4*>(bp), ib, w[4], w[5]);
+    if constexpr (T == T_Q5_K) {
+        const uint4 hv = *reinterpret_cast<const uint4*>(bp + 16 + 16 * uj);
+        w[6] = hv.x; w[7] = hv.y; w[8] = hv.z; w[9] = hv.w;
+    }
+}
+#endif
 template <int T> __device__ __forceinline__ void kq_lean_load(const uint8_t* bp, int ib, int uj, uint32_t (&w)[kq_lean_words<T>()]) {
     constexpr int QS = T == T_Q4_K ? 16 : 48;
     const uint8_t* q = bp + QS + 32 * (ib >> 1) + 16 * uj;
@@ -1077,6 +1101,9 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         const uint8_t* wrow = GU ? blob + ((ur & 8) ? geo.up_off : 0) +
                                        (size_t) (fb * (WR / 2) + 8 * (ur >> 4) + (ur & 7)) * geo.gu_row
                                  : blob + geo.down_off + (size_t) (rbase + ur) * geo.d_row;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        const bool wrow_al16 = ((uintptr_t) wrow & 15u) == 0u;
+#endif
         // gate/up in Q2_0 (64-value blocks): a block per stage, as the down rows read theirs; in Q8_0 (32-value blocks, CUDA
         // STRATA_PF_FUSED_Q8GU=1): two blocks a stage, as the Q8_0 down rows read theirs
         constexpr bool GU256 = (GU || ((WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K || WT == T_IQ4_XS) && D_ROWS_K % 256 == 0)) && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4 && !is_tq(WT);   // (a K-quant DOWN walks its 256-value super-blocks too, when n_ff is a multiple of 256: Qwen3.6's 512)
@@ -1140,6 +1167,34 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 const int j = s >> 1, n = j & 1, r = sub(s) & 3;
                 const uint8_t* slot = sraw + (j & 1) * (WR * SW_ROW) + ur * SW_ROW;
                 const uint8_t* bb = wrow + (size_t) (j >> 1) * BS;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                const unsigned oa = (unsigned) ((uintptr_t) bb & 15u);
+                const unsigned sh = (oa & 3u) << 3;
+                const uint32_t* pa32 = reinterpret_cast<const uint32_t*>(slot + 32 * (r & 1) + (oa & ~3u));
+                const uint32_t* pb32 = reinterpret_cast<const uint32_t*>(slot + 80 + 16 * uj + (oa & ~3u));
+                if (sh == 0u) {
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) w[k] = pa32[k];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) w[8 + k] = pb32[k];
+                } else {
+                    uint32_t prev = pa32[0];
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) {
+                        const uint32_t cur = pa32[k + 1];
+                        w[k] = __funnelshift_r(prev, cur, sh);
+                        prev = cur;
+                    }
+                    prev = pb32[0];
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const uint32_t cur = pb32[k + 1];
+                        w[8 + k] = __funnelshift_r(prev, cur, sh);
+                        prev = cur;
+                    }
+                }
+                const uint8_t* pq = slot + 128 + ((uintptr_t) (bb + 192 + 8 * n) & 15);
+#else
                 const uint8_t* pa = slot + ((uintptr_t) (bb + 64 * n) & 15);
                 const uint8_t* pb = slot + 80 + ((uintptr_t) (bb + 128 + 32 * n) & 15);
                 const uint8_t* pq = slot + 128 + ((uintptr_t) (bb + 192 + 8 * n) & 15);
@@ -1147,6 +1202,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 for (int k = 0; k < 8; ++k) w[k] = ld32(pa + 32 * (r & 1) + 4 * k);
 #pragma unroll
                 for (int k = 0; k < 4; ++k) w[8 + k] = ld32(pb + 16 * uj + 4 * k);
+#endif
                 w[12] = ld16(pq + 16 - 8 * n) | (ld16(pq + 2 * r) << 16);
                 w[13] = (uint32_t) r;
             }
@@ -1157,6 +1213,17 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             if constexpr (SWT && WT == T_Q5_K) {
                 const int j = s >> 1, n = j & 1, ib = sub(s);
                 const uint8_t* slot = sraw + (j & 1) * (WR * SW_ROW) + ur * SW_ROW;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                if (wrow_al16) {   // BS=176 is a multiple of 16 -> 3x LDS.128
+                    const uint4 qv = *reinterpret_cast<const uint4*>(slot + 32 * (s & 1) + 16 * uj);
+                    const uint4 hv = *reinterpret_cast<const uint4*>(slot + 80 + 16 * uj);
+                    const uint4 dv = *reinterpret_cast<const uint4*>(slot + 128);
+                    w[0] = qv.x; w[1] = qv.y; w[2] = qv.z; w[3] = qv.w;
+                    kq_unpack_hdr16(dv, ib, w[4], w[5]);
+                    w[6] = hv.x; w[7] = hv.y; w[8] = hv.z; w[9] = hv.w;
+                    return;
+                }
+#endif
                 const uint8_t* bb = wrow + (size_t) (j >> 1) * BS;
                 const uint8_t* pq = slot + ((uintptr_t) (bb + 48 + 64 * n) & 15) + 32 * (s & 1) + 16 * uj;
                 const uint8_t* ph = slot + 80 + ((uintptr_t) (bb + 16) & 15) + 16 * uj;
@@ -1176,8 +1243,19 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             if constexpr (SWT) {
                 if constexpr (WT == T_Q5_K) sw_q5(s, w);
                 else if constexpr (WT == T_Q6_K) sw_q6(s, w);
-                else if constexpr (WT == T_Q4_K && GU) kq_lean_load<WT>(sw_unit(s), sub(s), uj, w);   // (K-quant gate/up: the lean words from the slot, as the unstaged path reads them from the block)
-                else load_unit<WT>(sw_unit(s), sub(s), w);
+                else if constexpr (WT == T_Q4_K && GU) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+                    if (wrow_al16) {   // BS=144 is a multiple of 16 -> 2x LDS.128
+                        const int j = s / SW_SPB;
+                        const uint8_t* p0 = sraw + (j & 1) * (WR * SW_ROW) + ur * SW_ROW;
+                        kq_lean_load_al16<WT>(p0, sub(s), uj, w);
+                    } else {
+                        kq_lean_load<WT>(sw_unit(s), sub(s), uj, w);
+                    }
+#else
+                    kq_lean_load<WT>(sw_unit(s), sub(s), uj, w);   // (K-quant gate/up: the lean words from the slot, as the unstaged path reads them from the block)
+#endif
+                } else load_unit<WT>(sw_unit(s), sub(s), w);
             }
         };
         // the weight bytes into L2 ahead of the register loads (one stage ahead only - less than a DRAM round trip):
@@ -1200,6 +1278,15 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         __syncthreads();                                          // srow
         // the rows past the item's end are not loaded: a warp entirely past it skips the products, and the columns
         // of a partial one are never written (no reduction mixes columns)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        auto load_act = [&](int s, int slot) {
+            uint8_t* st = stages + slot * ACT_STAGE;
+            for (int c = tid; c < TR * 5; c += NT) {
+                const int r = c / 5, q = c % 5;
+                if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
+            }
+        };
+#else
         auto load_act = [&](int s) {
             uint8_t* st = stages + (s % AST) * ACT_STAGE;
             for (int c = tid; c < TR * 5; c += NT) {
@@ -1207,6 +1294,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 if (r < nrows) cp16(st + r * AB + q * 16, act + (size_t) srow[r] * ACT_LD + s * AB + q * 16);
             }
         };
+#endif
         auto put = [&](const uint32_t (&raw)[RAW], int buf) {
             if (!dec) return;
             uint32_t q[8];
@@ -1237,7 +1325,11 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
         };
 #pragma unroll
         for (int s = 0; s < AST - 1; ++s) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+            if (s < NS) load_act(s, s);
+#else
             if (s < NS) load_act(s);
+#endif
             if constexpr (SWT) { if (s < 2) sw_copy(s); }   // slots 0 and 1 go with the first two activation groups
             cp_commit();
         }
@@ -1267,6 +1359,144 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
             for (int n = 0; n < 2; ++n)
 #pragma unroll
                 for (int q = 0; q < 4; ++q) acc[i][n][q] = 0.0f;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+        static_assert(AST == 2 || AST == 3 || AST == 4, "AST ring depth");
+        int cur_slot = 0;
+        for (int s = 0; s < NS; ++s) {
+            const int cs = (AST == 3) ? cur_slot : (s & (AST - 1));
+            const int ls = (AST == 3) ? (cs == 0 ? 2 : cs - 1) : ((s + AST - 1) & (AST - 1));
+            cp_wait<AST - 2>();
+            __syncthreads();
+            if (s + AST - 1 < NS) load_act(s + AST - 1, ls);
+            if constexpr (SWT) { if (s % SW_SPB == SW_SPB - 2) sw_copy(s / SW_SPB + 2); }   // the ring slot's last reader is behind this stage's barrier; the copy is waited for two slots on
+            cp_commit();
+            if (!SWT && GU && (s & 3) == 0) prefetch_sb((s >> 2) + PF);
+            if (on0) {
+                const uint8_t* W = wt + (s & 1) * WT_BYTES;
+                const float* S = ws + (s & 1) * WS_FLOATS;
+                const uint8_t* sa = stages + cs * ACT_STAGE;
+                if constexpr (F16) {
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        uint32_t bq[4];                           // {n0 k 0-15, n0 16-31, n1 0-15, n1 16-31}: token nb0 + 8 n + g
+                        ldsm4(bq, sa + b_off + 32 * h);
+                        uint32_t bh[2][2][2];                     // [n][16-value group][b0, b1]
+#pragma unroll
+                        for (int n = 0; n < 2; ++n) {
+                            const __half2 dxh = __float2half2_rn(*(const float*) (sa + (nb0 + 8 * n + g) * AB + 64 + 4 * h));
+#pragma unroll
+                            for (int k = 0; k < 2; ++k) i8x4_h2(bq[2 * n + k], dxh, bh[n][k][0], bh[n][k][1]);
+                        }
+#pragma unroll
+                        for (int i = 0; i < 4; ++i)
+#pragma unroll
+                            for (int k = 0; k < 2; ++k) {
+                                uint32_t a[4];
+                                ldsm4(a, W + a_off + 16 * i * WLDX + 64 * h + 32 * k);
+                                mma16h(acc[i][0], a, bh[0][k][0], bh[0][k][1]);
+                                mma16h(acc[i][1], a, bh[1][k][0], bh[1][k][1]);
+                            }
+                    }
+                } else
+                if constexpr (WT == T_Q2_0 && T75_DEV) {
+                    // Turing, Q2_0: one d per 64 values, so the stage's two halves share their weight scale - each row's dot
+                    // is d (dx_0 dot_0 + dx_1 dot_1): the activation scales per half, then d once
+                    float2 dx[2][2];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+#pragma unroll
+                        for (int cc = 0; cc < 2; ++cc) dx[n][cc] = *(const float2*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64);
+                    uint32_t bq0[4], bq1[4];                      // the two halves' {n0 0-15, n0 16-31, n1 0-15, n1 16-31}
+                    ldsm4(bq0, sa + b_off);
+                    ldsm4(bq1, sa + b_off + 32);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t a0[4], a1[4];
+                        ldsm4(a0, W + a_off + 16 * i * WLD);
+                        ldsm4(a1, W + a_off + 16 * i * WLD + 32);
+                        const float wa = S[(64 * wf + 16 * i + g) * 4], wb = S[(64 * wf + 16 * i + 8 + g) * 4];
+#pragma unroll
+                        for (int n = 0; n < 2; ++n) {
+                            int d0[4], d1[4];
+                            mma32(d0, a0, bq0[2 * n], bq0[2 * n + 1]);
+                            mma32(d1, a1, bq1[2 * n], bq1[2 * n + 1]);
+#pragma unroll
+                            for (int q = 0; q < 4; ++q) {
+                                const float t = fmaf(dx[n][q & 1].y, dotf(d1[q]), dx[n][q & 1].x * dotf(d0[q]));
+                                acc[i][n][q] = fmaf(q < 2 ? wa : wb, t, acc[i][n][q]);
+                            }
+                        }
+                    }
+                } else
+#pragma unroll 1
+                for (int h = 0; h < 2; ++h) {                     // the stage's two 32-value halves
+                    // Load only this half's activation scales (and code sums for has_min formats), halving live scale regs across the 4 m-tiles
+                    float dxh[2][2];
+                    float sxh[2][2];
+#pragma unroll
+                    for (int n = 0; n < 2; ++n)
+#pragma unroll
+                        for (int cc = 0; cc < 2; ++cc) {
+                            const float d = *(const float*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 64 + 4 * h);
+                            dxh[n][cc] = d;
+                            if constexpr (has_min(WT))
+                                sxh[n][cc] = d * (*(const float*) (sa + (nb0 + 8 * n + 2 * tig + cc) * AB + 72 + 4 * h));
+                        }
+                    uint32_t bq[4];                               // {n0 bytes 0-15, n0 16-31, n1 0-15, n1 16-31}
+                    ldsm4(bq, sa + b_off + 32 * h);
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        uint32_t a[4];                            // {rows g, g + 8} x {bytes 0-15, 16-31}
+                        ldsm4(a, W + a_off + 16 * i * WLD + 32 * h);
+                        const float2 swa = *(const float2*) (S + (64 * wf + 16 * i + g) * 4 + 2 * h);
+                        const float2 swb = *(const float2*) (S + (64 * wf + 16 * i + 8 + g) * 4 + 2 * h);
+                        const float wa0 = swa.x, wa1 = swa.y, wb0 = swb.x, wb1 = swb.y;
+#pragma unroll
+                        for (int n = 0; n < 2; ++n) {
+                            if constexpr (K16) {
+                                // a scale per 16 weights: the two halves' dots, each times its scale, then d_x
+                                int d0[4], d1[4];
+                                mma16(d0, a[0], a[1], bq[2 * n]);
+                                mma16(d1, a[2], a[3], bq[2 * n + 1]);
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    const float v = fmaf(q < 2 ? wa1 : wb1, dotf(d1[q]), (q < 2 ? wa0 : wb0) * dotf(d0[q]));
+                                    acc[i][n][q] = fmaf(dxh[n][q & 1], v, acc[i][n][q]);
+                                }
+                            } else {
+                                int d[4];
+                                mma32(d, a, bq[2 * n], bq[2 * n + 1]);
+#pragma unroll
+                                for (int q = 0; q < 4; ++q) {
+                                    const float p = (q < 2 ? wa0 : wb0) * (dxh[n][q & 1]);
+                                    acc[i][n][q] = fmaf(p, dotf(d[q]), acc[i][n][q]);
+                                    if constexpr (has_min(WT))   // w = s0 q + s1: + s1 d_x (sum of the codes), as native_w11_kernel
+                                        acc[i][n][q] = fmaf(q < 2 ? wa1 : wb1, sxh[n][q & 1], acc[i][n][q]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // the next stage's weights (into the other buffer, read after the next barrier).  (Decoding them before
+            // this stage's products instead was slower on the RTX 5070: a layer of 2048 / 3584 / 8192 tokens, IQ2_S
+            // 5.2 / 9.5 / 17.5 ms -> 6.0 / 10.2 / 18.3.)
+            if (s + 1 < NS) {
+                put(raw, (s + 1) & 1);
+                if (dec && s + 2 < NS) {
+                    if constexpr (TWO_PASS) {
+                        take(s + 2);
+                        if (s + 3 < NS) issue(s + 3);
+                    } else {
+                        if constexpr (SWT) load_sw(s + 2, raw); else
+                        if constexpr (KLEAN) kq_lean_load<WT>(unit(s + 2), sub(s + 2), uj, raw); else
+                        load_unit<WT>(unit(s + 2), sub(s + 2), raw);
+                    }
+                }
+            }
+            if constexpr (AST == 3) { if (++cur_slot == 3) cur_slot = 0; }
+        }
+#else
         for (int s = 0; s < NS; ++s) {
             cp_wait<AST - 2>();
             __syncthreads();
@@ -1400,6 +1630,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 }
             }
         }
+#endif
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
         constexpr bool COALESCED_EP = !GU && !(WW == 2 && !SWT && has_min(WT));
 #else
