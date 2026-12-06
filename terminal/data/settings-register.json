@@ -13028,7 +13028,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1527,
+     "line": 1531,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -13071,7 +13071,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3964,
+     "line": 4769,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13143,7 +13143,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1588,
+     "line": 1592,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13183,7 +13183,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4086,
+     "line": 4946,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13320,13 +13320,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1537,
+     "line": 1541,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1549,
+     "line": 1553,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13417,7 +13417,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4036,
+     "line": 4896,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13490,7 +13490,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4006,
+     "line": 4866,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13540,7 +13540,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4004,
+     "line": 4864,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13586,7 +13586,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4011,
+     "line": 4871,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13630,7 +13630,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4016,
+     "line": 4876,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13674,7 +13674,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1614,
+     "line": 1618,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13740,13 +13740,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4414,
+     "line": 5274,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4414,
+     "line": 5274,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -13821,7 +13821,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1566,
+     "line": 1570,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13946,7 +13946,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 498,
+     "line": 502,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13994,25 +13994,25 @@
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 342,
+     "line": 349,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 748,
+     "line": 894,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 750,
+     "line": 896,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4315,
+     "line": 5175,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -14084,7 +14084,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4134,
+     "line": 4994,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14119,7 +14119,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1740,
+     "line": 1744,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14464,13 +14464,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5327,
+     "line": 6662,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5347,
+     "line": 6682,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14649,7 +14649,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3951,
+     "line": 4756,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14671,6 +14671,53 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "opt-in BF16 tensor-core Q8 hidden-combine kernel in engine/src/kernels/cuda/fused_gr.cu:3948",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_Q8_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 536,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4337,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 540
+    },
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 542
+    },
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 543
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "default",
+   "owner": "",
+   "note": "Default 1 on sm_120 q4_lite (0-ULP bit-exact PDL gr_mid + DSM cluster cp.async gr_up); 0 disables, 2 forces non-cluster fast path.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -14722,7 +14769,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3912,
+     "line": 3917,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14755,7 +14802,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 3910,
+     "line": 4715,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14831,13 +14878,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1936,
+     "line": 1940,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4917,
+     "line": 6246,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -15039,7 +15086,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4868,
+     "line": 5725,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15072,7 +15119,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4907,
+     "line": 5760,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -45148,13 +45195,13 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 1467,
+     "line": 1501,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 2608,
+     "line": 2668,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -45165,14 +45212,14 @@
      "fn": "env_on"
     },
     {
-     "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1818,
+     "file": "engine/src/kernels/cuda/gr.cu",
+     "line": 468,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/gr.cu",
-     "line": 468,
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1822,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -60217,13 +60264,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 532,
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1556,
+     "line": 1560,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64667,19 +64714,19 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4092,
+     "line": 4952,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 6805,
+     "line": 6969,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 4194,
+     "line": 4222,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -70899,49 +70946,49 @@
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 474,
+     "line": 481,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4003,
+     "line": 4863,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7178,
+     "line": 7342,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7217,
+     "line": 7381,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/native_bf16.cu",
-     "line": 355,
+     "line": 362,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 1254,
+     "line": 1260,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/kernels/cuda/native_bf16.dp.cpp",
-     "line": 323,
-     "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
      "line": 1356,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_bf16.dp.cpp",
+     "line": 323,
      "backend": "sycl",
      "fn": "getenv"
     }
