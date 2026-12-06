@@ -111,3 +111,11 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - アプリ再起動後のライブ検証: `/api/native` → **`hardware.gpus: 2`**（5060 Ti arch 120 / 3080 arch 86、両方 usable）、`engine_vendor: 'nvidia'` 復帰。Playwright 実機確認: NVFP4 版選択後に「おすすめです、RTX 5060 Ti がメインです」「グラフィックスメモリ 空き 24.1 GB / 25.9 GB 中」（両カード合計）と GPU フィットが復帰、「対応するグラフィックスカードが見つかりません」消滅、正直なフィット注記（「この設定ではメモリが足りません。約 12 GB をドライブから読み込みます」）付きでロード可能。`pageerrors=[]`。
 - 公開: `v0.11.8` タグは最初の公開試行で immutable release に拘束され再利用不能（リポジトリの前例 `v0.11.3a` に倣い）**`v0.11.8a`** で公開。README 等リンク 8 ファイルを `v0.11.8a` に修正（`69edca415`）。アセット: `strata-desktop.exe`（7.5 MB）＋署名済みフィード 2 件。**Latest = v0.11.8a**、`releases/latest/download/strata-feed.json` → HTTP 200（1190 B）、`.sig` → 200（151 B）。コンポーネントリリース `shell-0.11.8-windows-x86_64-20261206` も公開済み。
 - 教訓: このリポジトリの GitHub Releases は公開直後に immutable になりアセット後付け不可 → **アセットは create コマンドに一括添付する**。
+
+## 追記7（q4_lite CUDA 13.5 エンジン: ユーザーパイプライン完了を受けて）
+
+- ユーザーの 7 段パイプライン（Antigravity）が完了: CUDA 13.5 (V13.5.37) q4_lite ビルド 151/151（sm_86+sm_120）、`shapes/q4_lite/engine/0.9.0-windows-x86_64-cuda-cuda13\strata.exe` へ上書きインストール済み（`.pre-cuda135.bak` 保存）。実測: **Qwen4-35B-A3B-Uncensored-Q4_K_M（`--layer-split 15 --trim-stage-weights --kv q4_0 --prefill 2048`、2GPU 分割）PP 703.7 tok/s / DEC 121.79 tok/s**（全 10,240 エキスパート VRAM 常駐・SSD 読みゼロ、1 卡 mmap ベースライン 1.54/1.10）、v2-AD-Q4_K_M 382.1/61.11。
+- 当該パイプラインのエンジン変更（言語ガード）を本ワークツリーから取り込み: `engine/include/strata/core/logit_bias.hpp`（+51）と `engine/src/program/generate.cpp`（+34）— `--logit-bias-file` / `STRATA_LOGIT_BIAS_FILE`、GPU サンプリングカーネル内で 248,320 語彙の f32 ベクトルを 1 加算（<0.01 ms/tok）。ガード表 3 種は `H:\Strata\packs\lang-guard\`。
+- さらに不足ヘルパーを発見・修正: `engine_component.program_path` が上流から欠落（`qwen4_family.engine_has_program` と `shape_engine` が呼んでいる）→ 移植し、2 プログラム構成（`strata.exe` + `strata-q4-lite.exe` コピー）と manifest 更新（archs sm_86+sm_120、9 files）の後 **`engine_has_program: True`** を確認。installed control にも反映。
+- README 冒頭に「Qwen4-35B-A3B engine: the CUDA 13.5 q4_lite component (0.9.0)」節を新設（実測値・言語ガード・切り替え方法）。Antigravity の実装ログを本ワークツリー `_docs` へ複製して同梱。
+- 公開: コンポーネントタグ `q4lite-0.9.0-windows-x86_64-cuda-cuda13-20261206` ＋ tarball（.bak 除外）添付リリース。commit `20a344288`。
