@@ -1,3 +1,15 @@
+## 0.11.8 Windows release
+
+Hakua 0.11.8 fixes the two defects that checking the running 0.11.7 install exposed. The engines, Control (0.8.0) and the engine source version (`0.1.75.0`) are unchanged; the Tauri shell and the public UI were rebuilt at 0.11.8.
+
+**Qwen4 back in the family menu.** This fork's Control catalog ids Qwen4-35B-A3B by its engine arch (`qwen4exp_q4_lite`), so the v0.2.26 grouping folded it into Qwen3.6-35B-A3B and the family's own panel never rendered. The grouping bridges the catalog family to upstream's display-group id (`qwen4-35b-a3b`) and orders its sizes with `orderQwen4Sizes`; feed families keep passing through untouched.
+
+**The family id on the wire stays the catalog's own.** An intermediate build normalised `sourceFamily` too, and `/api/native/plan` refused it with `Family must be one of: … (got 'qwen4-35b-a3b')` — Control's family list (terminal/strata_control/qwen4_35b.py `FAMILY = "qwen4exp_q4_lite"`) is what the plan and operations routes validate. `sourceFamily` now keeps the catalog's id; only the display group answers to the upstream id. `NativeSettings` detects Qwen4 from the arch-id family or the `qwen4-35b` size ids.
+
+**Verification.** `tsc --noEmit` exits 0; the Qwen4 suite 22/22 and the catalog suite (regression tests for both defects included) 44/44; `verify-release.mjs` → `Release payload verified: Hakua 0.11.8, engine 0.1.75.0, Control 0.8.0`. The installed app reports `host=0.11.8, shell=0.11.8`, `/api/native` lists 13 families including Qwen4-35B-A3B (Uncensored) with its 7 quants, and the Models screen is checked in the running app with a language-independent Playwright pass (stable `.native-qwen4-plan` class names, not English label text — the PC runs the interface in Japanese).
+
+**Not verified.** No Qwen4 weights are on this PC, so no Qwen4 load or inference was run. General model quality, full-window inference and GPU concurrency remain unqualified; `releaseQualified=false`. Windows Authenticode signing is absent.
+
 ## 0.11.7 Windows release
 
 Hakua 0.11.7 is the Qwen4 Models-screen intake on top of 0.11.6. The engines, Control (0.8.0) and the engine source version (`0.1.75.0`) are unchanged; the Tauri shell and the public UI were rebuilt at 0.11.7.
