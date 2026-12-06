@@ -13,7 +13,8 @@ bool native_qsa_indexer_enabled();
 // Fixed single-sequence geometry: idx_dim=128, idx_block=4, n_rot=64.
 // Uses the existing buffers: tail[3,128] stores half-rounded raw values expanded
 // to F32; dead[128] is the repeated-cell0 spare key; pooled[max_cells/4+1,128]
-// contains completed blocks followed by the spare; block_pos[1] changes only on
+// contains completed blocks followed by the spare (fp16 bits under qsa_idx_fp16,
+// qsa.hpp; the spans are checked for that size); block_pos[1] changes only on
 // completion and records that block's first absolute position.
 //
 // relative_pos_device is a cell index, advancing 0..max_cells-1 (use kStepPos,
