@@ -244,7 +244,7 @@ inline bool vhead_forced(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_
 inline bool pdl_on(int dev = -1)       { return sub_lossless_on(dev, "STRATA_BW_Q4_PDL", true); }
 inline bool l2_on(int dev = -1)        { return sub_lossless_on(dev, "STRATA_BW_Q4_L2", true); }
 inline bool elastic_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_ELASTIC", true); }
-inline bool lru_on(int dev = -1)       { return sub_lossless_on(dev, "STRATA_BW_Q4_LRU", true); }
+inline bool lru_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_LRU", true); }         // FAST only so EXACT N=1 and N=64 stay 100% identical on partial-VRAM!
 inline bool wave_exact_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_WAVE", true); }   // bit-exact grid sizing (e.g. k_fused)
 inline bool wave_fast_on(int dev = -1) { return sub_fast_on(dev, "STRATA_BW_Q4_WAVE", true); }       // dense_gemm nz/tn wave sizing
 inline bool act_q8_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_ACT_Q8", true); }     // Q8Blk __dp4a routed MoE decode
@@ -258,7 +258,7 @@ inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_C
 inline bool gdn_wy_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_WY", true); } // <=49 KiB SMEM (2 CTAs/SM) + 192/160/96 WY CTAs (NP=3 exact!)
 inline bool gdn_bf16_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", false); }  // opt-in 1-pass GDN (default OFF until KL <= 0.0134 verified!)
 inline bool qsa_256k_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_QSA_256K", true); } // TK_PER_MAX=66 register top-k
-inline bool qsa_fp8_on(int dev = -1)   { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", true); }    // FP8 E4M3 pooled indexer + Two-Pass scorer
+inline bool qsa_fp8_on(int dev = -1)   { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", false); }    // opt-in FP8 E4M3 two-pass scorer (TC qsa_block_scores_tc wins <=64K!)
 inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_SEALKV", true); }     // Seal4 / Seal2 KV codec
 
 // Stage 3 switches (Zero-Doorbell MTP/Tree, graphed C32/C64)

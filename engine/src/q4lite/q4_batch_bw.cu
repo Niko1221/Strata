@@ -486,8 +486,8 @@ k_bw_attn_batch_decode_256(const AttnState* __restrict__ d_st_tab,
         dot *= kScale;
 
         const float m_new = fmaxf(m, dot);
-        const float alpha = (l > 0.0f) ? __expf(m - m_new) : 0.0f;
-        const float p = __expf(dot - m_new);
+        const float alpha = (l > 0.0f) ? expf(m - m_new) : 0.0f;
+        const float p = expf(dot - m_new);
         l = l * alpha + p;
         m = m_new;
 #pragma unroll
@@ -503,10 +503,10 @@ k_bw_attn_batch_decode_256(const AttnState* __restrict__ d_st_tab,
     __syncthreads();
 
     const float gm = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
-    const float w0 = (sm_l[0] > 0.0f) ? __expf(sm_m[0] - gm) : 0.0f;
-    const float w1 = (sm_l[1] > 0.0f) ? __expf(sm_m[1] - gm) : 0.0f;
-    const float w2 = (sm_l[2] > 0.0f) ? __expf(sm_m[2] - gm) : 0.0f;
-    const float w3 = (sm_l[3] > 0.0f) ? __expf(sm_m[3] - gm) : 0.0f;
+    const float w0 = (sm_l[0] > 0.0f) ? expf(sm_m[0] - gm) : 0.0f;
+    const float w1 = (sm_l[1] > 0.0f) ? expf(sm_m[1] - gm) : 0.0f;
+    const float w2 = (sm_l[2] > 0.0f) ? expf(sm_m[2] - gm) : 0.0f;
+    const float w3 = (sm_l[3] > 0.0f) ? expf(sm_m[3] - gm) : 0.0f;
     const float gl = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
     const float inv_l = (gl > 0.0f) ? (1.0f / gl) : 0.0f;
 

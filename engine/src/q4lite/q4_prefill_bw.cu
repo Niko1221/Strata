@@ -78,14 +78,14 @@ __device__ __forceinline__ void bw_mma_s8(int (&c)[4], const uint32_t (&a)[4], u
 }
 
 // =====================================================================================================================
-// 1. High-Occupancy Single-Buffered 16B cp.async INT8 m16n8k32 Dense GEMM directly from resident packed S8_K (qp, ep)
-//    - Total SMEM @ TN=64, NS=2: Ws(5,120 B) + X1(5,120 B) + X2(5,120 B) + Sx(256 B) = 15,616 B -> 6 CTAs/SM on sm_120!
-//    - 4x fewer cp.async instructions than 4B wire staging & ZERO wire S8_K unpack overhead!
+// 1. High-Occupancy 2-Stage Weight-Pipelined 16B cp.async INT8 m16n8k32 Dense GEMM from resident packed S8_K (qp, ep)
+//    - Double-buffered Ws[2] (10,240 B) + X1(5,120 B) + X2(5,120 B) + Sx(256 B) = 20,736 B -> 4 CTAs/SM on sm_120!
+//    - Overlaps 16B cp.async weight prefetch of group gi+1 with m16n8k32 MMA compute on group gi!
 //    - Single cg[TN/8][4] accumulator -> 0 register spills, 0.0 ULP bit-identical to stock tc8_body!
 // =====================================================================================================================
 template <int NS, int TN>
 constexpr size_t bw_qp_smem_bytes() {
-    const size_t main = static_cast<size_t>(kBwM) * kBwLd +
+    const size_t main = 2 * static_cast<size_t>(kBwM) * kBwLd +
                         static_cast<size_t>(NS) * TN * kBwLd +
                         static_cast<size_t>(TN) * sizeof(float);
     const size_t ep = static_cast<size_t>(TN) * kBwCl * sizeof(float);
@@ -104,8 +104,8 @@ k_bw_dense_qp(const int8_t* __restrict__ qp, const float* __restrict__ ep,
 #else
     constexpr int NQ = TN / 16;
     extern __shared__ __align__(128) uint8_t smem[];
-    uint8_t* Ws = smem;
-    uint8_t* X1 = Ws + kBwM * kBwLd;
+    uint8_t* Ws[2] = { smem, smem + kBwM * kBwLd };
+    uint8_t* X1 = smem + 2 * kBwM * kBwLd;
     uint8_t* X2 = X1 + TN * kBwLd;
     float*   Sx = reinterpret_cast<float*>(X1 + NS * TN * kBwLd);
     float*   Cb = reinterpret_cast<float*>(smem);
@@ -151,6 +151,12 @@ k_bw_dense_qp(const int8_t* __restrict__ qp, const float* __restrict__ ep,
     uint2 r2[NQ];
     float rs = 1.0f;
 
+    auto issue_w = [&](int st, int gi) {
+        bw_cp16(Ws[st] + w_r0 * kBwLd + w_col16, qp + static_cast<size_t>(gr0) * K + static_cast<size_t>(gi) * 64 + w_col16);
+        bw_cp16(Ws[st] + w_r1 * kBwLd + w_col16, qp + static_cast<size_t>(gr1) * K + static_cast<size_t>(gi) * 64 + w_col16);
+        bw_cp_commit();
+    };
+
     auto fetch_x = [&](int gi) {
 #pragma unroll
         for (int q = 0; q < NQ; ++q) {
@@ -177,23 +183,29 @@ k_bw_dense_qp(const int8_t* __restrict__ qp, const float* __restrict__ ep,
     };
     if constexpr (NS == 1) { (void)X2; (void)r2; }
 
+    // Prologue: kick off 16B cp.async for first weight group + load first activation tile
+    issue_w(0, g0);
     fetch_x(g0);
     store_x();
 
 #pragma unroll 1
     for (int gi = g0; gi < g1; ++gi) {
-        // Issue 16B cp.async for 64x64 weight group directly from resident qp!
-        bw_cp16(Ws + w_r0 * kBwLd + w_col16, qp + static_cast<size_t>(gr0) * K + static_cast<size_t>(gi) * 64 + w_col16);
-        bw_cp16(Ws + w_r1 * kBwLd + w_col16, qp + static_cast<size_t>(gr1) * K + static_cast<size_t>(gi) * 64 + w_col16);
-        bw_cp_commit();
-        if (gi + 1 < g1) fetch_x(gi + 1);
-        bw_cp_wait<0>();
+        const int cur = (gi - g0) & 1;
+        // Prefetch next weight group into alternate buffer BEFORE waiting on current group!
+        if (gi + 1 < g1) {
+            issue_w(cur ^ 1, gi + 1);
+            fetch_x(gi + 1);
+            bw_cp_wait<1>();
+        } else {
+            bw_cp_wait<0>();
+        }
         __syncthreads();
 
+        const uint8_t* Wcur = Ws[cur];
         uint32_t a[2][4];
 #pragma unroll
         for (int ks = 0; ks < 2; ++ks) {
-            bw_ldsm_x4(a[ks], Ws + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kBwLd + ks * 32 + (lane >> 4) * 16);
+            bw_ldsm_x4(a[ks], Wcur + (warp * 16 + ((lane >> 3) & 1) * 8 + (lane & 7)) * kBwLd + ks * 32 + (lane >> 4) * 16);
         }
 
         int cg[TN / 8][4];
@@ -423,6 +435,64 @@ k_bw_qp_to_f16_v16(const int8_t* __restrict__ qp, const float* __restrict__ ep, 
     }
 }
 
+// Vectorized wire S6_K (198 B per 256-weight superblock) -> FP16 (1 thread = 8 weights = 1 uint4 store!).
+// Preserves all 6 bits losslessly in FP16's 11-bit mantissa -> unlocks cuBLASLt FP16->FP32 for all 60 GDN W.qkv/W.z matrices!
+__global__ void __launch_bounds__(256)
+k_bw_s6k_to_f16(const uint8_t* __restrict__ W, size_t n_sb, __half* __restrict__ out) {
+    uint4* dst = reinterpret_cast<uint4*>(out);
+    const size_t total_t = n_sb * 32u;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total_t; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t sb = i >> 5;
+        const int lane  = static_cast<int>(i & 31);
+        const int g     = lane >> 3;
+        const int idx0  = lane * 8;
+        const uint8_t* blk = W + sb * 198u;
+        const uint16_t dh_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+        const float eff = __half2float(__ushort_as_half(dh_bits)) * (static_cast<float>(blk[2 + g]) * (0.5f / 255.0f));
+        const uint8_t* pl = blk + 6;
+        const int nb = idx0 >> 1;
+        const uint32_t b0 = pl[nb], b1 = pl[nb + 1], b2 = pl[nb + 2], b3 = pl[nb + 3];
+        const uint32_t h0 = pl[128 + (idx0 >> 2)], h1 = pl[128 + (idx0 >> 2) + 1];
+        const int q0 = static_cast<int>((b0 & 0x0Fu) | ((h0 & 3u) << 4)) * 2 - 63;
+        const int q1 = static_cast<int>((b0 >> 4)    | (((h0 >> 2) & 3u) << 4)) * 2 - 63;
+        const int q2 = static_cast<int>((b1 & 0x0Fu) | (((h0 >> 4) & 3u) << 4)) * 2 - 63;
+        const int q3 = static_cast<int>((b1 >> 4)    | (((h0 >> 6) & 3u) << 4)) * 2 - 63;
+        const int q4 = static_cast<int>((b2 & 0x0Fu) | ((h1 & 3u) << 4)) * 2 - 63;
+        const int q5 = static_cast<int>((b2 >> 4)    | (((h1 >> 2) & 3u) << 4)) * 2 - 63;
+        const int q6 = static_cast<int>((b3 & 0x0Fu) | (((h1 >> 4) & 3u) << 4)) * 2 - 63;
+        const int q7 = static_cast<int>((b3 >> 4)    | (((h1 >> 6) & 3u) << 4)) * 2 - 63;
+        const __half2 v0 = __floats2half2_rn(static_cast<float>(q0) * eff, static_cast<float>(q1) * eff);
+        const __half2 v1 = __floats2half2_rn(static_cast<float>(q2) * eff, static_cast<float>(q3) * eff);
+        const __half2 v2 = __floats2half2_rn(static_cast<float>(q4) * eff, static_cast<float>(q5) * eff);
+        const __half2 v3 = __floats2half2_rn(static_cast<float>(q6) * eff, static_cast<float>(q7) * eff);
+        dst[i] = make_uint4(*reinterpret_cast<const uint32_t*>(&v0), *reinterpret_cast<const uint32_t*>(&v1),
+                            *reinterpret_cast<const uint32_t*>(&v2), *reinterpret_cast<const uint32_t*>(&v3));
+    }
+}
+
+// Vectorized wire S8_K (262 B per 256-weight superblock) -> FP16 (works on 16GB/32GB cards even when qp == nullptr!)
+__global__ void __launch_bounds__(256)
+k_bw_s8k_wire_to_f16(const uint8_t* __restrict__ W, size_t n_sb, __half* __restrict__ out) {
+    uint4* dst = reinterpret_cast<uint4*>(out);
+    const size_t total_t = n_sb * 32u;
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < total_t; i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        const size_t sb = i >> 5;
+        const int lane  = static_cast<int>(i & 31);
+        const int g     = lane >> 3;
+        const int idx0  = lane * 8;
+        const uint8_t* blk = W + sb * 262u;
+        const uint16_t dh_bits = static_cast<uint16_t>(blk[0]) | (static_cast<uint16_t>(blk[1]) << 8);
+        const float eff = __half2float(__ushort_as_half(dh_bits)) * (static_cast<float>(blk[2 + g]) * (1.0f / 255.0f));
+        const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 6 + idx0);
+        const __half2 v0 = __floats2half2_rn(static_cast<float>(qs[0]) * eff, static_cast<float>(qs[1]) * eff);
+        const __half2 v1 = __floats2half2_rn(static_cast<float>(qs[2]) * eff, static_cast<float>(qs[3]) * eff);
+        const __half2 v2 = __floats2half2_rn(static_cast<float>(qs[4]) * eff, static_cast<float>(qs[5]) * eff);
+        const __half2 v3 = __floats2half2_rn(static_cast<float>(qs[6]) * eff, static_cast<float>(qs[7]) * eff);
+        dst[i] = make_uint4(*reinterpret_cast<const uint32_t*>(&v0), *reinterpret_cast<const uint32_t*>(&v1),
+                            *reinterpret_cast<const uint32_t*>(&v2), *reinterpret_cast<const uint32_t*>(&v3));
+    }
+}
+
 struct BwPrefillWs {
     float* part = nullptr;
     size_t part_cap = 0;
@@ -544,9 +614,10 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     (void)W; (void)code; (void)qp; (void)ep; (void)rows; (void)K; (void)x; (void)N; (void)out; (void)out_stride; (void)dev; (void)s;
     return false;
 #else
-    (void)W;
     if (!bw::cublaslt_on(dev)) return false;
-    if (!qp || !ep || code != 8 || rows < 512 || K < 1024 || N < 512 || (K & 63) != 0) return false;
+    const bool ok_code = (code == 8 && ((qp && ep) || W)) || (code == 6 && W);
+    const bool ok_shape = (N >= 1024 && rows >= 256 && K >= 256) || (N >= 512 && rows >= 512 && K >= 1024);
+    if (!ok_code || !ok_shape || (K & 255) != 0) return false;
 
     std::lock_guard<std::mutex> lk(g_bw_pf_mu);
     g_lt_api.init();
@@ -613,9 +684,19 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     const BwPrefillWs::Plan& pl = it->second;
     if (!pl.valid) return false;
 
-    const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((w_elems / 16 + 255) / 256, 2048));
+    if (code == 8 && qp && ep) {
+        const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((w_elems / 16 + 255) / 256, 2048));
+        k_bw_qp_to_f16_v16<<<blk_w, 256, 0, s>>>(qp, ep, w_elems / 16, ws.w_f16);
+    } else if (code == 6) {
+        const size_t n_sb = w_elems / 256;
+        const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((n_sb * 32 + 255) / 256, 2048));
+        k_bw_s6k_to_f16<<<blk_w, 256, 0, s>>>(W, n_sb, ws.w_f16);
+    } else {
+        const size_t n_sb = w_elems / 256;
+        const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((n_sb * 32 + 255) / 256, 2048));
+        k_bw_s8k_wire_to_f16<<<blk_w, 256, 0, s>>>(W, n_sb, ws.w_f16);
+    }
     const unsigned blk_x = static_cast<unsigned>(std::min<size_t>((x_elems / 4 + 255) / 256, 1024));
-    k_bw_qp_to_f16_v16<<<blk_w, 256, 0, s>>>(qp, ep, w_elems / 16, ws.w_f16);
     k_bw_f32_to_f16_v4<<<blk_x, 256, 0, s>>>(x, x_elems / 4, ws.x_f16);
 
     const float alpha = 1.0f, beta = 0.0f;

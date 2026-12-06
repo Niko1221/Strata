@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
             // (TN=64 tiles!). Prompts < 1024 tokens (incl. cmp27) remain 100% single-chunk bit-identical!
             if (bw::enabled(o.device) && o.mtp.empty() && o.parallel <= 1) {
                 if (gib >= 72.0) o.max_tokens = 4096;
-                else if (gib >= 28.0 && o.max_ctx <= 32768) o.max_tokens = 2048;
+                else if (gib >= 28.0 && o.max_ctx <= 65536) o.max_tokens = 2048;
                 else if (gib >= 14.0 && o.max_ctx <= 32768) o.max_tokens = 1024;
             }
         }

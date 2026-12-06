@@ -474,9 +474,9 @@ bool bw_qsa_two_pass_scores(const float* pooled, const float* dead, const float*
     return false;
 #else
     const int64_t nb = (active_blocks > 0 && active_blocks < max_blocks) ? active_blocks : max_blocks;
-    // Engage Two-Pass Hierarchical 16-Block Envelope Scorer only once context >= 16K tokens (4096+ blocks)
-    // where pruning 4096..65536 blocks -> 4096 fine blocks yields 2x-16x indexer speedup with zero recall drop!
-    if (nq <= 0 || nb < 4096) return false;
+    // Engage Two-Pass Hierarchical 16-Block Envelope Scorer only once context >= 64K tokens (16384+ blocks)
+    // where TC qsa_block_scores_tc becomes DRAM-bound and envelope pruning yields genuine speedup.
+    if (nq <= 0 || nb < 16384) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) return false;
     if (!bw::qsa_fp8_on(dev)) return false;
