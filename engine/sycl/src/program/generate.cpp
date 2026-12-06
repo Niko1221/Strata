@@ -217,9 +217,24 @@ std::string vram_free_note() try {
         (void)0;
         return {};
     }
-    char buf[96];
-    std::snprintf(buf, sizeof buf, " (%llu MiB of %llu MiB VRAM free on this GPU)", (unsigned long long) (free_b >> 20),
-                  (unsigned long long) (total_b >> 20));
+    // The runtime's own read is what this footnote has always quoted, and on `xe` without ext_intel_free_memory it is
+    // 0 whatever the card holds - so "0 MiB of 15473 MiB VRAM free" says nothing about the card.  As in the prefill
+    // refusals, every figure names its source and its meaning: the runtime's pool (its reported device-memory total),
+    // the runtime's free answer (with the reason when it reads 0), the DRM client usage stats for this process
+    // (the kernel's per-client figures, from fdinfo), and `leaves` - the room the engine sizes from, pool less hold.  When the hold passes the pool the two
+    // are different ledgers and there is no room figure to print.
+    const size_t own_b = strata::core::device_held_drm_bytes();
+    char buf[320];
+    if (own_b > 0 && own_b < total_b)
+        std::snprintf(buf, sizeof buf,
+                      " (the runtime's pool on this GPU is %llu MiB, its free answer %llu MiB%s; the DRM "
+                      "client usage stats for this process hold %llu MiB, leaving %llu MiB to allocate against)",
+                      (unsigned long long) (total_b >> 20), (unsigned long long) (free_b >> 20),
+                      free_b == 0 ? " (what xe answers without ext_intel_free_memory)" : "",
+                      (unsigned long long) (own_b >> 20), (unsigned long long) ((total_b - own_b) >> 20));
+    else
+        std::snprintf(buf, sizeof buf, " (%llu MiB of %llu MiB VRAM free on this GPU)",
+                      (unsigned long long) (free_b >> 20), (unsigned long long) (total_b >> 20));
     return buf;
 }
 catch (sycl::exception const &exc) {

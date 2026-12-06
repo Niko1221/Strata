@@ -162,6 +162,10 @@ size_t uma_free_bytes(size_t total_b) {
 // not to rely on cudaMemGetInfo alone but to count the memory the OS can reclaim.  Swap is not counted here (unlike
 // NVIDIA's reference snippet): an expert cache that pushes the system into swap would be far slower than a smaller one.
 // On an integrated GPU (#6448) the figure is uma_free_bytes(), capped at the device's global memory.
+size_t device_held_drm_bytes() {
+    return (size_t) own_drm_local_bytes();
+}
+
 size_t device_free_bytes() try {
     size_t free_b = 0, total_b = 0;
     if (device_unified_memory())
@@ -177,13 +181,28 @@ size_t device_free_bytes() try {
     // Linux (xe is Linux-only) the card's total less what this process holds (the DRM fdinfo, as for the A750/i915 below)
     // is used instead.  Like that figure it does not see other processes' memory.  Elsewhere the 0 stands.
 #if defined(__linux__)
-    if (free_b == 0 && total_b > 0)
-        if (const unsigned long long own = own_drm_local_bytes(); own < total_b) {
+    if (free_b == 0 && total_b > 0) {
+        const unsigned long long own = own_drm_local_bytes();
+        if (own < total_b) {
             static std::atomic<bool> said{false};
             if (!said.exchange(true))
-                std::fprintf(stderr, "strata: the driver reports no free card memory (xe without ext_intel_free_memory); sizing from the DRM fdinfo (this process holds %.2f GiB)\n", (double) own / 1073741824.0);
+                std::fprintf(stderr, "strata: the runtime answers 0 free (xe without ext_intel_free_memory); sizing from the DRM client usage "
+                             "stats (fdinfo): the runtime's pool less this process's hold of %.2f GiB\n", (double) own / 1073741824.0);
             free_b = (size_t) (total_b - own);
+        } else {
+            // The two readings count different things.  `total_b` is the pool the compute runtime allocates from - 15,473
+            // MiB on an Arc A770 16 GB on xe, which excludes what the driver keeps - while `own` is everything this
+            // process's DRM clients hold, measured at 15.36 GiB there by a run this engine called healthy.  A client that
+            // fills the runtime's pool is not a card that is full, so no free figure is knowable from these two numbers:
+            // say which reading is out of range, instead of sizing from a 0 that looks like a measurement.
+            static std::atomic<bool> said_full{false};
+            if (!said_full.exchange(true))
+                std::fprintf(stderr, "strata: the runtime answers 0 free (xe without ext_intel_free_memory) and the DRM client usage stats for "
+                             "this process hold %.2f GiB, past the runtime's pool of %.2f GiB - different ledgers; no room figure "
+                             "is knowable from these, so sizing treats the card as full\n",
+                             (double) own / 1073741824.0, (double) total_b / 1073741824.0);
         }
+    }
 #endif
     // #1440: own_drm_local_bytes() sums every DRM fd of the process, i.e. both cards on a layer split, and would charge the
     // first card's cache to the second. With more than one GPU it runs only where the driver reports the whole card as
