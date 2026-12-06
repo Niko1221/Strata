@@ -994,6 +994,16 @@ public:
                     r.exp_cache_misses * sp, r.exp_bytes * sp / 1e6,
                     r.t_cold_io * sp * 1e3, r.t_cold_alloc * sp * 1e3, r.t_cold_read * sp * 1e3,
                     (unsigned long long) r.exp_reads);
+            if (!r.exp_trace_path.empty()) {
+                if (FILE* tf = fopen(r.exp_trace_path.c_str(), "wb")) {
+                    fwrite(r.exp_trace.data(), sizeof(int32_t), r.exp_trace.size(), tf);
+                    fclose(tf);
+                }
+                size_t n_hit = 0;
+                for (size_t i = 3; i < r.exp_trace.size(); i += 4) n_hit += r.exp_trace[i];
+                fprintf(f, "[exptrace] %zu records (%zu hit / %zu miss) -> %s\n", r.exp_trace.size() / 4, n_hit,
+                        r.exp_trace.size() / 4 - n_hit, r.exp_trace_path.c_str());
+            }
             if (r.exp_bad.load()) fprintf(f, "[cold] %llu short reads (slots dropped)\n", (unsigned long long) r.exp_bad.load());
         }
         fprintf(f, "[spec] verify ms by m:");

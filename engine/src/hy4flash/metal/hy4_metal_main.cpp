@@ -379,6 +379,11 @@ public:
     double t_cold_io = 0;        // time inside ensure_cold_experts (slot choice + pread)
     double t_cold_read = 0;      // the pread part alone
     double t_cold_alloc = 0;     // the slot-choice part alone
+    // STRATA_HY4_EXPTRACE=<path>: one int32[4] record per expert use in ensure_cold_experts: (forward, layer, expert, hit).
+    // Written in full at each report. exp_fwd counts forwards (bumped at layer 1, the first cold layer).
+    std::string exp_trace_path;
+    std::vector<int32_t> exp_trace;
+    int exp_fwd = -1;
     std::vector<Buffer> kcache, ivg, pooled;  // the ACTIVE conversation slot's KV set (serve swaps these with the parked slots)
     size_t kv_set_bytes = 0;
     int plan_slots = 1;              // serve: --conversation-slots, --conversation-cache-mib, SSD tier on: the cold-expert cache leaves room for the KV sets they allocate after init
@@ -669,6 +674,7 @@ public:
             exp_slot_of.assign(41 * 512, -1);
             exp_owner.assign(exp_n_slots, -1);
             exp_lru.assign(exp_n_slots, 0);
+            if (const char* e = getenv("STRATA_HY4_EXPTRACE")) exp_trace_path = e;
             // Pre-populate hot experts (first exp_n_slots entries in directory hotness order)
             int preload = std::min(exp_n_slots, (int) g.expert_hot_order.size());
             // Limit startup preload to avoid slow startup if testing cold streaming; load up to min(preload, 512) eagerly, rest on demand
@@ -925,6 +931,8 @@ public:
         const double t0 = now_s();
         const int* idx = (const int*) moe_idx.ptr;
         const int base_gid = (il - 1) * 512;
+        if (il == 1) ++exp_fwd;
+        const bool tracing = !exp_trace_path.empty();
         uint8_t needed[512] = {};
         std::vector<int> misses;
         for (int i = 0; i < P; ++i) {
@@ -933,6 +941,12 @@ public:
             needed[e] = 1;
             int gid = base_gid + e;
             int sl = exp_slot_of[gid];
+            if (tracing) {
+                exp_trace.push_back(exp_fwd);
+                exp_trace.push_back(il);
+                exp_trace.push_back(e);
+                exp_trace.push_back(sl >= 0);
+            }
             if (sl >= 0) {
                 exp_lru[sl] = ++exp_tick;
                 ++exp_cache_hits;
