@@ -24,6 +24,8 @@
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
 
+#include "strata/core/logit_bias.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cctype>
@@ -144,6 +146,8 @@ struct GenReq {
     int pen_last_n = 64, pen_from = -1;
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
+    std::string bias_text;                  // GEN logit_bias=id:val,id:val raw text (parsed once per request against the vocabulary)
+    std::vector<float> bias;                // parsed: 0 = none, -inf = hard ban (strata::core::parse_logit_bias)
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
@@ -204,6 +208,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_present") r.pen_present = static_cast<float>(d);
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
+        else if (key == "logit_bias") r.bias_text = val;
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
@@ -337,7 +342,7 @@ inline void chunk_rows(Q4Engine& E, const MmPrompt& mp, int done, int n, std::ve
 inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
     using namespace serve_detail;
     const int V = cfg.vocab, max_ctx = cfg.max_ctx;
-    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d loop=%d%s%s",
+    proto("INFO engine=strata-q4-lite-serve-0 arch=qwen4exp_q4_lite backend=cuda model=%s layers=%d vocab=%d chunk=%d session_reuse=1 tier=%s vram_ranks=%d host_ranks=%d spec=%s images=%d logit_bias=1 loop=%d%s%s",
           cfg.model_base.c_str(), cfg.layers, V, cfg.chunk, cfg.tier.c_str(), cfg.vram_ranks, cfg.host_ranks, cfg.mtp ? "mtp" : "off", cfg.vision && E.mm_enabled() ? 1 : 0, cfg.loop_passes >= 2 ? 1 : 0,
           cfg.loop_passes >= 2 ? (" loop_passes=" + std::to_string(cfg.loop_passes)).c_str() : "", cfg.extra_info.c_str());
     proto("READY %d stop", max_ctx);
@@ -390,6 +395,10 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         bool bad_id = false;
         for (int t : q.ids) bad_id = bad_id || t < 0 || t >= V;
         if (bad_id) { proto("ERR token id out of range (vocab %d)", V); continue; }
+        if (!q.bias_text.empty()) {
+            std::string be;
+            if (!strata::core::parse_logit_bias(q.bias_text, V, q.bias, be)) { proto("ERR logit_bias: %s", be.c_str()); continue; }
+        }
         std::mt19937_64 rng(q.seed ? q.seed : std::random_device{}());
         const int room = max_ctx - T0 - 1;
         const int limit = std::min(q.max_new, std::max(0, room));
@@ -459,6 +468,8 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         const double t1 = now_s();
         while (made < limit) {
             if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) { finish = "nonfinite"; break; }
+            if (!q.bias.empty())   // logit_bias (0 = none; -inf = hard ban): before the penalties, as in the core sampler; forward() rewrites lg every iteration, so nothing accumulates
+                for (int i = 0; i < V; ++i) if (q.bias[i] != 0.0f) lg[i] += q.bias[i];
             apply_penalties(lg.data(), V, q, tok, cnt);
             const int next = pick(lg.data(), V, q, rng);
             tok.push_back(next);
