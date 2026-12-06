@@ -268,6 +268,35 @@ const htest = (name, fn) => test(name, async (ctx) => { reset(ctx.mock); await f
 // (a toast sits over the drawer's Apply button for a few seconds: clear it, as a person would wait for it)
 const openSettings = async (page) => { await page.click("#sampling-btn"); await page.waitForSelector('#drawer[data-open="true"]'); await sleep(320); await page.evaluate(() => document.querySelectorAll(".st-toast").forEach((t) => t.remove())); };
 
+htest("history: an unreadable picture goes back to the composer and can be removed", async ({ browser, mock }) => {
+  const page = await openPage(browser, mock);
+  await ask(page, "earlier question");
+  const before = await texts(page);
+  await page.setRequestInterception(true);
+  let rejected = 0;
+  page.on("request", (request) => {
+    if (request.method() !== "POST" || !request.url().endsWith("/v1/chat/completions")) return request.continue();
+    const body = JSON.parse(request.postData());
+    if (!body.messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === "image_url"))) return request.continue();
+    rejected++;
+    return request.respond({status: 400, contentType: "application/json",
+      body: JSON.stringify({error: {type: "invalid_request_error", message: "the image could not be read (invalid picture)"}})});
+  });
+  await page.evaluate(() => addFiles([new File(["unreadable"], "broken.png", {type: "image/png"})]));
+  await page.waitForSelector("#attachments .chip");
+  await ask(page, "keep this question");
+  assert.equal(rejected, 1);
+  assert.deepEqual(await texts(page), before, "the rejected turn is outside the chat history");
+  assert.equal(await page.$eval("#input", (e) => e.value), "keep this question");
+  await page.click("#attachments .chip button");
+  await page.focus("#input");
+  await page.keyboard.press("Enter");
+  await idle(page);
+  assert.equal(rejected, 1, "the removed attachment is not sent again");
+  assert.deepEqual(requestTexts(mock).filter((m) => m.startsWith("u:")), ["u:earlier question", "u:keep this question"]);
+  await page.close();
+});
+
 htest("history: everything is off by default - the page is the page it was", async ({ browser, mock }) => {
   reset(mock);
   const page = await openPage(browser, mock);
