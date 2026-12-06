@@ -68,16 +68,48 @@ const Api& api() {
 
 }  // namespace
 
+// kv-slots: the range and its chunks belong to the device that is current when they are made (a layer split keeps K/V on every
+// card).  The first device that asked is checked as before; any other is checked once for virtual memory and for the same granularity.
+static bool dev_usable(const Api& a, int dev) {
+    if (!a.ok) return false;
+    if (dev == a.dev) return true;
+    static std::mutex mu;
+    static signed char known[64];   // 0 unknown, 1 usable, -1 not
+    if (dev < 0 || dev >= 64) return false;
+    std::lock_guard<std::mutex> lk(mu);
+    if (known[dev] != 0) return known[dev] > 0;
+    known[dev] = -1;
+    decltype(&cuDeviceGetAttribute) attr = nullptr;
+    decltype(&cuMemGetAllocationGranularity) granularity = nullptr;
+    if (!resolve("cuDeviceGetAttribute", attr) || !resolve("cuMemGetAllocationGranularity", granularity)) return false;
+    int vmm = 0;
+    if (attr(&vmm, CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED, (CUdevice) dev) != CUDA_SUCCESS || !vmm) return false;
+    CUmemAllocationProp prop{};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = dev;
+    size_t g = 0;
+    if (granularity(&g, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) != CUDA_SUCCESS || g != a.gran) return false;
+    known[dev] = 1;
+    return true;
+}
+static int current_device() {
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess) { (void) cudaGetLastError(); return 0; }
+    return d;
+}
+
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
-    if (!a.ok) return 0;
+    const int dev = current_device();
+    if (!dev_usable(a, dev)) return 0;
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    prop.location.id = a.dev;
+    prop.location.id = dev;
     CUmemGenericAllocationHandle h = 0;
     if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
     return (VmmChunk) h;
@@ -91,6 +123,8 @@ bool VmmRange::reserve(uint64_t bytes) {
     release();
     const Api& a = api();
     if (!a.ok || bytes == 0) return false;
+    dev_ = current_device();
+    if (!dev_usable(a, dev_)) return false;
     const uint64_t n = (bytes + a.gran - 1) / a.gran;
     CUdeviceptr p = 0;
     if (a.reserve(&p, (size_t) (n * a.gran), 0, 0, 0) != CUDA_SUCCESS) return false;
@@ -128,7 +162,7 @@ bool VmmRange::set_access(int64_t lo, int64_t hi) {
     const Api& a = api();
     CUmemAccessDesc d{};
     d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-    d.location.id = a.dev;
+    d.location.id = dev_;
     d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     return a.access((CUdeviceptr) (base_ + (uint64_t) lo * a.gran), (size_t) ((uint64_t) (hi - lo) * a.gran), &d, 1) ==
            CUDA_SUCCESS;

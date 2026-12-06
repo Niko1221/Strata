@@ -30,7 +30,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& state,
 // `queued`: the copies are only queued on the private copy stream, the refresh is ordered after them on the device,
 // and the caller synchronizes the device before it reads or writes either state.
 bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelGeometry& g,
-                          int64_t upto, bool include_index, std::string& error, bool queued = false);
+                          int64_t upto, bool include_index, std::string& error, bool queued = false,
+                          bool skip_pools = false);   // skip_pools (kv-slots): the K/V pools moved as chunks; only the index rows copy
 // The first `upto` tokens of an image captured at `captured` tokens: the leading bytes of each buffer (cells come
 // first in the identity layout, as conversation_kv_save takes them), the image untouched.  Cells and indexer rows
 // past `upto` in the restored pages hold the image's later tokens until a request writes them, as after a whole

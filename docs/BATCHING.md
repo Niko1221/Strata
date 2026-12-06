@@ -186,6 +186,8 @@ at 99 of 125.6 GiB), or setup stays at one at a time and says how much RAM each 
 engine (pinning refused at 99 GiB), 4 slots started with 8 GiB free and half the arena unpinned, and every request
 ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked either way.
 
+**Per-slot K/V (`--kv-slots`, opt-in).** The session's VRAM above is the whole `--max-context` KV, held even when the conversation is short. With `--kv-slots` (`STRATA_KV_SLOTS=1`; needs `--batch` 2 or more, the whole KV in VRAM and a driver with virtual memory management) every slot's KV maps only the cells its conversation uses, from one budget shared by all slots and the main session, on any number of GPUs: a 600K conversation can sit beside three of 100K. A prompt's KV moves into its slot as memory chunks instead of a second copy, so a long prompt needs no room for two. A request that does not fit parks the least recently used idle slot's conversation in the conversation cache first; if even that is not enough the request is refused, saying how many cells are missing. `--kv-slots-cells N` sets the budget in cells (default: every owner at `--max-context`). It is off with `--kv-grow`, `--vram-elastic` or `--peer-device`, and the engine says so. The flag is in the [KV cache table of DETAILS.md](DETAILS.md).
+
 ## How the server uses the slots
 
 - **One request alone** runs on the usual solo path (verify windows with MTP drafts): the fastest single stream.

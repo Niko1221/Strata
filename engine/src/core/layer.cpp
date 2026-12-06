@@ -639,7 +639,9 @@ struct ElasticPool {
     strata::core::VmmRange range;
     std::vector<uint64_t> off, per_slot;   // each array's offset in the range (whole chunks) and bytes per page slot
     int64_t n_slots = 0, page_size = 0;
+    int owner = -1, device = 0, group = 0; // the owner scope it was made in (kv-slots), its device, and 0 session / 1 drafter
 };
+int g_kv_owner_cur = -1, g_kv_group_cur = 0;
 std::vector<std::unique_ptr<ElasticPool>> g_pools;
 
 int64_t pool_chunks(const ElasticPool& p, size_t a, int64_t slots) {
@@ -738,6 +740,138 @@ uint64_t qsa_kv_elastic_full_bytes() {
     uint64_t n = 0;
     for (const auto& p : g_pools) n += (uint64_t) p->range.chunks() * strata::core::vmm_granularity();
     return n;
+}
+
+// ---- per-owner elastic K/V (kv-slots)
+namespace {
+struct DevGuard {
+    int prev = 0;
+    explicit DevGuard(int dev) { if (cudaGetDevice(&prev) != cudaSuccess) prev = 0; cudaSetDevice(dev); }
+    ~DevGuard() { cudaSetDevice(prev); }
+};
+}  // namespace
+
+void qsa_kv_owner_begin(int owner, int group) { g_kv_owner_cur = owner; g_kv_group_cur = group; }
+void qsa_kv_owner_end() { g_kv_owner_cur = -1; g_kv_group_cur = 0; }
+
+int64_t qsa_kv_owner_cells(int owner) {
+    int64_t cells = std::numeric_limits<int64_t>::max();
+    for (const auto& p : g_pools)
+        if (p->owner == owner) cells = std::min<int64_t>(cells, pool_slots_mapped(*p) * p->page_size);
+    return cells;
+}
+int64_t qsa_kv_owner_need(int owner, int64_t cells, int device) {
+    const uint64_t G = strata::core::vmm_granularity();
+    int64_t n = 0;
+    for (const auto& p : g_pools) {
+        if (p->owner != owner || (device >= 0 && p->device != device)) continue;
+        const int64_t slots = pool_slots(*p, cells);
+        for (size_t a = 0; a < p->off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+            for (int64_t c = c0; c < c1; ++c) n += !p->range.mapped(c);
+        }
+    }
+    return n;
+}
+bool qsa_kv_owner_grow(int owner, int64_t cells, const std::function<strata::core::VmmChunk(int)>& take) {
+    for (auto& p : g_pools) {
+        if (p->owner != owner) continue;
+        const DevGuard dg(p->device);
+        const int dev = p->device;
+        if (!pool_grow(*p, cells, [&] { return take ? take(dev) : (strata::core::VmmChunk) 0; })) return false;
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    }
+    return true;
+}
+int64_t qsa_kv_owner_shrink(int owner, int64_t cells, const std::function<void(int, strata::core::VmmChunk)>& give) {
+    const uint64_t G = strata::core::vmm_granularity();
+    int64_t n = 0;
+    for (auto& p : g_pools) {
+        if (p->owner != owner) continue;
+        const DevGuard dg(p->device);
+        cudaDeviceSynchronize();
+        const int64_t slots = pool_slots(*p, std::max<int64_t>(cells, g_kv_elastic_init));
+        for (size_t a = 0; a < p->off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
+            for (int64_t c = c1; c < end; ++c)
+                if (const strata::core::VmmChunk h = p->range.unmap(c)) { give(p->device, h); ++n; }
+            // the last kept chunk's cells past `cells` hold what the larger context wrote: zero them, so a regrow reads zeros
+            const uint64_t used = (uint64_t) slots * p->per_slot[a];
+            const uint64_t tail_end = (uint64_t) (c1 - c0) * G;
+            if (c1 > c0 && tail_end > used && p->range.mapped(c1 - 1))
+                cudaMemset(p->range.base() + (uint64_t) c0 * G + used, 0, (size_t) (tail_end - used));
+        }
+        cudaDeviceSynchronize();
+    }
+    return n;
+}
+uint64_t qsa_kv_owner_mapped_bytes(int owner, int device) {
+    uint64_t n = 0;
+    for (const auto& p : g_pools)
+        if (p->owner == owner && (device < 0 || p->device == device))
+            n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();
+    return n;
+}
+double qsa_kv_owner_bytes_per_cell(int owner, int device) {
+    double b = 0;
+    for (const auto& p : g_pools)
+        if (p->owner == owner && p->device == device)
+            for (const uint64_t ps : p->per_slot) b += (double) ps / (double) p->page_size;
+    return b;
+}
+bool qsa_kv_owner_transfer(int src, int dst, int64_t cells, const std::function<void(int, strata::core::VmmChunk)>& give) {
+    std::vector<ElasticPool*> a, b;
+    for (auto& p : g_pools) {
+        if (p->group != 0) continue;   // the session's own K/V; a drafter's stays where it is
+        if (p->owner == src) a.push_back(p.get());
+        else if (p->owner == dst) b.push_back(p.get());
+    }
+    if (a.empty() || a.size() != b.size() || src == dst) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (a[i]->device != b[i]->device || a[i]->off != b[i]->off || a[i]->per_slot != b[i]->per_slot ||
+            a[i]->n_slots != b[i]->n_slots || a[i]->range.chunks() != b[i]->range.chunks())
+            return false;
+    const uint64_t G = strata::core::vmm_granularity();
+    for (size_t i = 0; i < a.size(); ++i) {
+        ElasticPool& s = *a[i];
+        ElasticPool& d = *b[i];
+        const DevGuard dg(s.device);
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+        const int64_t init_slots = pool_slots(s, g_kv_elastic_init);
+        const int64_t slots = pool_slots(s, cells);
+        for (size_t k = 0; k < s.off.size(); ++k) {
+            const int64_t c0 = (int64_t) (s.off[k] / G);
+            const int64_t ci = c0 + pool_chunks(s, k, init_slots), c1 = c0 + pool_chunks(s, k, slots);
+            // the cells every state keeps mapped are copied, not moved
+            if (ci > c0 && s.range.mapped(c0) && d.range.mapped(c0)) {
+                const size_t bytes = (size_t) std::min<int64_t>(ci, c1) * G - (size_t) c0 * G;
+                if (cudaMemcpy(d.range.base() + (uint64_t) c0 * G, s.range.base() + (uint64_t) c0 * G, bytes,
+                               cudaMemcpyDeviceToDevice) != cudaSuccess)
+                    return false;
+            }
+            for (int64_t c = std::max(ci, c0); c < c1; ++c) {
+                if (!s.range.mapped(c)) {   // a hole in the source: the destination holds nothing there either
+                    if (const strata::core::VmmChunk old = d.range.unmap(c)) give(d.device, old);
+                    continue;
+                }
+                const strata::core::VmmChunk h = s.range.unmap(c);
+                if (const strata::core::VmmChunk old = d.range.unmap(c)) give(d.device, old);
+                if (!d.range.map_range(c, c + 1, [&] { return h; })) return false;
+            }
+            // the last chunk's cells past `cells` are not the new sequence's: zero them, as a fresh pool is
+            const uint64_t used = (uint64_t) slots * s.per_slot[k];
+            const uint64_t end = (uint64_t) c1 * G - (uint64_t) c0 * G;
+            if (c1 > ci && end > used && d.range.mapped(c1 - 1))
+                if (cudaMemset(d.range.base() + (uint64_t) c0 * G + used, 0, (size_t) (end - used)) != cudaSuccess) return false;
+            // the source keeps its first cells only, zeroed
+            const uint64_t zeroed = ((uint64_t) ci - (uint64_t) c0) * G;
+            if (zeroed > 0 && s.range.mapped(c0))
+                if (cudaMemset(s.range.base() + (uint64_t) c0 * G, 0, (size_t) zeroed) != cudaSuccess) return false;
+        }
+        if (cudaDeviceSynchronize() != cudaSuccess) return false;
+    }
+    return true;
 }
 namespace {
 
@@ -855,6 +989,9 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         pool->per_slot = per;
         pool->n_slots = p.slots;
         pool->page_size = s.page_size;
+        pool->owner = g_kv_owner_cur;
+        pool->group = g_kv_group_cur;
+        if (cudaGetDevice(&pool->device) != cudaSuccess) pool->device = 0;
         if (!pool->range.reserve(at) || !pool_grow(*pool, g_kv_elastic_init, [] { return (strata::core::VmmChunk) 0; })) {
             std::fprintf(stderr, "strata: the elastic K/V could not reserve or map its pools\n");
             return 0;

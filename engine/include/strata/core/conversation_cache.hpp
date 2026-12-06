@@ -397,6 +397,7 @@ public:
 #endif
                (int64_t) reuse_.ids.front() == (int64_t) live.front();
     }
+    size_t budget() const { return budget_; }
     bool can_fit(size_t incoming, size_t held = 0) const {
         return enabled() && held <= budget_ && incoming <= budget_ - held &&
                entries_.size() < slots_ && bytes() <= budget_ - held - incoming;

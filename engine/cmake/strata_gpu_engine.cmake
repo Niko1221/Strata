@@ -360,6 +360,10 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(kv_grow_refused_test PRIVATE strata_engine)
     add_test(NAME kv_grow_refused_test COMMAND kv_grow_refused_test)
     set_tests_properties(kv_grow_refused_test PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    add_executable(kv_owner_test tests/core/kv_owner_test.cpp)
+    target_link_libraries(kv_owner_test PRIVATE strata_engine)
+    add_test(NAME kv_owner_test COMMAND kv_owner_test)
+    set_tests_properties(kv_owner_test PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
     # The resident RAM mode with a layer split: the copy keeps each stage's lend region, and the experts the
     # prompt path borrows are served from RAM (the file source reads none of them).  The device calls are
     # wrapped - conversation_transfer_test's pattern - and `pin = false` keeps the copy pageable, so this
