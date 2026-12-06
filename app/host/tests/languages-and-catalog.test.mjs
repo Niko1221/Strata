@@ -52,6 +52,18 @@ test('only the two requested display families exist; engine IDs and per-version 
  assert.deepEqual(nativeCatalogModels([]),[]);
 });
 
+test('this fork Qwen4 catalog family (engine arch id) keeps its own display group and answers to the upstream group id',()=>{
+ setTranslationLanguage('en');
+ // The live Control catalog ids Qwen4 by its engine arch (`qwen4exp_q4_lite`); its title carries
+ // "35B-A3B", which the Qwen3.6 classifier would otherwise fold it into (found live in 0.11.7).
+ const q4=family('qwen4exp_q4_lite','Qwen4-35B-A3B (Uncensored)',false,[size('qwen4-35b-q8_0','Q8_0'),size('qwen4-35b-q4_k_m','Q4_K_M')]);
+ const groups=nativeCatalogModels([family('qwen','Qwen3.8-Flash-Next',true,[size('q2_0','Q2_0')]),q4]);
+ assert.deepEqual(groups.map(item=>item.family),['qwen3.8','qwen3.6','qwen4-35b-a3b']);
+ assert.equal(groups[2].title,'Qwen4-35B-A3B (Uncensored)');
+ assert.deepEqual(groups[2].sizes.map(item=>[item.sourceFamily,item.id]),[['qwen4-35b-a3b','qwen4-35b-q8_0'],['qwen4-35b-a3b','qwen4-35b-q4_k_m']]);
+ assert.equal(groups[1].sizes.length,0);        // never folded into Qwen3.6-35B-A3B
+});
+
 test('a model of the update feed is its own group after the built-in ones; one this engine does not run has no sizes and says why',()=>{
  setTranslationLanguage('en');
  const fed={...family('qwen4-test','Qwen4 Test',true,[size('qwen4-test-q4_k_m','Q4_K_M')]),feed:true};
