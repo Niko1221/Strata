@@ -497,6 +497,12 @@ int main(int argc, char** argv) {
     // STRATA_KQ_SPLIT=1 a 16-row grid left the up rows unwritten (native_expert_grouped's gu_sub16_rows)
     check_grouped(8, 8, 2560, 640, s, rng);
     check_q8_1_finite(s, rng);
+    // ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs (n_embd 2048, expert FF 512): every gate/up type with every IQ down type
+    // they use, and the single-matrix kernels at n_in 2048 for those types (IQ1_M: their IQ1_S layers after
+    // tools/qwen4_split_gguf.py).  Last, so the checks above keep their random data.
+    for (int gu : {29, 16, 17, 22, 18, 21})
+        for (int dt : {16, 17, 22, 18, 21}) check_grouped(gu, dt, 2048, 512, s, rng);
+    for (int t : {16, 17, 18, 21, 22, 29}) check_mmvq(t, 2048, 67, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

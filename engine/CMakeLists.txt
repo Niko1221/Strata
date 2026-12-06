@@ -945,6 +945,15 @@ if(STRATA_NATIVE_EXPERTS)
         set_tests_properties(native_expert_parity_new_${_g}_${_d} PROPERTIES TIMEOUT 300)
       endforeach()
     endforeach()
+    # ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs at their shape (n_embd 2048, expert FF 512): every gate/up type they use
+    # (their IQ1_S layers run as IQ1_M after tools/qwen4_split_gguf.py) with every IQ down type they use
+    foreach(_g iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s)
+      foreach(_d iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s)
+        add_test(NAME native_expert_parity_q4ista_${_g}_${_d} COMMAND native_expert_parity --synthetic ${_g}/${_d})
+        set_tests_properties(native_expert_parity_q4ista_${_g}_${_d} PROPERTIES TIMEOUT 300
+                             ENVIRONMENT "Q4KQ_PARITY_EMBD=2048;Q4KQ_PARITY_FF=512")
+      endforeach()
+    endforeach()
     add_executable(native_dense_types_parity src/kernels/native_dense_types_parity.cpp)
     target_include_directories(native_dense_types_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(native_dense_types_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
