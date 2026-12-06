@@ -2006,8 +2006,10 @@ struct Smem70 {
     static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
     __half qh[16][QS];
     __half ql[16][QS];
-    KElem k[CH][KROW];
-    VElem v[CH][VROW];
+    union {                      // #5523: K is consumed by scores before V is written -> <=47 KiB (2 blocks/SM on Volta for fp16 & k8v4)
+        KElem k[CH][KROW];
+        VElem v[CH][VROW];
+    };
     float ks[CH][4];
     float vs[CH][4];
     float part[4][16][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
@@ -2110,48 +2112,6 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
 #pragma unroll
             for (int s = 0; s < KPT; ++s)
                 *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.k[kc[s]][0]) + kp[s] * 16) = kx[s];
-            if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
-                constexpr int BLKS = HD / QK4_0;
-                constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
-                for (int i = t; i < CH * BLKS; i += THREADS) {
-                    const int c = i / BLKS, b = i % BLKS;
-                    const long long r = S.row[rbuf][c];
-#pragma unroll
-                    for (int j = 0; j < QK4_0; ++j) S.v[c][b * QK4_0 + j] = __half(0);
-                    if (r >= 0) {
-                        const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + r * BYTES) + b;
-                        const float d = __half2float(__ushort_as_half(blk->d));
-#pragma unroll
-                        for (int j = 0; j < QK4_0 / 2; ++j) {
-                            S.v[c][b * QK4_0 + j] = __float2half_rn((float) ((int)(blk->qs[j] & 0x0F) - 8) * d);
-                            S.v[c][b * QK4_0 + j + QK4_0 / 2] =
-                                __float2half_rn((float) ((int)(blk->qs[j] >> 4) - 8) * d);
-                        }
-                    }
-                }
-            } else {
-                constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
-                constexpr int VPT = (CH * VPIECES + THREADS - 1) / THREADS;
-                static_assert((CH * VPIECES) % THREADS == 0, "the staging pieces divide evenly");
-                uint4 vx[VPT];
-                int vc[VPT], vp[VPT];
-#pragma unroll
-                for (int s = 0; s < VPT; ++s) {
-                    const int i = t + s * THREADS;
-                    vc[s] = i / VPIECES; vp[s] = i % VPIECES;
-                    const long long r = S.row[rbuf][vc[s]];
-                    vx[s] = make_uint4(0, 0, 0, 0);
-                    if (r >= 0) {
-                        if constexpr (KV_MODE == 1)
-                            vx[s] = __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + vp[s]);
-                        else
-                            vx[s] = __ldg(reinterpret_cast<const uint4*>(p.v_pool + r * HD) + vp[s]);
-                    }
-                }
-#pragma unroll
-                for (int s = 0; s < VPT; ++s)
-                    *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.v[vc[s]][0]) + vp[s] * 16) = vx[s];
-            }
             for (int i = t; i < CH * 4; i += THREADS) {
                 const int c = i / 4, g = i % 4;
                 const long long r = S.row[rbuf][c];
@@ -2247,7 +2207,49 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 S.mrow[r] = m_new;
             }
         }
-        __syncthreads();
+        // #5523: scores are finished (syncthreads above) — now gather V into the shared K/V union before p.v.
+        if constexpr (KV_MODE == 3) {   // V: dequantize the row's q4_0 blocks straight into the fp16 V row
+            constexpr int BLKS = HD / QK4_0;
+            constexpr int BYTES = BLKS * (int) sizeof(block_q4_0);
+            for (int i = t; i < CH * BLKS; i += THREADS) {
+                const int c = i / BLKS, b = i % BLKS;
+                const long long r = S.row[rbuf][c];
+#pragma unroll
+                for (int j = 0; j < QK4_0; ++j) S.v[c][b * QK4_0 + j] = __half(0);
+                if (r >= 0) {
+                    const block_q4_0* blk = reinterpret_cast<const block_q4_0*>(p.v_q4 + r * BYTES) + b;
+                    const float d = __half2float(__ushort_as_half(blk->d));
+#pragma unroll
+                    for (int j = 0; j < QK4_0 / 2; ++j) {
+                        S.v[c][b * QK4_0 + j] = __float2half_rn((float) ((int)(blk->qs[j] & 0x0F) - 8) * d);
+                        S.v[c][b * QK4_0 + j + QK4_0 / 2] =
+                            __float2half_rn((float) ((int)(blk->qs[j] >> 4) - 8) * d);
+                    }
+                }
+            }
+        } else {
+            constexpr int VPIECES = HD * (int) sizeof(typename Smem<KV_MODE>::VElem) / 16;   // per V row
+            constexpr int VPT = (CH * VPIECES + THREADS - 1) / THREADS;
+            static_assert((CH * VPIECES) % THREADS == 0, "the staging pieces divide evenly");
+            uint4 vx[VPT];
+            int vc[VPT], vp[VPT];
+#pragma unroll
+            for (int s = 0; s < VPT; ++s) {
+                const int i = t + s * THREADS;
+                vc[s] = i / VPIECES; vp[s] = i % VPIECES;
+                const long long r = S.row[rbuf][vc[s]];
+                vx[s] = make_uint4(0, 0, 0, 0);
+                if (r >= 0) {
+                    if constexpr (KV_MODE == 1)
+                        vx[s] = __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + vp[s]);
+                    else
+                        vx[s] = __ldg(reinterpret_cast<const uint4*>(p.v_pool + r * HD) + vp[s]);
+                }
+            }
+#pragma unroll
+            for (int s = 0; s < VPT; ++s)
+                *reinterpret_cast<uint4*>(reinterpret_cast<unsigned char*>(&S.v[vc[s]][0]) + vp[s] * 16) = vx[s];
+        }
         __syncthreads();
         // p.v: warp w owns dims [64w, 64w+64) (int8 scale group w), QP q its 16 dims 64w+16q..; the V scale is folded
         // into p relative to the chunk's largest, times 2^14 (as v1)
