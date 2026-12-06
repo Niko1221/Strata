@@ -82,3 +82,11 @@ Small samples; these are a spot check that the Q4_K_M file through the q4_lite p
 ## Correctness and limitations
 
 The suite itself measures speed only. The conversation uses the model's own replies, so token counts differ a little between runs. Machine details come from the server, `nvidia-smi`/`rocm-smi` and the OS; background load is not recorded. Total time of the suite: 56 s.
+
+## Standard protocol
+
+The same server also ran the standard protocol (`strata bench run --url http://127.0.0.1:8080 --track custom`, 2026-12-06):
+[2026-12-06-standard-rx-7900-xtx-qwen4-35b-a3b](../2026-12-06-standard-rx-7900-xtx-qwen4-35b-a3b/README.md).
+Median of three: short decode 123.9 tok/s, 4K prompt 3,399.7 tok/s, 16K prompt 3,642.4 tok/s; 21 of 21 requests finished.
+10 of the 12 sanity checks passed.  I2 and R4 answered correctly but wrapped the JSON in a ```json fence, which the
+strict-single-JSON-value check rejects.

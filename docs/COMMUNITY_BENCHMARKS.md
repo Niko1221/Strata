@@ -24,6 +24,9 @@ and their limits. Report what you actually measured and label estimates separate
   Qwen4-35B-A3B Unsloth UD-Q4_K_M through a trunk-40 pack, built from this tree for Windows with the HIP backend and
   `-DSTRATA_GEOMETRY=q4_lite`, converted MTP sidecar, 131,072-token context with `--kv int8 --kv-resident 20480`;
   chat decode 117.0 tok/s, 4K prompt 3,688.6, 16K 3,941.3, 32K 3,891.6, agent session 106.1 tok/s, 71.3 % cache hits.
+  The same server under the [standard protocol](bench-results/2026-12-06-standard-rx-7900-xtx-qwen4-35b-a3b/README.md):
+  short decode 123.9 tok/s, 4K prompt 3,399.7, 16K prompt 3,642.4, 10 of 12 sanity checks passed (I2 and R4 answered
+  correctly but wrapped the JSON in a code fence, which the strict-JSON check rejects).
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
