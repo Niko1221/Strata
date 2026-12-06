@@ -141,15 +141,21 @@ struct ElasticExperts::Impl {
         if (e != cudaSuccess) { err = cu_msg(e, "slab table upload"); return false; }
         int nv = 0;
         uint64_t bv = 0;
+        m->rdna23_host_slabs.resize(static_cast<size_t>(n_exp_total));
+        m->rdna23_vram_slabs.resize(static_cast<size_t>(n_exp_total));
         for (int64_t k = 0; k < n_exp_total; ++k) {
-            const bool in = end[static_cast<size_t>(k)] <= prefix;
-            m->expert_in_vram[static_cast<size_t>(k)] = in ? 1 : 0;
-            if (in) { ++nv; bv += m->experts[static_cast<size_t>(k)].body_bytes; }
+            const size_t z = static_cast<size_t>(k);
+            const bool in = end[z] <= prefix;
+            m->expert_in_vram[z] = in ? 1 : 0;
+            m->rdna23_vram_slabs[z] = in ? h_tab[z] : nullptr;
+            m->rdna23_host_slabs[z] = in ? nullptr : h_tab[z];
+            if (in) { ++nv; bv += m->experts[z].body_bytes; }
         }
         m->experts_vram = nv;
         m->experts_host = static_cast<int>(n_exp_total) - nv;
         m->expert_vram_bytes = bv;
         m->expert_host_bytes = total - bv;
+        if (!m->sync_rdna23_slab_split(err)) return false;
         return true;
     }
     int64_t resident_count(uint64_t prefix) const {
@@ -677,6 +683,7 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         }
     }
     for (uint32_t k : changed) {
+        if (I.m && k < I.m->rdna23_host_slabs.size()) I.m->rdna23_host_slabs[k] = I.h_tab[k];
         e = cudaMemcpyAsync(I.d_tab + k, I.h_tab + k, sizeof(void*), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) { err = cu_msg(e, "SSD tier: table update"); return false; }
     }

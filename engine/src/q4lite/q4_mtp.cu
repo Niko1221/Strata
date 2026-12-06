@@ -6,6 +6,7 @@
 #include "q4_glue.hpp"
 #include "q4_moe.hpp"
 #include "q4_spec.hpp"
+#include "q4_rdna23.hpp"
 #include "ling32_kernels.hpp"
 
 #include <algorithm>
@@ -146,7 +147,8 @@ struct Q4Mtp::Impl {
     }
     void moe_routed(int n) {
         const int P = n * c.top_k;
-        if (n >= 16 && have_gw) {
+        const int grp_min = gpu::rdna23_mtp_on(device) ? 2 : 16;
+        if (n >= grp_min && have_gw) {
             gpu::grouped_route(gw, ridx, P, s);
             gpu::grouped_gu(gw, sec4, d_experts, 0, slab_tab, P, c.top_k, c.D, c.I_moe, xr, gu, s);
             gpu::moe_act(sec4, d_experts, 0, ridx, gu, n, c.top_k, c.I_moe, 0.0f, false, act, false, s, slab_tab);
@@ -488,6 +490,11 @@ bool Q4Mtp::Impl::body(int n, const float* d_R, const int* ids_dev, int mode, in
             gpu::gemv_s8_split(tgt->head.qp, tgt->head.ep, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
             if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
             gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
+        } else if (gpu::rdna23_mtp_on(device) && head_rows > 0 && head_rows < c.V && tgt->head.p && tgt->head.code == 8 && (tgt->head.cols & 255) == 0) {
+            // STRATA_RDNA23: wire-format S8_K draft head over first head_rows token ids (zero packed VRAM copy)
+            gpu::gemv_s8f(tgt->head.p, head_rows, tgt->head.cols, xlast, 1, lg, head_rows, s);
+            if (conf_dst) gpu::top1_prob(lg, head_rows, conf_dst, s);
+            gpu::argmax_rows_q4(lg, 1, head_rows, d_tok_out, 2048, s);
         } else {
             gemv_dense(tgt->head, xlast, 1, lg, c.V, s);
             if (conf_dst) gpu::top1_prob(lg, c.V, conf_dst, s);
@@ -808,7 +815,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     const int K = K_, V = eng_.vocab();
     const bool sampled = force_host || sp.temperature > 0.0f || sp.has_penalty();
     end = DecodeEnd::Done;
-    if (!eng_.window_ok(K + 1)) { end = DecodeEnd::NeedPlain; return true; }
+    const bool use_graph = eng_.window_ok(K + 1);
+    const bool use_eager = !use_graph && gpu::rdna23_mtp_on(eng_.opt.device) && eng_.eager_spec_ok(K + 1);
+    if (!use_graph && !use_eager) { end = DecodeEnd::NeedPlain; return true; }
     const bool host_src = hd_ != nullptr;
     const int maxN = host_src ? std::max(K + 1, lk_.max_t) : K + 1;
     int win[16], rep[40];
@@ -817,6 +826,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (sampled) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
+    auto win_cap_ok = [&](int wn) { return use_graph ? eng_.window_ok(wn) : eng_.eager_spec_ok(wn); };
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
         if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
@@ -828,7 +838,7 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
             const int room = std::min(std::min(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());   // the widest window that cannot overrun the token limit or the context
             int tmp[16], match = 0, s2 = kSrcMtp;
             const int nd = room >= 2 ? hd_->propose(room - 1, tmp, &s2, &match) : 0;
-            if (nd >= 1 && (nd >= 2 || !lk_.prefer_mtp_first) && eng_.window_ok(nd + 1)) {
+            if (nd >= 1 && (nd >= 2 || !lk_.prefer_mtp_first) && win_cap_ok(nd + 1)) {
                 N = nd + 1;
                 src = s2;
                 for (int j = 0; j < nd; ++j) win[1 + j] = tmp[j];
@@ -847,45 +857,95 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         }
         const int nd = N - 1;
         int keep = 1, next_tok = -1;
-        if (!sampled) {
-            if (!eng_.spec_launch(win, N, err)) return false;
-            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
-            keep = rep[0];
-            if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
-            next_tok = rep[keep];   // the target's token of window row keep - 1
-            if (st && src == kSrcMtp) {
-                for (int j = 0; j <= std::min(keep - 1, nd - 1); ++j) st->tried[j]++;
-                for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
-            }
-        } else {
-            if (!eng_.spec_launch(win, N, err, true)) return false;
-            if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
-            // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
-            hist = seq;   // penalties see the tokens up to the row's input
-            for (int j = 0; j < nd; ++j) {
-                make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
-                const int d = win[1 + j];
-                if (st && src == kSrcMtp) st->tried[j]++;
-                const double u = std::uniform_real_distribution<double>(0, 1)(rng);
-                if (u < dist.prob_of(d)) {
-                    if (st && src == kSrcMtp) st->accepted[j]++;
-                    ++keep;
-                    hist.push_back(d);
-                    continue;
+        if (use_graph) {
+            if (!sampled) {
+                if (!eng_.spec_launch(win, N, err)) return false;
+                if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
+                keep = rep[0];
+                if (keep < 1 || keep > N) { err = "spec: bad accepted count " + std::to_string(keep); return false; }
+                next_tok = rep[keep];   // the target's token of window row keep - 1
+                if (st && src == kSrcMtp) {
+                    for (int j = 0; j <= std::min(keep - 1, nd - 1); ++j) st->tried[j]++;
+                    for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
                 }
-                next_tok = dist.draw(rng, d);
-                break;
+            } else {
+                if (!eng_.spec_launch(win, N, err, true)) return false;
+                if (!eng_.spec_logits(win_lg.data(), N, err)) return false;
+                // lossless acceptance of the greedy drafts (point-mass proposals): draft d at row j is kept with probability p_j(d); a rejection draws from p_j without d; all kept: a bonus from the last row
+                hist = seq;   // penalties see the tokens up to the row's input
+                for (int j = 0; j < nd; ++j) {
+                    make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                    const int d = win[1 + j];
+                    if (st && src == kSrcMtp) st->tried[j]++;
+                    const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+                    if (u < dist.prob_of(d)) {
+                        if (st && src == kSrcMtp) st->accepted[j]++;
+                        ++keep;
+                        hist.push_back(d);
+                        continue;
+                    }
+                    next_tok = dist.draw(rng, d);
+                    break;
+                }
+                if (next_tok < 0) {
+                    make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
+                    next_tok = dist.draw(rng);
+                }
+                if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
+                if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
             }
-            if (next_tok < 0) {
-                make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
-                next_tok = dist.draw(rng);
+            eng_.spec_finish(keep);
+            mtp_pos_ = eng_.pos();
+            for (int j = 0; j < K; ++j) { dr_[j] = rep[17 + j]; std::memcpy(&dconf_[j], &rep[25 + j], sizeof(float)); }
+        } else {
+            const int pos0 = eng_.pos();
+            int am[16];
+            if (!sampled) {
+                if (!eng_.forward_spec(win, N, am, err)) return false;
+                int a = 0;
+                while (a < nd && am[a] == win[1 + a]) ++a;
+                keep = a + 1;
+                next_tok = am[a];
+                if (st && src == kSrcMtp) {
+                    for (int j = 0; j <= std::min(keep - 1, nd - 1); ++j) st->tried[j]++;
+                    for (int j = 0; j < keep - 1; ++j) st->accepted[j]++;
+                }
+            } else {
+                if (!eng_.forward_spec_logits(win, N, &win_lg, am, err)) return false;
+                hist = seq;
+                for (int j = 0; j < nd; ++j) {
+                    make_dist(win_lg.data() + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+                    const int d = win[1 + j];
+                    if (st && src == kSrcMtp) st->tried[j]++;
+                    const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+                    if (u < dist.prob_of(d)) {
+                        if (st && src == kSrcMtp) st->accepted[j]++;
+                        ++keep;
+                        hist.push_back(d);
+                        continue;
+                    }
+                    next_tok = dist.draw(rng, d);
+                    break;
+                }
+                if (next_tok < 0) {
+                    make_dist(win_lg.data() + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
+                    next_tok = dist.draw(rng);
+                }
             }
-            if (!eng_.spec_commit_keep(keep, next_tok, err)) return false;
-            if (!mtp_.spec_enqueue_wait(eng_.spec_dev(), N, rep, err)) return false;
+            if (!eng_.spec_commit(keep, err)) return false;
+            if (made + keep < limit) {
+                int nt[16], d1 = 0;
+                for (int i = 0; i + 1 < keep; ++i) nt[i] = win[1 + i];
+                nt[keep - 1] = next_tok;
+                if (!mtp_.step(eng_.streams_dev(), nt, keep, pos0, &d1, err)) return false;
+                mtp_pos_ = eng_.pos();
+                dr_[0] = d1;
+                if (K > 1 && !mtp_.spec_prime(eng_.pos(), d1, dr_, err)) return false;
+                for (int j = 0; j < K; ++j) dconf_[j] = 1.0f;
+            } else {
+                mtp_pos_ = eng_.pos();
+            }
         }
-        eng_.spec_finish(keep);
-        mtp_pos_ = eng_.pos();
-        for (int j = 0; j < K; ++j) { dr_[j] = rep[17 + j]; std::memcpy(&dconf_[j], &rep[25 + j], sizeof(float)); }
         if (st) {
             ++st->rounds;
             st->verify_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
@@ -916,16 +976,32 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
+    if (P < 1 || K < 1 || K > 8) { err = "spec: P >= 1 and 1 <= K <= 8"; return false; }
     st = SpecStats();
     st.K = K;
     out.clear();
     eng.reset();
     mtp.reset();
     const int maxt = eng.opt.max_tokens;
-    int cur = -1, d[4] = {0, 0, 0, 0}, am[16];
-    if (graphs && eng.window_ok(K + 1)) {
-        SpecDecoder dec(eng, mtp, K);
+    int cur = -1, d[8] = {}, am[16];
+    const bool rdna23_mtp = gpu::rdna23_mtp_on(eng.opt.device);
+    int K_eff = K;
+    if (rdna23_mtp) {
+        if (const char* sk = std::getenv("STRATA_RDNA23_SPEC_K"); sk && sk[0]) K_eff = std::min(8, std::max(1, std::atoi(sk)));
+        else if (K_eff == 2 && eng.host_experts() > 0) K_eff = 3;
+    }
+    if ((graphs && eng.window_ok(K_eff + 1)) || (rdna23_mtp && eng.eager_spec_ok(K_eff + 1))) {
+        SpecDecoder dec(eng, mtp, K_eff);
+        if (rdna23_mtp) {
+            const char* lk = std::getenv("STRATA_RDNA23_LOOKUP");
+            if (!(lk && lk[0] == '0')) {
+                LookupCfg lcfg;
+                lcfg.min_match = (lk && lk[0]) ? std::max(1, std::atoi(lk)) : 3;
+                lcfg.max_t = 9;
+                lcfg.warm = false;
+                dec.set_lookup(lcfg, static_cast<size_t>(eng.opt.max_ctx) + 4096);
+            }
+        }
         for (int done = 0; done < P;) {
             const int n = std::min(maxt, P - done);
             const bool last = done + n == P;
@@ -1012,8 +1088,8 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    if (P < 1 || K < 1 || K > 3) { err = "spec: P >= 1 and 1 <= K <= 3"; return false; }
-    if (!eng.window_ok(K + 1)) { err = "spec sampling needs the window graphs"; return false; }
+    if (P < 1 || K < 1 || K > 8) { err = "spec: P >= 1 and 1 <= K <= 8"; return false; }
+    if (!eng.window_ok(K + 1) && !(gpu::rdna23_mtp_on(eng.opt.device) && eng.eager_spec_ok(K + 1))) { err = "spec sampling needs the window graphs"; return false; }
     st = SpecStats();
     st.K = K;
     out.clear();

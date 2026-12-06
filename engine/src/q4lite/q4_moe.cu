@@ -3,6 +3,7 @@
 // lane sums are added by the xor butterfly 16, 8, 4, 2, 1.  RB rows are decoded and dotted together (more loads in flight) and NT tokens share one decode of the weights.
 #include "q4_moe.hpp"
 #include "q4_prefill.hpp"
+#include "q4_rdna23.hpp"
 
 #include <cuda_fp16.h>
 
@@ -485,6 +486,257 @@ __global__ void __launch_bounds__(128) k_grouped(const uint8_t* __restrict__ sec
 #pragma unroll
                     for (int t = 0; t < kGNT; ++t)
                         if (t < cnt) out[static_cast<size_t>(pp[t]) * rows + row0 + r] = acc[r][t];
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------------- STRATA_RDNA23: parallel route + code compaction & RDNA2 LDS-tiled FP32 kernels
+__device__ __forceinline__ int scan256_excl(int val, int* wsum, int& total_out) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int inc = val;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int n = __shfl_up_sync(kFull, inc, d);
+        if (lane >= d) inc += n;
+    }
+    if (lane == 31) wsum[warp] = inc;
+    __syncthreads();
+    if (warp == 0) {
+        int w = (lane < 8) ? wsum[lane] : 0;
+#pragma unroll
+        for (int d = 1; d < 8; d <<= 1) {
+            const int n = __shfl_up_sync(kFull, w, d);
+            if (lane >= d) w += n;
+        }
+        if (lane < 8) wsum[lane] = w;
+    }
+    __syncthreads();
+    const int base = (warp > 0) ? wsum[warp - 1] : 0;
+    total_out = wsum[7];
+    __syncthreads();
+    return base + inc - val;
+}
+
+// Parallel k_route for E <= 256: builds perm, exp_start, exp_cnt, tile_e/j, ntiles, AND per-code compacted tile lists for gu (0..8) and dn (9..17).
+__global__ void __launch_bounds__(256) k_route_rdna23(const int* __restrict__ idx, int P, int E, const ExpertDesc* __restrict__ desc, int layer_base,
+                                                      const uint8_t* const* __restrict__ slab_ptrs, int* perm, int* tile_e, int* tile_j, int* exp_start,
+                                                      int* exp_cnt, int* ntiles, int* code_tile_e, int* code_tile_j, int code_stride, int* code_ntiles, int tn) {
+    __shared__ int cnt[256];
+    __shared__ int cur[256];
+    __shared__ int wsum[8];
+    const int tid = threadIdx.x;
+    cnt[tid] = 0;
+    cur[tid] = 0;
+    __syncthreads();
+    for (int p = tid; p < P; p += 256) atomicAdd(&cnt[idx[p]], 1);
+    __syncthreads();
+
+    const int my_cnt = (tid < E) ? cnt[tid] : 0;
+    int dummy_tot = 0;
+    const int my_start = scan256_excl(my_cnt, wsum, dummy_tot);
+    if (tid < E) {
+        exp_start[tid] = my_start;
+        exp_cnt[tid] = my_cnt;
+    }
+
+    const int my_tiles = my_cnt ? (my_cnt + tn - 1) / tn : 0;
+    int tot_tiles = 0;
+    const int my_toff = scan256_excl(my_tiles, wsum, tot_tiles);
+    if (tid == 0) ntiles[0] = tot_tiles;
+    for (int j = 0; j < my_tiles; ++j) {
+        tile_e[my_toff + j] = tid;
+        tile_j[my_toff + j] = j;
+    }
+
+    if (code_ntiles && desc) {
+        const bool active = my_cnt > 0 && (!slab_ptrs || slab_ptrs[layer_base + tid] != nullptr);
+        const ExpertDesc d = (tid < E && active) ? desc[layer_base + tid] : ExpertDesc{};
+        const int gc = active ? d.gu_code : 0;
+        const int dc = active ? d.dn_code : 0;
+        for (int c = 1; c <= 8; ++c) {
+            int g_tot = 0;
+            const int g_off = scan256_excl(gc == c ? my_tiles : 0, wsum, g_tot);
+            if (tid == 0) code_ntiles[c] = g_tot;
+            if (gc == c) {
+                for (int j = 0; j < my_tiles; ++j) {
+                    code_tile_e[c * code_stride + g_off + j] = tid;
+                    code_tile_j[c * code_stride + g_off + j] = j;
+                }
+            }
+            int d_tot = 0;
+            const int d_off = scan256_excl(dc == c ? my_tiles : 0, wsum, d_tot);
+            if (tid == 0) code_ntiles[9 + c] = d_tot;
+            if (dc == c) {
+                for (int j = 0; j < my_tiles; ++j) {
+                    code_tile_e[(9 + c) * code_stride + d_off + j] = tid;
+                    code_tile_j[(9 + c) * code_stride + d_off + j] = j;
+                }
+            }
+        }
+        if (tid == 0) {
+            code_ntiles[0] = 0;
+            code_ntiles[9] = 0;
+        }
+    }
+    __syncthreads();
+    for (int p = tid; p < P; p += 256) {
+        const int e = idx[p];
+        perm[exp_start[e] + atomicAdd(&cur[e], 1)] = p;
+    }
+}
+
+// RDNA2 (gfx1031): 0-ULP bit-exact LDS-tiled FP32-FMA dense GEMM (TN = 32 tokens staged in s_x[8][32][32] = 32 KiB, ZERO bank conflicts, RB = 2 rows/warp, 256 threads = 16 rows/block).
+template <int C>
+__global__ void __launch_bounds__(256) k_rdna2_dense_f32(const uint8_t* __restrict__ W, int rows, int K, int N, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    __shared__ __align__(16) float s_x[8][32][32];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int tok0 = blockIdx.y * 32;
+    const int cnt = min(32, N - tok0);
+    if (cnt <= 0) return;
+    const int row0 = (blockIdx.x * 8 + warp) * 2;
+    const int nsb = K >> 8, g = lane >> 3;
+    constexpr int SBB = sb_bytes(C);
+    const uint8_t* wr0 = W + static_cast<size_t>(min(row0, rows - 1)) * nsb * SBB;
+    const uint8_t* wr1 = W + static_cast<size_t>(min(row0 + 1, rows - 1)) * nsb * SBB;
+
+    float acc0[32], acc1[32];
+#pragma unroll
+    for (int t = 0; t < 32; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+#pragma unroll 1
+    for (int sb = 0; sb < nsb; ++sb) {
+        for (int t = warp; t < cnt; t += 8) {
+            const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(tok0 + t) * K + sb * 256 + lane * 8);
+            const float4 xa = xp[0], xb = xp[1];
+            s_x[0][t][lane] = xa.x; s_x[1][t][lane] = xa.y; s_x[2][t][lane] = xa.z; s_x[3][t][lane] = xa.w;
+            s_x[4][t][lane] = xb.x; s_x[5][t][lane] = xb.y; s_x[6][t][lane] = xb.z; s_x[7][t][lane] = xb.w;
+        }
+        __syncthreads();
+        if (row0 < rows) {
+            const uint8_t* blk0 = wr0 + static_cast<size_t>(sb) * SBB;
+            const uint8_t* blk1 = wr1 + static_cast<size_t>(sb) * SBB;
+            const float eff0 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk0)))) * div255(blk0[2 + g]);
+            const float eff1 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk1)))) * div255(blk1[2 + g]);
+            uint32_t w00, w01, w10, w11;
+            unpack8<C>(blk0, lane, nullptr, w00, w01);
+            unpack8<C>(blk1, lane, nullptr, w10, w11);
+            float q0[8], q1[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                q0[j] = qval<C>(qprep<C>(j < 4 ? w00 : w01), j & 3);
+                q1[j] = qval<C>(qprep<C>(j < 4 ? w10 : w11), j & 3);
+            }
+            for (int t = 0; t < cnt; ++t) {
+                float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const float xs = s_x[j][t][lane];
+                    s0 = fmaf(q0[j], xs, s0);
+                    s1 = fmaf(q1[j], xs, s1);
+                }
+                acc0[t] = fmaf(eff0, s0, acc0[t]);
+                acc1[t] = fmaf(eff1, s1, acc1[t]);
+            }
+        }
+        __syncthreads();
+    }
+    if (row0 < rows) {
+        for (int t = 0; t < cnt; ++t) {
+            const float v0 = warp_sum(acc0[t]);
+            const float v1 = warp_sum(acc1[t]);
+            if (lane == 0) {
+                out[static_cast<size_t>(tok0 + t) * out_stride + row0] = v0;
+                if (row0 + 1 < rows) out[static_cast<size_t>(tok0 + t) * out_stride + row0 + 1] = v1;
+            }
+        }
+    }
+}
+
+// RDNA2 (gfx1031): 0-ULP bit-exact LDS-tiled TN=32 grouped expert kernel (s_x[8][32][32] = 32 KiB + s_tab[512] = 34 KiB <= 64 KiB, RB = 2 rows/warp, 256 threads = 16 rows/block).
+template <bool DN>
+__global__ void __launch_bounds__(256) k_grouped_rdna2_t32(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
+                                                            const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
+                                                            const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const float* __restrict__ act,
+                                                            float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+    __shared__ __align__(16) float s_x[8][32][32];
+    __shared__ __align__(16) uint32_t s_tab[512];
+    const int tile = blockIdx.y;
+    if (tile >= ntiles[0]) return;
+    const int e = tile_e[tile], jt = tile_j[tile];
+    const int e_glob = layer_base + e;
+    const ExpertDesc d = desc[e_glob];
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[e_glob] : sec4 + d.off;
+    if (!slab) return;
+    const int start = exp_start[e] + jt * 32;
+    const int cnt = min(32, exp_cnt[e] - jt * 32);
+    if (cnt <= 0) return;
+
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int row0 = (blockIdx.x * 8 + warp) * 2;
+    const int code = DN ? d.dn_code : d.gu_code;
+    const uint8_t* wbase = slab + (DN ? d.dn_off : 2 * I);
+    int pp[32];
+    for (int t = 0; t < cnt; ++t) pp[t] = perm[start + t];
+
+    dispatch_code(code, [&](auto cc) {
+        constexpr int C = decltype(cc)::value;
+        constexpr int SBB = sb_bytes(C);
+        fill_tab<C>(s_tab, e8p, tid, 256);
+        const int nsb = K >> 8, g = lane >> 3;
+        const uint8_t* wr0 = wbase + static_cast<size_t>(min(row0, rows - 1)) * nsb * SBB;
+        const uint8_t* wr1 = wbase + static_cast<size_t>(min(row0 + 1, rows - 1)) * nsb * SBB;
+
+        float acc0[32], acc1[32];
+#pragma unroll
+        for (int t = 0; t < 32; ++t) { acc0[t] = 0.0f; acc1[t] = 0.0f; }
+
+#pragma unroll 1
+        for (int sb = 0; sb < nsb; ++sb) {
+            for (int t = warp; t < cnt; t += 8) {
+                const size_t a_row = static_cast<size_t>(DN ? pp[t] : pp[t] / top_k);
+                const float4* xp = reinterpret_cast<const float4*>(act + a_row * K + sb * 256 + lane * 8);
+                const float4 xa = xp[0], xb = xp[1];
+                s_x[0][t][lane] = xa.x; s_x[1][t][lane] = xa.y; s_x[2][t][lane] = xa.z; s_x[3][t][lane] = xa.w;
+                s_x[4][t][lane] = xb.x; s_x[5][t][lane] = xb.y; s_x[6][t][lane] = xb.z; s_x[7][t][lane] = xb.w;
+            }
+            __syncthreads();
+            if (row0 < rows) {
+                const uint8_t* blk0 = wr0 + static_cast<size_t>(sb) * SBB;
+                const uint8_t* blk1 = wr1 + static_cast<size_t>(sb) * SBB;
+                const float eff0 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk0)))) * div255(blk0[2 + g]);
+                const float eff1 = __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk1)))) * div255(blk1[2 + g]);
+                uint32_t w00, w01, w10, w11;
+                unpack8<C>(blk0, lane, s_tab, w00, w01);
+                unpack8<C>(blk1, lane, s_tab, w10, w11);
+                float q0[8], q1[8];
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    q0[j] = qval<C>(qprep<C>(j < 4 ? w00 : w01), j & 3);
+                    q1[j] = qval<C>(qprep<C>(j < 4 ? w10 : w11), j & 3);
+                }
+                for (int t = 0; t < cnt; ++t) {
+                    float s0 = 0.0f, s1 = 0.0f;
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const float xs = s_x[j][t][lane];
+                        s0 = fmaf(q0[j], xs, s0);
+                        s1 = fmaf(q1[j], xs, s1);
+                    }
+                    acc0[t] = fmaf(eff0, s0, acc0[t]);
+                    acc1[t] = fmaf(eff1, s1, acc1[t]);
+                }
+            }
+            __syncthreads();
+        }
+        if (row0 < rows) {
+            for (int t = 0; t < cnt; ++t) {
+                const float v0 = warp_sum(acc0[t]);
+                const float v1 = warp_sum(acc1[t]);
+                if (lane == 0) {
+                    out[static_cast<size_t>(pp[t]) * rows + row0] = v0;
+                    if (row0 + 1 < rows) out[static_cast<size_t>(pp[t]) * rows + row0 + 1] = v1;
+                }
+            }
         }
     });
 }
@@ -1062,7 +1314,31 @@ bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp) {
 void grouped_free(GroupWork& w) {
     cudaFree(w.perm); cudaFree(w.tile_e); cudaFree(w.tile_j); cudaFree(w.exp_start); cudaFree(w.exp_cnt); cudaFree(w.ntiles);
     cudaFree(w.xh); cudaFree(w.xl); cudaFree(w.xm); cudaFree(w.xs);
+    cudaFree(w.code_tile_e); cudaFree(w.code_tile_j); cudaFree(w.code_ntiles);
     w = GroupWork{};
+}
+
+void rdna2_grouped_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
+    w.use_code_lists = false;
+    if (w.n_exp <= 256) {
+        k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, nullptr, 0, nullptr, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, nullptr, nullptr, 0, nullptr, 32);
+    } else {
+        k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, 32);
+    }
+}
+
+void rdna2_grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
+                      cudaStream_t s) {
+    const int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+    const dim3 grid((2 * I + 15) / 16, max_tiles);
+    k_grouped_rdna2_t32<false><<<grid, 256, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
+}
+
+void rdna2_grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
+                      cudaStream_t s) {
+    const int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+    const dim3 grid((D + 15) / 16, max_tiles);
+    k_grouped_rdna2_t32<true><<<grid, 256, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
 
 void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
@@ -1446,10 +1722,21 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
 }  // namespace
 
 bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
-    if (g_pf_i8_dense <= 0 || !W || (K & 255) || N < 1 || rows < 9) return false;   // rows <= 8 (the hyper-connection inject): Ling's path
-    if (code != 4 && code != 5 && code != 6 && code != 8) return false;
+    if (!W || (K & 255) || N < 1 || rows < 1) return false;
     int dev = 0;
     cudaGetDevice(&dev);
+    if (N >= 16 && rows >= 9 && (code == 4 || code == 5 || code == 6 || code == 8) && rdna23_rdna2_pf_on(dev)) {
+        const dim3 grid(static_cast<unsigned>((rows + 15) / 16), static_cast<unsigned>((N + 31) / 32));
+        switch (code) {
+        case 4: k_rdna2_dense_f32<4><<<grid, 256, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+        case 5: k_rdna2_dense_f32<5><<<grid, 256, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+        case 6: k_rdna2_dense_f32<6><<<grid, 256, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+        default: k_rdna2_dense_f32<8><<<grid, 256, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
+        }
+        return true;
+    }
+    if (g_pf_i8_dense <= 0 || rows < 9) return false;   // rows <= 8 (the hyper-connection inject): Ling's path
+    if (code != 4 && code != 5 && code != 6 && code != 8) return false;
     if (!tc8_available(dev)) return false;
     const int i8 = tc8_ns(g_pf_i8_dense);
     DenseWsH* ws;
@@ -1461,33 +1748,6 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
     if (use_dir && N >= 16) {
         const int nsb_d = K >> 8;
-        const int8_t* q = qp;
-        const float* e = ep;
-        if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
-            const size_t nq = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
-            if (nq > ws->dq_cap) {
-                cudaFree(ws->dq);
-                ws->dq = nullptr;
-                ws->dq_cap = 0;
-                if (cudaMalloc(reinterpret_cast<void**>(&ws->dq), nq) != cudaSuccess) { ws->dq = nullptr; return false; }
-                ws->dq_cap = nq;
-            }
-            if (ne > ws->de_cap) {
-                cudaFree(ws->de);
-                ws->de = nullptr;
-                ws->de_cap = 0;
-                if (cudaMalloc(reinterpret_cast<void**>(&ws->de), ne * 4) != cudaSuccess) { ws->de = nullptr; return false; }
-                ws->de_cap = ne;
-            }
-            switch (code) {
-            case 4: dir_decode<4>(W, rows, K, ws->dq, ws->de, s); break;
-            case 5: dir_decode<5>(W, rows, K, ws->dq, ws->de, s); break;
-            case 6: dir_decode<6>(W, rows, K, ws->dq, ws->de, s); break;
-            default: dir_decode<8>(W, rows, K, ws->dq, ws->de, s); break;
-            }
-            q = ws->dq;
-            e = ws->de;
-        }
         const int nq = N >= 64 ? 4 : N >= 32 ? 2 : 1;
         const int blocks = ((rows + 127) / 128) * ((N + nq * 16 - 1) / (nq * 16));
         int z = 1;
@@ -1507,6 +1767,39 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
             dst_d = ws->part;
             stride_d = rows;
             zstride_d = static_cast<size_t>(N) * rows;
+        }
+        if ((!qp || !ep) && code == 8 && rdna23_pf_direct_on(dev)) {
+            if (i8 >= 2) dir_s8_nq<2>(nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            else dir_s8_nq<1>(nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
+            if (z > 1) k_sum_z<<<static_cast<unsigned>((static_cast<size_t>(N) * rows + 255) / 256), 256, 0, s>>>(ws->part, z, zstride_d, N, rows, out, out_stride);
+            return true;
+        }
+        const int8_t* q = qp;
+        const float* e = ep;
+        if (!q || !e) {   // no packed copy: decode the matrix into a scratch (per call)
+            const size_t nq_b = static_cast<size_t>(rows) * K, ne = static_cast<size_t>(rows) * (K >> 6);
+            if (nq_b > ws->dq_cap) {
+                cudaFree(ws->dq);
+                ws->dq = nullptr;
+                ws->dq_cap = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&ws->dq), nq_b) != cudaSuccess) { ws->dq = nullptr; return false; }
+                ws->dq_cap = nq_b;
+            }
+            if (ne > ws->de_cap) {
+                cudaFree(ws->de);
+                ws->de = nullptr;
+                ws->de_cap = 0;
+                if (cudaMalloc(reinterpret_cast<void**>(&ws->de), ne * 4) != cudaSuccess) { ws->de = nullptr; return false; }
+                ws->de_cap = ne;
+            }
+            switch (code) {
+            case 4: dir_decode<4>(W, rows, K, ws->dq, ws->de, s); break;
+            case 5: dir_decode<5>(W, rows, K, ws->dq, ws->de, s); break;
+            case 6: dir_decode<6>(W, rows, K, ws->dq, ws->de, s); break;
+            default: dir_decode<8>(W, rows, K, ws->dq, ws->de, s); break;
+            }
+            q = ws->dq;
+            e = ws->de;
         }
         if (i8 >= 2) dir_nq<2>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
         else dir_nq<1>(nq, q, e, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
@@ -1573,7 +1866,35 @@ void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
     static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
     const int avg = P / std::max(1, w.n_exp);
     w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+    w.use_code_lists = false;
     k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, w.tn);
+}
+
+void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s) {
+    static const int force = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
+    const int avg = P / std::max(1, w.n_exp);
+    w.tn = (force == 16 || force == 32 || force == 64) ? force : avg >= 40 ? 64 : avg >= 12 ? 32 : 16;
+    if (w.n_exp > 256 || !desc) {
+        grouped_tc_route(w, idx, P, s);
+        return;
+    }
+    if (!w.code_tile_e) {
+        const int cs = w.max_tiles;
+        bool ok = cudaMalloc(&w.code_tile_e, static_cast<size_t>(18) * cs * sizeof(int)) == cudaSuccess &&
+                  cudaMalloc(&w.code_tile_j, static_cast<size_t>(18) * cs * sizeof(int)) == cudaSuccess &&
+                  cudaMalloc(&w.code_ntiles, 18 * sizeof(int)) == cudaSuccess;
+        if (!ok) {
+            cudaFree(w.code_tile_e); cudaFree(w.code_tile_j); cudaFree(w.code_ntiles);
+            w.code_tile_e = w.code_tile_j = w.code_ntiles = nullptr;
+            grouped_tc_route(w, idx, P, s);
+            return;
+        }
+        w.code_stride = cs;
+    }
+    w.use_code_lists = true;
+    for (int i = 0; i < 18; ++i) w.h_code_ntiles[i] = -1;
+    k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles,
+                                     w.code_tile_e, w.code_tile_j, w.code_stride, w.code_ntiles, w.tn);
 }
 
 bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, int mode,

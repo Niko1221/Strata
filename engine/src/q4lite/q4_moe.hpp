@@ -70,6 +70,11 @@ struct GroupWork {
     __half *xh = nullptr, *xl = nullptr, *xm = nullptr;
     float* xs = nullptr;
     size_t x_cap = 0;   // elements per term
+    // STRATA_RDNA23: per-code compacted tile lists (allocated lazily when STRATA_RDNA23 is active)
+    int *code_tile_e = nullptr, *code_tile_j = nullptr, *code_ntiles = nullptr;
+    int code_stride = 0;
+    bool use_code_lists = false;
+    int h_code_ntiles[18] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 };
 bool grouped_alloc(GroupWork& w, int max_pairs, int n_exp);
 void grouped_free(GroupWork& w);
@@ -78,6 +83,14 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
                 cudaStream_t s);
 void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
                 cudaStream_t s);
+
+// STRATA_RDNA23: RDNA2 (gfx1031) 0-ULP LDS-tiled TN=32 grouped experts & compacted per-code TC routing
+void rdna2_grouped_route(GroupWork& w, const int* idx, int P, cudaStream_t s);
+void rdna2_grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
+                      cudaStream_t s);
+void rdna2_grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
+                      cudaStream_t s);
+void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s);
 
 // ---- grouped by expert on the tensor cores (prefill batches of >= 32 tokens or so; CUDA sm_70+, not HIP): weights decoded to exact fp16 integers, float activations split into fp16 terms
 // (mode 0: hi + lo = 22 bits, 1: three terms = the float, 4: hi only = fp16 activations), fp32 accumulation, eff scale per 64-group in fp32.  Same grouping, same output layout as grouped_gu / grouped_dn.

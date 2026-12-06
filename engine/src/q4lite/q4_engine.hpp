@@ -101,7 +101,10 @@ public:
     // (the last two tokens) are restored from the snapshot taken before the window and replayed for the kept tokens, pos() = start + n_keep.  A window not followed by
     // spec_commit must not be followed by anything else.
     bool forward_spec(const int* ids, int N, int* argmax_out, std::string& err);
+    bool forward_spec_logits(const int* ids, int N, std::vector<float>* logits, int* argmax_out, std::string& err);
     bool spec_commit(int n_keep, std::string& err);
+    bool eager_spec_ok(int N) const;
+    int host_experts() const { return m_ ? m_->experts_host : 0; }
     // ---- graph-based speculative window (the mixers' window-graph interface, q4_mixers.hpp).  spec_launch enqueues, WITHOUT a host sync: the ids / PLE rows H2D, the verify
     // graph of size N (embed -> 40 layers -> head -> device argmax -> device accept) and the commit graph (mixer state, PLE conv history of the first `keep` rows).  The
     // results stay on the device (spec_dev()): argmax of every row, `keep` = 1 + the accepted drafts, the streams of the window rows.  After the host has read `keep`

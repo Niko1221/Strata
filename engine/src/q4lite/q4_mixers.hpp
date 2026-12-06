@@ -29,6 +29,7 @@ public:
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
+    virtual bool rollback_on_stream(int pos0, int n_keep, cudaStream_t s, std::string& err) { (void)s; return rollback(pos0, n_keep, err); }
     virtual size_t state_bytes() const { return 0; }
     // ---- batch slots (--parallel N, EngineOptions::slots): independent sequences, each with its own GDN / conv / KV state.  set_slot(k) picks the slot every later call (gdn, attn, graph /
     // window calls, ensure_ctx) works on; reset_slot(k) empties one slot (reset() empties all).  gdn_batch / attn_batch run ONE decode token of each of B rows from different slots:

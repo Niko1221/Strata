@@ -1,5 +1,6 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
+#include "q4_rdna23.hpp"
 #include "q4_tier.hpp"
 
 #include <algorithm>
@@ -305,6 +306,20 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     return true;
 }
 
+bool GpuModel::sync_rdna23_slab_split(std::string& err) {
+    if (!gpu::rdna23_cpu_moe_on(device_)) return true;
+    const size_t n = rdna23_vram_slabs.size();
+    if (n == 0) return true;
+    if (!vram_slab_tab_) {
+        cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&vram_slab_tab_), n * sizeof(void*));
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (rdna23 vram slab table)"); return false; }
+    }
+    cudaError_t e = cudaMemcpy(vram_slab_tab_, rdna23_vram_slabs.data(), n * sizeof(void*), cudaMemcpyHostToDevice);
+    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy (rdna23 vram slab table)"); return false; }
+    d_vram_slab_ptrs = vram_slab_tab_;
+    return true;
+}
+
 void GpuModel::release() {
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
@@ -313,19 +328,24 @@ void GpuModel::release() {
     if (sec4_) cudaFree(sec4_);
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
+    if (vram_slab_tab_) cudaFree(const_cast<uint8_t**>(vram_slab_tab_));
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
     if (h_sec4_) cudaFreeHost(h_sec4_);
     h_sec4_ = nullptr;
     expert_vram_bytes = expert_host_bytes = 0;
     experts_vram = experts_host = 0;
     expert_in_vram.clear();
+    rdna23_host_slabs.clear();
+    rdna23_vram_slabs.clear();
     arena_ = sec4_ = nullptr;
     d_experts = nullptr;
     slab_tab_ = nullptr;
+    vram_slab_tab_ = nullptr;
     h_embed_buf_ = nullptr;
     h_embed = nullptr;
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
+    d_vram_slab_ptrs = nullptr;
     layers.clear();
     experts.clear();
 }

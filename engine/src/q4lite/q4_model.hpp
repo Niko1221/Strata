@@ -144,6 +144,11 @@ public:
     std::vector<ExpertDesc> experts; // host copy, [il * n_exp + eid]
     ExpertDesc* d_experts = nullptr;
     const uint8_t* const* d_slab_ptrs = nullptr;
+    // STRATA_RDNA23 hybrid CPU-GPU MoE split: device table with nullptr for host experts, host table with pinned pointers for host experts (nullptr for VRAM experts)
+    std::vector<const uint8_t*> rdna23_host_slabs;
+    std::vector<const uint8_t*> rdna23_vram_slabs;
+    const uint8_t* const* d_vram_slab_ptrs = nullptr;
+    bool sync_rdna23_slab_split(std::string& err);
     int min_code = 8;                // smallest code among the experts
     bool has_code[16] = {false};     // which expert codes occur (gu or dn)
 
@@ -160,6 +165,7 @@ private:
     int device_ = 0;
     std::vector<void*> packed_bufs_;
     const uint8_t** slab_tab_ = nullptr;
+    const uint8_t** vram_slab_tab_ = nullptr;
     friend struct LoaderImpl;
 };
 

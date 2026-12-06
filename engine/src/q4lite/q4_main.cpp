@@ -27,6 +27,8 @@
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "q4_mtp_reserve.hpp"
+#include "q4_rdna23.hpp"
+#include "q4_moe_cpu_rdna23.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -63,6 +65,7 @@ struct Opts {
     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
     int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
+    bool lookup_set = false, rdna23_selftest = false;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
@@ -180,9 +183,10 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp-tail") o.mtp_tail = std::atoi(next());
         else if (a == "--mtp-conf") o.mtp_conf = static_cast<float>(std::atof(next()));
         else if (a == "--lookup-cons") o.lookup_cons = std::atoi(next());
-        else if (a == "--lookup") o.lookup = std::atoi(next());
+        else if (a == "--lookup") { o.lookup = std::atoi(next()); o.lookup_set = true; }
         else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
+        else if (a == "--rdna23-selftest") o.rdna23_selftest = true;
         else if (a == "--mtp-screen") o.mtp_screen = true;
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
@@ -280,6 +284,12 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    if (o.rdna23_selftest || (std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {
+        std::string rep;
+        const bool ok = cpu::rdna23_cpu_moe_selftest(rep);
+        std::printf("%s\n", rep.c_str());
+        return ok ? 0 : 1;
+    }
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
@@ -287,7 +297,8 @@ int main(int argc, char** argv) {
     // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
     // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
     // the graphs on one stream (the two-stream fork/join breaks hipGraph, 46 vs 129 tok/s greedy MTP on the R9700; one stream + graphs = plain decode speed).  An explicit setting wins.
-    if (o.serve && !o.mtp.empty() && o.spec > 0) {
+    // STRATA_RDNA23 uses stream-ordered eager verify windows + concurrent 2-stream + hybrid CPU-GPU MoE, so do not force STRATA_Q4_GRAPH / STRATA_Q4_ONE_STREAM there.
+    if (o.serve && !o.mtp.empty() && o.spec > 0 && !gpu::rdna23_mtp_on(o.device)) {
 #ifdef _WIN32
         if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
         if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
@@ -626,7 +637,29 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
-        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(8, std::max(1, o.spec)); sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = o.mtp_conf; if (o.mtp_conf > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1); }
+        if (use_mtp) {
+            sc.mtp = &mtp;
+            int eff_k = o.spec;
+            if (gpu::rdna23_mtp_on(o.device)) {
+                if (const char* sk = std::getenv("STRATA_RDNA23_SPEC_K"); sk && sk[0]) eff_k = std::atoi(sk);
+                else if (eff_k == 2 && model.experts_host > 0) eff_k = 3;
+            }
+            sc.spec_k = std::min(8, std::max(1, eff_k));
+            sc.lookup.min_match = o.lookup;
+            sc.lookup.max_t = o.lookup_max_t;
+            if (gpu::rdna23_mtp_on(o.device) && !o.lookup_set) {
+                const char* lk = std::getenv("STRATA_RDNA23_LOOKUP");
+                if (!(lk && lk[0] == '0')) {
+                    sc.lookup.min_match = (lk && lk[0]) ? std::max(1, std::atoi(lk)) : 3;
+                    sc.lookup.max_t = std::min(16, std::max(sc.lookup.max_t, 9));
+                    sc.lookup.warm = false;
+                }
+            }
+            sc.lookup.digit0 = o.num_digit0;
+            sc.lookup.cons_single = o.lookup_cons;
+            sc.lookup.mtp_tau = o.mtp_conf;
+            if (o.mtp_conf > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1);
+        }
         sc.slots = eng.slots();
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
@@ -731,7 +764,7 @@ int main(int argc, char** argv) {
             plain_toks += o.gen - 1;
             sum_spec_ms += st.total_ms;
             spec_toks += st.emitted - 1;
-            for (int j = 0; j < 4; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
+            for (int j = 0; j < 8; ++j) { tot.accepted[j] += st.accepted[j]; tot.tried[j] += st.tried[j]; }
             tot.rounds += st.rounds;
             tot.emitted += st.emitted - 1;
             std::fflush(stdout);

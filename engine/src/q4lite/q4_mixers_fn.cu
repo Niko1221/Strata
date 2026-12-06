@@ -559,6 +559,28 @@ public:
         return true;
     }
 
+    // STRATA_RDNA23: stream-ordered rollback on caller's non-null stream without cudaDeviceSynchronize()
+    bool rollback_on_stream(int pos0, int n_keep, cudaStream_t s, std::string& err) override {
+        for (int il = 0; il < nl_ * T_; ++il) {   // slot 0 only (MTP)
+            G& g = gdn_[il];
+            if (g.pending) {
+                if (n_keep > g.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
+                if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, n_keep, s, err)) return false;
+                g.pending = false;
+                pos_[il] = pos0 + n_keep;
+            }
+            A& a = attn_[il];
+            if (a.pending) {
+                if (n_keep > a.vb.n) { err = "rollback: n_keep exceeds the window"; return false; }
+                if (!attn_rollback(as_, a.w, a.st, asc_, a.vb, n_keep, s, err, opt_)) return false;
+                a.pending = false;
+                pos_[il] = pos0 + n_keep;
+            }
+        }
+        verify_mode_ = false;
+        return true;
+    }
+
     size_t state_bytes() const override { return arena_bytes_; }
     bool ensure_ctx(int cells, std::string& err) override { KvElastic* k = slot_ < static_cast<int>(kes_.size()) ? kes_[slot_] : nullptr; return !k || k->ensure(cells, err); }   // the current slot's pools
 
