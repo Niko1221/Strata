@@ -75,6 +75,7 @@ class SampleRule(unittest.TestCase):
         tel = t.Telemetry.__new__(t.Telemetry)
         tel.gpus = [(0, FakeWin("AMD Radeon RX 9070 XT", a)), (1, FakeWin("AMD Radeon AI PRO R9700", b))]
         tel.gpu = tel.gpus[0][1]
+        tel.other_gpus = []
         tel.ps, tel.extra, tel._disk_prev = None, None, None
         tel.fallback = mock.Mock(cpu=lambda: None, ram=lambda: (None, None))
         s = tel.sample()
