@@ -1233,6 +1233,8 @@ struct DenseWs {
     GroupWork g;   // only the pre-split activation buffers are used
     float* part = nullptr;
     size_t part_cap = 0;
+    const float* last_x = nullptr;
+    int last_n = 0, last_k = 0, last_i8 = -1, last_mode = -1;
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWs>& dense_map() {
@@ -1309,7 +1311,7 @@ __global__ void __launch_bounds__(128) k_s8_rows_tok(const int8_t* __restrict__ 
 }
 }  // namespace
 
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x) {
     if (!W || (K & 255) || N < 1 || rows < 1) return false;
     {
         int dv = 0;
@@ -1339,7 +1341,10 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         ws = &dense_map()[s];
     }
     const int i8 = (g_pf_i8_dense > 0 && tc8_available(dev)) ? tc8_ns(g_pf_i8_dense) : 0;   // STRATA_Q4_PF_I8: int8 tensor cores (sm_80+)
-    if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) return false;
+    if (!(reuse_x && ws->last_x == x && ws->last_n == N && ws->last_k == K && ws->last_i8 == i8 && ws->last_mode == mode)) {
+        if (i8 ? !tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s) : !tc_split(ws->g, x, static_cast<size_t>(N), K, mode, s)) { ws->last_x = nullptr; return false; }
+        ws->last_x = x; ws->last_n = N; ws->last_k = K; ws->last_i8 = i8; ws->last_mode = mode;
+    }
     const int rb = (rows + kTcM - 1) / kTcM, nsb = K >> 8;
     int tn = 16;
     for (int cand : {64, 32}) {
@@ -1428,6 +1433,8 @@ struct DenseWsH {
     int8_t* dq = nullptr;   // k_i8_dir: planar int8 weights / group scales decoded per call for matrices without a packed copy
     float* de = nullptr;
     size_t dq_cap = 0, de_cap = 0;
+    const float* last_x = nullptr;
+    int last_n = 0, last_k = 0, last_i8 = -1;
 };
 std::mutex g_dw_mu;
 std::map<cudaStream_t, DenseWsH>& dense_map() {
@@ -1443,9 +1450,54 @@ __global__ void k_sum_z(const float* __restrict__ part, int nz, size_t zstride, 
     out[t * out_stride + r] = a;
 }
 #include "q4_moe_i8_dense.inc"   // dense8_ns: the int8 WMMA dense GEMM launchers
+
+// R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations (mirrors CUDA k_s8_rows_tok; avoids Ling's fp16 WMMA + split_x for hyper-connection inject)
+template <int R>
+__global__ void __launch_bounds__(128) k_s8_rows_tok_h(const int8_t* __restrict__ q, const float* __restrict__ ep, int K, int N, const float* __restrict__ x, float* __restrict__ out, int out_stride) {
+    const int t = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (t >= N) return;
+    const int nsb = K >> 8, g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) acc[r] = 0.0f;
+    const float* xr = x + static_cast<size_t>(t) * K;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float4 xa = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0), xb = *reinterpret_cast<const float4*>(xr + sb * 256 + idx0 + 4);
+        const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint2 w = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(r) * K + sb * 256 + idx0);
+            const float eff = ep[static_cast<size_t>(r) * (K >> 6) + sb * 4 + g];
+            const uint32_t ww[2] = {w.x, w.y};
+            float s = 0.0f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) s = fmaf(static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)), xs[j], s);
+            acc[r] = fmaf(eff, s, acc[r]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        float v = acc[r];
+#pragma unroll
+        for (int o = 16; o >= 1; o >>= 1) v += __shfl_xor_sync(kFull, v, o);
+        if (lane == 0) out[static_cast<size_t>(t) * out_stride + r] = v;
+    }
+}
 }  // namespace
 
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x) {
+    if (rows <= 8 && code == 8 && qp && ep && (K & 255) == 0 && N >= 1) {
+        const unsigned blocks = static_cast<unsigned>((N + 3) / 4);
+        switch (rows) {
+        case 1: k_s8_rows_tok_h<1><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 2: k_s8_rows_tok_h<2><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 3: k_s8_rows_tok_h<3><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        case 4: k_s8_rows_tok_h<4><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        default: k_s8_rows_tok_h<8><<<blocks, 128, 0, s>>>(qp, ep, K, N, x, out, out_stride); break;
+        }
+        return true;
+    }
     if (g_pf_i8_dense <= 0 || !W || (K & 255) || N < 1 || rows < 9) return false;   // rows <= 8 (the hyper-connection inject): Ling's path
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
     int dev = 0;
@@ -1457,7 +1509,10 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
         std::lock_guard<std::mutex> lk(g_dw_mu);
         ws = &dense_map()[s];
     }
-    if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) return false;
+    if (!(reuse_x && ws->last_x == x && ws->last_n == N && ws->last_k == K && ws->last_i8 == i8)) {
+        if (!tc8_split(ws->g, x, static_cast<size_t>(N), K, i8, s)) { ws->last_x = nullptr; return false; }
+        ws->last_x = x; ws->last_n = N; ws->last_k = K; ws->last_i8 = i8;
+    }
     static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
     if (use_dir && N >= 16) {
         const int nsb_d = K >> 8;
