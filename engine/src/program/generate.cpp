@@ -23626,10 +23626,11 @@ int main(int argc, char** argv) {
                            cudaStreamWaitEvent(sn.side, sn.pre[q], 0) == cudaSuccess &&
                            cudaMemcpyAsync(sn.buf[q], sn.state, sn.bytes, cudaMemcpyDeviceToDevice, sn.side) == cudaSuccess &&
                            cudaEventRecord(sn.ev[q], sn.side) == cudaSuccess &&
-                           (cudaStreamQuery(sn.side), true);
+                           ((!pl_overlap || pl_is_windows) ? (cudaStreamQuery(sn.side), true) : true);
                 };
                 PW A, B, D;              // A: the oldest window not verified; B: the next; D: a wrong speculative window
-                bool doomed = false;     // D still runs: when it finishes, stage 0 goes back to undo_w's real commit
+                bool doomed = false;     // D still runs: each front stage undoes once D stops there
+                uint32_t doomed_mask = 0u;
                 PW undo_w;
                 int undo_keep = 0;
                 int32_t undo_ple[2] = {-1, -1};
@@ -23699,6 +23700,7 @@ int main(int argc, char** argv) {
                             if (!v.pl_finish(nullptr, err)) return false;
                             if (strata::core::pl_mark_front_done(w.fl_mask, w.done_mask, w.fr, st, pl_nf))
                                 w.finished = true;
+                            if (pl_overlap && ajob && (&w == &B || &w == &D || !B.ready || !B.go || B.fl_next != st)) a_gap(st);
                             progressed = true;
                             tre("F0", w.seq, st + 1, w.spec);
                         } else if (!err.empty()) {
@@ -23758,7 +23760,7 @@ int main(int argc, char** argv) {
                 // waiting for the stages' events) would queue copies behind windows that need this loop, beside it.
                 adapt_fence = [&]() {
                     stage_record(fence_ev);
-                    while (!stage_passed(fence_ev)) std::this_thread::sleep_for(std::chrono::microseconds(50));
+                    while (!stage_passed(fence_ev)) std::this_thread::yield();
                 };
                 src.prepare_overrides();
                 // The swaps land in two steps.  Once their copies are done, the incoming experts are resident (the plans
@@ -23980,6 +23982,91 @@ int main(int argc, char** argv) {
                     std::string ign;
                     (void) async_l1.wait(ign);
                 };
+                auto undo_ready_stages = [&](bool& progressed) -> bool {
+                    if (!doomed) return true;
+                    const uint32_t ready =
+                        pl_overlap ? strata::core::pl_undoable_stage_mask(doomed_mask, D.fl_mask) : (D.fl_mask == 0u ? doomed_mask : 0u);
+                    for (int st = 0; st < pl_nf; ++st) {
+                        if ((ready & (1u << st)) == 0u) continue;
+                        PlSnap& sn = pl_snaps[(size_t) st];
+                        {
+                            const strata::core::OnDevice on(sn.dev);
+                            if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
+                                                cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess) {
+                                err = "restoring the GDN snapshot failed";
+                                return false;
+                            }
+                        }
+                        if (st == 0) {
+                            ss.ple_prev[0] = undo_ple[0];
+                            ss.ple_prev[1] = undo_ple[1];
+                        }
+                        if (undo_keep > 0 && !VF(st, undo_w).pl_commit_async(undo_keep, err)) return false;   // 0: the window was dropped (stop_skip)
+                        doomed_mask &= ~(1u << st);
+                        progressed = true;
+                    }
+                    if (doomed_mask == 0u && D.fl_mask == 0u) {
+                        doomed = false;
+                        ++pl_undo;
+                        progressed = true;
+                        tre("U", undo_w.seq, undo_keep);
+                    }
+                    return true;
+                };
+                auto launch_a_front = [&](bool& progressed) -> bool {
+                    while (strata::core::pl_front_can_launch_a_mask(A.ready, A.fl_next, A.fl_mask, pl_nf, pl_overlap,
+                                                                    doomed_mask, D.fl_mask)) {
+                        const int st = A.fl_next;
+                        if (st == 0 && A.p + A.T > o.max_context) { ending = true; progressed = true; break; }
+                        if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
+                        if (!snap_take(st, A.seq)) { err = "the GDN snapshot failed"; return false; }
+                        if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return false;
+                        strata::core::pl_mark_front_launched(A.fl_mask, A.fl_next, st);
+                        if (st == 0) A.launched = true;
+                        progressed = true;
+                        tre("L0", A.seq, A.T, st);
+                        if (!pl_overlap) break;
+                    }
+                    return true;
+                };
+                auto launch_a_last = [&](bool& progressed) -> bool {
+                    if (!l1_pending && strata::core::pl_last_stage_can_launch_a(ending, A.fl_next, A.finished, A.s1,
+                                                                               pl_nf, pl_overlap)) {
+                        if (A.finished && chain_kind == 1 && !B.ready) ++pl_late;
+                        if (ajob) a_gap(n_stages - 1);
+                        if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return false;
+                        A.s1 = true;
+                        progressed = true;
+                        tre("L1", A.seq, A.T);
+                    }
+                    return true;
+                };
+                auto launch_a_ready = [&](bool& progressed) -> bool {
+                    return launch_a_front(progressed) && (ending || launch_a_last(progressed));
+                };
+                auto pump_v1_a = [&](bool& progressed) -> bool {
+                    if (!(!l1_pending && A.s1 && !A.s1_done)) return true;
+                    strata::core::Verifier& v = V1(A);
+                    if (v.service(&drive_pool_split, SDf(A), err) < 0) return false;
+                    if (v.done(err)) {
+                        if (!v.pl_finish(outp.data(), err)) return false;
+                        if (fol != nullptr) {   // STRATA_FOLLOW / STRATA_FOLLOW_DIR: the forced continuation stands in for the head's picks
+                            bool valid = true;
+                            for (int i = 0; i < A.T; ++i) {
+                                const int64_t fi = produced_n + i;
+                                if (fi >= (int64_t) fol->size()) continue;
+                                if (valid) { ++fol_rows; fol_same += outp[(size_t) i] == (*fol)[(size_t) fi] ? 1 : 0; }
+                                outp[(size_t) i] = (*fol)[(size_t) fi];
+                                valid = valid && i + 1 < A.T && A.tok[i + 1] == outp[(size_t) i];
+                            }
+                        }
+                        A.s1_done = true;
+                        progressed = true;
+                        tre("F1", A.seq, A.T);
+                        return true;
+                    }
+                    return err.empty();
+                };
                 auto ms_now = [&]() { return std::chrono::duration<double, std::milli>(Clock::now() - pl_t0).count(); };
                 int prev_chain_ready = 0;
                 while (true) {
@@ -24002,60 +24089,27 @@ int main(int argc, char** argv) {
                         }
                     }
                     // ---- every window in flight served
-                    if (l1_pending && async_l1.done_nonblocking()) {
-                        if (!wait_l1_pending()) return die(err);
-                        idle_progressed = true;
-                    }
-                    if ((doomed && !pump0(D, idle_progressed)) || !pump0(A, idle_progressed)) return die(err);
-                    if (!l1_pending && A.s1 && !A.s1_done) {
-                        strata::core::Verifier& v = V1(A);
-                        if (v.service(&drive_pool_split, SDf(A), err) < 0) return die(err);
-                        if (v.done(err)) {
-                            if (!v.pl_finish(outp.data(), err)) return die(err);
-                            if (fol != nullptr) {   // STRATA_FOLLOW / STRATA_FOLLOW_DIR: the forced continuation stands in for the head's picks
-                                bool valid = true;
-                                for (int i = 0; i < A.T; ++i) {
-                                    const int64_t fi = produced_n + i;
-                                    if (fi >= (int64_t) fol->size()) continue;
-                                    if (valid) { ++fol_rows; fol_same += outp[(size_t) i] == (*fol)[(size_t) fi] ? 1 : 0; }
-                                    outp[(size_t) i] = (*fol)[(size_t) fi];
-                                    valid = valid && i + 1 < A.T && A.tok[i + 1] == outp[(size_t) i];
-                                }
-                            }
-                            A.s1_done = true;
+                    if (pl_overlap) {
+                        if (l1_pending && async_l1.done_nonblocking()) {
+                            if (!wait_l1_pending()) return die(err);
                             idle_progressed = true;
-                            tre("F1", A.seq, A.T);
-                        } else if (!err.empty()) return die(err);
-                    }
-                    if (!pump0(B, idle_progressed)) return die(err);
-                    if (drive.d.failed) return die(drive.d.fail ? drive.d.fail : "the expert pool failed");
-                    // ---- a wrong speculative window has stopped (it is launched on no further stage once doomed):
-                    // every front stage it ran on back to the verified window's real commit
-                    if (doomed && D.fl_mask == 0u) {
-                        for (int st = 0; st < pl_nf; ++st) {
-                            if ((undo_w.com & (1u << st)) == 0) continue;
-                            PlSnap& sn = pl_snaps[(size_t) st];
-                            {
-                                const strata::core::OnDevice on(sn.dev);
-                                if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
-                                                    cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess)
-                                    return die("restoring the GDN snapshot failed");
-                            }
-                            if (st == 0) {
-                                ss.ple_prev[0] = undo_ple[0];
-                                ss.ple_prev[1] = undo_ple[1];
-                            }
-                            if (undo_keep > 0 && !VF(st, undo_w).pl_commit_async(undo_keep, err)) return die(err);   // 0: the window was dropped (stop_skip)
                         }
-                        doomed = false;
-                        ++pl_undo;
-                        idle_progressed = true;
-                        tre("U", undo_w.seq, undo_keep);
+                        if ((doomed && !pump0(D, idle_progressed)) || !pump0(A, idle_progressed) ||
+                            !pump_v1_a(idle_progressed) || !pump0(B, idle_progressed))
+                            return die(err);
+                    } else {
+                        if ((doomed && !pump0(D, idle_progressed)) || !pump0(A, idle_progressed) ||
+                            !pump0(B, idle_progressed) || !pump_v1_a(idle_progressed))
+                            return die(err);
                     }
+                    if (drive.d.failed) return die(drive.d.fail ? drive.d.fail : "the expert pool failed");
+                    // ---- a wrong speculative window has stopped on stage `st` (it is launched on no further stage once doomed):
+                    // each stage it ran on goes back to the verified window's real commit as soon as D stops on it
+                    if (!undo_ready_stages(idle_progressed)) return die(err);
                     if (ending) {
                         if (l1_pending && !wait_l1_pending()) return die(err);
-                        if (!doomed && !l1_pending) break;
-                        if (!idle_progressed) strata_cpu_pause();
+                        if (!doomed && doomed_mask == 0u && D.fl_mask == 0u && !l1_pending) break;
+                        if (pl_overlap && !idle_progressed) strata_cpu_pause();
                         continue;
                     }
                     // ---- the drafter's chain, read as its outputs land (an event after each): a fresh A once its size
@@ -24181,20 +24235,10 @@ int main(int argc, char** argv) {
                         }
                         if (r == 1 && !more) { chain_kind = 0; prev_chain_ready = 0; }
                     }
-                    // ---- the front stages: A on its next one(s) (never while a wrong window still holds a front stage's
-                    // state)
-                    while (strata::core::pl_front_can_launch_a(A.ready, A.fl_next, A.fl_mask, pl_nf, pl_overlap, doomed)) {
-                        const int st = A.fl_next;
-                        if (st == 0 && A.p + A.T > o.max_context) { ending = true; idle_progressed = true; break; }
-                        if (ajob) a_gap(st);   // --adapt-async: stage st is idle until this launch
-                        if (!snap_take(st, A.seq)) return die("the GDN snapshot failed");
-                        if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
-                        strata::core::pl_mark_front_launched(A.fl_mask, A.fl_next, st);
-                        if (st == 0) A.launched = true;
-                        idle_progressed = true;
-                        tre("L0", A.seq, A.T, st);
-                        if (!pl_overlap) break;
-                    }
+                    // ---- the front stages (and, with overlap, the last stage): A
+                    if (!(pl_overlap ? launch_a_ready(idle_progressed) : launch_a_front(idle_progressed)))
+                        return die(err);
+                    if (ending) continue;
                     // ---- the front stages: B, speculatively, one completed front stage behind A.  On each stage A is committed there
                     // (its snapshot taken first) right before B launches, as stage 0 alone did with two stages
                     // STRATA_PIPELINE_SPEC_DEPTH=k (debug): B runs speculatively on the first k front stages only
@@ -24202,8 +24246,9 @@ int main(int argc, char** argv) {
                         const char* v = pipe_dbg_env("STRATA_PIPELINE_SPEC_DEPTH");
                         return v ? std::max(1, std::atoi(v)) : 1 << 20;
                     }();
-                    while (strata::core::pl_front_can_launch_b(B.ready, B.fl_next, B.fl_mask, A.done_mask, pl_nf,
-                                                               pl_spec_depth, pl_overlap, doomed, A.s1_done)) {
+                    while (strata::core::pl_front_can_launch_b_mask(B.ready, B.fl_next, B.fl_mask, A.done_mask, pl_nf,
+                                                                    pl_spec_depth, pl_overlap, doomed_mask, D.fl_mask,
+                                                                    A.s1_done)) {
                         const int st = B.fl_next;
                         if (st == 0 && !(B.go && B.p + B.T <= o.max_context)) {
                             B.ready = false;   // not worth it: A's verdict decides the next window
@@ -24211,7 +24256,7 @@ int main(int argc, char** argv) {
                             idle_progressed = true;
                             break;
                         }
-                        if (ajob) a_gap(st);   // --adapt-async: stage st is idle until this launch
+                        if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
                         PlSnap& sn = pl_snaps[(size_t) st];
                         cudaStream_t cs = pl_stream[(size_t) st];
                         {
@@ -24225,7 +24270,7 @@ int main(int argc, char** argv) {
                             undo_ple[0] = ss.ple_prev[0];
                             undo_ple[1] = ss.ple_prev[1];
                         }
-                        if (!VF(st, A).pl_commit_async(A.T, err) || !snap_take(st, B.seq) ||
+                        if (!VF(st, A).pl_commit_async(A.T, err, !pl_overlap) || !snap_take(st, B.seq) ||
                             !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
                             return die(err.empty() ? std::string("the GDN snapshot failed") : err);
                         A.com |= 1u << st;
@@ -24239,18 +24284,10 @@ int main(int argc, char** argv) {
                         tre("L0", B.seq, B.T, 10 + st);
                         if (!pl_overlap) break;
                     }
-                    // ---- the last stage: A, once all front stages have zeroed hand-off flags (overlapped) or finished
-                    if (!l1_pending && strata::core::pl_last_stage_can_launch_a(ending, A.fl_next, A.finished, A.s1, pl_nf, pl_overlap)) {
-                        if (A.finished && chain_kind == 1 && !B.ready) ++pl_late;
-                        if (ajob) a_gap(n_stages - 1);
-                        if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
-                        A.s1 = true;
-                        idle_progressed = true;
-                        tre("L1", A.seq, A.T);
-                    }
+                    if (!pl_overlap && !launch_a_last(idle_progressed)) return die(err);
                     // ---- A's verdict
                     if (!A.s1_done || !A.finished) {
-                        if (!idle_progressed) strata_cpu_pause();
+                        if (pl_overlap && !idle_progressed) strata_cpu_pause();
                         continue;
                     }
                     // the drafter must be idle before the next chain.  The chain needs nothing from the host, so this
@@ -24282,13 +24319,14 @@ int main(int argc, char** argv) {
                                 D = B;
                                 undo_w = A;
                                 undo_keep = 0;
+                                doomed_mask = undo_w.com & strata::core::pl_doomed_stage_mask(D.fl_next);
                             }
                             B = PW{};
                             ending = true;
                             continue;
                         }
                     }
-                    if (!async_l1_on && !V1(A).pl_commit_async(a + 1, err)) return die(err);
+                    if (!pl_overlap && !V1(A).pl_commit_async(a + 1, err)) return die(err);
                     for (int i = 0; i <= a; ++i) consumed.push_back(A.tok[i]);
                     draft_offered += A.T - 1;
                     draft_accepted += a;
@@ -24312,7 +24350,7 @@ int main(int argc, char** argv) {
                     else if (eos) finish = "stop";
                     else if (stop_req.load()) finish = "cancel";
                     const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
-                    if (!async_l1_on || last) std::fflush(stdout);
+                    if (!pl_overlap || last) std::fflush(stdout);
                     const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
                         const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
@@ -24401,123 +24439,151 @@ int main(int argc, char** argv) {
                             return true;
                         };
                         bool front_done = false;
-                        if (nB.made) {
-                            if (async_l1_on && !V1(A).pl_commit_async(a + 1, err, !need_l1)) return die(err);
-                            if (async_l1_on) std::fflush(stdout);
-                            if (need_l1 && !launch_l1_sync()) return die(err);
-                            if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
-                            chain_kind = 0;
-                            prev_chain_ready = 0;
-                            b_done = true;
-                            ++pl_runs;
-                            tre("CD", B.seq, 3, (int) (1000.0f * nB.p_on));
-                        } else if (async_l1_on) {
-                            if (need_l1) {
-                                if (ajob) a_gap(n_stages - 1);
-                                async_l1.start(&V1(A), a + 1, &V1(B), B.T, B.tok, B.p);
-                                l1_pending = true;
-                                l1_launch_seq = B.seq;
-                                l1_launch_T = B.T;
+                        if (!pl_overlap) {
+                            if (nB.made) {
+                                if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
+                                chain_kind = 0;
+                                prev_chain_ready = 0;
+                                b_done = true;
+                                ++pl_runs;
+                                tre("CD", B.seq, 3, (int) (1000.0f * nB.p_on));
+                            } else {
+                                if (!launch_chain1()) return die(err);
                             }
-                            const bool ch_ok = launch_chain1();
-                            std::fflush(stdout);
+                            early_used = false;
+                            // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
+                            // after it)
                             for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) {
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                            A = B;
+                            B = nB;
+                        } else {
+                            if (nB.made) {
+                                if (!V1(A).pl_commit_async(a + 1, err, false)) return die(err);
+                                if (need_l1 && !launch_l1_sync()) return die(err);
+                                if (!mtp.prefill(V1(A).final_R(0), outp.data(), A.T, A.p, err, false)) return die(err);
+                                if (need_l1) std::fflush(stdout);
+                                chain_kind = 0;
+                                prev_chain_ready = 0;
+                                b_done = true;
+                                ++pl_runs;
+                                tre("CD", B.seq, 3, (int) (1000.0f * nB.p_on));
+                            } else if (async_l1_on) {
+                                if (need_l1) {
+                                    if (ajob) a_gap(n_stages - 1);
+                                    async_l1.start(&V1(A), a + 1, &V1(B), B.T, B.tok, B.p);
+                                    l1_pending = true;
+                                    l1_launch_seq = B.seq;
+                                    l1_launch_T = B.T;
+                                }
+                                const bool ch_ok = launch_chain1();
+                                if (need_l1) std::fflush(stdout);
+                                for (int st = 0; st < pl_nf; ++st)
+                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err, false)) {
+                                        if (l1_pending) settle_l1();
+                                        return die(err);
+                                    }
+                                if (!need_l1 && !V1(A).pl_commit_async(a + 1, err, false)) return die(err);
+                                front_done = true;
+                                if (!ch_ok) {
                                     if (l1_pending) settle_l1();
                                     return die(err);
                                 }
-                            if (!need_l1 && !V1(A).pl_commit_async(a + 1, err)) return die(err);
-                            front_done = true;
-                            if (!ch_ok) {
-                                if (l1_pending) settle_l1();
-                                return die(err);
+                            } else if (!B.finished && need_l1) {
+                                if (!launch_chain1()) return die(err);
+                                if (!V1(A).pl_commit_async(a + 1, err, false)) return die(err);
+                                if (!launch_l1_sync()) return die(err);
+                                std::fflush(stdout);
+                            } else if (need_l1) {
+                                if (!V1(A).pl_commit_async(a + 1, err, false)) return die(err);
+                                if (!launch_l1_sync()) return die(err);
+                                if (!launch_chain1()) return die(err);
+                                std::fflush(stdout);
+                            } else {
+                                if (!launch_chain1()) return die(err);
+                                if (!V1(A).pl_commit_async(a + 1, err, false)) return die(err);
                             }
-                        } else if (!B.finished && pl_overlap && need_l1) {
-                            if (!launch_chain1()) return die(err);
-                            if (!launch_l1_sync()) return die(err);
-                        } else {
-                            if (need_l1 && !launch_l1_sync()) return die(err);
-                            if (!launch_chain1()) return die(err);
+                            early_used = false;
+                            // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
+                            // after it)
+                            if (!front_done) {
+                                for (int st = 0; st < pl_nf; ++st)
+                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err, false))
+                                        return die(err);
+                            }
+                            A = B;
+                            B = nB;
+                            if (!need_l1) {
+                                bool prom_prog = false;
+                                if (!launch_a_ready(prom_prog)) return die(err);
+                                std::fflush(stdout);
+                            }
                         }
-                        early_used = false;
-                        // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
-                        // after it)
-                        if (!front_done) {
-                            for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
-                        }
-                        A = B;
-                        B = nB;
-                    } else {
-                        if (!last && async_l1_on) {
+                    } else if (!last) {
+                        if (!pl_overlap) {
                             // the front stages B never ran on take A's real commit now; those it did run on are undone
                             // (snapshot restored, the commit replayed) once it has stopped
                             for (int st = 0; st < pl_nf; ++st)
                                 if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
-                            if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
-                                doomed = true;
-                                D = B;
-                                undo_w = A;
-                                undo_keep = a + 1;
-                            }
-                            // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
-                            // would finish it, and the other would wait for it forever)
-                            B = PW{};
-                            mtp.set_source_R(V1(A).final_R(0));
-                            if (mtp_non_p2p && V1(A).final_R_host() != nullptr) mtp.set_source_R_host(V1(A).final_R_host());
-                            // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
-                            chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
-                            ++pl_chains;
-                            pl_steps += chain_n;
-                            const bool ch_ok = mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err);
-                            std::fflush(stdout);
-                            if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
-                            if (!ch_ok) return die(err);
+                        }
+                        if (B.launched) {   // a wrong guess: undo each front stage once it has stopped
+                            doomed = true;
+                            D = B;
+                            undo_w = A;
+                            undo_keep = a + 1;
+                            doomed_mask = undo_w.com & strata::core::pl_doomed_stage_mask(D.fl_next);
+                        }
+                        // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
+                        // would finish it, and the other would wait for it forever)
+                        B = PW{};
+                        mtp.set_source_R(V1(A).final_R(0));
+                        if (mtp_non_p2p && V1(A).final_R_host() != nullptr) mtp.set_source_R_host(V1(A).final_R_host());
+                        // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
+                        chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
+                        ++pl_chains;
+                        pl_steps += chain_n;
+                        const bool ch_ok = mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err);
+                        if (ch_ok) {
                             chain_kind = 2;
                             prev_chain_ready = 0;
                             tre("CL", A.seq, 2);
                             early_used = false;
                             b_done = false;
-                            PW nA;
-                            nA.seq = A.seq + 1;
-                            nA.p = A.p + a + 1;
-                            nA.tok[0] = outp[(size_t) a];
-                            A = nA;
-                        } else {
-                            if (async_l1_on && !V1(A).pl_commit_async(a + 1, err)) return die(err);
+                        }
+                        if (pl_overlap) {
+                            if (!V1(A).pl_commit_async(a + 1, err)) return die(err);
                             // the front stages B never ran on take A's real commit now; those it did run on are undone
-                            // (snapshot restored, the commit replayed) once it has stopped
+                            // per stage once D stops there
                             for (int st = 0; st < pl_nf; ++st)
                                 if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
-                            if (B.launched) {   // a wrong guess (or the end): undo once it has stopped
-                                doomed = true;
-                                D = B;
-                                undo_w = A;
-                                undo_keep = a + 1;
-                            }
-                            // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
-                            // would finish it, and the other would wait for it forever)
-                            B = PW{};
-                            if (!last) {
-                                mtp.set_source_R(V1(A).final_R(0));
-                                if (mtp_non_p2p && V1(A).final_R_host() != nullptr) mtp.set_source_R_host(V1(A).final_R_host());
-                                // (lazy: A's drafts; B's row 0 and drafts follow a step at a time while they can be used)
-                                chain_n = lazy ? std::max(1, S_mtp - 1) : strata::kernels::kVerifyNarrowT - 1;
-                                ++pl_chains;
-                                pl_steps += chain_n;
-                                if (!mtp.chain_launch(A.T, outp.data(), A.p, a, nullptr, 0, chain_n, chain_n, err))
-                                    return die(err);
-                                chain_kind = 2;
-                                prev_chain_ready = 0;
-                                tre("CL", A.seq, 2);
-                                early_used = false;
-                                b_done = false;
-                                PW nA;
-                                nA.seq = A.seq + 1;
-                                nA.p = A.p + a + 1;
-                                nA.tok[0] = outp[(size_t) a];
-                                A = nA;
-                            }
+                            bool undo_prog = false;
+                            if (!undo_ready_stages(undo_prog)) return die(err);
+                            std::fflush(stdout);
+                        }
+                        if (!ch_ok) return die(err);
+                        PW nA;
+                        nA.seq = A.seq + 1;
+                        nA.p = A.p + a + 1;
+                        nA.tok[0] = outp[(size_t) a];
+                        A = nA;
+                    } else {
+                        if (pl_overlap && !V1(A).pl_commit_async(a + 1, err)) return die(err);
+                        // the front stages B never ran on take A's real commit now; those it did run on are undone
+                        // per stage once D stops there
+                        for (int st = 0; st < pl_nf; ++st)
+                            if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
+                        if (B.launched) {   // the end: undo each front stage D ran once it has stopped
+                            doomed = true;
+                            D = B;
+                            undo_w = A;
+                            undo_keep = a + 1;
+                            doomed_mask = undo_w.com & strata::core::pl_doomed_stage_mask(D.fl_next);
+                        }
+                        // B is D now (or dropped): never pump it twice
+                        B = PW{};
+                        if (pl_overlap) {
+                            bool undo_prog = false;
+                            if (!undo_ready_stages(undo_prog)) return die(err);
                         }
                     }
                     // --adapt-async: the verdict's tick, once the drafter's chain is launched (off its critical path)

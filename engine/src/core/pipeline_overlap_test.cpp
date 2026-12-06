@@ -296,6 +296,77 @@ void test_backend_adaptive_defaults() {
           "HIP Stage 1+ elevates when high_prio_on=true");
 }
 
+void test_per_stage_rollback_and_masks() {
+    constexpr int kFront = 3;
+
+    check(pl_doomed_stage_mask(0) == 0u, "d_fl_next=0 mask is 0");
+    check(pl_doomed_stage_mask(1) == 0x1u, "d_fl_next=1 mask is 0b001");
+    check(pl_doomed_stage_mask(2) == 0x3u, "d_fl_next=2 mask is 0b011");
+    check(pl_doomed_stage_mask(3) == 0x7u, "d_fl_next=3 mask is 0b111");
+    check(pl_doomed_stage_mask(32) == ~0u, "d_fl_next=32 mask is ~0u");
+    check(pl_undoable_stage_mask(0x7u, 0x4u) == 0x3u, "stages 0,1 undoable while D runs st=2");
+
+    // 4-stage overlapped rollback with D in flight on stage 2 (d_fl_mask = 0b100, doomed_mask = 0b111).
+    {
+        uint32_t doomed_mask = pl_doomed_stage_mask(3);
+        uint32_t d_fl_mask = 0x4u;
+        const uint32_t undoable = pl_undoable_stage_mask(doomed_mask, d_fl_mask);
+        check(undoable == 0x3u, "stages 0 and 1 undo immediately while D runs st=2");
+        doomed_mask &= ~undoable;
+        check(doomed_mask == 0x4u, "only stage 2 stays pending undo");
+
+        SimWindow a{};
+        a.ready = true;
+        check(pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, true, doomed_mask, d_fl_mask),
+              "A can launch st=0 while D runs st=2 (parity boundary 0->1 clear)");
+        pl_mark_front_launched(a.fl_mask, a.fl_next, 0);
+        check(a.fl_next == 1 && a.fl_mask == 0x1u, "A launched st=0");
+
+        // B2 must remain blocked while any doomed/in-flight rollback stage remains.
+        check(!pl_front_can_launch_b_mask(true, 0, 0u, 0x1u, kFront, 100, true, doomed_mask, d_fl_mask, false),
+              "B remains blocked while doomed_mask != 0 and d_fl_mask != 0");
+        check(!pl_front_can_launch_b_mask(true, 0, 0u, 0x1u, kFront, 100, true, 0u, d_fl_mask, false),
+              "B remains blocked while d_fl_mask != 0");
+        check(!pl_front_can_launch_b_mask(true, 0, 0u, 0x1u, kFront, 100, true, doomed_mask, 0u, false),
+              "B remains blocked while doomed_mask != 0");
+
+        // Parity boundary 1->2 protection: A cannot launch st=1 while D is still on st=2.
+        check(!pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, true, doomed_mask, d_fl_mask),
+              "A waits before st=1 while D runs st=2 under overlap");
+
+        // D finishes stage 2, then stage 2 undoes.
+        d_fl_mask &= ~(1u << 2);
+        const uint32_t undoable2 = pl_undoable_stage_mask(doomed_mask, d_fl_mask);
+        check(undoable2 == 0x4u, "stage 2 becomes undoable once D finishes st=2");
+        doomed_mask &= ~undoable2;
+        check(doomed_mask == 0u && d_fl_mask == 0u, "doomed cleared after st=2 undo");
+
+        std::vector<int> rem;
+        while (pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, true, doomed_mask, d_fl_mask)) {
+            const int st = a.fl_next;
+            rem.push_back(st);
+            pl_mark_front_launched(a.fl_mask, a.fl_next, st);
+        }
+        check(rem == std::vector<int>({1, 2}), "A completes remaining front stages 1->2");
+        check(pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true),
+              "V1(A) launches once st=2 launches");
+    }
+
+    // 4-stage rollback with D in flight on stage 1 (d_fl_mask = 0b010, after st=0 undo doomed_mask = 0b010).
+    {
+        const uint32_t d_fl_mask = 0x2u;
+        const uint32_t doomed_mask = 0x2u;
+        SimWindow a{};
+        a.ready = true;
+        check(!pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, true, doomed_mask, d_fl_mask),
+              "overlap blocks A st=0 while D runs st=1 (parity boundary 0->1 protected)");
+        check(!pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, false, doomed_mask, d_fl_mask),
+              "non-overlap blocks A st=0 until doomed D finishes all stages");
+        check(pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, false, 0u, 0u),
+              "non-overlap allows A st=0 once doomed D and undo clear");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -304,6 +375,7 @@ int main() {
     test_partial_spec_depth_and_ooo_done();
     test_multistage_rollback_and_non_overlap();
     test_backend_adaptive_defaults();
+    test_per_stage_rollback_and_masks();
     std::printf("pipeline_overlap_test: %d checks passed\n", g_checks);
     return 0;
 }

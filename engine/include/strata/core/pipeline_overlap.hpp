@@ -12,22 +12,52 @@ namespace strata::core {
 
 inline constexpr int kMaxOverlapStages = 32;
 
+inline uint32_t pl_doomed_stage_mask(int d_fl_next) noexcept {
+    if (d_fl_next <= 0) return 0u;
+    if (d_fl_next >= 32) return ~0u;
+    return (1u << d_fl_next) - 1u;
+}
+
+inline uint32_t pl_undoable_stage_mask(uint32_t doomed_mask, uint32_t d_fl_mask) noexcept {
+    return doomed_mask & ~d_fl_mask;
+}
+
 inline bool pl_overlap_allowed(bool overlap_asked, bool pipe, int pipeline_windows, int n_stages, bool cyc_split,
                                bool distinct_stage_devs) noexcept {
     return overlap_asked && pipe && pipeline_windows >= 2 && n_stages >= 2 && n_stages <= kMaxOverlapStages &&
            !cyc_split && distinct_stage_devs;
 }
 
+inline bool pl_front_can_launch_a_mask(bool a_ready, int a_fl_next, uint32_t a_fl_mask, int pl_nf, bool pl_overlap,
+                                       uint32_t doomed_mask, uint32_t d_fl_mask) noexcept {
+    if (!a_ready || a_fl_next < 0 || a_fl_next >= pl_nf) return false;
+    if (!pl_overlap) return doomed_mask == 0u && d_fl_mask == 0u && a_fl_mask == 0u;
+    const uint32_t bit = 1u << a_fl_next;
+    if ((doomed_mask & bit) != 0u || (d_fl_mask & bit) != 0u) return false;
+    // Under overlapped hand-off, fresh A (next seq) shares parity with doomed D: stage st writes boundary st->st+1
+    // (hflag_out / hand-off buffer), so wait until D is no longer in flight on stage st+1.
+    if (a_fl_next + 1 < pl_nf && (d_fl_mask & (1u << (a_fl_next + 1))) != 0u) return false;
+    return true;
+}
+
 inline bool pl_front_can_launch_a(bool a_ready, int a_fl_next, uint32_t a_fl_mask, int pl_nf, bool pl_overlap,
                                   bool doomed) noexcept {
-    return a_ready && a_fl_next >= 0 && a_fl_next < pl_nf && !doomed && (pl_overlap || a_fl_mask == 0u);
+    return pl_front_can_launch_a_mask(a_ready, a_fl_next, a_fl_mask, pl_nf, pl_overlap, doomed ? ~0u : 0u, 0u);
+}
+
+inline bool pl_front_can_launch_b_mask(bool b_ready, int b_fl_next, uint32_t b_fl_mask, uint32_t a_done_mask, int pl_nf,
+                                       int spec_depth, bool pl_overlap, uint32_t doomed_mask, uint32_t d_fl_mask,
+                                       bool a_s1_done = false) noexcept {
+    (void) pl_overlap;
+    return b_ready && b_fl_next >= 0 && b_fl_next < pl_nf && b_fl_next < spec_depth &&
+           doomed_mask == 0u && d_fl_mask == 0u && !a_s1_done && b_fl_mask == 0u &&
+           ((a_done_mask & (1u << b_fl_next)) != 0u);
 }
 
 inline bool pl_front_can_launch_b(bool b_ready, int b_fl_next, uint32_t b_fl_mask, uint32_t a_done_mask, int pl_nf,
                                   int spec_depth, bool pl_overlap, bool doomed, bool a_s1_done = false) noexcept {
-    (void) pl_overlap;
-    return b_ready && b_fl_next >= 0 && b_fl_next < pl_nf && b_fl_next < spec_depth && !doomed && !a_s1_done &&
-           b_fl_mask == 0u && ((a_done_mask & (1u << b_fl_next)) != 0u);
+    return pl_front_can_launch_b_mask(b_ready, b_fl_next, b_fl_mask, a_done_mask, pl_nf, spec_depth, pl_overlap,
+                                      doomed ? ~0u : 0u, 0u, a_s1_done);
 }
 
 inline bool pl_async_l1_enabled(bool pl_overlap, int env_mode, bool is_windows) noexcept {
