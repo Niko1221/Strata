@@ -251,12 +251,14 @@ struct QsaState {
 
     float* idx_tail = nullptr;       ///< (idx_block - 1, idx_dim): the raw tail of the block being filled
     float* idx_dead = nullptr;       ///< (idx_dim,): the spare slot's key, CONSTANT for the sequence
-    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim)
+    float* idx_pooled = nullptr;     ///< (max_cells/idx_block + 2, idx_dim); fp16 bits when idx_fp16
+    bool idx_fp16 = false;           ///< STRATA_IDX_FP16 (qsa.hpp's qsa_idx_fp16 when the state was initialized)
     float* idx_pooled_allocation = nullptr;
     size_t idx_pooled_allocation_bytes = 0;
     int32_t* idx_block_pos = nullptr;
 
-    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64
+    float* cos_tab = nullptr;        ///< (max_cells, n_rot/2), built on the HOST in float64; null when skipped
+                                     ///< (qsa_set_rope_table_lazy)
     bool owns_rope = false;          ///< built the table above (not borrowed with share_rope): it releases it
     float* sin_tab = nullptr;
 
@@ -285,6 +287,14 @@ struct QsaState {
 /// QSA layer. `with_rope = false` sizes a state that borrows it; `share_rope` points `st` at another state's table
 /// instead of building a copy (the session builds it once, in the first QSA layer).
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope = true, int64_t ring_cells = 0);
+/// STRATA_ROPE_TABLE_LAZY=1 (opt-in, set before sizing the session): the table above is left out - not sized, not
+/// built, null in every state - when nothing will read it: the native rope and indexer kernels on, which compute their
+/// angles, and no STRATA_ROPE_TABLE=1 (qsa_rope_table_skipped).  rope_neox_apply and indexer_key_append, its readers,
+/// refuse a null table.
+void qsa_set_rope_table_lazy(bool enabled);
+/// Whether a state that would build the table leaves it out now (decided from the switches above at each call; they
+/// are set once at startup, before the session is sized).
+bool qsa_rope_table_skipped();
 /// KV streaming: keep `cells` cells of each QSA layer in VRAM and the rest in pinned host memory (0: all in VRAM,
 /// the default). Set before sizing and initializing the session; a context that fits in `cells` is not streamed.
 /// Also puts the MTP drafter's K/V in a ring of its window (`ring_cells` of qsa_state_bytes/init; -1 forces a fully

@@ -21021,6 +21021,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_IDX_FP16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5251,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_IDX_FP16=1: the QSA indexer's pooled keys are stored as FP16, half the VRAM of FP32 (engine/src/program/generate.cpp, engine/include/strata/kernels/qsa.hpp). HIP builds only; elsewhere it warns and the keys stay FP32.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_IDX_FP16_CHECK",
    "backends": [
     "cuda-hip",
@@ -61382,6 +61415,39 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROPE_TABLE_LAZY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5440,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "program",
+   "note": "STRATA_ROPE_TABLE_LAZY=1: the session's RoPE cos/sin table is not allocated when --native-rope and --native-qsa-indexer are on, STRATA_ROPE_TABLE is not 1 and no MTP layer is loaded (engine/include/strata/core/layer.hpp qsa_set_rope_table_lazy). Not on Mac.",
    "retire_after": "",
    "retired_in": ""
   },

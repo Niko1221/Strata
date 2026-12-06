@@ -5716,9 +5716,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     }
                     // STRATA_IDX_FP16_CHECK: would FP16 pooled indexer keys select the same cells? (the KV-streaming
                     // design's last question). Every query is selected again from the pooled keys and `dead` rounded
-                    // to fp16 (exactly what an fp16 store reads back); the agreement with the fp32 selection is
-                    // printed cumulatively after each chunk's last QSA layer. Debug: syncs per layer.
-                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk) {
+                    // to fp16 (STRATA_IDX_FP16's store keeps `dead` f32, so this approximates it); the agreement
+                    // with the fp32 selection is printed cumulatively after each chunk's last QSA layer. Debug: syncs
+                    // per layer.
+                    if (static const bool f16chk = std::getenv("STRATA_IDX_FP16_CHECK") != nullptr; f16chk && st.idx_fp16) {
+                        // its f32 copy and rounding read keys that are fp16 bits already; the stages run this on their
+                        // own threads, and a function-local static is initialized once among them
+                        static const bool logged =
+                            std::fprintf(stderr, "strata prefill: STRATA_IDX_FP16_CHECK is ignored: the indexer keys are "
+                                                 "stored as FP16 (STRATA_IDX_FP16=1)\n") >= 0;
+                        (void) logged;
+                    } else if (f16chk) {
                         static float *pooled16 = nullptr, *dead16 = nullptr;
                         static int32_t* ids16 = nullptr;
                         static double shared = 0, cells = 0;

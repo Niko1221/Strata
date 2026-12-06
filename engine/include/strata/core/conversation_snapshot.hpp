@@ -115,6 +115,10 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& checkpoint, S
 // `queued`: the copies are only queued (the private copy stream), and the caller synchronizes the device after too.
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
                                   const ModelGeometry& g, std::string& error, bool queued = false);
+/// The pooled row the restore and the copy above write for the spare key `dead` (g.idx_key_dim f32 values, host
+/// memory) in `state`'s key layout: its f32 bytes, or under STRATA_IDX_FP16 (state.idx_fp16) the fp16 bits the
+/// indexer writes there - half as many bytes, at row * size() in the pooled keys.
+std::vector<uint8_t> conversation_spare_row(const QsaState& state, const ModelGeometry& g, const void* dead);
 
 struct ConversationView {
     const std::vector<int32_t>& ids;

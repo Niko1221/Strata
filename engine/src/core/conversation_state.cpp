@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "conversation_checked.hpp"
 #include "conversation_copy.hpp"
 #include "conversation_trace.hpp"
@@ -466,13 +467,35 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
             !copy(st.idx_block_pos, c.block_pos.data() + j * z.block_pos, z.block_pos, error)) return false;
         if (!c.ids.empty()) {
             const size_t row = c.ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            if (!st.idx_fp16) {
+                if (!copy(st.idx_pooled + row * g.idx_key_dim, c.dead.data() + j * z.dead, z.dead, error)) return false;
+            } else {
+                const std::vector<uint8_t> spare = conversation_spare_row(st, g, c.dead.data() + j * z.dead);
+                if (!copy(reinterpret_cast<uint8_t*>(st.idx_pooled) + row * spare.size(), spare.data(), spare.size(), error))
+                    return false;
+            }
         }
     }
     const size_t tokens = c.ids.size();
     ss.ple_prev[0] = tokens >= 2 ? c.ids[tokens - 2] : -1;
     ss.ple_prev[1] = tokens >= 1 ? c.ids[tokens - 1] : -1;
     return sync(error);
+}
+
+std::vector<uint8_t> conversation_spare_row(const QsaState& state, const ModelGeometry& g, const void* dead) {
+    const size_t n = (size_t) g.idx_key_dim;
+    std::vector<uint8_t> row(n * strata::kernels::qsa_idx_key_bytes(state.idx_fp16));
+    if (!state.idx_fp16) {
+        std::memcpy(row.data(), dead, row.size());
+        return row;
+    }
+    for (size_t d = 0; d < n; ++d) {
+        float v;
+        std::memcpy(&v, static_cast<const uint8_t*>(dead) + d * sizeof(float), sizeof(float));
+        const uint16_t h = strata::kernels::f16_from_f32(v);
+        std::memcpy(row.data() + d * sizeof(uint16_t), &h, sizeof(uint16_t));
+    }
+    return row;
 }
 
 bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, const std::vector<int32_t>& ids,
@@ -497,7 +520,16 @@ bool conversation_checkpoint_copy(const SessionState& from, SessionState& to, co
             !acopy(b.idx_block_pos, a.idx_block_pos, zf.block_pos)) return false;
         if (!ids.empty()) {   // restore writes the saved `dead` row into the pooled row the next token fills
             const size_t row = ids.size() / strata::kernels::qsa_real_shapes().idx_block;
-            if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            if (a.idx_fp16 != b.idx_fp16) return fail(error, "direct copy between different indexer key layouts");
+            if (!b.idx_fp16) {
+                if (!acopy(b.idx_pooled + row * g.idx_key_dim, a.idx_dead, zf.dead)) return false;
+            } else {   // the f32 key read back and rounded as the indexer rounds it (a plain copy would overrun the row)
+                std::vector<uint8_t> dead(zf.dead);
+                if (!copy(dead.data(), a.idx_dead, zf.dead, error)) return false;
+                const std::vector<uint8_t> spare = conversation_spare_row(b, g, dead.data());
+                if (!copy(reinterpret_cast<uint8_t*>(b.idx_pooled) + row * spare.size(), spare.data(), spare.size(), error))
+                    return false;
+            }
         }
     }
     const size_t tokens = ids.size();

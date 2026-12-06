@@ -5247,6 +5247,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // STRATA_IDX_FP16=1 (opt-in): the QSA indexer's pooled keys as fp16, half their VRAM (qsa.hpp; HIP builds only)
+    if (const char* e = std::getenv("STRATA_IDX_FP16");
+        e != nullptr && e[0] == '1' && !strata::kernels::qsa_set_idx_fp16(true))
+        std::fprintf(stderr, "strata generate: STRATA_IDX_FP16=1 is ignored: only HIP builds have the FP16-key scorers; "
+                             "the indexer keys stay FP32\n");
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -5423,6 +5428,20 @@ int main(int argc, char** argv) {
 #endif
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    // Set before the first session sizing (the layer split's estimates below): qsa_state_bytes reads them to leave the
+    // RoPE table out (STRATA_ROPE_TABLE_LAZY)
+    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
+    strata::kernels::native_rope_set_enabled(o.native_rope);
+    // --draft dflash2 without --draft-fallback mtp drafts alone: the MTP layer is not loaded (o.mtp is cleared below)
+    const bool df2_alone = o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp";
+    // STRATA_ROPE_TABLE_LAZY=1 (opt-in): the session's RoPE table is left out when nothing reads it (layer.hpp); a loaded
+    // MTP keeps it, as its drafter's non-native rope path would read it
+    if (const char* e = std::getenv("STRATA_ROPE_TABLE_LAZY"); e != nullptr && e[0] == '1') {
+        const bool mtp_loads = !o.mtp.empty() && !df2_alone;
+        strata::core::qsa_set_rope_table_lazy(!mtp_loads);
+        if (mtp_loads)
+            std::fprintf(stderr, "strata generate: STRATA_ROPE_TABLE_LAZY=1 is ignored with --mtp: the RoPE table is built\n");
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "strata generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -6390,8 +6409,6 @@ int main(int argc, char** argv) {
     strata::kernels::native_gdn_set_enabled(o.native_gdn);
     strata::kernels::native_router_set_enabled(o.native_router);
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
-    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
-    strata::kernels::native_rope_set_enabled(o.native_rope);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -6788,7 +6805,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "strata generate: --draft auto keeps both drafters (a request picks one); --draft-fallback none is for --draft dflash2\n");
         return 2;
     }
-    if (o.draft == "dflash2" && !o.draft_auto && o.draft_fallback != "mtp") {   // (unset or none)
+    if (df2_alone) {   // (unset or none)
         if ((o.mtp.empty() && o.mtp_draft_vocab.empty()) || o.spec < 2 || o.draft_model.empty()) {   // --mtp-draft-vocab FILE alone is enough: no MTP folder is needed
             std::fprintf(stderr, "strata generate: --draft dflash2 drafts without the MTP layer (--draft-fallback mtp loads it too) and needs --draft-model PACK, --spec 2 or more and --mtp-draft-vocab FILE (or --mtp DIR, for DIR/draft_vocab.bin)\n");
             return 2;
@@ -8116,6 +8133,21 @@ int main(int argc, char** argv) {
                                  "%.2f GiB of pinned RAM\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0) {
+            const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+            if (q0.idx_fp16) {
+                uint64_t rows = 0;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) rows += (uint64_t) ss.qsa_states[ss.qsa_ord0 + j].idx_pooled_rows;
+                const double mib = (double) (rows * (uint64_t) g.idx_key_dim * 2) / 1048576.0;
+                std::fprintf(stderr, "strata generate: STRATA_IDX_FP16=1: the QSA indexer keys are stored as FP16: %.1f MiB "
+                                     "for %lld layers instead of %.1f MiB (%.1f MiB saved)\n",
+                             mib, (long long) ss.qsa_alloc, 2.0 * mib, mib);
+            }
+            if (q0.cos_tab == nullptr)
+                std::fprintf(stderr, "strata generate: STRATA_ROPE_TABLE_LAZY=1: the RoPE cos/sin table is not allocated "
+                                     "(%.1f MiB saved): the native rope and QSA indexer kernels compute their angles\n",
+                             (double) ((uint64_t) q0.max_cells * (uint64_t) (g.n_rot / 2) * 4 * 2) / 1048576.0);
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -14528,6 +14560,8 @@ int main(int argc, char** argv) {
                     c.switches.push_back({"loop_core_end", lad.core_end});
                 }
 #endif
+                // only when on, so the default's fingerprint (and its persisted files) stay as they were
+                if (strata::kernels::qsa_idx_fp16()) c.switches.push_back({"idx_fp16", 1});
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -24237,8 +24271,9 @@ int main(int argc, char** argv) {
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
-                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
-                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
+                    const size_t key_bytes = (size_t) strata::kernels::qsa_idx_key_bytes(st.idx_fp16);
+                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * key_bytes, h_pool);
+                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * key_bytes,
                                            h_pool_full);
                     // KV streaming: the host copy is the identity layout and holds every cell
                     for (const auto& [pool, w] : kv_arrays(st)) {

@@ -144,6 +144,20 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
 
 // ================= 2. indexer_key_append =================
 
+// The pooled keys: KT = float (the default) or uint16_t, STRATA_IDX_FP16's fp16 bits of the same f32 value (qsa.hpp).
+// An fp16 row is completed and rotated in shared memory (after the idx_dim doubles of `s_mean`) and rounded once.
+__device__ __forceinline__ void key_put(float* p, size_t i, float y) { p[i] = y; }
+__device__ __forceinline__ void key_put(uint16_t* p, size_t i, float y) { p[i] = f16_from_f32(y); }
+__device__ __forceinline__ double key_get(const float* p, size_t i) { return (double) p[i]; }
+__device__ __forceinline__ double key_get(const uint16_t* p, size_t i) { return (double) h2f(p[i]); }
+__device__ __forceinline__ float* key_row(float* pooled, double*, size_t off) { return pooled + off; }
+__device__ __forceinline__ float* key_row(uint16_t*, double* s_after, size_t) { return reinterpret_cast<float*>(s_after); }
+__device__ __forceinline__ void key_row_store(float*, const float*, size_t, int) {}
+__device__ __forceinline__ void key_row_store(uint16_t* pooled, const float* row, size_t off, int d) {
+    __syncthreads();   // the rotation above wrote both elements of each pair
+    pooled[off + d] = f16_from_f32(row[d]);
+}
+
 /// Appends the raw key, and on a block completion pools AND ROTATES the pooled row.  One thread per indexer
 /// dim, shared `mean` in double.
 ///
@@ -152,13 +166,14 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
 /// `pos`, which forced `pos` to be a host scalar, which meant a captured graph would replay the first token's
 /// position forever.  Doing it here reads the position from `pos_dev` like every other kernel, so the grid and
 /// the arguments are the same for every token and the graph replays correctly.
+template <typename KT>
 __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const int32_t* __restrict__ pos_dev,
                                           int pos_base, const float* __restrict__ w_k_norm, float eps,
                                           float* __restrict__ tail, float* __restrict__ dead,
-                                          float* __restrict__ pooled, int32_t* __restrict__ block_pos,
+                                          KT* __restrict__ pooled, int32_t* __restrict__ block_pos,
                                           int idx_dim, int r, int n_rot, const float* __restrict__ cos_tab,
                                           const float* __restrict__ sin_tab, const int32_t* __restrict__ mtab) {
-    extern __shared__ double s_mean[];   // idx_dim doubles
+    extern __shared__ double s_mean[];   // idx_dim doubles (KT = uint16_t: then the completed row's idx_dim floats)
     const int d = threadIdx.x;
     const int pos = (int) __ldg(pos_dev);
     const int slot = pos % r;
@@ -196,7 +211,7 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
         // as this kernel once did, left `dead` and `pooled[0]` the only unscaled keys of a scaled cache.
         if (d < n_rot) y *= cos_tab[d % (n_rot / 2)];
         dead[d] = y;
-        pooled[d] = y;
+        key_put(pooled, d, y);
     }
 
     if (slot != r - 1) return;
@@ -217,9 +232,10 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     const double inv = __ddiv_rn(1.0, __dsqrt_rn(ss / (double) idx_dim + (double) eps));
 
     const int b = pos / r;
-    pooled[(size_t) b * idx_dim + d] = (float) (m * inv * (double) w_k_norm[d]);
+    float* row = key_row(pooled, s_mean + idx_dim, (size_t) b * idx_dim);
+    row[d] = (float) (m * inv * (double) w_k_norm[d]);
     // The spare slot MOVES to b+1 and is rewritten with the same constant value.
-    pooled[(size_t) (b + 1) * idx_dim + d] = dead[d];
+    key_put(pooled, (size_t) (b + 1) * idx_dim + d, dead[d]);
     // The rotation position for this row, kept because a capture reader and the debug dumps want it.  It is the
     // block's first cell's POSITION, `pos_base + b*r`, and NOT the cell index `b*r`.
     if (d == 0) *block_pos = (int32_t) (pos_base + b * r);
@@ -234,19 +250,20 @@ __global__ void indexer_key_append_kernel(const float* __restrict__ raw, const i
     // every shape and every magnitude), and it comes from `pos_base`, which is constant for a sequence.
     const int half = n_rot / 2;
     if (d < half) {
-        float* row = pooled + (size_t) b * idx_dim;
         const size_t toff = (size_t) mrope_pos(mtab, pos_base + b * r, d) * half;
         // THE SAME `rope_neox_pair` THE STANDALONE ROPE KERNEL USES.  A second transcription of the pairing is
         // what this project keeps finding written down wrong.
         rope_neox_pair(row[d], row[half + d], cos_tab[toff + d], sin_tab[toff + d], row[d], row[half + d]);
     }
+    key_row_store(pooled, row, (size_t) b * idx_dim, d);
 }
 
 // ================= 3. qsa_index =================
 
 /// One warp per indexer head, one block per pooled row; thread 0 sums the relu'd dots IN HEAD ORDER and maps
 /// the row's score onto its cells.  The reference's Relu is PER HEAD, so the dots cannot be summed first.
-__global__ void qsa_index_kernel(const float* __restrict__ pooled,
+template <typename KT>
+__global__ void qsa_index_kernel(const KT* __restrict__ pooled,
                                  const float* __restrict__ q_idx, const float* __restrict__ bias,
                                  int idx_n_head, int idx_dim, long long r,
                                  const int32_t* __restrict__ step, float* __restrict__ cell_scores) {
@@ -266,7 +283,7 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
 
     double acc = 0.0;
     for (int d = lane; d < idx_dim; d += 32)
-        acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
+        acc = __dadd_rn(acc, __dmul_rn(key_get(pooled, (size_t) b * idx_dim + d),
                                        (double) q_idx[(size_t) wid * idx_dim + d]));
     for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
     if (lane == 0) s_dot[wid] = acc;
@@ -613,8 +630,13 @@ void qsa_index_step(const float* pooled, const float* q_idx, const float* bias, 
     // THE GRID IS `max_blocks`, A CONSTANT - not this token's `n_bid + 1`.  The kernel returns for
     // `b > n_bid`, so the surplus blocks cost a launch and nothing else.
     const int threads = 32 * (int) s.idx_n_head;
-    qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
-        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
+    if (qsa_idx_fp16())
+        qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<const uint16_t*>(pooled), q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step,
+            cell_scores);
+    else
+        qsa_index_kernel<<<(unsigned) max_blocks, threads, 0, (cudaStream_t) stream>>>(
+            pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, step, cell_scores);
     check_launch("qsa_index");
     if (stream == nullptr) check_sync("qsa_index");
 }
@@ -726,14 +748,23 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
+    if (cos_tab == nullptr || sin_tab == nullptr)
+        fail("indexer_key_append: no RoPE table (STRATA_ROPE_TABLE_LAZY=1 left it out: the native rope and QSA indexer "
+             "kernels were on when the session was sized); run without STRATA_ROPE_TABLE_LAZY");
     const int threads = (int) s.idx_dim;
-    const size_t smem = (size_t) s.idx_dim * sizeof(double);
+    const bool f16 = qsa_idx_fp16();
+    const size_t smem = (size_t) s.idx_dim * (sizeof(double) + (f16 ? sizeof(float) : 0));
     // **ONE LAUNCH, NO HOST BRANCH ON THE POSITION.**  The completion rotation is inside the kernel now.  The
     // arguments here are identical for every token, which is the property a CUDA graph needs: this function can
     // be captured and replayed, and the position arrives through `pos_dev` like every other kernel's data.
-    indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
-        raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
-        (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+    if (f16)
+        indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
+            raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, reinterpret_cast<uint16_t*>(b.pooled),
+            b.block_pos, (int) s.idx_dim, (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
+    else
+        indexer_key_append_kernel<<<1, threads, smem, (cudaStream_t) stream>>>(
+            raw, pos_dev, (int) pos_base, w_k_norm, eps, b.tail, b.dead, b.pooled, b.block_pos, (int) s.idx_dim,
+            (int) s.idx_block, (int) s.n_rot, cos_tab, sin_tab, mrope_table());
     check_launch("indexer_key_append");
     if (stream == nullptr) check_sync("indexer_key_append");
 }

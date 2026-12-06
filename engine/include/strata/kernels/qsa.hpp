@@ -83,6 +83,9 @@
 // matters.  The cost of fp32 is 512 B per block per layer = 128 B/token/layer = 1.5 KiB/token over the 12 QSA
 // layers, i.e. 50 MiB at 32K: cheap next to a correctness contract.  The plan's INT8 indexer key is a Phase 3
 // optimisation and it has to be justified by a measured selection-flip rate against this baseline.
+// STRATA_IDX_FP16=1 (`qsa_idx_fp16`, below) is that measured exception, opt-in: on an RX 6900 XT 128K prompt
+// STRATA_IDX_FP16_CHECK (STRATA_SELECT_SIMT=0) shared 99.974% of the selected cells with this baseline.  That check
+// rounds both the f32 pooled keys and `dead` to fp16, so it approximates the stored layout, where `dead` stays f32.
 //
 // The RAW tail is fp32 for the same reason and because it is only `idx_block - 1` rows.
 #pragma once
@@ -202,7 +205,8 @@ void kv_gather(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* pa
 ///
 ///   tail      (idx_block - 1, idx_dim) f32  the RAW tail: cells of the block being filled, slot = pos % idx_block
 ///   dead      (idx_dim,) f32                the spare slot's key, = rms_norm(raw key of cell 0), CONSTANT
-///   pooled    (max_cells/idx_block + 1, idx_dim) f32  block b at row b, the spare slot at row n_bid
+///   pooled    (max_cells/idx_block + 1, idx_dim) f32  block b at row b, the spare slot at row n_bid (fp16 bits
+///                                           under qsa_idx_fp16)
 ///   block_pos (1,) i32                      scratch: the kernel writes the completed block's first-cell
 ///                                           position here so the rotation can read it ON THE DEVICE
 ///
@@ -222,6 +226,29 @@ struct QsaIndexerBuffers {
     float* pooled = nullptr;
     int32_t* block_pos = nullptr;
 };
+
+/// STRATA_IDX_FP16=1 (opt-in; generate.cpp sets it at startup): the pooled indexer keys - `pooled` above and
+/// QsaState::idx_pooled - hold fp16 BITS (f16_from_f32 of the f32 value the default stores, a uint16_t per key behind
+/// the same pointer): half the bytes.  `tail` and `dead` stay f32, and every scorer widens the keys exactly and
+/// accumulates in f32 in its usual order.  Set it before any QSA state is sized and never while one is alive: the
+/// sizes, the writers and the scorers all follow it.  Only HIP builds have the FP16-key scorers; elsewhere the setter
+/// keeps f32 and returns false.
+inline bool& qsa_idx_fp16_flag() {
+    static bool on = false;
+    return on;
+}
+inline bool qsa_idx_fp16() { return qsa_idx_fp16_flag(); }
+inline bool qsa_set_idx_fp16(bool on) {
+#if defined(STRATA_USE_HIP)
+    qsa_idx_fp16_flag() = on;
+#else
+    (void) on;
+    qsa_idx_fp16_flag() = false;
+#endif
+    return qsa_idx_fp16_flag();
+}
+/// Bytes of one stored pooled key: 2 in the FP16 layout, 4 otherwise.
+inline uint64_t qsa_idx_key_bytes(bool fp16) { return fp16 ? 2 : 4; }
 
 /// Append one raw indexer key (IDX_DIM wide, fp32, NEVER normed and NEVER rotated - `ref/qsa.py` L201-210) and
 /// run the pooling if this cell COMPLETES a block.
