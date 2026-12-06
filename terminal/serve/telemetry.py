@@ -56,14 +56,25 @@ class _Nvml:
             if init() != 0:
                 self.lib = None
                 return
-            h = ctypes.c_void_p()
-            get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
-            if get(ctypes.c_uint(index), ctypes.byref(h)) != 0:
-                self.lib = None
-                return
-            self.dev = h
         except (AttributeError, OSError):
             self.lib = None
+            return
+        try:
+            h = ctypes.c_void_p()
+            get = getattr(self.lib, "nvmlDeviceGetHandleByIndex_v2", None) or self.lib.nvmlDeviceGetHandleByIndex
+            if get(ctypes.c_uint(index), ctypes.byref(h)) == 0:
+                self.dev = h
+        except (AttributeError, OSError):
+            pass
+
+    def count(self):
+        """Physical NVML device count, or None when unavailable."""
+        n = ctypes.c_uint()
+        try:
+            get = getattr(self.lib, "nvmlDeviceGetCount_v2", None) or self.lib.nvmlDeviceGetCount
+            return n.value if get(ctypes.byref(n)) == 0 else None
+        except (AttributeError, OSError):
+            return None
 
     def ok(self):
         return self.lib is not None and self.dev is not None
@@ -1720,6 +1731,15 @@ class Telemetry:
         self.gpus = [(i, monitor_reader(i, amd)) for i in idx]
         self.gpus = [(i, g) for i, g in self.gpus if g.ok()] or self.gpus[:1]
         self.gpu = self.gpus[0][1]
+        # Monitor-only inventory. NVML indices are physical and unaffected by CUDA visibility.
+        # A card not named in the run config may still be used by the engine or a sidecar.
+        self.other_gpus = []
+        if os.environ.get("STRATA_MONITOR_ALL_NVIDIA") == "1" and sys.platform != "darwin":
+            selected = {i: reader for i, reader in self.gpus if isinstance(reader, _Nvml)}
+            nv = next(iter(selected.values()), None) or _Nvml(0)
+            count = nv.count()
+            if count is not None:
+                self.other_gpus = [(i, _Nvml(i)) for i in range(count) if i not in selected]
         try:
             import psutil  # noqa: F401
             self.ps = sys.modules["psutil"]
@@ -1807,6 +1827,14 @@ class Telemetry:
                              for (i, r), (_, reader) in zip(reads, self.gpus)]
             s.update({f"gpu_{k}": v for k, v in g.items()})
             s["gpu_pcie_bottleneck"] = pcie_bottleneck(reads)
+        if self.other_gpus:
+            s["other_gpus"] = []
+            for i, reader in self.other_gpus:
+                r = reader.read() if reader.ok() else {}
+                s["other_gpus"].append({"index": i, "name": reader.name() if reader.ok() else None,
+                                        "util": r.get("util"), "mem_used": r.get("mem_used"),
+                                        "mem_total": r.get("mem_total"), "temp": r.get("temp"),
+                                        "power": r.get("power"), "power_limit": r.get("power_limit")})
         if self.ps:
             try:
                 s["cpu"] = self.ps.cpu_percent(interval=None)

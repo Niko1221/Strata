@@ -490,6 +490,12 @@ The server listens on `http://127.0.0.1:8080` (`--port` in setup, or edit the ru
 | The MCP servers, their state and tools ([below](#tools-from-mcp-servers)) | `GET /mcp` |
 | API request monitor ([below](#api-request-monitor)) | `GET /api-monitor`, `GET /api/requests` |
 
+To show NVIDIA cards outside the Monitor's normal run-card selection, start the server with
+`STRATA_MONITOR_ALL_NVIDIA=1`. Their readings appear separately in the Monitor and in `hardware.other_gpus`
+in `/metrics`; the existing run-card totals and names do not change. NVIDIA driver indices are physical
+indices. An extra card may still be used by the engine or another program; this view does not determine usage.
+If NVML or a reading is unavailable, the value is omitted or shown as a dash.
+
 ```python
 from openai import OpenAI
 client = OpenAI(base_url="http://127.0.0.1:8080/v1", api_key="none")

@@ -587,7 +587,23 @@ function renderContext(live, eng, last, on) {
   }
   $("ctx-note").hidden = !c.queued;
 }
+function renderOtherGpus(hw) {
+  const box = $("other-gpus"), cards = hw.other_gpus || [];
+  box.hidden = !cards.length;
+  box.replaceChildren();
+  if (!cards.length) return;
+  const title = document.createElement("span");
+  title.className = "card-title";
+  title.textContent = "Other NVIDIA cards (not in existing Monitor selection)";
+  box.appendChild(title);
+  for (const g of cards) {
+    const row = document.createElement("div");
+    row.textContent = `GPU ${g.index} · ${g.name || "unavailable"} · ${fmt(g.util)}% · ${gb(g.mem_used)} / ${gb(g.mem_total)} GB · ${fmt(g.temp)} °C · ${fmt(g.power, 1)} W`;
+    box.appendChild(row);
+  }
+}
 function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
+  renderOtherGpus(hw);
   // model state
   // A local turn keeps metrics on "unloaded" for the whole engine start.
   const imageNow = imageLive(live);
