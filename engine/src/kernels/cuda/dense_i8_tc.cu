@@ -2150,6 +2150,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_q8_smem_bm32_kernel(
 #endif
 }
 
+#include "dense_q6k_cpasync.cuh"
+
 // ---- Double-Buffered cp.async.cg Q8_0 INT8 Tensor Core Kernel (BM=16, K_CHUNK=256, T=1..64) ----
 // Double-buffers Q8_0 weights and Q8_1 activations via L2-coherent cp.async.cg (LDGSTS.E.BYPASS.128, zero L1 stale
 // hazard) pipelined across INT8 mma.m16n8k32 tiles.  Reuses sx/red in a union so T<=8 fits in 13.0 KiB (<= 16 KiB
@@ -2367,6 +2369,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
 #endif
 }
 
+
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream) {
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
@@ -2416,6 +2419,39 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
         return cudaGetLastError() == cudaSuccess;
     }
 
+    if (ggml_type == kTypeQ6_K) {
+        const int q6mode = dense_i8_tc_q6k_cpasync_mode(w, xq, n_in);
+        if (q6mode > 0) {
+            if (T <= 8) {
+                dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            } else if (T <= 16) {
+                dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            } else if (T <= 24) {
+                if (n_out >= 16384) {
+                    const unsigned gy = (unsigned) std::min<int64_t>(((int64_t) n_out + 31) / 32, 65535LL);
+                    dense_i8_tc_q6k_wide_cpasync_kernel<4, 1><<<dim3(1u, gy), 256, 0, s>>>(
+                        w, xq, y, (int64_t) T, (int64_t) n_out, (int64_t) n_in, (int64_t) n_out, 0.0f);
+                } else {
+                    dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 3><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                }
+            } else if (T <= 32) {
+                if (n_out >= 16384) {
+                    const unsigned gy = (unsigned) std::min<int64_t>(((int64_t) n_out + 31) / 32, 65535LL);
+                    dense_i8_tc_q6k_wide_cpasync_kernel<4, 1><<<dim3(1u, gy), 256, 0, s>>>(
+                        w, xq, y, (int64_t) T, (int64_t) n_out, (int64_t) n_in, (int64_t) n_out, 0.0f);
+                } else {
+                    dense_i8_tc_q6k_bm16_cpasync_kernel<8, 1, 4><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+                }
+            } else if (n_out >= 4096) {
+                const unsigned gy = (unsigned) std::min<int64_t>(((int64_t) n_out + 63) / 64, 65535LL);
+                dense_i8_tc_q6k_bm64_cpasync_kernel<<<dim3(1u, gy), 256, 0, s>>>(
+                    w, xq, y, (int64_t) T, (int64_t) n_out, (int64_t) n_in, (int64_t) n_out, 0.0f);
+            } else {
+                dense_i8_tc_q6k_bm16_cpasync_kernel<2, 4, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            }
+            return cudaGetLastError() == cudaSuccess;
+        }
+    }
 
     static const int wide_min_t = [] {
         const char* e = std::getenv("STRATA_DENSE_WIDE_MIN_T");
@@ -2527,7 +2563,15 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
         case kTypeQ3_K: dense_i8_tc_prefill_kernel<kTypeQ3_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeQ4_K: dense_i8_tc_prefill_kernel<kTypeQ4_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeQ5_K: dense_i8_tc_prefill_kernel<kTypeQ5_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
-        case kTypeQ6_K: dense_i8_tc_prefill_kernel<kTypeQ6_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
+        case kTypeQ6_K: {
+            const int q6mode = dense_i8_tc_q6k_cpasync_mode(w, xq, K);
+            if (q6mode == 1 || q6mode == 3) {
+                dense_i8_tc_q6k_bm64_cpasync_kernel<<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta);
+            } else {
+                dense_i8_tc_prefill_kernel<kTypeQ6_K><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta);
+            }
+            break;
+        }
         case kTypeIQ3_XXS: dense_i8_tc_prefill_kernel<kTypeIQ3_XXS><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeIQ4_NL: dense_i8_tc_prefill_kernel<kTypeIQ4_NL><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
         case kTypeIQ3_S: dense_i8_tc_prefill_kernel<kTypeIQ3_S><<<grid, 256, 0, s>>>(w, xq, Y, T, N, K, ldy, beta); break;
