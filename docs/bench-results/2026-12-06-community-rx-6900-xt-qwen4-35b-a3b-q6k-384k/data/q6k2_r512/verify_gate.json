@@ -1,0 +1,254 @@
+{
+  "tool": "verify_gate",
+  "gate_version": 1,
+  "gate_sha256": "2668cc8967a976656c68605cc83c48752f8562cf70590bd73a0cb9690902f365",
+  "subcommand": "bench",
+  "started_at": "2026-12-06T00:46:05+09:00",
+  "python": "<venv>/bin/python",
+  "runs": 1,
+  "skip_prefill": false,
+  "out_dir": "<bench-out>/phase1_sweep/out_1_final_q6k2_r512",
+  "warmup": [
+    {
+      "turn": 1,
+      "error": null,
+      "chars": 6,
+      "ttft_s": 0.1981,
+      "usage": {
+        "prompt_tokens": 30,
+        "completion_tokens": 3,
+        "total_tokens": 33,
+        "prompt_tokens_details": {
+          "cached_tokens": 0
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "predicted_per_second": 41.3
+    },
+    {
+      "turn": 2,
+      "error": null,
+      "chars": 36,
+      "ttft_s": 0.1039,
+      "usage": {
+        "prompt_tokens": 49,
+        "completion_tokens": 15,
+        "total_tokens": 64,
+        "prompt_tokens_details": {
+          "cached_tokens": 32
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "predicted_per_second": 111.7
+    },
+    {
+      "turn": 3,
+      "error": null,
+      "chars": 2,
+      "ttft_s": 0.1263,
+      "usage": {
+        "prompt_tokens": 86,
+        "completion_tokens": 3,
+        "total_tokens": 89,
+        "prompt_tokens_details": {
+          "cached_tokens": 63
+        },
+        "completion_tokens_details": {
+          "reasoning_tokens": 0
+        }
+      },
+      "predicted_per_second": 72.5
+    }
+  ],
+  "strata_bench": {
+    "cmd": [
+      "<venv>/bin/python",
+      "<strata-source-tree>/terminal/tools/strata_bench.py",
+      "--url",
+      "http://127.0.0.1:8080",
+      "--runs",
+      "1",
+      "--out",
+      "<bench-out>/phase1_sweep/out_1_final_q6k2_r512"
+    ],
+    "exit_code": 0,
+    "log": "<bench-out>/phase1_sweep/out_1_final_q6k2_r512/verify_gate-20261206-004605/strata_bench.log"
+  },
+  "server_io": {
+    "before": {
+      "time": "2026-12-06T00:46:36+09:00",
+      "pids": {
+        "1706788": {
+          "comm": "python",
+          "ticks": 64614689,
+          "read_bytes": 17690624,
+          "rchar": 42686732
+        },
+        "1706834": {
+          "comm": "strata-host",
+          "ticks": 64614839,
+          "read_bytes": 29539487744,
+          "rchar": 27497525702
+        }
+      }
+    },
+    "after": {
+      "time": "2026-12-06T00:47:05+09:00",
+      "pids": {
+        "1706788": {
+          "comm": "python",
+          "ticks": 64614689,
+          "read_bytes": 17690624,
+          "rchar": 42826953
+        },
+        "1706834": {
+          "comm": "strata-host",
+          "ticks": 64614839,
+          "read_bytes": 30397267968,
+          "rchar": 28356126398
+        }
+      }
+    },
+    "delta": {
+      "read_bytes": 857780224,
+      "rchar": 858740917,
+      "read_mib": 818.0,
+      "rchar_mib": 819.0,
+      "notes": []
+    },
+    "meminfo_mib_before": {
+      "MemAvailable": 12302.9,
+      "Cached": 12762.3,
+      "Dirty": 1.7
+    },
+    "meminfo_mib_after": {
+      "MemAvailable": 11313.7,
+      "Cached": 11987.9,
+      "Dirty": 3.3
+    },
+    "page_cache_growth_mib": -774.4
+  },
+  "results_json": "<bench-out>/phase1_sweep/out_1_final_q6k2_r512/2026-12-06-community-unknown-qwen3-8-flash-next/results.json",
+  "bench_failures": [],
+  "bench_skipped": {},
+  "server": {
+    "config": "<bench-out>/phase1_sweep/cfg_1_final_q6k2_r512.json",
+    "config_sha256": "ea65ee89d25502ff2f53565966737bf2bdba1e18b2134cfb0782674be6c8bc99",
+    "port": 8080,
+    "gpu": {
+      "card": "card1",
+      "pci": "0000:03:00.0",
+      "total_mib": 16368.0
+    },
+    "artifacts": "<bench-out>/phase1_sweep/out_1_final_q6k2_r512/verify_gate-20261206-004605",
+    "preflight": {
+      "vram_used_mib": 16.4,
+      "kfd_pids": [],
+      "meminfo_mib": {
+        "MemAvailable": 44411.1,
+        "Cached": 2151.8,
+        "Dirty": 1.6
+      }
+    },
+    "cmd": [
+      "<venv>/bin/python",
+      "<strata-source-tree>/terminal/serve/server.py",
+      "--engine",
+      "strata",
+      "--config",
+      "<bench-out>/phase1_sweep/out_1_final_q6k2_r512/verify_gate-20261206-004605/effective-config.json",
+      "--port",
+      "8080",
+      "--tokenizer",
+      "<models-nvme>/qwen4-35b-a3b-q6k/pack-trunk40/tokenizer"
+    ],
+    "cwd": "<strata-source-tree>/terminal",
+    "effective_config": "<bench-out>/phase1_sweep/out_1_final_q6k2_r512/verify_gate-20261206-004605/effective-config.json",
+    "expert_profile_save_removed": false,
+    "config_log_replaced": null,
+    "server_log": "<bench-out>/phase1_sweep/out_1_final_q6k2_r512/verify_gate-20261206-004605/server.log",
+    "engine_log": "<bench-out>/phase1_sweep/out_1_final_q6k2_r512/verify_gate-20261206-004605/engine.log",
+    "ready_s": 30.0,
+    "health": {
+      "status": "ok",
+      "max_context": 393216,
+      "model": "qwen3.8-flash-next",
+      "family": null,
+      "images": false,
+      "api_key": false,
+      "image_generation": false,
+      "loaded": true,
+      "service": "strata"
+    },
+    "vram_used_mib_loaded": 15849.9,
+    "processes": [
+      {
+        "pid": 1706788,
+        "comm": "python"
+      },
+      {
+        "pid": 1706834,
+        "comm": "strata-host"
+      }
+    ]
+  },
+  "shutdown": {
+    "started": true,
+    "killed": [],
+    "server_stop": "SIGTERM",
+    "server_exit_code": 0,
+    "leftover_pids": [],
+    "stop_s": 4.0,
+    "vram_used_mib_after": 16.4,
+    "vram_idle_limit_mib": 256,
+    "vram_released": true,
+    "vram_release_wait_s": 0.0,
+    "kfd_pids_left": [],
+    "clean": true
+  },
+  "server_log": {
+    "expert_cache": {
+      "auto_slots": 4884,
+      "slots": 4884,
+      "vram_gib": 11.74,
+      "prefilled": 4884,
+      "prefill_of": 4884,
+      "resident_experts": 4884
+    },
+    "dflash2": {
+      "head_tokens": 248320,
+      "head_mib": 397.9,
+      "drafter_vram_mib": 242,
+      "drafter_weights": "Q4_0 weights",
+      "drafter_line": "strata serve: DFlash2 drafter on (<dflash2-dir>/dflash2-selq4.pack, graphs captured in 152 ms); windows up to 8 tokens; no MTP layer is loaded (--draft-fallback none)",
+      "drafting_line": "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.25)"
+    },
+    "vram_free_mib_loaded": 670,
+    "totals": {
+      "requests": 18,
+      "drafts_accepted": 413,
+      "drafts_proposed": 790,
+      "accept_rate": 0.5228,
+      "expert_cache_hits": 316275,
+      "expert_cache_lookups": 339613,
+      "expert_cache_hit_pct": 93.13
+    },
+    "warning_lines": []
+  },
+  "summary": {
+    "chat_decode_tps": 100.6,
+    "chat_ttft_s": 0.311,
+    "agent_decode_tps": 96.2,
+    "agent_ttft_s": 1.664,
+    "prefill_4k_tps": 2108.2,
+    "prefill_16k_tps": 2460.4,
+    "server_disk_read_mib": 818.0,
+    "server_rchar_mib": 819.0
+  },
+  "failures": [],
+  "passed": true
+}
