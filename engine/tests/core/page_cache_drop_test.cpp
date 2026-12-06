@@ -60,14 +60,25 @@ long resident_pages(const std::string& path) {
 }  // namespace
 
 int main() {
-    // 1. the flag and the switch
+    // 1. the flag and the switches (opt-in STRATA_ARENA_CACHE_DROP=1, veto STRATA_NO_ARENA_CACHE_DROP=1)
     {
         arena_cache_drop_flag().store(false);
-        CHECK(!pcd::enabled());
 #if defined(__linux__)
+        ::unsetenv("STRATA_ARENA_CACHE_DROP");
         ::unsetenv("STRATA_NO_ARENA_CACHE_DROP");
+        CHECK(!pcd::enabled() && !pcd::on_by_env() && !pcd::gguf_drop_behind_enabled());
+        ::setenv("STRATA_ARENA_CACHE_DROP", "1", 1);
+        CHECK(pcd::enabled() && pcd::on_by_env() && pcd::gguf_drop_behind_enabled());
+        ::setenv("STRATA_NO_ARENA_CACHE_DROP", "1", 1);
+        CHECK(!pcd::enabled() && pcd::on_by_env() && pcd::off_by_env() && !pcd::gguf_drop_behind_enabled());   // veto wins over opt-in
+        ::unsetenv("STRATA_NO_ARENA_CACHE_DROP");
+        ::setenv("STRATA_ARENA_CACHE_DROP", "0", 1);
+        CHECK(!pcd::enabled() && !pcd::on_by_env() && !pcd::gguf_drop_behind_enabled());
+        ::setenv("STRATA_ARENA_CACHE_DROP", "", 1);
+        CHECK(!pcd::enabled() && !pcd::on_by_env() && !pcd::gguf_drop_behind_enabled());
+        ::unsetenv("STRATA_ARENA_CACHE_DROP");
         arena_cache_drop_flag().store(true);
-        CHECK(pcd::enabled());
+        CHECK(pcd::enabled() && !pcd::gguf_drop_behind_enabled());   // device flag leaves GGUF drop-behind untouched unless opted in
         ::setenv("STRATA_NO_ARENA_CACHE_DROP", "1", 1);
         CHECK(!pcd::enabled() && pcd::off_by_env());
         ::setenv("STRATA_NO_ARENA_CACHE_DROP", "0", 1);
@@ -76,6 +87,7 @@ int main() {
         CHECK(pcd::enabled() && !pcd::off_by_env());
         ::unsetenv("STRATA_NO_ARENA_CACHE_DROP");
 #else
+        CHECK(!pcd::enabled());
         arena_cache_drop_flag().store(true);
         CHECK(!pcd::enabled());   // never off Linux
 #endif
