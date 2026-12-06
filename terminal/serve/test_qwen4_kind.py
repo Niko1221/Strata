@@ -379,6 +379,27 @@ class StrataServe(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
+    def test_custom_native_tier_keeps_its_requested_mtp(self):
+        with tempfile.TemporaryDirectory() as d:
+            mtp = Path(d) / F.MTP_FILE
+            mtp.write_bytes(b"m")
+            cfg = {**self.CFG, "custom": True, "base_family": F.FAMILY, "base_model": "Balanced",
+                   "model_name": "qwen4-35b-a3b-custom-my-build", "drafting": "off",
+                   "args": ["--model", str(Path(d) / "my-finetune.strata"), "--ple-gguf", str(Path(d) / "ple.gguf")],
+                   F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "on"}
+            self.assertTrue(K.is_strata_build(cfg))
+            args = server.engine_args(cfg, "C:/engine/strata-q4-lite.exe", announce=False)
+            self.assertEqual(args[args.index("--mtp") + 1], str(mtp))
+            self.assertEqual(args[args.index("--spec") + 1], "2")
+            for disabled in ({"mtp": False}, {F.MTP_MODE_KEY: "off"}):
+                self.assertNotIn("--mtp", server.engine_args({**cfg, **disabled}, "C:/engine/strata-q4-lite.exe", announce=False))
+            with mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False}):
+                self.assertNotIn("--mtp", server.engine_args(cfg, "C:/engine/strata-q4-lite.exe", announce=False))
+            self.assertNotIn("--mtp", server.engine_args({**cfg, F.MTP_CONFIG_KEY: str(mtp) + ".missing"}, "C:/engine/strata-q4-lite.exe", announce=False))
+            for invalid in ({"custom": False}, {"base_family": "other"}, {"base_model": "unknown"},
+                            {"backend": "metal"}, {"args": ["--model", str(Path(d) / "model.gguf")]}):
+                self.assertFalse(K.is_strata_build({**cfg, **invalid}))
+
     def test_the_program_and_the_build(self):
         self.assertTrue(K.is_strata_q4_exe("C:/engine/shapes/q4_lite/strata-q4-lite.exe"))
         self.assertTrue(K.is_strata_q4_exe("/opt/strata-q4-lite"))
