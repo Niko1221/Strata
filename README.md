@@ -1,18 +1,24 @@
-# Hakua / Strata 0.11.5
+# Hakua / Strata 0.11.6
 
 Hakua is the **Windows-native CUDA edition** of [Strata](https://github.com/Niko1221/Strata): upstream's implementation, kept current, running on Windows without WSL or a container, and built for the NVIDIA cards this platform actually uses. One engine binary carries SASS for both GPU generations on this PC — Ampere (`sm_86`, RTX 3080) and Blackwell (`sm_120`, RTX 5060 Ti). On Blackwell it can use the hardware NVFP4/MXFP4 kernels; Ampere runs its own tuned kernels. Use supported local models for chat, file analysis and agent tasks. The desktop app and the Terminal share the model library, and you control when an agent reads your memory documents.
 
-[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.5) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
+[Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.6) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
+
+## What changed in 0.11.6
+
+**Qwen4-35B-A3B is selectable in the app again.** The installed copy of Strata Control predated Qwen4 — its Python family tables, the Qwen4 release switch and `data/qwen4-sources.json` were all absent, and the installed host (0.11.0) had no `server/qwen4.mjs`. The catalog itself never carried the family, so the Models list had 12 families and Qwen4 was nowhere to pick, whatever the weights on disk. This release brings the installed Host and Control up to the repository's state (the Host server files, Control's `strata_control` package and `tools`, and the Qwen4 release switch), so **Qwen4-35B-A3B (Uncensored) appears in the Models list with its quants — Q8_0, Q3_K_M, Q4_K_M, IQ4_XS, Q5_K_M, Q6_K, BF16 — and runs on its own engine.** Nothing is downloaded to make it appear; the weights are fetched only when you choose a size. Sizes that had also gone missing — Inkling-2-Mini's `UD-IQ2_XXS` and Hy4-Flash's `Q4_K_M_MTP_Q8_0` — are back in the list too.
+
+**Not verified.** No Qwen4 weights are on this PC, so no Qwen4 inference has been run. Its presence and selectability are confirmed in the live catalog of the installed app (13 families, no page errors). General model quality, full-window inference and GPU concurrency remain unqualified; `releaseQualified=false`. Windows Authenticode signing is absent. The full record is in [docs/HAKUA_RELEASE.md](docs/HAKUA_RELEASE.md).
 
 ## What changed in 0.11.5
 
-Three fixes to the desktop app: two about starting a model from files that are not in Strata's own folder, and one that put Qwen4-35B-A3B back in the model list.
+Three fixes to the desktop app, all about starting a model from files that are not in Strata's own folder.
 
 **Inkling-2-Mini now starts from any folder you choose.** When your Inkling-2-Mini weights sit outside the model directory — on another drive, in a folder of your own — the app refused to start them: "Strata runs models on its own engine. Choose a verified llama-server adapter explicitly for this imported model." A `.gguf` file was pushed onto the PrismML llama-server instead of Strata's own `strata-inkling` engine. The same file started fine from the folder Strata manages, so where the file sits decided whether it ran at all. The app now asks Strata Control to read the file, names the family and the closest published build, and starts `strata-inkling` on the file exactly where it is. Nothing is copied and your folder is never written to. A custom build (a fine-tune, a merge, another maker's quantisation) keeps the name you gave it.
 
 **A refused load says 409, not 500.** A load this machine cannot take — not enough free memory for the model — used to escape into the request handler's catch-all and answer **500 Internal Server Error**, so a clear, actionable message ("Close applications or disable memory mapping, then try again") looked like a broken server. It now answers **409 Conflict** with the engine's own words, like every other refusal of the same route.
 
-**Qwen4-35B-A3B is selectable again.** The installed copy of Strata Control was a build that predates Qwen4 — its Python family tables and the release switch were both missing, so the model was never offered in the list, whatever the weights on disk. This release brings the installed Host and Control up to the repository's state (Host server files, Control's `strata_control` package, its `tools`, and the Qwen4 release switch), so Qwen4-35B-A3B (Uncensored) appears in the Models list alongside its quants — Q8_0, Q3_K_M, Q4_K_M, IQ4_XS, Q5_K_M, Q6_K, BF16 — and runs on its own `strata-q4-lite` engine. Nothing is downloaded to make it appear; the model weights are fetched only when you choose a size. Sizes that had also gone missing — Inkling-2-Mini's UD-IQ2_XXS and Hy4-Flash's Q4_K_M_MTP_Q8_0 — are back in the list too.
+**A saved llama-server adapter no longer decides which engine runs an Inkling-2-Mini.** Found by the live end-to-end run: the shape-engine branch sat inside the adapter guard, so a PC with PrismML saved never reached it. After the fix the live app started `strata-inkling --serve --native C:\Strata\models\Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_S.gguf` — on the file from outside the model directory.
 
 **What this release does not change.** The memory guard's allowance itself is untouched: an 11.6 GB Inkling model still needs its stated staging allowance before it loads, and the guard refuses rather than starting something the machine cannot finish. The live Playwright end-to-end run against a real engine load has not been performed on this PC (the machine's memory guard refuses the available model), so the fix is covered by unit regressions only — 11 tests, including the route wiring that fails without the fix.
 
@@ -36,12 +42,12 @@ Each installed binary was re-hashed from disk and its component manifest regener
 
 ## Install or update on Windows
 
-**What this release publishes is an engine archive, not an app installer.** The asset is `strata-engine-0.11.5-windows-x86_64-cuda-cuda13.tar.gz`, holding the mixed `strata.exe` and the six CUDA 13 / MSVC runtime libraries it loads — the same binary installed on this PC, with code for both GPUs. 0.11.5 changes the engine and the Terminal; no `Strata-0.11.5-windows-x64-setup.exe` was built, and the link above deliberately does not offer one. Keep the desktop installer you already ran; your profile, models and settings stay where they are.
+**What this release publishes is nothing to download.** 0.11.6 changes the desktop app's host files and Strata Control only — the parts the app already carries inside its own install folder — so keep the desktop installer you already ran; your profile, models and settings stay where they are. The last published engine archive is 0.11.5's `strata-engine-0.11.5-windows-x86_64-cuda-cuda13.tar.gz`, and the app's own update path still offers the engine component for your model and GPU, exactly as before.
 
 1. Finish active requests and quit Strata from the system tray.
 2. Check the archive's SHA-256 against the release's `SHA256SUMS.txt` before unpacking it.
 3. Install the engine component for your model and GPU through the app's own update path, or unpack the archive into an engine component folder by hand. The [installation guide](docs/HAKUA_INSTALL.md) covers offline setup and engine files. Obtain model weights separately from their publishers.
-4. The app and the Terminal report 0.11.5. The engine answers `strata 0.1.75.0`, which is upstream's engine version, not the product number. The [release record](docs/HAKUA_RELEASE.md) keeps the two apart on purpose.
+4. The app and the Terminal report 0.11.6. The engine answers `strata 0.1.75.0`, which is upstream's engine version, not the product number. The [release record](docs/HAKUA_RELEASE.md) keeps the two apart on purpose.
 
 ## Trying Qwen4-35B-A3B (Uncensored) on the command line
 

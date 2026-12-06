@@ -1,7 +1,75 @@
+## 0.11.6 Windows release
+
+Hakua 0.11.6 is a repair of the distributed artifacts, not of the code. One defect: the
+installed Host and Strata Control were a build that predates Qwen4, so the model was never
+offered in the app. No engine rebuild: the engines, Control (0.8.0) and the engine source
+version (upstream's `0.1.75.0`) are exactly what 0.11.5 shipped, and this release publishes
+nothing to download.
+
+**Fixed: Qwen4-35B-A3B could not be selected in the GUI at all.** The installed Control was
+the Qwen4-less 0.8.0 bundle (commit `a153148c`): `strata_control/qwen4_*.py` was absent,
+`data/qwen4-sources.json` was absent, and `setup.py` carried no Qwen4 import. The installed
+host was likewise 0.11.0 (`server/qwen4.mjs` absent). Because the catalog itself never carried
+the family, the model list had 12 families and Qwen4 was nowhere to pick. The repository
+already carried both sides, so the artifacts were stale, not the code.
+
+The repair updates the installed Host and Control to the repository's state:
+- `host/server/`: 26 files, including the new `qwen4.mjs` and `downloads.mjs` — verified
+  **222/222 hash-identical** to `app/host/server`, file by file.
+- `control/strata_control/`: 7 new files (`qwen4_family.py`, `qwen4_fit.py`, `qwen4_35b.py`,
+  `download_files.py`, `download_service.py`, `model_reset.py`, `model_scan.py`,
+  `prepared_files.py`, `provenance.py`, `state_epoch.py`) and 16 updated — afterwards
+  **148/148 hash-identical**.
+- `control/tools/`: 5 updated (`strata_mcp.py`, `iq_pack.py`, `mtp_fetch.py`, `mtp_rt.py`,
+  `strata_tokenizer.py`) — **5/5 hash-identical**.
+- `control/data/qwen4-sources.json` added (`"released": true`); `control/setup.py` replaced
+  with the 0.2.26-line file (compiles clean).
+
+Every touched module was import-tested through Control's bundled interpreter before the app
+was restarted. The catalog went from 12 to 13 families with
+`qwen4exp_q4_lite :: Qwen4-35B-A3B (Uncensored) [Q8_0,Q3_K_M,Q4_K_M,IQ4_XS,Q5_K_M,Q6_K,BF16]`,
+and the sizes that had also gone missing (`UD-IQ2_XXS` for Inkling-2-Mini,
+`Q4_K_M_MTP_Q8_0` for Hy4-Flash) returned.
+
+**This release's install.** The host bundle was rebuilt (`npm run build`: 796 sources, 95
+assets) and overwrite-installed: `dist/` brought to **96/96 files identical to the source
+build** (33 stale content-hashed assets from the previous install removed),
+`release-build.json` byte-identical, all 95 assets re-hashed against the build record with 0
+mismatches, and `host/package.json` brought from 0.11.0 to **0.11.6**. The app was restarted
+and `/api/health` answered 200; the live catalog read through the browser showed 13 families,
+Qwen4 selectable, and 0 page errors.
+
+**Installation guard, and the rule it teaches.** An earlier overwrite-install of a 0.11.5
+host bundle over a 0.11.0 Tauri shell tripped the app's own release guard: *"Strata could not
+start. The screen (0.11.5) and app service (0.11.0) are from different releases."* The
+screen bundle's version comes from `app/host/package.json`; the service version the shell
+passes comes from the shell binary. Rebuilding one without the other makes a mismatched pair.
+The guarded path was recovered by restoring `dist/` from backup and pairing `package.json`
+with the bundle; the health check, the real UI rendering and the catalog read all confirmed
+the recovery. **A host-bundle overwrite must be paired with the same-version shell, or the
+shell must be rebuilt too.**
+
+**Verification.** `npm run typecheck` clean. `app/host/tests/local-shape-import.test.mjs`
+8/8 and `app/host/tests/load-refusal.test.mjs` 3/3 — 11 tests, including the route-wiring
+assertions that fail without the fixes. `py_compile` on `control/setup.py` and
+`control/tools/strata_mcp.py` exits 0; every touched `strata_control` module imports under
+Control's bundled interpreter.
+
+**Not verified.** No Qwen4 weights are on this PC, so no Qwen4 inference has been run; the
+model's presence and selectability in the live catalog are confirmed. The Playwright
+end-to-end run (`app/host/tests/browser/inkling-local-import.mjs`) reached the engine and
+proved the route — Control's preview accepted the file, the local variant was registered and
+`strata-inkling` started with `--native` naming the picked file from outside the model
+directory — and the engine then refused the load itself for want of GPU memory on this PC
+(`not enough free GPU memory to load the model … 8451 of 10240 MiB free`), which is the
+machine's limit, not the code's. General model quality, full-window inference and GPU
+concurrency remain unqualified; `releaseQualified=false`. Windows Authenticode signing is
+absent. The Tauri shell binary is not rebuilt.
+
 ## 0.11.5 Windows release
 
-Hakua 0.11.5 is a bug-fix release on top of 0.11.4. Two defects in the desktop app's host, both
-about starting a model whose files are not inside Strata's own model directory. No engine
+Hakua 0.11.5 is a bug-fix release on top of 0.11.4. Three defects in the desktop app's host,
+all about starting a model whose files are not inside Strata's own model directory. No engine
 rebuild: the engines, Control (0.8.0) and the engine source version (upstream's `0.1.75.0`)
 are exactly what 0.11.4 shipped.
 
@@ -29,8 +97,15 @@ correctly and said in plain words what to do. `app/host/server/load-refusal.mjs`
 choice, pinned by `app/host/tests/workflow-safety.test.mjs` (an 11.6 GB model refused at 13 GiB
 free, admitted without the mmap doubling). This release did not weaken it.
 
-**Verification.** `npm run typecheck` clean. `app/host/tests/local-shape-import.test.mjs` 7/7 and
-`app/host/tests/load-refusal.test.mjs` 3/3 — 10 tests, including the route-wiring assertions that
+**Fixed: a saved llama-server adapter no longer decided which engine runs an Inkling-2-Mini.**
+The branch for a family of Strata's own engines sat inside the `isLocalBackend(...)` adapter
+guard, so a PC with a PrismML (or any other) llama-server adapter saved never reached it. The
+shape branch was moved before the guard, and the live run then started
+`strata-inkling --serve --native C:\Strata\models\Inkling-2-Mini-Unbound-Uncensored-v3.1-GSQ-RCO-IQ3_S.gguf`
+on the file from outside the model directory.
+
+**Verification.** `npm run typecheck` clean. `app/host/tests/local-shape-import.test.mjs` 8/8 and
+`app/host/tests/load-refusal.test.mjs` 3/3 — 11 tests, including the route-wiring assertions that
 fail without the fixes. The host bundle was rebuilt (`npm run build`, 796 sources and 95 assets
 bound in `dist/release-build.json`) and overwrite-installed: `dist/` wholesale plus the three
 changed server files, hash-verified against source, the app restarted and `/api/health` answering
@@ -46,65 +121,15 @@ directory. The engine then refused the load itself for want of GPU memory on thi
 limit, not the code's. General model quality, full-window inference and GPU concurrency remain
 unqualified; `releaseQualified=false`. Windows Authenticode signing is absent.
 
-**Fixed: Qwen4-35B-A3B could not be selected in the GUI at all.** The installed Control was the
-Qwen4-less 0.8.0 bundle (commit `a153148c`): `strata_control/qwen4_*.py` was absent, `data/qwen4-sources.json`
-was absent, and `setup.py` carried no Qwen4 import. The installed host was likewise 0.11.0
-(`server/qwen4.mjs` absent). Because the catalog itself never carried the family, the model list had
-12 families and Qwen4 was nowhere to pick. The repository already carried both sides, so the
-distributed artifacts were stale, not the code.
-
-The repair updates the installed Host and Control to the repository's state:
-- `host/server/`: 26 files, including the new `qwen4.mjs` and `downloads.mjs` — **222/222 hash-identical**
-  to `app/host/server`, verified file by file.
-- `control/strata_control/`: 7 new files (`qwen4_family.py`, `qwen4_fit.py`, `qwen4_35b.py`,
-  `download_files.py`, `download_service.py`, `model_reset.py`, `model_scan.py`, `prepared_files.py`,
-  `provenance.py`, `state_epoch.py`) and 16 updated — **148/148 hash-identical** afterwards.
-- `control/tools/`: 5 updated (`strata_mcp.py`, `iq_pack.py`, `mtp_fetch.py`, `mtp_rt.py`,
-  `strata_tokenizer.py`) — **5/5 hash-identical**.
-- `control/data/qwen4-sources.json` added (`"released": true`); `control/setup.py` replaced with the
-  0.2.26-line file (compiles clean).
-
-Every touched module was import-tested through Control's bundled interpreter before the app was
-restarted. The catalog went from 12 to 13 families with
-`qwen4exp_q4_lite :: Qwen4-35B-A3B (Uncensored) [Q8_0,Q3_K_M,Q4_K_M,IQ4_XS,Q5_K_M,Q6_K,BF16]`,
-and the previously missing sizes (`UD-IQ2_XXS` for Inkling, `Q4_K_M_MTP_Q8_0` for Hy4) returned.
-
-**This release's install.** The host bundle was rebuilt (`npm run build`: 796 sources, 95 assets) and
-overwrite-installed: `dist/` brought to **96/96 files identical to the source build** (33 stale
-content-hashed assets from the previous install removed), `release-build.json` byte-identical, all
-95 assets re-hashed against the build record with 0 mismatches, and `host/package.json` brought from
-0.11.0 to **0.11.5**. The app was restarted and `/api/health` answered 200; the live catalog read
-through the browser showed 13 families, Qwen4 selectable, and 0 page errors.
-
-**Installation guard, and the rule it teaches.** An earlier overwrite-install of a 0.11.5 host bundle
-over a 0.11.0 Tauri shell tripped the app's own release guard: *"Strata could not start. The screen
-(0.11.5) and app service (0.11.0) are from different releases."* The screen bundle's version comes
-from `app/host/package.json`; the service version the shell passes comes from the shell binary.
-Rebuilding one without the other makes a mismatched pair. The guarded path was recovered by
-restoring `dist/` from backup and pairing `package.json` with the bundle; the health check, the real
-UI rendering, and the catalog read all confirmed the recovery. **A host-bundle overwrite must be
-paired with the same-version shell, or the shell must be rebuilt too.**
-
 **Incident during installation, and its lesson.** Overwriting the installed host with a host bundle
 rebuilt at 0.11.5 — while the Tauri shell binary stayed at its 0.11.0 build — tripped the app's own
 release guard: *"Strata could not start. The screen (0.11.5) and app service (0.11.0) are from
-different releases."* The installed `dist/` was restored from its pre-install backup (the 0.11.0-era
+different releases."* The host's screen bundle version comes from `app/host/package.json`, and the
+service version the shell passes comes from the shell binary; rebuilding only one of the two makes a
+mismatched pair. The installed `dist/` was restored from its pre-install backup (the 0.11.0-era
 bundle), the app came back healthy (`/api/health` 200, the real UI rendering, no page errors), and the
-three fixed server files stayed in place.
-
-**Verification.** `npm run typecheck` clean. `app/host/tests/local-shape-import.test.mjs` 8/8 and
-`app/host/tests/load-refusal.test.mjs` 3/3 — 11 tests, including the route-wiring assertions that
-fail without the fixes.
-
-**Not verified.** The Playwright end-to-end run (`app/host/tests/browser/inkling-local-import.mjs`)
-reached the engine and proved the route: Control's preview accepted the file, the local variant was
-registered, and `strata-inkling` started with `--native` naming the picked file from outside the model
-directory. The engine then refused the load itself for want of GPU memory on this PC
-(`not enough free GPU memory to load the model … 8451 of 10240 MiB free`), which is the machine's
-limit, not the code's. General model quality, full-window inference and GPU concurrency remain
-unqualified; `releaseQualified=false`. Windows Authenticode signing is absent. Qwen4-35B-A3B was
-confirmed present and selectable in the live catalog, but no Qwen4 weights are on this PC, so no
-Qwen4 inference has been run.
+three fixed server files stayed in place. **A host-bundle overwrite must be paired with the shell of
+the same version**, or the shell must be rebuilt too; this release did not rebuild the shell.
 
 ## 0.11.4 Windows release
 

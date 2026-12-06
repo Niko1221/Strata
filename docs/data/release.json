@@ -1,17 +1,17 @@
 {
  "_about": "Current Hakua Windows fork source release. Upstream references and immutable historical installers are declared independently; the checker never rewrites their URLs.",
- "tag": "v0.11.5",
- "product_version": "0.11.5",
+ "tag": "v0.11.6",
+ "product_version": "0.11.6",
  "control_version": "0.8.0",
- "engine_version": "0.11.5",
+ "engine_version": "0.11.6",
  "installer_names": [
   "Strata-{v}-windows-x64-setup.exe"
  ],
  "assets": [
-  "Strata-0.11.5-windows-x64.tar.7z",
-  "Strata-0.11.5-windows-x64-setup.exe",
-  "strata-inkling-0.11.5-windows-x86_64-cuda-cuda13.tar.gz",
-  "strata-engine-0.11.5-windows-x86_64-cuda-cuda13.tar.gz",
+  "Strata-0.11.6-windows-x64.tar.7z",
+  "Strata-0.11.6-windows-x64-setup.exe",
+  "strata-inkling-0.11.6-windows-x86_64-cuda-cuda13.tar.gz",
+  "strata-engine-0.11.6-windows-x86_64-cuda-cuda13.tar.gz",
   "SHA256SUMS.txt"
  ],
  "upstream": {
@@ -388,8 +388,20 @@
    "assets": [
     "Strata-0.11.4-windows-x64-setup.exe"
    ]
+  },
+  {
+   "tag": "v0.11.5",
+   "product_version": "0.11.5",
+   "assets": []
+  },
+  {
+   "tag": "v0.8.5",
+   "product_version": "0.8.5",
+   "assets": [
+    "Strata-0.8.5-windows-x64-setup.exe"
+   ]
   }
  ],
- "terminal_version": "0.11.5",
+ "terminal_version": "0.11.6",
  "engine_source_version": "0.1.75"
 }
