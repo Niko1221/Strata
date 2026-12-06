@@ -44,6 +44,8 @@ struct BufferImpl {
     VkDeviceMemory mem = VK_NULL_HANDLE;
     void* mapped = nullptr;         // persistent map (host-visible+coherent on UMA)
     bool imported = false;          // wrap() of host pages, not owned memory
+    VkDeviceSize size = 0;
+    std::vector<BufferImpl*> subs;  // chunked wrap > maxStorageBufferRange
 };
 
 struct PipelineImpl {
@@ -74,6 +76,8 @@ struct Context::Impl {
     bool coopmat = false;
     uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
     uint32_t device_local_host_visible_type = UINT32_MAX;
+    uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
+    PFN_vkGetMemoryHostPointerPropertiesEXT get_mem_host_ptr_props = nullptr;
 
     std::vector<LibraryImpl> libs;
     std::unordered_map<size_t, PipelineImpl> pipe_cache;
@@ -195,6 +199,14 @@ Context::Context() : impl_(new Impl) {
     defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
         i.coopmat = cm.cooperativeMatrix == VK_TRUE;
 #endif
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &emh;
+        vkGetPhysicalDeviceProperties2(i.phys, &p2);
+        i.host_import_align = emh.minImportedHostPointerAlignment;
+        i.get_mem_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)
+            vkGetDeviceProcAddr(i.dev, "vkGetMemoryHostPointerPropertiesEXT");
     }
     vkGetDeviceQueue(i.dev, i.qfamily, 0, &i.queue);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -216,7 +228,7 @@ Context::~Context() {
             for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second.mod, nullptr);
         for (auto* b : impl_->bufs) {
             vkDestroyBuffer(impl_->dev, b->buf, nullptr);
-            if (!b->imported) vkFreeMemory(impl_->dev, b->mem, nullptr);
+            if (b->mem) vkFreeMemory(impl_->dev, b->mem, nullptr);
             delete b;
         }
         if (impl_->pool) vkDestroyCommandPool(impl_->dev, impl_->pool, nullptr);
@@ -240,13 +252,20 @@ uint64_t Context::recommended_working_set() const {
 }
 uint64_t Context::max_buffer_length() const { return impl_->max_storage_range; }
 
+bool Context::has_family_apple(int) const {
+    return impl_->props.deviceName &&
+           std::strstr(impl_->props.deviceName, "Apple") != nullptr;
+}
+
+bool Context::supports_vulkan4() const { return impl_->coopmat; }
+
 Buffer Context::alloc(size_t bytes) {
     Impl& i = *impl_;
     BufferImpl* b = new BufferImpl;
     VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bci.size = bytes;
-    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
-                VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     vk_check(vkCreateBuffer(i.dev, &bci, nullptr, &b->buf), "vkCreateBuffer");
     VkMemoryRequirements req;
@@ -270,18 +289,80 @@ Buffer Context::alloc(size_t bytes) {
 
 Buffer Context::wrap(void* page_aligned, size_t bytes) { return wrap(page_aligned, bytes, 0); }
 
-Buffer Context::wrap(void* page_aligned, size_t bytes, size_t /*max_span*/) {
+Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
     Impl& i = *impl_;
-    // VK_EXT_external_memory_host import; if unavailable, copy into alloc().
-    // Phase 1 keeps the fallback loud in stderr so port gaps are visible.
-    static bool warned = false;
-    if (!warned) {
-        std::fprintf(stderr, "strata-vk: wrap(): host-import path pending; staging via alloc\n");
-        warned = true;
+    Buffer r;
+    const uint64_t pg = i.host_import_align;
+    const uint64_t need_align = pg ? pg : 4096;
+    const bool aligned = ((uintptr_t)page_aligned % need_align) == 0;
+    if (aligned && i.get_mem_host_ptr_props) {
+        // VK_EXT_external_memory_host zero-copy import.
+        const uint64_t span = (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
+        const uint64_t hw = i.max_storage_range ? i.max_storage_range : ~0ull;
+        const uint64_t cap = std::min<uint64_t>(span, hw);
+        const uint64_t ovlp = std::min<uint64_t>(cap / 4, 256ull << 20);  // Metal-style chunk overlap
+        const uint64_t n_chunks = (bytes + cap - 1) / cap;
+        BufferImpl* top = new BufferImpl;
+        top->size = bytes;
+        r.handle = top; r.ptr = page_aligned; r.bytes = bytes;
+        r.chunks = std::make_shared<std::vector<void*>>();
+        r.stride = cap;
+        for (uint64_t c = 0; c < n_chunks; ++c) {
+            const uint64_t coff = c * cap;
+            const uint64_t clen = std::min<uint64_t>(bytes - coff, cap + (c + 1 < n_chunks ? ovlp : 0));
+            uint8_t* cp = (uint8_t*)page_aligned + coff;
+            VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+            VkResult hr = i.get_mem_host_ptr_props(
+                i.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, cp, &hp);
+            if (hr != VK_SUCCESS || !hp.memoryTypeBits) { delete top; goto staged; }
+            int32_t mti = -1;
+            for (uint32_t t = 0; t < 32; ++t)
+                if ((hp.memoryTypeBits >> t) & 1u) {
+                    if ((int32_t)t == (int32_t)i.device_local_host_visible_type) { mti = t; break; }
+                    if (mti < 0) mti = (int32_t)t;
+                    if ((int32_t)t == (int32_t)i.host_visible_type) { mti = t; break; }
+                }
+            if (mti < 0) { delete top; goto staged; }
+            BufferImpl* b = new BufferImpl;
+            b->size = clen;
+            b->imported = true;
+            VkExternalMemoryBufferCreateInfo emb{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+            emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+            bci.pNext = &emb;
+            bci.size = clen;
+            bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+            if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) { delete b; delete top; goto staged; }
+            VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+            imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+            imp.pHostPointer = cp;
+            VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+            mai.pNext = &imp;
+            mai.allocationSize = clen;
+            mai.memoryTypeIndex = (uint32_t)mti;
+            if (vkAllocateMemory(i.dev, &mai, nullptr, &b->mem) != VK_SUCCESS ||
+                vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS) {
+                vkDestroyBuffer(i.dev, b->buf, nullptr);
+                delete b; delete top; goto staged;
+            }
+            b->mapped = cp;
+            top->subs.push_back(b);
+            impl_->bufs.push_back(b);
+            r.chunks->push_back(b);
+        }
+        return r;
     }
-    Buffer r = alloc(bytes);
-    std::memcpy(r.ptr, page_aligned, bytes);
-    return r;
+staged:
+    {
+        static bool warned = false;
+        if (!warned) {
+            std::fprintf(stderr, "strata-vk: wrap(): host-import unavailable; staging via alloc\n");
+            warned = true;
+        }
+        Buffer a = alloc(bytes);
+        std::memcpy(a.ptr, page_aligned, bytes);
+        return a;
+    }
 }
 
 Buffer Context::wrap_ranges(void* page_aligned,
@@ -307,7 +388,7 @@ void Context::free(Buffer& b) {
     Impl& i = *impl_;
     BufferImpl* bi = (BufferImpl*)b.handle;
     vkDestroyBuffer(i.dev, bi->buf, nullptr);
-    if (!bi->imported) vkFreeMemory(i.dev, bi->mem, nullptr);
+    if (bi->mem) vkFreeMemory(i.dev, bi->mem, nullptr);
     allocated_ -= b.bytes;
     delete bi;
     b.handle = nullptr; b.ptr = nullptr; b.bytes = 0;
@@ -517,20 +598,23 @@ static std::vector<std::pair<uint32_t, uint32_t>> reflect_bindings(
 
 Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Constants& c) {
     Impl& i = *impl_;
-    if (lib < 0 || lib >= (int)i.libs.size()) fatal("pipeline", "bad library id");
+    if (lib < 0 || lib >= (int)i.libs.size()) {
+        Pipeline p; p.name = fn; return p;  // unbuilt optional lib (dspark/mpp/vision)
+    }
     auto mit = i.libs[lib].mods.find(fn);
-    VkShaderModule mod = VK_NULL_HANDLE;
-    if (mit != i.libs[lib].mods.end()) mod = mit->second.mod;
-    else if (!i.libs[lib].mods.empty()) mod = i.libs[lib].mods.begin()->second.mod;
-    if (!mod) fatal("pipeline", "no module for " + fn);
+    if (mit == i.libs[lib].mods.end()) {
+        // Unported kernel: return a null pipeline. The runner aliases misses
+        // to generic equivalents; dispatching one is a fatal port bug.
+        Pipeline p;
+        p.name = fn;
+        return p;
+    }
+    VkShaderModule mod = mit->second.mod;
 
     PipelineImpl* p = new PipelineImpl;  // owned by pipe_cache copy; Phase 1 leaks on uncached reuse
     // Descriptor layout from SPIR-V reflection: exactly the storage-buffer
     // bindings the shader declares, with their array sizes.
-    const LibraryImpl::Mod* mm = nullptr;
-    if (mit != i.libs[lib].mods.end()) mm = &mit->second;
-    else if (!i.libs[lib].mods.empty()) mm = &i.libs[lib].mods.begin()->second;
-    if (mm) p->bindings = reflect_bindings(mm->spv);
+    p->bindings = reflect_bindings(mit->second.spv);
     std::vector<VkDescriptorSetLayoutBinding> lbs;
     for (auto& bc : p->bindings) {
         VkDescriptorSetLayoutBinding lb{};
@@ -624,6 +708,8 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
 
     for (size_t k = 0; k < count; ++k) {
         const Dispatch& d = ds[k];
+        if (!d.p || !d.p->handle)
+            fatal("run_graph", "dispatch of unbound pipeline (unported kernel path)");
         require_fit(d);
         PipelineImpl* p = (PipelineImpl*)d.p->handle;
         if (d.barrier && k) {
@@ -652,6 +738,19 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         std::vector<VkDescriptorBufferInfo> infos;
         infos.reserve(64);  // keep pointer-stable for wrs
         size_t next_decl = 0;  // next declared binding slot (ascending)
+        // Chunked wrap (>maxStorageBufferRange): pick the sub-buffer owning
+        // the byte offset, rebase locally, clamp range to the sub-buffer tail.
+        auto resolve = [](const Buffer* b, size_t off,
+                          const BufferImpl*& impl, VkDeviceSize& local) {
+            impl = (const BufferImpl*)b->handle;
+            local = off;
+            if (b->chunks && !b->chunks->empty()) {
+                size_t idx = b->stride ? off / b->stride : 0;
+                if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
+                impl = (const BufferImpl*)(*b->chunks)[idx];
+                local = (VkDeviceSize)(off - idx * b->stride);
+            }
+        };
         for (const Arg& a : d.args) {
             if (!a.buf) {  // inline bytes -> push constants
                 if (pc_len + a.bytes.size() > sizeof(pc_bytes))
@@ -676,12 +775,14 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             if (a.bind < 0) next_decl = di + 1;  // only sequential args advance
             const uint32_t want = p->bindings[di].second;
             const uint32_t base = (uint32_t)infos.size();
-            const BufferImpl* first = (BufferImpl*)a.buf->handle;
             for (uint32_t e = 0; e < want; ++e) {
-                const BufferImpl* bi = (e == 0) ? first
-                    : (e <= (uint32_t)(a.n_bufs - 1) && a.extra[e - 1]
-                        ? (BufferImpl*)a.extra[e - 1]->handle : first);
-                VkDescriptorBufferInfo dbi{bi->buf, a.off, VK_WHOLE_SIZE};
+                const Buffer* src = (e == 0) ? a.buf
+                    : (e <= (uint32_t)(a.n_bufs - 1) ? a.extra[e - 1] : a.buf);
+                const BufferImpl* bi;
+                VkDeviceSize local;
+                resolve(src, a.off, bi, local);
+                VkDescriptorBufferInfo dbi{bi->buf, local,
+                    (bi->size > local) ? (bi->size - local) : 1};
                 infos.push_back(dbi);
             }
             VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};

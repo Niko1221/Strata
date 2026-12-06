@@ -1,0 +1,18 @@
+// ink_sconv4_prefill_commit.comp - port of ink_metal_ops.metal:ink_sconv4_prefill_commit
+// grid ceil(C/256), 256 threads.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer XI { float x_in[]; };
+layout(set=0, binding=1) buffer HP { float hist_pool[]; };
+layout(push_constant) uniform PC { int slot; int M; int C; } pc;
+
+void main() {
+    const int c = int(gl_GlobalInvocationID.x);
+    if (c >= pc.C) return;
+    const uint hb = uint(pc.slot) * 3u * uint(pc.C);
+    const float o0 = hist_pool[hb + uint(c)];
+    const float o1 = hist_pool[hb + uint(pc.C) + uint(c)];
+    const float o2 = hist_pool[hb + 2u * uint(pc.C) + uint(c)];
+    hist_pool[hb + uint(c)]               = (pc.M >= 3) ? x_in[uint(pc.M - 3) * uint(pc.C) + uint(c)] : (pc.M == 2 ? o2 : o1);
+    hist_pool[hb + uint(pc.C) + uint(c)]  = (pc.M >= 2) ? x_in[uint(pc.M - 2) * uint(pc.C) + uint(c)] : o2;
+    hist_pool[hb + 2u * uint(pc.C) + uint(c)] = x_in[uint(pc.M - 1) * uint(pc.C) + uint(c)];
+}

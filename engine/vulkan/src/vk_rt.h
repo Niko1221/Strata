@@ -105,6 +105,15 @@ struct FlatArg {
         FlatArg a; a.val_len = sizeof(T);
         std::memcpy(a.val, &v, sizeof(T)); return a;
     }
+    static FlatArg from_arg(const Arg& a) noexcept {
+        FlatArg f;
+        f.buf = a.buf; f.off = a.off; f.bind = (int8_t)a.bind;
+        f.n_bufs = (uint8_t)a.n_bufs;
+        for (int i = 0; i < 3; ++i) f.extra[i] = a.extra[i];
+        f.val_len = (uint8_t)std::min<size_t>(a.bytes.size(), 64);
+        std::memcpy(f.val, a.bytes.data(), f.val_len);
+        return f;
+    }
 };
 
 struct FlatDispatch {
@@ -167,6 +176,11 @@ public:
     Buffer wrap_ranges(void* page_aligned, const std::vector<std::pair<size_t, size_t>>& ranges);
     void free(Buffer& b);
     uint64_t allocated() const { return allocated_; }
+    // Metal-parity shims (Vulkan has no residency/family distinctions):
+    Buffer alloc_untracked(size_t bytes) { return alloc(bytes); }
+    void enable_residency_set() {}
+    bool has_family_apple(int /*n*/) const;   // device name contains "Apple"
+    bool supports_vulkan4() const;            // cooperative-matrix present
 
     // Dispatch tapes: one VkCommandBuffer; vkCmdPipelineBarrier only before
     // Dispatches with `barrier` set (Metal concurrent-encoder equivalent).
