@@ -766,6 +766,24 @@ def flags_text(s: LaunchSettings, *, preset: str | None = None) -> str:
     return " ".join(parts)
 
 
+def tuning_label(s: LaunchSettings) -> str:
+    """What a launch plan can truthfully promise about its tuning choice."""
+    if s.family == QWEN4_FAMILY and s.tune != "skip" and qwen4_gguf_build(s) is None:
+        return "not available (Qwen4)"
+    if s.family in ("hy4-flash", "inkling-2-mini"):
+        return "built-in"
+    return s.tune
+
+
+def qwen4_gguf_build(s: LaunchSettings) -> str | None:
+    """The selected canonical Qwen4 GGUF build; never infer it from neighboring files."""
+    if s.family != QWEN4_FAMILY:
+        return None
+    from strata_control import qwen4_family
+    build = str(s.model or "").strip()
+    return build if build in qwen4_family.GGUF_BUILDS else None
+
+
 def slug(name: str) -> str:
     """A name safe for profile ids and file names: lowercase letters, digits, - and _, starting with a letter."""
     text = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9_-]+", "-", name.lower())).strip("-_") or "launch"

@@ -1,4 +1,4 @@
-"""Qwen4-35B-A3B in Control and `strata launch`: its engine is the shape component strata-q4-lite (a compile of the Strata engine), the Flash-Next drafter and tuner steps leave it alone,
+"""Qwen4-35B-A3B in Control and `strata launch`: its engine is the shape component strata-q4-lite (a compile of the Strata engine), the native `.strata` builds skip the Flash-Next tuner while GGUF builds use it,
 and --effort / --thinking / --loop / --ple / --mtp / --vision reach the run config the way serve reads them (strata_cli/launch/*, strata_control/qwen4_family.py and qwen4_fit.py).
 Ling, Inkling, Hy4 and the Qwen lists are checked unchanged at the end."""
 
@@ -50,6 +50,58 @@ class Which(unittest.TestCase):
         with mock.patch.object(R.Runner, "catalog", create=True) as cat:
             cat.strata.setup_module.return_value = mock.Mock(FAMILIES={"qwen": {}}, QWEN4_FAMILIES={FAM: {"title": "Qwen Qwen4-35B-A3B"}}, HY4_FAMILIES={}, INKLING_FAMILIES={}, LING32_FAMILIES={})
             self.assertEqual(runner_for(FAM).model_title(), "Qwen Qwen4-35B-A3B")
+
+    def test_only_qwen4_gguf_is_offered_to_the_existing_tuner(self):
+        gguf = runner_for(FAM, model="UD-Q4_K_XL", tune="quick")
+        strata = runner_for(FAM, model="Compact", tune="quick")
+        self.assertEqual(S.qwen4_gguf_build(gguf.s), "UD-Q4_K_XL")
+        self.assertIsNone(S.qwen4_gguf_build(strata.s))
+        self.assertEqual(S.tuning_label(gguf.s), "quick")
+        self.assertEqual(S.tuning_label(strata.s), "not available (Qwen4)")
+        self.assertEqual(S.LaunchSettings(family=FAM).tune, "skip")
+        seen = []
+        strata_runner = R.Runner(strata.s, emit=seen.append)
+        with mock.patch.object(strata_runner, "_spawn", side_effect=AssertionError(".strata build started tuner")):
+            strata_runner.tune()
+        self.assertTrue(any("not available for this Qwen4 build" in event.text for event in seen))
+
+    def test_selected_native_qwen4_stays_ineligible_with_neighboring_gguf(self):
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            (folder / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf").touch()
+            settings = S.LaunchSettings(family=FAM, model="Compact", model_path=str(folder), tune="quick")
+            self.assertIsNone(S.qwen4_gguf_build(settings))
+            self.assertEqual(S.tuning_label(settings), "not available (Qwen4)")
+            seen = []
+            runner = R.Runner(settings, emit=seen.append)
+            with mock.patch.object(runner, "_spawn", side_effect=AssertionError(".strata build started tuner")):
+                runner.tune()
+            self.assertTrue(any("not available for this Qwen4 build" in event.text for event in seen))
+
+    def test_quick_qwen4_gguf_uses_the_existing_tuner_command_without_hardware(self):
+        import json
+
+        r = R.Runner(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", tune="quick"), python="python")
+        r.retune = True
+        r.stop_own_server_for_tuning = mock.Mock()
+        process = mock.Mock()
+        process.poll.return_value = 0
+        process.returncode = 0
+        process.stdout.readlines.return_value = [json.dumps({"result": {"outcome": "default_confirmed"}})]
+        with tempfile.TemporaryDirectory() as td, mock.patch("strata_cli.launch.runner.launch_dir", return_value=Path(td)), mock.patch.object(r, "_spawn", return_value=process) as spawn:
+            r.tune()
+        command = spawn.call_args.args[0]
+        self.assertIn("tune", command)
+        self.assertIn("auto", command)
+        self.assertIn("--mode", command)
+        self.assertEqual(command[command.index("--mode") + 1], "quick")
+        self.assertEqual(command[command.index("auto") + 1], r.profile)
+        self.assertEqual(r.tune_word, "already fastest")
+
+    def test_default_skip_does_not_invoke_the_qwen4_gguf_tuner(self):
+        r = R.Runner(S.LaunchSettings(family=FAM, model="UD-Q4_K_XL"), python="python")
+        with mock.patch.object(r, "_spawn", side_effect=AssertionError("default skip started tuner")):
+            r.tune()
 
     def test_the_component_is_the_generic_shape_one(self):
         from strata_control import shape_engine, updater

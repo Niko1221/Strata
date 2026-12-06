@@ -1428,7 +1428,7 @@ class Runner:
         return self.s.family == qwen4_family.FAMILY
 
     def is_native_strata_family(self) -> bool:
-        """A custom native .strata engine family (Hy4-Flash, Inkling-2-Mini, Ling-3.2-Air or Qwen4-35B-A3B): built-in drafter and Vision shard, no external GGUF pack or Qwen tuner."""
+        """A family using a custom Strata engine path; Qwen4 also includes UD GGUF builds, which need a separate source check."""
         return self.is_hy4() or self.is_inkling() or self.is_ling32() or self.is_qwen4()
 
     def model_title(self) -> str | None:
@@ -2787,7 +2787,14 @@ class Runner:
     # ---- 4. tuning
     def tune(self) -> None:
         s = self.s
-        if s.tune == "skip" or self.is_native_strata_family() or S.is_hy4_gguf(s):   # Hy4-Flash and Inkling-2-Mini have no Qwen tuning knobs
+        if s.tune == "skip" or S.is_hy4_gguf(s):
+            return
+        if self.is_qwen4():
+            if S.qwen4_gguf_build(s) is None:
+                self.tune_word = "not available"
+                self.emit("tune", "Tuning is not available for this Qwen4 build; the standard settings will be used.", 100, level="warn", word=self.tune_word)
+                return
+        elif self.is_native_strata_family():
             return
         from strata_control import presets
         if not self.retune:
