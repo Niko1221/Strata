@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
             // (TN=64 tiles!). Prompts < 1024 tokens (incl. cmp27) remain 100% single-chunk bit-identical!
             if (bw::enabled(o.device) && o.mtp.empty() && o.parallel <= 1) {
                 if (gib >= 72.0) o.max_tokens = 4096;
-                else if (gib >= 28.0 && o.max_ctx <= 65536) o.max_tokens = 2048;
+                else if (gib >= 28.0 && o.max_ctx <= 262144) o.max_tokens = 2048;
                 else if (gib >= 14.0 && o.max_ctx <= 32768) o.max_tokens = 1024;
             }
         }
@@ -644,7 +644,16 @@ int main(int argc, char** argv) {
         const size_t sl = sc.model_base.find_last_of("/\\");
         if (sl != std::string::npos) sc.model_base = sc.model_base.substr(sl + 1);
         for (char& ch : sc.model_base) if (ch == ' ') ch = '_';
-        if (use_mtp) { sc.mtp = &mtp; sc.spec_k = std::min(8, std::max(1, o.spec)); sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = o.mtp_conf; if (o.mtp_conf > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1); }
+        if (use_mtp) {
+            int eff_spec = std::min(8, std::max(1, o.spec));
+            float eff_tau = o.mtp_conf;
+            if (bw::spec_boost_on(o.device) && eff_spec >= 2 && eff_spec < 4 && eff_tau <= 0.0f && eng.window_ok(5)) {
+                eff_spec = 4;
+                eff_tau = 0.25f;
+            }
+            sc.mtp = &mtp; sc.spec_k = eff_spec; sc.lookup.min_match = o.lookup; sc.lookup.max_t = o.lookup_max_t; sc.lookup.digit0 = o.num_digit0; sc.lookup.cons_single = o.lookup_cons; sc.lookup.mtp_tau = eff_tau;
+            if (eff_tau > 0.0f) sc.lookup.max_t = std::max(sc.lookup.max_t, sc.spec_k + 1);
+        }
         sc.slots = eng.slots();
         sc.n_embd = model.cfg.D;
         if (vision_on && eng.mm_enabled()) sc.vision = &vision;
@@ -731,12 +740,14 @@ int main(int argc, char** argv) {
             if (eo.profile) std::printf("MTP profile:\n%s", mtp.profile_report(true).c_str());
             if (eo.profile) std::printf("spec profile (prefill chunks + verify windows):\n%s", eng.profile_report(true).c_str());
             const bool same = out == sout;
+            const int show_k = st.K > 0 ? st.K : o.spec;
+            tot.K = std::max(tot.K, show_k);
             std::printf("  spec K=%d: %ld tokens, %ld rounds (%.2f tok/round), decode %.2f s (%.2f tok/s; verify %.1f ms/round, mtp %.1f ms/round, launch %.1f ms/round), prefill+mtp %.2f s -> %s",
-                        o.spec, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
+                        show_k, st.emitted, st.rounds, st.rounds ? (st.emitted - 1.0) / st.rounds : 0.0, st.total_ms / 1000.0, (st.emitted - 1) / std::max(1e-9, st.total_ms / 1000.0),
                         st.rounds ? st.verify_ms / st.rounds : 0.0, st.rounds ? st.mtp_ms / st.rounds : 0.0, st.rounds ? st.launch_ms / st.rounds : 0.0, sp, same ? "IDENTICAL" : "DIFFERENT");
             if (!same) std::printf(" (first difference at token %zu: plain %d, spec %d)", first_diff, first_diff < out.size() ? out[first_diff] : -1, first_diff < sout.size() ? sout[first_diff] : -1);
             std::printf("\n  acceptance per step:");
-            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
+            for (int j = 0; j < show_k; ++j) std::printf(" step%d %.3f (%ld/%ld)", j + 1, st.tried[j] ? double(st.accepted[j]) / st.tried[j] : 0.0, st.accepted[j], st.tried[j]);
             std::printf("\n");
             if (plist.size() == 1) {
                 std::printf("ids:");
@@ -755,10 +766,11 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
         }
         if (use_mtp) {
+            const int show_k = tot.K > 0 ? tot.K : o.spec;
             std::printf("SUMMARY: %d / %d prompts identical; plain %.2f tok/s, spec K=%d %.2f tok/s (x%.2f); %.2f tokens/round; acceptance per step:", n_same, n_run, plain_toks / std::max(1e-9, sum_plain_ms / 1000.0),
-                        o.spec, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0), (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),
+                        show_k, spec_toks / std::max(1e-9, sum_spec_ms / 1000.0), (spec_toks / std::max(1e-9, sum_spec_ms)) / (plain_toks / std::max(1e-9, sum_plain_ms)),
                         tot.rounds ? double(tot.emitted) / tot.rounds : 0.0);
-            for (int j = 0; j < o.spec; ++j) std::printf(" step%d %.3f", j + 1, tot.tried[j] ? double(tot.accepted[j]) / tot.tried[j] : 0.0);
+            for (int j = 0; j < show_k; ++j) std::printf(" step%d %.3f", j + 1, tot.tried[j] ? double(tot.accepted[j]) / tot.tried[j] : 0.0);
             std::printf("\n");
         }
         return n_same == n_run ? 0 : 3;

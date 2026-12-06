@@ -24,6 +24,11 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
                                 int rows, int K, const float* x, int N,
                                 float* out, int out_stride, int dev, cudaStream_t s);
 
+// Lossless FP16 -> FP32 cublasLt GEMM consuming pre-converted __half activations x_f16 [N][K] (used by fused HC4 prefill down-projection).
+bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, const float* ep,
+                                int rows, int K, const void* x_f16, int N,
+                                float* out, int out_stride, int dev, cudaStream_t s);
+
 // Eagerly load cublasLt and initialize device workspace during engine init so the first prompt chunk has zero cold-load penalty.
 void bw_prefill_warmup(int dev);
 

@@ -276,6 +276,11 @@ inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_
 inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", true); }        // 1-slice INT8 TC activations on FWHT-128 routed MoE & fallback dense prefill (FAST, 2x fewer MMAs + 0x4B400000 I2F)
 inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_GROUP", true); } // Expert-deduplicating grouped MoE for spec verify windows N=2..16 (bitwise identical)
 
+// Stage 7 switches (fused HC prefill, adaptive MTP spec boost, 16GB host-expert prefill staging)
+inline bool hc_prefill_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HC_PF", true); }     // Fused prefill HC4 (bit-exact norm+rot/act+rot in EXACT; zero-u/zero-hn FP16 TC in FAST)
+inline bool spec_boost_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_SPEC_BOOST", true) && !sub_lossless_on(dev, "STRATA_BW_Q4_FIXED_SPEC", false); } // Adaptive confidence-gated MTP K=4 (kill: STRATA_BW_Q4_FIXED_SPEC=1)
+inline bool host_stage_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HOST_STAGE", true); } // H2D DMA staging of host-overflow MoE experts during prefill (16GB cards, bitwise identical)
+
 // =====================================================================================================================
 // Blackwell sm_120 / sm_120a Host + Device Primitives
 // =====================================================================================================================

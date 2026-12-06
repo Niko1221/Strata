@@ -20,6 +20,8 @@ void hc_mix(const float* u, const float* hn, int N, int hc, int D, float* x, cud
 void hc_inject(float* h, const float* y, const float* raw, int N, int hc, int D, cudaStream_t s);
 // h[t][c*D + d] = x[t][d] for every branch c (the embedding repeated hc times)
 void hc_repeat(const float* x, int N, int hc, int D, float* h, cudaStream_t s);
+// Stage 7: Fused embed_s8k + fwht128 + hc_repeat in one launch (bit-exact, 0 intermediate x/xr traffic)
+void embed_fwht_hc_s8k(const uint8_t* embed_s8k, int D, const int* d_ids, int N, int hc, float* h_out, cudaStream_t s);
 
 // router: logits [N, E] -> softmax (fp32), top_k (ties: lower index), renormalised when norm_topk; idx [N, top_k] int, w [N, top_k] float
 void route_topk(const float* logits, int N, int E, int top_k, bool norm_topk, int* idx, float* w, cudaStream_t s);

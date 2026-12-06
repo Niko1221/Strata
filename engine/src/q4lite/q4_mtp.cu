@@ -1046,15 +1046,30 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
     const int max_k = bw::mtp_tree_on(eng.opt.device) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
+    // Blackwell adaptive confidence-gated MTP boost: when user didn't force --spec 1, expand K -> 4
+    // with cumulative confidence threshold tau=0.25 (stops early on hard tokens, hits 4-5 tok/rd on confident spans;
+    // 100% greedy bit-identical in EXACT=1 & FAST; kill switch STRATA_BW_Q4_FIXED_SPEC=1).
+    bool adaptive_boost = false;
+    int eff_K = K;
+    if (bw::spec_boost_on(eng.opt.device) && graphs && K >= 2 && K < 4 && eng.window_ok(5)) {
+        eff_K = 4;
+        adaptive_boost = true;
+    }
     st = SpecStats();
-    st.K = K;
+    st.K = eff_K;
     out.clear();
     eng.reset();
     mtp.reset();
     const int maxt = eng.opt.max_tokens;
     int cur = -1, d[8] = {0, 0, 0, 0, 0, 0, 0, 0}, am[16];
-    if (graphs && eng.window_ok(K + 1)) {
-        SpecDecoder dec(eng, mtp, K);
+    if (graphs && eng.window_ok(eff_K + 1)) {
+        SpecDecoder dec(eng, mtp, eff_K);
+        if (adaptive_boost) {
+            LookupCfg lc;
+            lc.mtp_tau = 0.25f;
+            lc.max_t = eff_K + 1;
+            dec.set_lookup(lc, 16);
+        }
         for (int done = 0; done < P;) {
             const int n = std::min(maxt, P - done);
             const bool last = done + n == P;

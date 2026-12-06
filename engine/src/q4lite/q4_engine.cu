@@ -153,6 +153,14 @@ struct Q4Engine::Impl {
     gpu::BwVheadScratch vhead_sc;
     gpu::BwMoeLru lru;
     bool lru_tried = false;
+    // Stage 7: 16GB partial-VRAM prefill H2D DMA stager (coalesced PCIe CE DMA into GDDR7, 100% bit-exact in EXACT & FAST)
+    uint8_t* pf_stage_buf = nullptr;
+    size_t pf_stage_cap = 0;
+    bool pf_stage_tried = false;
+    const uint8_t** d_pf_stage_slabs = nullptr;
+    const uint8_t** h_pf_slabs_cur = nullptr;
+    const uint8_t** h_pf_slabs_staged = nullptr;
+    size_t pf_slabs_n = 0;
     // --parallel: batch slots.  Slot 0's state lives in pos_ / ple_ctx / ple_hist; select_slot swaps the current slot's values into slots[cur] and loads the new one's.
     struct SlotSt { int pos = 0; int32_t ctx[2] = {0, 0}; float* hist = nullptr; std::vector<cudaGraphExec_t> gexec; std::vector<cudaGraphExec_t> gexec_bp; };
     int nslots = 1, cur = 0;
@@ -416,6 +424,13 @@ void Q4Engine::destroy() {
     gpu::bw_vhead_scratch_free(I.vhead_sc);
     I.lru.destroy();
     I.lru_tried = false;
+    if (I.pf_stage_buf) { cudaFree(I.pf_stage_buf); I.pf_stage_buf = nullptr; }
+    if (I.d_pf_stage_slabs) { cudaFree(I.d_pf_stage_slabs); I.d_pf_stage_slabs = nullptr; }
+    if (I.h_pf_slabs_cur) { cudaFreeHost(I.h_pf_slabs_cur); I.h_pf_slabs_cur = nullptr; }
+    if (I.h_pf_slabs_staged) { cudaFreeHost(I.h_pf_slabs_staged); I.h_pf_slabs_staged = nullptr; }
+    I.pf_stage_cap = 0;
+    I.pf_stage_tried = false;
+    I.pf_slabs_n = 0;
     I.slots.clear();
     I.nslots = 1;
     I.cur = 0;
@@ -548,6 +563,40 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.lru.init(*m_, opt.device, 384ULL << 20, lerr);
     }
     if (I.lru.active()) I.lru.sync_residency(*m_, I.s);
+    // Stage 7: Lazily allocate compact GDDR7 staging buffer for partial-VRAM prefill (N >= 64, 16GB 5080/5070 Ti)
+    if (!I.pf_stage_tried && N >= 64 && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
+        I.pf_stage_tried = true;
+        size_t freeb = 0, totb = 0;
+        if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (320ULL << 20)) {
+            const size_t avail = freeb - (256ULL << 20);
+            const size_t cap = std::min<size_t>(256ULL << 20, avail) & ~size_t(255);
+            const size_t nsl = static_cast<size_t>(c.n_layers) * static_cast<size_t>(c.n_exp);
+            if (cap >= (64ULL << 20) &&
+                cudaMalloc(&I.pf_stage_buf, cap) == cudaSuccess &&
+                cudaMalloc(&I.d_pf_stage_slabs, nsl * sizeof(const uint8_t*)) == cudaSuccess &&
+                cudaMallocHost(&I.h_pf_slabs_cur, nsl * sizeof(const uint8_t*)) == cudaSuccess &&
+                cudaMallocHost(&I.h_pf_slabs_staged, nsl * sizeof(const uint8_t*)) == cudaSuccess) {
+                I.pf_stage_cap = cap;
+                I.pf_slabs_n = nsl;
+                std::fprintf(stderr, "q4lite bw: prefill host-expert DMA stager ready (%.0f MiB GDDR7)\n", cap / 1048576.0);
+            } else {
+                (void)cudaGetLastError();
+                if (I.pf_stage_buf) { cudaFree(I.pf_stage_buf); I.pf_stage_buf = nullptr; }
+                if (I.d_pf_stage_slabs) { cudaFree(I.d_pf_stage_slabs); I.d_pf_stage_slabs = nullptr; }
+                if (I.h_pf_slabs_cur) { cudaFreeHost(I.h_pf_slabs_cur); I.h_pf_slabs_cur = nullptr; }
+                if (I.h_pf_slabs_staged) { cudaFreeHost(I.h_pf_slabs_staged); I.h_pf_slabs_staged = nullptr; }
+                I.pf_stage_cap = 0;
+                I.pf_slabs_n = 0;
+            }
+        }
+    }
+    const bool pf_stage_active = (N >= 64 && I.pf_stage_buf != nullptr && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs != nullptr);
+    if (pf_stage_active) {
+        cudaMemcpy(I.h_pf_slabs_cur, m_->d_slab_ptrs, I.pf_slabs_n * sizeof(const uint8_t*), cudaMemcpyDeviceToHost);
+        cudaMemcpyAsync(I.d_pf_stage_slabs, m_->d_slab_ptrs, I.pf_slabs_n * sizeof(const uint8_t*), cudaMemcpyDeviceToDevice, I.s);
+    }
+#else
+    const bool pf_stage_active = false;
 #endif
     if (n_logits > N || n_logits > opt.logits_rows) { err = "forward: n_logits too large"; return false; }
     const auto t0 = std::chrono::steady_clock::now();
@@ -590,6 +639,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     // ---- the pieces of a forward pass: every one is plain kernel launches (no host work, no sync), so a run of them can be captured into a CUDA graph
     auto f_embed = [&](cudaStream_t st) {
+        if (bw::enabled(opt.device) && !embd_in && !opt.capture && m_->embed.p && (D & 255) == 0) {
+            gpu::embed_fwht_hc_s8k(m_->embed.p, D, I.d_ids, N, c.hc, I.h, st);
+            return;
+        }
         if (m_->embed.p) L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
         else L::embed_s8k(I.d_embrows, D, I.d_iota, N, I.x, st);
         L::fwht128(I.x, I.xr, N, D, st);   // the embedding rows are stored in the FWHT-128 domain
@@ -617,14 +670,38 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
-            gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
-            L::fwht128(I.hn, I.rot, N, HD, st);
-            gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
-            gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
-            L::fwht128(I.t, I.trot, N, c.hc_rank, st);
-            gemv_dense(hw.up, I.trot, N, I.u, HD, st);
-            gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
-            if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+            bool fast_hc_done = false;
+#if !defined(STRATA_USE_HIP)
+            if (!no_fuse && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
+                c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
+                hw.down.p && hw.down.code == 8 && hw.up.p && hw.up.code == 8 && (!hw.inject.p || hw.inject.code == 8)) {
+                gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);
+                if (gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, I.rot, N, I.t, c.hc_rank, opt.device, st)) {
+                    gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, nullptr, I.trot, st);
+                    gpu::hc_prefill_up_mix_tc_f16(I.trot, hw.up.qp, hw.up.ep, hw.up.p, I.h, hw.norm, I.hn, c.hc, D, N, I.x, st);
+                    fast_hc_done = true;
+                }
+            }
+#endif
+            if (!fast_hc_done) {
+                if (!no_fuse && N >= 16 && bw::hc_prefill_on(opt.device) && D == 2048 && c.hc_rank == 256) {
+                    gpu::hc_norm_rot_prefill(I.h, hw.norm, c.hc, D, c.eps, N, I.hn, I.rot, st);
+                    gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+                    gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
+                    gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+                    gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+                    if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+                } else {
+                    gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
+                    L::fwht128(I.hn, I.rot, N, HD, st);
+                    gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+                    gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
+                    L::fwht128(I.t, I.trot, N, c.hc_rank, st);
+                    gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+                    gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+                    if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+                }
+            }
         }
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
@@ -661,6 +738,53 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
         const uint8_t* const* eff_slabs = (I.lru.active() && !m_->stager && N <= 4) ? I.lru.admit_and_fill(il, N * c.top_k, I.ridx, m_->d_slab_ptrs, m_->d_experts, st) : nullptr;
+#if !defined(STRATA_USE_HIP)
+        if (pf_stage_active && !eff_slabs) {
+            const int lb = il * c.n_exp;
+            const uint8_t** h_dst = I.h_pf_slabs_staged + lb;
+            size_t off = 0;
+            int e_i = 0;
+            bool staged_any = false;
+            while (e_i < c.n_exp) {
+                const int k = lb + e_i;
+                const uint8_t* sp = I.h_pf_slabs_cur[k];
+                const size_t bb = static_cast<size_t>(m_->experts[k].body_bytes);
+                const size_t ab = (bb + 255u) & ~size_t(255);
+                if (!m_->expert_in_vram[k] && sp && bb > 0 && off + ab <= I.pf_stage_cap) {
+                    // Coalesce adjacent contiguous host experts into one PCIe Copy-Engine DMA burst!
+                    size_t run_bytes = bb;
+                    const size_t off0 = off;
+                    h_dst[e_i] = I.pf_stage_buf + off;
+                    off += ab;
+                    int e_j = e_i + 1;
+                    while (e_j < c.n_exp) {
+                        const int kj = lb + e_j;
+                        const uint8_t* spj = I.h_pf_slabs_cur[kj];
+                        const size_t bbj = static_cast<size_t>(m_->experts[kj].body_bytes);
+                        const size_t abj = (bbj + 255u) & ~size_t(255);
+                        if (!m_->expert_in_vram[kj] && spj == sp + run_bytes && (run_bytes & 255u) == 0 && bbj == abj && off + abj <= I.pf_stage_cap) {
+                            h_dst[e_j] = I.pf_stage_buf + off;
+                            run_bytes += bbj;
+                            off += abj;
+                            ++e_j;
+                        } else {
+                            break;
+                        }
+                    }
+                    cudaMemcpyAsync(I.pf_stage_buf + off0, sp, run_bytes, cudaMemcpyDefault, st);
+                    staged_any = true;
+                    e_i = e_j;
+                } else {
+                    h_dst[e_i] = sp;
+                    ++e_i;
+                }
+            }
+            if (staged_any) {
+                cudaMemcpyAsync(I.d_pf_stage_slabs + lb, h_dst, static_cast<size_t>(c.n_exp) * sizeof(const uint8_t*), cudaMemcpyHostToDevice, st);
+                eff_slabs = I.d_pf_stage_slabs;
+            }
+        }
+#endif
         gpu::Q8Blk* q8_in = (I.xr_q8 && N <= 64) ? I.xr_q8 : nullptr;
         gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
         const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : (I.win_mode ? 0 : opt.moe_tc_min_n);
@@ -1072,7 +1196,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         f_hc_read(Ly.hc_mlp, false, s);
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        f_moe(il, s);
+        const bool fuse_pf_mi = bw::enabled(opt.device) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p;
+        f_moe(il, s, fuse_pf_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
@@ -1086,7 +1211,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
         }
-        f_inject(s);
+        if (!fuse_pf_mi) f_inject(s);
         capture(il, "h_out", I.h, HD);
         return true;
     };

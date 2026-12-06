@@ -845,8 +845,10 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
         return ws.plans.emplace(key, pl).first->second;
     };
 
-    // Prefer Strata-native per-token x per-row INT8 cublasLtMatmul (CUBLAS_COMPUTE_32I, 1,676 TOPS) when enabled & 4-aligned
-    const bool try_i8 = bw::lt_i8_on(dev) && ((rows & 3) == 0) && ((N & 3) == 0) && ((out_stride & 3) == 0);
+    // Prefer Strata-native per-token x per-row INT8 cublasLtMatmul (CUBLAS_COMPUTE_32I, 1,676 TOPS) when enabled & safe:
+    // Exclude K > 4096 (4-branch HC concatenated streams have disparate norms -> global INT8 scale drifts KL!) and small rows/K < 512 (FP16 cublasLt is faster & exact).
+    const bool try_i8 = bw::lt_i8_on(dev) && rows >= 512 && K >= 512 && K <= 4096 &&
+                        ((rows & 3) == 0) && ((N & 3) == 0) && ((out_stride & 3) == 0);
     if (try_i8) {
         const BwPrefillWs::Plan& pl_i8 = get_or_build_plan(true);
         if (pl_i8.valid) {
@@ -906,6 +908,96 @@ bool bw_dense_gemm_cublaslt_fp8(const uint8_t* W, int code, const int8_t* qp, co
     const float alpha = 1.0f, beta = 0.0f;
     const CublasStatus st = g_lt_api.matmul(
         ws.lt, pl.desc, &alpha, ws.w_f16, pl.la, ws.x_f16, pl.lb,
+        &beta, out, pl.lc, out, pl.lc, &pl.algo, ws.lt_ws, ws.lt_ws_bytes, s);
+    return st == 0;
+#endif
+}
+
+bool bw_dense_gemm_cublaslt_x16(const uint8_t* W, int code, const int8_t* qp, const float* ep,
+                                int rows, int K, const void* x_f16, int N,
+                                float* out, int out_stride, int dev, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    (void)W; (void)code; (void)qp; (void)ep; (void)rows; (void)K; (void)x_f16; (void)N; (void)out; (void)out_stride; (void)dev; (void)s;
+    return false;
+#else
+    if (!bw::cublaslt_on(dev) || !x_f16) return false;
+    const bool ok_code = (code == 8 && ((qp && ep) || W)) || (code == 6 && W);
+    if (!ok_code || N < 16 || rows < 64 || K < 256 || (K & 255) != 0) return false;
+
+    std::lock_guard<std::mutex> lk(g_bw_pf_mu);
+    g_lt_api.init();
+    if (!g_lt_api.ok) return false;
+
+    BwPrefillWs& ws = bw_pf_map()[dev];
+    if (!ws.lt) {
+        if (g_lt_api.create(&ws.lt) != 0 || !ws.lt) return false;
+        ws.lt_ws_bytes = 32ull * 1024 * 1024;
+        if (cudaMalloc(&ws.lt_ws, ws.lt_ws_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            ws.lt_ws = nullptr;
+            ws.lt_ws_bytes = 0;
+        }
+    }
+
+    const size_t w_elems = static_cast<size_t>(rows) * K;
+    if (w_elems > ws.w_cap) {
+        cudaFree(ws.w_f16);
+        ws.w_f16 = nullptr; ws.w_cap = 0;
+        if (cudaMalloc(&ws.w_f16, w_elems * sizeof(__half)) != cudaSuccess) { (void)cudaGetLastError(); return false; }
+        ws.w_cap = w_elems;
+    }
+
+    const BwPrefillWs::Key key{rows, K, N, out_stride, 0};
+    auto it = ws.plans.find(key);
+    if (it == ws.plans.end()) {
+        BwPrefillWs::Plan pl{};
+        CublasLtMatmulPreference pref = nullptr;
+        const int opT = kCublasOpT, opN = kCublasOpN;
+        if (g_lt_api.matmul_desc_create(&pl.desc, kCublasCompute32F, kCudaR32F) == 0 &&
+            g_lt_api.matmul_desc_set_attr(pl.desc, kDescTransA, &opT, sizeof(opT)) == 0 &&
+            g_lt_api.matmul_desc_set_attr(pl.desc, kDescTransB, &opN, sizeof(opN)) == 0 &&
+            g_lt_api.layout_create(&pl.la, kCudaR16F, K, rows, K) == 0 &&
+            g_lt_api.layout_create(&pl.lb, kCudaR16F, K, N, K) == 0 &&
+            g_lt_api.layout_create(&pl.lc, kCudaR32F, rows, N, out_stride) == 0 &&
+            g_lt_api.pref_create(&pref) == 0) {
+            g_lt_api.pref_set_attr(pref, kPrefMaxWorkspaceBytes, &ws.lt_ws_bytes, sizeof(ws.lt_ws_bytes));
+            CublasLtMatmulHeuristicResult heur{};
+            int found = 0;
+            if (g_lt_api.get_heuristic(ws.lt, pl.desc, pl.la, pl.lb, pl.lc, pl.lc, pref, 1, &heur, &found) == 0 && found > 0) {
+                pl.algo = heur.algo;
+                pl.ws_need = heur.workspaceSize;
+                pl.valid = true;
+            }
+        }
+        if (pref) g_lt_api.pref_destroy(pref);
+        if (!pl.valid) {
+            if (pl.lc) g_lt_api.layout_destroy(pl.lc);
+            if (pl.lb) g_lt_api.layout_destroy(pl.lb);
+            if (pl.la) g_lt_api.layout_destroy(pl.la);
+            if (pl.desc) g_lt_api.matmul_desc_destroy(pl.desc);
+            pl = BwPrefillWs::Plan{};
+        }
+        it = ws.plans.emplace(key, pl).first;
+    }
+    const BwPrefillWs::Plan& pl = it->second;
+    if (!pl.valid) return false;
+
+    if (code == 8 && qp && ep) {
+        const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((w_elems / 16 + 255) / 256, 2048));
+        k_bw_qp_to_f16_v16<<<blk_w, 256, 0, s>>>(qp, ep, w_elems / 16, ws.w_f16);
+    } else if (code == 6) {
+        const size_t n_sb = w_elems / 256;
+        const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((n_sb * 32 + 255) / 256, 2048));
+        k_bw_s6k_to_f16<<<blk_w, 256, 0, s>>>(W, n_sb, ws.w_f16);
+    } else {
+        const size_t n_sb = w_elems / 256;
+        const unsigned blk_w = static_cast<unsigned>(std::min<size_t>((n_sb * 32 + 255) / 256, 2048));
+        k_bw_s8k_wire_to_f16<<<blk_w, 256, 0, s>>>(W, n_sb, ws.w_f16);
+    }
+
+    const float alpha = 1.0f, beta = 0.0f;
+    const CublasStatus st = g_lt_api.matmul(
+        ws.lt, pl.desc, &alpha, ws.w_f16, pl.la, x_f16, pl.lb,
         &beta, out, pl.lc, out, pl.lc, &pl.algo, ws.lt_ws, ws.lt_ws_bytes, s);
     return st == 0;
 #endif
