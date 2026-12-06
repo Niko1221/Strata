@@ -119,7 +119,8 @@ For a GitHub release the assets are flat: pack with `--url-prefix ""` and upload
 
 1. the signature of the feed (key ids it trusts: `strata_control/update_keys.json`, plus `STRATA_UPDATE_TRUSTED_KEYS` for a test setup, which
    the CLI announces);
-2. `channel`, `expires_at`, and `sequence` not lower than the last accepted feed (the downgrade guard for a replayed old feed);
+2. `channel`, `expires_at` when the feed has one (a release feed has none: `assemble_release.py --real` leaves it null unless
+   `--expires-days` is given), and `sequence` not lower than the last accepted feed (the downgrade guard for a replayed old feed);
 3. the engine package that fits **this** PC (`feed.select_engine`): platform, backend (CUDA / HIP / SYCL / Metal as detected),
    CUDA `archs` against the card (a `compute_NN` PTX entry covers newer cards), HIP `archs` against the card's gfx name,
    `min_driver` against the NVIDIA driver (this is how CUDA 13 beats CUDA 12 on a new driver and CUDA 12 is chosen on an old one),
