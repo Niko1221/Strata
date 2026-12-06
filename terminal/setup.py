@@ -12043,9 +12043,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     left = 0.0
     roles = ["shard1", "shard2", "mmproj"]                                        # the drafter is built, not downloaded (qwen4_gguf_mtp_rt); the picture file comes with the model whatever the box says
     files = qwen4_family.gguf_files(model)
+    mapped_files = own_file_map(a) if own else {}                                   # --gguf-file ROLE=PATH (strata scan found them by content): the person's files under any name, the same ones qwen4_gguf_fetch uses (#8217)
     main_here = True                                                                # the model's own two shards are already on the disk: a Load / Prepare of an existing model, not a fresh download
     for r in ("shard1", "shard2"):
-        p = folder / files[r][0].rsplit("/", 1)[-1]
+        p = mapped_files.get(r) or folder / files[r][0].rsplit("/", 1)[-1]
         if own and not qwen4_gguf_have(a, p, files[r][1]):
             p = qwen4_gguf_own_file(r, folder, model) or p
         main_here = main_here and qwen4_gguf_have(a, p, files[r][1])
@@ -12053,7 +12054,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
-        p = folder / base
+        p = mapped_files.get(r) or folder / base
         if own and not qwen4_gguf_have(a, p, files[r][1]):
             p = qwen4_gguf_own_file(r, folder, model) or p        # the person's own folder: shard 2 under its quant's name (#7881)
         if not qwen4_gguf_have(a, p, files[r][1]):
@@ -12150,7 +12151,6 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         cfg["backend"] = backend
     if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
         cfg["own_gguf_dir"] = str(folder)
-        mapped_files = own_file_map(a)
         if mapped_files:
             cfg["own_gguf_files"] = {r: str(p) for r, p in mapped_files.items()}
     if loop_path is not None:

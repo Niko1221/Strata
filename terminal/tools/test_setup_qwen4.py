@@ -598,6 +598,22 @@ class GgufBuild(unittest.TestCase):
         self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
         self.assertEqual(w["cfg"]["args"].count("--mtp"), 0)
 
+    def test_own_files_mapped_by_role_count_as_an_existing_model(self):
+        """#8217: shards under any name, given with --gguf-file ROLE=PATH (strata scan found them by content), are the model on the disk too: Drafting Auto leaves the draft layer out, as it does
+        for the same files under their own names."""
+        with tempfile.TemporaryDirectory() as d:
+            mine = Path(d) / "mine"
+            mine.mkdir()
+            (mine / "trunk-renamed.gguf").write_bytes(BLOB)
+            (mine / "ple-renamed.gguf").write_bytes(BLOB)
+            rc, w, says, ran, downloaded, root = self.run_install(gguf_dir=str(mine), gguf_file=[f"shard1={mine / 'trunk-renamed.gguf'}", f"shard2={mine / 'ple-renamed.gguf'}"])
+        self.assertEqual(rc, 0)
+        tools = [Path(next(x for x in c if x.endswith(".py"))).name for c in ran]
+        self.assertFalse([t for t in tools if t.startswith("mtp_")], tools)                    # no fetch, no pack, no runtime
+        self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+        self.assertFalse([u for u in downloaded if "00001-of" in u or "00002-of" in u], downloaded)    # the shards themselves are used where they are
+
     def test_naming_the_draft_layer_fetches_it_for_an_existing_model(self):
         for kw in ({"mtp": "on"}, {"drafting": "mtp"}):
             with self.subTest(kw=kw):
