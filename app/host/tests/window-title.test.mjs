@@ -17,7 +17,7 @@ test('formatWindowTitle shows app and engine versions cleanly', () => {
 test('the static HTML shell starts with Strata and only App.tsx syncs document.title', () => {
   assert.match(read('index.html'), /<title>Strata<\/title>/);
   assert.match(read('server/index.mjs'), /<title>Strata<\/title>/);
-  assert.match(read('../desktop/src-tauri/src/main.rs'), /WebviewWindowBuilder::new\(app, "main"[^\n]*\.title\("Strata"\)/);
+  assert.match(read('../desktop/src-tauri/src/main.rs'), /WebviewWindowBuilder::new\(app, "main"[^\n]*\.title\("The Strats"\)/);
   const hits = [];
   const walk = (dir) => {
     for (const name of readdirSync(dir)) {

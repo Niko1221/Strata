@@ -842,7 +842,7 @@ function macMemoryMeasure(pid){if(!Number.isInteger(Number(pid)))return null;try
   await refresh(true);
   return {summary:'The picture files are ready.'};
  }
- function noteSharedLoad(args,cfg){try{const serving=getStore().serving??{};updateStore({serving:{...serving,lastModel:args.model,lastProfile:args.resourceProfile??cfg.ui_resource_profile??serving.lastProfile??null,...(cfg.port?{port:cfg.port}:{})}});}catch{/* the engine is already running; sharing the choice is best effort */}}
+ function noteSharedLoad(args,cfg){try{const serving=getStore().serving??{};const lastProfile=args.resourceProfile??cfg.ui_resource_profile??serving.lastProfile??null;if(serving.lastModel===args.model&&serving.lastProfile===lastProfile&&(!cfg.port||serving.port===cfg.port))return;updateStore({serving:{...serving,lastModel:args.model,lastProfile,...(cfg.port?{port:cfg.port}:{})}});}catch{/* the engine is already running; sharing the choice is best effort */}}
  async function loadEngine(job,args){
   repairAllControlPaths();await refresh(true);if(job.state!=='running')return;const {entry,path:configFile}=recordFile(args.model);if(entry.retired)throw new Error(entry.retired.refusal);let config=checkedSettingsConfig(readFileSync(configFile,'utf8'));if(packaged&&!isNativeStrata(config)){const engine=await control.engine();if(!engine.usable)throw new Error(ENGINE_NOT_RECOGNISED+(engine.notice?` ${engine.notice}`:''));}if(!entry.ready){const error=missingFilesError(args.model,entry.missing);append(args.model,error.details[0]);throw error;}
   if(externalRunning().length)throw new Error('A Strata server is already running outside this UI. Stop it before loading here, or connect its API in Settings → Models.');

@@ -3,14 +3,14 @@ import './helpers/isolate-profile.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,readdirSync,realpathSync,rmSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createNativeControl} from '../server/native-control.mjs';
 import {nativeFixture} from './helpers/native-fixture.mjs';
 
 async function installedKv(config,{family='swift',listed=true}={}){
- const root=mkdtempSync(join(tmpdir(),'strata-installed-kv-')),install=join(root,'install'),data=join(root,'host'),calls=[];
+ const root=mkdtempSync(join(realpathSync(tmpdir()),'strata-installed-kv-')),install=join(root,'install'),data=join(root,'host'),calls=[];
  for(const dir of [install,data])mkdirSync(dir,{recursive:true});
  const path=join(install,'strata-swift-iq2_xs.json'),original=JSON.stringify(config);
  writeFileSync(path,original);

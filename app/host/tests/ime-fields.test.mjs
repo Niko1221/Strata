@@ -16,7 +16,10 @@ const load = async entry => {
 };
 const { imeKeys } = await load('src/lib/ime-keys.ts');
 const { createImeGuard, IME_COMMIT_WINDOW_MS } = await load('src/lib/ime-enter.ts');
-const page = createRequire(import.meta.url)(resolve(root, '../../terminal/serve/web/ime.js'));
+const pageModule = createRequire(import.meta.url)(resolve(root, '../../terminal/serve/web/ime.js'));
+// Under an ancestor package.json with "type":"module" (a home folder can have one) Node loads ime.js as ESM:
+// the CommonJS export guard never runs, but the script still puts its API on the global.
+const page = pageModule?.WINDOW_MS ? pageModule : globalThis.StrataIme;
 
 // each engine's commit, then the person's own Enter (t: the event's timeStamp in ms)
 const key = (t, k, keyCode = 13, isComposing = false) => ({ type: 'keydown', t, key: k, keyCode, isComposing });
