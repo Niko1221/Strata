@@ -222,9 +222,12 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_m(const float* __restrict__ t
 #pragma unroll
     for (int it = 0; it < IT; ++it) {
         const uint32_t ww[2] = {w[it].x, w[it].y};
+        const float4 ta = *reinterpret_cast<const float4*>(&trot[idx0]);
+        const float4 tb = *reinterpret_cast<const float4*>(&trot[idx0 + 4]);
+        const float ts[8] = {ta.x, ta.y, ta.z, ta.w, tb.x, tb.y, tb.z, tb.w};
         float s = 0.0f;
 #pragma unroll
-        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * trot[idx0 + j];
+        for (int j = 0; j < 8; ++j) s += static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu)) * ts[j];
         float acc = eff[it] * s;
 #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
@@ -277,9 +280,12 @@ __global__ void __launch_bounds__(256) k_hc_up_mix_mn(const float* __restrict__ 
         for (int j = 0; j < 8; ++j) wf[j] = static_cast<float>(static_cast<int8_t>((ww[j >> 2] >> (8 * (j & 3))) & 0xFFu));
 #pragma unroll
         for (int tk = 0; tk < NT; ++tk) {
+            const float4 ta = *reinterpret_cast<const float4*>(&trot[tk][idx0]);
+            const float4 tb = *reinterpret_cast<const float4*>(&trot[tk][idx0 + 4]);
+            const float ts[8] = {ta.x, ta.y, ta.z, ta.w, tb.x, tb.y, tb.z, tb.w};
             float s = 0.0f;
 #pragma unroll
-            for (int j = 0; j < 8; ++j) s += wf[j] * trot[tk][idx0 + j];
+            for (int j = 0; j < 8; ++j) s += wf[j] * ts[j];
             float acc = eff[it] * s;
 #pragma unroll
             for (int off = 16; off >= 1; off >>= 1) acc += __shfl_xor_sync(0xFFFFFFFFu, acc, off);
