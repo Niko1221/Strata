@@ -519,7 +519,16 @@ def installed_cards(base: dict | None, usable: list[dict] | None = None) -> list
     return cards or None
 
 
-def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int:
+def engine_backend() -> str | None:
+    """The engine backend of this computer ("cuda" / "hip" / "metal" / "sycl") as engine_component detects it; None when it cannot be told (that counts as cuda)."""
+    try:
+        from strata_control import engine_component
+        return engine_component.detect_backend()[0]
+    except Exception:                                        # noqa: BLE001 - no tool to ask: the default
+        return None
+
+
+def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backend: str | None = None) -> int:
     """"Fit to your card": the VRAM table (S.fit_parallel), except for a model with an engine path of its own (Qwen3.6-35B-A3B), whose
     engine refuses to start when the slots' sessions do not fit (#5239: 3 slots planned at 128K on a 24 GB card, 5.56 GiB each, the start
     failed after the download): there setup's own rule for that model and context decides (own_path_parallel_recommend; 0 = one at a time),
@@ -529,7 +538,7 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None) -> int
         from strata_control import qwen4_family
         build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
         if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
-            return qwen4_family.parallel_for(build, vram_gb, s.context, str(s.loop or "").lower() == "on", backend="cuda")      # (ensure_profile drops it for a backend that is not on the standalone host)
+            return qwen4_family.parallel_for(build, vram_gb, s.context, str(s.loop or "").lower() == "on", backend=backend or "cuda")      # the card's own backend: AMD (hip) is not measured, so 1 there (ensure_profile drops it for a backend that is not on the standalone host); None = cuda
     if s.family == "inkling-2-mini":
         # Every slot reserves K/V for the whole context; slots whose fp16 K/V does not fit next to the experts spill it to host RAM and a long session
         # reads half of it over PCIe (Olares, 3 slots at 32K on 24 GB: decode 86 -> 44 tok/s after 30K tokens). The table's number, but no more
@@ -637,6 +646,10 @@ def own_log_path(base: dict) -> str | None:
 WEB_SETTINGS_KEYS = ("reasoning_budget_tokens", "fit_max_tokens", "anthropic_thinking", "effort_position",
                      "slot_cache_mib", "conversation_cache_gb", "aliases", "idle_unload_s", "lazy_load", "engine_silence_s", "api_monitor")
 WEB_SAMPLING_KEYS = ("temperature", "top_p", "top_k", "min_p")     # the editable keys of the "sampling" block
+#: The thinking level of requests that name none (Qwen4's `effort`, the plain `thinking` switch of Qwen4 and Ling, the generic `reasoning_effort`). Kept apart from WEB_SETTINGS_KEYS
+#: because the Settings view does not edit them; they are carried the same way, but only when this launch names no level of its own (--effort / --thinking win), so a bare
+#: `strata launch` or a preset restart keeps the Off an earlier start ran with instead of going back to the installed config's High.
+EFFORT_KEYS = ("effort", "thinking", "ui_thinking_written", "reasoning_effort")
 
 #: Advanced-table options (--set, a preset's extra table) that the server reads from the run config, not from the
 #: engine's command line (serve/server.py). Written into the engine args they stop the engine: it knows no
@@ -750,7 +763,7 @@ def apply_user_defaults(cfg: dict, base: dict, defaults: dict) -> dict:
     return applied
 
 
-def carry_settings(cfg: dict, prev: dict | None) -> None:
+def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False) -> None:
     """The Settings-view values a person saved in this launch's config since its last start (the web page writes into
     the very file `strata launch` wrote): their standing choices, kept in the rebuilt config like a hand-edit. A value the user
     defaults file put there last time (and nobody changed since) is not carried: the defaults file as it is now decides it (#5858)."""
@@ -767,6 +780,10 @@ def carry_settings(cfg: dict, prev: dict | None) -> None:
         if key == "lazy_load" and prev[key] and cfg.get("vision"):
             continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
+    if not effort_asked:                                     # this launch says nothing about the thinking level: the one the last start ran with stays
+        for key in EFFORT_KEYS:
+            if key in prev and not untouched_default(key):
+                cfg[key] = prev[key]
     sampling = prev.get("sampling")
     if isinstance(sampling, dict):
         keep = {k: v for k, v in sampling.items() if k in WEB_SAMPLING_KEYS and not untouched_default(f"sampling.{k}")}
@@ -926,8 +943,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
         from strata_control import qwen4_family
         effort = qwen4_family.effort_of(s.effort) or qwen4_family.effort_of(s.thinking)       # --effort wins; --thinking on|off is the alias (high | off); nothing said: the saved one stays
         if effort:
-            cfg[qwen4_family.EFFORT_CONFIG_KEY] = effort
-            cfg["thinking"] = "off" if effort == "off" else "on"          # the plain switch beside it (an older serve reads only this one)
+            cfg.update(qwen4_family.effort_keys(effort))                  # the level, the plain switch beside it and the word that says the switch is this launch's own (serve/qwen4_kind.py _config_level)
         cfg.pop("mtp", None)
         q4_build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(cfg.get("args")))
         asked_mtp = s.mtp or {"off": "off", "mtp": "on"}.get(str(s.drafting or ""))       # `--drafting off|mtp` (the Docker image's DRAFTING, the launcher's drafter choice) is the same question for Qwen4: its drafter IS the MTP layer, so off clears the key and the mode word too (it used to leave the stale sidecar key to start `--mtp ... --spec 3`)
@@ -983,7 +999,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     from strata_control import draft_layer
     draft_layer.apply(cfg)                                   # "mtp": false (from the installed config too) never sits beside --mtp in the saved args (B10)
     apply_user_defaults(cfg, base, defaults or {})            # #5858: the user's run-defaults.json, below everything else
-    carry_settings(cfg, prev)                                # what the Settings view saved since the last start survives this launch
+    carry_settings(cfg, prev, effort_asked=bool(getattr(s, "effort", None) or getattr(s, "thinking", None)))      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name one)
     for key, value in server_set.items():                    # an explicit value from this command line beats what an earlier start saved
         if value is None:
             cfg.pop(key, None)
@@ -1842,10 +1858,7 @@ class Runner:
 
     def loop_backend(self) -> str | None:
         """The engine backend of this computer ("cuda" / "hip" / "metal"), for the Loop table (qwen4_family.LOOP_READY); None when it cannot be told (that counts as cuda)."""
-        try:
-            return engine_component.detect_backend()[0]
-        except Exception:                                    # noqa: BLE001 - no tool to ask: the default
-            return None
+        return engine_backend()                              # (the module had no `engine_component` name here: the NameError was swallowed and every computer counted as cuda)
 
     def other_copy(self) -> Path | None:
         """The data folder of an installed copy of this model that this launch does not use, else None: another --data-dir was given, and the
@@ -2710,7 +2723,7 @@ class Runner:
     def ensure_profile(self, config: Path) -> None:
         from strata_control import profiles
         name = self.profile
-        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel())
+        parallel = self.s.parallel if self.s.parallel else (getattr(self, "four_card_parallel", None) or self.catalog_parallel(config))
         if self.is_hy4() or self.is_ling32():
             parallel = None                                  # one request at a time (the engine has no slots)
         if self.is_qwen4():
@@ -2753,10 +2766,21 @@ class Runner:
             return False
         return "--batch" in args or "--slots" in args
 
-    def catalog_parallel(self) -> int | None:
+    def run_backend(self, config: Path | None = None) -> str | None:
+        """The backend this launch's engine runs on: the run config's own `backend` (setup writes it for everything but cuda), else the one detected on this computer; None counts as cuda."""
+        if config is not None:
+            try:
+                saved = read_config(config).get("backend")
+            except Exception:                                # noqa: BLE001
+                saved = None
+            if isinstance(saved, str) and saved.strip():
+                return saved.strip().lower()
+        return self.loop_backend()
+
+    def catalog_parallel(self, config: Path | None = None) -> int | None:
         try:
             comp = self.catalog.computer()
-            return fit_parallel_for(self.catalog, self.s, comp.main_vram_gb) if comp.usable_gpus else None
+            return fit_parallel_for(self.catalog, self.s, comp.main_vram_gb, self.run_backend(config)) if comp.usable_gpus else None
         except Exception:                                    # noqa: BLE001
             return None
 

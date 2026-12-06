@@ -543,6 +543,38 @@ MTP_AUTO_MIN_VRAM_GIB = 6.0        # the owner's rule (>= 6 GB); Q4-SMALL measur
 #: THE per-card fallback: a card whose name contains one of these words (lower case) has the draft layer OFF under Auto because it MEASURED slower there; {name word: why}.  Empty until Q4-SMALL's rows
 #: name a card (2080 Ti, 3060 with the big drafter; a card may go back to on when the smaller drafter wins there).  An explicit `--mtp on` still forces it.
 MTP_AUTO_OFF_CARDS: dict = {}
+#: THE per-BUILD fallback (MEASURED 2026-12-05, engine 0.1.75.1 against 0.1.74, Linux CUDA, the Control's own start: 128K, int8 K/V, --mtp --spec 2 against none): a build whose experts do not all fit the card has the
+#: draft layer OFF under Auto on a CUDA card that holds less than vram_need_gib(build) (the Control's own fit number), because there the engine's per-user expert usage profile (read at every start, written at every
+#: exit) is trained by long prompts and the draft layer's decode then falls behind 0.1.74 (RTX 4090 24 GB Ultra: decode 88 tok/s against 95; RTX 4060 Ti 16 GB: 17 against 22), while plain decoding never does
+#: (4090: 110 cold, 95 after long prompts, 131 after chats, against 0.1.74's 95).  {build: why}.  `--mtp on` / Drafting MTP still forces the drafter; a card that holds the whole build (Ultra on 32 GB and up)
+#: keeps Auto on, and so do Compact and Balanced (as fast or faster with it on every card measured).
+MTP_AUTO_OFF_BUILDS: dict = {"Ultra": "its experts do not all fit this card, and plain decoding is the faster start there"}
+
+
+def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
+    """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None."""
+    why = MTP_AUTO_OFF_BUILDS.get(build or "")
+    if not why or str(backend or "").lower() != "cuda" or not vram_gib:
+        return None
+    if float(vram_gib) >= vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8"):
+        return None
+    return why
+
+
+#: `--vision-reserve-mib 0` where a .strata tier does not fully fit a discrete CUDA card WITH the picture reader (MEASURED 2026-12-05, Windows, RTX 5070 12 GB, CUDA 13.0, engine 0.1.75: the reader keeps 1137 MiB free of experts at
+#: the start by default, Balanced decodes 21.6 tok/s against 28.8 with pictures off and 27.3 on the released 0.1.74, Compact 93.9 against 111.5).  With 0 the engine keeps nothing back: at the first picture the reader's
+#: weights go to the card if they fit, else the CPU encoder reads it.  {build: why}; the cards are the ones below vram_need_gib(build, ctx, vision=True): the whole build and the reader do not fit.
+VISION_RESERVE_ZERO_BUILDS: dict = {b: "its experts do not all fit this card with the picture reader" for b in ("Compact", "Balanced", "Ultra")}
+
+
+def vision_reserve_zero_why(build, vram_gib, backend=None, ctx=None, kv=None, mtp=True) -> str | None:
+    """Why this start passes `--vision-reserve-mib 0` (a .strata tier on a discrete CUDA card that holds less than the Control's own vram_need_gib of the build WITH the picture reader), or None."""
+    why = VISION_RESERVE_ZERO_BUILDS.get(build or "")
+    if not why or str(backend or "").lower() != "cuda" or not vram_gib:
+        return None
+    if float(vram_gib) >= vram_need_gib(build, ctx or DEFAULT_CONTEXT, vision=True, mtp=bool(mtp), kv=kv or "int8"):
+        return None
+    return why
 
 
 def mtp_auto_off_card(card_name) -> str | None:
@@ -561,7 +593,7 @@ def strata_install_names(build: str, *, backend: str | None = None, vram_gib: fl
     the real install over every tier to prove it is what setup fetches."""
     from strata_control import qwen4_family as F
     mtp = str(mtp_mode or "auto").lower() != "off"
-    if str(mtp_mode or "auto").lower() == "auto" and not mtp_auto_on(None if unified else vram_gib, unified, build, card_name):       # MTP Auto: off on a small card (setup does the same)
+    if str(mtp_mode or "auto").lower() == "auto" and not mtp_auto_on(None if unified else vram_gib, unified, build, card_name, backend):       # MTP Auto: off on a small card (setup does the same)
         mtp = False
     if build in F.BUILDS and (vision or mtp) and not (F.vision_ready(build, backend) and F.mtp_ready(build, backend)):
         if not F.vision_ready(build, backend):
@@ -573,29 +605,32 @@ def strata_install_names(build: str, *, backend: str | None = None, vram_gib: fl
     return F.files_of(build, vision=True, mtp=mtp, ple=chosen, loop=loop)          # the Vision file always comes with the model (owner, 0.2.28): the box decides use, not the download
 
 
-def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> bool:
+def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> bool:
     """What `--mtp auto` (the default) comes to: True for a unified pool and for a discrete card of MTP_AUTO_MIN_VRAM_GIB or more, False below that and for a card in MTP_AUTO_OFF_CARDS.  (`build` is
     for a future per-build row: the .strata builds' sidecar is 0.35 GB and the GGUF build's 1.95 GB drafter follow the same rule today.)"""
     if unified:
         return True
-    if mtp_auto_off_card(card_name) is not None:
+    if mtp_auto_off_card(card_name) is not None or mtp_auto_off_build(build, vram_gib, backend) is not None:
         return False
     return bool(vram_gib) and float(vram_gib) >= MTP_AUTO_MIN_VRAM_GIB
 
 
-def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None) -> str:
+def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> str:
     """The draft-layer mode of a start: an explicit "on" or "off" wins; "auto" (or nothing said) is "auto" (the engine decides at start) where mtp_auto_on, else "off"."""
     w = str(word or "auto").lower()
     if w in ("on", "off"):
         return w
-    return "auto" if mtp_auto_on(vram_gib, unified, build, card_name) else "off"
+    return "auto" if mtp_auto_on(vram_gib, unified, build, card_name, backend) else "off"
 
 
-def mtp_auto_note(vram_gib: float | None, card_name: str | None = None) -> str:
-    """The plain sentence for an Auto that resolved to off: the card is under the threshold, or it is a card that measured slower."""
+def mtp_auto_note(vram_gib: float | None, card_name: str | None = None, build: str | None = None, backend: str | None = None) -> str:
+    """The plain sentence for an Auto that resolved to off: the card is under the threshold, or it is a card (or a build on this card) that measured slower."""
     why = mtp_auto_off_card(card_name)
     if why:
         return f"The draft layer (MTP) is off by default on this card because it measured slower here ({why}); --mtp on turns it on."
+    why = mtp_auto_off_build(build, vram_gib, backend)
+    if why:
+        return f"The draft layer (MTP) is off by default for {build} on this card because {why}; --mtp on turns it on."
     return f"The draft layer (MTP) is off by default on a card under {MTP_AUTO_MIN_VRAM_GIB:g} GB; --mtp on turns it on."
 
 

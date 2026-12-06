@@ -213,6 +213,56 @@ class Effort(unittest.TestCase):
         self.assertEqual(K.effort_default({"thinking": "off"}), "none")
         self.assertIsNone(K.effort_default({}))
 
+    def test_thinking_off_beats_a_leftover_effort(self):
+        # the 0.2.28 check "run D": effort "high" (the install's) + thinking "off" (the person's edit) thought on every request that named nothing.
+        # The person's edit is told from the install's own pair by `ui_thinking_written` (what setup wrote): it was "on" and the switch is off now.
+        W = F.THINKING_WRITTEN_KEY
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", W: "on"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "off", W: "on"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "low", "thinking": False, W: "on"}), "none")      # a JSON false is off too
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "false", W: "on"}), "none")
+        self.assertEqual(K.effort_default({"thinking": "off"}), "none")                    # no effort beside it: the switch alone says off
+        # ... but only Off is stronger: `thinking: on` (the install's word beside any level) never overrides an effort
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "off", "thinking": "on"}), "none")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "on"}), "xhigh")
+        self.assertEqual(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": True}), "high")
+        self.assertIsNone(K.effort_default({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", "reasoning_effort": "low"}))      # reasoning_effort still wins over both
+
+    def test_an_app_that_saves_effort_alone_cannot_leave_thinking_stuck_off(self):
+        # 0.2.28's app host saves `effort` only.  A config whose `thinking: "off"` is the one setup wrote (or an older install's, with no `ui_thinking_written`) must follow the effort chosen later.
+        W = F.THINKING_WRITTEN_KEY
+        off_install = F.effort_keys("off")                                                    # `strata install --effort off`, or an install of 0.2.26 / 0.2.27 (the default was Off then)
+        self.assertEqual(off_install, {"effort": "off", "thinking": "off", W: "off"})
+        self.assertEqual(K.effort_default(off_install), "none")
+        for picked in ("low", "high", "xhigh"):
+            self.assertEqual(K.effort_default({**off_install, "effort": picked}), picked, picked)    # the app's menu saves the new level only
+        legacy = {"effort": "off", "thinking": "off"}                                         # no ui_thinking_written: an install older than the marker
+        for picked in ("low", "high", "xhigh"):
+            self.assertEqual(K.effort_default({**legacy, "effort": picked}), picked, picked)
+        on_install = F.effort_keys("high")                                                    # an app-only user: Off, then High again
+        self.assertEqual(K.effort_default({**on_install, "effort": "off"}), "none")
+        self.assertEqual(K.effort_default({**on_install, "effort": "high"}), "high")
+        self.assertEqual(K.effort_default({**on_install, "thinking": "off"}), "none")          # ... and the person's own `thinking: off` after setup still wins
+
+    def test_the_source_of_the_level_is_named(self):
+        W = F.THINKING_WRITTEN_KEY
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", W: "on"}), 'thinking "off" in the config, which wins over effort "high"')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "high", "thinking": "off", W: "off"}), 'effort "high" in the config')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "off", "thinking": "off"}), 'effort "off" in the config')
+        self.assertEqual(K.effort_source({F.EFFORT_CONFIG_KEY: "xhigh", "thinking": "on"}), 'effort "xhigh" in the config')
+        self.assertEqual(K.effort_source({"thinking": "off"}), 'thinking "off" in the config')
+        self.assertEqual(K.effort_source({"thinking": "on"}), 'thinking "on" in the config')
+        self.assertEqual(K.effort_source({"reasoning_effort": "none", F.EFFORT_CONFIG_KEY: "high"}), "reasoning_effort in the config")
+        self.assertIsNone(K.effort_source({}))
+
+    def test_the_start_line_names_the_level_and_where_it_came_from(self):
+        from serve.server import thinking_level_line
+        cfg = {F.EFFORT_CONFIG_KEY: "high", "thinking": "off", F.THINKING_WRITTEN_KEY: "on"}
+        line = thinking_level_line(K.effort_default(cfg), False, K.effort_source(cfg))
+        self.assertIn("thinking level: none", line)
+        self.assertIn('thinking "off" in the config, which wins over effort "high"', line)
+        self.assertIn("reasoning_effort in the config", thinking_level_line("none", False))        # no source given: the old wording
+
     def test_the_configs_own_reasoning_effort_wins(self):
         self.assertIsNone(K.effort_default({"reasoning_effort": "low", F.EFFORT_CONFIG_KEY: "high"}))
 
@@ -276,7 +326,7 @@ class StrataFlagsComing(unittest.TestCase):
     """A .strata build while the engine takes no --mtp, --vision or --loop: serve never passes them (the engine exits 2 on an unknown flag), with one line each."""
 
     def test_the_sidecar_key_and_the_vision_flag_are_ignored(self):
-        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False}):      # (an engine package from before the draft layer: the older behaviour)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.STRATA_BUILD_FLAG_READY, {"mtp": False, "vision": False}):      # (an engine package from before the draft layer and the picture reader: the older behaviour)
             mtp = Path(d) / F.MTP_FILE
             mtp.write_bytes(b"m")
             cfg = dict(CFG, **{F.MTP_CONFIG_KEY: str(mtp), F.MTP_MODE_KEY: "auto"})
@@ -412,7 +462,7 @@ class StrataServe(unittest.TestCase):
         self.assertEqual(server.StrataEngine.sampling_keys({"temperature": 0, "top_p": 1.0, "repetition_penalty": 1.0, "presence_penalty": 0.0}, q4s=True), "")
         keys = server.StrataEngine.sampling_keys({"repetition_penalty": 1.1, "frequency_penalty": 0.2, "penalty_last_n": 128}, q4s=True)
         self.assertEqual(keys, " penalty_repeat=1.1 penalty_freq=0.2 penalty_last_n=128")
-        noisy = {"temperature": 1.0, "logprobs": 3, "logit_bias": {"1": 2}, "strata_hy4_images": ["/x.png"], "strata_checkpoint": False, "strata_prefix": {"tokens": 4},
+        noisy = {"temperature": 1.0, "logprobs": 3, "logit_bias": {"1": 2}, "strata_checkpoint": False, "strata_prefix": {"tokens": 4},
                  "experimental_speed_projection": True, "strata_img_keys": ["ab"]}
         keys = server.StrataEngine.sampling_keys(noisy, q4s=True)
         for banned in ("hold", "logprobs", "image", "loop", "pin=", "ckpt", "img_keys", "cvec", "bias"):

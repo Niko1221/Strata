@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
 import {
   QWEN4_ARCH, QWEN4_FAMILY, QWEN4_COMPONENT, QWEN4_GGUF_BUILDS, QWEN4_GGUF_TITLES, qwen4GgufBuildOf, QWEN4_MODELS, QWEN4_EFFORTS, QWEN4_DEFAULT_EFFORT, QWEN4_EFFORT_MENU, QWEN4_LOOP_FLAGS, QWEN4_LOOP_KEY, QWEN4_LOOP_FILE, QWEN4_LOOP_STEPS, QWEN4_READY_S,
-  isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
+  isQwen4, isQwen4Family, isQwen4Instance, qwen4VisionShard, withoutQwen4Vision, qwen4EffortWord, qwen4EffortChoice, qwen4EffortPatch, qwen4MtpChoice, qwen4MtpPatch, qwen4LoopChoice, qwen4LoopArgs,
   QWEN4_PARALLEL_CHOICES, QWEN4_PARALLEL_MAX, QWEN4_PARALLEL_DEFAULT_CAP, QWEN4_PARALLEL_EXPERT_GIB, QWEN4_PARALLEL_FREE_BY_CARD, QWEN4_PARALLEL_ENGINE_FLOOR_GIB, QWEN4_PARALLEL_SLOT_BASE_GIB, QWEN4_PARALLEL_SLOT_MIN_KV_GIB, QWEN4_PARALLEL_SLOT_KV_GIB_PER_K, qwen4ParallelOffered, qwen4ParallelDefault, qwen4ParallelFor,
   withoutQwen4Loop, qwen4WithLoop, qwen4LoopCoda, QWEN4_KV_CHOICES, QWEN4_KV_DEFAULT, QWEN4_KV_READY, QWEN4_KV_BACKENDS, QWEN4_KV_BACKEND_CHOICES, QWEN4_KV_MAC_NOTE, qwen4KvChoices, qwen4KvDefault, qwen4KvPick, QWEN4_STRATA_READY, QWEN4_STRATA_METAL_READY, qwen4MtpReady, qwen4VisionReady, qwen4MtpReadyFor, qwen4VisionReadyFor, QWEN4_STRATA_LOOP_FLAGS, QWEN4_STRATA_COMING_LABEL, QWEN4_STRATA_COMING_NOTE, QWEN4_LOOP_READY, qwen4LoopReady, qwen4LoopSource, qwen4BuildOfConfig, qwen4LoopReadyFor, QWEN4_LOOP_COMING_LABEL, qwen4ModelArg, QWEN4_GGUF_BUILD, QWEN4_GGUF_TITLE, QWEN4_ALL_BUILDS, isQwen4GgufBuild,
 } from '../server/qwen4.mjs';
@@ -744,4 +744,25 @@ test('parallel requests on the .strata builds (0.2.27): one table in the Python,
     assert.ok(typeof c.q437 === 'string' && c.q437.length > 10, `${l} q437`);
   }
   assert.equal(JSON.parse(readFileSync(join(dir, 'gtui-en.json'), 'utf8')).q437, note);
+});
+
+// setup and `strata launch` write `ui_thinking_written` beside effort and thinking (qwen4_family.effort_keys). The name starts with ui_ on purpose: the run-config check of a released app
+// (0.2.28 included) takes ui_* for the app's own notes and does not warn "not a setting Strata reads" about it.
+test('ui_thinking_written is a ui_* note: the run-config check says nothing about it', async () => {
+  const py = readFileSync(join(root, '..', '..', 'terminal', 'strata_control', 'qwen4_family.py'), 'utf8');
+  const key = /THINKING_WRITTEN_KEY = "([a-z_]+)"/.exec(py)?.[1];
+  assert.equal(key, 'ui_thinking_written');
+  const result = checkRunConfig(JSON.stringify({ effort: 'off', thinking: 'off', [key]: 'off' }));
+  assert.deepEqual(result.issues.filter(i => i.key === key), []);
+});
+
+// 0.2.28 thinking-off report: saving Effort writes the pair serve reads (serve treats `thinking: "off"` as stronger than any `effort`), so High saved after an Off is High.
+test('qwen4 Effort saved from the settings writes the level and the thinking switch together', () => {
+  assert.deepEqual(qwen4EffortPatch('off'), { effort: 'off', thinking: 'off' });
+  assert.deepEqual(qwen4EffortPatch('low'), { effort: 'low', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch('high'), { effort: 'high', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch('xhigh'), { effort: 'xhigh', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch('X-High'), { effort: 'xhigh', thinking: 'on' });
+  assert.deepEqual(qwen4EffortPatch(null), { effort: null, thinking: null });
+  for (const word of ['off', 'low', 'high', 'xhigh']) assert.equal(qwen4EffortChoice(qwen4EffortPatch(word)), word);
 });
