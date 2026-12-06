@@ -45337,7 +45337,31 @@
    "retired_in": ""
   },
   {
-   "name": "STRATA_NVFP4_PREFETCH",
+   "name": "STRATA_NVFP4_NTC8",
+    "backends": ["cuda"],
+    "reads": [{"file": "engine/src/kernels/cuda/iq_kernels.cu", "line": 6795, "backend": "cuda", "fn": "getenv"}],
+    "parse": "int",
+    "default_state": null,
+    "code_default": "0",
+    "engine_sets": [],
+    "engine_defaults": [],
+    "launch_files": [],
+    "launch_sets": [],
+    "launch_reads": [],
+    "doc_mentions": [],
+    "first_commit": "",
+    "first_date": "",
+    "since": "",
+    "last_commit": "",
+    "last_date": "",
+    "status": "opt-in",
+    "owner": "kernels/cuda",
+    "note": "Development Qwen4 NVFP4 mode-8 eight-entry chunks: 1 GU+down, 2 GU, 3 down; default 0 keeps four entries.",
+    "retire_after": "",
+    "retired_in": ""
+   },
+   {
+    "name": "STRATA_NVFP4_PREFETCH",
    "backends": [
     "cpu"
    ],

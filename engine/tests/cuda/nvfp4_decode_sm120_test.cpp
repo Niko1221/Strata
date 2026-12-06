@@ -65,7 +65,7 @@ void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, in
         for (int j = 0; j < entries_per_group; ++j) {
             const int idx = g * entries_per_group + j;
             h_ent_dst[idx] = idx;
-            h_ent_tok[idx] = j % n_tok;
+            h_ent_tok[idx] = (j + 3 * g) % n_tok;
         }
     }
     h_grp_start[n_groups] = total_entries;
@@ -73,7 +73,7 @@ void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, in
     uint8_t* d_blobs = nullptr;
     unsigned long long* d_grp_ptr = nullptr;
     int32_t *d_grp_start = nullptr, *d_n_groups = nullptr, *d_ent_dst = nullptr, *d_ent_tok = nullptr;
-    float *d_x = nullptr, *d_out_ref = nullptr, *d_out_new = nullptr;
+    float *d_x = nullptr, *d_out_ref = nullptr, *d_out_new = nullptr, *d_out_wide = nullptr;
     void *d_xq = nullptr, *d_scratch = nullptr;
 
     ck(cudaMalloc(&d_blobs, h_blobs.size()), "malloc blobs");
@@ -94,6 +94,7 @@ void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, in
     ck(cudaMalloc(&d_scratch, scr_bytes), "malloc scratch");
     ck(cudaMalloc(&d_out_ref, (size_t) total_entries * kN * sizeof(float)), "malloc ref");
     ck(cudaMalloc(&d_out_new, (size_t) total_entries * kN * sizeof(float)), "malloc new");
+    ck(cudaMalloc(&d_out_wide, (size_t) total_entries * kN * sizeof(float)), "malloc wide");
 
     ck(cudaMemcpy(d_grp_ptr, h_grp_ptr.data(), (size_t) n_groups * sizeof(unsigned long long), cudaMemcpyHostToDevice), "h2d ptr");
     ck(cudaMemcpy(d_grp_start, h_grp_start.data(), (size_t) (n_groups + 1) * sizeof(int32_t), cudaMemcpyHostToDevice), "h2d start");
@@ -161,6 +162,33 @@ void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, in
     }
     native_expert_set_mode(-1, 0);
 
+    if (kN == 2048 && kFF == 512) {
+    // Current production mode 8 against the opt-in eight-entry chunks.
+    nvfp4_decode_sm120_set_override(0);
+    native_expert_set_nvfp4_ntc8(0);
+    native_expert_set_mode(8, 0);
+    ck(cudaMemsetAsync(d_out_new, 0xff, h_new.size() * sizeof(float), st), "poison NTC4 output");
+    native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                          n_groups, total_entries, d_xq, d_scratch, d_out_new, st);
+    ck(cudaMemcpy(h_new.data(), d_out_new, h_new.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h NTC4");
+    std::vector<float> h_wide(h_new.size());
+    for (int wide_mode : {1, 2, 3}) {
+        native_expert_set_nvfp4_ntc8(wide_mode);
+        ck(cudaMemsetAsync(d_out_wide, 0x5f, h_wide.size() * sizeof(float), st), "poison NTC8 output");
+        native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                              n_groups, total_entries, d_xq, d_scratch, d_out_wide, st);
+        ck(cudaMemcpy(h_wide.data(), d_out_wide, h_wide.size() * sizeof(float), cudaMemcpyDeviceToHost), "d2h NTC8");
+        size_t wide_bitdiff = 0;
+        for (size_t i = 0; i < h_new.size(); ++i)
+            if (std::memcmp(&h_new[i], &h_wide[i], sizeof(float)) != 0) ++wide_bitdiff;
+        std::printf("  NVFP4 NTC8 mode=%d G=%d E/G=%d N=%d FF=%d: bitdiff=%zu %s\n",
+                    wide_mode, n_groups, entries_per_group, kN, kFF, wide_bitdiff, wide_bitdiff == 0 ? "OK" : "FAIL");
+        if (wide_bitdiff != 0) std::exit(1);
+    }
+    native_expert_set_nvfp4_ntc8(0);
+    native_expert_set_mode(-1, 0);
+    }
+
     if (bench) {
         cudaEvent_t a, b;
         ck(cudaEventCreate(&a), "ev a");
@@ -168,6 +196,7 @@ void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, in
         const int iters = 40;
         auto time_normal = [&](int mode) {
             nvfp4_decode_sm120_set_override(0);
+            native_expert_set_nvfp4_ntc8(0);
             native_expert_set_mode(mode, 0);
             for (int i = 0; i < 5; ++i)
                 native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
@@ -198,11 +227,34 @@ void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, in
         float ms_new = 0.0f;
         ck(cudaEventElapsedTime(&ms_new, a, b), "elapsed hardware");
         ms_new /= iters;
+        auto time_wide = [&](int wide_mode) {
+            nvfp4_decode_sm120_set_override(0);
+            native_expert_set_nvfp4_ntc8(wide_mode);
+            native_expert_set_mode(8, 0);
+            for (int i = 0; i < 5; ++i)
+                native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                                      n_groups, total_entries, d_xq, d_scratch, d_out_wide, st);
+            ck(cudaEventRecord(a, st), "rec wide a");
+            for (int i = 0; i < iters; ++i)
+                native_expert_grouped(L, d_grp_ptr, d_grp_start, d_n_groups, d_ent_dst, d_ent_tok,
+                                      n_groups, total_entries, d_xq, d_scratch, d_out_wide, st);
+            ck(cudaEventRecord(b, st), "rec wide b");
+            ck(cudaEventSynchronize(b), "sync wide b");
+            float ms = 0.0f;
+            ck(cudaEventElapsedTime(&ms, a, b), "elapsed wide");
+            return ms / iters;
+        };
+        const bool qwen4_shape = kN == 2048 && kFF == 512;
+        const float ms_wide = qwen4_shape ? time_wide(1) : ms_mode8;
+        const float ms_wide_gu = qwen4_shape ? time_wide(2) : ms_mode8;
+        const float ms_wide_down = qwen4_shape ? time_wide(3) : ms_mode8;
+        native_expert_set_nvfp4_ntc8(0);
         const int padded_entries = n_groups * ((entries_per_group + 7) / 8) * 8;
-        std::printf("  BENCH NVFP4 N=%d FF=%d G=%2d E/G=%2d: mode0=%.3f ms mode8=%.3f ms sm120_hw=%.3f ms  "
-                    "hw_vs_m0=%.2fx hw_vs_m8=%.2fx useful_cols=%.1f%%\n",
-                    kN, kFF, n_groups, entries_per_group, ms_mode0, ms_mode8, ms_new,
-                    ms_mode0 / ms_new, ms_mode8 / ms_new, 100.0 * total_entries / padded_entries);
+        std::printf("  BENCH NVFP4 N=%d FF=%d G=%2d E/G=%2d: mode0=%.3f mode8=%.3f hw=%.3f ntc8=%.3f ntc8gu=%.3f ntc8down=%.3f ms  "
+                    "m8/hw=%.2fx m8/ntc8=%.2fx m8/ntc8gu=%.2fx m8/ntc8down=%.2fx useful_cols=%.1f%%\n",
+                    kN, kFF, n_groups, entries_per_group, ms_mode0, ms_mode8, ms_new, ms_wide, ms_wide_gu, ms_wide_down,
+                    ms_mode8 / ms_new, ms_mode8 / ms_wide, ms_mode8 / ms_wide_gu, ms_mode8 / ms_wide_down,
+                    100.0 * total_entries / padded_entries);
         native_expert_set_mode(-1, 0);
         cudaEventDestroy(a);
         cudaEventDestroy(b);
@@ -211,7 +263,7 @@ void run_case(int n_groups, int entries_per_group, bool bench, int kN = 2560, in
     cudaStreamDestroy(st);
     cudaFree(d_blobs); cudaFree(d_grp_ptr); cudaFree(d_grp_start); cudaFree(d_n_groups);
     cudaFree(d_ent_dst); cudaFree(d_ent_tok); cudaFree(d_x); cudaFree(d_xq);
-    cudaFree(d_scratch); cudaFree(d_out_ref); cudaFree(d_out_new);
+    cudaFree(d_scratch); cudaFree(d_out_ref); cudaFree(d_out_new); cudaFree(d_out_wide);
 }
 
 void fill_valid_quant_bytes(int ty, uint8_t* dst, size_t n_rows, size_t cols, std::mt19937& rng) {
@@ -454,7 +506,7 @@ int main(int argc, char** argv) {
     run_case(32, 8, bench);
     // Qwen4 production geometry: compare the optional hardware path with both
     // mode 0 and the actual mode-8/#7816 baseline at small and dense groups.
-    for (int epg : {1, 2, 3, 4, 5, 8, 9, 16}) run_case(32, epg, bench, 2048, 512);
+    for (int epg = 1; epg <= 16; ++epg) run_case(32, epg, bench, 2048, 512);
 
     // NVFP4 Mission 1 edge cases: s=0.003f, mixed gu/d with unaligned tail (2B shift), Hadamard-folded NVFP4
     run_grouped_pair_case("NVFP4 s=0.003", 40, 40, 2560, 640, 16, 2, 0, 0, 0.003f, 0.003f, 0.003f, false);
