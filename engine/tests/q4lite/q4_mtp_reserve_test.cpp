@@ -75,6 +75,15 @@ int main() {
         const Q4MtpPlan d = q4_mtp_plan(5200, kCompact, 1024, false, 131072, 1, 1000);   // chunk comes down before the drafter
         CHECK(!d.drop_mtp && d.chunk < 1024);
     }
+    {   // elastic MTP KV: upfront KV is kv_init_cells, static arena buffers still scale with max_ctx (385 B/tok)
+        CHECK(q4_mtp_arena_mib(256, 8192, 8192) == q4_mtp_arena_mib(256, 8192));
+        CHECK(q4_mtp_arena_mib(256, 8192, 262144) > q4_mtp_arena_mib(256, 8192) + 90.0);
+        CHECK(q4_mtp_arena_mib(256, 8192, 262144) < q4_mtp_arena_mib(256, 262144));
+        CHECK(q4_mtp_reserve_mib(256, 8192, 1, 524288) > q4_mtp_reserve_mib(256, 8192, 1) + 180);
+        CHECK(q4_mtp_reserve_mib(256, 8192, 1, 524288) < q4_mtp_reserve_mib(256, 524288, 1));
+        const Q4MtpPlan ep = q4_mtp_plan(23599, kCompact, 256, false, 8192, 1, 1000, false, 524288);
+        CHECK(!ep.drop_mtp && ep.reserve_mib == q4_mtp_reserve_mib(256, 8192, 1, 524288));
+    }
     if (g_bad == 0) std::printf("q4_mtp_reserve_test: ok (1024/128K %llu MiB, 512/128K %llu, 256/128K %llu, 256/8K %llu)\n", static_cast<unsigned long long>(q4_mtp_reserve_mib(1024, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(512, 131072)), static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 8192)));

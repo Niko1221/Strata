@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -111,11 +112,10 @@ struct Q4Mtp::Impl {
     int K = 2;
     KvElastic kv_el;
     bool use_kv_el = false;
-    int kv_pos_hi = 0;
-    bool ensure_kv(int need_cells, std::string& err, bool clamp_lookahead = false) {
+    bool ensure_kv(int need_cells, std::string& err) {
         if (!use_kv_el) return true;
-        if (!clamp_lookahead && need_cells > max_ctx) { err = "MTP elastic KV: context full"; return false; }
-        const int64_t want = std::min<int64_t>(std::max(need_cells, 0), max_ctx);
+        if (need_cells > max_ctx) { err = "MTP elastic KV: context full"; return false; }
+        const int64_t want = std::max<int64_t>(need_cells, 0);
         if (want <= kv_el.cells_mapped()) return true;
         return kv_el.ensure(want, err);
     }
@@ -333,16 +333,19 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
             pools[static_cast<size_t>(k)].per_cell = sp[k].per_cell;
             pools[static_cast<size_t>(k)].full = sp[k].full;
         }
-        I.kv_el.set_source(eo.kv_elastic->source());
+        I.kv_el.set_source(nullptr);
         const int64_t init_c = std::min<int64_t>(I.max_ctx, std::max<int64_t>(256, eo.kv_init_cells));
-        if (!I.kv_el.init(pools, init_c, err)) { err = "MTP elastic KV: " + err; return false; }
+        if (!I.kv_el.init(pools, init_c, err)) { I.kv_el.release(); err = "MTP elastic KV: " + err; return false; }
+        I.kv_el.set_source(eo.kv_elastic->source());
         I.use_kv_el = true;
     }
     auto fail_init = [&]() {
-        if (I.use_kv_el) { I.kv_el.release(); I.use_kv_el = false; }
-        if (I.use_kv_el) { I.kv_el.release(); I.use_kv_el = false; }
-    I.kv_pos_hi = 0;
-    if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
+        if (I.use_kv_el) { I.kv_el.release(); I.kv_el.set_source(nullptr); I.use_kv_el = false; }
+        if (I.h_report) { cudaFreeHost(I.h_report); I.h_report = nullptr; }
+        if (I.emb_dev) { cudaFree(I.emb_dev); I.emb_dev = nullptr; }
+        if (I.d_embids) { cudaFree(I.d_embids); I.d_embids = nullptr; }
+        I.emb_rows = 0;
+        if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
         I.arena_bytes = 0;
         return false;
     };
@@ -379,7 +382,7 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.emb_dev), static_cast<size_t>(rows) * rb), "MTP embedding rows", err) ||
             !cu_ok(cudaMemcpy(I.emb_dev, target.h_embed, static_cast<size_t>(rows) * rb, cudaMemcpyHostToDevice), "MTP embedding rows H2D", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embids), static_cast<size_t>(I.M) * sizeof(int)), "MTP ids", err))
-            return false;
+            return fail_init();
         I.emb_rows = rows;
     }
     if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return fail_init(); }
@@ -411,7 +414,9 @@ void Q4Mtp::destroy() {
     if (I.d_screen_idx) { cudaFree(I.d_screen_idx); I.d_screen_idx = nullptr; }
     I.use_screen = false;
     I.screen_rows = 0;
+    if (I.use_kv_el) { I.kv_el.release(); I.kv_el.set_source(nullptr); I.use_kv_el = false; }
     if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
+    I.arena_bytes = 0;
     if (I.warena) { cudaFree(I.warena); I.warena = nullptr; }
     if (I.sec4) { cudaFree(I.sec4); I.sec4 = nullptr; }
     if (I.d_experts) { cudaFree(I.d_experts); I.d_experts = nullptr; }
@@ -424,10 +429,7 @@ void Q4Mtp::reset() {
     if (!I.arena) return;
     attn_state_reset(I.as, I.ast, I.s);
     cudaStreamSynchronize(I.s);
-    if (I.use_kv_el) {
-        I.kv_el.shrink_to_initial();
-        I.kv_pos_hi = 0;
-    }
+    if (I.use_kv_el) I.kv_el.shrink_to_initial();
     I.last_n = 0;
 }
 
@@ -566,7 +568,6 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
         tprev = std::chrono::steady_clock::now();
     };
     if (!I.ensure_kv(pos0 + n, err)) return false;
-    I.kv_pos_hi = std::max(I.kv_pos_hi, pos0 + n);
     ++I.prof_calls;
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, n * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
     if (!I.body(n, d_R, I.d_ids, 0, pos0, nullptr, next_tok ? I.d_arg : nullptr, sec, err)) return false;
@@ -616,18 +617,19 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
 bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     Impl& I = *p_;
     cudaStream_t s = I.s;
-    if (!I.ensure_kv(pn + I.K + 1, err, true)) return false;
-    I.kv_pos_hi = std::max(I.kv_pos_hi, pn);
+    const int run_k = std::max(1, std::min(I.K, I.max_ctx - pn + 1));
+    if (run_k > 1 && !I.ensure_kv(pn + run_k - 1, err)) return false;
     const int hp[2] = {pn, d1};
     const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
     if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err)) return false;
     if (!cu_ok(cudaMemcpyAsync(I.d_pn, &hp[0], sizeof(int), cudaMemcpyHostToDevice, s), "pn H2D", err) || !cu_ok(cudaMemcpyAsync(I.d_dr, &hp[1], sizeof(int), cudaMemcpyHostToDevice, s), "d1 H2D", err))
         return false;
-    for (int j = 1; j < I.K; ++j)
+    for (int j = 1; j < run_k; ++j)
         if (!I.draft_step(j, err)) return false;
     gpu::pack_report(I.d_pn, I.d_pn, I.d_dr, I.d_conf, I.d_report, s);   // (keep / am slots unused here)
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec_prime", err)) return false;
-    for (int j = 0; j < I.K; ++j) drafts[j] = I.h_report[17 + j];
+    for (int j = 0; j < run_k; ++j) drafts[j] = I.h_report[17 + j];
+    for (int j = run_k; j < I.K; ++j) drafts[j] = d1;
     return true;
 }
 
@@ -678,7 +680,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     Impl& I = *p_;
     cudaStream_t s = I.s;
     if (N < 2 || N > 16) { err = "spec: window size out of range (2..16)"; return false; }   // N = K + 1 for MTP windows; host-drafted windows (--lookup) are 2..16 wide
-    if (!I.ensure_kv(I.kv_pos_hi + N + I.K + 1, err, true)) return false;
+    if (!I.ensure_kv(sd.pos0 + N + std::max(0, I.K - 1), err)) return false;
     auto refresh = [&](cudaStream_t st) -> bool {
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
@@ -707,7 +709,6 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     std::memcpy(rep, I.h_report, 40 * sizeof(int));
-    if (rep[0] > 0) I.kv_pos_hi += rep[0];
     return true;
 }
 
@@ -876,15 +877,16 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
     if (sampled) win_lg.resize(static_cast<size_t>(maxN) * V);
     Dist dist;
     if (host_src) hd_->rebuild(seq);
+    const int lookahead = std::max(0, K - 1);
     while (made < limit) {
         if (cancelled && cancelled()) { end = DecodeEnd::Cancel; return true; }
-        if (eng_.pos() + K + 1 > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room, or a window could produce tokens beyond the limit (they would be fed for nothing)
+        if (eng_.pos() + K + 1 + lookahead > eng_.opt.max_ctx || limit - made < K + 1) { end = DecodeEnd::NeedPlain; return true; }   // no room (including draft lookahead cells), or a window could produce tokens beyond the limit
         const auto t0 = clk::now();
         win[0] = seq.back();   // the pending token: emitted and counted, not yet fed
         int N = K + 1, src = kSrcMtp;
         if (host_src) {
             hd_->sync(seq);
-            const int room = std::min(std::min(maxN, limit - made), eng_.opt.max_ctx - eng_.pos());   // the widest window that cannot overrun the token limit or the context
+            const int room = std::min(std::min(maxN, limit - made), eng_.opt.max_ctx - eng_.pos() - lookahead);   // the widest window that cannot overrun the token limit or the context (including draft lookahead cells)
             int tmp[16], match = 0, s2 = kSrcMtp;
             const int nd = room >= 2 ? hd_->propose(room - 1, tmp, &s2, &match) : 0;
             if (nd >= 1 && (nd >= 2 || !lk_.prefer_mtp_first) && eng_.window_ok(nd + 1)) {

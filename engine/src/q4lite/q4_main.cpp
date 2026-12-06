@@ -347,16 +347,18 @@ int main(int argc, char** argv) {
         // scratch + KV): out of memory" on a 24 GB card with Balanced and Ultra, "window graph instantiate: out of memory" on a 12 GB one).
         // The reserve is computed from the settings chosen (q4_mtp_reserve.hpp); when the card cannot hold even that beside the trunk the ladder lowers the slots, then the chunk, then drops the drafter.
         uint64_t tot_b = 0;
-        const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+        bool integrated_p = false;
+        const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b, &integrated_p);
         std::error_code fec;
         const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
         std::string tier_lc = man.tier;
         for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        const bool no_el_mtp_p = std::getenv("STRATA_Q4_NO_ELASTIC_MTP") && std::getenv("STRATA_Q4_NO_ELASTIC_MTP")[0] == '1';
-        const bool will_el_mtp = !no_el_mtp_p && (o.elastic == 1 || (o.elastic < 0 && strata::core::vmm_available()));
+        const char* no_el_mtp_env = std::getenv("STRATA_Q4_NO_ELASTIC_MTP");
+        const bool no_el_mtp_p = no_el_mtp_env && no_el_mtp_env[0] == '1';
+        const bool will_el_mtp = !no_el_mtp_p && (o.elastic > 0 || (o.elastic < 0 && !integrated_p && strata::core::vmm_available()));
         const long long mtp_plan_ctx = will_el_mtp ? std::min<long long>(o.max_ctx, std::max(256, o.kv_init_cells)) : o.max_ctx;
         const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, mtp_plan_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
-                                             tier_lc.find("ultra") != std::string::npos);
+                                             tier_lc.find("ultra") != std::string::npos, o.max_ctx);
         for (const std::string& n : plan_m.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
         o.max_tokens = plan_m.chunk;
         if (o.parallel > plan_m.slots) o.parallel = plan_m.slots;
@@ -474,7 +476,8 @@ int main(int argc, char** argv) {
         eopt.ring_slots = o.ring_slots;
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
         for (auto& k : kv_els) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // every slot can grow to the full context
-        const bool no_el_mtp_r = std::getenv("STRATA_Q4_NO_ELASTIC_MTP") && std::getenv("STRATA_Q4_NO_ELASTIC_MTP")[0] == '1';
+        const char* no_el_mtp_r_env = std::getenv("STRATA_Q4_NO_ELASTIC_MTP");
+        const bool no_el_mtp_r = no_el_mtp_r_env && no_el_mtp_r_env[0] == '1';
         if (!o.mtp.empty() && !no_el_mtp_r) {
             uint64_t n_full = 0;
             for (const auto& ly : model.layers) if (ly.is_full) ++n_full;

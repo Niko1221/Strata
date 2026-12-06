@@ -58035,20 +58035,20 @@
    ],
    "reads": [
     {
-     "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 355,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/q4lite/q4_main.cpp",
-     "line": 477,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/q4lite/q4_mtp.cu",
      "line": 324,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 356,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 479,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -58062,16 +58062,17 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/Q4LITE_ELASTIC_MTP.md"
+    "docs/Q4LITE_ELASTIC_MTP.md:17",
+    "docs/Q4LITE_ELASTIC_MTP.md:24"
    ],
-   "first_commit": "",
-   "first_date": "",
-   "since": "",
-   "last_commit": "",
-   "last_date": "",
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
    "status": "rollback",
    "owner": "q4lite",
-   "note": "strata-q4-lite: rollback switch that keeps the MTP drafter's attention KV cache statically allocated via cudaMalloc instead of using the shared elastic KvElastic virtual memory pool (default off: elastic MTP KV saves ~240 MiB upfront at 128K and ~496 MiB at 256K while growing on demand inside captured CUDA graphs).",
+   "note": "strata-q4-lite: rollback switch that keeps the MTP drafter's attention KV cache statically allocated instead of using the shared elastic KvElastic virtual memory pool (default off: elastic MTP KV saves ~240 MiB upfront at 128K and ~496 MiB at 256K with fp16 KV while growing on demand inside captured graphs).",
    "retire_after": "",
    "retired_in": ""
   },
