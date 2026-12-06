@@ -8,6 +8,7 @@
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
+import { createHash } from 'node:crypto';
 
 /** The note a skill's agent folder keeps of the files it copied from the skill's own folder, so a file taken out there is taken out here too (#6245). */
 const COPIED = '.strata-copied.json';
@@ -112,8 +113,9 @@ export function materializeSkills(root, skills, folders = {}) {
   const manifest = readOwned(root);
   const keep = new Set();
   for (const s of skills) {
-    const slug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
-    if (!slug || !s.body?.trim()) continue;
+    if (!s.body?.trim()) continue;
+    const naturalSlug = skillSlug(s.id.replace(/^(?:ws|my)-/, '') || s.name);
+    const slug = naturalSlug || `skill-${createHash('sha256').update(s.id).digest('hex').slice(0, 16)}`;
     let unique = slug, n = 2;
     // A folder the person put here by hand is theirs: a skill with the same name goes under another name instead of over it (#6857).
     while (keep.has(unique) || isForeign(root, unique, manifest)) unique = `${slug}-${n++}`;
@@ -124,7 +126,8 @@ export function materializeSkills(root, skills, folders = {}) {
     const baseDesc = `${s.name}. ${s.description ?? ''}`.trim();
     const extraTriggers = triggerList.filter(t => !baseDesc.toLowerCase().includes(t.toLowerCase()));
     const fullDesc = extraTriggers.length ? `${baseDesc} (Triggers: ${extraTriggers.join(', ')})` : baseDesc;
-    const text = skillFileText({ name: unique, description: fullDesc, body: s.body, hidden: s.enabled === false });
+    const text = skillFileText({ name: unique, title: naturalSlug ? null : s.name,
+      description: fullDesc, body: s.body, hidden: s.enabled === false });
     const file = join(dir, 'SKILL.md');
     // Only a changed skill is rewritten: the agent watches this folder and treats every write as a change to its list.
     let same = false; try { same = readFileSync(file, 'utf8') === text; } catch { /* not there yet */ }
