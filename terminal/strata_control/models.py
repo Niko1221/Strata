@@ -1324,14 +1324,37 @@ def plan_import(raw_path: str) -> dict:
                 "expected_tensor_count": observed_tensor_count,
                 "setup_args_hint": ["--family", "deepseek41", "--model", "IST-DAS-2.00bpw", "--gguf-dir", str(shards[0].parent)],
             }
-        elif arch == "qwen4exp" and (quant := _swift_quant_hint(shards)) is not None:
-            # A name supplies a preview hint, never a compatibility verdict.
-            candidate = {
-                "family": "swift", "model": quant, "basis": "qwen4exp_descriptor",
-                "expected_expert_types": list(observed_experts),
-                "expected_tensor_count": observed_tensor_count,
-                "setup_args_hint": ["--family", "swift", "--model", quant, "--gguf-dir", str(shards[0].parent)],
-            }
+        elif arch == "qwen4exp":
+            dims = metadata.get("dense_dimensions") or {}
+            quant = next((q for q in ("Q4_K_M", "Q3_K_M", "IQ4_XS", "Q5_K_M", "Q6_K", "Q8_0", "BF16")
+                          if any(re.search(r"(?:^|[-_.])" + re.escape(q) + r"(?:[-_.]|$)", p.name, re.I)
+                                 for p in shards)), None)
+            if dims.get("block_count") == 41 and dims.get("nextn_predict_layers") == 1 and dims.get("expert_count") == 256:
+                # The Qwen4-35B-A3B shape (q4_lite): the PLE n-gram table (per_layer_token_embd) and the MTP
+                # draft block (blk.40) ride in this file, and the engine cuts both - it reads the 40-layer
+                # dense trunk out of it and takes the table from the same file (--ple-gguf names it), while
+                # the draft block stays unused unless a run asks for it.  Recognised as the dense model it is,
+                # never as a Swift/Flash-Next file (which is what the generic descriptor below said).
+                candidate = {
+                    "family": "qwen4exp_q4_lite",
+                    "model": quant or "Q4_K_M",
+                    "basis": "qwen4exp_q4_lite_dense_descriptor",
+                    "expected_expert_types": list(observed_experts),
+                    "expected_tensor_count": observed_tensor_count,
+                    "setup_args_hint": ["--family", "qwen4exp_q4_lite", "--model", quant or "Q4_K_M",
+                                        "--gguf-dir", str(shards[0].parent)],
+                }
+                messages.append("The PLE n-gram table and the MTP draft block ride in this file: the engine reads "
+                                "the 40-layer dense trunk and takes the table from the same file (--ple-gguf may "
+                                "name it); the draft block stays unused unless a run asks for it.")
+            elif (quant := _swift_quant_hint(shards)) is not None:
+                # A name supplies a preview hint, never a compatibility verdict.
+                candidate = {
+                    "family": "swift", "model": quant, "basis": "qwen4exp_descriptor",
+                    "expected_expert_types": list(observed_experts),
+                    "expected_tensor_count": observed_tensor_count,
+                    "setup_args_hint": ["--family", "swift", "--model", quant, "--gguf-dir", str(shards[0].parent)],
+                }
         elif arch in ("qwen35moe",):
             candidate = {
                 "family": "qwen36",

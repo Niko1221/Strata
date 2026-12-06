@@ -207,7 +207,10 @@ def inspect_metadata(path: Path) -> dict:
     """Return only bounded compatibility signals from one regular GGUF v3 shard (a link to one is followed)."""
     native = _native_inspect(path)
     if native is not None:
-        return native
+        if native.get("architecture") != "qwen4exp" or (native.get("dense_dimensions") or {}).get("block_count"):
+            return native
+        # A native helper older than the qwen4exp dimension capture answers without the header dims the
+        # Qwen4 dense-recognition needs; the bounded Python read below captures them.
     try:
         path = real_model_file(Path(path))
         descriptor = os.open(path, os.O_RDONLY)
@@ -232,7 +235,8 @@ def inspect_metadata(path: Path) -> dict:
                 value_type = reader.u32()
                 if key in CAPTURE_STRINGS and value_type != 8:
                     raise ProfileError("GGUF architecture or tokenizer model is not a string", 5)
-                value = reader.value(value_type, capture=key in CAPTURE_STRINGS or key.startswith("qwen35.") and key[7:] in Q38_DIMENSIONS or
+                value = reader.value(value_type, capture=key in CAPTURE_STRINGS or
+                                     key.startswith(("qwen35.", "qwen4exp.")) and key.split(".", 1)[1] in Q38_DIMENSIONS or
                                      key == "general.alignment")
                 if key in CAPTURE_STRINGS:
                     found[key] = value
@@ -241,7 +245,7 @@ def inspect_metadata(path: Path) -> dict:
                         value[0] == 8 and value[1] > 0
                 elif key == "general.alignment":
                     found[key] = value
-                elif key.startswith("qwen35.") and key[7:] in Q38_DIMENSIONS:
+                elif key.startswith(("qwen35.", "qwen4exp.")) and key.split(".", 1)[1] in Q38_DIMENSIONS:
                     found[key] = value
                 elif key.startswith("split."):
                     found["split"] = True
@@ -288,7 +292,8 @@ def inspect_metadata(path: Path) -> dict:
             if tensors == 1 and details.st_size - (data_start + required_payload_bytes) >= 64:
                 raise ProfileError("single-tensor GGUF shard has unexplained trailing bytes", 5)
             return {"architecture": found.get("general.architecture"),
-                    "dense_dimensions": {k[7:]: v for k, v in found.items() if k.startswith("qwen35.")},
+                    "dense_dimensions": {k.split(".", 1)[1]: v for k, v in found.items()
+                                         if k.startswith("qwen35.") or k.startswith("qwen4exp.")},
                     "split": found.get("split", False),
                     "projector_type": found.get("clip.projector_type"),
                     "tokenizer_model": found.get("tokenizer.ggml.model"),
