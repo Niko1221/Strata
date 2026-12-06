@@ -25,6 +25,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/quantize_act.hpp"
@@ -940,7 +941,38 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<uint8_t> raw;
-        if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
+        bool have_vocab = read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0;
+        const bool force_mtp_sub = std::getenv("STRATA_RDNA23_MTP_SUB") != nullptr &&
+                                   std::getenv("STRATA_RDNA23_MTP_SUB")[0] == '1';
+        if (!have_vocab && n_vocab_ >= 200000 &&
+            strata::core::rdna23_active_for(device_) && (!strata::core::rdna23_exact() || force_mtp_sub) &&
+            std::getenv("STRATA_RDNA23_NO_MTP_SUB") == nullptr) {
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && free_b >= (1600ull << 20)) {
+                const int64_t prefix_n = strata::core::rdna23_device_card(device_) == strata::core::Rdna23Card::Rx7900Xt
+                    ? int64_t(49152) : int64_t(32768);
+                const int64_t tail_start = std::min<int64_t>(248000, n_vocab_);
+                const int64_t p_end = std::min<int64_t>(prefix_n, tail_start);
+                const int64_t n_tok = p_end + (n_vocab_ - tail_start);
+                const int64_t row_bytes = (int64_t) head->row_bytes();
+                const int64_t head_cap = strata::core::mtp_draft_head_row_cap(row_bytes, g_->n_embd, q4_head_);
+                const uint64_t need_bytes = (uint64_t) n_tok * ((uint64_t) head_cap + 4ull);
+                if (n_tok > 0 && free_b > need_bytes + (1536ull << 20)) {
+                    std::vector<int32_t> v_ids;
+                    v_ids.reserve((size_t) n_tok);
+                    for (int32_t i = 0; i < (int32_t) p_end; ++i) v_ids.push_back(i);
+                    for (int32_t i = (int32_t) tail_start; i < (int32_t) n_vocab_; ++i) v_ids.push_back(i);
+                    raw.resize(v_ids.size() * sizeof(int32_t));
+                    std::memcpy(raw.data(), v_ids.data(), raw.size());
+                    have_vocab = true;
+                    std::fprintf(stderr, "strata mtp: STRATA_RDNA23=1 BPE prefix draft head (%lld tokens, %.1f MiB)\n",
+                                 (long long) n_tok, (double) need_bytes / 1048576.0);
+                }
+            } else {
+                (void) cudaGetLastError();
+            }
+        }
+        if (have_vocab) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             // #5841: --mtp-q4 head/all rewrites the subset as Q4_0 rows in place; a head in IQ4_XS has the narrower row, so the buffer takes the wider one

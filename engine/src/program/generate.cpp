@@ -4510,6 +4510,7 @@ int main(int argc, char** argv) {
         bool gu_nt512 = false;
         bool hc_req8 = false;
         bool gr_fused = false;
+        bool gdn_chunked = false;
     } rdna23_user_env;
     {
         auto has = [](const char* k) { return std::getenv(k) != nullptr; };
@@ -4533,6 +4534,7 @@ int main(int argc, char** argv) {
         rdna23_user_env.gu_nt512 = has("STRATA_GU_NT512");
         rdna23_user_env.hc_req8 = has("STRATA_HC_REQ8");
         rdna23_user_env.gr_fused = has("STRATA_GR_FUSED");
+        rdna23_user_env.gdn_chunked = has("STRATA_GDN_CHUNKED");
     }
     (void) rdna23_user_env;
 #if defined(STRATA_USE_HIP)
@@ -5050,13 +5052,12 @@ int main(int argc, char** argv) {
             set_rdna23_env("STRATA_ATTN_LANECELL", "0", rdna23_user_env.attn_lanecell);
             set_rdna23_env("STRATA_VERIFY_DEVICE_PLAN", "0", rdna23_user_env.verify_device_plan);
             set_rdna23_env("STRATA_VERIFY_DEVICE_HITS", "0", rdna23_user_env.verify_device_hits);
-            set_rdna23_env("STRATA_B6_MMVQ_ROWS", "4", rdna23_user_env.b6_mmvq_rows);
+            set_rdna23_env("STRATA_B6_MMVQ_ROWS", "1", rdna23_user_env.b6_mmvq_rows);
             set_rdna23_env("STRATA_MTP_HIP_PRIO", "1", rdna23_user_env.mtp_hip_prio);
             set_rdna23_env("STRATA_FUSE_WAIT", "1", rdna23_user_env.fuse_wait);
             set_rdna23_env("STRATA_FUSE_HITS", "1", rdna23_user_env.fuse_hits);
             set_rdna23_env("STRATA_ONE_TOKEN_COMMIT", "1", rdna23_user_env.one_token_commit);
             set_rdna23_env("STRATA_QFUSE_HC", "1", rdna23_user_env.qfuse_hc);
-            set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
             set_rdna23_env("STRATA_GU_NT512", "1", rdna23_user_env.gu_nt512);
             set_default_env("STRATA_I8_DEFER", "1");
             set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
@@ -5069,17 +5070,15 @@ int main(int argc, char** argv) {
             set_default_env("STRATA_Q80_ROWS1", "1");
             if (card == strata::core::Rdna23Card::Rx6700Xt) {
                 const bool gdn_split_unset = std::getenv("STRATA_GDN_SPLIT") == nullptr;
+                set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
                 static const char* const kRx6700XtExact[][2] = {
                     {"STRATA_Q6_PACKED", "1"},
-                    {"STRATA_MMVF_ROWS", "1"},
+                    {"STRATA_HC_SPLIT", "1"},
                     {"STRATA_ATTN_MERGE_V2", "1"},
                     {"STRATA_EXPERT_V2", "1"},
-                    {"STRATA_TSUM", "1"},
                     {"STRATA_LFUSE", "1"},
                     {"STRATA_GDN_SPLIT", "1"},
                     {"STRATA_QFUSE", "1"},
-                    {"STRATA_PLE_BATCH", "1"},
-                    {"STRATA_HEAD_MIX_MULTI", "1"},
                     {"STRATA_SMALL_UNR", "3"},
                     {"STRATA_GR_Q32_G", "2"},
                     {"STRATA_GR_Q8_PFS", "1"},
@@ -5094,6 +5093,10 @@ int main(int argc, char** argv) {
                 if (gdn_split_unset && std::getenv("STRATA_GDN_SPLIT") != nullptr)
                     strata::core::gdn_split_default_flag() = true;
                 if (!strata::core::rdna23_exact()) {
+                    set_default_env("STRATA_PLE_BATCH", "1");
+                    set_default_env("STRATA_MMVF_ROWS", "1");
+                    set_default_env("STRATA_HEAD_MIX_MULTI", "1");
+                    set_default_env("STRATA_TSUM", "1");
                     set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
                     set_rdna23_env("STRATA_RDNA2_SGEMM", "1", rdna23_user_env.rdna2_sgemm);
                     set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
@@ -5104,8 +5107,8 @@ int main(int argc, char** argv) {
                 set_rdna23_env("STRATA_PF_BATCH", "256", rdna23_user_env.pf_batch);
                 if (!strata::core::rdna23_exact()) {
                     set_rdna23_env("STRATA_PF_HCDOWN", "1", rdna23_user_env.pf_hcdown);
-                    set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
                     set_rdna23_env("STRATA_GR_FUSED", "1", rdna23_user_env.gr_fused);
+                    set_rdna23_env("STRATA_GDN_CHUNKED", "1", rdna23_user_env.gdn_chunked);
                 }
             }
         }
@@ -5398,13 +5401,16 @@ int main(int argc, char** argv) {
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
     if (strata::core::rdna23_active_for(primary_device) && !o.mtp.empty()) {
+        const int cap8 = std::min<int>((int) strata::kernels::kVerifyNarrowT, (int) strata::kernels::kVerifyMaxT);
         if (const char* sp = std::getenv("STRATA_RDNA23_SPEC"); sp != nullptr && sp[0] != '\0') {
             const int sv = std::atoi(sp);
-            const int cap8 = std::min<int>((int) strata::kernels::kVerifyNarrowT, (int) strata::kernels::kVerifyMaxT);
             if (sv >= 2) {
                 o.spec = std::min<int>(sv, cap8);
                 o.spec_min_p = std::min<double>(o.spec_min_p, 0.20);
             }
+        } else if (!strata::core::rdna23_exact() && std::getenv("STRATA_RDNA23_KEEP_SPEC") == nullptr) {
+            o.spec = std::min<int>(std::max<int>(o.spec, 5), cap8);
+            o.spec_min_p = std::max<double>(o.spec_min_p, 0.55);
         }
     }
 #endif
@@ -15795,12 +15801,19 @@ int main(int argc, char** argv) {
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
         };
         // the serial windows of one GPU, where the pool can admit (expert_pool_dispatch_multi's fetch_on)
-        const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
+        const char* no_pcie_block = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device"
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
-                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
-                              : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
-        if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
+        const char* fetch_off = no_pcie_block != nullptr ? no_pcie_block : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const bool rdna23_no_pcie = strata::core::rdna23_active_for(primary_device);
+#else
+        constexpr bool rdna23_no_pcie = false;
+#endif
+        const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
+                                               : (fetch_off == nullptr);
+        if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "

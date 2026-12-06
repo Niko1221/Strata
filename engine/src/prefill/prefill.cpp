@@ -651,10 +651,11 @@ inline bool plain_discrete_floor_now() {
 #endif
 }
 inline double cpu_share_explicit();
+inline bool fused_ring();
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
-    if (strata::core::rdna23_active() && cpu_share_explicit() == -2.0 && stream_floor_class_measured() && layers_all_fused_only())
+    if (strata::core::rdna23_active() && cpu_share_explicit() == -2.0 && fused_ring())
         return default_stream_floor();
 #if defined(STRATA_PF_OWN_ONLY)
     const bool discrete = plain_discrete_floor_now();
@@ -860,8 +861,7 @@ inline int ring_slots(size_t T) {
     // S6: with the matrix-core attention (the gfx12 default since 148-amd; STRATA_HIP_WMMA=1 or auto elsewhere / forced, on a card that
     // has it) a 96-slot ring: measured with it, 9070 XT 4K prompts 718 -> 1,211 tok/s (16K 1,949 -> 2,032), R9700 4K 2,426 -> 2,483 (16K the same)
     static const bool wmma = strata::kernels::qsa_prompt_attn_matrix_cores_requested();
-    const bool rx7900 = strata::core::rdna23_rx7900xt();
-    if (!v && g_ring_override <= 0 && (wmma || rx7900)) {
+    if (!v && g_ring_override <= 0 && wmma) {
         if ((int64_t) T < stream_all_min()) return STAGE;
         // R9700 (gfx1201) 11-03, IQ3_S fused kernels and UD-Q4_K_XL MMQ: a layer's streamed experts want a deeper ring than 96 at chunks
         // up to 8K tokens (ring 256 / 192 / 96, 3 rounds x 2 reps interleaved, prompt tok/s: 4K +12.5% / +11.8% / base, 8K +2.4% / +4.4% /
@@ -870,9 +870,10 @@ inline int ring_slots(size_t T) {
         // STRATA_PREFILL_RING=96 restores the old value; so does STRATA_GFX12_RING=0.
         // gfx12 only: the ring was measured on an R9700.  The Strix Halo (gfx1151) also runs the matrix-core attention by default on Windows and keeps 96, as in 0.2.10
         // (STRATA_HIP_WMMA=1 on it made the branch above true, and this depth with it).
-        const char* e = std::getenv("STRATA_GFX12_RING");
-        const bool deeper = !(e != nullptr && e[0] == '0') &&
-                            ((wmma && strata::kernels::qsa_prompt_attn_matrix_cores_gfx12()) || rx7900);
+        static const bool deeper = [] {
+            const char* e = std::getenv("STRATA_GFX12_RING");
+            return !(e != nullptr && e[0] == '0') && strata::kernels::qsa_prompt_attn_matrix_cores_gfx12();
+        }();
         if (!deeper || (int64_t) T >= 12288) return 96;
         const int64_t per = MAXBLOB();
         const int cap = per > 0 ? (int) std::max<int64_t>(96, (int64_t) (800u << 20) / per) : 96;
@@ -3958,8 +3959,18 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
         int dev = 0;
         cudaDeviceProp prop;
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            if (strata::core::rdna23_device_card(dev) == strata::core::Rdna23Card::Rx6700Xt &&
-                !(std::getenv("STRATA_RDNA23_NO_PF_SHARE") != nullptr && std::getenv("STRATA_RDNA23_NO_PF_SHARE")[0] == '1')) {
+            const bool no_pf_share = std::getenv("STRATA_RDNA23_NO_PF_SHARE") != nullptr &&
+                                     std::getenv("STRATA_RDNA23_NO_PF_SHARE")[0] == '1';
+            const bool rx7900 = strata::core::rdna23_device_card(dev) == strata::core::Rdna23Card::Rx7900Xt;
+            const bool force_7900_share = std::getenv("STRATA_RDNA23_FORCE_7900_SHARE") != nullptr &&
+                                          std::getenv("STRATA_RDNA23_FORCE_7900_SHARE")[0] == '1';
+            const int64_t sp_res = g_sp_resident.load(std::memory_order_acquire);
+            const int64_t sp_tot = g_sp_total.load(std::memory_order_acquire);
+            const bool mostly_vram = rx7900 && !force_7900_share && sp_tot > 0 && sp_res * 100 >= sp_tot * 68;
+            const bool no_7900_exact = strata::core::rdna23_exact() && rx7900 &&
+                                       std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE") != nullptr &&
+                                       std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE")[0] == '1';
+            if (strata::core::rdna23_active_for(dev) && !no_pf_share && !mostly_vram && !no_7900_exact) {
                 g_share_default = true;
                 g_share_limit_arch = 8193;
                 g_share_nt_arch = 384;
@@ -6205,6 +6216,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
                                          lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
                         if (strata::core::rdna23_exact() && fused::native_supported(mmq_gt, mmq_dt))
+                            cpu_maybe = false;
+                        if (strata::core::rdna23_exact() && strata::core::rdna23_rx7900xt() &&
+                            std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE") != nullptr &&
+                            std::getenv("STRATA_RDNA23_NO_7900_EXACT_SHARE")[0] == '1')
                             cpu_maybe = false;
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
