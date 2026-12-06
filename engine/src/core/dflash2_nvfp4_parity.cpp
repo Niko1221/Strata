@@ -191,7 +191,7 @@ int main() {
         }
         const double us = bench_us([&] { df2_nvfp4_gemm(mats, s.nm, dact, s.n_in, s.ncols, nullptr); });
         const double gbps = (total_bytes / 1e9) / (us / 1e6);
-        const bool ok = min_cos >= 0.998;
+        const bool ok = min_cos >= 0.9999;
         if (!ok) ++bad;
         std::printf("gemm %-10s cos=%.5f  %.2f us (%.0f GB/s)  %s\n", s.name, min_cos, us, gbps, ok ? "PASS" : "FAIL");
         for (int m = 0; m < s.nm; ++m) { cudaFree(dw[m]); cudaFree(dwg[m]); cudaFree(dy[m]); }
@@ -266,7 +266,7 @@ int main() {
         const double cos = cosine_sim(got_sub, ref_sub);
         const double us_gu = bench_us([&] { df2_nvfp4_gate_up_swiglu(dwg_w, dwg_s, dwu_w, dwu_s, dact_in, I, K, B, dact_mlp, nullptr); });
         const double us_dn = bench_us([&] { df2_nvfp4_gemm(&dmat, 1, dact_mlp, I, B, nullptr); });
-        const bool ok = cos >= 0.997;
+        const bool ok = cos >= 0.9998;
         if (!ok) ++bad;
         std::printf("fused_mlp  cos=%.5f  gu_swiglu=%.2f us (%.0f GB/s)  down=%.2f us (%.0f GB/s)  %s\n",
                     cos, us_gu, (2.0 * q4_gu / 1e9) / (us_gu / 1e6), us_dn, (q4_dn / 1e9) / (us_dn / 1e6), ok ? "PASS" : "FAIL");
@@ -434,6 +434,130 @@ int main() {
         if (!ok) ++bad;
         std::printf("q6k_repack cos=%.5f  %s\n", cos, ok ? "PASS" : "FAIL");
         cudaFree(dsrc); cudaFree(dw); cudaFree(dwg); cudaFree(dx); cudaFree(dact); cudaFree(dy);
+    }
+
+
+    // 5. Direct GPU parity vs dflash2.cu reference: conv_quant, conv_rms_quant (shift=0/1), attn_merge, multi-tile ncols=27
+    {
+        const int B = 8, H = 2048, group = 64, groups = H / group, dyn_stride = 4 * groups;
+        std::vector<float> hx((size_t) B * H), hdyn((size_t) B * dyn_stride), hbase((size_t) 4 * H), hh((size_t) B * H), hgam(H);
+        for (float& v : hx) v = nd(rng) * 0.7f;
+        for (float& v : hdyn) v = nd(rng) * 0.2f;
+        for (float& v : hbase) v = nd(rng) * 0.2f;
+        for (float& v : hh) v = nd(rng) * 0.5f;
+        for (float& v : hgam) v = 0.5f + std::fabs(nd(rng));
+
+        // Build one Q4_0 projection [256 x 2048] to compare both paths end-to-end through GEMM
+        const int NO = 256;
+        const size_t q4_bytes = (size_t) NO * (H / 32) * 18;
+        std::vector<float> hw((size_t) NO * H);
+        for (float& v : hw) v = nd(rng) * 0.05f;
+        std::vector<uint8_t> hq4(q4_bytes);
+        for (int r = 0; r < NO; ++r) quant_q4_0(&hw[(size_t) r * H], H, &hq4[(size_t) r * (H / 32) * 18]);
+
+        void *dtmp = nullptr, *dw_tile = nullptr, *dw_nv = nullptr, *dact = nullptr;
+        int8_t* dxqp = nullptr;
+        float *dxdp = nullptr, *dx = nullptr, *ddyn = nullptr, *dbase = nullptr, *dgam = nullptr;
+        float *dh1 = nullptr, *dh2 = nullptr, *dxn1 = nullptr, *dxn2 = nullptr, *dy1 = nullptr, *dy2 = nullptr;
+        cudaMalloc(&dtmp, q4_bytes); cudaMalloc(&dw_tile, q4_bytes); cudaMalloc(&dw_nv, q4_bytes);
+        cudaMalloc(&dact, df2_nvfp4_act_bytes(H, B));
+        cudaMalloc(&dxqp, (size_t) B * H); cudaMalloc(&dxdp, (size_t) B * (H / 32) * 4);
+        cudaMalloc(&dx, hx.size() * 4); cudaMalloc(&ddyn, hdyn.size() * 4); cudaMalloc(&dbase, hbase.size() * 4);
+        cudaMalloc(&dgam, hgam.size() * 4);
+        cudaMalloc(&dh1, hh.size() * 4); cudaMalloc(&dh2, hh.size() * 4);
+        cudaMalloc(&dxn1, hh.size() * 4); cudaMalloc(&dxn2, hh.size() * 4);
+        cudaMalloc(&dy1, (size_t) B * NO * 4); cudaMalloc(&dy2, (size_t) B * NO * 4);
+
+        cudaMemcpy(dtmp, hq4.data(), q4_bytes, cudaMemcpyHostToDevice);
+        df2_q4_tile(dtmp, dw_tile, (uint8_t*) dw_tile + (size_t) NO * H / 2, H, (int64_t) NO * H / 32, nullptr);
+        df2_nvfp4_repack_q4(dtmp, dw_nv, nullptr, NO, H, nullptr);
+        cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(ddyn, hdyn.data(), hdyn.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dbase, hbase.data(), hbase.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(dgam, hgam.data(), hgam.size() * 4, cudaMemcpyHostToDevice);
+
+        Df2Mat ref_m{dw_tile, dy1, NO, true};
+        Df2Nvfp4Mat fast_m{dw_nv, nullptr, dy2, NO};
+
+        // 5a. conv_quant + GEMM
+        df2_conv_quant(dx, ddyn, dyn_stride, dbase, B, H, group, dxqp, dxdp, nullptr);
+        df2_gemm(&ref_m, 1, dxqp, dxdp, H, B, nullptr, true);
+        df2_nvfp4_conv_quant(dx, ddyn, dyn_stride, dbase, B, H, group, dact, nullptr);
+        df2_nvfp4_gemm(&fast_m, 1, dact, H, B, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<float> y1((size_t) B * NO), y2((size_t) B * NO);
+        cudaMemcpy(y1.data(), dy1, y1.size() * 4, cudaMemcpyDeviceToHost);
+        cudaMemcpy(y2.data(), dy2, y2.size() * 4, cudaMemcpyDeviceToHost);
+        double maxe = 0.0;
+        for (size_t i = 0; i < y1.size(); ++i) maxe = std::max(maxe, (double) std::fabs(y1[i] - y2[i]));
+        const double c_cq = cosine_sim(y1, y2);
+        const bool ok_cq = c_cq >= 0.999999 && maxe < 1e-4;
+        if (!ok_cq) ++bad;
+        std::printf("conv_quant_ref  cos=%.7f  max_err=%.3e  %s\n", c_cq, maxe, ok_cq ? "PASS" : "FAIL");
+
+        // 5b. conv_rms_quant (shift=0 and shift=1) + GEMM
+        for (int shift = 0; shift < 2; ++shift) {
+            cudaMemcpy(dh1, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dh2, hh.data(), hh.size() * 4, cudaMemcpyHostToDevice);
+            df2_conv_rms_quant(dx, ddyn + dyn_stride / 2, dyn_stride, dbase + 2 * H, dh1, dgam, dxn1, B, H, group, 1e-6f, dxqp, dxdp, nullptr);
+            if (shift) df2_quant_rows(dxn1 + H, H, B - 1, dxqp, dxdp, nullptr);
+            const int nc = shift ? (B - 1) : B;
+            df2_gemm(&ref_m, 1, dxqp, dxdp, H, nc, nullptr, true);
+            df2_nvfp4_conv_rms_quant(dx, ddyn + dyn_stride / 2, dyn_stride, dbase + 2 * H, dh2, dgam, dxn2, B, H, group, 1e-6f, dact, shift != 0, nullptr);
+            df2_nvfp4_gemm(&fast_m, 1, dact, H, nc, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> ya((size_t) nc * NO), yb((size_t) nc * NO), ha(hh.size()), hb(hh.size()), xna(hh.size()), xnb(hh.size());
+            cudaMemcpy(ya.data(), dy1, ya.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(yb.data(), dy2, yb.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(ha.data(), dh1, ha.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(hb.data(), dh2, hb.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(xna.data(), dxn1, xna.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(xnb.data(), dxn2, xnb.size() * 4, cudaMemcpyDeviceToHost);
+            double me = 0.0, mh = 0.0, mxn = 0.0;
+            for (size_t i = 0; i < ya.size(); ++i) me = std::max(me, (double) std::fabs(ya[i] - yb[i]));
+            for (size_t i = 0; i < ha.size(); ++i) mh = std::max(mh, (double) std::fabs(ha[i] - hb[i]));
+            for (size_t i = 0; i < xna.size(); ++i) mxn = std::max(mxn, (double) std::fabs(xna[i] - xnb[i]));
+            const double cr = cosine_sim(ya, yb);
+            const bool ok_r = cr >= 0.999999 && me < 1e-4 && mh < 1e-5 && mxn < 1e-5;
+            if (!ok_r) ++bad;
+            std::printf("conv_rms_sh%d    cos=%.7f  max_err=%.3e  h=%.2e  xn=%.2e  %s\n", shift, cr, me, mh, mxn, ok_r ? "PASS" : "FAIL");
+        }
+
+        // 5c. Multi-tile context ncols=27 GEMM vs dflash2.cu reference
+        {
+            const int NC27 = 27;
+            std::vector<float> hx27((size_t) NC27 * H);
+            for (float& v : hx27) v = nd(rng) * (0.2f + 3.0f * std::fabs(nd(rng)));
+            float *dx27 = nullptr, *dxd27 = nullptr, *dy27a = nullptr, *dy27b = nullptr;
+            int8_t* dxq27 = nullptr;
+            void* dact27 = nullptr;
+            cudaMalloc(&dx27, hx27.size() * 4);
+            cudaMalloc(&dxq27, (size_t) NC27 * H); cudaMalloc(&dxd27, (size_t) NC27 * (H / 32) * 4);
+            cudaMalloc(&dact27, df2_nvfp4_act_bytes(H, NC27));
+            cudaMalloc(&dy27a, (size_t) NC27 * NO * 4); cudaMalloc(&dy27b, (size_t) NC27 * NO * 4);
+            cudaMemcpy(dx27, hx27.data(), hx27.size() * 4, cudaMemcpyHostToDevice);
+            Df2Mat rm27{dw_tile, dy27a, NO, true};
+            Df2Nvfp4Mat fm27{dw_nv, nullptr, dy27b, NO};
+            df2_quant_rows(dx27, H, NC27, dxq27, dxd27, nullptr);
+            df2_gemm(&rm27, 1, dxq27, dxd27, H, NC27, nullptr, true);
+            df2_nvfp4_quant_rows(dx27, H, NC27, dact27, nullptr);
+            df2_nvfp4_gemm(&fm27, 1, dact27, H, NC27, nullptr);
+            cudaDeviceSynchronize();
+            std::vector<float> ya((size_t) NC27 * NO), yb((size_t) NC27 * NO);
+            cudaMemcpy(ya.data(), dy27a, ya.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(yb.data(), dy27b, yb.size() * 4, cudaMemcpyDeviceToHost);
+            double me = 0.0;
+            for (size_t i = 0; i < ya.size(); ++i) me = std::max(me, (double) std::fabs(ya[i] - yb[i]));
+            const double c27 = cosine_sim(ya, yb);
+            const bool ok27 = c27 >= 0.999999 && me < 1e-4;
+            if (!ok27) ++bad;
+            std::printf("gemm_ncols27    cos=%.7f  max_err=%.3e  %s\n", c27, me, ok27 ? "PASS" : "FAIL");
+            cudaFree(dx27); cudaFree(dxq27); cudaFree(dxd27); cudaFree(dact27); cudaFree(dy27a); cudaFree(dy27b);
+        }
+
+        cudaFree(dtmp); cudaFree(dw_tile); cudaFree(dw_nv); cudaFree(dact);
+        cudaFree(dxqp); cudaFree(dxdp); cudaFree(dx); cudaFree(ddyn); cudaFree(dbase); cudaFree(dgam);
+        cudaFree(dh1); cudaFree(dh2); cudaFree(dxn1); cudaFree(dxn2); cudaFree(dy1); cudaFree(dy2);
     }
 
     std::printf("%s: %d failures\n", bad == 0 ? "PASS" : "FAIL", bad);

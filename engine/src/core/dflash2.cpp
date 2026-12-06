@@ -662,7 +662,7 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
                                 ? (double) kernels::df2_nvfp4_weight_bytes(n_dvocab_, N_) / 1048576.0
                                 : (double) (n_dvocab_ * row_bytes) / 1048576.0;
     const char* head_tag = head_nvfp4_on_ ? ", NVFP4 sm_120a fused top-16" : (dhead_shared_ ? ", the MTP drafter's copy, no second one" : "");
-    const char* body_tag = nvfp4_ ? "Q4_0xMXFP8 sm_120a" : (q4_ ? "Q4_0" : "Q8_0");
+    const char* body_tag = nvfp4_ ? "Q4_0xINT8 TC sm_120a" : (q4_ ? "Q4_0" : "Q8_0");
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
                  head_mib, head_tag, (double) vram_ / 1048576.0, body_tag);
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)

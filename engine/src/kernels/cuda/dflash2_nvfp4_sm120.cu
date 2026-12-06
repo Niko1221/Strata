@@ -43,10 +43,10 @@ constexpr int TILE_BYTES = kDf2Nvfp4TileBytes;   // 576
 constexpr int HEAD_BLOCKS = kDf2Nvfp4HeadBlocks; // 160
 constexpr int TOPK = kDf2TopK;                   // 16
 
-// Pre-swizzled MXFP8 E4M3 activation tile for 8 columns x 64 K elements (2 sub-blocks of 32).
+// Pre-swizzled exact INT8 activation tile for 8 columns x 64 K elements (2 sub-blocks of 32, identical quant to dflash2.cu).
 struct alignas(16) Df2ActMxfp8 {
-    uint2 b[2][32];    // 512 B: [sb=0..1][lane=0..31] -> {K_sub 0..15, K_sub 16..31}
-    uint8_t sc[2][8];  //  16 B: [sb=0..1][col=0..7] UE8M0 power-of-2 scales
+    uint2 b[2][32];    // 512 B: [sb=0..1][lane=0..31] -> {int8x4 K_sub 0..15, int8x4 K_sub 16..31}
+    float d[2][8];     //  64 B: [sb=0..1][col=0..7] exact FP32 scale = amax / 127.0f
 };
 static_assert(sizeof(Df2ActMxfp8) == kDf2Mxfp8ActBlkBytes, "Df2ActMxfp8 size mismatch");
 
@@ -94,14 +94,13 @@ __device__ __forceinline__ int df2_eff_chunk(int nkeys) {
 }
 
 #if defined(STRATA_DF2_FP4_DEV)
-__device__ __forceinline__ void mma_mxfp8_m16n8k32(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
-                                                   uint32_t sfa, uint32_t sfb) {
+__device__ __forceinline__ void mma_s8_m16n8k32(int32_t (&d)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                                uint32_t b0, uint32_t b1) {
     asm volatile(
-        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, "
-        "%10, {0, 0}, %11, {0, 0};\n"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
+        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
 __device__ __forceinline__ void mma_nvfp4_m16n8k64(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1,
@@ -114,35 +113,9 @@ __device__ __forceinline__ void mma_nvfp4_m16n8k64(float (&d)[4], const uint32_t
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(sfa), "r"(sfb));
 }
 
-// Lossless 4-bit Q4_0 nibble (0..15 -> integer -8..+7) -> exact FP8 E4M3 byte (zero quantization error, zero SMEM).
-__device__ __forceinline__ uint32_t nib_to_e4m3_byte(uint32_t n) {
-    const uint32_t lo = (n & 4u) ? 0xB8C0C4C8u : 0xCACCCED0u;
-    const uint32_t hi = (n & 4u) ? 0x4E4C4A48u : 0x44403800u;
-    const uint32_t tab = (n & 8u) ? hi : lo;
-    return (tab >> ((n & 3u) * 8u)) & 0xFFu;
-}
-
-// Decode 4 packed 4-bit Q4_0 nibbles (bits 0..15) into 4 exact FP8 E4M3 bytes packed into uint32_t.
-__device__ __forceinline__ uint32_t nib4_to_e4m3x4(uint32_t p16) {
-    return nib_to_e4m3_byte(p16 & 15u) |
-           (nib_to_e4m3_byte((p16 >> 4) & 15u) << 8) |
-           (nib_to_e4m3_byte((p16 >> 8) & 15u) << 16) |
-           (nib_to_e4m3_byte((p16 >> 12) & 15u) << 24);
-}
-
-__device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float& inv) {
-    if (amax > 0.0f && isfinite(amax)) {
-        const float req = amax * (1.0f / 448.0f);
-        const uint32_t u = __float_as_uint(req);
-        int e = (int) ((u >> 23) & 0xFFu) - 127;
-        if ((u & 0x007FFFFFu) != 0u) ++e;
-        e = max(-126, min(127, e));
-        ue8m0 = (uint8_t) (e + 127);
-        inv = __uint_as_float((uint32_t) (127 - e) << 23);
-    } else {
-        ue8m0 = 1u;
-        inv = 0.0f;
-    }
+// Lossless 4x Q4_0 nibble (0..15 in low nibble of each byte) -> 4x signed int8 (-8..+7), 3 SASS insts.
+__device__ __forceinline__ uint32_t u4x4_to_s8x4(uint32_t q) {
+    return (q & 0x07070707u) | ((~q & 0x08080808u) * 0x1Fu);
 }
 
 __device__ __forceinline__ uint8_t encode_ue4m3(float x, float& decoded) {
@@ -161,33 +134,35 @@ __device__ __forceinline__ uint8_t pack_e2m1x2(float v_lo, float v_hi) {
     return q2.__x;
 }
 
-// Quantize 64 values held by 1 warp (lane l holds elements 2*l, 2*l+1) -> column `col` of MXFP8 Df2ActMxfp8 (2x 32-elem sub-blocks).
-__device__ __forceinline__ void quant64_to_act_mxfp8(float v0, float v1, int col, Df2ActMxfp8* out_blk) {
+// Pack 64 pre-quantized int8 values + 2 FP32 block scales -> column `col` of Df2ActMxfp8.
+__device__ __forceinline__ void pack64_int8_to_act(int8_t q0, int8_t q1, float d32, int col, Df2ActMxfp8* out_blk) {
     const int lane = threadIdx.x & 31;
-    const int sb = lane >> 4;     // 0: K=0..31, 1: K=32..63
-    const int l16 = lane & 15;    // 0..15 inside 32-element sub-block
-    const float a0 = isfinite(v0) ? v0 : 0.0f;
-    const float a1 = isfinite(v1) ? v1 : 0.0f;
-
-    float am32 = fmaxf(fabsf(a0), fabsf(a1));
-#pragma unroll
-    for (int o = 1; o < 16; o <<= 1) am32 = fmaxf(am32, __shfl_xor_sync(0xffffffffu, am32, o));
-
-    uint8_t ue8m0 = 1u;
-    float inv = 0.0f;
-    amax_to_ue8m0(am32, ue8m0, inv);
-
-    const __nv_fp8x2_e4m3 p2(make_float2(a0 * inv, a1 * inv));
-    const uint32_t u16 = (uint32_t) p2.__x;
+    const int sb = lane >> 4;
+    const int l16 = lane & 15;
+    const uint32_t u16 = (uint32_t) (uint8_t) q0 | ((uint32_t) (uint8_t) q1 << 8);
     const uint32_t u16_nxt = __shfl_down_sync(0xffffffffu, u16, 1);
     const uint32_t w32 = u16 | (u16_nxt << 16);
     const uint32_t w32_hi = __shfl_down_sync(0xffffffffu, w32, 8);
-
     if (l16 < 8 && (l16 & 1) == 0) {
-        const int tig = l16 >> 1;  // 0..3
+        const int tig = l16 >> 1;
         out_blk->b[sb][col * 4 + tig] = make_uint2(w32, w32_hi);
     }
-    if (l16 == 0) out_blk->sc[sb][col] = ue8m0;
+    if (l16 == 0) out_blk->d[sb][col] = d32;
+}
+
+// Quantize 64 values held by 1 warp (lane l holds elements 2*l, 2*l+1) -> column `col` of exact INT8 Df2ActMxfp8.
+// Identical quantization to dflash2.cu's quant_block (44 dB SNR, 0 AL drop).
+__device__ __forceinline__ void quant64_to_act_mxfp8(float v0, float v1, int col, Df2ActMxfp8* out_blk) {
+    const float a0 = isfinite(v0) ? v0 : 0.0f;
+    const float a1 = isfinite(v1) ? v1 : 0.0f;
+    float am32 = fmaxf(fabsf(a0), fabsf(a1));
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) am32 = fmaxf(am32, __shfl_xor_sync(0xffffffffu, am32, o));
+    const float d32 = am32 * (1.0f / 127.0f);
+    const float inv = (am32 > 0.0f) ? (127.0f / am32) : 0.0f;
+    const int8_t q0 = (int8_t) __float2int_rn(a0 * inv);
+    const int8_t q1 = (int8_t) __float2int_rn(a1 * inv);
+    pack64_int8_to_act(q0, q1, d32, col, out_blk);
 }
 
 __device__ __forceinline__ void zero_act_mxfp8_col(int col, Df2ActMxfp8* out_blk) {
@@ -197,8 +172,8 @@ __device__ __forceinline__ void zero_act_mxfp8_col(int col, Df2ActMxfp8* out_blk
         out_blk->b[1][col * 4 + lane] = make_uint2(0u, 0u);
     }
     if (lane == 0) {
-        out_blk->sc[0][col] = 1u;
-        out_blk->sc[1][col] = 1u;
+        out_blk->d[0][col] = 0.0f;
+        out_blk->d[1][col] = 0.0f;
     }
 }
 
@@ -341,8 +316,8 @@ __global__ void __launch_bounds__(32) repack_q4_lossless_kernel(const uint8_t* s
         uint32_t v = 0u;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            v |= (uint32_t) q4_nib_at(blk, j0 + i) << (4 * i);
-            v |= (uint32_t) q4_nib_at(blk, j1 + i) << (16 + 4 * i);
+            const uint32_t b = (uint32_t) q4_nib_at(blk, j0 + i) | ((uint32_t) q4_nib_at(blk, j1 + i) << 4);
+            v |= b << (8 * i);
         }
         return v;
     };
@@ -500,10 +475,10 @@ __global__ void __launch_bounds__(256) quant_planar_int8_mxfp8_kernel(const int8
     if (c < ncols) {
         const size_t base = (size_t) c * n_in + st * K_STEP + 2 * lane;
         const float d = xd[(size_t) c * nb + st * 2 + (lane >> 4)];
-        const float v0 = (float) xq[base] * d;
-        const float v1 = (float) xq[base + 1] * d;
+        const int8_t q0 = xq[base];
+        const int8_t q1 = xq[base + 1];
         pdl_trigger();
-        quant64_to_act_mxfp8(v0, v1, col, out);
+        pack64_int8_to_act(q0, q1, d, col, out);
     } else {
         pdl_trigger();
         zero_act_mxfp8_col(col, out);
@@ -557,20 +532,22 @@ __global__ void __launch_bounds__(1024) rms_quant_mxfp8_kernel(const float* x, c
             xn[idx + 1] = y1;
         }
         if (write_log) {
-            float am32 = fmaxf(fabsf(y0), fabsf(y1));
+            const float a0 = isfinite(y0) ? y0 : 0.0f;
+            const float a1 = isfinite(y1) ? y1 : 0.0f;
+            float am32 = fmaxf(fabsf(a0), fabsf(a1));
 #pragma unroll
             for (int o = 1; o < 16; o <<= 1) am32 = fmaxf(am32, __shfl_xor_sync(0xffffffffu, am32, o));
             const float d32 = am32 * (1.0f / 127.0f);
             const float id32 = am32 > 0.0f ? (127.0f / am32) : 0.0f;
-            const int8_t q0 = (int8_t) __float2int_rn(y0 * id32);
-            const int8_t q1 = (int8_t) __float2int_rn(y1 * id32);
+            const int8_t q0 = (int8_t) __float2int_rn(a0 * id32);
+            const int8_t q1 = (int8_t) __float2int_rn(a1 * id32);
             xq_log[idx] = q0;
             xq_log[idx + 1] = q1;
             if ((lane & 15) == 0) xd_log[(size_t) b * nb + st * 2 + (lane >> 4)] = d32;
-            y0 = (float) q0 * d32;
-            y1 = (float) q1 * d32;
+            pack64_int8_to_act(q0, q1, d32, col, &tile_act[st]);
+        } else {
+            quant64_to_act_mxfp8(y0, y1, col, &tile_act[st]);
         }
-        quant64_to_act_mxfp8(y0, y1, col, &tile_act[st]);
         if (zero_tail) {
             for (int zc = tail_start; zc < 8; ++zc) zero_act_mxfp8_col(zc, &tile_act[st]);
         }
@@ -821,29 +798,35 @@ __global__ void __launch_bounds__(NW * 32) q4_mxfp8_gemm_kernel(Df2Nvfp4Segs seg
             w1_hi = __half2float(__ushort_as_half(sc[24 + g]));
         }
 
-        // Sub-block 0 (K = 0..31)
-        const uint32_t a0[4] = {nib4_to_e4m3x4(wq.x), nib4_to_e4m3x4(wq.y),
-                                nib4_to_e4m3x4(wq.x >> 16), nib4_to_e4m3x4(wq.y >> 16)};
+        // Sub-block 0 (K = 0..31): exact Q4_0 x INT8 TC MMA (3-inst nibble unpack, 44 dB INT8 SNR)
+        const uint32_t a0_0 = u4x4_to_s8x4(wq.x & 0x0F0F0F0Fu);
+        const uint32_t a0_1 = u4x4_to_s8x4(wq.y & 0x0F0F0F0Fu);
+        const uint32_t a0_2 = u4x4_to_s8x4((wq.x >> 4) & 0x0F0F0F0Fu);
+        const uint32_t a0_3 = u4x4_to_s8x4((wq.y >> 4) & 0x0F0F0F0Fu);
         const uint2 bq0 = act_base[st].b[0][lane];
-        const uint32_t sfb0 = (uint32_t) act_base[st].sc[0][g];
-        float r0_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_mxfp8_m16n8k32(r0_m, a0, bq0.x, bq0.y, 0x7Fu, sfb0);
-        acc[0] = fmaf(r0_m[0], w0_lo, acc[0]);
-        acc[1] = fmaf(r0_m[1], w0_lo, acc[1]);
-        acc[2] = fmaf(r0_m[2], w0_hi, acc[2]);
-        acc[3] = fmaf(r0_m[3], w0_hi, acc[3]);
+        const float dx0_0 = act_base[st].d[0][2 * tig];
+        const float dx0_1 = act_base[st].d[0][2 * tig + 1];
+        int32_t r0_m[4] = {0, 0, 0, 0};
+        mma_s8_m16n8k32(r0_m, a0_0, a0_1, a0_2, a0_3, bq0.x, bq0.y);
+        acc[0] = fmaf(w0_lo * dx0_0, (float) r0_m[0], acc[0]);
+        acc[1] = fmaf(w0_lo * dx0_1, (float) r0_m[1], acc[1]);
+        acc[2] = fmaf(w0_hi * dx0_0, (float) r0_m[2], acc[2]);
+        acc[3] = fmaf(w0_hi * dx0_1, (float) r0_m[3], acc[3]);
 
         // Sub-block 1 (K = 32..63)
-        const uint32_t a1[4] = {nib4_to_e4m3x4(wq.z), nib4_to_e4m3x4(wq.w),
-                                nib4_to_e4m3x4(wq.z >> 16), nib4_to_e4m3x4(wq.w >> 16)};
+        const uint32_t a1_0 = u4x4_to_s8x4(wq.z & 0x0F0F0F0Fu);
+        const uint32_t a1_1 = u4x4_to_s8x4(wq.w & 0x0F0F0F0Fu);
+        const uint32_t a1_2 = u4x4_to_s8x4((wq.z >> 4) & 0x0F0F0F0Fu);
+        const uint32_t a1_3 = u4x4_to_s8x4((wq.w >> 4) & 0x0F0F0F0Fu);
         const uint2 bq1 = act_base[st].b[1][lane];
-        const uint32_t sfb1 = (uint32_t) act_base[st].sc[1][g];
-        float r1_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_mxfp8_m16n8k32(r1_m, a1, bq1.x, bq1.y, 0x7Fu, sfb1);
-        acc[0] = fmaf(r1_m[0], w1_lo, acc[0]);
-        acc[1] = fmaf(r1_m[1], w1_lo, acc[1]);
-        acc[2] = fmaf(r1_m[2], w1_hi, acc[2]);
-        acc[3] = fmaf(r1_m[3], w1_hi, acc[3]);
+        const float dx1_0 = act_base[st].d[1][2 * tig];
+        const float dx1_1 = act_base[st].d[1][2 * tig + 1];
+        int32_t r1_m[4] = {0, 0, 0, 0};
+        mma_s8_m16n8k32(r1_m, a1_0, a1_1, a1_2, a1_3, bq1.x, bq1.y);
+        acc[0] = fmaf(w1_lo * dx1_0, (float) r1_m[0], acc[0]);
+        acc[1] = fmaf(w1_lo * dx1_1, (float) r1_m[1], acc[1]);
+        acc[2] = fmaf(w1_hi * dx1_0, (float) r1_m[2], acc[2]);
+        acc[3] = fmaf(w1_hi * dx1_1, (float) r1_m[3], acc[3]);
     }
 
     s_red[warp][lane][0] = acc[0];
@@ -932,27 +915,33 @@ __global__ void __launch_bounds__(512) q4_mxfp8_gate_up_swiglu_kernel(const uint
             w1_hi = __half2float(__ushort_as_half(sc[24 + g]));
         }
 
-        const uint32_t a0[4] = {nib4_to_e4m3x4(wq.x), nib4_to_e4m3x4(wq.y),
-                                nib4_to_e4m3x4(wq.x >> 16), nib4_to_e4m3x4(wq.y >> 16)};
+        const uint32_t a0_0 = u4x4_to_s8x4(wq.x & 0x0F0F0F0Fu);
+        const uint32_t a0_1 = u4x4_to_s8x4(wq.y & 0x0F0F0F0Fu);
+        const uint32_t a0_2 = u4x4_to_s8x4((wq.x >> 4) & 0x0F0F0F0Fu);
+        const uint32_t a0_3 = u4x4_to_s8x4((wq.y >> 4) & 0x0F0F0F0Fu);
         const uint2 bq0 = act_in[st].b[0][lane];
-        const uint32_t sfb0 = (uint32_t) act_in[st].sc[0][g];
-        float r0_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_mxfp8_m16n8k32(r0_m, a0, bq0.x, bq0.y, 0x7Fu, sfb0);
-        acc[0] = fmaf(r0_m[0], w0_lo, acc[0]);
-        acc[1] = fmaf(r0_m[1], w0_lo, acc[1]);
-        acc[2] = fmaf(r0_m[2], w0_hi, acc[2]);
-        acc[3] = fmaf(r0_m[3], w0_hi, acc[3]);
+        const float dx0_0 = act_in[st].d[0][2 * tig];
+        const float dx0_1 = act_in[st].d[0][2 * tig + 1];
+        int32_t r0_m[4] = {0, 0, 0, 0};
+        mma_s8_m16n8k32(r0_m, a0_0, a0_1, a0_2, a0_3, bq0.x, bq0.y);
+        acc[0] = fmaf(w0_lo * dx0_0, (float) r0_m[0], acc[0]);
+        acc[1] = fmaf(w0_lo * dx0_1, (float) r0_m[1], acc[1]);
+        acc[2] = fmaf(w0_hi * dx0_0, (float) r0_m[2], acc[2]);
+        acc[3] = fmaf(w0_hi * dx0_1, (float) r0_m[3], acc[3]);
 
-        const uint32_t a1[4] = {nib4_to_e4m3x4(wq.z), nib4_to_e4m3x4(wq.w),
-                                nib4_to_e4m3x4(wq.z >> 16), nib4_to_e4m3x4(wq.w >> 16)};
+        const uint32_t a1_0 = u4x4_to_s8x4(wq.z & 0x0F0F0F0Fu);
+        const uint32_t a1_1 = u4x4_to_s8x4(wq.w & 0x0F0F0F0Fu);
+        const uint32_t a1_2 = u4x4_to_s8x4((wq.z >> 4) & 0x0F0F0F0Fu);
+        const uint32_t a1_3 = u4x4_to_s8x4((wq.w >> 4) & 0x0F0F0F0Fu);
         const uint2 bq1 = act_in[st].b[1][lane];
-        const uint32_t sfb1 = (uint32_t) act_in[st].sc[1][g];
-        float r1_m[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        mma_mxfp8_m16n8k32(r1_m, a1, bq1.x, bq1.y, 0x7Fu, sfb1);
-        acc[0] = fmaf(r1_m[0], w1_lo, acc[0]);
-        acc[1] = fmaf(r1_m[1], w1_lo, acc[1]);
-        acc[2] = fmaf(r1_m[2], w1_hi, acc[2]);
-        acc[3] = fmaf(r1_m[3], w1_hi, acc[3]);
+        const float dx1_0 = act_in[st].d[1][2 * tig];
+        const float dx1_1 = act_in[st].d[1][2 * tig + 1];
+        int32_t r1_m[4] = {0, 0, 0, 0};
+        mma_s8_m16n8k32(r1_m, a1_0, a1_1, a1_2, a1_3, bq1.x, bq1.y);
+        acc[0] = fmaf(w1_lo * dx1_0, (float) r1_m[0], acc[0]);
+        acc[1] = fmaf(w1_lo * dx1_1, (float) r1_m[1], acc[1]);
+        acc[2] = fmaf(w1_hi * dx1_0, (float) r1_m[2], acc[2]);
+        acc[3] = fmaf(w1_hi * dx1_1, (float) r1_m[3], acc[3]);
     }
 
     const int col0 = 2 * tig;

@@ -13,7 +13,7 @@ constexpr int kDf2Nvfp4KStep = 64;
 constexpr int kDf2Nvfp4M = 16;
 constexpr int kDf2Nvfp4TileBytes = 576;     // 512 B MMA-swizzled nibbles + 64 B scales (exact Q4_0 footprint)
 constexpr int kDf2Nvfp4ActBlkBytes = 320;   // NVFP4 activation block for draft head (256 B uint2 b[32] + 32 B sc + 32 B gb)
-constexpr int kDf2Mxfp8ActBlkBytes = 528;   // MXFP8 E4M3 activation block for lossless Q4_0 body (512 B uint2 b[2][32] + 16 B ue8m0 sc[2][8])
+constexpr int kDf2Mxfp8ActBlkBytes = 576;   // Exact INT8 activation block for lossless Q4_0 body (512 B uint2 b[2][32] + 64 B float d[2][8])
 constexpr int kDf2Nvfp4HeadBlocks = 160;    // 160 CTAs x 16 = 2560 candidates/row (94% of RTX 5090 170 SMs)
 
 struct Df2Nvfp4Mat {
