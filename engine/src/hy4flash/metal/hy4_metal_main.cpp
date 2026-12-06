@@ -414,6 +414,122 @@ public:
         }
         return kvbytes;
     }
+    // Elastic KV (cold experts, one KV set): the sparse layers' KV sits at the top of exp_cache, sized to a power-of-two
+    // capacity kv_cap that follows the context in use; the expert slots fill the rest of the buffer. The buffer is what the
+    // cache plus a full-context KV set took before, so nothing is allocated at run time: a long prompt takes slots back
+    // (the least used experts go) before its KV grows into them, and a later short conversation returns them.
+    bool kv_elastic = false;
+    int kv_cap = 0;
+    static size_t pg_up(size_t b) { return (b + 4095) / 4096 * 4096; }
+    static int sparse_rows(int cap) { return ((cap + 8 + 15) / 16) * 16; }
+    // the sparse layers' buffers for capacity cap, in layout order (from the top of exp_cache down): kc, iv, pl per layer
+    void kv_layout(int cap, std::vector<Buffer*>& bufs, std::vector<size_t>& sizes) {
+        bufs.clear();
+        sizes.clear();
+        for (int il = 0; il < c.n_layers; ++il) {
+            if (c.is_swa[il]) continue;
+            bufs.push_back(&kcache[il]);
+            sizes.push_back((size_t) sparse_rows(cap) * 576 * 2);
+            bufs.push_back(&ivg[il]);
+            sizes.push_back((size_t) (cap + 8) * 256 * 2);
+            bufs.push_back(&pooled[il]);
+            sizes.push_back((size_t) (cap / 4 + 8) * 128 * 2);
+        }
+    }
+    size_t kv_sparse_bytes(int cap) {
+        std::vector<Buffer*> b;
+        std::vector<size_t> sz;
+        kv_layout(cap, b, sz);
+        size_t t = 0;
+        for (size_t x : sz) t += pg_up(x);
+        return t;
+    }
+    int kv_round(int n) const {
+        int p = 1;
+        while (p < n && p < max_ctx) p <<= 1;
+        return std::min(p, max_ctx);
+    }
+    // Before a forward writes positions [0, n): grow the capacity to cover n, or shrink it when n needs a quarter or less.
+    // Positions at or past the forward's p0 hold nothing the model reads again, so a shrink keeps [0, n) only.
+    void ensure_kv(int n) {
+        if (!kv_elastic) return;
+        const int cap = kv_round(n);
+        if (cap > kv_cap || (size_t) cap * 4 <= (size_t) kv_cap) resize_kv(cap);
+    }
+    // GPU idle (between forwards). Slots below the new KV base are kept; of the experts in the slots given up, those used
+    // more than the least used kept ones are copied over them, the rest are dropped. Then each KV buffer moves to its new
+    // place: lowest address first when growing (every buffer moves down), highest first when shrinking (every one moves up).
+    void resize_kv(int cap) {
+        const double t0 = now_s();
+        std::vector<Buffer*> bufs;
+        std::vector<size_t> sz;
+        kv_layout(cap, bufs, sz);
+        const size_t n = bufs.size();
+        std::vector<size_t> off(n);
+        size_t top = exp_cache.bytes;
+        for (size_t i = 0; i < n; ++i) {
+            top -= pg_up(sz[i]);
+            off[i] = top;
+        }
+        const int n_new = (int) (top / exp_slot_bytes);
+        const int n_old = exp_n_slots;
+        uint8_t* base = (uint8_t*) exp_cache.ptr;
+        int moved = 0, dropped = 0;
+        if (n_new < n_old) {
+            std::vector<int> keep(n_new), tail;
+            for (int s = 0; s < n_new; ++s) keep[s] = s;
+            for (int s = n_new; s < n_old; ++s)
+                if (exp_owner[s] >= 0) tail.push_back(s);
+            auto less_used = [&](int a, int b) {  // free slots first, then fewest uses, then least recent
+                const int oa = exp_owner[a], ob = exp_owner[b];
+                if ((oa < 0) != (ob < 0)) return oa < 0;
+                if (oa < 0) return a < b;
+                if (exp_uses[oa] != exp_uses[ob]) return exp_uses[oa] < exp_uses[ob];
+                return exp_lru[a] < exp_lru[b];
+            };
+            std::sort(keep.begin(), keep.end(), less_used);
+            std::sort(tail.begin(), tail.end(), [&](int a, int b) { return less_used(b, a); });
+            size_t j = 0;
+            for (int s : tail) {
+                const int own = exp_owner[s];
+                if (j < keep.size() && less_used(keep[j], s)) {
+                    const int k = keep[j++];
+                    if (exp_owner[k] >= 0) {
+                        exp_slot_of[exp_owner[k]] = -1;
+                        ++dropped;
+                    }
+                    std::memcpy(base + (size_t) k * exp_slot_bytes, base + (size_t) s * exp_slot_bytes, g.expert_bytes[own]);
+                    exp_owner[k] = own;
+                    exp_slot_of[own] = k;
+                    exp_lru[k] = exp_lru[s];
+                    ((ExpertDev*) d_experts.ptr)[own].body_off = (uint64_t) k * exp_slot_bytes;
+                    ++moved;
+                } else {
+                    exp_slot_of[own] = -1;
+                    ++dropped;
+                }
+                exp_owner[s] = -1;
+            }
+        }
+        auto place = [&](size_t i) {
+            Buffer& b = *bufs[i];
+            if (b.ptr) std::memmove(base + off[i], b.ptr, std::min(b.bytes, sz[i]));
+            Buffer v = exp_cache;
+            v.ptr = base + off[i];
+            v.bytes = sz[i];
+            v.bias = exp_cache.bias + off[i];
+            b = v;
+        };
+        if (cap >= kv_cap)
+            for (size_t i = n; i-- > 0;) place(i);
+        else
+            for (size_t i = 0; i < n; ++i) place(i);
+        exp_n_slots = n_new;
+        fprintf(stderr, "[kv] capacity %d -> %d positions (sparse KV %.2f GB): expert slots %d -> %d (moved %d, dropped %d), %.0f ms\n",
+                kv_cap, cap, (exp_cache.bytes - top) / 1e9, n_old, n_new, moved, dropped, (now_s() - t0) * 1e3);
+        kv_cap = cap;
+        slots_sparse = sparse_rows(cap);
+    }
     Buffer ik_f, iv_f, ig_f, ik_h, iq_f, iq_h, hw_f, score, keys, nkeys, tmp_pooled;
     size_t ldS = 0;
     int ring = 0, slots_sparse = 0, logit_rows = 1;
@@ -631,8 +747,32 @@ public:
         std::memcpy(d_experts.ptr, g.experts.data(), 41 * 512 * sizeof(ExpertDev));
         // kv caches
         ring = ((512 + Tc + ring_slack + 15) / 16) * 16;
-        slots_sparse = ((max_ctx + 8 + 15) / 16) * 16;
-        size_t kvbytes = kv_set_bytes = alloc_kv_set(kcache, ivg, pooled);
+        slots_sparse = sparse_rows(max_ctx);
+        size_t kvbytes = 0;
+        {
+            size_t swa_bytes = 0;
+            for (int il = 0; il < c.n_layers; ++il)
+                if (c.is_swa[il]) swa_bytes += (size_t) ring * 576 * 2;
+            kcache.assign(c.n_layers, Buffer());
+            ivg.assign(c.n_layers, Buffer());
+            pooled.assign(c.n_layers, Buffer());
+            std::vector<Buffer*> b;
+            std::vector<size_t> sz;
+            kv_layout(max_ctx, b, sz);
+            kvbytes = swa_bytes;
+            for (size_t x : sz) kvbytes += x;
+            kv_set_bytes = kvbytes;
+            // more than one KV set (conversation slots, SSD tier) keeps fixed full-context sets
+            const size_t fit = plan_conv_mib * 1048576 / std::max<size_t>(kv_set_bytes, 1);
+            const size_t eff = std::max<size_t>(1, std::min<size_t>((size_t) plan_slots, fit));
+            kv_elastic = g.cold_experts && eff == 1 && !plan_spill;
+            if (kv_elastic) {
+                for (int il = 0; il < c.n_layers; ++il)
+                    if (c.is_swa[il]) kcache[il] = A((size_t) ring * 576 * 2);
+            } else {
+                alloc_kv_set(kcache, ivg, pooled);
+            }
+        }
         ik_f = A((size_t) Tc * 128 * 4);
         iv_f = A((size_t) Tc * 128 * 4);
         ig_f = A((size_t) Tc * 128 * 4);
@@ -662,6 +802,9 @@ public:
             size_t budget = (work_set > used_now + (size_t) 8 * 1024 * 1024 * 1024ULL) ? (work_set - used_now - (size_t) 8 * 1024 * 1024 * 1024ULL) : ((size_t) 2 * 1024 * 1024 * 1024ULL);
             const char* env_gb = getenv("STRATA_METAL_EXP_CACHE_GB");
             if (env_gb && *env_gb) budget = (size_t) (atof(env_gb) * 1e9);
+            // elastic KV: the buffer also holds the sparse KV at full context (not yet allocated, so not in used_now)
+            const size_t kv_full = kv_elastic ? kv_sparse_bytes(max_ctx) : 0;
+            if (env_gb && *env_gb) budget += kv_full;
             // later allocations (further conversation-slot KV sets) must still fit the working set
             size_t extra_kv = 0;
             if (plan_slots > 1 || plan_spill) {
@@ -673,13 +816,18 @@ public:
             // one Metal buffer cannot exceed maxBufferLength
             const size_t max_buf = cx.max_buffer_length();
             budget = std::min(budget, max_buf > ((size_t) 1 << 30) ? max_buf - ((size_t) 1 << 30) : max_buf / 2);
-            budget = std::min(budget, (size_t) 41 * 512 * exp_slot_bytes);
-            budget = std::max(budget, (size_t) 512 * exp_slot_bytes);  // at least 1 full layer (512 experts) for prefill!
-            exp_n_slots = (int) (budget / exp_slot_bytes);
-            exp_cache = A((size_t) exp_n_slots * exp_slot_bytes);
+            budget = std::min(budget, (size_t) 41 * 512 * exp_slot_bytes + kv_full);
+            budget = std::max(budget, (size_t) 512 * exp_slot_bytes + kv_full);  // at least 1 full layer (512 experts) for prefill!
+            exp_n_slots = (int) ((budget - kv_full) / exp_slot_bytes);
+            exp_cache = A(kv_elastic ? budget / 4096 * 4096 : (size_t) exp_n_slots * exp_slot_bytes);
+            const size_t max_slots = exp_cache.bytes / exp_slot_bytes;
             exp_slot_of.assign(41 * 512, -1);
-            exp_owner.assign(exp_n_slots, -1);
-            exp_lru.assign(exp_n_slots, 0);
+            exp_owner.assign(max_slots, -1);
+            exp_lru.assign(max_slots, 0);
+            if (kv_elastic) {
+                exp_n_slots = 0;
+                resize_kv(kv_round(Tc));
+            }
             exp_uses.assign(41 * 512, 0);
             if (const char* e = getenv("STRATA_HY4_EXPTRACE")) exp_trace_path = e;
             // Pre-populate hot experts (first exp_n_slots entries in directory hotness order)
@@ -697,8 +845,9 @@ public:
                     ((ExpertDev*) d_experts.ptr)[gid].body_off = (uint64_t) s * exp_slot_bytes;
                 }
             }
-            fprintf(stderr, "[cold-experts] LFU cache %.2f GB (%d slots x %.2f MB, preloaded %d)\n",
-                    (size_t) exp_n_slots * exp_slot_bytes / 1e9, exp_n_slots, exp_slot_bytes / 1e6, eager);
+            fprintf(stderr, "[cold-experts] LFU cache %.2f GB (%d slots x %.2f MB, preloaded %d)%s, buffer %.2f GB\n",
+                    (size_t) exp_n_slots * exp_slot_bytes / 1e9, exp_n_slots, exp_slot_bytes / 1e6, eager,
+                    kv_elastic ? " sharing its buffer with the sparse KV" : "", exp_cache.bytes / 1e9);
         }
         // engram
         if (!load_engram_meta_json(g.rd.manifest_json(), emeta, err)) return false;
@@ -1387,6 +1536,7 @@ public:
     // tokens [p0, p0+T) (T <= Tc) of the sequence tok_all (host, positions 0..p0+T-1); optional Tree-8 verify when tree != nullptr
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, int next_p0 = -1, int next_T = 0, const TreeSpec* tree = nullptr) {
         const bool is_tree = tree != nullptr && tree->M > 0;
+        ensure_kv(p0 + T);
         std::memcpy(d_ids.ptr, is_tree ? tree->tok : (tok_all + p0), (size_t) T * 4);
         seg_mode = prof || seg_force;
         allow_nb = relax_ok && !(mpp_ok && T >= std::min(mpp_min, moe_mm_min));
