@@ -796,6 +796,27 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+bool qsa_kv_short_fast() {
+    static const bool on = [] { const char* e = std::getenv("STRATA_KV_SHORT_FAST"); return e != nullptr && e[0] == '1'; }();
+    return on;
+}
+
+bool qsa_kv_short_keep(const QsaState& st, int64_t end) {
+    if (!st.kv_short) return false;
+    if (end <= st.kv_short_cells) return true;
+    st.kv_short = false;
+    return false;
+}
+
+namespace {
+// a streamed state's map for a new sequence: the identity start (STRATA_KV_SHORT_FAST) or nothing resident
+void kv_stream_start(const QsaState& st, void* stream) {
+    st.kv_short = qsa_kv_short_fast() && st.kv_short_cells > 0;
+    if (st.kv_short) strata::kernels::kv_stream_identity(st.map, stream);
+    else strata::kernels::kv_stream_reset(st.map, stream);
+}
+}  // namespace
+
 uint64_t qsa_state_bytes(const ModelGeometry& g, int64_t max_cells, bool with_rope, int64_t ring_cells) {
     const QsaShapes s = qsa_shapes(g);
     const KvPlan p = kv_plan(s, max_cells, ring_cells);
@@ -833,6 +854,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     st.kv_rot = st.kv_q4 || (st.kv_int8 && g_kv_int8_rot);   // K8V4 rotates only V (below)
     st.kv_mode = p.mode;
     st.n_slots = p.slots;
+    st.kv_short = false;
+    st.kv_short_cells = p.mode == 1 ? p.slots * s.page_size : 0;
     const uint64_t rows = (uint64_t) p.slots * s.n_head_kv * s.page_size;   // VRAM rows: the slots
     const uint64_t q4_row = strata::kernels::kv_q4_bytes_per_head((int) s.head_dim);
     st.kv_elastic = -1;
@@ -984,13 +1007,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             strata::kernels::rope_table_set(st.cos_tab, st.sin_tab, (int) max_cells, strata::kernels::rope_scaling());
     }
     // the page table starts as the IDENTITY, which is the simplest legal mapping and what a caller that does
-    // not page at all wants; a streamed state starts with nothing resident, a ring at `block % n_slots`.
+    // not page at all wants; a streamed state starts with nothing resident (or identity-resident: kv_stream_start),
+    // a ring at `block % n_slots`.
     if (p.mode == 0) {
         std::vector<int32_t> tab((size_t) pages);
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
-        strata::kernels::kv_stream_reset(st.map, nullptr);
+        kv_stream_start(st, nullptr);
     } else {
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
@@ -1022,8 +1046,9 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     }
     // A streamed state starts over with nothing resident. Its host copy is not cleared (GBs over PCIe per new
     // conversation): no reader names a cell before this sequence has written it, and a block copied in whole
-    // carries the unwritten cells past the end, which nothing reads.
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, stream);
+    // carries the unwritten cells past the end, which nothing reads.  Identity-resident (STRATA_KV_SHORT_FAST), the
+    // slots zeroed above are the blocks' pages from the first write on.
+    if (st.kv_mode == 1) kv_stream_start(st, stream);
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
@@ -1204,6 +1229,7 @@ if (!images_fused) {
 // `layer.hpp`.  That is a silent failure, not a fault: the copy succeeds, the counts are wrong, and the
 // token that comes out is plausible.
 {        qsa_step_fill(st.host_step, pos, s);        for (int64_t h = 0; h < g.n_head; ++h) st.host_pos[h] = (int32_t) (pos_base + pos);
+        (void) qsa_kv_short_keep(st, pos + 1);   // this token's resolve below may then evict (STRATA_KV_SHORT_FAST)
         int32_t* m_step = nullptr;
         int32_t* m_pos = nullptr;
         if (g_publish_kernel && cudaHostGetDevicePointer((void**) &m_step, st.host_step, 0) == cudaSuccess &&

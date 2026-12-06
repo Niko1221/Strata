@@ -82,6 +82,10 @@ inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots
 /// Every block evicted: page table all -1, slots free, counters zero.
 void kv_stream_reset(const KvStreamMap& m, void* stream);
 
+/// The identity start (STRATA_KV_SHORT_FAST, layer.hpp): block b in slot b for b < n_slots, the rest -1, every slot
+/// unreferenced and unstamped, counters zero - a legal CLOCK state the resolve can take over at any time.
+void kv_stream_identity(const KvStreamMap& m, void* stream);
+
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call
 /// (n_q x (cap / page_size + 2)); a call that cannot sets ctl[3] (see `kv_stream_counters`).

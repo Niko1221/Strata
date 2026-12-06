@@ -16922,7 +16922,7 @@ int main(int argc, char** argv) {
                 for (int t = 1; t <= o.spec && wok; ++t) {
                     if (!((lookup_size_mask(o) >> t) & 1u)) continue;
                     bool no_vram = false;
-                    if (!ver.prepare(t, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
+                    if (!ver.prepare(t, 0, no_vram, werr)) { if (no_vram) continue; wok = false; break; }   // CUDA / HIP: the graph now (a size that finds no VRAM is left to the runtime rule); Metal: nothing to do
                     const Clock::time_point t0 = Clock::now();
                     drive.d.layers = 0;
                     drive.d.experts = 0;
@@ -17076,10 +17076,10 @@ int main(int argc, char** argv) {
         // --lookup-max-t: a lookup window's graph is captured before its round; a size whose graph finds no VRAM is
         // dropped for good (the policy never picks it again) and the round takes the next smaller allowed size.
         // -1: a capture failed for another reason (err says why).
-        auto graph_fits = [&](int t) -> int {
+        auto graph_fits = [&](int t, int64_t pos0) -> int {
             while (t > 1) {
                 bool no_vram = false;
-                if (ver.prepare(t, no_vram, err)) return t;
+                if (ver.prepare(t, pos0, no_vram, err)) return t;
                 if (!no_vram) return -1;
                 policy.disable(t);
                 std::fprintf(stderr, "strata serve: no VRAM for the %d-token window graph: that size is dropped, "
@@ -21128,7 +21128,7 @@ int main(int argc, char** argv) {
                     // --lookup-max-t: the prompt's windows take the allowed sizes too (each size is a graph of its own);
                     // one whose graph finds no VRAM is dropped as in decode
                     if (o.lookup_max_t > 0) {
-                        T = graph_fits(policy.fit(T));
+                        T = graph_fits(policy.fit(T), q);
                         if (T < 0) { e = err; return false; }
                     }
                     for (int t = 0; t < T; ++t) {
@@ -23462,7 +23462,7 @@ int main(int argc, char** argv) {
                                 }
                             }
                             if (pk.lookup && !trace_nopick && o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
-                                const int t = graph_fits(T);
+                                const int t = graph_fits(T, p);
                                 if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                 T = t;
                             }
@@ -23474,7 +23474,7 @@ int main(int argc, char** argv) {
                                 T = s; from_sfx = true; sfx_pad = s - 1; sfx_match = 0;
                                 for (int i = 0; i < s - 1; ++i) sbuf[(size_t) i] = drafts[0];
                                 if (o.lookup_max_t > 0) {   // --lookup-max-t: a size whose window graph fits
-                                    const int t = graph_fits(T);
+                                    const int t = graph_fits(T, p);
                                     if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                                     T = t;
                                 }
@@ -23486,7 +23486,7 @@ int main(int argc, char** argv) {
                     sfx.propose(S_look - 1, sbuf.data());
                     T = dfr_T; from_sfx = true; sfx_match = dfr_match;
                     if (o.lookup_max_t > 0) {
-                        const int t = graph_fits(T);
+                        const int t = graph_fits(T, p);
                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         T = t;
                     }
@@ -23508,7 +23508,7 @@ int main(int argc, char** argv) {
                         chain_n = policy.chain(T, p_mtp, chain_n, cm);
                     }
                     if (chain_n > 0 && o.lookup_max_t > 0) {
-                        const int t = graph_fits(T + chain_n);
+                        const int t = graph_fits(T + chain_n, p);
                         if (t < 0) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         chain_n = std::max(0, t - T);
                     }
@@ -24642,9 +24642,13 @@ int main(int argc, char** argv) {
                         strata::kernels::kv_stream_counters(ss.qsa_states[ss.qsa_ord0 + j].map);
                     miss += c.misses; look += c.lookups; over = over || c.overflow;
                 }
+                const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+                const double block_bytes = (double) strata::kernels::kv_block_bytes(strata::core::qsa_shapes(g),
+                                                                                    strata::core::qsa_kv_format(q0));
                 std::fprintf(stderr, "strata serve: KV streaming: %.2f%% of %llu block reads hit VRAM, %.1f MiB read "
-                                     "from RAM%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
-                             (unsigned long long) look, (double) miss * 4224.0 / 1048576.0,
+                                     "from RAM%s%s\n", look ? 100.0 * (double) (look - miss) / (double) look : 100.0,
+                             (unsigned long long) look, (double) miss * block_bytes / 1048576.0,
+                             q0.kv_short ? ", identity-resident (STRATA_KV_SHORT_FAST)" : "",
                              over ? " - OVERFLOW (too few resident cells)" : "");
             }
             if (sfx_windows > 0)

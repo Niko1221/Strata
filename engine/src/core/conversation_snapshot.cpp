@@ -567,6 +567,8 @@ namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
+    // the slots are empty now, so a restored conversation never runs identity-resident (STRATA_KV_SHORT_FAST)
+    st.kv_short = false;
     if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
@@ -624,6 +626,7 @@ bool copy_residency(const QsaState& from, const QsaState& to, const ModelGeometr
         !put(mt.slot_ref, mf.slot_ref, per_slot) ||
         !put(mt.ctl, mf.ctl, 4 * sizeof(int32_t)))   // the epoch, the clock hand, the last call's misses and overflow
         return false;
+    to.kv_short = false;   // a copied conversation keeps the resolve path, as a restored one does
     copied = true;
     return true;
 }

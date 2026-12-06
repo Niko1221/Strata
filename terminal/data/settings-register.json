@@ -34252,6 +34252,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_SHORT_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 800,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "core",
+   "note": "KV streaming (--kv-resident), 1: a streamed QSA state starts identity-resident for each new sequence (block b in slot b for the first n_slots blocks, kv_stream_identity). While every row of a verify window or prompt chunk lies in those blocks, the window's graph skips the resolve (its own graph variant) and the prompt path appends to and attends over the decode pool without staging; the first row past them hands the state to the resolve for good, and a restored or copied conversation never starts identity-resident. Unset or 0: a streamed state starts with nothing resident. kv_stream_parity runs every K/V format from both starts, bitwise against the resident pool (batches at, before and past the edge, and a rewind below it). Its speed alone was not measured (2026-12-06)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_STAGE_OWN",
    "backends": [
     "cuda-hip",
