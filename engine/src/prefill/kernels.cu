@@ -1347,26 +1347,39 @@ cudaError_t gdn_rec_chunked(float* state, const float* h, const float* gate, con
 // that also writes its f16 images (gdn_tc_prep_kernel, scratch gdn_tc_scratch), 48 blocks of 256 threads in one wave.  An error return means nothing was launched: the card is below
 // sm_80, has fewer than 48 SMs, or less than 122 KB of shared memory a block.
 // value tiles a head for the split tensor-core scan: STRATA_GDN_TC_TILES=1|2|4 (or the probe's tc_tiles) asks; automatic otherwise
-constexpr bool kGdnTcTiles4Default = false;   // the automatic rule's four tiles when STRATA_GDN_TC_TILES4 is unset (measured: see the lane notes before it goes true)
+constexpr bool kGdnTcTiles4Default = false;   // non-sm_120 fallback when STRATA_GDN_TC_TILES4 is unset
 int gdn_tc_tiles() {
     const GdnProbe* pr = gdn_probe_get();
     if (pr != nullptr && pr->tc_tiles > 0) return pr->tc_tiles >= 4 ? 4 : pr->tc_tiles >= 2 ? 2 : 1;
     static const int e = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES"); return v ? std::atoi(v) : 0; }();
     if (e > 0) return e >= 4 ? 4 : e >= 2 ? 2 : 1;
-    // automatic: two tiles when all 2 x 48 blocks fit the card in one wave (measured: PRO 5000 / 110 SMs rec 1.47x; A6000 / 84 SMs
-    // is 1.25x SLOWER with two tiles, its 96 blocks need a second wave)
-    static int sms_of[64] = {};
+    static std::atomic<int> sms_of[64];
+    static std::atomic<int> sm120_of[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 1; }
-    if (sms_of[dev] == 0) {
-        int n = 0;
+    int sms = sms_of[dev].load(std::memory_order_acquire);
+    int is120 = sm120_of[dev].load(std::memory_order_acquire);
+    if (sms == 0 || is120 == 0) {
+        int n = 0, mj = 0, mn = 0;
         if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) { cudaGetLastError(); n = 1; }
-        sms_of[dev] = n;
+        if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            mj = 0; mn = 0;
+        }
+        sms = n;
+        // Default ON for desktop Blackwell sm_120 only (explicitly exclude sm_121 Spark).
+        is120 = (strata::cc_major_of(mj) == 12 && strata::cc_minor_of(mn) == 0) ? 2 : 1;
+        sms_of[dev].store(sms, std::memory_order_release);
+        sm120_of[dev].store(is120, std::memory_order_release);
     }
-    // four tiles (4 x HV blocks of 2 warps, 32 state columns each: the same bits, every warp's columns are its own) when all of them fit the card in one wave: the 128 blocks of a
-    // 32-value-head shape (Qwen4-35B-A3B at STRATA_GEOMETRY=q4_lite) on a 170 / 188-SM RTX 5090 / RTX PRO 6000; STRATA_GDN_TC_TILES4=0 keeps two (the automatic rule as it was)
-    static const bool tiles4 = [] { const char* v = std::getenv("STRATA_GDN_TC_TILES4"); return v == nullptr || v[0] == '\0' ? kGdnTcTiles4Default : v[0] != '0'; }();
-    return tiles4 && sms_of[dev] >= 4 * HV ? 4 : sms_of[dev] >= 2 * HV ? 2 : 1;
+    static const int tiles4_env = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_TILES4");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
+    const bool tiles4 = (tiles4_env >= 0) ? (tiles4_env != 0) : (is120 == 2 ? true : kGdnTcTiles4Default);
+    return tiles4 && sms >= 4 * HV ? 4 : sms >= 2 * HV ? 2 : 1;
 }
 // the output norm's operands, when the split scan fuses it (see gdn_tc_scan_kernel NORM)
 struct GdnTcNorm {
@@ -1396,44 +1409,65 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     }
     const GtcScratch sc = gdn_tc_scratch();
     if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
+    static std::atomic<int> db4_ok[64];
+    int cur_dev = 0;
     {   // once a device
-        static bool attrs[3][64] = {};
+        static std::atomic<bool> attrs[3][64];
         const int ai = nm && split ? 2 : (split ? 1 : 0);
-        int dev = 0;
-        cudaGetDevice(&dev);
-        if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+        cudaGetDevice(&cur_dev);
+        if (cur_dev >= 0 && cur_dev < 64 && !attrs[ai][cur_dev].load(std::memory_order_acquire)) {
+            if (split) {
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<false, true, 3, 2>());
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<false, true, 3, 4>());
+                const bool ok_db4 = cudaFuncSetAttribute(gdn_tc_scan_kernel<false, false, 3, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<false, false, 3, 4>()) == cudaSuccess;
+                if (!ok_db4) cudaGetLastError();
+                db4_ok[cur_dev].store(ok_db4 ? 2 : 1, std::memory_order_release);
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, false, 2, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<false, false, 2, 4>());
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, false, 2, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<false, false, 2, 2>());
+            }
             if (ai == 2) {
                 cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<true, true, 2, 1>());
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<true, true, 1, 1>());
             } else if (split) {
                 cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<false, true, 2, 1>());
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemFor<false, true, 1, 1>());
+            } else {
+                cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
             }
-            else cudaFuncSetAttribute(gdn_tc_scan_kernel<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmem<false>);
-            attrs[ai][dev] = true;
+            cudaGetLastError();
+            attrs[ai][cur_dev].store(true, std::memory_order_release);
         }
     }
+    const bool use_db4 = split && cur_dev >= 0 && cur_dev < 64 && db4_ok[cur_dev].load(std::memory_order_acquire) == 2;
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
-        if (tiles == 4 && split && !nm && np == 3) {   // 4 x HV blocks of GTC_CW / 4 = 2 warps (64 threads): 32 state columns a block
-            gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+        if (np == 2) {
+            gdn_tc_prep_np2_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        } else {
+            gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        }
+        if (tiles == 4 && split && !nm && np == 3) {
+            if (use_db4) {
+                gdn_tc_scan_kernel<false, false, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemFor<false, false, 3, 4>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            } else {
+                gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemFor<false, true, 3, 4>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            }
+        } else if (tiles == 4 && split && !nm && np == 2) {
+            gdn_tc_scan_kernel<false, false, 2, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemFor<false, false, 2, 4>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (tiles == 2 && split && !nm && np == 3) {
-            gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemFor<false, true, 3, 2>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+        } else if (tiles == 2 && split && !nm && np == 2) {
+            gdn_tc_scan_kernel<false, false, 2, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemFor<false, false, 2, 2>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (nm && split) {
-#define STRATA_TCN(NPV) gdn_tc_scan_kernel<true, true, NPV><<<HV, GTC_CW * 32, kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16)
-            if (np == 2) STRATA_TCN(2);
-            else if (np == 1) STRATA_TCN(1);
-            else STRATA_TCN(3);
-#undef STRATA_TCN
+            if (np == 2) gdn_tc_scan_kernel<true, true, 2><<<HV, GTC_CW * 32, kTcScanSmemFor<true, true, 2, 1>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
+            else if (np == 1) gdn_tc_scan_kernel<true, true, 1><<<HV, GTC_CW * 32, kTcScanSmemFor<true, true, 1, 1>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
+            else gdn_tc_scan_kernel<true, true, 3><<<HV, GTC_CW * 32, kTcScanSmemSplitNorm, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T, nm->z, nm->gamma, nm->eps, nm->y16, nm->ld16);
         } else if (split && np == 2)
-            gdn_tc_scan_kernel<false, true, 2><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false, true, 2><<<HV, GTC_CW * 32, kTcScanSmemFor<false, true, 2, 1>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else if (split && np == 1)
-            gdn_tc_scan_kernel<false, true, 1><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            gdn_tc_scan_kernel<false, true, 1><<<HV, GTC_CW * 32, kTcScanSmemFor<false, true, 1, 1>(), s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else if (split)
             gdn_tc_scan_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else
