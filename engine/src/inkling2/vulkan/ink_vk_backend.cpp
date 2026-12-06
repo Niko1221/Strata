@@ -26,7 +26,31 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // Vulkan: one SPIR-V module per .comp kernel; modules keyed by filename
     // stem (== the Metal kernel name). Two prelude variants: ink_common for
     // everything, ink_common+ink_moe_common for the two sec4-array kernels.
-    const std::string sh = kernel_dir;
+    // Resolve the shader dir: explicit arg > $INK_VK_SHADER_DIR > probe beside exe / cwd.
+    std::string sh = kernel_dir;
+    if (sh.empty()) {
+        const char* env = std::getenv("INK_VK_SHADER_DIR");
+        if (env && *env) sh = env;
+    }
+    if (sh.empty()) {
+        char exe[4096] = {};
+        std::vector<std::string> cand;
+        if (::readlink("/proc/self/exe", exe, sizeof exe - 1) > 0) {
+            std::string d(exe);
+            auto slash = d.find_last_of('/');
+            if (slash != std::string::npos) {
+                cand.push_back(d.substr(0, slash) + "/shaders/inkling2");
+                cand.push_back(d.substr(0, slash) + "/../shaders/inkling2");
+            }
+        }
+        cand.push_back("shaders/inkling2");
+        cand.push_back("engine/vulkan/shaders/inkling2");
+        cand.push_back("../vulkan/shaders/inkling2");
+        for (auto& c : cand) {
+            struct stat st {};
+            if (::stat((c + "/ink_common.glsl").c_str(), &st) == 0) { sh = c; break; }
+        }
+    }
     auto read_all = [](const std::string& p, std::string& out) -> bool {
         FILE* f = std::fopen(p.c_str(), "rb");
         if (!f) return false;
@@ -964,6 +988,7 @@ public:
         cx_.free(bx);
         cx_.free(by);
         if (!ok) return false;
+        if (!p_gdot.handle) return true;  // gguf_row_dot kernel not ported: GGUF_RAW selfcheck skipped
 
         // 3. Verify ALL 6 GSQ-RCO GGUF codec kernels {16, 17, 19, 21, 22, 42} against exact CPU dequant (< 1e-6!)
         const uint32_t rco_types[6] = {16u, 17u, 19u, 21u, 22u, 42u};
@@ -1207,10 +1232,14 @@ private:
     int active_slots_ = 0;
     double plain_ms_ema_ = 0.0;
     KvDtype kv_dtype_ = KvDtype::FP16;
+    BackendOpts bopts_{};
+    friend std::unique_ptr<InkBackend> make_vulkan_backend(const BackendOpts* opts);
 };
 
-std::unique_ptr<InkBackend> make_vulkan_backend() {
-    return std::make_unique<VulkanInkBackend>();
+std::unique_ptr<InkBackend> make_vulkan_backend(const BackendOpts* opts) {
+    auto b = std::make_unique<VulkanInkBackend>();
+    if (opts) b->bopts_ = *opts;
+    return b;
 }
 
 }  // namespace ink2

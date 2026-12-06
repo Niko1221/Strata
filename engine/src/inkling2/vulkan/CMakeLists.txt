@@ -5,6 +5,10 @@
 
 set(_ink_eng_root "${CMAKE_CURRENT_SOURCE_DIR}/../../..")
 
+if(NOT TARGET vk_rt)
+  add_subdirectory("${_ink_eng_root}/vulkan" "${CMAKE_BINARY_DIR}/vulkan_rt")
+endif()
+
 add_library(strata_inkling_vulkan STATIC
   "${CMAKE_CURRENT_SOURCE_DIR}/ink_vk_backend.cpp"
 )

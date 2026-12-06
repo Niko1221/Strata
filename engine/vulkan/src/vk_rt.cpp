@@ -77,6 +77,8 @@ struct Context::Impl {
     uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
     uint32_t device_local_host_visible_type = UINT32_MAX;
     uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
+    uint32_t subgroup_size = 0;      // device native subgroup size
+    uint32_t req_subgroup_size = 0;  // pin to 32 when the device can select (EXT/core-1.3)
     PFN_vkGetMemoryHostPointerPropertiesEXT get_mem_host_ptr_props = nullptr;
 
     std::vector<LibraryImpl> libs;
@@ -155,6 +157,7 @@ Context::Context() : impl_(new Impl) {
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
         VK_KHR_8BIT_STORAGE_EXTENSION_NAME,
         VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
+        "VK_EXT_subgroup_size_control",
     };
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
@@ -207,6 +210,22 @@ Context::Context() : impl_(new Impl) {
         i.host_import_align = emh.minImportedHostPointerAlignment;
         i.get_mem_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             vkGetDeviceProcAddr(i.dev, "vkGetMemoryHostPointerPropertiesEXT");
+    }
+    // Kernels are Metal-faithful: simd_width 32 semantics everywhere. Devices
+    // that can select a subgroup size (VK_EXT_subgroup_size_control, core in
+    // 1.3) get it pinned; fixed-32 devices (asahi) match natively.
+    {
+        VkPhysicalDeviceSubgroupSizeControlProperties ssc{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
+        VkPhysicalDeviceSubgroupProperties sg{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        sg.pNext = &ssc;
+        p2.pNext = &sg;
+        vkGetPhysicalDeviceProperties2(i.phys, &p2);
+        i.subgroup_size = sg.subgroupSize;
+        if (ssc.minSubgroupSize <= 32 && ssc.maxSubgroupSize >= 32)
+            i.req_subgroup_size = 32;
     }
     vkGetDeviceQueue(i.dev, i.qfamily, 0, &i.queue);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -268,6 +287,7 @@ Buffer Context::alloc(size_t bytes) {
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     vk_check(vkCreateBuffer(i.dev, &bci, nullptr, &b->buf), "vkCreateBuffer");
+    b->size = bytes;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
     uint32_t type = i.device_local_host_visible_type != UINT32_MAX
@@ -545,6 +565,7 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
         return p;
     }
     Pipeline p = pipeline_uncached(lib, fn, c);
+    if (!p.handle) return p;  // unbuilt lib or unported kernel: null handle, uncacheable
     impl_->pipe_cache[h] = *(PipelineImpl*)p.handle;
     p.handle = &impl_->pipe_cache[h];
     return p;
@@ -652,16 +673,23 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
         spec.pData = spec_data.data();
     }
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = VkPipelineShaderStageCreateInfo{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = mod;
     ci.stage.pName = "main";
     ci.stage.pSpecializationInfo = maps.empty() ? nullptr : &spec;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo rsz{
+        VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO};
+    rsz.requiredSubgroupSize = i.req_subgroup_size;
+    if (i.req_subgroup_size) ci.stage.pNext = &rsz;
     ci.layout = p->layout;
     vk_check(vkCreateComputePipelines(i.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &p->pipe),
              "vkCreateComputePipelines");
     Pipeline r; r.handle = p; r.name = fn;
     r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-    r.simd_width = 32;  // Apple GPUs (and most others); query subgroupSize in Phase 2
+    r.simd_width = i.req_subgroup_size ? i.req_subgroup_size
+                                       : (impl_->subgroup_size ? impl_->subgroup_size : 32);
     return r;
 }
 
@@ -799,10 +827,20 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         if (dset)
             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                     &dset, 0, nullptr);
+        if (getenv("VK_RT_DEBUG"))
+            fprintf(stderr, "[run_graph] k=%zu writes=%zu pc_len=%zu dset=%p pipe=%p\n",
+                    k, wrs.size(), pc_len, (void*)dset, (void*)p->pipe);
         if (pc_len)
             vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                (uint32_t)pc_len, pc_bytes);
 
+        if (getenv("VK_RT_FILLTEST")) {
+            for (const Arg& a : d.args)
+                if (a.buf) {
+                    const BufferImpl* bi = (const BufferImpl*)a.buf->handle;
+                    vkCmdFillBuffer(cb, bi->buf, 0, 16, 0xDEADBEEF);
+                }
+        }
         if (d.indirect)
             vkCmdDispatchIndirect(cb, ((BufferImpl*)d.indirect->handle)->buf, d.ind_off);
         else
