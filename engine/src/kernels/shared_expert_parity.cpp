@@ -19,6 +19,7 @@
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s_gemv.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/kernels/shared_expert.hpp"
 
 #include <cuda_runtime.h>
@@ -525,7 +526,7 @@ int main(int argc, char** argv) {
     // + 5x CUDA Graph bitwise determinism + 40L microbench across T=9..64!
     {
         int maj = 0;
-        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && maj >= 8) {
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0) == cudaSuccess && strata::cc_major_of(maj) >= 8) {
             constexpr int64_t n_embd = 2048, n_ff = 512, max_t = 64;
             const size_t wg_bytes = (size_t) n_ff * (n_embd / 32) * 34;
             const size_t wd_bytes = (size_t) n_embd * (n_ff / 32) * 34;
@@ -692,6 +693,7 @@ int main(int argc, char** argv) {
                 const void* xq_arg = nullptr;
                 if (alias_mode == 1) {
                     // Mirror mtp.cpp:2601,2626: x_q8_1_ready == nw.q8_1!
+                    strata::kernels::native_quantize_q8_1(d_x, d_xq, (int) n_embd, tt, st);
                     nw_a.q8_1 = d_xq;
                     xq_arg = d_xq;
                 }
