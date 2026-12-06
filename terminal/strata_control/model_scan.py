@@ -525,14 +525,14 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
         builds.append({"family": s["family"], "model": s["model"], "title": s["title"], "state": "complete" if not missing else "partial",
                        "can_start": not any(not m["optional"] for m in missing), "files": have, "missing": missing, "optional_missing": optional_missing,
                        "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": prepared})
+    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
+    builds += generic
     for r in rows:
         if r["path"] in used:
             continue
         if r["role"] in ("ple", "mtp", "mmproj", "vision", "loop"):
             r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
         result["other"].append(r["path"])
-    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
-    builds += generic
     if not builds:
         guess = _unpinned_models(rows)
         builds += guess
@@ -560,10 +560,21 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
         m = SHARD.match(r["name"])
         if m and r["role"] == "model":
             groups.setdefault(f"{m.group('base')}|{int(m.group('count'))}", []).append(r)
+    # A shard may contain only PLE tensors; its header still identifies it as
+    # part of the numbered model. Do not make a model out of a PLE alone.
+    for r in rows:
+        m = SHARD.match(r["name"])
+        split = r.get("split") or {}
+        if m and r["role"] == "ple":
+            count, no = int(m.group("count")), int(m.group("no"))
+            key = f"{m.group('base')}|{count}"
+            if key in groups and split.get("count") == count and split.get("no") == no - 1:
+                groups[key].append(r)
     out = []
     for key, members in groups.items():
         base, count = key.split("|")
         count = int(count)
+        members.sort(key=lambda r: int(SHARD.match(r["name"]).group("no")))
         have_no = {int(SHARD.match(r["name"]).group("no")) for r in members}
         pins = {p["name"].lower(): p for p in reg.generic}
         missing = []
@@ -575,9 +586,17 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
             missing.append({"name": name, "bytes": pin["size"] if pin else None, "role": "model", "optional": False,
                             "source": pin["source"] if pin else "", "to": str(write_to / name), "key": f"generic|{name}"})
         first = members[0]
-        out.append({"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
-                    "can_start": not missing, "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
-                    "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []})
+        has_ple_shard = any(r["role"] == "ple" for r in members)
+        # A generic split set does not identify a launchable custom build;
+        # route newly recognised PLE-containing sets through the own-build flow.
+        build = {"family": first.get("family") or "", "model": first.get("build") or base,
+                 "title": base, "state": "complete" if not missing else "partial",
+                 "can_start": not missing and not has_ple_shard,
+                 "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
+                 "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []}
+        if has_ple_shard and not missing:
+            build["custom"] = True
+        out.append(build)
         used.update(r["path"] for r in members)
     return out
 

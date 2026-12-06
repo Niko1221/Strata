@@ -203,6 +203,45 @@ class RenamedAndMissing(Base):
         self.assertEqual(len(list(self.folder.iterdir())), 1)
 
 
+class GenericShards(Base):
+    def test_ple_tensor_in_second_shard_counts_as_part_of_model(self):
+        first = "custom-00001-of-00002.gguf"
+        second = "custom-00002-of-00002.gguf"
+        self.put(first, gguf_bytes(arch="llama", split=(0, 2), tensors=(("token_embd.weight", 0),)))
+        self.put(second, gguf_bytes(arch="llama", split=(1, 2), tensors=(("per_layer_token_embd.weight", 0),)))
+
+        result = model_scan.scan(self.folder, registry=scaled_registry({}))
+
+        self.assertEqual({f["name"]: f["role"] for f in result["files"]}[second], "ple")
+        self.assertEqual(result["builds"][0]["missing"], [])
+        self.assertFalse(result["builds"][0]["can_start"])
+        self.assertTrue(result["builds"][0]["custom"])
+        self.assertIsNone(result["use"])
+        self.assertEqual({f["name"] for f in result["builds"][0]["files"]}, {first, second})
+        self.assertNotIn(str(self.folder / second), result["other"])
+
+    def test_ple_with_wrong_split_metadata_does_not_fill_a_missing_shard(self):
+        first = "custom-00001-of-00002.gguf"
+        second = "custom-00002-of-00002.gguf"
+        self.put(first, gguf_bytes(arch="llama", split=(0, 2), tensors=(("token_embd.weight", 0),)))
+        self.put(second, gguf_bytes(arch="llama", split=(0, 3), tensors=(("per_layer_token_embd.weight", 0),)))
+
+        result = model_scan.scan(self.folder, registry=scaled_registry({}))
+
+        self.assertFalse(result["builds"][0]["can_start"])
+        self.assertEqual([f["name"] for f in result["builds"][0]["missing"]], [second])
+
+    def test_numbered_ple_without_a_model_is_still_a_companion(self):
+        name = "custom-00002-of-00002.gguf"
+        self.put(name, gguf_bytes(arch="llama", split=(1, 2), tensors=(("per_layer_token_embd.weight", 0),)))
+
+        result = model_scan.scan(self.folder, registry=scaled_registry({}))
+
+        self.assertEqual(result["builds"], [])
+        self.assertIsNone(result["use"])
+        self.assertIn(str(self.folder / name), result["other"])
+
+
 class RoleNames(Base):
     def test_the_second_file_of_a_ud_gguf_and_a_ple_gguf_are_per_layer_embeddings_never_an_n_gram_table(self):
         for role in ("shard2", "ple"):
