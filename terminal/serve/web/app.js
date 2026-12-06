@@ -744,8 +744,11 @@ function renderMonitor(live, hw, st, eng, h, last, requests, totals, kept) {
   // context fill (#4636): the running request in its parts, else the last one
   renderContext(live, eng, last, on);
   const cacheBytes = (eng.expert_cache_mib || 0) * 1048576;
-  $("slots-text").textContent = eng.expert_slots ? `${fmt(eng.expert_slots)} · ${gb(cacheBytes)} GB` : "–";
-  $("slots-bar").style.width = hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
+  const experts = expertResidency(eng);
+  $("slots-text").textContent = experts ? experts.text : "–";
+  $("slots-bar").style.width = experts && experts.ratio != null
+    ? `${Math.min(100, 100 * experts.ratio)}%`
+    : hw.gpu_mem_total ? `${Math.min(100, (100 * cacheBytes) / hw.gpu_mem_total)}%` : "0%";
   $("ram-text").textContent = hw.ram_total ? `${gb(hw.ram_used)} / ${gb(hw.ram_total, 0)} GB` : "–";
   const ramPct = hw.ram_total ? (100 * hw.ram_used) / hw.ram_total : 0;
   $("ram-bar").style.width = `${ramPct}%`;
@@ -791,6 +794,24 @@ function facts(el, rows) {
   el.innerHTML = rows.filter((r) => r[1] != null && r[1] !== "").map(([k, v, copy]) =>
     `<dt>${esc(k)}</dt><dd>${copy ? `<code>${esc(v)}</code><button class="st-btn st-btn--icon" data-copy="${esc(v)}" aria-label="Copy">${icon("copy")}</button>` : esc(v)}</dd>`).join("");
 }
+function expertResidency(eng) {
+  const count = (value) => value != null && value !== "" && Number.isFinite(Number(value)) && Number(value) >= 0
+    ? Number(value) : null;
+  const slots = count(eng.expert_slots);
+  if (slots != null && slots > 0) {
+    const bytes = (count(eng.expert_cache_mib) || 0) * 1048576;
+    return {text: `${fmt(slots)} · ${gb(bytes)} GB`, about: `${fmt(slots)} (${gb(bytes)} GB)`, ratio: null};
+  }
+  const vram = count(eng.vram_experts);
+  if (vram == null) return null;
+  const host = count(eng.host_experts);
+  const total = host == null ? null : vram + host;
+  return {
+    text: `${fmt(vram)} VRAM${host == null ? "" : ` · ${fmt(host)} RAM`}`,
+    about: `${fmt(vram)} in VRAM${host == null ? "" : ` · ${fmt(host)} in RAM`}`,
+    ratio: total > 0 ? vram / total : null,
+  };
+}
 // INFO cvec=project:4-44[:singleL] | add:A-B | 0
 function projectionText(c) {
   if (!c || c === "0" || c === 0) return null;
@@ -807,7 +828,7 @@ function renderAbout(eng, hw, st) {
     ["Engine", eng.version ? `v${eng.version}` : "built from source"],
     ["Context", eng.max_context ? `${fmt(eng.max_context)} tokens` : null],
     ["KV cache", kv ? `${kv}${eng.kv_resident ? `, streamed: ${fmt(eng.kv_resident)} positions per layer in VRAM, the rest in RAM` : ", all in VRAM"}` : null],
-    ["Experts in VRAM", eng.expert_slots ? `${fmt(eng.expert_slots)} (${gb((eng.expert_cache_mib || 0) * 1048576)} GB)` : null],
+    ["Experts in VRAM", (expertResidency(eng) || {}).about || null],
     // #5080: the MTP line only when the MTP is the drafter (eng.drafting, strata_control/drafting.py engine_info; an engine too old to say had only the MTP)
     ["Speculation", eng.spec && (eng.drafting == null || eng.drafting === "mtp") ? `MTP drafts up to ${Math.max(0, (eng.mtp_max || eng.spec) - 1)} tokens${eng.lookup ? ", prompt lookup on" : ""}` : null],
     ["Images", eng.images ? "on" : "off"],
