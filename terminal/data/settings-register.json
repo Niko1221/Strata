@@ -6359,6 +6359,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_BF16_RING",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 2030,
+     "symbol": "df2_bf16_ring_supported"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "431a26db11",
+   "first_date": "2026-11-21",
+   "since": "v0.2.19",
+   "last_commit": "431a26db11",
+   "last_date": "2026-11-21",
+   "status": "rollback",
+   "owner": "kernels/cuda",
+   "note": "default on in engine/src/kernels/cuda/dflash2.cu:1705; =0 rolls back DFlash2 tensor-core attention to scalar path",
+   "retire_after": "",
+   "retired_in": "",
+   "summary": "Use BF16 KV ring storage for DFlash2 drafter attention on sm_80+ (0 disables BF16 ring and uses FP32 ring)."
+  },
+  {
    "name": "STRATA_DF2_CHECK_REBUILD",
    "backends": [
     "metal"
