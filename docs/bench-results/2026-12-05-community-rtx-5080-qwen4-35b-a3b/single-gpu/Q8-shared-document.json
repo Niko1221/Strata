@@ -1,0 +1,20 @@
+{
+  "model": "qwen4-35b-a3b-ud-q8_k_xl",
+  "messages": [
+    {
+      "role": "system",
+      "content": "Use this register as the sole source. Return only the code requested.\nRecord 031 has code LARCH-784. Record 073 has code BIRCH-209."
+    },
+    {
+      "role": "user",
+      "content": "What code did record 031 report? Return only the code."
+    }
+  ],
+  "temperature": 0,
+  "seed": 41,
+  "max_tokens": 40,
+  "reasoning_effort": "none",
+  "strata_prefix": {
+    "messages": 1
+  }
+}

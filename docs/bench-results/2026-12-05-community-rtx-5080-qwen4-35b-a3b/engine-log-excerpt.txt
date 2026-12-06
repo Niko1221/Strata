@@ -1,0 +1,15 @@
+ultra
+strata-q4-lite.exe --serve --model Qwen4-35B-A3B-Ultra.strata --ple-gguf Qwen4-35B-A3B-PLE-Q8_0.gguf --max-ctx 131072 --kv int8 --chunk 1536 --usage-swaps 512 --vram-reserve 512
+q4lite tier: 10552 of 23830 MiB of experts on the card (41.3 % of the experts), the rest in pinned RAM; floor 512 MiB, 7.6 s
+experts: 4234 in VRAM (10.30 GiB), 6006 in pinned host memory (12.97 GiB), ranked by STRP profile; card free before 10.81 GiB (elastic)
+tier: 5276 of 11915 chunks of experts on the card (41.3 % of the experts), 0 chunks given to the KV, 0 taken back
+PLE table: locked in RAM (20.3 GiB; RAM budget 59.6 GiB, experts pinned 14.1 GiB)
+
+ud-q4_k_xl
+strata.exe --serve --pack qwen4-35b-a3b-ud-q4_k_xl --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf --expert-cache auto --kv int8 --max-context 131072 --vision --prefill 8192 --kv-resident 32768 --host-core last --expert-profile gguf-calibrated.bin --vram-reserve-mib 1024 --mtp mtp-rt --spec 4 --spec-min-p 0.5
+strata generate: profile <profile>.bin: 10240 ranked pairs, built for 10240 slots
+strata generate: 15 pool workers on logical processors 0,2,4,6,8,10,12,14,16,18,20,22,24,26,28, the host thread on 30 (draining too) (--host-core last)
+strata generate: expert cache auto: 9.99 GiB free, 1024 MiB reserved (+7 MiB for the draft head, +192 MiB for what is allocated after the cache) -> 4519 slots
+strata generate: token graph hit path: 4362 resident experts, decided on the device
+
+strata generate: --draft dflash2 --draft-fallback none: dflash2: the pack's shape is not the Flash-Next drafter this engine was written for. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here (11781 MiB of 16275 MiB VRAM free on this GPU)

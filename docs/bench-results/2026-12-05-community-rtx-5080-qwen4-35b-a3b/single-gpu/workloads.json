@@ -1,0 +1,362 @@
+{
+  "speed": {
+    "primary": [
+      {
+        "case": "code",
+        "prompt": "Write a Python function to return the top k most frequent strings, with ties sorted alphabetically. Give a worked example and complexity.",
+        "max_tokens": 240
+      },
+      {
+        "case": "prose",
+        "prompt": "Explain how a botanist can estimate tree age without cutting the trunk, and compare three measurement methods.",
+        "max_tokens": 192
+      },
+      {
+        "case": "retrieval",
+        "prompt": "Read the records and return only the checksum.\nRecord 0: station 0 reports 0 units.\nRecord 1: station 1 reports 7 units.\nRecord 2: station 2 reports 14 units.\nRecord 3: station 3 reports 21 units.\nRecord 4: station 4 reports 28 units.\nRecord 5: station 5 reports 35 units.\nRecord 6: station 6 reports 42 units.\nRecord 7: station 7 reports 49 units.\nRecord 8: station 8 reports 56 units.\nRecord 9: station 9 reports 63 units.\nRecord 10: station 10 reports 70 units.\nRecord 11: station 11 reports 77 units.\nRecord 12: station 12 reports 84 units.\nRecord 13: station 0 reports 91 units.\nRecord 14: station 1 reports 98 units.\nRecord 15: station 2 reports 2 units.\nRecord 16: station 3 reports 9 units.\nRecord 17: station 4 reports 16 units.\nRecord 18: station 5 reports 23 units.\nRecord 19: station 6 reports 30 units.\nRecord 20: station 7 reports 37 units.\nRecord 21: station 8 reports 44 units.\nRecord 22: station 9 reports 51 units.\nRecord 23: station 10 reports 58 units.\nRecord 24: station 11 reports 65 units.\nRecord 25: station 12 reports 72 units.\nRecord 26: station 0 reports 79 units.\nRecord 27: station 1 reports 86 units.\nRecord 28: station 2 reports 93 units.\nRecord 29: station 3 reports 100 units.\nRecord 30: station 4 reports 4 units.\nRecord 31: station 5 reports 11 units.\nRecord 32: station 6 reports 18 units.\nRecord 33: station 7 reports 25 units.\nRecord 34: station 8 reports 32 units.\nRecord 35: station 9 reports 39 units.\nRecord 36: station 10 reports 46 units.\nRecord 37: station 11 reports 53 units.\nRecord 38: station 12 reports 60 units.\nRecord 39: station 0 reports 67 units.\nRecord 40: station 1 reports 74 units.\nRecord 41: station 2 reports 81 units.\nRecord 42: station 3 reports 88 units.\nRecord 43: station 4 reports 95 units.\nRecord 44: station 5 reports 102 units.\nRecord 45: station 6 reports 6 units.\nRecord 46: station 7 reports 13 units.\nRecord 47: station 8 reports 20 units.\nRecord 48: station 9 reports 27 units.\nRecord 49: station 10 reports 34 units.\nRecord 50: station 11 reports 41 units.\nRecord 51: station 12 reports 48 units.\nRecord 52: station 0 reports 55 units.\nRecord 53: station 1 reports 62 units.\nRecord 54: station 2 reports 69 units.\nRecord 55: station 3 reports 76 units.\nRecord 56: station 4 reports 83 units.\nRecord 57: station 5 reports 90 units.\nRecord 58: station 6 reports 97 units.\nRecord 59: station 7 reports 1 units.\nRecord 60: station 8 reports 8 units.\nRecord 61: station 9 reports 15 units.\nRecord 62: station 10 reports 22 units.\nRecord 63: station 11 reports 29 units.\nRecord 64: station 12 reports 36 units.\nRecord 65: station 0 reports 43 units.\nRecord 66: station 1 reports 50 units.\nRecord 67: station 2 reports 57 units.\nRecord 68: station 3 reports 64 units.\nRecord 69: station 4 reports 71 units.\nRecord 70: station 5 reports 78 units.\nRecord 71: station 6 reports 85 units.\nRecord 72: station 7 reports 92 units.\nRecord 73: station 8 reports 99 units.\nRecord 74: station 9 reports 3 units.\nRecord 75: station 10 reports 10 units.\nRecord 76: station 11 reports 17 units.\nRecord 77: station 12 reports 24 units.\nRecord 78: station 0 reports 31 units.\nRecord 79: station 1 reports 38 units.\nRecord 80: station 2 reports 45 units.\nRecord 81: station 3 reports 52 units.\nRecord 82: station 4 reports 59 units.\nRecord 83: station 5 reports 66 units.\nRecord 84: station 6 reports 73 units.\nRecord 85: station 7 reports 80 units.\nRecord 86: station 8 reports 87 units.\nRecord 87: station 9 reports 94 units.\nRecord 88: station 10 reports 101 units.\nRecord 89: station 11 reports 5 units.\nRecord 90: station 12 reports 12 units.\nRecord 91: station 0 reports 19 units.\nRecord 92: station 1 reports 26 units.\nRecord 93: station 2 reports 33 units.\nRecord 94: station 3 reports 40 units.\nRecord 95: station 4 reports 47 units.\nRecord 96: station 5 reports 54 units.\nRecord 97: station 6 reports 61 units.\nRecord 98: station 7 reports 68 units.\nRecord 99: station 8 reports 75 units.\nRecord 100: station 9 reports 82 units.\nRecord 101: station 10 reports 89 units.\nRecord 102: station 11 reports 96 units.\nRecord 103: station 12 reports 0 units.\nRecord 104: station 0 reports 7 units.\nRecord 105: station 1 reports 14 units.\nRecord 106: station 2 reports 21 units.\nRecord 107: station 3 reports 28 units.\nRecord 108: station 4 reports 35 units.\nRecord 109: station 5 reports 42 units.\nRecord 110: station 6 reports 49 units.\nRecord 111: station 7 reports 56 units.\nRecord 112: station 8 reports 63 units.\nRecord 113: station 9 reports 70 units.\nRecord 114: station 10 reports 77 units.\nRecord 115: station 11 reports 84 units.\nRecord 116: station 12 reports 91 units.\nRecord 117: station 0 reports 98 units.\nRecord 118: station 1 reports 2 units.\nRecord 119: station 2 reports 9 units.\nRecord 120: station 3 reports 16 units.\nRecord 121: station 4 reports 23 units.\nRecord 122: station 5 reports 30 units.\nRecord 123: station 6 reports 37 units.\nRecord 124: station 7 reports 44 units.\nRecord 125: station 8 reports 51 units.\nRecord 126: station 9 reports 58 units.\nRecord 127: station 10 reports 65 units.\nRecord 128: station 11 reports 72 units.\nRecord 129: station 12 reports 79 units.\nRecord 130: station 0 reports 86 units.\nRecord 131: station 1 reports 93 units.\nRecord 132: station 2 reports 100 units.\nRecord 133: station 3 reports 4 units.\nRecord 134: station 4 reports 11 units.\nRecord 135: station 5 reports 18 units.\nRecord 136: station 6 reports 25 units.\nRecord 137: station 7 reports 32 units.\nRecord 138: station 8 reports 39 units.\nRecord 139: station 9 reports 46 units.\nRecord 140: station 10 reports 53 units.\nRecord 141: station 11 reports 60 units.\nRecord 142: station 12 reports 67 units.\nRecord 143: station 0 reports 74 units.\nRecord 144: station 1 reports 81 units.\nRecord 145: station 2 reports 88 units.\nRecord 146: station 3 reports 95 units.\nRecord 147: station 4 reports 102 units.\nRecord 148: station 5 reports 6 units.\nRecord 149: station 6 reports 13 units.\nRecord 150: station 7 reports 20 units.\nRecord 151: station 8 reports 27 units.\nRecord 152: station 9 reports 34 units.\nRecord 153: station 10 reports 41 units.\nRecord 154: station 11 reports 48 units.\nRecord 155: station 12 reports 55 units.\nRecord 156: station 0 reports 62 units.\nRecord 157: station 1 reports 69 units.\nRecord 158: station 2 reports 76 units.\nRecord 159: station 3 reports 83 units.\nRecord 160: station 4 reports 90 units.\nRecord 161: station 5 reports 97 units.\nRecord 162: station 6 reports 1 units.\nRecord 163: station 7 reports 8 units.\nRecord 164: station 8 reports 15 units.\nRecord 165: station 9 reports 22 units.\nRecord 166: station 10 reports 29 units.\nRecord 167: station 11 reports 36 units.\nRecord 168: station 12 reports 43 units.\nRecord 169: station 0 reports 50 units.\nRecord 170: station 1 reports 57 units.\nRecord 171: station 2 reports 64 units.\nRecord 172: station 3 reports 71 units.\nRecord 173: station 4 reports 78 units.\nRecord 174: station 5 reports 85 units.\nRecord 175: station 6 reports 92 units.\nRecord 176: station 7 reports 99 units.\nRecord 177: station 8 reports 3 units.\nRecord 178: station 9 reports 10 units.\nRecord 179: station 10 reports 17 units.\nRecord 180: station 11 reports 24 units.\nRecord 181: station 12 reports 31 units.\nRecord 182: station 0 reports 38 units.\nRecord 183: station 1 reports 45 units.\nRecord 184: station 2 reports 52 units.\nRecord 185: station 3 reports 59 units.\nRecord 186: station 4 reports 66 units.\nRecord 187: station 5 reports 73 units.\nRecord 188: station 6 reports 80 units.\nRecord 189: station 7 reports 87 units.\nRecord 190: station 8 reports 94 units.\nRecord 191: station 9 reports 101 units.\nRecord 192: station 10 reports 5 units.\nRecord 193: station 11 reports 12 units.\nRecord 194: station 12 reports 19 units.\nRecord 195: station 0 reports 26 units.\nRecord 196: station 1 reports 33 units.\nRecord 197: station 2 reports 40 units.\nRecord 198: station 3 reports 47 units.\nRecord 199: station 4 reports 54 units.\nRecord 200: station 5 reports 61 units.\nRecord 201: station 6 reports 68 units.\nRecord 202: station 7 reports 75 units.\nRecord 203: station 8 reports 82 units.\nRecord 204: station 9 reports 89 units.\nRecord 205: station 10 reports 96 units.\nRecord 206: station 11 reports 0 units.\nRecord 207: station 12 reports 7 units.\nRecord 208: station 0 reports 14 units.\nRecord 209: station 1 reports 21 units.\nRecord 210: station 2 reports 28 units.\nRecord 211: station 3 reports 35 units.\nRecord 212: station 4 reports 42 units.\nRecord 213: station 5 reports 49 units.\nRecord 214: station 6 reports 56 units.\nRecord 215: station 7 reports 63 units.\nRecord 216: station 8 reports 70 units.\nRecord 217: station 9 reports 77 units.\nRecord 218: station 10 reports 84 units.\nRecord 219: station 11 reports 91 units.\nRecord 220: station 12 reports 98 units.\nRecord 221: station 0 reports 2 units.\nRecord 222: station 1 reports 9 units.\nRecord 223: station 2 reports 16 units.\nRecord 224: station 3 reports 23 units.\nThe verified checksum is FROST-819.",
+        "max_tokens": 32
+      },
+      {
+        "case": "french",
+        "prompt": "Explique en français comment fonctionne un baromètre et donne deux exemples de son utilisation.",
+        "max_tokens": 160
+      }
+    ],
+    "held-out": [
+      {
+        "case": "code",
+        "prompt": "Write a Python function that merges two sorted lists of timestamps, preserving duplicates. Show an example and state the time complexity.",
+        "max_tokens": 192
+      },
+      {
+        "case": "fr",
+        "prompt": "Explain in French how frost forms on a clear night. Give two concrete examples of surfaces that cool at different rates.",
+        "max_tokens": 128
+      },
+      {
+        "case": "uk",
+        "prompt": "Translate the following idea into Ukrainian, then explain it in Ukrainian in three sentences: measurement error and natural variation require different experiments.",
+        "max_tokens": 128
+      },
+      {
+        "case": "lookup",
+        "prompt": "Entry 0 reports device 0 and batch 0.\nEntry 1 reports device 1 and batch 1.\nEntry 2 reports device 2 and batch 2.\nEntry 3 reports device 3 and batch 3.\nEntry 4 reports device 4 and batch 4.\nEntry 5 reports device 5 and batch 5.\nEntry 6 reports device 6 and batch 6.\nEntry 7 reports device 7 and batch 7.\nEntry 8 reports device 8 and batch 8.\nEntry 9 reports device 0 and batch 9.\nEntry 10 reports device 1 and batch 10.\nEntry 11 reports device 2 and batch 11.\nEntry 12 reports device 3 and batch 12.\nEntry 13 reports device 4 and batch 0.\nEntry 14 reports device 5 and batch 1.\nEntry 15 reports device 6 and batch 2.\nEntry 16 reports device 7 and batch 3.\nEntry 17 reports device 8 and batch 4.\nEntry 18 reports device 0 and batch 5.\nEntry 19 reports device 1 and batch 6.\nEntry 20 reports device 2 and batch 7.\nEntry 21 reports device 3 and batch 8.\nEntry 22 reports device 4 and batch 9.\nEntry 23 reports device 5 and batch 10.\nEntry 24 reports device 6 and batch 11.\nEntry 25 reports device 7 and batch 12.\nEntry 26 reports device 8 and batch 0.\nEntry 27 reports device 0 and batch 1.\nEntry 28 reports device 1 and batch 2.\nEntry 29 reports device 2 and batch 3.\nEntry 30 reports device 3 and batch 4.\nEntry 31 reports device 4 and batch 5.\nEntry 32 reports device 5 and batch 6.\nEntry 33 reports device 6 and batch 7.\nEntry 34 reports device 7 and batch 8.\nEntry 35 reports device 8 and batch 9.\nEntry 36 reports device 0 and batch 10.\nEntry 37 reports device 1 and batch 11.\nEntry 38 reports device 2 and batch 12.\nEntry 39 reports device 3 and batch 0.\nEntry 40 reports device 4 and batch 1.\nEntry 41 reports device 5 and batch 2.\nEntry 42 reports device 6 and batch 3.\nEntry 43 reports device 7 and batch 4.\nEntry 44 reports device 8 and batch 5.\nEntry 45 reports device 0 and batch 6.\nEntry 46 reports device 1 and batch 7.\nEntry 47 reports device 2 and batch 8.\nEntry 48 reports device 3 and batch 9.\nEntry 49 reports device 4 and batch 10.\nEntry 50 reports device 5 and batch 11.\nEntry 51 reports device 6 and batch 12.\nEntry 52 reports device 7 and batch 0.\nEntry 53 reports device 8 and batch 1.\nEntry 54 reports device 0 and batch 2.\nEntry 55 reports device 1 and batch 3.\nEntry 56 reports device 2 and batch 4.\nEntry 57 reports device 3 and batch 5.\nEntry 58 reports device 4 and batch 6.\nEntry 59 reports device 5 and batch 7.\nEntry 60 reports device 6 and batch 8.\nEntry 61 reports device 7 and batch 9.\nEntry 62 reports device 8 and batch 10.\nEntry 63 reports device 0 and batch 11.\nEntry 64 reports device 1 and batch 12.\nEntry 65 reports device 2 and batch 0.\nEntry 66 reports device 3 and batch 1.\nEntry 67 reports device 4 and batch 2.\nEntry 68 reports device 5 and batch 3.\nEntry 69 reports device 6 and batch 4.\nEntry 70 reports device 7 and batch 5.\nEntry 71 reports device 8 and batch 6.\nEntry 72 reports device 0 and batch 7.\nEntry 73 reports device 1 and batch 8.\nEntry 74 reports device 2 and batch 9.\nEntry 75 reports device 3 and batch 10.\nEntry 76 reports device 4 and batch 11.\nEntry 77 reports device 5 and batch 12.\nEntry 78 reports device 6 and batch 0.\nEntry 79 reports device 7 and batch 1.\nEntry 80 reports device 8 and batch 2.\nEntry 81 reports device 0 and batch 3.\nEntry 82 reports device 1 and batch 4.\nEntry 83 reports device 2 and batch 5.\nEntry 84 reports device 3 and batch 6.\nEntry 85 reports device 4 and batch 7.\nEntry 86 reports device 5 and batch 8.\nEntry 87 reports device 6 and batch 9.\nEntry 88 reports device 7 and batch 10.\nEntry 89 reports device 8 and batch 11.\nEntry 90 reports device 0 and batch 12.\nEntry 91 reports device 1 and batch 0.\nEntry 92 reports device 2 and batch 1.\nEntry 93 reports device 3 and batch 2.\nEntry 94 reports device 4 and batch 3.\nEntry 95 reports device 5 and batch 4.\nEntry 96 reports device 6 and batch 5.\nEntry 97 reports device 7 and batch 6.\nEntry 98 reports device 8 and batch 7.\nEntry 99 reports device 0 and batch 8.\nEntry 100 reports device 1 and batch 9.\nEntry 101 reports device 2 and batch 10.\nEntry 102 reports device 3 and batch 11.\nEntry 103 reports device 4 and batch 12.\nEntry 104 reports device 5 and batch 0.\nEntry 105 reports device 6 and batch 1.\nEntry 106 reports device 7 and batch 2.\nEntry 107 reports device 8 and batch 3.\nEntry 108 reports device 0 and batch 4.\nEntry 109 reports device 1 and batch 5.\nEntry 110 reports device 2 and batch 6.\nEntry 111 reports device 3 and batch 7.\nEntry 112 reports device 4 and batch 8.\nEntry 113 reports device 5 and batch 9.\nEntry 114 reports device 6 and batch 10.\nEntry 115 reports device 7 and batch 11.\nEntry 116 reports device 8 and batch 12.\nEntry 117 reports device 0 and batch 0.\nEntry 118 reports device 1 and batch 1.\nEntry 119 reports device 2 and batch 2.\nEntry 120 reports device 3 and batch 3.\nEntry 121 reports device 4 and batch 4.\nEntry 122 reports device 5 and batch 5.\nEntry 123 reports device 6 and batch 6.\nEntry 124 reports device 7 and batch 7.\nEntry 125 reports device 8 and batch 8.\nEntry 126 reports device 0 and batch 9.\nEntry 127 reports device 1 and batch 10.\nEntry 128 reports device 2 and batch 11.\nEntry 129 reports device 3 and batch 12.\nEntry 130 reports device 4 and batch 0.\nEntry 131 reports device 5 and batch 1.\nEntry 132 reports device 6 and batch 2.\nEntry 133 reports device 7 and batch 3.\nEntry 134 reports device 8 and batch 4.\nEntry 135 reports device 0 and batch 5.\nEntry 136 reports device 1 and batch 6.\nEntry 137 reports device 2 and batch 7.\nEntry 138 reports device 3 and batch 8.\nEntry 139 reports device 4 and batch 9.\nEntry 140 reports device 5 and batch 10.\nEntry 141 reports device 6 and batch 11.\nEntry 142 reports device 7 and batch 12.\nEntry 143 reports device 8 and batch 0.\nEntry 144 reports device 0 and batch 1.\nEntry 145 reports device 1 and batch 2.\nEntry 146 reports device 2 and batch 3.\nEntry 147 reports device 3 and batch 4.\nEntry 148 reports device 4 and batch 5.\nEntry 149 reports device 5 and batch 6.\nEntry 150 reports device 6 and batch 7.\nEntry 151 reports device 7 and batch 8.\nEntry 152 reports device 8 and batch 9.\nEntry 153 reports device 0 and batch 10.\nEntry 154 reports device 1 and batch 11.\nEntry 155 reports device 2 and batch 12.\nEntry 156 reports device 3 and batch 0.\nEntry 157 reports device 4 and batch 1.\nEntry 158 reports device 5 and batch 2.\nEntry 159 reports device 6 and batch 3.\nEntry 160 reports device 7 and batch 4.\nEntry 161 reports device 8 and batch 5.\nEntry 162 reports device 0 and batch 6.\nEntry 163 reports device 1 and batch 7.\nEntry 164 reports device 2 and batch 8.\nEntry 165 reports device 3 and batch 9.\nEntry 166 reports device 4 and batch 10.\nEntry 167 reports device 5 and batch 11.\nEntry 168 reports device 6 and batch 12.\nEntry 169 reports device 7 and batch 0.\nEntry 170 reports device 8 and batch 1.\nEntry 171 reports device 0 and batch 2.\nEntry 172 reports device 1 and batch 3.\nEntry 173 reports device 2 and batch 4.\nEntry 174 reports device 3 and batch 5.\nEntry 175 reports device 4 and batch 6.\nEntry 176 reports device 5 and batch 7.\nEntry 177 reports device 6 and batch 8.\nEntry 178 reports device 7 and batch 9.\nEntry 179 reports device 8 and batch 10.\nEntry 180 reports device 0 and batch 11.\nEntry 181 reports device 1 and batch 12.\nEntry 182 reports device 2 and batch 0.\nEntry 183 reports device 3 and batch 1.\nEntry 184 reports device 4 and batch 2.\nEntry 185 reports device 5 and batch 3.\nEntry 186 reports device 6 and batch 4.\nEntry 187 reports device 7 and batch 5.\nEntry 188 reports device 8 and batch 6.\nEntry 189 reports device 0 and batch 7.\nEntry 190 reports device 1 and batch 8.\nEntry 191 reports device 2 and batch 9.\nEntry 192 reports device 3 and batch 10.\nEntry 193 reports device 4 and batch 11.\nEntry 194 reports device 5 and batch 12.\nEntry 195 reports device 6 and batch 0.\nEntry 196 reports device 7 and batch 1.\nEntry 197 reports device 8 and batch 2.\nEntry 198 reports device 0 and batch 3.\nEntry 199 reports device 1 and batch 4.\nEntry 200 reports device 2 and batch 5.\nEntry 201 reports device 3 and batch 6.\nEntry 202 reports device 4 and batch 7.\nEntry 203 reports device 5 and batch 8.\nEntry 204 reports device 6 and batch 9.\nEntry 205 reports device 7 and batch 10.\nEntry 206 reports device 8 and batch 11.\nEntry 207 reports device 0 and batch 12.\nEntry 208 reports device 1 and batch 0.\nEntry 209 reports device 2 and batch 1.\nEntry 210 reports device 3 and batch 2.\nEntry 211 reports device 4 and batch 3.\nEntry 212 reports device 5 and batch 4.\nEntry 213 reports device 6 and batch 5.\nEntry 214 reports device 7 and batch 6.\nEntry 215 reports device 8 and batch 7.\nEntry 216 reports device 0 and batch 8.\nEntry 217 reports device 1 and batch 9.\nEntry 218 reports device 2 and batch 10.\nEntry 219 reports device 3 and batch 11.\nEntry 220 reports device 4 and batch 12.\nEntry 221 reports device 5 and batch 0.\nEntry 222 reports device 6 and batch 1.\nEntry 223 reports device 7 and batch 2.\nEntry 224 reports device 8 and batch 3.\nEntry 225 reports device 0 and batch 4.\nEntry 226 reports device 1 and batch 5.\nEntry 227 reports device 2 and batch 6.\nEntry 228 reports device 3 and batch 7.\nEntry 229 reports device 4 and batch 8.\nEntry 230 reports device 5 and batch 9.\nEntry 231 reports device 6 and batch 10.\nEntry 232 reports device 7 and batch 11.\nEntry 233 reports device 8 and batch 12.\nEntry 234 reports device 0 and batch 0.\nEntry 235 reports device 1 and batch 1.\nEntry 236 reports device 2 and batch 2.\nEntry 237 reports device 3 and batch 3.\nEntry 238 reports device 4 and batch 4.\nEntry 239 reports device 5 and batch 5.\nEntry 240 reports device 6 and batch 6.\nEntry 241 reports device 7 and batch 7.\nEntry 242 reports device 8 and batch 8.\nEntry 243 reports device 0 and batch 9.\nEntry 244 reports device 1 and batch 10.\nEntry 245 reports device 2 and batch 11.\nEntry 246 reports device 3 and batch 12.\nEntry 247 reports device 4 and batch 0.\nEntry 248 reports device 5 and batch 1.\nEntry 249 reports device 6 and batch 2.\nEntry 250 reports device 7 and batch 3.\nEntry 251 reports device 8 and batch 4.\nEntry 252 reports device 0 and batch 5.\nEntry 253 reports device 1 and batch 6.\nEntry 254 reports device 2 and batch 7.\nEntry 255 reports device 3 and batch 8.\nEntry 256 reports device 4 and batch 9.\nEntry 257 reports device 5 and batch 10.\nEntry 258 reports device 6 and batch 11.\nEntry 259 reports device 7 and batch 12.\nEntry 260 reports device 8 and batch 0.\nEntry 261 reports device 0 and batch 1.\nEntry 262 reports device 1 and batch 2.\nEntry 263 reports device 2 and batch 3.\nEntry 264 reports device 3 and batch 4.\nEntry 265 reports device 4 and batch 5.\nEntry 266 reports device 5 and batch 6.\nEntry 267 reports device 6 and batch 7.\nEntry 268 reports device 7 and batch 8.\nEntry 269 reports device 8 and batch 9.\nEntry 270 reports device 0 and batch 10.\nEntry 271 reports device 1 and batch 11.\nEntry 272 reports device 2 and batch 12.\nEntry 273 reports device 3 and batch 0.\nEntry 274 reports device 4 and batch 1.\nEntry 275 reports device 5 and batch 2.\nEntry 276 reports device 6 and batch 3.\nEntry 277 reports device 7 and batch 4.\nEntry 278 reports device 8 and batch 5.\nEntry 279 reports device 0 and batch 6.\nEntry 280 reports device 1 and batch 7.\nEntry 281 reports device 2 and batch 8.\nEntry 282 reports device 3 and batch 9.\nEntry 283 reports device 4 and batch 10.\nEntry 284 reports device 5 and batch 11.\nEntry 285 reports device 6 and batch 12.\nEntry 286 reports device 7 and batch 0.\nEntry 287 reports device 8 and batch 1.\nEntry 288 reports device 0 and batch 2.\nEntry 289 reports device 1 and batch 3.\nEntry 290 reports device 2 and batch 4.\nEntry 291 reports device 3 and batch 5.\nEntry 292 reports device 4 and batch 6.\nEntry 293 reports device 5 and batch 7.\nEntry 294 reports device 6 and batch 8.\nEntry 295 reports device 7 and batch 9.\nEntry 296 reports device 8 and batch 10.\nEntry 297 reports device 0 and batch 11.\nEntry 298 reports device 1 and batch 12.\nEntry 299 reports device 2 and batch 0.\nEntry 300 reports device 3 and batch 1.\nEntry 301 reports device 4 and batch 2.\nEntry 302 reports device 5 and batch 3.\nEntry 303 reports device 6 and batch 4.\nEntry 304 reports device 7 and batch 5.\nEntry 305 reports device 8 and batch 6.\nEntry 306 reports device 0 and batch 7.\nEntry 307 reports device 1 and batch 8.\nEntry 308 reports device 2 and batch 9.\nEntry 309 reports device 3 and batch 10.\nFinal identifier: LARCH-784. Repeat only the final identifier.",
+        "max_tokens": 24
+      }
+    ]
+  },
+  "speed_request": {
+    "reasoning_effort": "none",
+    "temperature": 0,
+    "seed": 41,
+    "strata_checkpoint": false
+  },
+  "custom": [
+    {
+      "group": "Math",
+      "name": "batch-yield",
+      "p": "A line makes 240 parts. Exactly 15% fail inspection. A rework step recovers exactly 2/3 of the failures. Of the parts that now pass, 1/6 are reserved for testing. How many can ship? Return only the integer.",
+      "answer": 190,
+      "kind": "json"
+    },
+    {
+      "group": "Math",
+      "name": "conditional",
+      "p": "One of two bags is chosen uniformly. A has 3 red and 2 blue stones; B has 1 red and 4 blue. Two stones are drawn without replacement and both are blue. What is the posterior probability of bag B? Return a reduced fraction as plain text.",
+      "answer": "6/7",
+      "kind": "text"
+    },
+    {
+      "group": "Math",
+      "name": "modular",
+      "p": "What is the smallest positive integer n such that n mod 7 = 4, n mod 11 = 8, and n mod 13 = 2? Return only the integer.",
+      "answer": 613,
+      "kind": "json"
+    },
+    {
+      "group": "Math",
+      "name": "double-round",
+      "p": "Four items cost 13.85, 7.24, 19.99, and 2.71. Apply a 12% discount to the total; round that subtotal to cents, half up. Then apply 8.25% tax to the rounded subtotal and round again, half up. Give the final price in integer cents.",
+      "answer": 4172,
+      "kind": "json"
+    },
+    {
+      "group": "Reasoning",
+      "name": "orders",
+      "p": "Jobs J,K,L,M,Q,R,S each occur once. Prerequisites are J before Q, K before Q, K before R, L before R, Q before S, R before S, M before L. How many valid execution orders are there? Return only the integer.",
+      "answer": 35,
+      "kind": "json"
+    },
+    {
+      "group": "Reasoning",
+      "name": "scheduling",
+      "p": "Choose non-overlapping appointments to maximize total points. An appointment ending at time t permits another starting at t. Appointments [start,end,points] are [[0,3,7],[1,4,8],[3,6,9],[4,7,10],[6,9,5],[7,10,9],[0,10,24]]. Return only the maximum points.",
+      "answer": 27,
+      "kind": "json"
+    },
+    {
+      "group": "Reasoning",
+      "name": "boolean",
+      "p": "Exactly one of Iris, Oren, and Vale took a key. Exactly one statement is true. Iris says \"Oren took it.\" Oren says \"Vale did not take it.\" Vale says \"Oren did not take it.\" Who took the key? Return only the name.",
+      "answer": "Vale",
+      "kind": "text"
+    },
+    {
+      "group": "Reasoning",
+      "name": "path-count",
+      "p": "On a grid from (0,0) to (5,4), move one step right or one step up. Avoid (2,1) and (3,3). How many paths are possible? Return only the integer.",
+      "answer": 33,
+      "kind": "json"
+    },
+    {
+      "group": "Code",
+      "name": "closures",
+      "p": "Python 3: fs = [lambda x, k=k: x+k for k in range(3)]; gs = [lambda x: x+k for k in range(3)]; print([f(4) for f in fs+gs]). Return just the printed list.",
+      "answer": [
+        4,
+        5,
+        6,
+        6,
+        6,
+        6
+      ],
+      "kind": "json"
+    },
+    {
+      "group": "Code",
+      "name": "aliasing",
+      "p": "In Python, a=[[0]]*3; b=a[:]; b[1].append(2); a[2]=[7]; b[0]=[9]. Return a JSON object with keys \"a\" and \"b\" and their final values.",
+      "answer": {
+        "a": [
+          [
+            0,
+            2
+          ],
+          [
+            0,
+            2
+          ],
+          [
+            7
+          ]
+        ],
+        "b": [
+          [
+            9
+          ],
+          [
+            0,
+            2
+          ],
+          [
+            0,
+            2
+          ]
+        ]
+      },
+      "kind": "json"
+    },
+    {
+      "group": "Code",
+      "name": "binary-search",
+      "p": "A function should return the first index with value >= x in a sorted list, or len(a) if none. Fill the three missing expressions in Python: lo,hi=0,len(a); while lo<hi: mid=(lo+hi)//2; if a[mid]<x: lo=EXPR1; else: hi=EXPR2; after the loop return EXPR3. Return only a JSON array of three strings.",
+      "answer": [
+        "mid+1",
+        "mid",
+        "lo"
+      ],
+      "kind": "expr"
+    },
+    {
+      "group": "Code",
+      "name": "sql",
+      "p": "SQLite table events(team TEXT, person TEXT, points INTEGER). Return team and its total points for teams with at least two distinct people and a total strictly above 10. NULL points contribute zero. Sort by decreasing total then ascending team. Output one read-only SQLite SELECT query only.",
+      "answer": null,
+      "kind": "sql"
+    },
+    {
+      "group": "Language",
+      "name": "fr",
+      "p": "Le rendez-vous, initialement mardi à 15 h, est repoussé de 47 heures. Répondez uniquement avec un objet JSON comportant jour (en français, en minuscules) et heure (entier, sur 24 heures).",
+      "answer": {
+        "jour": "jeudi",
+        "heure": 14
+      },
+      "kind": "json"
+    },
+    {
+      "group": "Language",
+      "name": "uk",
+      "p": "Олена має 48 наліпок. Третину вона віддала братові, а потім чверть решти — сестрі. Скільки наліпок залишилося? У відповіді напиши лише ціле число.",
+      "answer": 24,
+      "kind": "json"
+    },
+    {
+      "group": "Language",
+      "name": "es",
+      "p": "Devuelve solo un array JSON con los nombres de los proyectos que NO están cancelados, ordenados por su fecha de entrega, del más temprano al más tardío. Bruma: 12 de abril; Sol: 30 de marzo, cancelado; Río: 7 de abril; Luz: 2 de mayo. El año es el mismo.",
+      "answer": [
+        "Río",
+        "Bruma",
+        "Luz"
+      ],
+      "kind": "json"
+    },
+    {
+      "group": "Language",
+      "name": "constraints",
+      "p": "Take the strings Kyoto, Oslo, Lima, Bern, Tunis. Keep only strings of even length. Sort those by their final letter in ascending alphabetical order. Return the original strings as a JSON array.",
+      "answer": [
+        "Lima",
+        "Bern",
+        "Oslo"
+      ],
+      "kind": "json"
+    },
+    {
+      "group": "Grounding",
+      "name": "long-log",
+      "p": "Use the highest-numbered SIGNED update about case OPAL. Ignore unsigned drafts. Return only JSON with keys owner and checksum.\nRecord 0: station 36, humidity 43, ticket M-3445.\nRecord 1: station 22, humidity 76, ticket M-2184.\nRecord 2: station 77, humidity 27, ticket M-8353.\nRecord 3: station 36, humidity 16, ticket M-2514.\nRecord 4: station 46, humidity 96, ticket M-3613.\nRecord 5: station 73, humidity 69, ticket M-1328.\nRecord 6: station 65, humidity 92, ticket M-525.\nRecord 7: station 22, humidity 48, ticket M-9078.\nRecord 8: station 39, humidity 69, ticket M-389.\nRecord 9: station 18, humidity 99, ticket M-407.\nRecord 10: station 52, humidity 25, ticket M-576.\nRecord 11: station 9, humidity 46, ticket M-7546.\nRecord 12: station 51, humidity 43, ticket M-699.\nRecord 13: station 60, humidity 52, ticket M-5387.\nRecord 14: station 67, humidity 82, ticket M-5419.\nRecord 15: station 63, humidity 78, ticket M-9872.\nRecord 16: station 18, humidity 64, ticket M-9716.\nSigned update 1: case OPAL assigned to Sena; checksum VIOLET-436.\nRecord 18: station 66, humidity 80, ticket M-8603.\nRecord 19: station 50, humidity 2, ticket M-9749.\nRecord 20: station 15, humidity 92, ticket M-8515.\nRecord 21: station 62, humidity 41, ticket M-3223.\nRecord 22: station 40, humidity 77, ticket M-3762.\nRecord 23: station 8, humidity 69, ticket M-3135.\nRecord 24: station 27, humidity 55, ticket M-3167.\nRecord 25: station 57, humidity 46, ticket M-1047.\nRecord 26: station 23, humidity 71, ticket M-2291.\nRecord 27: station 27, humidity 90, ticket M-7628.\nRecord 28: station 0, humidity 10, ticket M-8630.\nRecord 29: station 36, humidity 44, ticket M-4487.\nRecord 30: station 11, humidity 31, ticket M-8449.\nRecord 31: station 29, humidity 74, ticket M-3791.\nRecord 32: station 22, humidity 20, ticket M-6133.\nRecord 33: station 4, humidity 52, ticket M-5974.\nRecord 34: station 65, humidity 89, ticket M-8261.\nRecord 35: station 70, humidity 22, ticket M-9894.\nRecord 36: station 47, humidity 40, ticket M-4285.\nRecord 37: station 65, humidity 32, ticket M-8841.\nRecord 38: station 78, humidity 7, ticket M-7472.\nRecord 39: station 49, humidity 70, ticket M-6805.\nRecord 40: station 56, humidity 23, ticket M-8124.\nRecord 41: station 71, humidity 69, ticket M-4888.\nRecord 42: station 47, humidity 72, ticket M-1027.\nRecord 43: station 22, humidity 41, ticket M-5341.\nRecord 44: station 36, humidity 33, ticket M-2396.\nRecord 45: station 4, humidity 28, ticket M-4629.\nRecord 46: station 62, humidity 68, ticket M-2834.\nRecord 47: station 44, humidity 89, ticket M-7760.\nRecord 48: station 56, humidity 15, ticket M-3538.\nRecord 49: station 39, humidity 66, ticket M-9171.\nRecord 50: station 62, humidity 5, ticket M-3509.\nRecord 51: station 8, humidity 86, ticket M-2516.\nRecord 52: station 9, humidity 66, ticket M-6153.\nRecord 53: station 22, humidity 46, ticket M-6415.\nRecord 54: station 44, humidity 94, ticket M-142.\nRecord 55: station 62, humidity 70, ticket M-8731.\nRecord 56: station 37, humidity 47, ticket M-1756.\nRecord 57: station 58, humidity 54, ticket M-1063.\nRecord 58: station 37, humidity 92, ticket M-9395.\nRecord 59: station 12, humidity 71, ticket M-6983.\nRecord 60: station 58, humidity 95, ticket M-6291.\nRecord 61: station 9, humidity 98, ticket M-7561.\nRecord 62: station 73, humidity 28, ticket M-6889.\nRecord 63: station 6, humidity 20, ticket M-1179.\nRecord 64: station 42, humidity 69, ticket M-2887.\nRecord 65: station 76, humidity 47, ticket M-3305.\nRecord 66: station 41, humidity 5, ticket M-1331.\nRecord 67: station 22, humidity 54, ticket M-5061.\nRecord 68: station 27, humidity 12, ticket M-9861.\nRecord 69: station 25, humidity 88, ticket M-6170.\nRecord 70: station 63, humidity 14, ticket M-6149.\nRecord 71: station 14, humidity 45, ticket M-7260.\nRecord 72: station 57, humidity 11, ticket M-7554.\nRecord 73: station 7, humidity 54, ticket M-8009.\nRecord 74: station 0, humidity 27, ticket M-6579.\nRecord 75: station 29, humidity 74, ticket M-5908.\nRecord 76: station 49, humidity 22, ticket M-1759.\nRecord 77: station 75, humidity 31, ticket M-8969.\nRecord 78: station 49, humidity 41, ticket M-5547.\nRecord 79: station 13, humidity 38, ticket M-3207.\nRecord 80: station 26, humidity 63, ticket M-6264.\nRecord 81: station 61, humidity 92, ticket M-7811.\nRecord 82: station 51, humidity 18, ticket M-1120.\nRecord 83: station 77, humidity 15, ticket M-1617.\nRecord 84: station 2, humidity 30, ticket M-1157.\nRecord 85: station 34, humidity 64, ticket M-8531.\nRecord 86: station 50, humidity 91, ticket M-1360.\nRecord 87: station 51, humidity 93, ticket M-5428.\nRecord 88: station 58, humidity 42, ticket M-9122.\nRecord 89: station 60, humidity 54, ticket M-7302.\nRecord 90: station 20, humidity 11, ticket M-170.\nRecord 91: station 33, humidity 11, ticket M-3363.\nRecord 92: station 27, humidity 34, ticket M-7810.\nRecord 93: station 37, humidity 32, ticket M-7094.\nRecord 94: station 20, humidity 25, ticket M-5662.\nRecord 95: station 39, humidity 19, ticket M-2163.\nRecord 96: station 37, humidity 14, ticket M-9354.\nRecord 97: station 37, humidity 9, ticket M-2453.\nRecord 98: station 6, humidity 33, ticket M-2454.\nRecord 99: station 28, humidity 18, ticket M-4138.\nRecord 100: station 59, humidity 54, ticket M-9237.\nRecord 101: station 19, humidity 70, ticket M-8345.\nRecord 102: station 18, humidity 12, ticket M-8139.\nRecord 103: station 3, humidity 55, ticket M-9129.\nRecord 104: station 28, humidity 6, ticket M-3350.\nRecord 105: station 10, humidity 97, ticket M-1931.\nRecord 106: station 50, humidity 5, ticket M-2446.\nRecord 107: station 41, humidity 68, ticket M-2677.\nRecord 108: station 76, humidity 36, ticket M-2076.\nRecord 109: station 78, humidity 34, ticket M-4997.\nRecord 110: station 5, humidity 85, ticket M-1724.\nRecord 111: station 54, humidity 90, ticket M-6451.\nRecord 112: station 35, humidity 86, ticket M-5464.\nRecord 113: station 20, humidity 96, ticket M-7733.\nRecord 114: station 7, humidity 83, ticket M-8790.\nRecord 115: station 51, humidity 84, ticket M-4473.\nSigned update 2: case OPAL assigned to Tara; checksum OCHRE-732.\nRecord 117: station 1, humidity 12, ticket M-4552.\nRecord 118: station 56, humidity 86, ticket M-7791.\nRecord 119: station 26, humidity 25, ticket M-4808.\nRecord 120: station 68, humidity 21, ticket M-4619.\nRecord 121: station 21, humidity 54, ticket M-2460.\nRecord 122: station 27, humidity 86, ticket M-5280.\nRecord 123: station 34, humidity 10, ticket M-1946.\nRecord 124: station 7, humidity 60, ticket M-1348.\nRecord 125: station 49, humidity 54, ticket M-4259.\nRecord 126: station 29, humidity 12, ticket M-3698.\nRecord 127: station 69, humidity 84, ticket M-7042.\nRecord 128: station 40, humidity 59, ticket M-4501.\nRecord 129: station 72, humidity 12, ticket M-2046.\nRecord 130: station 37, humidity 93, ticket M-418.\nRecord 131: station 32, humidity 45, ticket M-9399.\nRecord 132: station 47, humidity 9, ticket M-5610.\nRecord 133: station 34, humidity 59, ticket M-4528.\nRecord 134: station 57, humidity 74, ticket M-3631.\nRecord 135: station 28, humidity 9, ticket M-5213.\nRecord 136: station 74, humidity 69, ticket M-3986.\nRecord 137: station 6, humidity 78, ticket M-9911.\nRecord 138: station 33, humidity 93, ticket M-2221.\nRecord 139: station 16, humidity 37, ticket M-559.\nRecord 140: station 62, humidity 1, ticket M-4767.\nRecord 141: station 70, humidity 0, ticket M-9649.\nRecord 142: station 32, humidity 23, ticket M-6084.\nRecord 143: station 20, humidity 93, ticket M-4483.\nRecord 144: station 6, humidity 31, ticket M-9677.\nRecord 145: station 58, humidity 39, ticket M-4853.\nRecord 146: station 9, humidity 17, ticket M-5515.\nRecord 147: station 3, humidity 43, ticket M-5281.\nRecord 148: station 5, humidity 17, ticket M-91.\nRecord 149: station 49, humidity 73, ticket M-5900.\nRecord 150: station 2, humidity 9, ticket M-3658.\nRecord 151: station 2, humidity 71, ticket M-5233.\nRecord 152: station 36, humidity 61, ticket M-5702.\nRecord 153: station 9, humidity 29, ticket M-1923.\nRecord 154: station 19, humidity 84, ticket M-4200.\nRecord 155: station 76, humidity 57, ticket M-9349.\nRecord 156: station 38, humidity 15, ticket M-5223.\nRecord 157: station 27, humidity 29, ticket M-7361.\nRecord 158: station 30, humidity 52, ticket M-6665.\nRecord 159: station 72, humidity 33, ticket M-8116.\nRecord 160: station 35, humidity 78, ticket M-84.\nRecord 161: station 3, humidity 42, ticket M-7591.\nRecord 162: station 15, humidity 90, ticket M-9613.\nRecord 163: station 19, humidity 75, ticket M-834.\nRecord 164: station 70, humidity 24, ticket M-7353.\nRecord 165: station 74, humidity 89, ticket M-8528.\nRecord 166: station 20, humidity 53, ticket M-7689.\nRecord 167: station 62, humidity 91, ticket M-1842.\nRecord 168: station 22, humidity 23, ticket M-4775.\nRecord 169: station 36, humidity 35, ticket M-6465.\nRecord 170: station 54, humidity 51, ticket M-1452.\nRecord 171: station 54, humidity 11, ticket M-6047.\nRecord 172: station 2, humidity 36, ticket M-8392.\nRecord 173: station 17, humidity 31, ticket M-4367.\nRecord 174: station 20, humidity 50, ticket M-9637.\nRecord 175: station 68, humidity 90, ticket M-6257.\nRecord 176: station 59, humidity 57, ticket M-1891.\nRecord 177: station 53, humidity 10, ticket M-8948.\nRecord 178: station 16, humidity 28, ticket M-3868.\nRecord 179: station 77, humidity 90, ticket M-8055.\nRecord 180: station 48, humidity 93, ticket M-4975.\nRecord 181: station 20, humidity 36, ticket M-6787.\nRecord 182: station 47, humidity 12, ticket M-6702.\nRecord 183: station 78, humidity 73, ticket M-1664.\nRecord 184: station 75, humidity 6, ticket M-8238.\nRecord 185: station 5, humidity 16, ticket M-9483.\nRecord 186: station 39, humidity 59, ticket M-426.\nUnsigned draft update 3: case OPAL assigned to Lian; checksum IVORY-029.\nRecord 188: station 31, humidity 93, ticket M-8963.\nRecord 189: station 68, humidity 78, ticket M-1106.\nRecord 190: station 28, humidity 96, ticket M-7495.\nRecord 191: station 66, humidity 94, ticket M-4840.\nRecord 192: station 44, humidity 43, ticket M-5944.\nRecord 193: station 56, humidity 87, ticket M-1600.\nRecord 194: station 11, humidity 7, ticket M-9812.\nRecord 195: station 69, humidity 6, ticket M-6326.\nRecord 196: station 1, humidity 4, ticket M-6374.\nRecord 197: station 73, humidity 1, ticket M-2042.\nRecord 198: station 43, humidity 15, ticket M-2265.\nRecord 199: station 13, humidity 51, ticket M-1890.\nRecord 200: station 9, humidity 72, ticket M-7017.\nRecord 201: station 57, humidity 8, ticket M-4245.\nRecord 202: station 42, humidity 26, ticket M-3641.\nRecord 203: station 65, humidity 23, ticket M-7838.\nRecord 204: station 52, humidity 2, ticket M-513.\nRecord 205: station 53, humidity 39, ticket M-3290.\nRecord 206: station 29, humidity 17, ticket M-935.\nRecord 207: station 18, humidity 99, ticket M-5903.\nRecord 208: station 0, humidity 16, ticket M-4300.\nRecord 209: station 76, humidity 7, ticket M-3537.",
+      "answer": {
+        "owner": "Tara",
+        "checksum": "OCHRE-732"
+      },
+      "kind": "json"
+    },
+    {
+      "group": "Grounding",
+      "name": "absent",
+      "p": "Use only the note: \"The audit finished in May. Dario signed the cover sheet. The reviewer field and the invoice number were left blank.\" Return JSON with keys signer, reviewer, invoice. Use null for unknowns.",
+      "answer": {
+        "signer": "Dario",
+        "reviewer": null,
+        "invoice": null
+      },
+      "kind": "json"
+    },
+    {
+      "group": "Grounding",
+      "name": "ledger",
+      "p": "Ledger entries in chronological order: A +10 pending; B +18 posted; A +10 posted (supersedes the pending A); C -4 posted; B +18 reversed (cancels B); D +5 pending. Report only JSON with keys net (current posted amount) and pending (array of active pending IDs).",
+      "answer": {
+        "net": 6,
+        "pending": [
+          "D"
+        ]
+      },
+      "kind": "json"
+    },
+    {
+      "group": "Grounding",
+      "name": "policy",
+      "p": "Use this policy only: Basic covers glass breakage except in transit. Plus covers transit damage except when the carton is wet. A signed wet-carton waiver reinstates Plus transit coverage. Cases: A Basic glass broken in transit; B Plus transit damage, wet carton, signed waiver; C Plus transit damage, wet carton, unsigned waiver; D Basic glass broken at home. Return just a JSON array of covered case letters in alphabetical order.",
+      "answer": [
+        "B",
+        "D"
+      ],
+      "kind": "json"
+    }
+  ],
+  "mmlu_ids": [
+    7931,
+    7837,
+    8423,
+    7858,
+    198,
+    812,
+    475,
+    144,
+    10710,
+    10751,
+    10592,
+    10507,
+    7060,
+    7684,
+    6857,
+    7180,
+    2606,
+    2644,
+    2096,
+    2554,
+    4830,
+    4943,
+    4997,
+    4801
+  ],
+  "mmlu_final_instruction": "Choose the best answer. Respond with only its capital letter.",
+  "extra_format": [
+    {
+      "case": 1,
+      "prompt": "An urn has 6 green and 3 yellow balls. Two are drawn without replacement. Give only the reduced fraction for both yellow.",
+      "expected": "1/12"
+    },
+    {
+      "case": 2,
+      "prompt": "A bus starts with 27 people, 9 leave, 14 enter, and one third of those on board leave rounded down. Return only the final passenger count.",
+      "expected": "22"
+    },
+    {
+      "case": 3,
+      "prompt": "At 13:47 a clock is 18 minutes fast. A train is due at 14:02 real time. Return only the minutes remaining.",
+      "expected": "33"
+    },
+    {
+      "case": 4,
+      "prompt": "Return only a JSON array with the words maple, ash, elm sorted by increasing length, then alphabetical order.",
+      "expected": [
+        "ash",
+        "elm",
+        "maple"
+      ]
+    },
+    {
+      "case": 5,
+      "prompt": "A key has 3 letters selected from A B C without reuse. Exactly one of the first and last letters must be A. Return only the number of such keys.",
+      "expected": "4"
+    },
+    {
+      "case": 6,
+      "prompt": "Code output only as a JSON list: a=[1,2]; b=a[:]; a.append(len(b)); b.append(sum(a)); return b.",
+      "expected": [
+        1,
+        2,
+        5
+      ]
+    },
+    {
+      "case": 7,
+      "prompt": "Écris seulement le nombre entier. Un rabais de 25 % sur 88 euros est suivi de 4 euros de frais. Quel est le total ?",
+      "expected": "70"
+    },
+    {
+      "case": 8,
+      "prompt": "Devuelve solo el entero. Un almacén vende 18 de 60 cajas, añade 8 cajas y aparta la quinta parte del nuevo total. ¿Cuántas quedan disponibles?",
+      "expected": "40"
+    },
+    {
+      "case": 9,
+      "prompt": "Read the log: signed revision 3 says owner Uma, revision 4 is an unsigned draft changing owner to Wen, signed revision 2 says owner Ana. Give only JSON with key owner for the latest signed revision.",
+      "expected": {
+        "owner": "Uma"
+      }
+    },
+    {
+      "case": 10,
+      "prompt": "Return just the highest-precedence operator result as an integer: evaluate 19 - 3 * 4 + 8 // 3 in Python.",
+      "expected": "9"
+    }
+  ],
+  "prefix_system": "Use this register as the sole source. Return only the code requested.\nRecord 000. Station 37 noted code X26362 and revision 4.\nRecord 001. Station 63 noted code X11677 and revision 6.\nRecord 002. Station 17 noted code X25607 and revision 6.\nRecord 003. Station 82 noted code X34684 and revision 2.\nRecord 004. Station 18 noted code X18331 and revision 5.\nRecord 005. Station 99 noted code X64303 and revision 4.\nRecord 006. Station 56 noted code X32104 and revision 5.\nRecord 007. Station 75 noted code X81904 and revision 2.\nRecord 008. Station 51 noted code X75307 and revision 5.\nRecord 009. Station 33 noted code X33940 and revision 3.\nRecord 010. Station 54 noted code X11010 and revision 4.\nRecord 011. Station 18 noted code X15624 and revision 7.\nRecord 012. Station 61 noted code X17739 and revision 3.\nRecord 013. Station 11 noted code X08553 and revision 8.\nRecord 014. Station 65 noted code X63059 and revision 5.\nRecord 015. Station 17 noted code X36890 and revision 6.\nRecord 016. Station 74 noted code X93111 and revision 5.\nRecord 017. Station 81 noted code X83530 and revision 5.\nRecord 018. Station 35 noted code X20550 and revision 4.\nRecord 019. Station 72 noted code X21196 and revision 3.\nRecord 020. Station 49 noted code X54291 and revision 5.\nRecord 021. Station 45 noted code X41139 and revision 8.\nRecord 022. Station 54 noted code X45032 and revision 5.\nRecord 023. Station 65 noted code X83544 and revision 4.\nRecord 024. Station 65 noted code X52822 and revision 7.\nRecord 025. Station 45 noted code X39628 and revision 4.\nRecord 026. Station 68 noted code X88633 and revision 5.\nRecord 027. Station 87 noted code X99727 and revision 5.\nRecord 028. Station 23 noted code X31055 and revision 4.\nRecord 029. Station 19 noted code X98017 and revision 7.\nRecord 030. Station 89 noted code X39353 and revision 8.\nRecord 031. Station 48 noted code X57061 and revision 6.\nRecord 032. Station 94 noted code X24302 and revision 7.\nRecord 033. Station 71 noted code X96364 and revision 6.\nRecord 034. Station 53 noted code X21442 and revision 3.\nRecord 035. Station 29 noted code X59379 and revision 8.\nRecord 036. Station 63 noted code X23971 and revision 6.\nRecord 037. Station 75 noted code X50042 and revision 4.\nRecord 038. Station 60 noted code X86610 and revision 4.\nRecord 039. Station 92 noted code X93793 and revision 6.\nRecord 040. Station 14 noted code X80995 and revision 5.\nRecord 041. Station 40 noted code X03903 and revision 3.\nRecord 042. Station 92 noted code X00490 and revision 3.\nRecord 043. Station 15 noted code X17820 and revision 7.\nRecord 044. Station 60 noted code X28363 and revision 8.\nRecord 045. Station 21 noted code X58266 and revision 3.\nRecord 046. Station 83 noted code X07951 and revision 9.\nRecord 047. Station 52 noted code X59325 and revision 4.\nRecord 048. Station 97 noted code X67609 and revision 5.\nRecord 049. Station 32 noted code X56381 and revision 4.\nRecord 050. Station 31 noted code X42488 and revision 9.\nRecord 051. Station 59 noted code X82434 and revision 5.\nRecord 052. Station 59 noted code X37674 and revision 6.\nRecord 053. Station 10 noted code X34180 and revision 5.\nRecord 054. Station 23 noted code X12515 and revision 5.\nRecord 055. Station 46 noted code X21087 and revision 6.\nRecord 056. Station 31 noted code X34359 and revision 5.\nRecord 057. Station 17 noted code X25197 and revision 3.\nRecord 058. Station 19 noted code X36409 and revision 2.\nRecord 059. Station 30 noted code X63843 and revision 7.\nRecord 060. Station 47 noted code X53100 and revision 7.\nRecord 061. Station 34 noted code X26719 and revision 2.\nRecord 062. Station 46 noted code X91826 and revision 7.\nRecord 063. Station 63 noted code X51599 and revision 9.\nRecord 064. Station 88 noted code X96757 and revision 7.\nRecord 065. Station 74 noted code X04127 and revision 3.\nRecord 066. Station 30 noted code X78528 and revision 9.\nRecord 067. Station 22 noted code X03170 and revision 6.\nRecord 068. Station 81 noted code X27373 and revision 8.\nRecord 069. Station 19 noted code X79884 and revision 5.\nRecord 070. Station 55 noted code X88135 and revision 4.\nRecord 071. Station 13 noted code X81977 and revision 2.\nRecord 072. Station 39 noted code X87802 and revision 4.\nRecord 073. Station 35 noted code X82149 and revision 4.\nRecord 074. Station 68 noted code X56296 and revision 9.\nRecord 075. Station 13 noted code X45210 and revision 2.\nRecord 076. Station 15 noted code X76698 and revision 3.\nRecord 077. Station 28 noted code X58683 and revision 5.\nRecord 078. Station 35 noted code X30879 and revision 8.\nRecord 079. Station 65 noted code X43735 and revision 2.\nRecord 080. Station 84 noted code X76521 and revision 7.\nRecord 081. Station 36 noted code X98912 and revision 8.\nRecord 082. Station 67 noted code X36997 and revision 4.\nRecord 083. Station 70 noted code X61599 and revision 5.\nRecord 084. Station 80 noted code X12313 and revision 8.\nRecord 085. Station 49 noted code X19468 and revision 5.\nRecord 086. Station 76 noted code X66196 and revision 7.\nRecord 087. Station 57 noted code X76543 and revision 6.\nRecord 088. Station 77 noted code X34510 and revision 9.\nRecord 089. Station 35 noted code X48317 and revision 7.\nRecord 090. Station 39 noted code X19712 and revision 5.\nRecord 091. Station 72 noted code X25814 and revision 7.\nRecord 092. Station 23 noted code X71693 and revision 6.\nRecord 093. Station 18 noted code X79212 and revision 2.\nRecord 094. Station 74 noted code X95976 and revision 4.\nRecord 095. Station 32 noted code X28736 and revision 9.\nRecord 096. Station 38 noted code X91297 and revision 6.\nRecord 097. Station 74 noted code X97879 and revision 8.\nRecord 098. Station 37 noted code X38260 and revision 6.\nRecord 099. Station 40 noted code X09151 and revision 2.\nRecord 100. Station 78 noted code X97490 and revision 5.\nRecord 101. Station 68 noted code X74931 and revision 4.\nRecord 102. Station 94 noted code X99747 and revision 8.\nRecord 103. Station 27 noted code X74635 and revision 2.\nRecord 104. Station 39 noted code X38217 and revision 9.\nRecord 105. Station 33 noted code X74438 and revision 6.\nRecord 106. Station 80 noted code X07411 and revision 7.\nRecord 107. Station 65 noted code X05363 and revision 6.\nRecord 108. Station 44 noted code X91308 and revision 8.\nRecord 109. Station 52 noted code X25154 and revision 6.\nRecord 110. Station 24 noted code X60047 and revision 2.\nRecord 111. Station 50 noted code X90109 and revision 4.\nRecord 112. Station 94 noted code X74234 and revision 7.\nRecord 113. Station 45 noted code X16961 and revision 9.\nRecord 114. Station 98 noted code X43008 and revision 4.\nRecord 115. Station 60 noted code X76363 and revision 7.\nRecord 116. Station 15 noted code X16609 and revision 2.\nRecord 117. Station 48 noted code X63161 and revision 5.\nRecord 118. Station 71 noted code X78315 and revision 6.\nRecord 119. Station 12 noted code X06072 and revision 8.\nRecord 120. Station 98 noted code X86455 and revision 6.\nRecord 121. Station 88 noted code X41135 and revision 9.\nRecord 122. Station 87 noted code X83993 and revision 5.\nRecord 123. Station 19 noted code X77712 and revision 8.\nRecord 124. Station 80 noted code X80621 and revision 5.\nRecord 125. Station 82 noted code X29228 and revision 3.\nRecord 126. Station 23 noted code X33038 and revision 3.\nRecord 127. Station 88 noted code X98850 and revision 2.\nRecord 128. Station 81 noted code X65128 and revision 9.\nRecord 129. Station 83 noted code X04465 and revision 4.\nRecord 130. Station 91 noted code X84276 and revision 4.\nRecord 131. Station 43 noted code X77800 and revision 5.\nRecord 132. Station 75 noted code X07713 and revision 6.\nRecord 133. Station 68 noted code X73365 and revision 8.\nRecord 134. Station 17 noted code X40267 and revision 4.\nRecord 135. Station 32 noted code X87216 and revision 4.\nRecord 136. Station 36 noted code X04892 and revision 5.\nRecord 137. Station 75 noted code X55653 and revision 8.\nRecord 138. Station 73 noted code X60314 and revision 6.\nRecord 139. Station 88 noted code X21382 and revision 6.\nRecord 140. Station 21 noted code X78186 and revision 3.\nRecord 141. Station 15 noted code X43269 and revision 6.\nRecord 142. Station 21 noted code X06899 and revision 3.\nRecord 143. Station 42 noted code X56701 and revision 5.\nRecord 144. Station 59 noted code X55133 and revision 8.\nRecord 145. Station 46 noted code X56194 and revision 7.\nRecord 146. Station 70 noted code X58116 and revision 5.\nRecord 147. Station 79 noted code X77757 and revision 9.\nRecord 148. Station 35 noted code X14802 and revision 3.\nRecord 149. Station 85 noted code X99083 and revision 4.\nRecord 150. Station 51 noted code X73103 and revision 3.\nRecord 151. Station 86 noted code X67928 and revision 8.\nRecord 152. Station 70 noted code X87669 and revision 3.\nRecord 153. Station 56 noted code X53016 and revision 2.\nRecord 154. Station 43 noted code X81266 and revision 8.\nRecord 155. Station 10 noted code X65924 and revision 7.\nRecord 156. Station 50 noted code X23787 and revision 2.\nRecord 157. Station 31 noted code X84935 and revision 5.\nRecord 158. Station 65 noted code X25176 and revision 7.\nRecord 159. Station 46 noted code X70676 and revision 2.\nRecord 160. Station 94 noted code X59468 and revision 5.\nRecord 161. Station 66 noted code X60853 and revision 9.\nRecord 162. Station 56 noted code X57298 and revision 3.\nRecord 163. Station 75 noted code X39809 and revision 9.\nRecord 164. Station 71 noted code X52914 and revision 6.\nRecord 165. Station 64 noted code X58489 and revision 2.\nRecord 166. Station 87 noted code X92590 and revision 7.\nRecord 167. Station 27 noted code X96611 and revision 5.\nRecord 168. Station 84 noted code X94488 and revision 5.\nRecord 169. Station 95 noted code X21752 and revision 4.\nRecord 170. Station 69 noted code X85095 and revision 8.\nRecord 171. Station 12 noted code X24055 and revision 2.\nRecord 172. Station 41 noted code X59621 and revision 2.\nRecord 173. Station 42 noted code X37335 and revision 5.\nRecord 174. Station 69 noted code X87394 and revision 8.\nRecord 175. Station 43 noted code X68844 and revision 9.\nRecord 176. Station 87 noted code X44895 and revision 2.\nRecord 177. Station 77 noted code X57795 and revision 7.\nRecord 178. Station 54 noted code X02815 and revision 4.\nRecord 179. Station 93 noted code X04352 and revision 5.\nRecord 180. Station 61 noted code X35414 and revision 9.\nRecord 181. Station 57 noted code X34594 and revision 5.\nRecord 182. Station 13 noted code X63975 and revision 8.\nRecord 183. Station 81 noted code X86111 and revision 4.\nRecord 184. Station 54 noted code X05485 and revision 8.\nRecord 185. Station 14 noted code X23929 and revision 3.\nRecord 186. Station 91 noted code X85559 and revision 4.\nRecord 187. Station 99 noted code X92800 and revision 8.\nRecord 188. Station 89 noted code X92035 and revision 7.\nRecord 189. Station 65 noted code X91781 and revision 7.\nRecord 190. Station 42 noted code X15433 and revision 7.\nRecord 191. Station 75 noted code X09036 and revision 4.\nRecord 192. Station 32 noted code X28978 and revision 3.\nRecord 193. Station 61 noted code X89257 and revision 9.\nRecord 194. Station 92 noted code X26249 and revision 4.\nRecord 195. Station 48 noted code X25973 and revision 5.\nRecord 196. Station 20 noted code X32036 and revision 2.\nRecord 197. Station 27 noted code X30862 and revision 9.\nRecord 198. Station 67 noted code X97110 and revision 5.\nRecord 199. Station 53 noted code X58729 and revision 5.\nRecord 200. Station 95 noted code X62732 and revision 2.\nRecord 201. Station 92 noted code X57505 and revision 6.\nRecord 202. Station 39 noted code X77779 and revision 7.\nRecord 203. Station 89 noted code X57341 and revision 3.\nRecord 204. Station 46 noted code X99366 and revision 2.\nRecord 205. Station 23 noted code X18075 and revision 8.\nRecord 206. Station 41 noted code X20159 and revision 7.\nRecord 207. Station 51 noted code X43428 and revision 6.\nRecord 208. Station 96 noted code X30243 and revision 6.\nRecord 209. Station 23 noted code X57715 and revision 5.\nRecord 210. Station 73 noted code X43731 and revision 4.\nRecord 211. Station 76 noted code X21063 and revision 4.\nRecord 212. Station 81 noted code X76558 and revision 2.\nRecord 213. Station 15 noted code X67038 and revision 3.\nRecord 214. Station 16 noted code X71155 and revision 5.\nRecord 215. Station 83 noted code X59736 and revision 3.\nRecord 216. Station 15 noted code X31849 and revision 3.\nRecord 217. Station 86 noted code X63538 and revision 5.\nRecord 218. Station 62 noted code X82712 and revision 7.\nRecord 219. Station 17 noted code X64826 and revision 6.\nRecord 220. Station 53 noted code X51821 and revision 3.\nRecord 221. Station 25 noted code X40405 and revision 7.\nRecord 222. Station 54 noted code X71763 and revision 6.\nRecord 223. Station 57 noted code X41812 and revision 7.\nRecord 224. Station 76 noted code X10949 and revision 6.\nRecord 225. Station 85 noted code X99320 and revision 4.\nRecord 226. Station 17 noted code X64764 and revision 2.\nRecord 227. Station 32 noted code X87270 and revision 8.\nRecord 228. Station 65 noted code X50435 and revision 9.\nRecord 229. Station 69 noted code X91322 and revision 3.\nRecord 230. Station 63 noted code X02242 and revision 5.\nRecord 231. Station 70 noted code X41820 and revision 6.\nRecord 232. Station 72 noted code X24606 and revision 2.\nRecord 233. Station 43 noted code X84516 and revision 8.\nRecord 234. Station 50 noted code X25847 and revision 9.\nRecord 235. Station 42 noted code X85676 and revision 8.\nRecord 236. Station 12 noted code X08322 and revision 9.\nRecord 237. Station 24 noted code X83820 and revision 7.\nRecord 238. Station 21 noted code X58694 and revision 9.\nRecord 239. Station 88 noted code X39773 and revision 8.\nRecord 240. Station 28 noted code X31073 and revision 6.\nRecord 241. Station 64 noted code X62761 and revision 8.\nRecord 242. Station 35 noted code X21814 and revision 6.\nRecord 243. Station 85 noted code X68184 and revision 9.\nRecord 244. Station 34 noted code X91160 and revision 9.\nRecord 245. Station 74 noted code X00648 and revision 8.\nRecord 246. Station 79 noted code X99436 and revision 8.\nRecord 247. Station 27 noted code X81848 and revision 4.\nRecord 248. Station 67 noted code X75245 and revision 4.\nRecord 249. Station 51 noted code X84455 and revision 5.\nRecord 250. Station 58 noted code X47321 and revision 6.\nRecord 251. Station 46 noted code X55968 and revision 3.\nRecord 252. Station 83 noted code X40043 and revision 7.\nRecord 253. Station 74 noted code X93992 and revision 6.\nRecord 254. Station 40 noted code X38356 and revision 3.\nRecord 255. Station 31 noted code X78473 and revision 8.\nRecord 256. Station 59 noted code X05563 and revision 9.\nRecord 257. Station 89 noted code X41015 and revision 7.\nRecord 258. Station 35 noted code X69345 and revision 3.\nRecord 259. Station 51 noted code X78989 and revision 5.\nRecord 260. Station 44 noted code X25530 and revision 8.\nRecord 261. Station 44 noted code X52796 and revision 5.\nRecord 262. Station 88 noted code X48961 and revision 2.\nRecord 263. Station 74 noted code X30603 and revision 4.\nRecord 264. Station 88 noted code X26808 and revision 4.\nRecord 265. Station 64 noted code X32808 and revision 8.\nRecord 266. Station 77 noted code X51537 and revision 8.\nRecord 267. Station 91 noted code X20309 and revision 2.\nRecord 268. Station 41 noted code X32623 and revision 4.\nRecord 269. Station 12 noted code X17848 and revision 5.\nRecord 270. Station 69 noted code X31805 and revision 3.\nRecord 271. Station 76 noted code X03493 and revision 4.\nRecord 272. Station 47 noted code X70127 and revision 5.\nRecord 273. Station 87 noted code X99653 and revision 3.\nRecord 274. Station 67 noted code X52475 and revision 7.\nRecord 275. Station 98 noted code X77101 and revision 8.\nRecord 276. Station 33 noted code X30036 and revision 2.\nRecord 277. Station 33 noted code X17780 and revision 2.\nRecord 278. Station 36 noted code X20068 and revision 3.\nRecord 279. Station 43 noted code X63216 and revision 3.\nRecord 280. Station 68 noted code X85003 and revision 6.\nRecord 281. Station 91 noted code X17479 and revision 2.\nRecord 282. Station 75 noted code X88812 and revision 2.\nRecord 283. Station 96 noted code X46741 and revision 2.\nRecord 284. Station 32 noted code X58313 and revision 8.\nRecord 285. Station 56 noted code X98120 and revision 9.\nRecord 286. Station 86 noted code X41790 and revision 2.\nRecord 287. Station 54 noted code X37834 and revision 2.\nRecord 288. Station 32 noted code X28599 and revision 2.\nRecord 289. Station 87 noted code X99268 and revision 4.\nRecord 290. Station 29 noted code X85661 and revision 8.\nRecord 291. Station 18 noted code X38269 and revision 7.\nRecord 292. Station 31 noted code X27697 and revision 7.\nRecord 293. Station 97 noted code X36770 and revision 2.\nRecord 294. Station 53 noted code X30575 and revision 2.\nRecord 295. Station 39 noted code X93660 and revision 5.\nRecord 296. Station 86 noted code X59382 and revision 7.\nRecord 297. Station 37 noted code X64584 and revision 6.\nRecord 298. Station 67 noted code X85611 and revision 2.\nRecord 299. Station 59 noted code X78339 and revision 9.\nRecord 300. Station 65 noted code X98947 and revision 7.\nRecord 301. Station 16 noted code X24354 and revision 5.\nRecord 302. Station 94 noted code X85138 and revision 5.\nRecord 303. Station 63 noted code X26947 and revision 7.\nRecord 304. Station 71 noted code X31321 and revision 5.\nRecord 305. Station 65 noted code X61688 and revision 3.\nRecord 306. Station 25 noted code X29137 and revision 2.\nRecord 307. Station 50 noted code X63169 and revision 2.\nRecord 308. Station 29 noted code X26036 and revision 2.\nRecord 309. Station 61 noted code X42047 and revision 2.\nRecord 310. Station 87 noted code X27196 and revision 3.\nRecord 311. Station 57 noted code X16207 and revision 7.\nRecord 312. Station 42 noted code X54968 and revision 7.\nRecord 313. Station 81 noted code X39600 and revision 3.\nRecord 314. Station 96 noted code X90289 and revision 8.\nRecord 315. Station 93 noted code X54764 and revision 6.\nRecord 316. Station 65 noted code X28878 and revision 5.\nRecord 317. Station 32 noted code X14978 and revision 9.\nRecord 318. Station 66 noted code X17536 and revision 2.\nRecord 319. Station 71 noted code X75612 and revision 4.\nRecord 320. Station 55 noted code X86491 and revision 7.\nRecord 321. Station 29 noted code X52318 and revision 7.\nRecord 322. Station 76 noted code X69418 and revision 5.\nRecord 323. Station 50 noted code X61983 and revision 6.\nRecord 324. Station 37 noted code X54507 and revision 3.\nRecord 325. Station 63 noted code X84918 and revision 5.\nRecord 326. Station 37 noted code X22094 and revision 7.\nRecord 327. Station 59 noted code X37918 and revision 4.\nRecord 328. Station 54 noted code X47570 and revision 2.\nRecord 329. Station 24 noted code X68879 and revision 7.",
+  "prefix_questions": [
+    "What code did record 031 report? Return only the code.",
+    "What code did record 115 report? Return only the code.",
+    "What code did record 233 report? Return only the code.",
+    "What code did record 128 report? Return only the code."
+  ],
+  "draft_source": {
+    "source": "https://raw.githubusercontent.com/jesdga95/basalt/v0.7.0/data/draft-vocab/qwen4-mtp.txt",
+    "sha256": "f40cfdb0e0873ce980a9147108585155dc03e46e087da2bd78d6605af1ac93cc",
+    "base_rows": 40282,
+    "full_rows": 106056
+  }
+}
