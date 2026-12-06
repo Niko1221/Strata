@@ -466,6 +466,37 @@ int check_tables() {
     }
     return bad;
 }
+// native_quantize_q8_1_il (the verify window's one launch for a projection input's q8_1 blocks and their interleaved copy) writes
+// bit for bit the bytes native_quantize_q8_1 then native_q8_1_interleave write: the plain blocks and the whole il buffer.
+int check_quantize_il(cudaStream_t s) {
+    int bad = 0;
+    for (int n_in : {2048, 4096, 2560}) for (int T = 2; T <= 4; ++T) for (int iter = 0; iter < 20; ++iter) {
+        const size_t qb = native_q8_1_bytes(n_in, T), ib = native_q8_1_il_bytes(n_in, T);
+        std::mt19937 rng(77 + n_in + T * 13 + iter);
+        std::normal_distribution<float> nd(0.f, iter % 2 ? 7.f : 0.3f);
+        std::vector<float> x((size_t) n_in * T);
+        for (auto& v : x) v = nd(rng);
+        float* dx = nullptr; void *rq = nullptr, *ril = nullptr, *fq = nullptr, *fil = nullptr;
+        if (cudaMalloc((void**) &dx, x.size() * 4) || cudaMalloc(&rq, qb) || cudaMalloc(&ril, ib) || cudaMalloc(&fq, qb) ||
+            cudaMalloc(&fil, ib)) { std::printf("FAIL quantize_il: malloc\n"); return 1; }
+        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+        cudaMemset(rq, 0x5a, qb); cudaMemset(ril, 0x5a, ib); cudaMemset(fq, 0x5a, qb); cudaMemset(fil, 0x5a, ib);   // the same fill: a padded column (T = 3) is written by neither
+        native_quantize_q8_1(dx, rq, n_in, T, s);
+        native_q8_1_interleave(rq, ril, n_in, T, s);
+        native_quantize_q8_1_il(dx, fq, fil, n_in, T, s);
+        cudaStreamSynchronize(s);
+        std::vector<uint8_t> a(qb), b(qb), c(ib), d(ib);
+        cudaMemcpy(a.data(), rq, qb, cudaMemcpyDeviceToHost); cudaMemcpy(b.data(), fq, qb, cudaMemcpyDeviceToHost);
+        cudaMemcpy(c.data(), ril, ib, cudaMemcpyDeviceToHost); cudaMemcpy(d.data(), fil, ib, cudaMemcpyDeviceToHost);
+        if (a != b || c != d) {
+            ++bad;
+            std::printf("FAIL quantize_il n_in %d T %d iter %d: %s differ\n", n_in, T, iter, a != b ? "plain blocks" : "interleaved copy");
+        }
+        cudaFree(dx); cudaFree(rq); cudaFree(ril); cudaFree(fq); cudaFree(fil);
+    }
+    if (!bad) std::printf("quantize_il: plain blocks and interleaved copy bit for bit as quantize + interleave (n_in 2048/4096/2560, T 2..4)\n");
+    return bad;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -508,6 +539,7 @@ int main(int argc, char** argv) {
                            g_gap_bytes ? ("gap " + std::to_string(g_gap_bytes >> 20) + " MB ").c_str() : "", g_persist ? "persist" : "");
     int bad = 0;
     bad += check_tables();
+    bad += check_quantize_il(s);
     if (bench) {   // ~150 ms of launches so the clocks are up before the first timed case
         void* wu = nullptr; float* yu = nullptr; void* xu = nullptr;
         if (cudaMalloc(&wu, 6144u * 2560u) == cudaSuccess && cudaMalloc((void**) &yu, 2560 * 4) == cudaSuccess &&

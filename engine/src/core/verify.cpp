@@ -201,6 +201,10 @@ inline bool g_lfuse_pair() { static const bool on = [] { const char* v = std::ge
 #ifdef STRATA_Q4_OPT   // the q4_lite CUDA build only: every other shape and HIP keep the text they had
 inline bool g_fork_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_FORK_QDEDUP"); return v == nullptr || v[0] != '0'; }(); return on; }
 #endif
+#ifdef STRATA_Q4_OPT
+// (STRATA_QIL=0 also turns it off: that switch says no fused quantize + interleave)
+inline bool g_qil_z() { static const bool on = [] { const char* v = std::getenv("STRATA_QIL_Z"); const char* q = std::getenv("STRATA_QIL"); return (v == nullptr || v[0] != '0') && !(q != nullptr && q[0] == '0'); }(); return on; }
+#endif
 inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv("STRATA_VERIFY_QDEDUP"); return v != nullptr && std::atoi(v) != 0; }(); return on; }
 // S26 STRATA_QFUSE=1: activation q8_1 images written by their producers (the GDN output norm) - the same bytes
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
@@ -2198,7 +2202,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     note_prio_tail(side_, 1);
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
+#ifdef STRATA_Q4_OPT   // the q4_lite CUDA build only: every other shape and HIP keep the text they had
+#ifdef STRATA_WITH_LOOP
+                const bool z_side = gdn_side_proj;
+#else
+                const bool z_side = side_proj;
+#endif
+                // the gate projection beside qkv reads xm's interleaved q8_1 copy (the side_proj block below): when it will, the
+                // quantizer writes the plain blocks and that copy in one launch (native_quantize_q8_1_il: the same bytes as
+                // native_quantize_q8_1 then native_q8_1_interleave; STRATA_QIL_Z=0: two launches)
+                if (!q8_attn) {
+                    if (z_side && strata::core::q4_opt_enabled() && g_qil_z() && n >= 2 && n <= 4 && g_mmvq_il() &&
+                        strata::kernels::native_mmvq_il_supported(wg->native_type, n, (int) ZV)) {
+                        strata::kernels::native_quantize_q8_1_il(xm, xq_, xil_, (int) N, n, cs);
+                        il_ready = true;
+                    } else
+                    quant_in(xm, (int) N);
+                }
+#else
                 if (!q8_attn) quant_in(xm, (int) N);
+#endif
 #ifdef STRATA_WITH_LOOP
                 if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
 #else
