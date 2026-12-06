@@ -85,11 +85,11 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
                 cudaStream_t s);
 
 // STRATA_RDNA23: RDNA2 (gfx1031) 0-ULP LDS-tiled TN=32 grouped experts & compacted per-code TC routing
-void rdna2_grouped_route(GroupWork& w, const int* idx, int P, cudaStream_t s);
+void rdna2_grouped_route(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s);
 void rdna2_grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
-                      cudaStream_t s);
+                      cudaStream_t s, int host_ntiles = -1);
 void rdna2_grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
-                      cudaStream_t s);
+                      cudaStream_t s, int host_ntiles = -1);
 void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s);
 
 // ---- grouped by expert on the tensor cores (prefill batches of >= 32 tokens or so; CUDA sm_70+, not HIP): weights decoded to exact fp16 integers, float activations split into fp16 terms

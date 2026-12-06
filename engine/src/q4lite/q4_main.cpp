@@ -90,6 +90,7 @@ struct Opts {
     double vram_budget_gb = -1.0;       // --vram-budget GB: VRAM for the routed experts (default: what is left on the card minus the reserve)
     double expert_frac = -1.0;          // --expert-frac F: measurement, F of the expert bytes in VRAM
     uint64_t vram_reserve_mb = 640;     // --vram-reserve MB
+    bool vram_reserve_set = false;
     int parallel = 1;                   // --parallel N (--batch / --slots): batch slots
     bool par_test = false;
     int embed_host = -1;                // --embed-host on|off|auto
@@ -155,7 +156,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--eos") o.eos_csv = next();
         else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
         else if (a == "--expert-frac") o.expert_frac = std::atof(next());
-        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next()));
+        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") { o.vram_reserve_mb = static_cast<uint64_t>(std::atoll(next())); o.vram_reserve_set = true; }
         else if (a == "--embed-host") { const std::string v = next(); o.embed_host = v == "on" ? 1 : v == "off" ? 0 : -1; }
         else if (a == "--expert-order") o.expert_order = next();
         else if (a == "--elastic") { const std::string v = next(); o.elastic = (v == "on" || v == "1") ? 1 : (v == "kv" ? 2 : (v == "off" || v == "0") ? 0 : -1); }
@@ -293,6 +294,10 @@ int main(int argc, char** argv) {
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
+    if (o.mtp.empty() && !o.vram_reserve_set && gpu::rdna23_check_device(o.device).active) {
+        const uint64_t want_mb = (!o.jobs.empty() || o.capture) ? 1200 : (o.max_tokens >= 512 ? 960 : 640);
+        if (o.vram_reserve_mb < want_mb) o.vram_reserve_mb = want_mb;
+    }
 #if defined(STRATA_USE_HIP)
     // HIP: the serve loop's speculative rounds (SpecDecoder) run on the verify-window GRAPHS, which are off by default on HIP (plain decode is faster without them while the shared expert forks a
     // second stream).  Without them window_ok() is false and every request decodes plain although the drafter is loaded (#7882: spec=mtp in INFO, no speed-up, no drafts).  With the drafter on, run
@@ -528,7 +533,8 @@ int main(int argc, char** argv) {
             rio.lock = o.ple_io != "mmap";   // mmap: mapped, not locked (the OS file cache holds the pages as far as the RAM allows)
             ple.close();
             std::string perr;
-            if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap")) {
+            const bool rdna_ple_mmap = gpu::rdna23_check_device(o.device).active && !std::getenv("STRATA_RDNA23_NO_PLE_MMAP");
+            if (ple.open(o.ple, perr, rio) && (ple.locked() || o.ple_io == "mmap" || rdna_ple_mmap)) {
                 std::printf("PLE table: %s in RAM (%.1f GiB; RAM budget %.1f GiB, experts pinned %.1f GiB)\n", ple.locked() ? "locked" : "mapped", need / 1073741824.0, cap / 1073741824.0, pinned / 1073741824.0);
             } else {
                 std::fprintf(stderr, "PLE table: the lock in RAM failed (%s): reading rows from the drive\n", perr.c_str());

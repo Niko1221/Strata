@@ -52,7 +52,8 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
-                const uint8_t* const* slab_ptrs = nullptr, bool rdna2_pf = false, bool tc_code_lists = false, bool force_grouped = false, const int* host_code_ntiles = nullptr) {
+                const uint8_t* const* slab_ptrs = nullptr, bool rdna2_pf = false, bool tc_code_lists = false, bool force_grouped = false, const int* host_code_ntiles = nullptr,
+                int host_active_tiles = -1) {
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
@@ -61,10 +62,10 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     if (!force_grouped && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, sp, s);
     } else if (rdna2_pf && N >= 16 && ms.gw.perm) {
-        gpu::rdna2_grouped_route(ms.gw, d_idx, P, s);
-        gpu::rdna2_grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
+        gpu::rdna2_grouped_route(ms.gw, d_idx, m.d_experts, lb, sp, P, s);
+        gpu::rdna2_grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s, host_active_tiles);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
-        gpu::rdna2_grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
+        gpu::rdna2_grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s, host_active_tiles);
     } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         if (tc_code_lists) {
             gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, sp, P, s);
@@ -278,6 +279,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(opt.logits_rows) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
+    if (!cu_ok(cudaMemset(I.gu, 0, M * c.top_k * 2 * c.I_moe * sizeof(float)), "zero gu", err) ||
+        !cu_ok(cudaMemset(I.act, 0, M * c.top_k * c.I_moe * sizeof(float)), "zero act", err))
+        return false;
     if (model.h_embed) {
         I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
         std::vector<int> iota(M);
@@ -793,6 +797,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 // Partition stage_list into chunks fitting within I.pf_stage_bytes.
                 struct StageChunk {
                     int slot = 0;
+                    int active_tiles = -1;
                     int h_cnt[18]{};
                     std::vector<int> exps;
                     std::vector<size_t> offs;
@@ -820,23 +825,27 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     if (!ch.exps.empty()) chunks.push_back(std::move(ch));
                 }
 
-                // Precompute w.tn to match grouped_tc_route_rdna23 so we can supply exact host_code_ntiles.
+                // Precompute w.tn to match grouped_tc_route_rdna23 / rdna2_grouped_route (tn = 32) so we can supply exact host_code_ntiles & active tile count.
                 static const int force_tc_tn = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
                 const int avg_p = P / std::max(1, c.n_exp);
-                const int pred_tn = (force_tc_tn == 16 || force_tc_tn == 32 || force_tc_tn == 64) ? force_tc_tn : avg_p >= 40 ? 64 : avg_p >= 12 ? 32 : 16;
-                auto fill_cnt = [&](const uint8_t* const* sp_arr, int out_c[18]) {
+                const int pred_tn = rdna2_pf ? 32 : ((force_tc_tn == 16 || force_tc_tn == 32 || force_tc_tn == 64) ? force_tc_tn : avg_p >= 40 ? 64 : avg_p >= 12 ? 32 : 16);
+                auto fill_cnt = [&](const uint8_t* const* sp_arr, int out_c[18]) -> int {
                     for (int i = 0; i < 18; ++i) out_c[i] = 0;
+                    int tot_tiles = 0;
                     for (int eid = 0; eid < c.n_exp; ++eid) {
                         if (exp_cnt_h[eid] == 0 || !sp_arr[eid]) continue;
                         const int tiles = (exp_cnt_h[eid] + pred_tn - 1) / pred_tn;
+                        tot_tiles += tiles;
                         const ExpertDesc& ed = m_->experts[lb + eid];
                         if (ed.gu_code >= 1 && ed.gu_code <= 8) out_c[ed.gu_code] += tiles;
                         if (ed.dn_code >= 1 && ed.dn_code <= 8) out_c[9 + ed.dn_code] += tiles;
                     }
+                    return tot_tiles;
                 };
 
                 // If host-side staging slots overflowed (impossible with 64 slots unless huge slabs), serialize safely on st.
                 const bool use_tc_lists = tc_code_lists && I.moe.tc && N >= I.moe.tc_min_n && tc_codes_ok(*m_, I.moe);
+                const bool want_cnt = use_tc_lists || rdna2_pf;
                 if (cold_cpu_cnt > 0) {
                     for (int eid = 0; eid < c.n_exp; ++eid) I.h_cpu_slabs[lb + eid].body = m_->rdna23_host_slabs[lb + eid];
                     cudaMemcpyAsync(I.h_cpu_xr, I.xr, static_cast<size_t>(N) * D * sizeof(float), cudaMemcpyDeviceToHost, s2);
@@ -845,8 +854,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 
                 if (vram_hits > 0) {
                     int pass0_cnt[18];
-                    if (use_tc_lists) fill_cnt(m_->rdna23_vram_slabs.data() + lb, pass0_cnt);
-                    moe_routed(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, m_->d_vram_slab_ptrs, rdna2_pf, use_tc_lists, true, use_tc_lists ? pass0_cnt : nullptr);
+                    const int pass0_active = want_cnt ? fill_cnt(m_->rdna23_vram_slabs.data() + lb, pass0_cnt) : -1;
+                    moe_routed(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, m_->d_vram_slab_ptrs, rdna2_pf, use_tc_lists, true,
+                               use_tc_lists ? pass0_cnt : nullptr, pass0_active);
                 }
 
                 for (size_t ci = 0; ci < chunks.size(); ++ci) {
@@ -854,7 +864,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     const uint8_t** h_tab = I.h_stage_slab_ptrs + static_cast<size_t>(ch.slot) * c.n_exp;
                     std::memset(h_tab, 0, static_cast<size_t>(c.n_exp) * sizeof(const uint8_t*));
                     for (size_t k = 0; k < ch.exps.size(); ++k) h_tab[ch.exps[k]] = I.d_pf_stage + ch.offs[k];
-                    if (use_tc_lists) fill_cnt(h_tab, ch.h_cnt);
+                    if (want_cnt) ch.active_tiles = fill_cnt(h_tab, ch.h_cnt);
 
                     const cudaStream_t dma_s = (ci == 0 && two && chunks.size() <= static_cast<size_t>(I.h_stage_slots)) ? s2 : st;
                     for (size_t k = 0; k < ch.exps.size(); ++k) {
@@ -868,7 +878,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         cudaEventRecord(I.ev_rdna_h2d, dma_s);
                         cudaStreamWaitEvent(st, I.ev_rdna_h2d, 0);
                     }
-                    moe_routed(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, I.d_stage_slab_ptrs, rdna2_pf, use_tc_lists, true, use_tc_lists ? ch.h_cnt : nullptr);
+                    moe_routed(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, I.d_stage_slab_ptrs, rdna2_pf, use_tc_lists, true,
+                               use_tc_lists ? ch.h_cnt : nullptr, ch.active_tiles);
                 }
 
                 if (cold_cpu_cnt > 0) {

@@ -539,7 +539,8 @@ __global__ void __launch_bounds__(256) k_route_rdna23(const int* __restrict__ id
         exp_cnt[tid] = my_cnt;
     }
 
-    const int my_tiles = my_cnt ? (my_cnt + tn - 1) / tn : 0;
+    const bool slab_ok = !slab_ptrs || (tid < E && slab_ptrs[layer_base + tid] != nullptr);
+    const int my_tiles = (my_cnt > 0 && slab_ok) ? (my_cnt + tn - 1) / tn : 0;
     int tot_tiles = 0;
     const int my_toff = scan256_excl(my_tiles, wsum, tot_tiles);
     if (tid == 0) ntiles[0] = tot_tiles;
@@ -1318,25 +1319,29 @@ void grouped_free(GroupWork& w) {
     w = GroupWork{};
 }
 
-void rdna2_grouped_route(GroupWork& w, const int* idx, int P, cudaStream_t s) {
+void rdna2_grouped_route(GroupWork& w, const int* idx, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, cudaStream_t s) {
     w.use_code_lists = false;
     if (w.n_exp <= 256) {
-        k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, nullptr, 0, nullptr, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, nullptr, nullptr, 0, nullptr, 32);
+        k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, nullptr, nullptr, 0, nullptr, 32);
     } else {
         k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, 32);
     }
 }
 
 void rdna2_grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu,
-                      cudaStream_t s) {
-    const int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+                      cudaStream_t s, int host_ntiles) {
+    if (host_ntiles == 0) return;
+    int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+    if (host_ntiles > 0 && w.n_exp <= 256) max_tiles = std::min(max_tiles, host_ntiles);
     const dim3 grid((2 * I + 15) / 16, max_tiles);
     k_grouped_rdna2_t32<false><<<grid, 256, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev());
 }
 
 void rdna2_grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye,
-                      cudaStream_t s) {
-    const int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+                      cudaStream_t s, int host_ntiles) {
+    if (host_ntiles == 0) return;
+    int max_tiles = std::min(w.max_tiles, P / 32 + w.n_exp + 1);
+    if (host_ntiles > 0 && w.n_exp <= 256) max_tiles = std::min(max_tiles, host_ntiles);
     const dim3 grid((D + 15) / 16, max_tiles);
     k_grouped_rdna2_t32<true><<<grid, 256, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev());
 }
