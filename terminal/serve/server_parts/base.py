@@ -200,10 +200,15 @@ def focused_recovery_prompt(tok, ids, generated):
     head = ids[:ids.index(end[0])]
     if not tok.decode(head).startswith("<|im_start|>system\n"):
         return None
-    old, new = tok.encode(HIGH_EFFORT, parse_special=False), tok.encode(LOW_EFFORT, parse_special=False)
-    for i in range(len(head) - len(old) + 1):
-        if head[i:i + len(old)] == old:
-            return ids[:i] + new + ids[i + len(old):] + list(generated)
+    # the full xhigh sentence (the upstream template) or - for the compatibility template that writes only the
+    # short "Reasoning effort is set to xhigh." header - that header alone: either way the first system
+    # message's xhigh sentence is swapped for the low-effort one
+    swaps = ((HIGH_EFFORT, LOW_EFFORT), ("Reasoning effort is set to xhigh.", LOW_EFFORT))
+    for old_text, new_text in swaps:
+        old, new = tok.encode(old_text, parse_special=False), tok.encode(new_text, parse_special=False)
+        for i in range(len(head) - len(old) + 1):
+            if head[i:i + len(old)] == old:
+                return ids[:i] + new + ids[i + len(old):] + list(generated)
     return None
 
 
