@@ -1,15 +1,9 @@
 import { validMcpName, MCP_NAME_HELP } from './mcp-names.mjs';
-import { SPEED_SWITCH_TABLE, DRAFTING_FAMILIES as GENERATED_DRAFTING_FAMILIES, DFLASH2_MODEL_PATTERN } from './policy-generated.mjs';
+import { SPEED_SWITCH_TABLE, DRAFTING_FAMILIES as GENERATED_DRAFTING_FAMILIES, DFLASH2_MODEL_PATTERN, DFLASH2_NAMED_FAMILIES, DFLASH2_NAMED_PATTERN } from './policy-generated.mjs';
 /** Editable native keys. Unknown config keys and program paths stay intact. */
-/** Syntax only, shared with file validation. native-serving-policy decides each adapter's allowed formats. */
-export const NATIVE_CACHE_TYPES=['f32','f16','bf16','q8_0','q4_0','turbo2','turbo3','turbo4','turbo5','turbo6'];
-export const NATIVE_SPIN8_MODES=['off','codec_only','vector','spinor_plus','spinor_minus','consensus'];
 /* The Drafting hint, word for word, with the size of the drafter this model would really fetch (the tuned one is 0.34 GB, 0.52 on an Arc card; the stock one 1.2). */
 export function draftingHint(gb=1.2){const size=Number.isFinite(Number(gb))&&Number(gb)>0?Number(gb):1.2;return `Which drafter guesses words ahead to make answers faster, one at a time. Auto (recommended) is DFlash2 for Qwen3.8-Flash-Next where the engine has it, the MTP otherwise; on two or more identical graphics cards that the all-cards split engine takes, it is that engine with the MTP draft layer. DFlash2 downloads a ${size} GB drafter once, the MTP its draft layer once. With Auto, several requests at once use the MTP. If you choose DFlash2 yourself, it runs with the number of requests you set. If DFlash2 cannot run, the MTP is used alone and Details says why. Off turns the drafter off.`;}
 export const NATIVE_FIELDS=[
- {id:'output_language',label:'Output language',group:'Responses',type:'enum',choices:['ja','model-default'],hint:'Dense native only. Japanese instructions and finite orthography suppression apply to visible reasoning and answers; literal names and quotations remain available. This does not guarantee language quality.'},
- {id:'dense_kv',label:'Dense native KV',group:'GPU & memory',type:'enum',choices:['auto','f16','k8v4','spin8_k8v4','f16_turbo2','f16_turbo3','f16_turbo4'],hint:'Auto selects F16, Turbo4 or Spin8 within the requested context. Effective storage is reported by the running engine.'},
- {id:'refusal_direction_removal',label:'Refusal-direction removal',group:'Responses',type:'boolean',hint:'Experimental, off by default. Removes the bundled refusal direction from the original Qwen3.8-Flash-Next residual stream at layers 4–44. Changes responses; neither behaviour nor speed is guaranteed. Reload to apply. Model weights are unchanged.'},
  {id:'reasoning_budget_tokens',label:'Thinking token budget',group:'Responses',type:'number',min:0,max:1048576,hint:'Leave blank for the model default.'},
  {id:'fit_max_tokens',label:'Fit output to remaining context',group:'Responses',type:'boolean',hint:'Shortens the requested output cap when the prompt leaves less room.'},
  {id:'anthropic_thinking',label:'Anthropic thinking',group:'Responses',type:'enum',choices:['model','on_request'],hint:'Follow the model default or think only when requested.'},
@@ -17,16 +11,15 @@ export const NATIVE_FIELDS=[
  {id:'aliases',label:'API model aliases',group:'Serving',type:'array',hint:'Comma-separated names clients may use for this model.'},
  {id:'idle_unload_s',label:'Unload after idle seconds',group:'Serving',type:'number',min:0,max:86400,hint:'Zero keeps the model loaded.'},
  {id:'lazy_load',label:'Load on first request',group:'Serving',type:'boolean'},
- {id:'mtp',notForModel:'deepseek',label:'Draft layer (MTP)',group:'Serving',type:'boolean',hint:'The draft layer guesses several words ahead, which makes answers faster, and costs about 1 GB of graphics memory and some RAM. Turn it off if the model stops while it starts, or the card is small: the expert cache gets that memory back and answers are slower. Default is on.'},
- {id:'drafting',notForModel:'deepseek',label:'Drafting',group:'Serving',type:'enum',choices:['auto','mtp','dflash2','dfly2','dspark','off'],hint:draftingHint(1.2)},
- {id:'batchMtp',notForModel:'deepseek',label:'MTP per request',group:'Serving',type:'boolean',hint:'Each concurrent request uses the draft layer. Left alone, Strata turns it on for one graphics card with 24 GB or more and several requests at once, and off otherwise; choose on or off here to decide yourself.'},
- {id:'ds_experts',label:'Speed (DeepSeek)',group:'Serving',type:'enum',choices:['5','6'],forModel:'deepseek',hint:'Faster uses 5 of 6 experts per word: a small quality change, usually not noticeable. Full quality uses all 6. Left alone, the engine picks Faster on a PC whose graphics cards total 16 GB or less.'},
- {id:'inkling_loop_guard',label:'Thinking-loop entropy guard',group:'Serving',type:'enum',choices:['off','auto','elt','strict'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (byte-identical)',auto:'Auto (balanced)',elt:'ELT (Δ²H curvature)',strict:'Strict (fast early exit)'},hint:'Opt-in Looped-Transformer entropy divergence guard (STRATA_INK_LOOP_GUARD). Zero prefill overhead (~1.3 µs/tok decode); normal tokens stay untouched (0.0 KL).'},
- {id:'inkling_output_ortho',label:'Output projective orthogonalization',group:'Serving',type:'enum',choices:['off','mean','prev','loop'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (default)',mean:'Mean (<v′, 1> = 0, 0 KL)',prev:'Prev (<v′, vₜ₋₁> = 0)',loop:'Loop (<v′, u_ema> = 0)'},hint:'Opt-in projective-geometry zero-inner-product projection (STRATA_INK_OUTPUT_ORTHO). Mean preserves softmax identically; prev/loop break collinear repetition attractors.'},
- {id:'qwen38_loop_passes',label:'Looped Qwen3.8-Flash-Next passes',group:'Serving',type:'enum',choices:['off','2','3','4','6','8'],defaultLabel:'Off (default)',choiceLabels:{off:'Off (stock 48L)',2:'2 passes (64L · recommended)',3:'3 passes (80L)',4:'4 passes (96L)',6:'6 passes (128L)',8:'8 passes (160L)'},hint:'Opt-in recurrent core adapter (alesha-pro/Looped-Qwen3.8-Flash-Next, --loop-adapter --loop-passes). Download the 268 MB adapter below before enabling.'},
- {id:'qwen38_loop_cuda_profile',label:'Looped CUDA kernel schedule',group:'Serving',type:'enum',choices:['rh_evolved','baseline'],defaultLabel:'RH-ShinkaEvolve (recommended)',choiceLabels:{rh_evolved:'RH-ShinkaEvolve (float4 + smem + tiled)',baseline:'Baseline (scalar reference)'},hint:'CUDA kernel schedule (STRATA_LOOP_CUDA_CFG) optimized with RH-conditional SakanaAI ShinkaEvolve search. Both modes are FP32 parity verified.'},
+ {id:'mtp',label:'Draft layer (MTP)',group:'Serving',type:'boolean',hint:'The draft layer guesses several words ahead, which makes answers faster, and costs about 1 GB of graphics memory and some RAM. Turn it off if the model stops while it starts, or the card is small: the expert cache gets that memory back and answers are slower. Default is on.'},
  {id:'ling_mtp',label:'Draft layer (MTP)',group:'Serving',type:'enum',choices:['auto','on','off'],hint:'Auto: the engine loads the MTP draft layer only where it speeds answers up on this card (it measures the link when it starts). On forces it, Off never loads it. The file is 1 GB.'},
+ {id:'effort',label:'Effort by default',group:'Responses',type:'enum',choices:['off','low','high','xhigh'],hint:'How hard Qwen4-35B-A3B thinks when a request says nothing (the Reasoning menu of a chat does). Off answers straight away; Low, High and X-High think first, longer each step: slower, better on hard questions.'},
+ {id:'q4_mtp',label:'Draft layer (MTP)',group:'Serving',type:'enum',choices:['auto','on','off'],hint:'Auto turns the draft layer on for graphics cards of 6 GB or more. On forces it, Off never loads it. The file is 0.4 GB.'},
+ {id:'q4_loop',label:'Loop (2 steps)',group:'Serving',type:'enum',choices:['off','on'],hint:'Loop (2 steps): thinks each word twice. Slower (about 40% fewer words per second while writing, prompt reading about half as fast), a little closer to the original model. Off by default. Needs a 147 MB file that the Download step fetches when Loop is on. It has no effect while Effort is Off.'},
+ {id:'ling_skip',label:'Expert skip',group:'Serving',type:'enum',choices:['off','medium','custom'],hint:'Faster answers with a small cost in accuracy. Off (the default) gives the exact answers. Medium lets the engine skip the experts that matter least for each word it writes: about 1 word in 60 differs. Applies the next time the model loads.'},
  {id:'thinking',label:'Thinking by default',group:'Responses',type:'enum',choices:['off','on'],hint:'Ling-3.2-Air thinks only when a request asks for it (the Thinking menu of a chat does). On makes every request that says nothing think first: slower, better on hard questions.'},
+ {id:'drafting',label:'Drafting',group:'Serving',type:'enum',choices:['auto','mtp','dflash2','off'],hint:draftingHint(1.2)},
+ {id:'batchMtp',label:'MTP per request',group:'Serving',type:'boolean',hint:'Each concurrent request uses the draft layer. Left alone, Strata turns it on for one graphics card with 24 GB or more and several requests at once, and off otherwise; choose on or off here to decide yourself.'},
  {id:'parallel',label:'Concurrent requests',group:'Serving',type:'number',min:1,max:8,hint:'More slots need more memory and can slow each response.'},
  {id:'engine_silence_s',label:'Engine stall timeout (seconds)',group:'Recovery',type:'number',min:10,max:3600},
  {id:'api_monitor',label:'Keep API request metadata',group:'Recovery',type:'boolean'},
@@ -34,22 +27,16 @@ export const NATIVE_FIELDS=[
  {id:'gpu_order',label:'GPU order',group:'GPU & memory',type:'enum',choices:['auto','as_given']},
  {id:'split_skip_if_fits',label:'Use one GPU when the model fits',group:'GPU & memory',type:'boolean'},
  {id:'vram_elastic',label:'Elastic GPU expert cache',group:'GPU & memory',type:'boolean'},
- {id:'q36_memory',label:'Q36 expert working storage',group:'GPU & memory',type:'enum',choices:['legacy','bounded-experts-v1'],defaultLabel:'Legacy (default)',choiceLabels:{legacy:'Legacy','bounded-experts-v1':'Bounded experts (experimental)'},hint:'Default is legacy. Bounded experts is an experimental opt-in, not yet qualified. Only modes verified for this binary are offered. Requires mapped-pack and positive explicit expert slots in JSON arguments. Bounds expert working storage only, not total process memory; it does not guarantee the model fits.'},
  {id:'vram_reserve_mib',label:'GPU memory for other apps (MiB)',group:'GPU & memory',type:'number',min:0,max:131072,hint:'Applied as --vram-reserve-mib when loading.'},
  {id:'prompt_cache_spread',label:'Spread prompt cache checkpoints',group:'GPU & memory',type:'boolean',hint:'Keeps conversation cache checkpoints spaced back through the chat instead of only the latest turns. Uses the same RAM and speeds up agent compaction on hybrid models. Default is on in the desktop app.'},
- {id:'cache_type_k',label:'KV cache K format',group:'GPU & memory',type:'enum',choices:NATIVE_CACHE_TYPES,hint:'Leave Default to use the model KV format, or pick a native K cache quantization (--cache-type-k).'},
- {id:'cache_type_v',label:'KV cache V format',group:'GPU & memory',type:'enum',choices:NATIVE_CACHE_TYPES,hint:'Leave Default to use the model KV format, or pick a native V cache quantization (--cache-type-v).'},
- {id:'spin8_mode',label:'Spin(8) KV rotation mode',group:'GPU & memory',type:'enum',choices:NATIVE_SPIN8_MODES,hint:'Optional native Spin(8) KV cache transform (--spin8-mode).'},
- {id:'spin8_native_config',label:'Spin(8) capsule JSON path',group:'GPU & memory',type:'string',hint:'Optional verified Spin(8) native capsule JSON path (--spin8-native-config). Requires Spin(8) capsule SHA-256.'},
- {id:'spin8_native_sha256',label:'Spin(8) capsule SHA-256',group:'GPU & memory',type:'string',hint:'Expected 64-character lowercase SHA-256 digest of the Spin(8) capsule JSON (--spin8-native-sha256).'},
  {id:'vision_tokens',label:'Maximum image tokens',group:'Image reading',type:'number',min:1,max:16384},
  {id:'vision_min_tokens',label:'Minimum image tokens',group:'Image reading',type:'number',min:0,max:16384},
  {id:'mcp_timeout_s',label:'Tool timeout (seconds)',group:'Tools',type:'number',min:1,max:3600},
  {id:'mcp_max_rounds',label:'Maximum tool rounds',group:'Tools',type:'number',min:1,max:100},
  {id:'mcp_max_result_chars',label:'Maximum tool result characters',group:'Tools',type:'number',min:100,max:1000000},
 ];
-/** Engine environment names the app shows and edits: STRATA_* and the DeepSeek engine's DS4_*. Any other name in a model's file is kept untouched and not shown. */
-export const ENV_FLAG=/^(?:STRATA|DS4)_[A-Z0-9_]+$/;
+/** Engine environment names the app shows and edits: STRATA_*. Any other name in a model's file is kept untouched and not shown. */
+export const ENV_FLAG=/^STRATA_[A-Z0-9_]+$/;
 /**
  * The speed features of 0.2.7 that have a switch in Expert settings. A switch has a default ('on' or 'off'); outside it, it writes exactly the
  * environment entries `env` into the model's settings file ("env"); back in its default it removes them, so a default launch carries none of them.
@@ -59,11 +46,11 @@ export const ENV_FLAG=/^(?:STRATA|DS4)_[A-Z0-9_]+$/;
  * same for the Terminal (tests/terminal/test_speed_switches.py compares the two).
  */
 /* The table (ids, words, defaults, environment entries) is generated from strata_control/speed_switches.py into policy-generated.mjs; this file only adds the group the screen lists them under and the rules for where a switch applies (below), which tests/speed-switches.test.mjs and tests/terminal/test_speed_switches.py run against the same cases. */
-export const SPEED_SWITCHES=SPEED_SWITCH_TABLE.map(s=>({id:s.id,label:s.label,group:s.group??'Speed',hint:s.hint,default:s.default,env:s.env,...(s.legacy?{legacy:s.legacy}:{}),...(s.words?{words:s.words}:{})}));
+export const SPEED_SWITCHES=SPEED_SWITCH_TABLE.map(s=>({id:s.id,label:s.label,group:s.group??'Speed',hint:s.hint,default:s.default,env:s.env,...(s.legacy?{legacy:s.legacy}:{}),...(s.words?{words:s.words}:{}),...(s.choices?{choices:s.choices,choiceNote:s.choiceNote}:{})}));
 const GFX12=/^gfx120[01]$/i, RADEON_9000=/\b(?:RX\s*9\d{3}|AI\s*PRO\s*R97\d{2}|R97\d{2})\b/i;
 /**
  * Which switches make sense for this model on this PC: only those are shown. `backend` is the engine's (cuda, hip, sycl, metal, cpu). `arch` is the "arch"
- * of the model's run config: setup writes it only for the families with an engine path of their own (Qwen3.6-35B-A3B "qwen35moe", DeepSeek "deepseek41");
+ * of the model's run config: setup writes it only for the families with an engine path of their own (Qwen3.6-35B-A3B "qwen35moe");
  * the Qwen3.8-Flash-Next files (the original, Swift, Coder, Unsloth, Gyro, NVFP4) have none. KVA was measured on the Flash-Next shape (48 layers, 512
  * experts) and the engine declines it on any other, so "Faster long prompts" is shown for a model without an "arch" only.
  */
@@ -74,14 +61,15 @@ const smallNvidia=gpus=>(gpus??[]).some(g=>{
  if(vendor!=='nvidia'&&!(vendor===''&&/nvidia|geforce|\brtx\b|\bgtx\b|quadro|tesla/i.test(String(g.name??''))))return false;
  return g.vram_gb>0&&g.vram_gb<=13;
 });
+/** A Radeon RX 9000 / AI PRO R9700 (gfx1200 / gfx1201, or the name where the arch is not known). */
+const radeon9000=gpus=>(gpus??[]).some(g=>(!g.vendor||g.vendor==='amd')&&(GFX12.test(String(g.arch??''))||(!g.arch&&RADEON_9000.test(String(g.name??'')))));
 export function speedSwitchApplies(id,{deepseek=false,backend=null,gpus=[],arch=null,vision=false}={}){
- if(id==='deepseek_speedups')return !!deepseek;
- if(deepseek)return false;                                              // the Qwen engine's switches
- if(arch==='hy4flash'||arch==='hy4-flash'||arch==='inkling2_loop'||arch==='ling32')return false;
- if(id==='picture_reader')return !!vision;                              // a Qwen model that reads pictures (its run config has a "vision" section)
+ if(deepseek)return false;                                              // a DeepSeek settings file (no longer run): no switch
+ if(arch==='hy4flash'||arch==='hy4-flash'||arch==='inkling2_loop'||arch==='ling32'||arch==='qwen4exp_q4_lite')return false;            // Hy4-Flash & Inkling-2-Mini read none of these Qwen environment switches
  if(id==='faster_long_prompts')return !arch&&(backend==='cuda'||backend==='hip');
  if(id==='faster_12gb_nvidia')return !arch&&backend==='cuda'&&smallNvidia(gpus);   // the engine's routing needs the Flash-Next shape (512 experts, top-10) and a CUDA build
- if(id==='faster_radeon_9000')return backend==='hip'&&(gpus??[]).some(g=>(!g.vendor||g.vendor==='amd')&&(GFX12.test(String(g.arch??''))||(!g.arch&&RADEON_9000.test(String(g.name??'')))));
+ if(id==='route_tail_skip')return backend==='cuda'||(backend==='hip'&&radeon9000(gpus));   // the engine reads STRATA_ROUTE_TAIL_SKIP on CUDA and gfx1200/gfx1201 only
+ if(id==='faster_radeon_9000')return backend==='hip'&&radeon9000(gpus);
  return false;
 }
 /** The switch is outside its default when every entry it writes is in the environment with its value; anything less or other (a hand-edited file, STRATA_KVA=0) is the default state and is left alone. */
@@ -96,15 +84,18 @@ export function setSpeedSwitch(env,id,on){
 /** What the settings answer carries: each switch that applies, with its words, its default, the entries it writes outside the default, and whether the feature is on. */
 export function speedSwitchRows(env,context){return SPEED_SWITCHES.filter(s=>speedSwitchApplies(s.id,context)).map(s=>({...s,on:speedSwitchIsOn(env,s.id)}));}
 /** Settings the app itself applies when it starts a model (they are not read from the engine's source, so the engine's text never says it supports them). */
-export const APP_OWNED_FIELDS=['mtp','batchMtp','drafting','ds_experts','q36_memory','refusal_direction_removal','inkling_loop_guard','inkling_output_ortho','qwen38_loop_passes','qwen38_loop_cuda_profile'];
+export const APP_OWNED_FIELDS=['mtp','batchMtp','drafting','ling_mtp','ling_skip','q4_mtp','q4_loop'];
 /** The families that have a Drafting choice and the model names the DFlash2 drafter was made for (strata_control/drafting.py SUPPORTED_FAMILIES, _SUPPORTED_NAME): Qwen3.8-Flash-Next, Gyro and Unsloth's quantizations of the same weights; not Swift, Coder or NVFP4. */
 export const DRAFTING_FAMILIES=GENERATED_DRAFTING_FAMILIES;
 const DFLASH2_MODEL=new RegExp(DFLASH2_MODEL_PATTERN,'i');
+const DFLASH2_NAMED=new RegExp(DFLASH2_NAMED_PATTERN,'i');
 /** The drafter a choice means (one per run; strata_control/drafting.py choice_of): Auto is DFlash2 where the engine has it (`served`, Control's word) and the model is one it was made for, else the MTP; off and mtp are what they say. `model` is a run config's model name or a family. */
 /** `split` (Control's plan: the all-cards split engine will take this start) makes Auto the MTP, the draft layer that engine runs; a DFlash2 the person chose by name stays. */
 export function resolveDrafter(choice,model,served,split){
  const c=String(choice??'auto').toLowerCase();if(c==='off'||c==='mtp')return c;
- const name=String(model??'');if(!(served===true&&(DRAFTING_FAMILIES.includes(name.toLowerCase())||DFLASH2_MODEL.test(name))))return 'mtp';
+ const name=String(model??'');
+ const named=c==='dflash2'&&(DFLASH2_NAMED_FAMILIES.includes(name.toLowerCase())||DFLASH2_NAMED.test(name));   // #5240: the Coder runs DFlash2 when it is chosen by name; Auto stays the MTP there
+ if(!(served===true&&(DRAFTING_FAMILIES.includes(name.toLowerCase())||DFLASH2_MODEL.test(name)||named)))return 'mtp';
  return split===true&&c!=='dflash2'?'mtp':'dflash2';
 }
 /** The engine arguments without the draft layer: --mtp <folder or count>, --spec-min-p <p> (its confidence threshold) and --batch-mtp. --spec stays: prompt lookup still uses its windows. Same rule as strata_control/draft_layer.py. */
@@ -113,6 +104,7 @@ export function withoutDraftLayer(args){
  for(let i=0;i<list.length;i++){const a=list[i];if(a==='--batch-mtp')continue;if(a==='--mtp'||a==='--spec-min-p'){if(i+1<list.length&&!list[i+1].startsWith('--'))i++;continue;}out.push(a);}
  return out;
 }
+/** Add or remove --prompt-cache-spread in an engine args array without duplicating it (#6469). */
 export function withPromptCacheSpread(args){
  const list=(args??[]).map(String);
  return list.includes('--prompt-cache-spread')?list:[...list,'--prompt-cache-spread'];
@@ -133,15 +125,11 @@ export function validateNativeSettings(values){
   if(field.type==='number'&&(!Number.isFinite(value)||value<field.min||value>field.max||!Number.isInteger(value)))throw new Error(`${field.label}: choose a whole number from ${field.min} to ${field.max}.`);
   if(field.type==='boolean'&&typeof value!=='boolean')throw new Error(`${field.label}: choose on or off.`);
   if(field.type==='string'&&(typeof value!=='string'||value.length>256))throw new Error(`${field.label}: enter at most 256 characters.`);
-  if(field.type==='enum'&&!field.choices.includes(value))throw new Error(`${field.label}: choose a supported option.`);
+  if(field.type==='enum'&&!(key==='drafting'&&(value==='dfly2'||value==='dspark'))&&!field.choices.includes(value))throw new Error(`${field.label}: choose a supported option.`);
   if(field.type==='array'&&(!Array.isArray(value)||value.length>24||value.some(v=>typeof v!=='string'||!v.trim()||v.length>80)||new Set(value).size!==value.length))throw new Error('Choose distinct model aliases, up to 80 characters each.');
   if(key==='layer_split'&&value!=='auto'){const points=value.split(',').map(Number);if(!points.length||points.some((n,i)=>!Number.isInteger(n)||n<1||n>=48||(i>0&&n<=points[i-1])))throw new Error('Layer split points must increase from 1 to 47, for example 16,32.');}
-  if(key==='spin8_native_config'){if(!value.trim()||/[\x00-\x1f]/.test(value))throw new Error('Spin(8) capsule JSON path: enter a valid file path.');result[key]=value.trim();continue;}
-  if(key==='spin8_native_sha256'&&!/^[0-9a-f]{64}$/.test(value))throw new Error('Spin(8) capsule SHA-256: enter 64 lowercase hexadecimal characters.');
   result[key]=value;
  }
- if(Boolean(result.spin8_native_config)!==Boolean(result.spin8_native_sha256))throw new Error('Spin(8) capsule JSON path and SHA-256 must be provided together.');
- if(result.spin8_mode==='off'&&result.spin8_native_config)throw new Error('Spin(8) capsule JSON path cannot be used when Spin(8) mode is off.');
  return result;
 }
 const MASK='••••••••';

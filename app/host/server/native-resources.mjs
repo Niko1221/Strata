@@ -1,9 +1,8 @@
 import {USER_KEY,flagValue,setFlag,capture} from './native-user-args.mjs';
-import {isQwen36Config} from './q36-run-contract.mjs';
-import {isHy4} from './hy4.mjs';
-import {isInkling} from './inkling.mjs';
 import {parseEngineVersion} from './engine-version.mjs';
+import {isHy4} from './hy4.mjs';
 import {isLing32} from './ling32.mjs';
+import {isQwen4} from './qwen4.mjs';
 import {isNativeStrata} from './native-strata.mjs';
 
 /** The engine's own default reserve, and the one setup writes for pictures read on the GPU: neither is a choice of the person. */
@@ -67,22 +66,19 @@ const computeOnly=g=>g?.drives_display===false;
 /** Headroom is a worker/memory budget, not a hard utilisation throttle. */
 export function resourceSettings(config,hardware,profile,model={},values={}){
  if(!['work','performance'].includes(profile))throw new Error('Choose a resource preference.');
- /* Hy4 and Ling keep setup's arguments. Inkling applies its own compatible resource options below. */
- if(isNativeStrata(config)&&!isInkling(config))return {args:[...(config.args??[])],ui_resource_baseline:{}};
+ /* Hy4-Flash (strata-hy4), Inkling-2-Mini (strata-inkling), Ling-3.2-Air (strata-ling32) and Qwen4-35B-A3B (strata-q4-lite) take none of these Flash-Next options: their arguments stay as setup wrote them. */
+ if(isNativeStrata(config))return {args:[...(config.args??[])],ui_resource_baseline:{}};
  const args=[...(config.args??[])];
  const remove=flag=>{for(let at=args.indexOf(flag);at>=0;at=args.indexOf(flag))args.splice(at,2);};
- // strata-inkling has no --pool-workers; it uses --cpu-threads / its own pool.
- const noPoolWorkers=isInkling(config);
- if(noPoolWorkers)remove('--pool-workers');
  const value=flag=>{const at=args.indexOf(flag);return at>=0?Number(args[at+1])||0:0;};
  const first=reserveChoice(config,hardware,values).asked;
  const baseline=config.ui_resource_baseline??{workers:value('--pool-workers'),reserve:first!==null?0:Math.max(Number(config.vram_reserve_mib)||0,value('--vram-reserve-mib'))};
  const {asked,defaults}=reserveChoice(config,hardware,values,baseline.reserve);
- if(!noPoolWorkers&&profile==='performance'&&config.ui_resource_profile==='work'){
+ if(profile==='performance'&&config.ui_resource_profile==='work'){
   remove('--pool-workers');if(baseline.workers>0)args.push('--pool-workers',String(baseline.workers));
  }
  const cores=Number(hardware?.cpu?.cores)||0;
- if(!noPoolWorkers&&profile==='work'&&cores>1){
+ if(profile==='work'&&cores>1){
   const at=args.indexOf('--pool-workers'),previous=at>=0?Number(args[at+1]):0;
   /* 80% of the physical cores rounded UP, never more than the cores less the host thread (the engine's own count): floor(0.8 x 6) = 4 ran 8-10% slower than the engine's 5 on a 6-core Ryzen (notes-023-tune.md); 12 logical threads gave 9 in 0.2.1. */
   const workers=Math.max(1,Math.min(cores-1,Math.ceil(cores*.8)));remove('--pool-workers');
@@ -107,7 +103,7 @@ export function resourceSettings(config,hardware,profile,model={},values={}){
  // The person's own RAM choice wins: a RAM mode or --ram-keep-gib in their args, and STRATA_RAM_KEEP_GIB or STRATA_RESIDENT_HEADROOM_GIB of theirs in the env (the engine reads those first).
  const mineEnv=Boolean((env??config.env)?.STRATA_RAM_KEEP_GIB);
  const modes=['--resident-experts','--mmap-experts','--resident-budget-gib','--ram-keep-gib'];
- if(!noPoolWorkers&&profile==='work'&&ram>0&&arena>0&&!modes.some(f=>args.includes(f))){
+ if(profile==='work'&&ram>0&&arena>0&&!modes.some(f=>args.includes(f))){
   if(engineKnowsRamKeep(engineVersionOfExe(config?.exe)??model?.engineVersion)){
    if(!mineEnv){env={...(env??config.env??{}),STRATA_RAM_KEEP_GIB:String(ramKeepGib(ram))};ramKeep=true;}
   }else if(ram*.8<arena+10){
@@ -171,9 +167,7 @@ export const engineVersionOfExe=exe=>{const m=/engine[\\/](\d+(?:\.\d+)+)-/.exec
    failure as it was) or {config, words, detail}: the same run config with ONE safer memory setting, a sentence for the user and the
    technical line for Details. The caller tries once and never again, and does not save this config. */
 export function saferStart(config,hardware,model,failure){
- /* Qwen3.6 ignores --resident-budget-gib and --vram-reserve-mib. A second try that changes them, or that shortens context, would report a different run as a recovery of the same one. */
- if(isQwen36Config(config))return null;
- if(isHy4(config)||isLing32(config))return null;/* no Flash-Next memory flag to retry with: the engine's own message is the answer */
+ if(isHy4(config)||isLing32(config)||isQwen4(config))return null;/* no Flash-Next memory flag to retry with: the engine's own message is the answer */
  const text=String(failure??'');
  // The engine refused an oversized prompt chunk at the start (an APU whose pool the expert cache fills; the person or the environment named the chunk): the same chunk would fail again, and a memory setting is not the cause.
  if(/prompt chunk does not fit/i.test(text))return null;

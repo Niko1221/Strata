@@ -2,23 +2,22 @@
  * Response settings for agent turns.
  *
  * The chat's own path sends the Expert sampling (temperature, top-p, top-k, repeat penalty, seed) and the composer's thinking budget with
- * every request. The agent's requests are made by the Harness, which has no place for either, so they never reached the model. When a
- * person has changed one of them, the agent's model route goes through the small forwarding endpoint below (on this computer only), which
- * adds exactly the fields that differ from the defaults and passes everything else through untouched. With every setting at its default the
- * agent talks to the model directly, byte for byte as before.
+ * every request. The agent's requests are made by the Harness, which has no place for either, so they never reached the model. The agent's
+ * model route goes through the small forwarding endpoint below (on this computer only), which adds exactly the fields that differ from the
+ * defaults and passes everything else through untouched; with every setting at its default the request and the reply pass byte for byte.
+ * Since TOOLCALL-B (0.2.16) the route is forwarded always, not only while a setting differs: the endpoint also reads, without changing
+ * anything, whether the reply carries a tool call the server could not run (`strata_rejected_tool_calls`, `strata_unread_tool_markup`), so
+ * the agent bridge can tell the model and let it go on (tool-fix.mjs). `STRATA_AGENT_FORWARD=0` restores the older choice (agent-bridge.mjs).
  *
  * Only a local model, or an OpenAI-style server on this computer or this network, is shaped: a cloud service would reject fields it does not know.
  */
 
 import http from 'node:http';
 import https from 'node:https';
-import { Readable } from 'node:stream';
-import { pipeline } from 'node:stream/promises';
-import { inklingOsCompletion } from '../inkling-os.mjs';
-import { samplingForPolicy } from '../request-sampling.mjs';
 
 /** The thinking budgets the composer offers (0 = no limit is not a budget). */
 export const BUDGETS = Object.freeze([2048, 8192, 32768]);
+const NATIVE_AGENT_COMPLETION_FLOOR = 1024;
 /** The offered budget nearest to what a chat asks for (0 stays 0). */
 export function nearestBudget(value) {
   const n = Number(value);
@@ -35,20 +34,18 @@ const SAMPLING = Object.freeze({
   'sample.seed': ['seed', -1],
 });
 
-/** Numeric overrides and explicit vector ON/OFF; null preserves the unconfigured agent route. */
+/** The request fields for the Expert settings that are not at their default, or null when all are. */
 export function samplingFromExpert(expert) {
   const out = {};
   for (const [id, [field, recommended]] of Object.entries(SAMPLING)) {
     const v = expert?.[id];
     if (typeof v === 'number' && Number.isFinite(v) && v !== recommended) out[field] = v;
   }
-  if (typeof expert?.['sample.speedProjection'] === 'boolean') out.experimental_speed_projection = expert['sample.speedProjection'];
+  if (expert?.['sample.speedProjection'] === false) out.experimental_speed_projection = false;
   const cap = Number(expert?.['sample.maxTokens']);
   if (Number.isFinite(cap) && cap > 0) out.max_tokens = Math.floor(cap);
   return Object.keys(out).length ? out : null;
 }
-
-export const NATIVE_AGENT_COMPLETION_FLOOR = 1024;
 
 const HY4_EFFORT_CLAMP = Object.freeze({
   none: 'no_think', off: 'no_think', no_think: 'no_think', disabled: 'no_think',
@@ -164,7 +161,7 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   // The SDK can estimate a one-token completion even when the rendered prompt fits.
   // A native server can make the final decision with its own tokenizer. An explicit
   // small Expert output limit still wins. Titles and tool-free calls keep their cap.
-  if (nativeAgent && !isInkling && Array.isArray(out.tools) && out.tools.length
+  if (nativeAgent && Array.isArray(out.tools) && out.tools.length
       && !(sampling?.max_tokens > 0 && sampling.max_tokens < NATIVE_AGENT_COMPLETION_FLOOR)) {
     const field = out.max_completion_tokens > 0 ? 'max_completion_tokens' : 'max_tokens';
     if (Number.isSafeInteger(out[field]) && out[field] > 0) {
@@ -272,70 +269,34 @@ export class MarkerTap {
 }
 
 /**
- * The forwarding endpoint. `targetOf(key)` gives the real base address or the resident Inkling2 route, `samplingNow()` the Expert fields that
+ * The forwarding endpoint. `targetOf(key)` gives the real base address of a shaped route (or null), `samplingNow()` the Expert fields that
  * differ from the defaults right now. Called for `/api/internal/agent-llm/<key>/<path>`; this computer's own address only.
+ * `onMarker({key, at, users, declared, rejected, unread})` hears of a reply whose tool call could not run (the agent bridge turns it into a tool
+ * error for the model, TOOLCALL-B). The reply's bytes are passed on unchanged either way.
  */
-export function createLlmProxy({ targetOf, samplingNow, policyOf = () => null, applyChatDocuments = null, onMarker = null }) {
+export function createLlmProxy({ targetOf, samplingNow, onMarker = null }) {
   return function handle(req, res, key, rest) {
     const remote = req.socket?.remoteAddress ?? '';
     if (!/^(::1|127\.|::ffff:127\.)/.test(remote)) { res.writeHead(403, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'This endpoint is for the assistant on this computer only.' })); return; }
-    const route = targetOf(key);
-    const base = typeof route === 'string' ? route : route?.baseUrl;
+    const base = targetOf(key);
     if (!base) { res.writeHead(404, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: 'Unknown model route.' })); return; }
     const chunks = [];
     req.on('data', c => chunks.push(c));
     req.on('error', () => res.destroy());
-    req.on('end', async () => {
+    req.on('end', () => {
       let body = Buffer.concat(chunks);
       const sent = body;
       const budget = nearestBudget(req.headers['x-strata-budget']);
-      const sampling = samplingForPolicy(samplingNow(), policyOf(base));
+      const sampling = samplingNow();
       const nativeAgent = /^strata-local(?:-|~|$)/.test(key);
+      // Only the app's native routes advertise the completion floor. A user's compatible API keeps its own contract.
       if (req.method === 'POST' && /\/chat\/completions\/?$/.test(rest) && body.length && (budget || sampling || nativeAgent || /hy4-flash/i.test(body.toString('utf8', 0, Math.min(body.length, 512))))) {
-        try {
-          const parsed = JSON.parse(body.toString('utf8'));
-          if (nativeAgent && applyChatDocuments && Array.isArray(parsed?.messages)) {
-            parsed.messages = applyChatDocuments(base, parsed.messages, { agent: true });
-          }
-          body = Buffer.from(JSON.stringify(shapeBody(parsed, { sampling, budget, nativeAgent })));
-        } catch { /* not JSON: pass it on untouched */ }
+        try { body = Buffer.from(JSON.stringify(shapeBody(JSON.parse(body.toString('utf8')), { sampling, budget, nativeAgent }))); } catch { /* not JSON: pass it on untouched */ }
       }
       // The route's address is the model's own base (it ends in /v1): the assistant's /v1 is that same prefix.
       const target = new URL(base.replace(/\/+$/, '') + rest.replace(/^\/v1(?=\/|$|\?)/, ''));
       const headers = {};
       for (const [k, v] of Object.entries(req.headers)) if (!HOP.has(k) && !k.startsWith('x-strata-')) headers[k] = v;
-      if (route?.kind === 'inkling-os') {
-        const completion = req.method === 'POST' && /^(?:\/v1)?\/chat\/completions\/?$/.test(rest);
-        const list = req.method === 'GET' && /^(?:\/v1)?\/models\/?$/.test(rest);
-        if (!completion && !list) {
-          res.writeHead(404, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ error: 'Unsupported Inkling2 CUDA Engine path.' }));
-          return;
-        }
-        if (completion) {
-          const controller = new AbortController();
-          res.once('close', () => { if (!res.writableEnded) controller.abort(); });
-          try {
-            let payload;
-            try { payload = JSON.parse(body.toString('utf8')); } catch { /* rejected by inklingOsCompletion */ }
-            const reply = await inklingOsCompletion(base, payload, {
-              headers: { 'content-type': 'application/json', ...(headers.authorization ? { authorization: headers.authorization } : {}) },
-              signal: controller.signal,
-            });
-            res.writeHead(reply.status, { 'content-type': reply.headers.get('content-type') ?? 'application/json' });
-            if (reply.body) await pipeline(Readable.fromWeb(reply.body), res);
-            else res.end();
-          } catch {
-            if (res.destroyed) return;
-            if (res.headersSent) res.destroy();
-            else {
-              res.writeHead(502, { 'content-type': 'application/json' });
-              res.end(JSON.stringify({ error: 'Strata could not reach the resident Inkling2 CUDA Engine.' }));
-            }
-          }
-          return;
-        }
-      }
       headers['content-length'] = String(body.length);
       const lib = target.protocol === 'https:' ? https : http;
       const upstream = lib.request(target, { method: req.method, headers }, reply => {

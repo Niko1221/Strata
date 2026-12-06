@@ -11,7 +11,7 @@ export function NativeDeleteDialog({ id, onClose }: { id: string | null; onClose
     const native = useNative();
     const [pending, setPending] = useState(false), [error, setError] = useState('');
     const entry = native?.installed?.models.find(m => m.model === id);
-    const label = (() => { const sizes = nativeCatalogModels(native?.catalog?.families ?? [], native).flatMap(f => f.sizes); const v = sizes.find(s => s.id === id); return v ? `${catalogVersionLabel(v)} · ${v.model}` : entry?.model_name ?? id ?? ''; })();
+    const label = (() => { const sizes = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models).flatMap(f => f.sizes); const v = sizes.find(s => s.id === id); return v ? `${catalogVersionLabel(v)} · ${v.model}` : entry?.model_name ?? id ?? ''; })();
     const running = !!native?.instances.some(i => i.model === id);
     const busy = !!native?.jobs.some(j => j.state === 'running');
     const size = entry?.diskGb ?? 0, gb = entry?.removableGb ?? size;

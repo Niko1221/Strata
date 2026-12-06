@@ -15,29 +15,28 @@
  *   - it never holds a secret outside the environment of the agent process it starts.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { saveCheckpoint, workspaceState } from './update-checkpoint.mjs';
 import { join, resolve } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { createHash, randomUUID } from 'node:crypto';
+import { saveCheckpoint, workspaceState } from './update-checkpoint.mjs';
 import { GatewayClient } from './gateway-client.mjs';
-import { HARNESS_START_TIMEOUT_MS, HarnessProcess, resolveHarness, redact, stopStaleAgent } from './harness-runtime.mjs';
+import { HarnessProcess, resolveHarness, redact, stopStaleAgent } from './harness-runtime.mjs';
 import { StatusReporter } from './status.mjs';
 import { buildProfile, routeFor, MODE_PRESETS, modeOf, effortOf, localOutputBudget, compactionThreshold } from './profile.mjs';
 import { TurnProjector, parseArguments as parseArgs, baselineItems } from './events.mjs';
-import { ProgressGuard } from './progress-guard.mjs';
 import { ChildProjector } from './children.mjs';
 import { nearestBudget } from './llm-shape.mjs';
 import { DeliverableTracker, ActivityGroups, FolderClaims } from './deliverables.mjs';
 import { SkillsUsed, skillInfoFrom } from './skills-used.mjs';
-import { withGoalContext, withoutGoalContext, workflowSkillContext, withoutSkillContext } from './skill-context.mjs';
 import { turnEngineSpeed } from './engine-speed.mjs';
 import { engineKeepsTurnAlive } from './engine-progress.mjs';
 import { TurnGuard, GoalGuard, guardNote, GUARD_NOTES } from './turn-guard.mjs';
-import { cutNotice, cutNudge, hasCutFileWrite } from './reply-cut.mjs';
+import { ProgressGuard } from './progress-guard.mjs';
+import { requirementOf, StepEvidence } from './plan-brief.mjs';
+import { cutNotice, cutNudge } from './reply-cut.mjs';
 import { MarkerStore, MAX_TOOL_FIXES, FIXING_STATUS, correctionText, endNote } from './tool-fix.mjs';
 import { watchForWake } from './wake-watch.mjs';
-import { INKLING_COMPACT_PRESET, INKLING_COMPACT_WINDOW, inklingOsContext, readInklingOsResident } from '../inkling-os.mjs';
 
 /**
  * Which provider a turn talks to. A route the app can forward (a local model, or an OpenAI-style server on this computer or network) goes
@@ -50,12 +49,12 @@ export function agentProvider(route, { budget = 0, sampling = null, forwardAlway
 }
 
 /** How often one turn asks the agent to carry on after a reply the length limit cut (each time in smaller pieces). */
-export const MAX_CUT_RETRIES = 2;
+export const MAX_RECOVERY_PROMPTS = 2;
 /** Replies the agent started by itself (a background command finished) that ended while no page was attached, kept per chat until a page takes them (#6070 review). */
 export const WOKEN_KEPT = 8;
 import { buildAnswer, parseQuestions } from './user-questions.mjs';
 import { BASE_TOKENS, COUNT_ABOVE_CHARS, FIT_TEXT, countTokens, decideFit, fill, grouped } from './context-fit.mjs';
-import { PlanStore, planPrompt, parsePlan, parsePoints, stepObjective, stepLine, firstSentence, stepSummary, planAsPrompt, editedSteps, planView, researchPrompt, researchWritePrompt, researchEvidence, RESEARCH_NUDGE, parseSources } from './plan.mjs';
+import { PlanStore, planPrompt, parsePlan, parsePoints, stepObjective, stepLine, firstSentence, stepSummary, planAsPrompt, editedSteps, planView, researchPrompt, researchWritePrompt, RESEARCH_NUDGE, parseSources } from './plan.mjs';
 
 /**
  * A failure the person can read. `message` is a plain sentence with the next step; `details` keeps the technical
@@ -137,29 +136,16 @@ function beforeAbort(work, signal) {
   return new Promise((resolve, reject) => {
     const abort = () => reject(signal.reason);
     signal.addEventListener('abort', abort, { once: true });
-    Promise.resolve().then(() => { signal.throwIfAborted(); return work(); }).then(resolve, reject)
-      .finally(() => signal.removeEventListener('abort', abort));
+    Promise.resolve().then(() => {
+      signal.throwIfAborted();
+      return work();
+    }).then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
   });
 }
 /** The app's own host folder: never a place an answer's files can be (this file lives in <host>/server/agent). */
 const HOST_DIR = fileURLToPath(new URL('../..', import.meta.url));
 
 const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
-
-/** An explicit local-only allowance; absent configuration retains the existing local watchdog. */
-export function localSilenceLimit(value, fallback) {
-  if (value == null || value === '') return fallback;
-  if (!/^\d+$/.test(String(value))) throw new Error('STRATA_LOCAL_STALL_MS must be a positive integer in milliseconds (at most 86400000).');
-  const limit = Number(value);
-  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 86_400_000) throw new Error('STRATA_LOCAL_STALL_MS must be a positive integer in milliseconds (at most 86400000).');
-  return limit;
-}
-
-/** A local model can spend several minutes reading a prompt before its first reply. Keep a finite silence guard. */
-export function turnStallLimit({ local, inklingOs, toolRunning, stallMs, localStallMs, stallToolMs }) {
-  if (toolRunning) return stallToolMs;
-  return local || inklingOs ? localStallMs : stallMs;
-}
 
 /**
  * @param {object} options
@@ -172,14 +158,14 @@ export function turnStallLimit({ local, inklingOs, toolRunning, stallMs, localSt
  * @param {string} [options.nodePath]                   the Node runtime that runs the Harness
  * @param {(line:string)=>void} [options.log]
  */
-export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, selectSkillsForTurn = () => [], onTurnBegin = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, localStallMs = 30 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = HARNESS_START_TIMEOUT_MS, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
-  localStallMs = localSilenceLimit(env.STRATA_LOCAL_STALL_MS, localStallMs);
+export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = null, gate = true, localInstances, connections, tools = () => undefined, defaultLocalId = () => null, skillsDir = () => null, onGoal = () => {}, onPlan = () => {}, onQueue = () => {}, onWake = () => {}, proxyBase = null, searchMock = null, visualBrowser = null, cognitiveMemory = null, expertSampling = () => null, engineProgress = () => null, engineGraceMs = 2 * 60 * 60_000, helperLimitMs = () => 0, contextOptimizer = () => null, stallMs = 4 * 60_000, stallToolMs = 20 * 60_000, env = process.env, nodePath = process.execPath, log = () => {}, liveMs = 90_000, idleMs = undefined, startRuntimeImpl = null, startTimeoutMs = 120_000, sessionReadyMs = 60_000, sessionRetryMs = 1_500, restartWaitMs = 120_000, controlRpcMs = 15_000, helperStopMs = 10_000 }) {
   const boundedRpc = (runtime, method, args, signal = null) => {
     const deadline = AbortSignal.timeout(controlRpcMs);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
     return beforeAbort(() => runtime.gw.rpc(method, args, { signal: bounded }), bounded);
   };
   const root = join(dataDir, 'agent');
+  const home = join(root, 'home');
   const checkpointDir = join(root, 'update-checkpoints', randomUUID());
   const pauseMarker = join(checkpointDir, 'paused');
   let updatePaused = false;
@@ -187,7 +173,6 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   function allowWork() {
     if (updatePaused) throw new AgentUnavailable('Agent work is paused for a Strata update. If no update is running, choose Resume agents in the chat toolbar, or restart Strata.', 'update-paused');
   }
-  const home = join(root, 'home');
   const sessionsFile = join(root, 'sessions.json');
   mkdirSync(root, { recursive: true });
   /** Which chat's file tools wrote which file, for chats that share a folder (#5008). */
@@ -205,7 +190,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     return { forbid, exclude };
   }
 
-  /** chatId -> { sessionId, cwd, createdAt, agentPreset? } */
+  /** chatId -> { sessionId, cwd, createdAt } */
   let sessionMap = {};
   if (existsSync(sessionsFile)) {
     try { sessionMap = JSON.parse(readFileSync(sessionsFile, 'utf8')) ?? {}; } catch { sessionMap = {}; }
@@ -221,11 +206,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   let generation = 0;
   let lastError = null;
   let starting = null;
-  let pendingRuntime = null;
-  let closed = false;
   const chats = new Map();         // chatId -> { turn, route, routeGeneration }
-  const sideParents = [];         // dedicated reusable parents; never main-chat sessions
-  const sideRuns = new Set();
   const plans = new PlanStore(join(root, 'plans.json'));
   /** chatId -> messages the person typed while a goal ran: [{ id, text, at, deliverAt }]; delivered between steps or when the goal ends */
   const queues = new Map();
@@ -266,12 +247,20 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   const hasActiveIdleHelpers = () => [...chats.values()].some(c => c.idleHelpers && [...c.idleHelpers.values()].some(h => !h.done));
 
   const chat = id => { let c = chats.get(id); if (!c) { c = { id, turn: null, route: null, routeGeneration: -1 }; chats.set(id, c); } return c; };
+  // A cancel with no confirmation may leave work running on the old session.
+  // Keep its durable history and seed the next request from the visible chat.
+  function retireSession(c, sessionId) {
+    if (sessionMap[c.id]?.sessionId !== sessionId) return;
+    delete sessionMap[c.id];
+    c.route = null;
+    try { persist(); } catch (e) { log(`agent · could not save the retired session mapping: ${e.message}`); }
+  }
   const interruptChild = (runtime, parentSessionId, childSessionId) =>
     boundedRpc(runtime, 'subagents/interruptByParent', { childSessionId, parentSessionId, mode: 'continuable' });
-  const activeTurns = () => [...chats.values()].filter(c => c.turn).length + sideRuns.size;
-  // A restart of the Harness waits for every chat that works on the running one: a turn, a background side run, and also a chat that already holds the running Harness
+  const activeTurns = () => [...chats.values()].filter(c => c.turn).length;
+  // A restart of the Harness waits for every chat that works on the running one: a turn, and also a chat that already holds the running Harness
   // (c.holding: from the moment ensureRuntime handed it over until the chat's turn exists) but is not a turn yet, which a restart would close under it.
-  const busyChats = () => Math.max(activeTurns(), [...chats.values()].filter(c => c.turn || c.holding).length);
+  const busyChats = () => [...chats.values()].filter(c => c.turn || c.holding).length;
   function canReapRuntime() {
     return !!rt && !starting && !preparation
       && busyChats() === 0
@@ -308,6 +297,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   /** FIX-APP A5: what the person is told when the restart of the Harness cannot start because another chat is working. A change in Settings -> Tools is not "the list of models". */
   const BUSY_WORDS = {
     tools: 'Another chat is still working, so your new Tools settings are not in use yet. Send your message again when that chat has finished.',
+    optimizer: 'Another chat is still working, so the new Context Optimizer settings are not in use yet. Try again when it finishes.',
     models: 'Another chat is still working and the list of models changed. Try again when it finishes.',
   };
   const waitIdle = (signal, ms, why = 'models') => new Promise((resolve, reject) => {
@@ -325,7 +315,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const optimizer = contextOptimizer();
     const profile = buildProfile({
       local: localInstances(), connections: connections(), gate, tools: toolSettings, skillsDir: skillsDir(),
-      proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY === '1', contextOptimizer: optimizer,
+      proxyBase, searchMock, defaultLocalId: defaultLocalId(), workingMemory: env.STRATA_AGENT_WORKING_MEMORY !== '0', contextOptimizer: optimizer,
       visualBrowser: typeof visualBrowser === 'function' ? visualBrowser() : visualBrowser,
       cognitiveMemory: typeof cognitiveMemory === 'function' ? cognitiveMemory() : cognitiveMemory,
     });
@@ -340,6 +330,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   /** TOOLCALL-B: replies whose tool call could not run, as the forwarding endpoint read them, until a turn takes one (tool-fix.mjs). */
   const toolMarkers = new MarkerStore();
   const forwardAlways = env.STRATA_AGENT_FORWARD !== '0';
+  const planBrief = env.STRATA_AGENT_PLAN_BRIEF === '1';
   const noteToolMarker = marker => toolMarkers.add(marker);
 
   function harnessInfo() { return resolveHarness({ env, componentsDir, bundledDir }); }
@@ -362,7 +353,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       skippedServers: profile.mcpSkipped ?? [],
       activeTurns: activeTurns(),
       pendingApprovals: pending.size,
-      // the host-wide update pause (#7099): the toolbar offers Resume while it holds
+      // the host-wide update pause (prepareForUpdate): the toolbar offers Resume while it holds (#7099)
       paused: updatePaused,
     };
   }
@@ -377,38 +368,27 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     writeFileSync(patchFile, profile.patch);
     const workdir = join(root, 'run');
     const hp = new HarnessProcess({
-      harness: h, home, patchFile, cwd: workdir, env: profile.env, baseEnv: env, nodePath, logFile: join(root, 'harness.log'), pidFile: join(root, 'harness.pid'),
+      harness: h, home, patchFile, cwd: workdir, env: { ...profile.env, STRATA_UPDATE_PAUSE_FILE: pauseMarker }, nodePath, logFile: join(root, 'harness.log'), pidFile: join(root, 'harness.pid'),
       onExit: exit => {
         log(`agent · the Harness process exited (code ${exit.code})`);
         if (rt?.hp === hp) { lastError = 'The agent process stopped.'; rt = null; }
-        for (const c of chats.values()) c.turn?.abortFromRuntime('The agent process stopped before this turn finished.');
+        for (const c of chats.values()) if (c.turn?.runtime.hp === hp) c.turn.abortFromRuntime('The agent process stopped before this turn finished.');
       },
     });
-    pendingRuntime = {hp, gw:null};
-    try {
-      const info = await hp.start({ timeoutMs: startTimeoutMs });
-      if(closed)throw new AgentUnavailable('The coding assistant is closing.', 'bridge-closed');
-      const gw = new GatewayClient({ baseUrl: info.baseUrl, token: info.token });
-      pendingRuntime.gw=gw;
-      await gw.connect({ signal: AbortSignal.timeout(controlRpcMs) });
-      if(closed)throw new AgentUnavailable('The coding assistant is closing.', 'bridge-closed');
-      const next = { hp, gw, profile, clientId: null, generation: ++generation, events: null };
-      next.events = gw.openStream('$events', {}, {
-        onItem: value => onHostEvent(next, value),
-        onError: e => log(`agent · event stream: ${redact(e.message, Object.values(profile.env))}`),
-      });
-      rt = next;
-      lastError = null;
-      scheduleIdleReap();
-      log(`agent · Harness ${h.version ?? ''} ready (pid ${hp.pid}, ${profile.routes.length} route(s))`);
-      return next;
-    } catch(error) {
-      pendingRuntime?.gw?.close();
-      if(!closed)await hp.stop();
-      throw error;
-    } finally {
-      if(pendingRuntime?.hp===hp)pendingRuntime=null;
-    }
+    const info = await hp.start({ timeoutMs: startTimeoutMs });
+    const gw = new GatewayClient({ baseUrl: info.baseUrl, token: info.token });
+    try { await gw.connect({ signal: AbortSignal.timeout(controlRpcMs) }); }
+    catch (e) { gw.close(); await hp.stop(); throw e; }
+    const next = { hp, gw, profile, clientId: null, generation: ++generation, events: null };
+    next.events = gw.openStream('$events', {}, {
+      onItem: value => onHostEvent(next, value),
+      onError: e => log(`agent · event stream: ${redact(e.message, Object.values(profile.env))}`),
+    });
+    rt = next;
+    lastError = null;
+    scheduleIdleReap();
+    log(`agent · Harness ${h.version ?? ''} ready (pid ${hp.pid}, ${profile.routes.length} route(s))`);
+    return next;
   }
 
   /** The local engine's own speed for this turn's requests (null when it cannot be read: the stream's estimate stays). */
@@ -421,7 +401,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
   /** Make sure a runtime exists that knows the route this turn needs. */
   async function ensureRuntime(choice, signal) {
     for (;;) {
-      if(closed)throw new AgentUnavailable('The coding assistant is closing.', 'bridge-closed');
+      allowWork();
+      signal?.throwIfAborted();
       if (starting) { await starting.catch(() => {}); continue; }
       const profile = buildProfileNow();
       const route = routeFor(profile, choice);
@@ -434,7 +415,8 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       if (known) return { rt, route };
       starting = (async () => {
         if (rt?.hp.running) {
-          await waitIdle(signal, restartWaitMs, rt.profile.toolsKey !== profile.toolsKey ? 'tools' : 'models');
+          const why = rt.profile.optimizerKey !== profile.optimizerKey ? 'optimizer' : rt.profile.toolsKey !== profile.toolsKey ? 'tools' : 'models';
+          await waitIdle(signal, restartWaitMs, why);
           const old = rt; rt = null;
           old.events?.close(); old.gw.close(); await old.hp.stop();
         }
@@ -461,29 +443,30 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       if (!r.callId) return;
       pending.set(`${value.agentId}:${r.callId}`, { eventId: value.eventId, sessionId: value.agentId, callId: r.callId, tool: r.toolName, reason: r.reason ?? null, at: Date.now(), clientId: runtime.clientId });
     } else if (value.type === 'waterfall' && value.event === 'user-questions/request') {
-      // The agent of a chat that is running in front of the person asks the person: the question goes to the page (the question card above the message box) and the
-      // Harness waits for the answer. Anything else (a helper's question, a chat that is stopping, a request with nothing to show) is declared
-      // unanswerable, which makes the tool return an error the model reads and carries on from, instead of a turn that waits forever.
+      // An interactive chat can answer both its own questions and its helpers' questions.
       const r = value.request ?? {};
-      const chatId = chatOfSession(value.agentId);
+      const chatId = chatOfSession(value.agentId) ?? [...chats.values()].find(c => c.turn?.children.has(value.agentId))?.id;
       const turn = chatId ? chats.get(chatId)?.turn : null;
+      const helper = turn?.children.get(r.strataHelperId ?? value.agentId);
       const items = parseQuestions(r.questions);
       // An unattended plan step cannot answer a UI question; interactive chats and /goal runs route questions to the user (#7265).
       if (!turn || turn.finished || turn.stopping || turn.plan || !turn.announceQuestion || !items.length) {
         void runtime.gw.answerEvent({ clientId: runtime.clientId, eventId: value.eventId, outcome: 'next' }).catch(() => {});
       } else {
-        const callId = String(r.wait?.callId ?? value.eventId);
-        questions.set(`${value.agentId}:${callId}`, { eventId: value.eventId, sessionId: value.agentId, callId, items, at: Date.now(), clientId: runtime.clientId });
-        turn.announceQuestion({ type: 'agent-question', callId, questions: items });
+        const id = String(r.wait?.callId ?? value.eventId);
+        const callId = helper ? `${helper.id}:${id}` : id;
+        const agentName = helper?.cp.name;
+        questions.set(`${chatId}:${callId}`, { chatId, eventId: value.eventId, sessionId: helper?.id ?? value.agentId, callId, items, agentName, at: Date.now(), clientId: runtime.clientId });
+        turn.announceQuestion({ type: 'agent-question', callId, questions: items, agentName });
       }
     } else if (value.type === 'cancel') {
-      for (const [k, v] of questions) if (v.eventId === value.eventId) { questions.delete(k); chats.get(chatOfSession(v.sessionId))?.turn?.announceQuestion?.({ type: 'agent-question-end', callId: v.callId }); }
+      for (const [k, v] of questions) if (v.eventId === value.eventId) { questions.delete(k); chats.get(v.chatId)?.turn?.announceQuestion?.({ type: 'agent-question-end', callId: v.callId }); }
       for (const [k, v] of pending) if (v.eventId === value.eventId) pending.delete(k);
       if (pending.size === 0 && questions.size === 0) scheduleIdleReap();
     }
   }
 
-  async function sessionFor(c, cwd, runtime, { vision, agentPreset, onWait = () => {} } = {}) {
+  async function sessionFor(c, cwd, runtime, { vision, onWait = () => {}, signal } = {}) {
     let known = sessionMap[c.id];
     // The chat's folder changed: the agent's working folder and sandbox are fixed when its session starts, so the chat gets a new session
     // in the new folder (the earlier conversation is carried into its first message, as for any fresh session).
@@ -491,15 +474,14 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // The model gained picture reading since this session was created: start a fresh Harness session so read_image sees the new image capability
     // (the earlier conversation is carried into its first message, as for any fresh session).
     if (known && known.vision === false && vision === true) { delete sessionMap[c.id]; persist(); known = null; }
-    // The preset is fixed for a session. Keep the chat's messages and reseed them if its model needs another preset.
-    if (known && known.agentPreset !== agentPreset) { delete sessionMap[c.id]; persist(); known = null; }
     if (known) {
       if (typeof vision === 'boolean' && known.vision !== vision) { sessionMap[c.id] = { ...known, vision }; persist(); }
       return { sessionId: known.sessionId, fresh: false };
     }
-    const created = await createSessionWhenReady(() => runtime.gw.rpc('session/create', { request: { cwd, ...(agentPreset ? { agentPreset } : {}) } }), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => c.cancelStart });
+    const created = await createSessionWhenReady(() => boundedRpc(runtime, 'session/create', { request: { cwd } }, signal), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, onWait, cancelled: () => signal?.aborted });
+    signal?.throwIfAborted();
     if (!created) return null;
-    sessionMap[c.id] = { sessionId: created.sessionId, cwd, ...(typeof vision === 'boolean' ? { vision } : {}), ...(agentPreset ? { agentPreset } : {}), createdAt: new Date().toISOString() };
+    sessionMap[c.id] = { sessionId: created.sessionId, cwd, ...(typeof vision === 'boolean' ? { vision } : {}), createdAt: new Date().toISOString() };
     persist();
     return { sessionId: created.sessionId, fresh: true };
   }
@@ -509,15 +491,15 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
    * check that it took. A turn never starts in a mode other than the one asked for: if the switch cannot be
    * confirmed the turn fails closed with a typed error instead of running with unknown permissions.
    */
-  async function applyMode(runtime, sessionId, mode) {
+  async function applyMode(runtime, sessionId, mode, signal) {
     const want = MODE_PRESETS[mode].key;
     const read = async () => {
-      const r = await runtime.gw.rpc('session/projections', { request: { sessionId, keys: ['permissions'] } });
+      const r = await boundedRpc(runtime, 'session/projections', { request: { sessionId, keys: ['permissions'] } }, signal);
       return r?.values?.permissions?.currentValue ?? null;
     };
     try {
       if (await read() !== want) {
-        const done = await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: `/permission ${want}`, submittedAttachments: [] });
+        const done = await boundedRpc(runtime, 'commands/execute', { agentId: sessionId, line: '/permission ' + want, submittedAttachments: [] }, signal);
         if (done?.result?.kind !== 'success') throw new Error(done?.result?.text ?? 'the agent did not recognise the command');
         const now = await read();
         if (now !== want) throw new Error(`the session reports "${now}" instead of "${want}"`);
@@ -535,7 +517,7 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // Manual leaves the sandbox open and relies on the Strata gate to ask first. Without the gate it must not start.
     if (mode === 'manual' && !runtime.gateChecked) {
       try {
-        const probe = await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: '/strata-gate', submittedAttachments: [] });
+        const probe = await boundedRpc(runtime, 'commands/execute', { agentId: sessionId, line: '/strata-gate', submittedAttachments: [] }, signal);
         if (probe?.result?.kind !== 'success' || !String(probe.result.text ?? '').includes('strata-gate active')) throw new Error('the approval gate is not loaded');
         runtime.gateChecked = true;
       } catch (e) {
@@ -554,12 +536,22 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     if (c.turn || c.starting) throw new AgentUnavailable('This chat is still working. Stop it or wait for it to finish.', 'turn-active');
     // From here until the Harness has the prompt, Stop has no session to cancel; it cancels the start.
     clearIdleReap();
-    c.starting = true; c.cancelStart = false;
+    c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
     // Our own turn follows the session from here: the idle watch for a turn the Harness starts by itself ends, and arms again when this one ends.
     c.wake?.close(); c.wake = null;
     if (c.last) { evictLastPayload(c.last); const li = lastLru.indexOf(c.id); if (li >= 0) lastLru.splice(li, 1); }
     c.wakeOptions = { workspacePath: options.workspacePath, choice: options.choice ?? null, mode: options.mode ?? null, thinking: options.thinking ?? null, thinkingBudget: options.thinkingBudget ?? 0 };
-    try { return await runTurnInner(c, options); } finally { c.starting = false; if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap(); }
+    try { return await runTurnInner(c, options); }
+    catch (e) {
+      if (!c.startAbort.signal.aborted) throw e;
+      options.onFrame({ type: 'done', finishReason: 'aborted', cancelled: true, usageSource: 'unavailable' });
+      return { cancelled: true };
+    } finally {
+      c.starting = false;
+      c.startAbort = null;
+      if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap();
+      c.startFinished.resolve();
+    }
   }
 
   /**
@@ -567,37 +559,44 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
    * a completion notice that carries no request id of ours). It is taken over like any turn, with nothing to send: the page is told (`onWake`) and attaches to it, or reads it when it ends.
    */
   async function startWakeTurn(c, seq) {
+    if (updatePaused || c.turn || c.starting || !c.wakeOptions) return;
     clearIdleReap();
-    if (c.turn || c.starting || !c.wakeOptions) return;
-    c.starting = true; c.cancelStart = false;
+    c.starting = true; c.startAbort = new AbortController(); c.startFinished = deferred();
     try { await runTurnInner(c, { ...c.wakeOptions, chatId: c.id, message: '', onFrame: () => {}, requestId: `wake-${randomUUID()}`, adopt: { seq } }); }
     catch (e) { log(`agent · a turn the agent started by itself could not be followed: ${e?.message ?? e}`); }
-    finally { c.starting = false; if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap(); }
+    finally {
+      c.starting = false;
+      c.startAbort = null;
+      if (c.holding) { c.holding = false; notifyIdle(); } else scheduleIdleReap();
+      c.startFinished.resolve();
+    }
   }
   function armWake(c, runtime, sessionId, after) {
     c.wake?.close();
+    if (updatePaused) return;
     // `after`: the last event our turn saw, so a turn that began before the watch's first snapshot still wakes the chat (#6070 review)
     const watch = watchForWake({ gw: runtime.gw, sessionId, after, onWake: seq => { c.wake = null; void startWakeTurn(c, seq); }, onClose: () => { if (c.wake === watch) { c.wake = null; scheduleIdleReap(); } } });
     c.wake = watch;
   }
 
-  async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], onFrame, requestId = `req-${randomUUID()}`, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, deepResearch = false, adopt = null }) {
+  async function runTurnInner(c, { chatId, message, workspacePath, choice = null, mode = null, history = [], onFrame, requestId = `req-${randomUUID()}`, signal, goal = null, thinking = null, thinkingBudget = 0, images = [], planTask = null, planRun = null, researchTopic = null, adopt = null }) {
     // FIX-APP A6: every page that follows this turn is a subscriber: the one that started it and each one that takes it over (a second window on the same chat, a page that reloaded).
     // They all get every frame from the moment they joined; a page that leaves (its connection closed) drops out alone. Before, a page that took the turn over replaced the one
     // that had it, so the other window got nothing but the heartbeat until the turn ended (soak 11-18: the "stuck chats" whose frames had gone to the driver's page check).
     // A turn the agent started by itself (adopt) has nobody to begin with.
     const subscribers = new Set(); if (!adopt) subscribers.add(onFrame);
     const isAttached = () => subscribers.size > 0;
-    let learning = null;
-    try { learning = onTurnBegin({ chatId, message, choice: choice ?? { instanceId: defaultLocalId() }, mode: planTask ? 'plan' : modeOf(mode) }); } catch { /* optional learning cannot block the person's task */ }
     // A research run gathers first; what the assistant writes while gathering is notes, not the answer, so it is not shown.
     let hideDeltas = !!researchTopic;
     signal?.addEventListener('abort', () => { subscribers.delete(onFrame); }, { once: true });
     // What the assistant itself wrote in this run (not our own step lines): a plan turn reads its plan from it, a step reads its summary.
     const written = { all: '', step: '', reasoning: '' };
+    const progress = new ProgressGuard();
+    let finalAnswer = false;
     // TOOLCALL-B: the texts this turn sent the assistant (a marker whose request carries one is this turn's), the time of its newest own event
     // (a marker from before it is not about the reply that just ended), and the corrections asked for in a row.
-    const fix = { texts: new Set(), since: Date.now(), count: 0, total: 0, waiting: false, ended: false };
+    const fix = { texts: new Set(), since: Date.now(), count: 0, waiting: false, ended: null };
+    let recoveryPrompts = 0;
     // The frame that closed the turn, kept with the turn's text for a page that comes back after it ended (attach).
     let terminal = null;
     // The turn guard (turn-guard.mjs): counts failing searches, searches, plan rewrites and a nearly full context. Set up once the route is known.
@@ -611,7 +610,6 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const groups = new ActivityGroups({ emit: raw });
     const skills = new SkillsUsed({ emit: raw, info: skillInfoFrom(skillsDir()) });
     const emit = frame => {
-      try { learning?.frame(frame); } catch { /* optional observer; no changes to the frame */ }
       if (frame.type === 'reasoning' && frame.text && written.reasoning.length < 2_000_000) written.reasoning += frame.text;
       if (frame.type === 'delta' && !frame.own) { written.all += frame.text; written.step += frame.text; if (guard) trip(guard.text(frame.text)); if (hideDeltas) return; }
       if (frame.own) { const { own, ...rest } = frame; frame = rest; }
@@ -637,39 +635,19 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
 
     emit({ type: 'queued', requestId });
     reporter.set({ phase: 'starting', code: 'starting', text: 'Starting…' });
-    let { rt: runtime, route } = await ensureRuntime(choice, signal);
-    try { learning?.selectChoice(route.kind === 'api' ? { connectionId: route.connectionId, modelId: route.modelId } : { instanceId: route.instanceId }); } catch { /* optional observer */ }
+    const setupSignal = AbortSignal.any([c.startAbort.signal, AbortSignal.timeout(startTimeoutMs + sessionReadyMs + controlRpcMs)]);
+    const readySignal = signal ? AbortSignal.any([setupSignal, signal]) : setupSignal;
+    const { rt: runtime, route } = await beforeAbort(() => ensureRuntime(choice, readySignal), readySignal);
+    setupSignal.throwIfAborted();
     c.holding = true;   // this chat now works on `runtime`: a restart of the Harness waits for it (busyChats); cleared when its turn exists or the start ends (runTurn)
-    let agentPreset;
-    if (route.inklingOs) {
-      const connection = connections().find(connection => connection.id === route.connectionId);
-      const headers = connection?.apiKey ? { authorization: `Bearer ${connection.apiKey}` } : undefined;
-      const target = runtime.profile.shapeTargets[route.route];
-      const resident = await readInklingOsResident(target.baseUrl, { headers, signal }).catch(() => null);
-      const context = inklingOsContext(resident, route.modelId);
-      if (context !== null) {
-        route = { ...route, contextWindow: context };
-        if (route.contextWindow <= INKLING_COMPACT_WINDOW) agentPreset = INKLING_COMPACT_PRESET;
-      }
-    }
-    const made = await sessionFor(c, workspacePath, runtime, { vision: route.vision, agentPreset, onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }) });
+    const made = await beforeAbort(() => sessionFor(c, workspacePath, runtime, {
+      vision: route.vision,
+      signal: setupSignal,
+      onWait: () => reporter.set({ phase: 'starting', code: 'assistant-starting', text: 'Starting the assistant…' }),
+    }), setupSignal);
     const { sessionId, fresh } = made ?? {};
-    const prepareSkills = text => {
-      const candidates = agentPreset === INKLING_COMPACT_PRESET ? [] : selectSkillsForTurn({ message: withoutSkillContext(text), workspacePath });
-      return workflowSkillContext(candidates, route.contextWindow);
-    };
-    let matchingText = researchTopic ?? goal?.objective ?? planTask?.request ?? message;
-    if (goal && goal.action !== 'create') {
-      const saved = await runtime.gw.rpc('goals/get', { agentId: sessionId }).catch(() => null);
-      if (saved?.objective) matchingText = withoutGoalContext(saved.objective);
-    }
-    const automaticSkills = prepareSkills(matchingText);
-    const activateSkills = selection => {
-      skills.applied(selection.selected);
-      if (selection.skipped.length) emit({ type: 'delta', own: true, text: 'Some matching skills were left out because their complete instructions did not fit. Open Skills to narrow the matching procedures.\n\n', key: 'Some matching skills were left out because their complete instructions did not fit. Open Skills to narrow the matching procedures.', values: [] });
-    };
     const cancelled = () => { reporter.clear(); emit({ type: 'done', finishReason: 'aborted', cancelled: true, tokensIn: null, tokensOut: null, usageSource: 'unavailable', durationMs: 0, model: route.name, contextMax: route.contextWindow }); return { cancelled: true }; };
-    if (c.cancelStart || !made) return cancelled();
+    if (!made) return cancelled();
 
     // The model and the chat's thinking level (the Reasoning menu) are sent to the Harness when either changed. A level the route does
     // not have (an API model with its own vocabulary) is dropped and the model's own default stands: never an error for the person.
@@ -686,9 +664,9 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     const provider = agentProvider(route, { budget, sampling, forwardAlways });
     const wanted = `${provider}/${route.modelId}/${level ?? ''}/${route.vision ? 'v' : ''}`;
     if (c.route !== wanted || c.routeGeneration !== runtime.generation || c.vision !== !!route.vision) {
-      const select = effort => runtime.gw.rpc('session/selectModel', { request: { sessionId, provider, model: route.modelId, ...(effort ? { reasoningEffort: effort } : {}) } });
+      const select = effort => boundedRpc(runtime, 'session/selectModel', { request: { sessionId, provider, model: route.modelId, ...(effort ? { reasoningEffort: effort } : {}) } }, setupSignal);
       try {
-        try { await select(level); } catch (e) { if (!level || e.code === 'session/not-found') throw e; await select(null); }
+        try { await select(level); } catch (e) { if (!level || e.code === 'session/not-found' || agentUnreachable(e)) throw e; await select(null); }
       } catch (e) {
         if (e.code === 'session/not-found') { delete sessionMap[c.id]; persist(); }
         throw new AgentUnavailable(`The coding assistant could not use ${route.name}. Pick the model again and retry.`, 'model-unavailable', e.message);
@@ -699,13 +677,14 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     // The chat's permission mode is read once, here, for this whole turn. A change the user makes while the
     // turn runs applies to the next one, so a running turn never sees its permissions move under it.
     const appliedMode = planTask ? 'plan' : modeOf(mode);
-    if (!adopt) await applyMode(runtime, sessionId, appliedMode);
+    if (!adopt) await applyMode(runtime, sessionId, appliedMode, setupSignal);
+    setupSignal.throwIfAborted();
 
     // Does the message fit the model's window? Asked before anything is sent, with the model server's own count (context-fit.mjs). A message
     // that fits once the older messages are a summary is sent after a summary; one that can never fit is not sent, and the person is told
     // plainly and offered the two ways out. Whatever cannot be counted goes through: the Harness recovers from a refusal by itself.
     if (!goal && !adopt && route.kind === 'local') {
-      const fit = await fitCheck({ runtime, route, sessionId, fresh, history, message: automaticSkills.wrap(message) }).catch(() => null);
+      const fit = await beforeAbort(() => fitCheck({ runtime, route, sessionId, fresh, history, message }).catch(() => null), setupSignal);
       if (fit?.action === 'too-large') {
         reporter.clear();
         const values = [grouped(fit.tokens), grouped(fit.window)];
@@ -715,18 +694,20 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       }
       if (fit?.action === 'summarize') {
         reporter.set({ phase: 'compacting', code: 'compacting', text: FIT_TEXT.summarizing, key: FIT_TEXT.summarizing, values: [] });
-        const done = await compactChat(runtime, sessionId);
+        const done = await beforeAbort(() => compactChat(runtime, sessionId), setupSignal);
         reporter.clear();
         if (done.ok) emit(summarizedNote(done.before, done.after, fit.window));
       }
     }
 
-    const projector = new TurnProjector({ policy: MODE_PRESETS[appliedMode].approval, window: route.contextWindow, catchUp: !!adopt });
+    setupSignal.throwIfAborted();
+    allowWork();
+    const projector = new TurnProjector({ policy: MODE_PRESETS[appliedMode].approval, window: route.contextWindow, catchUp: true });
     // #4981: a goal gets its own guard (failing calls pause it); the per-turn search and rewrite limits would stop a long goal
-    guard = goal ? new GoalGuard() : new TurnGuard({ plan: !!planTask, contextMax: route.kind === 'local' ? route.contextWindow : 0 });   // a saved connection's window is often only assumed: never judged by a guess
+    guard = goal ? new GoalGuard() : new TurnGuard({ plan: !!planTask });
     projector.onStatus = update => { if (!turn?.parentOpen && turn?.children.size && [...turn.children.values()].some(h => !h.done) && update.phase === 'waiting') return; reporter.set(update); };
     const turn = {
-      sessionId, projector, route, requestId, live: !!adopt, lastSeq: adopt ? adopt.seq - 1 : -1,
+      sessionId, projector, route, runtime, requestId, live: !!adopt, lastSeq: adopt ? adopt.seq - 1 : -1,
       ended: deferred(), follow: null, snapshot: deferred(), finished: false, prompted: false, stopBeforePrompt: false,
       abortFromRuntime: reason => finishTurn(reason), finish: failure => finishTurn(failure),
       // Helper agents (subagents) the Harness started for this chat, and the state of the run around them.
@@ -735,20 +716,20 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       plan: null, advancing: false, goalRun: false, lastActivity: Date.now(), heard: Date.now(), engineMark: null, watchdog: null,
       research: researchTopic ? { phase: 'gather', nudged: false, waitingStart: false } : null, wake: !!adopt, fix,
     };
-    async function researchPhase(phase) {
-      const result = await runtime.gw.rpc('commands/execute', { agentId: sessionId, line: `/strata-research ${phase}`, submittedAttachments: [] });
-      if (result?.result?.kind !== 'success' || result.result.text !== `research ${phase}`)
-        throw new AgentUnavailable('Research could not establish its tool restrictions, so it did not continue.', 'research-policy-unavailable');
-    }
     c.turn = turn; c.holding = false;
+    turn.updateSnapshot = () => ({
+      sessionId, requestId, mode: appliedMode, finished: turn.finished, stopping: turn.stopping,
+      text: written.all, reasoning: written.reasoning,
+      followUps: turn.followUps, helpers: [...turn.children.values()].map(child => child.cp.agent())
+    });
     function showFollowUp(entry) {
       if (entry.shown) return;
       entry.shown = true;
       entry.message.at = new Date().toISOString();
+      progress.newInstruction();
       turn.followUps.push(entry.message);
       emit({ type: 'agent-follow-up', message: entry.message });
     }
-
     if (adopt) { log(`agent · ${chatId}: the agent started a turn by itself (a background job finished); following it as ${requestId}`); onWake(chatId, requestId); }
     if (workspacePath) folderClaims.begin(workspacePath, chatId);
     /**
@@ -762,9 +743,13 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
       const newcomer = frame => { if (!alive) return; try { onFrame(frame); } catch { alive = false; } };
       newcomer({ type: 'start', model: route.name, contextMax: route.contextWindow, demo: false, remoteModel: route.kind === 'api', agent: true, mode: appliedMode, sessionId, requestId, skills: [], resumed: true, ...(planTask ? { planning: true } : {}) });
       newcomer({ type: 'resync', content: hideDeltas ? '' : written.all, reasoning: written.reasoning });
+      for (const message of turn.followUps) newcomer({ type: 'agent-follow-up', message });
       for (const t of projector.tools.values()) if (t.card) newcomer({ type: 'agent-tool', tool: t.card });
-      if (skills.used.size) newcomer({ type: 'skills-used', skills: [...skills.used.values()] });
-      for (const q of questions.values()) if (q.sessionId === sessionId) newcomer({ type: 'agent-question', callId: q.callId, questions: q.items });
+      for (const child of turn.children.values()) {
+        newcomer(rowFrame(child));
+        for (const entry of child.cp.tools.values()) if (entry.asked) newcomer({ type: 'agent-tool', tool: entry.card });
+      }
+      for (const q of questions.values()) if (q.chatId === chatId) newcomer({ type: 'agent-question', callId: q.callId, questions: q.items, agentName: q.agentName });
       if (!alive) return;
       subscribers.add(onFrame);
       again?.addEventListener('abort', () => { subscribers.delete(onFrame); }, { once: true });
@@ -774,20 +759,6 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
      * quiet, a lost event) the turn is stopped and ended with a plain message instead of showing "thinking" forever. A running tool gets
      * a longer allowance than a quiet model (a build can be silent for minutes). Whatever the assistant finished is kept.
      */
-    const endStalled = sinceMs => {
-      turn.stopping = true;
-      void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
-      for (const child of turn.children.values()) {
-        if (!child.done) void boundedRpc(runtime, 'subagents/interruptByParent', { childSessionId: child.id, parentSessionId: sessionId, mode: 'continuable' }).catch(() => {});
-      }
-      if (sessionMap[c.id]?.sessionId === sessionId) {
-        delete sessionMap[c.id];
-        c.route = null;
-        try { persist(); } catch (e) { log(`agent · could not save the retired session mapping: ${e.message}`); }
-      }
-      const minutes = Math.max(1, Math.round(sinceMs / 60_000));
-      void turn.finish(`The assistant stopped answering for ${minutes > 1 ? `${minutes} minutes` : 'a minute'}, so I ended this turn. Anything it already finished is kept. Send your message again to go on.`);
-    };
     turn.watchdog = setInterval(() => {
       if (turn.finished || turn.stopping) return;
       // #5996: a helper that has worked longer than the person's time limit is stopped (that helper only; the chat goes on and gets its report).
@@ -796,18 +767,29 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
         for (const h of turn.children.values()) {
           if (h.done || h.limitHit || h.cp.status !== 'working' || !h.cp.workStartedAt || Date.now() - h.cp.workStartedAt < helperLimit) continue;
           h.limitHit = true; h.cp.limitReached = true;
-          void runtime.gw.rpc('subagents/interruptByParent', { childSessionId: h.id, parentSessionId: sessionId, mode: 'continuable' }).catch(() => {});
+          void turn.stopChild(h).catch(e => log(`agent · helper limit: ${e.message}`));
         }
       }
       const waitingForUser = [...questions.values()].some(q => q.chatId === chatId);
       if (waitingForUser) { turn.lastActivity = Date.now(); return; }
-      // Engine progress from another chat cannot keep a turn alive when its own prompt never appears in the Harness event stream.
+      const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
+      const limit = toolRunning ? stallToolMs : stallMs;
+      const endStalled = sinceMs => {
+        turn.stalledFor = Math.round(sinceMs / 1000);
+        turn.stopping = true;
+        void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
+        for (const h of turn.children.values()) if (!h.done) void interruptChild(runtime, sessionId, h.id).catch(() => {});
+        retireSession(c, sessionId);
+        const mins = Math.max(1, Math.round(turn.stalledFor / 60));
+        turn.finish(`The assistant stopped answering for ${mins > 1 ? mins + ' minutes' : 'a minute'}, so I ended this turn. Anything it already finished is kept. Send your message again to go on.`);
+      };
+      // A turn whose own message never showed up in the session's events (it never became "live") within liveMs of the Harness accepting it cannot reach the page,
+      // whatever the engine does for other chats: it ends with the plain message instead of waiting, and the engine's progress does not count here.
       if (!turn.live && turn.promptedAt && Date.now() - turn.promptedAt >= liveMs) {
+        log(`agent · ${chatId}: this turn never became live ${Math.round((Date.now() - turn.promptedAt) / 1000)} s after the prompt was accepted (session ${sessionId}); ending it`);
         endStalled(Date.now() - turn.promptedAt);
         return;
       }
-      const toolRunning = [...projector.tools.values()].some(x => x.card?.state === 'running' || x.card?.state === 'proposed') || pending.size > 0 && pendingFor(chatId).length > 0;
-      const limit = turnStallLimit({ local: turn.route?.kind === 'local', inklingOs: turn.route?.inklingOs, toolRunning, stallMs, localStallMs, stallToolMs });
       // A local engine reading a long prompt sends the Harness nothing for minutes (#3623). Its /metrics progress counts as activity,
       // for at most engineGraceMs after the Harness last spoke: progress for another chat cannot keep a lost turn alive forever.
       // The mark counts every sampled token, a thinking model's hidden ones too, and a busy engine whose mark has not moved yet (one slow prompt chunk) keeps the turn alive for ENGINE_QUIET_MS (#6794).
@@ -823,54 +805,56 @@ export function createAgentBridge({ dataDir, componentsDir = null, bundledDir = 
     async function finishTurn(failure) {
       if (turn.finished) return;
       turn.finished = true;
-      if (turn.research) {
-        if (failure || turn.stopping || projector.ended?.kind !== 'completed') {
-          // A cancelled/lost stream may still have a late model call in flight.
-          // Keep its old session restricted; the next chat turn gets a new one.
-          delete sessionMap[c.id]; persist();
-        } else {
-          try { await researchPhase('off'); }
-          catch { failure ??= 'Research stopped, but its restrictions could not be cleared. Reopen this chat before continuing.'; delete sessionMap[c.id]; persist(); }
-        }
-      }
-      turn.snapshot?.resolve?.();
-      for (const [k, v] of questions) if (v.sessionId === turn.sessionId || v.chatId === c.id) { questions.delete(k); emit({ type: 'agent-question-end', callId: v.callId }); }
+      turn.snapshot.resolve();
+      for (const [k, v] of questions) if (v.chatId === chatId) { questions.delete(k); emit({ type: 'agent-question-end', callId: v.callId }); }
+      for (const [k, v] of pending) if (v.sessionId === sessionId) pending.delete(k);
       clearTimeout(turn.settleTimer);
+      clearTimeout(turn.stopDeadline);
       clearInterval(turn.watchdog);
       turn.follow?.close();
-      for (const child of turn.children.values()) child.follow?.close();
+      for (const child of turn.children.values()) {
+        child.follow?.close();
+        clearTimeout(child.flush);
+        clearTimeout(child.stopDeadline);
+        if (!child.done) finishChild(child, { kind: 'interrupted' });
+      }
       if (turn.stopping && !failure) projector.ended = turn.guard ? { kind: 'completed' } : { kind: 'aborted', reason: { kind: 'user' } };
       reporter.clear();
       const extra = [];
       try { if (toolsRan) for (const d of tracker.sweep()) { emit(d); groups.addFile(d); } } catch { /* never blocks the end of a turn */ }
       if (workspacePath) folderClaims.end(workspacePath, chatId);
       groups.end();
-      if (researchTopic && !failure && !turn.stopping) {
-        const evidence = deepResearch ? researchEvidence(projector.tools.values()) : null;
-        const sources = parseSources(written.all).filter(source => !evidence || evidence.urls.includes(source.url));
-        extra.push({ type: 'research', topic: researchTopic, sources, ...(evidence ? { deep: true, evidence } : {}) });
-      }
+      if (researchTopic && !failure && !turn.stopping) { const sources = parseSources(written.all); if (sources.length) extra.push({ type: 'research', topic: researchTopic, sources }); }
       try { extra.push(...settlePlan(failure)); } catch { /* a plan frame must never break the end of a turn */ }
       // The turn guard: a turn the app stopped, or one that ended with no words, always ends with one plain message (a plan card carries it itself).
       let noteReason = turn.guard ?? null;
       // TOOLCALL-B: the model wrote calls that could not run after two corrections in a row: one plain sentence, nothing else added.
-      if (fix.ended && !noteReason && !failure) { noteReason = 'tool-calls'; extra.push(endNote()); }
+      if (fix.ended && !noteReason && !failure) {
+        noteReason = fix.ended;
+        if (noteReason === 'tool-calls') extra.push(endNote());
+      }
       // A reply the length limit cut ends with a sentence that says so (and what was lost), never with silence (AGENT-LOST).
       const cutEnd = !failure && !turn.stopping && projector.ended?.kind === 'max-tokens';
       if (cutEnd && !noteReason) {
-        const note = cutNotice({ ...projector.cut(), goal: turn.goalRun });
+        const note = cutNotice({ ...projector.cut(), retrying: false });
         extra.push({ type: 'delta', own: true, text: `
 
 ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       }
-      if (!noteReason && !cutEnd && guard && !failure && !turn.stopping && !turn.goalRun) {
-        noteReason = guard.silent({ ended: projector.ended, wrote: projector.emittedAny === true, acted: projector.tools.size > 0, contextTokens: projector.contextTokens });
+      const emptyCompletion = projector.ended?.kind === 'error' && projector.ended.error?.code === 'EMPTY_RESPONSE';
+      if (!noteReason && !cutEnd && guard && !failure && !turn.stopping && !turn.goalRun && !emptyCompletion) {
+        noteReason = guard.silent({ ended: projector.ended, wrote: finalAnswer, acted: projector.tools.size > 0 });
       }
       if (noteReason && !extra.some(f => f.type === 'plan' && f.event === 'proposed')) { const note = guardNote(noteReason); if (note) extra.push(note); }
       for (const f of extra) emit(f);
       // The answer speed of a turn on this computer is the engine's own (tokens it produced over its decode time, as the Monitor shows it).
       const engine = !failure && route.kind === 'local' ? await engineSpeedOf(route, projector) : null;
       const frames = failure ? [{ type: 'error', message: plainAgentFailure(failure), details: failure, code: 'AGENT_STOPPED' }] : projector.finish({ model: route.name, contextMax: route.contextWindow, engine });
+      if (!failure && emptyCompletion && !turn.stopping) {
+        const key = GUARD_NOTES[projector.tools.size > 0 ? 'work-only' : 'empty'];
+        Object.assign(frames.at(-1), { message: key, key, details: projector.ended.error.message });
+      }
+      if (noteReason && frames.at(-1)?.type === 'done') frames.at(-1).noteReason = noteReason;
       for (const f of frames.slice(0, -1)) emit(f);
       // Messages typed while the goal ran and not delivered between steps go back to the page now, to be sent as ordinary messages.
       if (turn.goalRun && isAttached()) {
@@ -879,9 +863,8 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       }
       for (const f of frames.slice(-1)) emit(f);
       c.turn = null;
-      try { learning?.finish(!failure && !turn.guard && !turn.stopping && projector.ended?.kind === 'completed'); } catch { /* never holds up the main reply */ }
       // What a page that was away needs to show the end of this turn (attach, below).
-      c.last = { wake: !!adopt, taken: isAttached(), replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), skills: [...skills.used.values()], terminal };
+      c.last = { wake: !!adopt, taken: isAttached(), replayed: false, evicted: false, requestId, sessionId, mode: appliedMode, model: route.name, contextMax: route.contextWindow, remoteModel: route.kind === 'api', content: hideDeltas ? '' : written.all.slice(0, 4_000_000), reasoning: written.reasoning, cards: [...projector.tools.values()].filter(t => t.card).map(t => t.card), agents: [...turn.children.values()].map(child => child.cp.agent()), followUps: turn.followUps, closingNotes: extra.filter(f => f.type === 'delta' && f.own).map(({ own, ...frame }) => frame), terminal };
       // every reply the agent started by itself that no page took is kept, not only the last one: two background commands that finish while the app is closed both reach the chat
       if (c.last.wake && !c.last.taken) c.woken = [...(c.woken ?? []).filter(w => !w.taken), c.last].slice(-WOKEN_KEPT);
       noteRetainedLast(chatId);
@@ -895,9 +878,18 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     emit({ type: 'start', model: route.name, contextMax: route.contextWindow, demo: false, remoteModel: route.kind === 'api', agent: true, mode: appliedMode, sessionId, requestId, skills: [], ...(planTask ? { planning: true } : {}) });
 
+    // A resumed child keeps its ID. Its creation is in the parent's history,
+    // and the Harness emits no second catalog event when accepting a message.
+    const knownChildren = new Map();
     turn.follow = runtime.gw.openStream('session/follow', { request: { address: { kind: 'session', sessionId }, assistantStream: true } }, {
       onItem: item => {
         if (item.type === 'snapshot') {
+          for (const record of item.records ?? []) {
+            if (record.type === 'event' && record.event.type === 'subagent/catalog') {
+              const entry = record.event.data;
+              knownChildren.set(entry.childId, entry);
+            }
+          }
           if (turn.lastSeq < 0) turn.lastSeq = item.cursor;
           else for (const r of item.records ?? []) if (r.type === 'event' && r.event.seq > turn.lastSeq) handle({ type: 'event', event: r.event });
           // A turn the Harness started by itself may be mid-reply when this follow opens: the text so far comes from the snapshot, once.
@@ -907,8 +899,19 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
         }
         handle(item);
       },
-      onError: e => finishTurn(`The agent lost the session stream: ${e.message}`),
+      onEnd: () => loseSessionStream('stream closed'),
+      onError: e => loseSessionStream(e.message),
     });
+
+    function loseSessionStream(message) {
+      if (turn.finished) return;
+      if (turn.prompted) {
+        retireSession(c, sessionId);
+        void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
+        for (const child of turn.children.values()) if (!child.done) void interruptChild(runtime, sessionId, child.id).catch(() => {});
+      }
+      void finishTurn(`The agent lost the session stream: ${message}`);
+    }
 
     /** The guard says stop: end the turn the way Stop does, but as a normal end with a plain message (finishTurn). */
     function trip(reason) {
@@ -936,8 +939,21 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       turn.lastActivity = Date.now();
       turn.heard = turn.lastActivity;
       for (const f of projector.consume(item)) emit(f);
-      if (guard && projector.contextTokens != null) trip(guard.context(projector.contextTokens));
-      if (item.type === 'event') watchParent(item.event);
+      if (item.type === 'event') {
+        const event = item.event;
+        if (event.type === 'assistant/message') {
+          const blocks = event.data?.message?.content ?? [];
+          finalAnswer = !hideDeltas && !blocks.some(block => block.type === 'tool-call')
+            && blocks.some(block => block.type === 'text' && block.text?.trim());
+        } else if (event.type === 'turn/start') finalAnswer = false;
+        turn.plan?.evidence?.observe(event);
+        watchParent(event);
+        const stalled = progress.observe(event);
+        // Waiting for a helper to report is legitimate work. Its own guard is independent.
+        if (stalled && ![...turn.children.values()].some(child => !child.done)) trip(stalled);
+      } else if (item.type === 'assistant-stream' && ![...turn.children.values()].some(child => !child.done)) {
+        trip(progress.observeStream(item.frame));
+      }
     }
 
     // -- helper agents ---------------------------------------------------------------------------------------
@@ -1060,26 +1076,24 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
       child.reattach = attachFollow;
       attachFollow();
       // A late reader still gets the final row: flush any row held back by the throttle.
-      child.flush = after(500, function tick() { if (!turn.finished && child.rowPending) emitRow(child, true); if (!turn.finished && !child.done) child.flush = after(500, tick); });
+      child.flush = after(500, function tick() { if (turn.finished) return; if (child.rowPending) emitRow(child, true); child.flush = after(500, tick); });
     }
 
     function watchParent(e) {
       const d = e.data ?? {};
       switch (e.type) {
         case 'turn/start':
+          turn.endObserved = false;
           turn.parentOpen = true;
           if (turn.research) turn.research.waitingStart = false;
-          if (turn.goalCutPending) {
-            turn.goalCutPending = false;
-            for (const f of projector.clearCut()) emit(f);
-          }
           turn.cutWaiting = false;
           fix.waiting = false;
           clearTimeout(turn.settleTimer);
           // After Stop, a helper's report would start a new turn that nobody asked for.
-          if (turn.stopping) void runtime.gw.rpc('session/cancel', { request: { sessionId } }).catch(() => {});
+          if (turn.stopping) void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
           break;
         case 'turn/end':
+          turn.endObserved = true;
           turn.parentOpen = false;
           armSettle();
           break;
@@ -1089,24 +1103,48 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
           if (!turn.parentOpen) { turn.parentOpen = true; clearTimeout(turn.settleTimer); }
           break;
         case 'tool/call':
-          if (d.name === 'subagent' || d.name === 'subagent_fork') turn.subagentCalls.set(d.callId, parseArgs(d.arguments));
+          if (d.name === 'subagent' || d.name === 'subagent_fork' || d.name === 'send_message') turn.subagentCalls.set(d.callId, parseArgs(d.arguments));
           break;
         case 'subagent/catalog':
+          knownChildren.set(d.childId, d);
           openChild(d);
           break;
         case 'tool/result': {
           const call = turn.subagentCalls.get(d.message?.toolCallId);
           const text = (d.message?.content ?? []).map(p => p.text ?? '').join(' ');
+          if (call?.agent_id && !d.message?.isError) {
+            const target = knownChildren.get(call.agent_id);
+            if (target?.mode === 'continuable') openChild(target);
+          }
           const started = /started subagent ([0-9a-f-]{36})/i.exec(text);
           const child = started ? turn.children.get(started[1]) : null;
           if (call && child) { child.cp.task = String(call.prompt ?? call.description ?? '').replace(/\s+/g, ' ').trim().slice(0, 140); emitRow(child, true); }
           break;
         }
-        case 'user/message':
-          { const followUp = turn.pendingSteers.get(d.source?.rpcId);
-            if (followUp) { turn.pendingSteers.delete(d.source.rpcId); showFollowUp(followUp); }
+        case 'user/message': {
+          const id = d.source?.rpcId;
+          const followUp = turn.pendingSteers.get(id);
+          if (followUp) {
+            turn.pendingSteers.delete(id);
+            fix.texts.add(followUp.message.text);
+            fix.since = Date.now();
+            if (turn.plan?.evidence) {
+              const evidence = turn.plan.evidence;
+              const changedCheck = evidence.correct(followUp.message.text);
+              const plan = plans.get(chatId);
+              const at = plan && currentStep(plan);
+              if (plan?.id === turn.plan.id && at >= 0) plans.update(chatId, p => {
+                const step = p.steps[at];
+                step.correction = followUp.message.text.slice(0, 600);
+                if (changedCheck) step.verificationDirection = step.correction;
+                step.verification = evidence.requirement;
+              });
+            }
+            showFollowUp(followUp);
+            if (!turn.parentOpen) armSettle();
           }
           if (d.source?.kind === 'goal' && Number.isInteger(d.source.round)) { turn.goalRound = d.source.round; void announceGoal(); }
+        }
         // falls through
         case 'agent/inbox/spliced': {
           // a notice the Harness put into the conversation (a helper's report): a marker from before it is not about the parent's next reply
@@ -1135,7 +1173,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
     function settlePlan(failure) {
       if (planTask) {
         if (failure || (turn.stopping && !turn.guard)) return [];
-        const parsed = parsePlan(written.all, planTask);
+        const parsed = parsePlan(written.all, planTask, planBrief);
         if (!parsed) return [];
         const plan = plans.create(chatId, { title: parsed.title, steps: parsed.steps, request: planTask, ...(turn.guard ? { caution: GUARD_NOTES[turn.guard] } : {}) });
         return [publishPlan('proposed', plan)];
@@ -1161,11 +1199,13 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     /** The goal the Harness runs for the plan's next waiting step, and the frames that say so. */
     async function startStep(plan, index) {
+      if (updatePaused) return;
       plans.update(chatId, p => { p.state = 'running'; p.goalStarted = true; p.steps[index].state = 'running'; });
       const now = plans.get(chatId);
-      const objective = stepObjective(now, index), selected = prepareSkills(objective);
-      await runtime.gw.rpc('goals/create', { agentId: sessionId, request: { objective: withGoalContext(objective, selected.context) } });
-      activateSkills(selected);
+      if (planBrief) turn.plan.evidence = new StepEvidence(workspacePath, requirementOf(now.steps[index]));
+      const objective = stepObjective(now, index, planBrief);
+      await boundedRpc(runtime, 'goals/create', { agentId: sessionId, request: { objective } });
+      if (turn.finished || turn.stopping) return;
       written.step = ''; written.stepAt = Date.now();
       emit(stepFrame(now, index));
       emit(publishPlan('step', now));
@@ -1175,14 +1215,33 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
 
     /** One goal step finished: say so, hand over queued messages, and begin the next step (or end the plan). */
     async function advancePlan() {
+      if (updatePaused) return false;
       const run = turn.plan;
       const plan = plans.get(chatId);
       if (!run || !plan || plan.id !== run.id) return false;
       const at = currentStep(plan);
       if (at < 0) return false;
+      const evidence = run.evidence;
+      if (evidence?.requirement && !evidence.receipt) {
+        const message = evidence.requirement.invalid
+          ? 'This plan step still needs a valid read verification rule.'
+          : typeof evidence.requirement.line === 'string'
+            ? 'The plan step is paused until the required line is verified with Read.'
+            : 'The plan step is paused until the corrected file is verified with Read.';
+        emit({ type: 'delta', own: true, text: '\n\n' + message + '\n', key: message });
+        for (const frame of settlePlan(null)) emit(frame);
+        return false;
+      }
       const cards = [...projector.tools.values()].filter(x => x.calledAt >= (written.stepAt ?? 0) - 50 && x.card?.state === 'done').map(x => x.card);
-      const summary = stepSummary(cards, written.step.split(/\n\s*\n/).filter(Boolean).at(-1) ?? written.step);
-      plans.update(chatId, p => { p.steps[at].state = 'done'; p.steps[at].summary = summary; });
+      const summary = evidence?.receipt
+        ? 'Verified ' + evidence.receipt.path + (evidence.receipt.line === undefined ? ' with Read.' : ' at line ' + evidence.receipt.line + '.')
+        : stepSummary(cards, written.step.split(/\n\s*\n/).filter(Boolean).at(-1) ?? written.step);
+      plans.update(chatId, p => {
+        const step = p.steps[at];
+        step.state = 'done';
+        step.summary = summary;
+        if (evidence?.receipt) step.evidence = evidence.receipt;
+      });
       let now = plans.get(chatId);
       emit(stepFrame(now, at));
       emit({ type: 'delta', own: true, text: `\n\n${stepLine(at, now.steps.length, now.steps[at].text, 'done')}\n` });
@@ -1201,7 +1260,7 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
     /** Hand the person's queued messages to the assistant, one at a time, each answered before the next. */
     async function deliverQueued(afterStep) {
       const list = queues.get(chatId) ?? [];
-      while (list.length && !turn.stopping && !turn.finished) {
+      while (list.length && !updatePaused && !turn.stopping && !turn.finished) {
         const item = list.shift();
         if (!list.length) queues.delete(chatId);
         onQueue(chatId, queueView(chatId));
@@ -1222,10 +1281,11 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
      * open (for a few seconds at most); after Stop nobody waits for reports.
      */
     function armSettle() {
+      if (updatePaused && !turn.stopping) return;
       clearTimeout(turn.settleTimer);
       if (turn.finished) return;
       turn.settleTimer = after(turn.stopping ? 1200 : turn.children.size ? 600 : 0, async () => {
-        if (turn.finished || turn.parentOpen || turn.advancing) return;
+        if (turn.finished || turn.parentOpen || turn.advancing || (updatePaused && !turn.stopping)) return;
         if (turn.steerAdmissions.size || turn.pendingSteers.size) { armSettle(); return; }
         const open = [...turn.children.values()];
         if (open.some(c => !c.done)) return;
@@ -1233,10 +1293,11 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
           if (open.some(c => !c.noticed && Date.now() - c.endedAt < 8000)) { armSettle(); return; }
           // An armed goal starts its next round as soon as the agent is idle: the run is not over until the goal stops.
           const current = await goalGet();
-          if (turn.finished || turn.parentOpen) return;
+          if (turn.finished || turn.parentOpen || [...turn.children.values()].some(c => !c.done)) return;
+          if (turn.pendingSteers.size) { armSettle(); return; }
           if (current && current.phase === 'active' && current.activation === 'armed') { turn.settleTimer = after(700, armSettle); return; }
           // TOOLCALL-B: the reply that ended the turn carried a tool call that could not run (an undeclared name, or markup cut off). The model
-          // gets a tool error and goes on, twice in a row at most; the third time the turn ends with one plain sentence. Nothing guessed runs.
+          // can retry within the turn's shared recovery budget. The bridge never runs a guessed tool call.
           if (fix.waiting) { turn.settleTimer = after(300, armSettle); return; }
           if (!turn.goalRun && !turn.stopping && projector.ended?.kind === 'completed') {
             const others = [...chats.values()].map(x => x.turn).filter(t => t && t !== turn && !t.finished && t.fix).map(t => ({ texts: t.fix.texts, since: t.fix.since }));
@@ -1245,13 +1306,13 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
             else if (got?.marker) {
               const m = got.marker;
               const what = [...(m.rejected ?? []).map(r => `rejected ${String(r?.name ?? '?').slice(0, 40)}`), ...(m.unread ? [`unread ${m.unread.reason ?? '?'}`] : [])].join(', ');
-              if (fix.count >= MAX_TOOL_FIXES) {
-                fix.ended = true;
-                log(`agent · ${chatId}: tool call could not run (${what}) after ${fix.count} corrections in a row; the turn ends`);
+              if (fix.count >= MAX_TOOL_FIXES || recoveryPrompts >= MAX_RECOVERY_PROMPTS) {
+                fix.ended = fix.count >= MAX_TOOL_FIXES && !projector.tools.size ? 'tool-calls' : 'recovery-limit';
+                log(`agent · ${chatId}: tool call could not run (${what}); recovery limit reached, ending the turn`);
                 finishTurn(null);
                 return;
               } else {
-                fix.count += 1; fix.total += 1;
+                fix.count += 1; recoveryPrompts += 1;
                 const text = correctionText(m);
                 log(`agent · ${chatId}: tool call could not run (${what}); correction ${fix.count} of ${MAX_TOOL_FIXES}`);
                 reporter.set({ phase: 'waiting', code: 'fixing-tool-call', text: FIXING_STATUS, key: FIXING_STATUS, values: [], urgent: true });
@@ -1265,27 +1326,12 @@ ${note.text}`, key: note.key, values: note.values, noteReason: 'cut' });
           }
           // A reply the length limit cut (AGENT-LOST): the agent lost what it was writing. Say so in the chat and ask it to carry on in smaller pieces, twice at most.
           if (turn.cutWaiting) { turn.settleTimer = after(300, armSettle); return; }
-          const cut = projector.ended?.kind === 'max-tokens' ? projector.cut() : null;
-          if (cut && turn.goalRun && !turn.stopping && !turn.cutResumeRefused && hasCutFileWrite(cut)
-            && (turn.cuts ?? 0) < MAX_CUT_RETRIES && current?.phase === 'active' && current.activation === 'disarmed'
-            && current.roundsStarted < current.maxGoalRounds) {
-            turn.goalCutPending = true;
-            try {
-              // The Harness admits the next round against the same goal and round cap. A concurrent edit or pause invalidates the revision.
-              await runtime.gw.rpc('goals/resume', { agentId: sessionId, ref: { id: current.id, revision: current.revision } });
-              turn.cuts = (turn.cuts ?? 0) + 1;
-              const note = cutNotice({ ...cut, retrying: true });
-              emit({ type: 'delta', own: true, text: `\n\n${note.text}\n\n`, key: note.key, values: note.values, noteReason: 'cut' });
-            } catch (e) {
-              turn.goalCutPending = false;
-              turn.cutResumeRefused = true;
-              log(`agent · ${chatId}: goal file-write recovery did not resume (${plainGoalError(e)})`);
-            }
-            armSettle();
-            return;
-          }
-          if (cut && !turn.goalRun && !turn.stopping && (cut.calls.length || projector.emittedAny) && (turn.cuts ?? 0) < MAX_CUT_RETRIES) {
-            turn.cuts = (turn.cuts ?? 0) + 1;
+          if (projector.ended?.kind === 'max-tokens' && !turn.goalRun && !turn.stopping && recoveryPrompts < MAX_RECOVERY_PROMPTS) {
+            const cut = projector.cut();
+            // A continuation can preserve an incomplete tool draft or visible answer.
+            // A reasoning-only cutoff has neither; resending at the same effort wastes another decode.
+            if (!cut.calls.length && !finalAnswer) { finishTurn(null); return; }
+            recoveryPrompts += 1;
             const note = cutNotice({ ...cut, retrying: true });
             emit({ type: 'delta', own: true, text: `
 
@@ -1306,20 +1352,13 @@ ${note.text}
             const r = turn.research;
             if (r.waitingStart) { turn.settleTimer = after(300, armSettle); return; }
             const opened = [...projector.tools.values()].filter(x => x.card?.name === 'web_fetch' && x.card.state === 'done').length;
-            const evidence = deepResearch ? researchEvidence(projector.tools.values()) : null;
-            const missing = evidence ? !evidence.complete : opened < 2;
-            const nudge = deepResearch ? 'Continue gathering evidence. Make at least three distinct web_search queries in total and use web_fetch on at least four distinct relevant pages. Do not repeat a refused request. If providers are unavailable, record the limitation and finish your notes.' : RESEARCH_NUDGE;
-            const prompt = r.phase === 'write' ? null : (missing && !r.nudged) ? nudge : researchWritePrompt(researchTopic, evidence);
+            const prompt = r.phase === 'write' ? null : (opened < 2 && !r.nudged) ? RESEARCH_NUDGE : researchWritePrompt(researchTopic);
             if (prompt) {
-              if (prompt !== nudge) { r.phase = 'write'; hideDeltas = false; written.all = ''; reporter.set({ phase: 'waiting', code: 'research-writing', text: 'Writing the answer…', key: 'Writing the answer…', values: [], args: {} }); } else r.nudged = true;
-              if (r.phase === 'write' && evidence && !evidence.complete) emit({ type:'delta', own:true, text:'This is a limited investigation: the minimum of three distinct searches and four page reads was not reached.\n\n' });
+              if (prompt !== RESEARCH_NUDGE) { r.phase = 'write'; hideDeltas = false; written.all = ''; reporter.set({ phase: 'waiting', code: 'research-writing', text: 'Writing the answer…', key: 'Writing the answer…', values: [], args: {} }); } else r.nudged = true;
               r.waitingStart = true;
               fix.texts.add(prompt); fix.since = Date.now();
-              try {
-                if (r.phase === 'write') await researchPhase('write');
-                await runtime.gw.rpc('session/prompt', { request: { requestId: `research-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] } });
-              }
-              catch (error) { r.waitingStart = false; hideDeltas = false; finishTurn(error.message); return; }
+              try { await runtime.gw.rpc('session/prompt', { request: { requestId: `research-${randomUUID()}`, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }] } }); }
+              catch { r.waitingStart = false; hideDeltas = false; finishTurn(null); return; }
               turn.settleTimer = after(500, armSettle);
               return;
             }
@@ -1333,13 +1372,15 @@ ${note.text}
             if (more && !turn.finished && !turn.stopping) { turn.settleTimer = after(700, armSettle); return; }
           }
 
-          if (turn.goalRun && current) { const line = goalEnding(current); if (line) emit({ type: 'delta', text: line }); }
+          if (turn.goalRun && current && (!turn.plan?.evidence?.requirement || turn.plan.evidence.receipt || current.phase !== 'complete')) {
+            const line = goalEnding(current); if (line) emit({ type: 'delta', text: line });
+          }
           if (turn.goalRun) await announceGoal(true);
         }
         finishTurn(null);
       });
     }
-    const goalGet = () => runtime.gw.rpc('goals/get', { agentId: sessionId }).catch(() => undefined);
+    const goalGet = () => boundedRpc(runtime, 'goals/get', { agentId: sessionId }).catch(() => undefined);
     /** The goal's state to the page: a `goal` frame, the SSE event for the bar, and (while a round runs) the status line. */
     async function announceGoal(final = false) {
       const view = await goalGet();
@@ -1352,7 +1393,6 @@ ${note.text}
     turn.announceGoal = announceGoal;
     turn.announceQueue = frame => emit(frame);
     turn.announceQuestion = frame => emit(frame);
-
     turn.steer = async text => {
       const id = `steer-${randomUUID()}`;
       const entry = { message: { id, text, at: new Date().toISOString() }, shown: false };
@@ -1380,8 +1420,10 @@ ${note.text}
       .catch(e => { finishTurn(e.message); })
       .finally(() => clearTimeout(snapshotTimer.t));
     if (turn.finished) return { error: true };
-    if (turn.stopBeforePrompt || c.cancelStart) { projector.ended = { kind: 'aborted', reason: { kind: 'user' } }; finishTurn(null); return { cancelled: true }; }
+    if (turn.stopBeforePrompt) { projector.ended = { kind: 'aborted', reason: { kind: 'user' } }; finishTurn(null); return { cancelled: true }; }
 
+    if (updatePaused) { await finishTurn(null); return { cancelled: true }; }
+    turn.prompted = true;
     if (goal) {
       // A goal run has no prompt of its own: the Harness's goal driver starts the rounds. Everything from now on is ours.
       turn.live = true; turn.goalRun = true;
@@ -1392,15 +1434,15 @@ ${note.text}
           turn.plan = { id: plan.id, once: !!planRun.once };
           const at = currentStep(plan);
           if (at < 0) throw new AgentUnavailable('Every step of this plan is already done.', 'plan-done');
-          if (goal.action === 'resume' && plan.goalStarted) {
+          const recheck = planBrief && goal.action === 'resume' && (await goalGet())?.phase === 'complete';
+          if (goal.action === 'resume' && plan.goalStarted && !recheck) {
+            if (planBrief) turn.plan.evidence = new StepEvidence(workspacePath, requirementOf(plan.steps[at]));
             plans.update(chatId, p => { p.state = 'running'; p.steps[at].state = 'running'; });
-            await startGoal(runtime, sessionId, goal, automaticSkills.context);
-            activateSkills(automaticSkills);
+            await startGoal(runtime, sessionId, goal);
             emit(publishPlan('step', plans.get(chatId)));
           } else await startStep(plan, at);
         } else {
-          await startGoal(runtime, sessionId, goal, automaticSkills.context);
-          activateSkills(automaticSkills);
+          await startGoal(runtime, sessionId, goal);
         }
       } catch (e) { finishTurn(e instanceof AgentUnavailable ? e.message : plainGoalError(e)); return { error: true }; }
       reporter.set({ phase: 'waiting', code: 'reading-prompt', text: 'Reading your message…' });
@@ -1408,56 +1450,55 @@ ${note.text}
     } else if (adopt) {
       // Nothing to send: the Harness already started this turn, and its events are replayed from the one that opened it.
     } else {
-      let prompt = automaticSkills.wrap(message);
-      if (fresh && history.length) prompt = withEarlierConversation(history, prompt);
+      let prompt = message;
+      if (fresh && history.length) prompt = withEarlierConversation(history, message);
       fix.texts.add(prompt); fix.since = Date.now();
       try {
-        if (turn.research) await researchPhase('gather');
-        await runtime.gw.rpc('session/prompt', { request: { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }, ...imageParts(images)] } });
-        activateSkills(automaticSkills);
+        await Promise.race([
+          boundedRpc(runtime, 'session/prompt', { request: { requestId, sessionId, mode: 'queue', content: [{ type: 'text', text: prompt }, ...imageParts(images)] } }),
+          turn.ended.promise,
+        ]);
       } catch (e) {
-        finishTurn(`The agent did not accept the message: ${e.message}`);
-        return { error: true };
+        if (!turn.live && !turn.finished) {
+          if (agentUnreachable(e)) {
+            retireSession(c, sessionId);
+            void boundedRpc(runtime, 'session/cancel', { request: { sessionId } }).catch(() => {});
+          }
+          await finishTurn(`The agent did not accept the message: ${e.message}`);
+          return { error: true };
+        }
       }
     }
     if (!goal && !adopt) reporter.set({ phase: 'waiting', code: 'reading-prompt', text: 'Reading your message…' });
-    turn.prompted = true; turn.promptedAt = Date.now();
-    if (turn.stopBeforePrompt) {
-      // Stop landed in the instant between 'prompt sent' and 'prompt accepted'. A cancel before the turn
-      // starts arms nothing, so wait for the turn to be ours, then cancel it.
-      for (let i = 0; i < 100 && !turn.live && !turn.finished; i++) await new Promise(r => setTimeout(r, 50));
-      if (!turn.finished) await runtime.gw.rpc('session/cancel', { request: { sessionId } }).catch(() => {});
-    }
+    turn.promptedAt = Date.now();
 
     // Wait for the turn, or for the client to leave. Leaving does not stop the turn.
-    const gone = new Promise(r => signal?.addEventListener('abort', () => r('detached'), { once: true }));
+    const gone = signal?.aborted ? Promise.resolve('detached') : new Promise(r => signal?.addEventListener('abort', () => r('detached'), { once: true }));
     const outcome = await Promise.race([turn.ended.promise, gone]);
     if (outcome === 'detached') return { detached: true, sessionId, ended: turn.ended.promise.then(r => ({ ...r, tokensOut: projector.tokensOut })) };
-    return { sessionId, reason: outcome.reason, tokensIn: projector.tokensIn, tokensOut: projector.tokensOut };
+    return { sessionId, reason: outcome.reason, error: !!outcome.failure, tokensIn: projector.tokensIn, tokensOut: projector.tokensOut };
   }
 
   // -- /goal -----------------------------------------------------------------------------------------------
 
   /** Create or resume the chat's goal; the Harness's goal driver then runs the rounds by itself. */
-  async function startGoal(runtime, sessionId, goal, skillContext = '') {
+  async function startGoal(runtime, sessionId, goal) {
     if (goal.action === 'create') {
-      const request = { objective: withGoalContext(goal.objective, skillContext), ...(goal.maxRounds ? { maxGoalRounds: goal.maxRounds } : {}) };
-      await runtime.gw.rpc('goals/create', { agentId: sessionId, request });
+      const request = { objective: goal.objective, ...(goal.maxRounds ? { maxGoalRounds: goal.maxRounds } : {}) };
+      await boundedRpc(runtime, 'goals/create', { agentId: sessionId, request });
       return;
     }
-    let current = await runtime.gw.rpc('goals/get', { agentId: sessionId });
+    const current = await boundedRpc(runtime, 'goals/get', { agentId: sessionId });
     if (!current) throw new AgentUnavailable('There is no goal to continue. Start one with /goal followed by what you want done.', 'goal-none');
-    const objective = withGoalContext(current.objective, skillContext);
-    if (objective !== current.objective) current = await runtime.gw.rpc('goals/edit', { agentId: sessionId, ref: { id: current.id, revision: current.revision }, request: { objective } });
-    await runtime.gw.rpc('goals/resume', { agentId: sessionId, ref: { id: current.id, revision: current.revision } });
+    await boundedRpc(runtime, 'goals/resume', { agentId: sessionId, ref: { id: current.id, revision: current.revision } });
   }
 
-  async function pauseGoal(runtime, sessionId, chatId = null) {
+  async function pauseGoal(runtime, sessionId, chatId = null, signal = null) {
     try {
-      const current = await runtime.gw.rpc('goals/get', { agentId: sessionId });
+      const current = await boundedRpc(runtime, 'goals/get', { agentId: sessionId }, signal);
       if (current && current.phase === 'active') {
-        await runtime.gw.rpc('goals/pause', { agentId: sessionId, ref: { id: current.id, revision: current.revision } });
-        if (chatId) onGoal(chatId, goalObject(await runtime.gw.rpc('goals/get', { agentId: sessionId }).catch(() => undefined)));
+        await boundedRpc(runtime, 'goals/pause', { agentId: sessionId, ref: { id: current.id, revision: current.revision } }, signal);
+        if (chatId) onGoal(chatId, goalObject(await boundedRpc(runtime, 'goals/get', { agentId: sessionId }, signal).catch(() => undefined)));
       }
     } catch { /* no goal service, or nothing to pause */ }
   }
@@ -1465,16 +1506,14 @@ ${note.text}
   /** The goal as the page and the goal bar see it (notes-split-agent3.md), or null. */
   function goalObject(view, chatId = null) {
     if (!view) return null;
-    const disarmed = view.phase === 'active' && view.activation === 'disarmed';
-    const exhausted = disarmed && view.roundsStarted >= view.maxGoalRounds;
     let phase = ['active', 'paused', 'complete', 'blocked'].includes(view.phase) ? view.phase : 'blocked';
-    if (disarmed) phase = exhausted ? 'blocked' : 'paused';
     // A goal that is running a plan (or the points of a goal) shows the plan's title and which step it is on.
     const plan = chatId ? plans.get(chatId) : null;
     const running = plan && plan.goalStarted && ['running', 'paused'].includes(plan.state) ? plan : null;
     const at = running ? running.steps.findIndex(x => x.state !== 'done' && x.state !== 'skipped') : -1;
     const step = running && at >= 0 ? { index: at + 1, total: running.steps.length, text: running.steps[at].text } : null;
-    return { objective: step ? running.title : withoutGoalContext(view.objective), ...(step ? { step } : {}), phase, round: view.roundsStarted ?? 0, maxRounds: view.maxGoalRounds ?? null, ...(phase === 'blocked' ? { blocked: plainBlocker(exhausted ? { code: 'round-limit' } : view.blockedReason) } : {}) };
+    if (planBrief && running?.state === 'paused' && at >= 0 && phase === 'complete' && requirementOf(running.steps[at])) phase = 'paused';
+    return { objective: step ? running.title : String(view.objective ?? ''), ...(step ? { step } : {}), phase, round: view.roundsStarted ?? 0, maxRounds: view.maxGoalRounds ?? null, ...(phase === 'blocked' ? { blocked: plainBlocker(view.blockedReason) } : {}) };
   }
 
   /** The goal of a chat now, from the Harness (null: none, or the agent is not running). */
@@ -1486,6 +1525,7 @@ ${note.text}
 
   /** Pause, edit or remove the goal from the goal bar. Instant; resume runs rounds and goes through the chat stream. */
   async function goalControl({ chatId, action, text }) {
+    allowWork();
     const known = sessionMap[chatId]?.sessionId;
     if (!known || !rt?.hp.running) throw new AgentUnavailable('There is no goal in this chat yet.', 'goal-none');
     const current = await rt.gw.rpc('goals/get', { agentId: known }).catch(() => undefined);
@@ -1497,7 +1537,7 @@ ${note.text}
       else if (action === 'edit') {
         const objective = String(text ?? '').trim().slice(0, 4000);
         if (!objective) throw new AgentUnavailable('A goal needs a few words about what you want done.', 'goal-text');
-        await rt.gw.rpc('goals/edit', { agentId: known, ref, request: { objective: withGoalContext(objective) } });
+        await rt.gw.rpc('goals/edit', { agentId: known, ref, request: { objective } });
       } else throw new AgentUnavailable('That goal action is not known.', 'goal-action');
     } catch (e) { throw e instanceof AgentUnavailable ? e : new AgentUnavailable(plainGoalError(e), 'goal-failed', e.message); }
     if (action === 'clear') { const plan = plans.get(chatId); if (plan && ['running', 'paused'].includes(plan.state)) { plans.update(chatId, p => { p.state = 'stopped'; for (const st of p.steps) if (st.state === 'running') st.state = 'pending'; }); onPlan(chatId, 'stopped', planView(plans.get(chatId))); } }
@@ -1509,8 +1549,7 @@ ${note.text}
   /** The goal's state in plain words. */
   function describeGoal(view) {
     if (!view) return 'No goal is set. Start one with /goal followed by what you want done.';
-    const what = `"${withoutGoalContext(view.objective)}"`;
-    if (view.phase === 'active' && view.activation === 'disarmed') return disarmedGoalEnding(view);
+    const what = `"${view.objective}"`;
     if (view.phase === 'active') return `Working on the goal ${what}.`;
     if (view.phase === 'paused') return `The goal ${what} is paused. Type /goal resume to go on.`;
     if (view.phase === 'complete') return `The goal ${what} is complete.`;
@@ -1553,7 +1592,7 @@ ${note.text}
         if (verb === 'complete') { await runtime.gw.rpc('goals/complete', { agentId: known, ref }); return say('The goal is marked complete.'); }
         if (verb === 'edit') {
           if (!rest) return say('Type /goal edit followed by the new wording of the goal.');
-          await runtime.gw.rpc('goals/edit', { agentId: known, ref, request: { objective: withGoalContext(rest) } });
+          await runtime.gw.rpc('goals/edit', { agentId: known, ref, request: { objective: rest } });
           return say(`The goal now reads: "${rest}".`);
         }
       } catch (e) { return say(plainGoalError(e)); }
@@ -1564,7 +1603,7 @@ ${note.text}
       return runTurn({ ...options, goal: { action: 'resume' }, ...(goalPlan ? { planRun: goalPlan } : {}) });
     }
     // A goal whose own words hold numbered points ("1. ... 2. ... 3. ...") runs point by point, each one reported.
-    const points = parsePoints(text);
+    const points = parsePoints(text, planBrief);
     if (points) {
       const plan = plans.create(chatId, { title: points.title, steps: points.steps, request: text, source: 'goal', state: 'approved' });
       onPlan(chatId, 'approved', planView(plan));
@@ -1608,7 +1647,7 @@ ${note.text}
         ? 'A plan is waiting for you above. Approve it, edit it or reject it, or type /plan followed by something else to make a new one.'
         : 'Type /plan followed by what you want done, for example: /plan build a small pagoda page. I will look around and write a plan; nothing changes until you approve it.');
     }
-    return runTurn({ ...options, message: planPrompt(task), planTask: task, mode: 'plan' });
+    return runTurn({ ...options, message: planPrompt(task, planBrief), planTask: task, mode: 'plan' });
   }
 
   /**
@@ -1617,74 +1656,9 @@ ${note.text}
    */
   async function researchCommand(options) {
     const topic = String(options.line ?? '').trim();
-    if (!topic) return sayOnce(options, options.deep ? 'Type /deepresearch followed by what you want to investigate. I will compare search results and pages, then answer with sources and limits.' : 'Type /research followed by what you want to know, for example: /research how do heat pumps compare with gas boilers. I will search the web, read the pages and answer with sources.');
+    if (!topic) return sayOnce(options, 'Type /research followed by what you want to know, for example: /research how do heat pumps compare with gas boilers. I will search the web, read the pages and answer with sources.');
     if (tools()?.off?.has('search')) return sayOnce(options, 'Research needs web search, which is turned off. Turn it on in Settings, Tools (DuckDuckGo needs no key), then try again.');
-    return runTurn({ ...options, message: researchPrompt(topic, options.deep === true), researchTopic: topic, deepResearch: options.deep === true });
-  }
-
-  /** A real child under an isolated parent: no parent inference or chat mutation. */
-  async function btw({ message, history = [], choice = null, signal, onFrame = () => {} }) {
-    if (tools()?.off?.has('helpers')) throw new AgentUnavailable('Helper assistants are turned off. Enable them in Settings, Tools to use /btw.', 'helpers-off');
-    signal?.throwIfAborted();
-    const { rt: runtime, route } = await ensureRuntime(choice, signal);
-    signal?.throwIfAborted();
-    if (sideRuns.size >= 2) throw new AgentUnavailable('Two side questions are already running.', 'btw-busy');
-    const reservation = {}; sideRuns.add(reservation);
-    let parent, follow, cancel;
-    try {
-      parent = sideParents.find(row => row.generation === runtime.generation && !row.busy);
-      if (!parent) {
-        const made = await createSessionWhenReady(() => runtime.gw.rpc('session/create', { request: { cwd: join(root, 'run'), agentPreset: 'strata-btw' } }), { readyMs: sessionReadyMs, retryMs: sessionRetryMs, cancelled: () => signal?.aborted });
-        signal?.throwIfAborted();
-        if (!made) throw new Error('The side question was stopped.');
-        parent = { id: made.sessionId, generation: runtime.generation, busy: true }; sideParents.push(parent);
-      } else parent.busy = true;
-      const select = effort => runtime.gw.rpc('session/selectModel', { request: { sessionId: parent.id, provider: route.route, model: route.modelId, ...(effort ? { reasoningEffort: effort } : {}) } });
-      let effort;
-      try { await select('off'); effort = 'off'; } catch { await select(null); }
-      await applyMode(runtime, parent.id, 'plan');
-      signal?.throwIfAborted();
-      const prompt = JSON.stringify({ conversation: history, sideQuestion: message });
-      // A never-prompted parent only has a pending model selection. Pass the
-      // resolved route explicitly instead of inheriting its creation default.
-      const receipt = await runtime.gw.rpc('commands/execute', { agentId: parent.id, line: `/strata-btw-start ${JSON.stringify({ prompt, provider: route.route, model: route.modelId, effort })}`, submittedAttachments: [] });
-      if (receipt?.result?.kind !== 'success') throw new Error('The side-question subagent could not start.');
-      const child = JSON.parse(receipt.result.text);
-      if (child.parentSessionId !== parent.id || !child.childSessionId || child.childSessionId === parent.id) throw new Error('The side-question subagent address is invalid.');
-      onFrame({ type: 'btw-agent', ...child });
-      const projector = new TurnProjector({ window: route.contextWindow });
-      let lastSeq = -1, settled = false;
-      await new Promise((resolve, reject) => {
-        const finish = error => { if (settled) return; settled = true; error ? reject(error) : resolve(); };
-        cancel = () => finish(signal?.reason ?? new Error('The side question was stopped.'));
-        signal?.addEventListener('abort', cancel, { once: true });
-        if (signal?.aborted) return cancel();
-        const fold = item => {
-          if (settled) return;
-          if (item.type === 'event') { if (item.event.seq <= lastSeq) return; lastSeq = item.event.seq; }
-          for (const frame of projector.consume(item)) if (['delta', 'reasoning', 'stats'].includes(frame.type)) onFrame(frame);
-          if (item.type === 'event' && item.event.type === 'turn/end') {
-            const reason = item.event.data?.reason?.kind ?? 'completed';
-            if (reason === 'error' || reason === 'blocked' || reason === 'interrupted') return finish(new Error('The side-question subagent could not finish.'));
-            onFrame({ type: 'done', finishReason: reason === 'aborted' ? 'aborted' : 'stop', cancelled: reason === 'aborted', model: route.name, agent: true }); finish();
-          }
-        };
-        follow = runtime.gw.openStream('session/follow', { request: { address: { kind: 'subagent', ...child }, assistantStream: true } }, {
-          onItem: item => { if (item.type === 'snapshot') { for (const row of item.records ?? []) if (row.type === 'event') fold({ type: 'event', event: row.event }); } else fold(item); },
-          onError: () => finish(new Error('Lost contact with the side-question subagent.')),
-          onEnd: () => { if (!settled) finish(new Error('The side-question subagent stream ended early.')); },
-        });
-      });
-    } finally {
-      if (cancel) signal?.removeEventListener('abort', cancel);
-      follow?.close();
-      if (parent) {
-        const ended = await runtime.gw.rpc('commands/execute', { agentId: parent.id, line: '/strata-btw-end', submittedAttachments: [] }).catch(() => null);
-        if (ended?.result?.kind === 'success') parent.busy = false;
-      }
-      sideRuns.delete(reservation); notifyIdle();
-      for (let i = sideParents.length - 1; i >= 0; i--) if (sideParents[i].generation !== runtime.generation) sideParents.splice(i, 1);
-    }
+    return runTurn({ ...options, message: researchPrompt(topic), researchTopic: topic });
   }
 
   const planGone = () => new AgentUnavailable('There is no plan waiting in this chat. Ask for one with /plan followed by what you want done.', 'plan-gone');
@@ -1706,7 +1680,7 @@ ${note.text}
     const plan = planOf(chatId, planId);
     if (action === 'edit') {
       mustBeOpen(plan);
-      const next = editedSteps(steps, plan.steps);
+      const next = editedSteps(steps, plan.steps, planBrief);
       const t = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 80);
       plans.update(chatId, p => { p.steps = next; if (t) p.title = t; p.state = 'proposed'; });
       onPlan(chatId, 'edited', planView(plans.get(chatId)));
@@ -1763,8 +1737,8 @@ ${note.text}
    * carries on.
    */
   async function answerQuestion({ chatId, callId, answers, skip = false }) {
-    const sessionId = sessionMap[chatId]?.sessionId;
-    const key = `${sessionId}:${callId}`;
+    allowWork();
+    const key = `${chatId}:${callId}`;
     const entry = questions.get(key);
     if (!entry || !rt?.hp.running) throw new AgentUnavailable('That question was already answered, or the assistant has gone on.', 'question-gone');
     const outcome = skip ? 'next' : buildAnswer(entry.items, answers);
@@ -1831,6 +1805,7 @@ ${note.text}
   }
 
   async function messageHelper({ chatId, helperId, text, delivery = 'queue' }) {
+    allowWork();
     const clean = String(text ?? '').trim().slice(0, 8000);
     if (!clean) throw new AgentUnavailable('Type a few words for the helper.', 'helper-empty');
     if (!/^[\w.:@-]{1,160}$/.test(String(helperId ?? ''))) throw new AgentUnavailable('That helper is not known.', 'helper-unknown');
@@ -1880,7 +1855,7 @@ ${note.text}
 
   // -- messages typed while a goal runs ----------------------------------------------------------------------
 
-  /** Queue a message for the running goal. It is delivered between steps, or handed back to the page when the goal ends or pauses. */
+  /** Add input to the parent at its next step while the current chat and helpers keep running. */
   async function steerMessage({ chatId, text }) {
     allowWork();
     const turn = chats.get(chatId)?.turn;
@@ -1892,7 +1867,9 @@ ${note.text}
     return turn.steer(clean);
   }
 
+  /** Queue a message for the running goal. It is delivered between steps, or handed back to the page when the goal ends or pauses. */
   function queueMessage({ chatId, text }) {
+    allowWork();
     const turn = chats.get(chatId)?.turn;
     if (!turn || !turn.goalRun || turn.stopping || turn.finished) throw new AgentUnavailable('No goal is running in this chat, so there is nothing to queue behind. Send the message as usual.', 'queue-idle');
     const clean = String(text ?? '').trim().slice(0, 8000);
@@ -1958,6 +1935,7 @@ ${note.text}
 
   /** Answer one pending approval. `decision` is `approve` or `deny`. */
   async function approve({ chatId, callId, decision }) {
+    allowWork();
     const sessionId = sessionMap[chatId]?.sessionId;
     // A helper agent's question carries the helper's session id in front of its call id. Only a helper that belongs to
     // THIS chat's run can be answered from this chat.
@@ -2093,25 +2071,50 @@ ${note.text}
   async function stop(chatId, { waitMs = 20_000 } = {}) {
     const c = chats.get(chatId);
     const turn = c?.turn;
-    if (!turn && c?.starting) { c.cancelStart = true; return { stopped: true, ended: 'cancelled-before-start', ms: 0 }; }
+    if (!turn && c?.starting) {
+      const finished = c.startFinished.promise;
+      if (c.holding && sessionMap[chatId]?.sessionId) retireSession(c, sessionMap[chatId].sessionId);
+      c.startAbort.abort();
+      await finished;
+      return { stopped: true, ended: 'cancelled-before-start', ms: 0 };
+    }
     if (!turn || !rt) return { stopped: false, reason: 'no active turn' };
     const t0 = Date.now();
-    if (!turn.prompted) {
-      // The Harness has not been given the prompt yet, so there is nothing to cancel there.
-      turn.stopBeforePrompt = true;
-      const early = await Promise.race([turn.ended.promise, new Promise(r => setTimeout(() => r(null), 100))]);
-      if (early) return { stopped: true, ended: early.reason?.kind ?? 'aborted', ms: Date.now() - t0 };
+    if (!turn.stopDeadline && !turn.finished) {
+      turn.stopping = true;
+      if (!turn.prompted) {
+        turn.stopBeforePrompt = true;
+        await turn.finish(null);
+      } else {
+        const runtime = rt;
+        const cancel = () => boundedRpc(runtime, 'session/cancel', { request: { sessionId: turn.sessionId } })
+          .then(() => { turn.cancelConfirmed = true; turn.pendingSteers.clear(); }).catch(() => {});
+        turn.stopDeadline = after(waitMs, () => {
+          retireSession(c, turn.sessionId);
+          void cancel();
+          void turn.finish('The assistant did not confirm that it stopped. Your partial answer is kept. You can send another message.');
+        });
+        const pauseSignal = AbortSignal.timeout(Math.min(waitMs, controlRpcMs, 3000));
+        void (async () => {
+          await beforeAbort(() => pauseGoal(runtime, turn.sessionId, chatId, pauseSignal), pauseSignal).catch(() => {});
+          if (turn.finished) return;
+          // Interrupt helpers before cancelling the parent, so their reports do not wake it again.
+          await Promise.allSettled([...turn.children.values()].filter(h => !h.done).map(h => turn.stopChild(h)));
+          // A simultaneous send must reach the inbox before Stop clears it.
+          await Promise.allSettled(turn.steerAdmissions);
+          if (turn.finished) return;
+          await cancel();
+          if (!turn.finished && !turn.parentOpen && !turn.pendingSteers.size && turn.live && [...turn.children.values()].every(h => h.done)) {
+            clearTimeout(turn.settleTimer);
+            turn.settleTimer = after(300, () => {
+              if (!turn.finished && !turn.parentOpen && [...turn.children.values()].every(h => h.done)) void turn.finish(null);
+            });
+          }
+        })().catch(e => log(`agent · stop: ${e.message}`));
+      }
     }
-    turn.stopping = true;
-    await pauseGoal(rt, turn.sessionId, chatId);
-    // Helpers first: a helper still working would otherwise report back and wake the parent again.
-    await Promise.allSettled([...turn.children.values()].filter(h => !h.done).map(h => rt.gw.rpc('subagents/interruptByParent', { childSessionId: h.id, parentSessionId: turn.sessionId, mode: 'continuable' })));
-    await rt.gw.rpc('session/cancel', { request: { sessionId: turn.sessionId } }).catch(e => { if (turn.parentOpen) throw e; });
-    // Nothing is running in the parent (it was waiting for its helpers): the run ends once they are all down.
-    if (!turn.parentOpen) { clearTimeout(turn.settleTimer); turn.settleTimer = after(300, () => { if (!turn.finished && !turn.parentOpen && [...turn.children.values()].every(h => h.done)) turn.finish(null); }); }
-    let timer; const result = await Promise.race([turn.ended.promise, new Promise(r => { timer = after(waitMs, () => r(null)); })]);
-    clearTimeout(timer);
-    if (!result) return { stopped: false, pending: true, reason: 'the turn is still stopping' };
+    const result = await turn.ended.promise;
+    if (result.failure) return { stopped: false, ended: 'unconfirmed', reason: result.failure, ms: Date.now() - t0 };
     return { stopped: true, ended: result.reason?.kind ?? 'unknown', ms: Date.now() - t0 };
   }
 
@@ -2144,8 +2147,10 @@ ${note.text}
     if (c.woken) c.woken = c.woken.filter(w => !w.taken);
     onFrame({ type: 'start', model: last.model, contextMax: last.contextMax, demo: false, remoteModel: last.remoteModel, agent: true, mode: last.mode, sessionId: last.sessionId, requestId: last.requestId, skills: [], resumed: true });
     onFrame({ type: 'resync', content: last.content, reasoning: last.reasoning });
+    for (const message of last.followUps ?? []) onFrame({ type: 'agent-follow-up', message });
     for (const card of last.cards) onFrame({ type: 'agent-tool', tool: card });
-    if (last.skills?.length) onFrame({ type: 'skills-used', skills: last.skills });
+    for (const agent of last.agents ?? []) onFrame({ type: 'agent', agent });
+    for (const frame of last.closingNotes ?? []) onFrame(frame);
     if (last.terminal) onFrame(last.terminal);
     if (!c?.turn) {
       evictLastPayload(last);
@@ -2167,21 +2172,8 @@ ${note.text}
     return Object.keys(sessionMap).map(chatId => ({ chatId, folder: sessionMap[chatId]?.cwd ?? null, pending: pendingFor(chatId) })).filter(c => c.pending.length);
   }
 
-  async function close() {
-    clearIdleReap();
-    for (const c of chats.values()) { c.wake?.close(); c.wake = null; }
-    closed=true;
-    const boot=starting, pending=pendingRuntime, r=rt; rt=null;
-    r?.events?.close(); r?.gw.close(); pending?.gw?.close();
-    // Startup owns a process before it becomes rt. Closing during that window
-    // must stop it and wait for startup to settle, so it cannot revive later.
-    await Promise.all([...new Set([r?.hp,pending?.hp].filter(Boolean))].map(hp=>hp.stop()));
-    if(boot)await boot.catch(()=>{});
-  }
-
-  /** Let go of a chat's Harness session mapping (a task starts every run in a session of its own). */
-
-  // A preparation belongs to this host lifetime; every caller shares it (#7099).
+  // A preparation belongs to this host lifetime. Concurrent windows and the installer
+  // share its result, including an unconfirmed stop. A new host starts a new check.
   function prepareForUpdate() {
     if (preparation) return preparation.then(report => {
       if (!existsSync(report.checkpoint)) throw new Error('The saved update checkpoint is missing.');
@@ -2192,35 +2184,100 @@ ${note.text}
     return preparation;
   }
 
+  /**
+   * The update did not end in an app install (a Control-only update, a failed or cancelled one): this host keeps running, so agent work must work again (#7099).
+   * Without this the pause held until the next host start and every chat turn failed with "Agent work is paused for the Strata update".
+   * It undoes what prepareForUpdate set: the in-memory pause, the cached preparation and the marker file the Harness reads to refuse its tools. The saved
+   * checkpoint stays on disk. Chats the preparation had stopped stay stopped; the next turn starts a new Harness. Never call it after the app installer
+   * took over: that restart is what the pause is for.
+   */
+  async function resumeAfterUpdate() {
+    if (!updatePaused && !preparation) return { resumed: false };
+    // A preparation still stopping helpers settles first, so it cannot set the marker again after this clears it.
+    try { await preparation; } catch { /* a stop that was never confirmed ends here too */ }
+    updatePaused = false;
+    preparation = undefined;
+    try { rmSync(pauseMarker, { force: true }); } catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
+    log('agent · work resumed: the update did not restart Strata');
+    return { resumed: true };
+  }
+
   async function checkpointAndStop() {
     mkdirSync(checkpointDir, { recursive: true, mode: 0o700 });
     writeFileSync(pauseMarker, '', { mode: 0o600 });
     const targets = [...chats.values()];
-    const before = targets.map(c => ({ chatId: c.id, sessionId: sessionMap[c.id]?.sessionId ?? null,
-      cwd: c.wakeOptions?.workspacePath ?? sessionMap[c.id]?.cwd ?? null }));
+    const turns = targets.map(c => ({ c, turn: c.turn, starting: c.starting }));
+    const snapshot = () => turns.map(({ c, turn }) => ({
+      chatId: c.id, sessionId: sessionMap[c.id]?.sessionId, cwd: c.wakeOptions?.workspacePath ?? sessionMap[c.id]?.cwd,
+      plan: plans.get(c.id), queue: queueView(c.id), parent: turn?.updateSnapshot() ?? c.last ?? null
+    }));
+    const before = structuredClone(snapshot());
     const folders = [...new Set(before.map(s => s.cwd).filter(Boolean))];
-    const workspaces = [];
-    for (const cwd of folders) { try { workspaces.push(await workspaceState(cwd)); } catch { /* an unreadable workspace cannot block the update */ } }
-    const checkpoint = await saveCheckpoint(checkpointDir, 'before', { at: new Date().toISOString(), chats: before, workspaces });
     const receipts = [];
-    for (const c of targets) {
-      if (!c.turn) continue;
-      receipts.push({ chatId: c.id, helperId: undefined });
-      try { await stop(c.id); } catch { /* a turn that ended during the snapshot needs no stop */ }
+    const gitState = () => Promise.all(folders.map(workspaceState));
+
+    const until = async (check, ms, reason) => {
+      const end = Date.now() + ms;
+      while (!check()) {
+        if (Date.now() >= end) throw new Error(reason);
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+    };
+    try {
+      await saveCheckpoint(checkpointDir, 'before', { at: new Date().toISOString(), chats: before, workspaces: await gitState() });
+      // Some children may already have finished during the Git snapshot. Include
+      // their own terminal event in the receipt just as for interrupted children.
+      const acknowledged = new Set();
+      for (;;) {
+        const helpers = turns.flatMap(({ c, turn }) =>
+          [...(turn?.children.values() ?? [])].filter(child => !acknowledged.has(child)).map(child => ({ c, turn, child })));
+        if (!helpers.length) break;
+        const results = await Promise.allSettled(helpers.map(async ({ c, turn, child }) => {
+          const receipt = { chatId: c.id, helperId: child.id, confirmed: false };
+          receipts.push(receipt);
+          if (!child.done) await beforeAbort(() => turn.stopChild(child), AbortSignal.timeout(helperStopMs));
+          await until(() => child.confirmedEnd, helperStopMs, 'Helper did not confirm its stop: ' + child.id);
+          receipt.confirmed = true;
+          acknowledged.add(child);
+        }));
+        const refused = results.filter(result => result.status === 'rejected');
+        if (refused.length) throw new Error(refused.map(result => result.reason.message).join(', '));
+      }
+      const parentStops = await Promise.allSettled(turns.map(async ({ c, turn, starting: wasStarting }) => {
+        if (!turn && !wasStarting) return;
+        const receipt = { chatId: c.id, confirmed: false };
+        receipts.push(receipt);
+        if (c.turn || c.starting) {
+          const result = await beforeAbort(() => stop(c.id), AbortSignal.timeout(25_000));
+          if (!result.stopped) throw new Error(result.reason ?? 'Parent did not confirm its stop: ' + c.id);
+          if (turn?.prompted && !turn.cancelConfirmed && !turn.endObserved) throw new Error('Parent did not acknowledge cancellation: ' + c.id);
+          receipt.ended = result.ended;
+        }
+        receipt.confirmed = true;
+      }));
+      const failedParents = parentStops.filter(result => result.status === 'rejected');
+      if (failedParents.length) throw new Error(failedParents.map(result => result.reason.message).join(', '));
+      if (starting) await beforeAbort(() => starting, AbortSignal.timeout(startTimeoutMs));
+      await until(() => targets.every(c => !c.turn && !c.starting && !c.holding), controlRpcMs, 'An agent session is still busy.');
+      for (const { turn } of turns) {
+        if (turn && [...turn.children.values()].some(child => !acknowledged.has(child) || !child.confirmedEnd)) throw new Error('A helper has no confirmed end event.');
+      }
+      const harness = rt?.hp;
+      await close();
+      if (harness?.running || existsSync(join(root, 'harness.pid'))) throw new Error('The Harness process has no confirmed exit.');
+      const checkpoint = await saveCheckpoint(checkpointDir, 'ready', { at: new Date().toISOString(), chats: snapshot(), workspaces: await gitState(), receipts });
+      return { checkpoint, receipts };
+    } catch (error) {
+      const report = await saveCheckpoint(checkpointDir, 'incomplete', { receipts, error: error.message, chats: snapshot() });
+      throw new Error(error.message + ' · ' + report);
     }
-    return { checkpoint, receipts };
   }
 
-  /** The update ended without an app install: lift the pause the preparation set (#7099). */
-  async function resumeAfterUpdate() {
-    if (!updatePaused && !preparation) return { resumed: false };
-    try { await preparation; } catch { /* a stop that was never confirmed ends here too */ }
-    updatePaused = false;
-    preparation = undefined;
-    try { rmSync(pauseMarker, { force: true }); }
-    catch (e) { log(`agent · the update pause marker could not be removed: ${e?.message ?? e}`); }
-    log('agent · work resumed: the update did not restart Strata');
-    return { resumed: true };
+  async function close() {
+    clearIdleReap();
+    for (const c of chats.values()) { c.wake?.close(); c.wake = null; }
+    const r = rt; rt = null;
+    if (r) { r.events?.close(); r.gw.close(); await r.hp.stop(); }
   }
 
   /** Let go of a chat's Harness session mapping (a task starts every run in a session of its own). */
@@ -2243,7 +2300,7 @@ ${note.text}
       ?? null;
   }
 
-  return { prepareForUpdate, resumeAfterUpdate, btw, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats, startingPid: pendingRuntime?.hp.pid ?? null, closed }) };
+  return { prepareForUpdate, resumeAfterUpdate, compactCommand, messageHelper, stopHelper, helperState, answerQuestion, goalState, goalControl, harnessDir, status, turnOf, runningTurns, wokenTurns, attach, runTurn, goalCommand, planCommand, researchCommand, llmTarget, noteToolMarker, setPlanBriefing, resetSession, reopenPlan, skipStep, planGoal, planControl, planState, steerMessage, queueMessage, cancelQueued, takeQueue, forget, approve, setMode, stop, pendingFor, pendingAll, close, sessionOf: chatId => sessionMap[chatId]?.sessionId ?? null, workingFolder: chatId => sessionMap[chatId]?.cwd ?? null, isRunning: chatId => !!chats.get(chatId)?.turn, _debug: () => ({ rt, sessionMap, chats }) };
 }
 
 /** A goal that stopped by itself, in words. */
@@ -2258,13 +2315,7 @@ export function goalEnding(view) {
   if (view.phase === 'complete') return '\n\n*The goal is complete.*';
   if (view.phase === 'blocked') return `\n\n*The goal stopped: ${plainBlocker(view.blockedReason)}*`;
   if (view.phase === 'paused') return '\n\n*The goal is paused. Type /goal resume to go on.*';
-  if (view.phase === 'active' && view.activation === 'disarmed') return `\n\n*${disarmedGoalEnding(view)}*`;
   return '';
-}
-
-function disarmedGoalEnding(view) {
-  if (view.roundsStarted >= view.maxGoalRounds) return `The goal stopped: ${plainBlocker({ code: 'round-limit' })}`;
-  return 'The goal stopped between rounds. Use Resume or type /goal resume to go on.';
 }
 
 /** A goal request the Harness refused, as a sentence. */

@@ -10,10 +10,10 @@
  * Each issue is { level, code, key, line, params, message }: `code` and `params` are what the screen translates (src/lib/run-config-issues.ts),
  * `message` is the same sentence in English for logs and the Details of a refused start.
  */
-import { isQwen36Config } from './q36-run-contract.mjs';
 import { NATIVE_FIELDS } from './native-settings.mjs';
 import { isHy4 } from './hy4.mjs';
-import { isLing32, LING32_MTP_MODE_KEY } from './ling32.mjs';
+import { isLing32 } from './ling32.mjs';
+import { isQwen4 } from './qwen4.mjs';
 import { isInkling } from './inkling.mjs';
 
 /** Every top-level key a run config may carry: what setup writes, what serve/server.py reads, the app's own fields. */
@@ -24,18 +24,18 @@ export const KNOWN_KEYS = new Set([
   'before_load_strict', 'before_load_timeout_s', 'cors_origins', 'trusted_origins', 'allowed_hosts', 'open_browser', 'prevent_sleep',
   'max_queue', 'queue_timeout', 'max_tokens', 'min_tokens', 'answer_room', 'threads', 'replicas', 'replica_cpus', 'replica_load_tokens',
   'elastic', 'elastic_idle_s', 'elastic_mib', 'min_free_vram_mib', 'vram_segment_mib', 'slot_save_path', 'telemetry_read_key', 'batch_telemetry',
-  'reasoning_effort', 'inkling_thinking_budget', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'undeclared_tool_calls', 'codex_compaction_cache',
+  'reasoning_effort', 'inkling_thinking_budget', 'inkling_budget_cap', 'reasoning_close_retry', 'reasoning_loop_recovery', 'repeat_stop_tokens', 'tool_call_recovery', 'codex_compaction_cache',
   'codex_thread_titles', 'expert_profile_save', 'expert_profile_save_every', 'images', 'vision', 'mmproj', 'draft_vocab', 'ui_resource_profile',
-  'thinking', 'engine_ready_s', 'ling32_mtp', 'ling32_spec_block', LING32_MTP_MODE_KEY, 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
-  'hakua_harness', 'native_runner', 'split_engine',
+  'thinking', 'engine_ready_s', 'ling32_mtp', 'ling32_spec_block', 'qwen4_mtp', 'qwen4_mtp_mode', 'qwen4_loop', 'loop_direct_t1', 'ui_vision_enabled', 'ui_vision_chosen', 'ui_context_chosen', 'ui_budget_work_gib', 'shape_title', 'component', 'native', 'uma', 'remote_expert_opt', 'diffusion_model', 'llm', 'vae', 'quant', 'type', 'url', 'timeout_s',
 ]);
 
-const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery']);
+const BOOLS = new Set(['open_browser', 'prevent_sleep', 'elastic', 'env_to_user', 'gpus_asked', 'batch_telemetry', 'tool_call_recovery', 'reasoning_loop_recovery', 'inkling_budget_cap']);
 const NUMBERS = { port: [1, 65535], max_queue: [0, 1e6], queue_timeout: [0, 1e6], threads: [1, 4096], elastic_idle_s: [0, 1e7], min_free_vram_mib: [0, 1e7], inkling_thinking_budget: [0, 1e7] };
 const REASONING = ['low', 'medium', 'high', 'none', 'off'];
 const INKLING_REASONING = ['low', 'medium', 'high', 'none', 'off'];   // Inkling-2-Mini thinks (0.2.21): the same levels as the other local models; none / off turn it off
 const HY4_REASONING = ['none', 'off', 'high', 'max'];
-const LING32_REASONING = ['none', 'off', 'low', 'medium', 'high', 'max'];   // Ling-3.2-Air has no levels: none / off is off, any other word thinks
+const LING32_REASONING = ['none', 'off', 'low', 'medium', 'high', 'max'];
+const QWEN4_REASONING = ['none', 'off', 'low', 'medium', 'high', 'xhigh', 'max'];   // Qwen4-35B-A3B: four levels (off, low, high, xhigh); the other words are put on the nearest one   // Ling-3.2-Air has no levels: none / off is off, any other word thinks
 const SAMPLING = { temperature: [0, 10], top_p: [0, 1], top_k: [1, 64], min_p: [0, 1], presence_penalty: [-10, 10], repetition_penalty: [0, 10], repeat_penalty: [0, 10], frequency_penalty: [-10, 10], penalty_last_n: [0, 1048576], repeat_last_n: [0, 1048576], seed: [0, 4294967295] };
 const WHOLE = new Set(['top_k', 'penalty_last_n', 'repeat_last_n', 'seed']);
 
@@ -115,9 +115,10 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
     } else if (fields.has(key)) {
       const f = fields.get(key);
       if (value === '') continue;
-      if (f.type === 'number' && (typeof value !== 'number' || !Number.isInteger(value) || value < f.min || value > f.max)) add('error', 'whole-range', key, { key, min: f.min, max: f.max, value: show(value) }, `"${key}" must be a whole number from ${f.min} to ${f.max}, not ${show(value)}.`);
+      const maxVal = (key === 'parallel' && isInkling(config)) ? 64 : f.max;
+      if (f.type === 'number' && (typeof value !== 'number' || !Number.isInteger(value) || value < f.min || value > maxVal)) add('error', 'whole-range', key, { key, min: f.min, max: maxVal, value: show(value) }, `"${key}" must be a whole number from ${f.min} to ${maxVal}, not ${show(value)}.`);
       else if (f.type === 'boolean' && typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
-      else if (f.type === 'enum' && !f.choices.includes(value) && !(isQwen36Config(config) && ['cache_type_k', 'cache_type_v'].includes(key) && value === 'f32')) add('error', 'choice', key, { key, choices: f.choices.join(', '), value: show(value) }, `"${key}" must be one of ${f.choices.join(', ')}, not ${show(value)}.`);
+      else if (f.type === 'enum' && !(key === 'drafting' && ((value === 'dfly2' && isHy4(config)) || (value === 'dspark' && isInkling(config)))) && !f.choices.includes(value)) add('error', 'choice', key, { key, choices: f.choices.join(', '), value: show(value) }, `"${key}" must be one of ${f.choices.join(', ')}, not ${show(value)}.`);
       else if (f.type === 'string' && (typeof value !== 'string' || value.length > 256)) add('error', 'text', key, { key }, `"${key}" must be text of at most 256 characters.`);
       else if (f.type === 'array') {
         const list = typeof value === 'string' ? value.split(',').map(v => v.trim()).filter(Boolean) : value;
@@ -127,42 +128,32 @@ export function checkRunConfig(text, { known = KNOWN_KEYS } = {}) {
         const points = value.split(',').map(Number);
         if (!points.length || points.some((n, i) => !Number.isInteger(n) || n < 1 || n >= 48 || (i > 0 && n <= points[i - 1]))) add('error', 'layer-split', key, {}, '"layer_split" points must increase from 1 to 47, for example "16,32", or be "auto".');
       }
-      if (key === 'spin8_native_config' && typeof value === 'string' && (!value.trim() || /[\x00-\x1f]/.test(value))) {
-        add('error', 'text', key, { key }, '"spin8_native_config" must be a non-empty file path.');
-      }
-      if (key === 'spin8_native_sha256' && typeof value === 'string' && !/^[0-9a-f]{64}$/.test(value)) {
-        add('error', 'spin8-sha256', key, { key, value: show(value) }, '"spin8_native_sha256" must be 64 lowercase hexadecimal characters.');
-      }
     } else if (BOOLS.has(key)) {
       if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, `"${key}" must be true or false, not ${show(value)}.`);
     } else if (key in NUMBERS) {
       const [lo, hi] = NUMBERS[key];
       if (typeof value !== 'number' || !Number.isFinite(value) || value < lo || value > hi) add('error', 'number-range', key, { key, min: lo, max: hi, value: show(value) }, `"${key}" must be a number from ${lo} to ${hi}, not ${show(value)}.`);
     } else if (key === 'reasoning_effort') {
-      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : REASONING;
+      const allowed = isInkling(config) ? INKLING_REASONING : isHy4(config) ? HY4_REASONING : isLing32(config) ? LING32_REASONING : isQwen4(config) ? QWEN4_REASONING : REASONING;
       if (!allowed.includes(value)) add('error', 'choice', key, { key, choices: allowed.join(', '), value: show(value) }, `"reasoning_effort" must be one of ${allowed.join(', ')}, not ${show(value)}.`);
-    } else if (key === 'thinking') {   // Ling-3.2-Air: whether a request that says nothing thinks (off unless the file says on)
+    } else if (key === 'thinking') {   // Ling-3.2-Air and Qwen4-35B-A3B: whether a request that says nothing thinks (off unless the file says on)
       if (!['on', 'off'].includes(value)) add('error', 'choice', key, { key, choices: 'on, off', value: show(value) }, `"thinking" must be one of on, off, not ${show(value)}.`);
-    } else if (key === LING32_MTP_MODE_KEY) {
-      const choices = ['auto', 'on'];
-      if (!choices.includes(value)) add('error', 'choice', key, { key, choices: choices.join(', '), value: show(value) }, '"' + key + '" must be auto or on.');
     } else if (key === 'ling32_mtp' || key === 'ling32_spec_block') {
       if (key === 'ling32_mtp' ? (typeof value !== 'string' || !value) : (typeof value !== 'number' || !Number.isInteger(value) || value < 1 || value > 8)) add('error', 'text', key, { key }, key === 'ling32_mtp' ? '"ling32_mtp" must be the path of the MTP sidecar file, in quotes.' : '"ling32_spec_block" must be a whole number from 1 to 8.');
-    } else if (key === 'undeclared_tool_calls') {
-      const choices = ['text', 'call'];
-      if (!choices.includes(value)) add('error', 'choice', key, { key, choices: choices.join(', '), value: show(value) }, `"undeclared_tool_calls" must be one of ${choices.join(', ')}, not ${show(value)}.`);
+    } else if (key === 'effort') {   // Qwen4-35B-A3B: how hard a request that says nothing thinks
+      if (!['off', 'low', 'high', 'xhigh'].includes(value)) add('error', 'choice', key, { key, choices: 'off, low, high, xhigh', value: show(value) }, `"effort" must be one of off, low, high, xhigh, not ${show(value)}.`);
+    } else if (key === 'loop_direct_t1') {   // the server's own Loop option (requests with Effort Off send loop_passes=1)
+      if (typeof value !== 'boolean') add('error', 'bool', key, { key, value: show(value) }, '"loop_direct_t1" must be true or false.');
+    } else if (key === 'qwen4_loop') {
+      if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, '"qwen4_loop" must be the path of the Loop file, in quotes (leave the key out to turn Loop off).');
+    } else if (key === 'qwen4_mtp') {
+      if (typeof value !== 'string' || !value) add('error', 'text', key, { key }, '"qwen4_mtp" must be the path of the MTP sidecar file, in quotes.');
+    } else if (key === 'qwen4_mtp_mode') {
+      if (!['auto', 'on'].includes(value)) add('error', 'choice', key, { key, choices: 'auto, on', value: show(value) }, `"qwen4_mtp_mode" must be one of auto, on, not ${show(value)}.`);
     } else if (key === 'gpu') {
       const ok = Number.isInteger(value) && value >= 0 || Array.isArray(value) && value.length > 0 && value.every(n => Number.isInteger(n) && n >= 0);
       if (!ok) add('error', 'gpu', key, {}, '"gpu" must be a graphics card number such as 0, or a list such as [0, 1].');
     }
-  }
-  const hasSpin8Cfg = typeof config.spin8_native_config === 'string' && config.spin8_native_config.trim() !== '';
-  const hasSpin8Sha = typeof config.spin8_native_sha256 === 'string' && config.spin8_native_sha256.trim() !== '';
-  if (hasSpin8Cfg !== hasSpin8Sha) {
-    add('error', 'spin8-pair', hasSpin8Cfg ? 'spin8_native_config' : 'spin8_native_sha256', {}, '"spin8_native_config" and "spin8_native_sha256" must be set together.');
-  }
-  if (config.spin8_mode === 'off' && hasSpin8Cfg) {
-    add('error', 'spin8-off-capsule', 'spin8_native_config', {}, '"spin8_native_config" cannot be used when "spin8_mode" is "off".');
   }
   return { ok: !issues.some(i => i.level === 'error'), issues };
 }
