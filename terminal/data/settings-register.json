@@ -11077,7 +11077,7 @@
     },
     {
      "file": "engine/src/prefill/kernels.cu",
-     "line": 3069,
+     "line": 3699,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -49373,6 +49373,76 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSE_COMBINE_WRITE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 3455,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md"
+   ],
+   "first_commit": "w4-pf-hc-write-combine",
+   "first_date": "2026-12-06",
+   "since": "v0.2.19",
+   "last_commit": "w4-pf-hc-write-combine",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "prefill",
+   "note": "Desktop sm_120 default (=0 opt-out): 1-block-per-token bit-exact fused FP32 moe_combine + gr_write_norm_rs (zero bo DRAM round-trip, 100% KL=0.000000).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_FUSE_INJECT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1006,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md"
+   ],
+   "first_commit": "w4-pf-hc-write-combine",
+   "first_date": "2026-12-06",
+   "since": "v0.2.19",
+   "last_commit": "w4-pf-hc-write-combine",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in CUDA (=1 fuse, =2 live parity check vs bf16_proj) fusing next-half HC inject dot product into gr_write_norm_rs_tok_kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_GEMM",
    "backends": [
     "cuda-hip",
@@ -50661,6 +50731,41 @@
    "status": "rollback",
    "owner": "q4lite",
    "note": "RTX 5090 / RTX PRO 6000 (170 / 188 SMs) take the 128-row fused tile from 112 routed rows an expert, as the 100-149 SM cards do, for the wide K-quant pairs only (Qwen4's UD-Q4_K_XL in the q4_lite build; the 4K-token prompt of 128 rows an expert ran the 64-row tile before). Same output bits at either tile. On by default in the q4_lite build, off in every other shape; 0 turns it off, 1 turns it on.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_SG_DOT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 993,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md"
+   ],
+   "first_commit": "w4-pf-hc-write-combine",
+   "first_date": "2026-12-06",
+   "since": "v0.2.19",
+   "last_commit": "w4-pf-hc-write-combine",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in CUDA vectorized BF16 dot-product kernel for shared-expert scalar gate m.sg (replacing N=1 cublasGemmEx).",
    "retire_after": "",
    "retired_in": ""
   },

@@ -941,6 +941,60 @@ template <> __device__ __forceinline__ void kq_lean_expand<T_Q6_K>(const uint32_
 }
 #endif
 
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Unified coalesced FP32 down-projection epilogue aliasing wt SMEM (1,152 B/warp <= 2 * WT_BYTES for every WW/NT/F16).
+// Stages 8x32 FP32 into padded stride-36 SMEM (144 B/row, 0 bank conflicts), releasing all 32 acc regs immediately,
+// then performs coalesced float4 (128 B/row full cache line, 100% bit-exact) stores.
+constexpr int kDownEpBytes = 1152;
+template <int WW, int NB, bool HAS_SCALE>
+__device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ smem_base, float* __restrict__ dm,
+                                                        const float (&acc)[4][NB][4], int row0, int nrows, int rbase,
+                                                        float scale) {
+    static_assert((kMoeEmbd & 7) == 0, "down_epilogue_coalesced requires kMoeEmbd % 8 == 0");
+    const int ep_tid = threadIdx.x;
+    const int ep_lane = ep_tid & 31;
+    const int ep_warp = ep_tid >> 5;
+    const int ep_g = ep_lane >> 2;
+    const int ep_tig = ep_lane & 3;
+    const int ep_wf = ep_warp % WW;
+    const int ep_nb0 = 16 * (ep_warp / WW);
+    const bool ep_on1 = ep_nb0 + 8 < nrows;
+    float* ep32 = reinterpret_cast<float*>(smem_base + ep_warp * kDownEpBytes);
+    const int col_base = rbase + 64 * ep_wf;
+    const int c_lane = ep_lane & 7;
+    const int r_off = ep_lane >> 3;
+#pragma unroll
+    for (int n = 0; n < NB; ++n) {
+        if (n == 0 || (n == 1 ? ep_on1 : (ep_nb0 + 8 * n < nrows))) {
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+#pragma unroll
+                for (int ii = 0; ii < 2; ++ii) {
+#pragma unroll
+                    for (int q = 0; q < 4; ++q) {
+                        float v = acc[2 * p + ii][n][q];
+                        if constexpr (HAS_SCALE) v *= scale;
+                        ep32[(2 * ep_tig + (q & 1)) * 36 + 16 * ii + 8 * (q >> 1) + ep_g] = v;
+                    }
+                }
+                __syncwarp();
+                const int col = col_base + 32 * p + 4 * c_lane;
+#pragma unroll
+                for (int rh = 0; rh < 2; ++rh) {
+                    const int lr = r_off + 4 * rh;
+                    const int r = ep_nb0 + 8 * n + lr;
+                    if (r < nrows) {
+                        const float4 v4 = *reinterpret_cast<const float4*>(ep32 + lr * 36 + 4 * c_lane);
+                        *reinterpret_cast<float4*>(dm + (size_t) (row0 + r) * kMoeEmbd + col) = v4;
+                    }
+                }
+                __syncwarp();
+            }
+        }
+    }
+}
+#endif
+
 template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WideBatch>;
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
@@ -1346,8 +1400,14 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                 }
             }
         }
-        if (!on0) continue;
-        if (GU) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+        constexpr bool COALESCED_EP = !GU && !(WW == 2 && !SWT && has_min(WT));
+#else
+        constexpr bool COALESCED_EP = false;
+#endif
+        if constexpr (COALESCED_EP) __syncthreads();
+        if (on0) {
+        if constexpr (GU) {
             // SwiGLU of feature (WR / 2) fb + 32 wf + 8 i + g (lane g of m tile i: rows 64 wf + 16 i + g and + 8), tile
             // rows nb0 + 8 n + 2 tig + c; H to int8 per row over the warp's 32 features (one 32-value half-block of the
             // down product's K)
@@ -1411,6 +1471,13 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                     }
                 }
             }
+        } else if constexpr (COALESCED_EP) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+            static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) 2 * WT_BYTES,
+                          "down epilogue warp staging must fit inside wt double-buffer");
+            const float scale = (WT == T_NVFP4) ? t_down : 1.0f;
+            down_epilogue_coalesced<WW, 2, WT == T_NVFP4>(smem, dm, acc, row0, nrows, rbase, scale);
+#endif
         } else {
 #pragma unroll
             for (int i = 0; i < 4; ++i)
@@ -1428,6 +1495,8 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                     }
                 }
         }
+        }
+        if constexpr (COALESCED_EP) __syncthreads();
     }
 #endif
 }
