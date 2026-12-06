@@ -37303,7 +37303,7 @@
    "reads": [
     {
      "file": "engine/src/ling32/ling32_tier_store.cu",
-     "line": 707,
+     "line": 708,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -43613,6 +43613,39 @@
    "status": "rollback",
    "owner": "",
    "note": "9th-route Q8_0 shared expert folded into q4_lite MoE fused gate/up and down PDL launches (default ON desktop sm_120, 0-ULP exact to shared_expert_multi; =0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MOE_W64_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/moe_tc_kq_w64.cuh",
+     "line": 707,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "default",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "core",
+   "note": "On desktop sm_120 (W64): Hot/Cold cnt>8 disjoint split + O(1) tile-split Swap-AB INT8 TC grouped MoE for K-quants (Q4_K/Q5_K/Q6_K) at wide verify windows. Default 5 (T>=32 hot cnt>8 in TC, cold<=8 in mode-8, 8x smaller grid), 6 (T>=48 hot/cold), 7 (T>=32 hot/cold hybQ6), 1..4 (all-TC), 0 disables; opt-in on other sm_80+/sm_121 GPUs.",
    "retire_after": "",
    "retired_in": ""
   },
