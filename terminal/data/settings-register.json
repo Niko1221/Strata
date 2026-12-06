@@ -2236,6 +2236,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_ASYNC_COMMIT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17980,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "w4-batch-unlock",
+   "first_date": "2026-12-06",
+   "since": "v0.2.20",
+   "last_commit": "w4-batch-unlock",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "program",
+   "note": "Overlap asynchronous batch commit_slot_prefixes_async on cs_ behind per-slot DFlash2/MTP drafting (0 disables for A/B).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_ATTN_ROWS",
    "backends": [
     "cuda-hip",

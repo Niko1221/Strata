@@ -43,7 +43,7 @@ int main() {
     unset("STRATA_EMULATE_CC");
     unset("STRATA_Q4_OPT");
 #ifdef STRATA_Q4_OPT
-    constexpr size_t kSm120Base = 14;
+    constexpr size_t kSm120Base = 17;
 #else
     constexpr size_t kSm120Base = 12;
 #endif
@@ -113,8 +113,12 @@ int main() {
 #ifdef STRATA_Q4_OPT
         CHECK(find(t, "STRATA_GRAPH_PRIO") && *find(t, "STRATA_GRAPH_PRIO") == "1");
         CHECK(find(t, "STRATA_LFUSE_PAIR") && *find(t, "STRATA_LFUSE_PAIR") == "0");
+        CHECK(find(t, "STRATA_BATCH_SIDE_MIXER") && *find(t, "STRATA_BATCH_SIDE_MIXER") == "1");
+        CHECK(find(t, "STRATA_BATCH_QSA_STREAM_OPT") && *find(t, "STRATA_BATCH_QSA_STREAM_OPT") == "1");
+        CHECK(find(t, "STRATA_BATCH_SLOT_RUNS") && *find(t, "STRATA_BATCH_SLOT_RUNS") == "1");
 #else
         CHECK(!find(t, "STRATA_GRAPH_PRIO") && !find(t, "STRATA_LFUSE_PAIR"));
+        CHECK(!find(t, "STRATA_BATCH_SIDE_MIXER") && !find(t, "STRATA_BATCH_QSA_STREAM_OPT") && !find(t, "STRATA_BATCH_SLOT_RUNS"));
 #endif
         CHECK(!find(t, "STRATA_VERIFY_DEVICE_HITS") && !find(t, "STRATA_ADAPT_FETCH"));
         // <= 16 GiB gets ADAPT_FETCH=2; > 16 GiB (RTX 5090 32 GB / RTX PRO 5000) gets VERIFY_DEVICE_HITS=1
@@ -344,7 +348,7 @@ int main() {
     // sm_120: STRATA_DF_PLE=1 is gated cleanly on CUDA 13.0+ (cudart_version >= 13000)
     {
 #ifdef STRATA_Q4_OPT
-        constexpr size_t kSm120PleBase = 14;
+        constexpr size_t kSm120PleBase = 17;
 #else
         constexpr size_t kSm120PleBase = 12;
 #endif

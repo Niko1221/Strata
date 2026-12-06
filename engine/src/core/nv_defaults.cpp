@@ -159,6 +159,10 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         if (strata::core::q4_opt_enabled()) {
             t.push_back({"STRATA_GRAPH_PRIO", "1"});
             t.push_back({"STRATA_LFUSE_PAIR", "0"});
+            // Unlock batch mixer overlap (GDN/QSA side streams), multi-slot QSA stream opt, and contiguous slot runs.
+            t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
+            t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
+            t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
         }
 #endif
         // CUDA 13.0+ bit-exact windowed PLE post-ops + history snapshot on verify layer 1 (STRATA_DF_PLE=0 turns it off).
