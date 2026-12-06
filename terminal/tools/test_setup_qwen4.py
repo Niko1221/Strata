@@ -127,6 +127,12 @@ class Offered(unittest.TestCase):
 
 
 class Fetch(unittest.TestCase):
+    def test_missing_own_file_is_refused_without_download(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "download") as download:
+            with self.assertRaises(SystemExit):
+                setup.qwen4_fetch(ns(gguf_dir=d), qwen4_family.PLE_FILES["Q4"], Path(d), True)
+            download.assert_not_called()
+
     def test_no_source_is_a_plain_failure_naming_the_variable(self):
         with qwen4_switch(False), tempfile.TemporaryDirectory() as d, self.assertRaises(SystemExit):
             with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
