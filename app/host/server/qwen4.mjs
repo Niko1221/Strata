@@ -16,12 +16,12 @@ export const QWEN4_FAMILY = 'qwen4-35b-a3b';
 export const QWEN4_COMPONENT = 'strata-q4-lite';
 /** The builds (terminal/strata_control/qwen4_family.py BUILDS). */
 export const QWEN4_MODELS = ['Compact', 'Balanced', 'Ultra'];
-/** Unsloth's GGUF builds (owner, 2026-12-04: "all quants able to be picked"; qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD), run by the same engine with the same flow for every quant. Never the recommended
- *  build, no PLE file of their own (shard 2 holds the table), the picture reader is mmproj-BF16.gguf; the host reads `--vision` and `--loop` from the args exactly as for the other builds. The model's name in a run config is
- *  qwen4-35b-a3b-ud-q4_k_xl / -ud-iq4_xs / -ud-iq3_xxs. */
-export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS']);
+/** The GGUF builds: Unsloth's three quants (owner, 2026-12-04: "all quants able to be picked") plus ISTA-DASLab's GSQ-RCO packs, IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S (qwen4_family.GGUF_BUILDS, the first is the default pick GGUF_BUILD), run by the same
+ *  engine with the same flow for every quant. Never the recommended build, no PLE file of their own (the second file holds the table: Unsloth's shard 2, the GSQ-RCO packs' own n-gram table), the picture reader is
+ *  mmproj-BF16.gguf; the host reads `--vision` and `--loop` from the args exactly as for the other builds. The model's name in a run config is qwen4-35b-a3b-ud-q4_k_xl / -ud-iq4_xs / -ud-iq3_xxs / -gsq-rco-<quant>. */
+export const QWEN4_GGUF_BUILDS = Object.freeze(['UD-Q4_K_XL', 'UD-IQ4_XS', 'UD-IQ3_XXS', 'GSQ-RCO-IQ2_S', 'GSQ-RCO-Q2_K_XL', 'GSQ-RCO-IQ3_XXS', 'GSQ-RCO-IQ3_S']);
 export const QWEN4_GGUF_BUILD = QWEN4_GGUF_BUILDS[0];
-export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)' });
+export const QWEN4_GGUF_TITLES = Object.freeze({ 'UD-Q4_K_XL': 'UD-Q4_K_XL (Unsloth GGUF)', 'UD-IQ4_XS': 'UD-IQ4_XS (Unsloth GGUF)', 'UD-IQ3_XXS': 'UD-IQ3_XXS (Unsloth GGUF)', 'GSQ-RCO-IQ2_S': 'GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)', 'GSQ-RCO-Q2_K_XL': 'GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_XXS': 'GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)', 'GSQ-RCO-IQ3_S': 'GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)' });
 export const QWEN4_GGUF_TITLE = QWEN4_GGUF_TITLES[QWEN4_GGUF_BUILD];
 export const QWEN4_ALL_BUILDS = [...QWEN4_MODELS, ...QWEN4_GGUF_BUILDS];
 /** The canonical GGUF build a model name means ("qwen4-35b-a3b-ud-iq4_xs" or "UD-IQ4_XS" -> "UD-IQ4_XS"), else null. */
@@ -90,7 +90,7 @@ export function qwen4BuildOfConfig(config) {
   if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
-  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
+  const trunk = /trunk40-(UD-IQ4_XS|UD-IQ3_XXS|GSQ-RCO-IQ2_S|GSQ-RCO-Q2_K_XL|GSQ-RCO-IQ3_XXS|GSQ-RCO-IQ3_S)\.gguf$/i.exec(file);       // the trunk view of a quant other than the default (qwen4_family.gguf_trunk_view)
   return /\.gguf$/i.test(file) ? (trunk ? qwen4GgufBuildOf(trunk[1]) : QWEN4_GGUF_BUILD) : null;
 }
 /** Loop is supported for the build and backend this run config names. */

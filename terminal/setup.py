@@ -11184,7 +11184,7 @@ QWEN4_FAMILIES = {
         "license": qwen4_family.LICENSE_NOTE,
         "models": {**{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-qwen4_fit.disk_gb(b, "Q4", False, False, False) // 1))} for b in qwen4_family.BUILDS},
                    # Unsloth's GGUF quants (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): never recommended by the rule; the second file holds the PLE table
-                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.GGUF_PLE_BYTES) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
+                   **{b: {"about": qwen4_family.BUILD_ABOUT[b], "ram_gb": int(-(-(qwen4_fit.gguf_trunk_bytes(b) + qwen4_fit.gguf_ple_bytes(b)) // 10 ** 9))} for b in qwen4_family.GGUF_BUILDS}},
     }
 }
 
@@ -11315,7 +11315,7 @@ def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
     pinned = qwen4_family.gguf_files(build)[role][1]
     if pinned:
         return int(pinned)
-    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.GGUF_PLE_BYTES, "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
+    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.gguf_ple_bytes(build), "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
 
 
 def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
@@ -11336,7 +11336,10 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
         slots = F.gguf_expert_slots(vram_gib)
         warnings.append(f"A card of {vram_gib:.0f} GB holds only part of {build}" + (f" (about {slots} of the {F.GGUF_EXPERT_SLOTS_TOTAL} expert slots)" if slots else "") + "; the rest of the model is read from RAM, which is slower.")
     if not unified and ram_gib is not None and float(ram_gib) < F.GGUF_RAM_NEED_GIB and mode != "drive":
-        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the 10.7 GiB PLE table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
+        warnings.append(f"{build} runs best with about {F.GGUF_RAM_NEED_GIB:.0f} GB of RAM (the experts that do not fit the card and the "
+                        f"{F.gguf_ple_bytes(build) / 2 ** 30:.1f} GiB n-gram table are held there); this PC has {float(ram_gib):.0f} GB, so it may be slow.")
+    if (note := qwen4_family.gsq_engine_note(build)):      # GSQ-RCO's 2-bit down experts need an engine that has their kernels (GSQ_ENGINE_MIN)
+        warnings.append(note)
     dl = qwen4_gguf_download_gb(vision, mtp, loop, build)
     if disk_free_gb is not None and disk_free_gb < dl + F.DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
@@ -11345,15 +11348,17 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
 
 
 def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
-    """Where one file of a GGUF build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
+    """Where one file of a GGUF build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then the repo this build's
+    file lives in (Unsloth's repo for the shared files, ISTA-DASLab's for the GSQ-RCO build's own shard and n-gram table)."""
     name = qwen4_family.gguf_files(build)[role][0]
     remote = qwen4_family.gguf_remote(build).get(role, name)
+    repo, revision = qwen4_family.gguf_repo(role, build)
     out: list = []
     for src in qwen4_family.sources():
         listed = (src.get("files") or {}).get(name)
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
-    out.append(f"https://huggingface.co/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")
+    out.append(f"https://huggingface.co/{repo}/resolve/{revision or 'main'}/{remote}")
     return out
 
 
@@ -11450,9 +11455,9 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
 
 
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
-    """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
-    the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
-    qwen4_family.gguf_engine_args (the same for every quant)."""
+    """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS -- Unsloth's quants -- or ISTA-DASLab's GSQ-RCO packs, IQ2_S / Q2_K_XL / IQ3_XXS / IQ3_S, community-supported), run by the same engine of the shape
+q4_lite: the two published parts (the second holds the PLE table: Unsloth's shard 2, shared by the three Unsloth quants, or GSQ-RCO's own n-gram table), the picture reader and the MTP drafter when wanted,
+the trunk view and the pack prepared at install, the engine arguments from qwen4_family.gguf_engine_args (the same shape for every quant)."""
     qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + model + " file for the engine", model)       # before anything is downloaded
     if ple_asked:
         warn(f"--ple does not apply to {model}: its second file holds the PLE table")

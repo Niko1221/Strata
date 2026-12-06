@@ -29,9 +29,9 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS")      # the same three as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
-GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
+GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size; gguf_ple_bytes(build) for a build that ships its table another way
 GGUF_MMPROJ_BYTES = 902_822_144            # mmproj-BF16.gguf, the real size
 GGUF_MTP_BYTES = 923 * 2 ** 20            # the BF16-route drafter runtime (#7779, built at install): 923 MiB on the card (the Unsloth Q8_0 sidecar's 1.95 GB is no longer used)
 GGUF_MTP_FETCH_BYTES = 5_200_000_000       # ESTIMATE: the BF16 `mtp.*` tensors of the Qwen repo that the install reads by range requests (the fused experts dominate); temporary, deleted once the runtime is built
@@ -268,11 +268,17 @@ def gguf_vram_min_gib(build: str | None = None) -> float:
     return float(gguf_quant(build)["vram_min_gib"])
 
 
+def gguf_ple_bytes(build: str | None = None) -> int:
+    """The build's n-gram table in bytes: Unsloth's shard 2 (11.5 GB IQ4_NL) for the three UD quants, the GSQ-RCO pack's own table on its own (41 GB BF16,
+    the same 16,003,584 rows as the .strata PLE files)."""
+    return int(gguf_quant(build).get("ple_bytes") or GGUF_PLE_BYTES)
+
+
 def gguf_plan(vram_gib: float | None, ram_gib: float | None, *, unified: bool = False, ctx: int | None = None, mtp: bool = True, loop: bool = False, kv: str | None = None, build: str | None = None) -> tuple[float, float, str]:
     """(video memory need GiB, RAM need GiB, mode) of the UD-Q4_K_XL build: the trunk (+ drafter, Loop file) + the K/V memory of `ctx` + the working memory on the card; the PLE table (shard 2) and what does
     not fit the card in RAM (or in the one pool).  setup.qwen4_gguf_advise and kv_fits use this one rule."""
     need = (gguf_trunk_bytes(build) + (GGUF_MTP_BYTES if mtp else 0) + (LOOP_BYTES if loop else 0)) / GIB + kv_gib(ctx, kv=kv) + WORK_GIB
-    ple = GGUF_PLE_BYTES / GIB
+    ple = gguf_ple_bytes(build) / GIB
     if unified:
         pool = float(vram_gib or ram_gib or 0.0)
         return need, need + ple + UMA_RESERVE_GIB, "unified" if need + ple <= pool - UMA_RESERVE_GIB else "drive"

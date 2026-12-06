@@ -53,6 +53,11 @@ class TheTerminalMenu(unittest.TestCase):
                 # Hy4-Flash uses its own rank-cut placement rule (strata_control/hy4_fit.py, pinned by test_hy4_fit.py), which reserves OS/Engram/KV room.
                 self.assertIn((r.verdict, r.words), ((FITS, "fits"), (SLOWER, "may run slower")), (family, model))
                 continue
+            if family == "qwen4-35b-a3b" and model.startswith("GSQ-RCO-"):
+                # GSQ-RCO ships its n-gram table as BF16 (41 GB) instead of IQ4_NL (11.5 GB), so qwen4_fit.gguf_plan counts ~44 GiB of RAM for it: the trunk fits
+                # the 31 GB card, the table and the experts that spill do not fit 63 GB of RAM - the row says so.
+                self.assertEqual((r.verdict, r.words), (SLOWER, "may run slower"), (family, model, r.fit_gb))
+                continue
             want = FITS if r.fit_gb <= 63.0 else SLOWER
             self.assertEqual((r.verdict, r.words), (want, "fits" if want == FITS else "may run slower"), (family, model, r.fit_gb))
         if ("hy4-flash", "SQ-64") in rows:

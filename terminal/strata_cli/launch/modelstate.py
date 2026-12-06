@@ -239,7 +239,7 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
         if family in ("hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"):
             from strata_control import hy4_family, inkling_family, ling32_family, qwen4_family
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
-            if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, in two shards (shard 2 holds the PLE table), the MTP gguf, the picture reader
+            if family == "qwen4-35b-a3b" and fam_mod.is_gguf_build(model):      # a GGUF build (the three Unsloth quants, ISTA-DASLab's GSQ-RCO packs): the published file in two parts (the second holds the PLE table - GSQ-RCO's own n-gram table, not Unsloth's shared shard), the MTP runtime, the picture reader
                 from strata_control import qwen4_fit
                 gfiles = fam_mod.gguf_files(model)
                 st.on_disk_gb = sum(p.stat().st_size for p in (folder / gfiles[r][0] for r in ("shard1", "shard2")) if p.is_file()) / 1e9

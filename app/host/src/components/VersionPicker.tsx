@@ -40,7 +40,7 @@ function plainVersionHint(v: CatalogVersion): string {
   if (/^SQ-20\b/.test(m)) return 'Highest quality pack';
   if (/^SQ-15\b/.test(m)) return 'Balanced quality & speed';
   if (/^SQ-10\b/.test(m)) return 'Compact & fast pack';
-  if (/^(IQ1|IQ2|Q2_)/.test(m)) return 'Compact · fastest';
+  if (/^(IQ1|IQ2|Q2_|GSQ-RCO-IQ2|GSQ-RCO-Q2)/.test(m)) return 'Compact · fastest';
   if (/^(IQ3|Q3_|GSQ-RCO-IQ3)/.test(m)) return 'Balanced speed & quality';
   if (/^(IQ4|Q4_|UD-Q4)/.test(m)) return 'High accuracy';
   if (/^(Q5|Q6|Q8)/.test(m)) return 'Maximum detail';

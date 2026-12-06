@@ -492,13 +492,14 @@ class Quants(unittest.TestCase):
                     cfg = R.derive_config(base, chosen, bool_flags=tune_knobs.BOOL_FLAGS, log="x.log")
                     self.assertEqual(cfg[F.LOOP_CONFIG_KEY], str(td / F.LOOP_FILE), b)
 
-    def test_adopt_finds_each_quant_by_its_own_trunk_view_and_the_shared_shard_2(self):
+    def test_adopt_finds_each_quant_by_its_own_trunk_view_and_its_own_second_file(self):
         for b in F.GGUF_BUILDS:
             with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
                 td = Path(td)
                 folder = td / "models" / FAM
                 folder.mkdir(parents=True)
-                for name in (F.gguf_trunk_view(b), F.GGUF_FILES["shard2"][0], F.GGUF_FILES["mmproj"][0]):
+                ple = F.gguf_files(b)["shard2"][0]                                              # Unsloth's three share one shard 2; GSQ-RCO ships its own n-gram table
+                for name in (F.gguf_trunk_view(b), ple, F.GGUF_FILES["mmproj"][0]):
                     (folder / name).write_bytes(b"x")
                 (folder / F.GGUF_MTP_RT).mkdir()
                 tag = F.model_key(b)
@@ -509,7 +510,7 @@ class Quants(unittest.TestCase):
                                            pack_name=tag)
                 self.assertEqual(problems, [], b)
                 self.assertEqual(value(cfg["args"], "--native"), str(folder / F.gguf_trunk_view(b)))
-                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / F.GGUF_FILES["shard2"][0]))
+                self.assertEqual(value(cfg["args"], "--ple-gguf"), str(folder / ple))
                 self.assertEqual(value(cfg["args"], "--max-context"), "1048576")
                 self.assertEqual(cfg["model_name"], tag)
                 self.assertEqual(cfg["exe"], "component:strata-q4-lite")
@@ -544,7 +545,7 @@ class Quants(unittest.TestCase):
                 cat.installed_config.return_value = None
                 st = modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="auto", use_installed=False)
                 self.assertEqual([p.kind for p in st.parts], ["weights", "mtp", "mmproj"], b)
-                (folder / F.GGUF_FILES["shard2"][0]).write_bytes(b"x")                              # the shared shard 2 alone does not complete this quant
+                (folder / F.gguf_files(b)["shard2"][0]).write_bytes(b"x")                        # the second file (the n-gram table) alone does not complete this quant
                 (folder / F.GGUF_FILES["mmproj"][0]).write_bytes(b"x")
                 self.assertIn("weights", [p.kind for p in modelstate.assess(cat, FAM, b, vision="on", data_dir=td, rows=[], mtp="off", use_installed=False).parts], b)
                 (folder / F.gguf_files(b)["shard1"][0]).write_bytes(b"x")

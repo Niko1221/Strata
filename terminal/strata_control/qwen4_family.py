@@ -329,25 +329,77 @@ BUILD_ABOUT = {
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
     "UD-IQ3_XXS": "Unsloth's UD-IQ3_XXS GGUF of the model (community-supported): the smallest, for 12 to 16 GB cards; prepared for the engine at install",
+    "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model (community-supported): its own quantizer moves the bits to where they pay, so one layer mixes 2-bit and 3-bit experts; prepared for the engine at install",
+    "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model (community-supported): the smallest GSQ-RCO pack; prepared for the engine at install",
+    "GSQ-RCO-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model (community-supported): prepared for the engine at install",
+    "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model (community-supported): the largest GSQ-RCO pack; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
 }
+
+# ---- the GGUF builds that are not Unsloth's: ISTA-DASLab's GSQ-RCO packs of the same model (IQ2_S, Q2_K_XL, IQ3_XXS, IQ3_S) ----
+# The lab's own quantizer (GSQ + RCO), the one that made Qwen3.8-Flash-Next's GSQ-RCO sizes.  Strata's Q4-INTAKE pass over its published file
+# (terminal/tools/qwen4_intake.py, 2026-12-06, at the revision below): arch qwen4exp, 2048 x 512 x 40 layers x 256 experts x 8 selected, 110,676 routed
+# tensors, 912 split tensors, the experts IQ3_XXS 16,384 / IQ3_S 16,384 / IQ4_XS 16,384 / IQ1_M 16,384 / IQ2_XXS 16,380 / IQ2_XS 16,380 / IQ2_S 16,380,
+# MTP Q8_0 + BF16, the PLE n-gram table as one BF16 file of its own.  RCO moves the bits to where they pay, so gate / up / down carry different formats and
+# a DOWN lands on a 2-bit i-quant in six of the 40 layers (1 IQ2_XXS, 1 IQ2_XS, 4 IQ2_S): the CUDA expert kernels already had all three for gate/up, only
+# the down list was missing them (kernels/cuda/iq_kernels.cu STRATA_D_FMTS; before that the intake said "CASE C: port first", see that list's comment).  SYCL and Metal have no kernels for those gate / down pairs
+# (BACKEND_LISTS in tools/qwen4_intake.py: sycl and metal NOT ALL for this file), so this build runs on NVIDIA and AMD cards until those ports catch up; nothing here is measured on a card yet (docs/TEST_REQUESTS.md).
+GSQ_REPO = "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"
+GSQ_REVISION = "e16ce2d2a5dd6d30fbb0b65b53b98043a484ffce"    # the repo's main branch, read from Hugging Face 2026-12-06
+GSQ_BUILD = "GSQ-RCO-IQ3_XXS"
+GSQ_CREDIT = "GSQ + RCO quantization by ISTA-DASLab (IST Austria), Apache-2.0, on Qwen's base weights"
+#: Its second file is the n-gram PLE table on its own (40,960,917,696 B BF16 = 128 x 160,003,584 x 2 B; the 192 bytes over the product are the GGUF's own
+#: header and alignment).  One table serves every GSQ-RCO size, so setup downloads it once; the repo publishes the Q8_0 table beside it (more RAM, no re-pack).
+GSQ_NGRAM_REMOTE = "ngram/Qwen4-35B-A3B-ngram-BF16.gguf"
+GSQ_NGRAM_FILE = "Qwen4-35B-A3B-ngram-BF16.gguf"            # beside the shards, the name every other GGUF file has there
+GSQ_NGRAM_BYTES = 40_960_917_696
+GSQ_NGRAM_SHA = "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49"
+GSQ_NGRAM_Q8_REMOTE = "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+GSQ_NGRAM_Q8_BYTES = 21_760_487_616
+GSQ_NGRAM_Q8_SHA = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+#: The first engine release with GPU kernels for the 2-bit DOWN experts of this pack (16 / 17 / 22 added to kernels/cuda/iq_kernels.cu STRATA_D_FMTS).  Empty on purpose while the change is only in
+#: this source tree: the newest engine installed here (0.1.75.1) refuses the prepared pack at start - "layer 1's experts are ?/IQ2_XXS (ggml types 29/16), which this engine has no GPU kernels for"
+#: (2026-12-06, on the pack prepared from the published shard) - while an engine compiled from this tree passes the same check.  Write the version that ships those kernels here; gsq_engine_note follows it.
+GSQ_ENGINE_MIN = ""
+
+
+def gsq_engine_note(build: str | None = None) -> str | None:
+    """Why a GSQ-RCO build can stop at the engine, in plain words (None for every other build, and None once GSQ_ENGINE_MIN names a released engine this PC already has).  The engine checks every
+    layer's expert formats before it allocates anything (src/program/generate.cpp: native_expert_supported), and this quantizer's packs carry different formats per projection: gate / up / down
+    differ, so a layer runs IQ1_M gate / up over an IQ2_XXS down."""
+    if not str(build or "").startswith("GSQ-RCO-"):
+        return None
+    try:
+        from strata_control import engine_component as ec, shape_engine
+        have = shape_engine.installed(SHAPE, None)
+    except Exception:                                          # noqa: BLE001 - a missing or damaged component folder: nothing to judge
+        have = []
+    if GSQ_ENGINE_MIN and have and ec._version_key(have[-1].version) >= ec._version_key(GSQ_ENGINE_MIN):
+        return None
+    if GSQ_ENGINE_MIN:
+        return (f"{build} needs the {GSQ_ENGINE_MIN} engine or newer: it is the engine with GPU kernels for this pack's 2-bit down experts (IQ2_XXS, IQ2_XS, IQ2_S). "
+                "Run `strata update` (or Download / repair in the app) to fetch it.")
+    return (f"{build} needs GPU kernels for its 2-bit down experts (IQ2_XXS, IQ2_XS, IQ2_S), which this Strata's engine source has and no released engine has yet: the engine "
+            "installed here stops at start with \"layer 1's experts are ?/IQ2_XXS ... this engine has no GPU kernels for\". Until that engine is released, this build runs on an engine "
+            "compiled from this source (START-HERE.bat / setup.sh).")
 
 # ---- the fourth build: Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04), run by the SAME strata-q4-lite engine through community PR #7774's path ----
 #: ALL VALUES HERE ARE PROVISIONAL until lane Q4-GGUF sends the exact repo, revision, sizes and sha256 (a size or sha of None = not pinned yet: any size is taken, nothing is verified by hash).
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS")      # Unsloth's quants (owner 2026-12-04: "all quants able to be picked"); the first is the default pick
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's three quants (owner 2026-12-04: "all quants able to be picked") + ISTA-DASLab's GSQ-RCO packs, smallest shard first; the first is the default pick.  The names are written out (not the constants) because app/host/tests/qwen4-family.test.mjs reads this line as text; a test pins GSQ_BUILD in the tuple
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
 GGUF_REPO = "unsloth/Qwen4-35B-A3B-GGUF"                   # public Hugging Face, never re-hosted
 GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF (2026-12-04); setup.py builds the file addresses from the repo, this revision and the path
+
 #: THE per-quant table (all three at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
-#: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS is an ESTIMATE (not run); every other number was measured.
+#: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS and the three added GSQ-RCO packs (IQ2_S, Q2_K_XL, IQ3_S) is an ESTIMATE (not run); every other number was measured.
 GGUF_QUANTS = {
     "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
                    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
@@ -355,6 +407,42 @@ GGUF_QUANTS = {
                   "shard1": ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c")},
     "UD-IQ3_XXS": {"title": "UD-IQ3_XXS (Unsloth GGUF)", "hint": "the smallest, for 12 to 16 GB cards", "top1": 0.9644, "kl": 0.0337, "vram_min_gib": 16.0, "extra_gb": 19.5, "trunk_view": 16_728_177_792, "pack": 819_744_211,
                    "shard1": ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb")},
+    # The GSQ-RCO row is measured, not copied: shard 1 and the n-gram table are the size and SHA-256 the repo publishes (they match the files downloaded
+    # 2026-12-06); trunk_view and pack are what terminal/tools/qwen4_split_gguf.py and terminal/tools/iq_pack.py wrote from that shard on this machine
+    # (trunk view 15,051,128,128 B; dense.bin 1,868,714,496 B, 901 index tensors, 231 served natively from the GGUF, 0 in extra.bin).
+    # `vram_min_gib` is a hint, not a measurement: no card has run this build yet (docs/TEST_REQUESTS.md).  Its bits per weight are read off the trunk view, not copied: 15,040,115,200 B of tensor bytes over
+    # 35,037,607,040 parameters = 3.43 bpw, 3.25 without the BF16 token embedding (n-gram table aside, it is BF16 in its own file).  The published quants' top1 / kl numbers are Unsloth's own; this pack has none here.
+    "GSQ-RCO-IQ3_XXS": {"title": "GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)", "hint": "GSQ + RCO: more bits where they pay", "top1": None, "kl": None,
+                "vram_min_gib": 16.0, "extra_gb": 16.9, "trunk_view": 15_051_128_128, "pack": 1_868_714_496,
+                "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"),
+                "shard2": (GSQ_NGRAM_FILE, GSQ_NGRAM_BYTES, GSQ_NGRAM_SHA), "ple_bytes": GSQ_NGRAM_BYTES,
+                "repo": GSQ_REPO, "revision": GSQ_REVISION, "credit": GSQ_CREDIT,
+                "remote": {"shard1": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "shard2": GSQ_NGRAM_REMOTE},
+                "ngram_q8": (GSQ_NGRAM_Q8_REMOTE, GSQ_NGRAM_Q8_BYTES, GSQ_NGRAM_Q8_SHA)},
+    # The three packs added alongside IQ3_XXS (the repo's other sizes): shard 1 is pinned from the repo's API (size + LFS sha256, checked after the download);
+    # trunk_view and pack are ESTIMATES (these packs were not opened on this machine; the IQ3_XXS row above is the only measurement).  They share IQ3_XXS's
+    # n-gram table and Q8_0 alternative, and every pack carries 2-bit down experts (the repo's tensor-allocation files list IQ2_XXS / IQ2_XS / IQ2_S in all four).
+    "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "GSQ + RCO: the smallest pack", "top1": None, "kl": None,
+                "vram_min_gib": 14.0, "extra_gb": 14.9, "trunk_view": 13_000_000_000, "pack": 1_900_000_000,
+                "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
+                "shard2": (GSQ_NGRAM_FILE, GSQ_NGRAM_BYTES, GSQ_NGRAM_SHA), "ple_bytes": GSQ_NGRAM_BYTES,
+                "repo": GSQ_REPO, "revision": GSQ_REVISION, "credit": GSQ_CREDIT,
+                "remote": {"shard1": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", "shard2": GSQ_NGRAM_REMOTE},
+                "ngram_q8": (GSQ_NGRAM_Q8_REMOTE, GSQ_NGRAM_Q8_BYTES, GSQ_NGRAM_Q8_SHA)},
+    "GSQ-RCO-Q2_K_XL": {"title": "GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)", "hint": "GSQ + RCO: another size", "top1": None, "kl": None,
+                "vram_min_gib": 14.0, "extra_gb": 15.9, "trunk_view": 14_000_000_000, "pack": 1_900_000_000,
+                "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", 14_462_927_136, "a9664f034322c58aa2f2ccc39e7dc98e4b794ffcb835493eff1580a82b45071d"),
+                "shard2": (GSQ_NGRAM_FILE, GSQ_NGRAM_BYTES, GSQ_NGRAM_SHA), "ple_bytes": GSQ_NGRAM_BYTES,
+                "repo": GSQ_REPO, "revision": GSQ_REVISION, "credit": GSQ_CREDIT,
+                "remote": {"shard1": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", "shard2": GSQ_NGRAM_REMOTE},
+                "ngram_q8": (GSQ_NGRAM_Q8_REMOTE, GSQ_NGRAM_Q8_BYTES, GSQ_NGRAM_Q8_SHA)},
+    "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "GSQ + RCO: the largest pack", "top1": None, "kl": None,
+                "vram_min_gib": 16.0, "extra_gb": 17.9, "trunk_view": 16_000_000_000, "pack": 1_900_000_000,
+                "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"),
+                "shard2": (GSQ_NGRAM_FILE, GSQ_NGRAM_BYTES, GSQ_NGRAM_SHA), "ple_bytes": GSQ_NGRAM_BYTES,
+                "repo": GSQ_REPO, "revision": GSQ_REVISION, "credit": GSQ_CREDIT,
+                "remote": {"shard1": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", "shard2": GSQ_NGRAM_REMOTE},
+                "ngram_q8": (GSQ_NGRAM_Q8_REMOTE, GSQ_NGRAM_Q8_BYTES, GSQ_NGRAM_Q8_SHA)},
 }
 #: the files every quant shares, by role -> (local name, bytes, sha256).  Shard 2 (the PLE / n-gram table, IQ4_NL) is BYTE-IDENTICAL in all three quants: ONE local name and one download per folder (it keeps the
 #: name it always had, so an existing UD-Q4_K_XL install is already complete); the picture reader is one file at the repo root; `mtp` is Unsloth's optional sidecar (the drafter is built, see GGUF_MTP_CHAIN).
@@ -553,20 +641,32 @@ def _quant(build) -> str:
 
 
 def gguf_files(build=None) -> dict:
-    """role -> (local name, bytes, sha256) of one quant: the shared files plus that quant's shard 1."""
+    """role -> (local name, bytes, sha256) of one quant: the files every quant shares, with that quant's own files over them (its shard 1; the GSQ-RCO build
+    publishes its own n-gram table too, so its row names it and Unsloth's shared shard 2 is not used for it)."""
     out = dict(GGUF_FILES)
-    q = _quant(build)
-    if q != GGUF_BUILD:
-        out["shard1"] = GGUF_QUANTS[q]["shard1"]
+    q = GGUF_QUANTS[_quant(build)]
+    out.update({r: q[r] for r in ("shard1", "shard2", "mtp", "mmproj") if q.get(r)})
     return out
 
 
 def gguf_remote(build=None) -> dict:
-    """role -> the path of the file in the repo, for one quant (shard 2 is the same bytes in every folder: one fetch)."""
-    q = _quant(build)
+    """role -> the path of the file in the repo it comes from, for one quant (Unsloth keeps each quant's shard in that quant's folder and the shared files
+    at MTP/ and the root; a build that publishes its own files names them in its row)."""
+    q = GGUF_QUANTS[_quant(build)]
     out = dict(GGUF_REMOTE)
-    out["shard1"] = q + "/" + gguf_files(q)["shard1"][0]
+    out["shard1"] = _quant(build) + "/" + gguf_files(build)["shard1"][0]
+    out.update(q.get("remote") or {})
     return out
+
+
+def gguf_repo(role: str, build=None) -> tuple[str, str]:
+    """(repo, revision) one file of this build comes from: the build's own repo for the files it publishes itself (its shard, its n-gram table), Unsloth's
+    repo for the files every GGUF build shares (the picture reader, Unsloth's draft-layer file).  The public Qwen repo (MTP_REPO at HF_REVISION) is a
+    different matter: the draft layer is built from Qwen's own weights, whichever pack the model came in."""
+    q = GGUF_QUANTS[_quant(build)]
+    if role in (q.get("remote") or {}):
+        return str(q.get("repo") or GGUF_REPO), str(q.get("revision") or GGUF_REVISION)
+    return GGUF_REPO, GGUF_REVISION
 
 
 def gguf_pack_name(build=None) -> str:
@@ -584,8 +684,18 @@ def gguf_title(build=None) -> str:
 
 
 def gguf_about(build=None) -> str:
-    q = _quant(build)
-    return f"Unsloth's {q} GGUF of the model, community-supported (the same engine reads it); setup prepares it for the engine, which takes a few minutes"
+    """One plain line about a GGUF build: who made it and that setup prepares it.  Unsloth's quants keep the sentence they have always had; a build that
+    publishes its own repo is named for that repo ("ISTA-DASLab's GSQ-RCO-IQ3_XXS GGUF of the model, ...")."""
+    q = GGUF_QUANTS[_quant(build)]
+    repo = str(q.get("repo") or GGUF_REPO)
+    who = "Unsloth" if repo == GGUF_REPO else repo.split("/", 1)[0]
+    return (f"{who}'s {_quant(build)} GGUF of the model, community-supported (the same engine reads it); "
+            "setup prepares it for the engine, which takes a few minutes")
+
+
+def gguf_credit(build=None) -> str | None:
+    """Who made this GGUF: the line beside the license, for the builds that are neither Strata's nor Unsloth's (None for the Unsloth quants)."""
+    return GGUF_QUANTS[_quant(build)].get("credit")
 
 
 def build_of_gguf_file(path) -> str | None:
