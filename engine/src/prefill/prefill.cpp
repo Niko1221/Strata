@@ -30,6 +30,7 @@
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/gfx11_extra.hpp"
 #include "strata/core/kfd_quiet.hpp"   // LOAD: the first prompt's buffers at init (integrated gfx11, Linux HIP)
+#include "strata/core/rdna23_opt.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -48,6 +49,7 @@
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/native_qsa.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/pool.hpp"
 #include "strata/kernels/native_qsa_indexer.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -648,9 +650,12 @@ inline bool plain_discrete_floor_now() {
     return false;
 #endif
 }
+inline double cpu_share_explicit();
 inline int64_t stream_all_min() {
     static const int64_t env = [] { const char* e = std::getenv("STRATA_PREFILL_STREAM_MIN"); return e ? (int64_t) std::atoll(e) : (int64_t) -1; }();
     if (env >= 0) return env;
+    if (strata::core::rdna23_active() && cpu_share_explicit() == -2.0 && stream_floor_class_measured() && layers_all_fused_only())
+        return default_stream_floor();
 #if defined(STRATA_PF_OWN_ONLY)
     const bool discrete = plain_discrete_floor_now();
     // (default_stream_floor() prints its line once and caches: only asked when its answer can be the result, as before)
@@ -2515,6 +2520,9 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     }
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
     arm_cpu_share(cpu_pool_ != nullptr);
+    if (strata::core::rdna23_active() && m.cpu_layers == 0 && !m.cpu_pend && m.cpu_c_ms == 0 && m.cpu_g_ms == 0) {
+        m.cpu_share_now = strata::core::rdna23_rx6700xt() ? 0.55 : 0.45;
+    }
 #ifdef STRATA_WITH_LOOP
     // a cyclic split: a stage hands rows on from each visit but the final one (and relays m_prev where one says so)
     bool cyc_writes = false, cyc_relays = false;
@@ -2703,7 +2711,37 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     // this class): the activations, the rows and their scales at the sizes the first CPU-sharing layer asks for, for the largest chunk
     // that shares (below cpu_share_max(), the floor of the full stream on an integrated GPU).  The prompt path keeps a buffer that is
     // large enough and regrows one that is not, as before; a failure here leaves it to the prompt path.
-    if (strata::core::kfd_quiet::load_moves().cpu_share_buffers && T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
+    if (strata::core::rdna23_active() && T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
+        const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
+        const int64_t nt_cap = std::max<int64_t>(cpu_share_nt(), strata::kernels::cpu::MAXT);
+        const size_t rows = (size_t) std::min<int64_t>({(int64_t) ts * K, nt_cap * g.n_expert, kShareRowsMax});
+        auto pin = [](float*& p, size_t& n, size_t want) {
+            if (p != nullptr && n >= want) return;
+            if (p != nullptr) { cudaFreeHost(p); p = nullptr; n = 0; }
+            if (cudaHostAlloc((void**) &p, want * sizeof(float), cudaHostAllocDefault) == cudaSuccess) {
+                n = want;
+            } else {
+                p = nullptr;
+                n = 0;
+                (void) cudaGetLastError();
+            }
+        };
+        pin(m.cpu_x, m.cpu_x_n, ts * N);
+        pin(m.cpu_rows, m.cpu_rows_n, rows * N);
+        const bool ones_new = m.cpu_ones == nullptr || m.cpu_ones_n < rows;
+        pin(m.cpu_ones, m.cpu_ones_n, rows);
+        if (ones_new && m.cpu_ones != nullptr) std::fill(m.cpu_ones, m.cpu_ones + rows, 1.0f);
+        if (!m.cpu_x_stream) {
+            if (cudaStreamCreateWithFlags(&m.cpu_x_stream, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m.cpu_x_ready, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&m.cpu_x_done, cudaEventDisableTiming) != cudaSuccess) {
+                if (m.cpu_x_stream) { (void) cudaStreamDestroy(m.cpu_x_stream); m.cpu_x_stream = nullptr; }
+                if (m.cpu_x_ready) { (void) cudaEventDestroy(m.cpu_x_ready); m.cpu_x_ready = nullptr; }
+                if (m.cpu_x_done) { (void) cudaEventDestroy(m.cpu_x_done); m.cpu_x_done = nullptr; }
+                (void) cudaGetLastError();
+            }
+        }
+    } else if (strata::core::kfd_quiet::load_moves().cpu_share_buffers && T > 0 && cpu_pool_ != nullptr && cpu_share_on()) {
         const size_t ts = std::min<size_t>(T, (size_t) std::max<int64_t>(cpu_share_max(), 1));
         const size_t rows = (size_t) std::min<int64_t>((int64_t) ts * K, (int64_t) strata::kernels::cpu::MAXT * g.n_expert);
         auto pin = [](float*& p, size_t& n, size_t want) {
@@ -3914,7 +3952,15 @@ void Prefill::arm_cpu_share(bool applies, bool by_default) {
         int dev = 0;
         cudaDeviceProp prop;
         if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-            if (strata::core::gfx12_prefill_share_default(prop.gcnArchName)) {
+            if (strata::core::rdna23_active_for(dev) &&
+                !(std::getenv("STRATA_RDNA23_NO_PF_SHARE") != nullptr && std::getenv("STRATA_RDNA23_NO_PF_SHARE")[0] == '1')) {
+                g_share_default = true;
+                g_share_limit_arch = 8192;
+                g_share_nt_arch = 256;
+                std::fprintf(stderr, "prefill: STRATA_RDNA23=1 armed CPU share on %s (chunks up to %lld tokens, up to %d tokens/expert)\n",
+                             strata::core::rdna23_card_name(strata::core::rdna23_device_card(dev)),
+                             (long long) cpu_share_max(), cpu_share_nt());
+            } else if (strata::core::gfx12_prefill_share_default(prop.gcnArchName)) {
                 g_share_default = true;
                 g_share_limit_arch = strata::prefill::share_rules::gfx12_share_limit(fused::gfx12_iq2s_default());
                 std::fprintf(stderr, "prefill: the CPU share is ON by default for prompt chunks up to %lld tokens on this gfx12 card (the idle CPU "
@@ -6152,6 +6198,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
                                          lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
+                        if (strata::core::rdna23_exact() && fused::native_supported(mmq_gt, mmq_dt))
+                            cpu_maybe = false;
                         // The share's two pinned buffers are small (~50 MB) but are had mid-request, when the host may have
                         // nothing left (0.1.41 report: tight RAM, chats failing).  A buffer that cannot be had ends the share
                         // for this engine - the GPU takes every expert, as with STRATA_PREFILL_CPU_SHARE=0 - instead of
@@ -6169,7 +6217,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // eligible layers alternate, without first, until CPU_MIN_RATIOS ratios are in; then the
                         // cheaper arm, and every CPU_PROBE-th layer the other one (a prime: the probes move across
                         // the layers from one chunk to the next), so both stay measured.
-                        if (cpu_maybe && cpu_share_env() < 0.0) {
+                        if (cpu_maybe && cpu_share_env() < 0.0 && !strata::core::rdna23_active()) {
                             constexpr int64_t CPU_PROBE = 29;
                             constexpr int CPU_MIN_RATIOS = 3;
                             const int64_t i = m.cpu_layers++;
@@ -6238,7 +6286,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const double c = m.pend_cpu_ms / (double) m.pend_n_cpu, g = g_ms / (double) m.pend_n_gpu;
                                 m.cpu_c_ms = m.cpu_c_ms > 0 ? m.cpu_c_ms + a * (c - m.cpu_c_ms) : c;
                                 m.cpu_g_ms = m.cpu_g_ms > 0 ? m.cpu_g_ms + a * (g - m.cpu_g_ms) : g;
-                                m.cpu_share_now = std::clamp(m.cpu_g_ms / (m.cpu_c_ms + m.cpu_g_ms), 0.05, 0.9);
+                                const double lo_s = strata::core::rdna23_active() ? 0.10 : 0.05;
+                                const double hi_s = strata::core::rdna23_active() ? 0.85 : 0.9;
+                                m.cpu_share_now = std::clamp(m.cpu_g_ms / (m.cpu_c_ms + m.cpu_g_ms), lo_s, hi_s);
                                 stats_.cpu_share_balanced = m.cpu_share_now;
                                 ++stats_.cpu_share_readings;
                             }
@@ -6525,8 +6575,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 constexpr size_t AB = strata::kernels::cpu::kNativeActBytes;
                                 // a Q2_0 layer (gate/up on the pool's Q2_0 kernels): ActQ activations, as decode's
                                 const bool q2 = strata::kernels::cpu::q2_native_kernels(cf.gu_type);
+                                static const bool no_i8_cpu = [] {
+                                    const char* e = std::getenv("STRATA_RDNA23_NO_I8_CPU");
+                                    return e != nullptr && e[0] == '1';
+                                }();
+                                bool use_i8_cpu = false;
+#if defined(__x86_64__) || defined(_M_X64)
+                                use_i8_cpu = strata::core::rdna23_cpu_active() && !no_i8_cpu && !q2 &&
+                                             cf.tail_off == 0 && !cf.had_gu && !cf.had_d &&
+                                             strata::kernels::cpu::i8_cpu_avx512_supported(cf.gu_type, cf.d_type);
+#endif
+                                const size_t act_stride = use_i8_cpu ? std::max(AB, (size_t) (N / 32) * 36) : AB;
                                 if (q2 && m.cpu_actq.size() < (size_t) T) m.cpu_actq.resize((size_t) T);
-                                if (!q2 && m.cpu_nact.size() < (size_t) T * AB) m.cpu_nact.resize((size_t) T * AB);
+                                if (!q2 && m.cpu_nact.size() < (size_t) T * act_stride) m.cpu_nact.resize((size_t) T * act_stride);
                                 std::vector<char> need((size_t) T, 0);
                                 std::vector<int32_t> need_toks;
                                 need_toks.reserve((size_t) T);
@@ -6548,11 +6609,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         const int32_t* toks;
                                         int n_need;
                                         bool q2;
+                                        bool use_i8_cpu;
+                                        size_t act_stride;
                                         const strata::kernels::cpu::NativeFmt* cf;
                                         const float* cpu_x;
                                         strata::kernels::cpu::ActQ* actq;
                                         uint8_t* nact;
-                                    } qctx{need_toks.data(), n_need, q2, &cf, m.cpu_x,
+                                    } qctx{need_toks.data(), n_need, q2, use_i8_cpu, act_stride, &cf, m.cpu_x,
                                            q2 ? m.cpu_actq.data() : nullptr,
                                            q2 ? nullptr : m.cpu_nact.data()};
                                     cpu_pool_->run_range(n_tasks, [](void* vp, int tidx) {
@@ -6563,9 +6626,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             const int64_t t = c->toks[i];
                                             if (c->q2)
                                                 strata::kernels::cpu::act_quant_any(c->cpu_x + (size_t) t * N, (int) N, c->actq[(size_t) t]);
-                                            else
+                                            else if (c->use_i8_cpu) {
+#if defined(__x86_64__) || defined(_M_X64)
+                                                strata::kernels::cpu::i8_cpu_avx512_quantize(
+                                                    c->cpu_x + (size_t) t * N, c->nact + (size_t) t * c->act_stride, (int) N);
+#endif
+                                            } else
                                                 strata::kernels::cpu::native_quant_act(*c->cf, c->cpu_x + (size_t) t * N,
-                                                                                       c->nact + (size_t) t * AB);
+                                                                                       c->nact + (size_t) t * c->act_stride);
                                         }
                                     }, &qctx);
                                 } else {
@@ -6573,9 +6641,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         const int64_t t = need_toks[i];
                                         if (q2)
                                             strata::kernels::cpu::act_quant_any(m.cpu_x + (size_t) t * N, (int) N, m.cpu_actq[(size_t) t]);
-                                        else
+                                        else if (use_i8_cpu) {
+#if defined(__x86_64__) || defined(_M_X64)
+                                            strata::kernels::cpu::i8_cpu_avx512_quantize(
+                                                m.cpu_x + (size_t) t * N, m.cpu_nact.data() + (size_t) t * act_stride, (int) N);
+#endif
+                                        } else
                                             strata::kernels::cpu::native_quant_act(cf, m.cpu_x + (size_t) t * N,
-                                                                                   m.cpu_nact.data() + (size_t) t * AB);
+                                                                                   m.cpu_nact.data() + (size_t) t * act_stride);
                                     }
                                 }
                                 m.cpu_jobs.clear();
@@ -6589,13 +6662,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         for (int r = 0; r < j.nt; ++r) {
                                             const int64_t p = (int64_t) m.off[(size_t) e] + r0j + r;
                                             if (q2) j.act[r] = &m.cpu_actq[(size_t) src_h[(size_t) p]];
-                                            else j.nact[r] = m.cpu_nact.data() + (size_t) src_h[(size_t) p] * AB;
+                                            else j.nact[r] = m.cpu_nact.data() + (size_t) src_h[(size_t) p] * act_stride;
                                             j.out[r] = m.cpu_rows + (size_t) (p - r0c) * N;
                                         }
                                         m.cpu_jobs.push_back(j);
                                     }
                                 }
-                                cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
+                                if (use_i8_cpu) {
+#if defined(__x86_64__) || defined(_M_X64)
+                                    struct I8CpuCtx {
+                                        const strata::kernels::cpu::ExpertJobMulti* jobs;
+                                        const strata::kernels::cpu::NativeFmt* cf;
+                                    } ictx{m.cpu_jobs.data(), &cf};
+                                    cpu_pool_->run_range((int) m.cpu_jobs.size(), [](void* vp, int idx) {
+                                        const auto* c = static_cast<const I8CpuCtx*>(vp);
+                                        const auto& j = c->jobs[idx];
+                                        strata::kernels::cpu::i8_cpu_avx512_expert(
+                                            c->cf->gu_type, c->cf->d_type, (int) c->cf->n_embd, (int) c->cf->n_ff,
+                                            j.blob, c->cf->gu_row, c->cf->up_off, c->cf->down_off, c->cf->d_row,
+                                            j.nact, j.nt, j.out);
+                                    }, &ictx);
+#endif
+                                } else {
+                                    cpu_pool_->run_split_multi_native(cf, m.cpu_jobs.data(), (int) m.cpu_jobs.size());
+                                }
                                 cpu_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                                 return true;
                             });

@@ -16,6 +16,7 @@
 // The caller checks cpu_avx512_ok() (F/BW/VL/DQ/VNNI/VBMI); native_expert.cpp checks the first use against the quant layer's dot.
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -682,6 +683,344 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
             }
         }
         if (yd != yd_stack) std::free(yd);
+    }
+}
+
+namespace {
+
+constexpr int kI8Tile = 8;
+constexpr int kI8MaxStackSb = 128;   // up to 4096 floats along K on stack
+
+inline void q8_1_block_sums(const uint8_t* qs_bytes, int& sum0, int& sum1) noexcept {
+    const __m256i v = _mm256_loadu_si256((const __m256i*) qs_bytes);
+    const __m256i p16 = _mm256_maddubs_epi16(_mm256_set1_epi8(1), v);
+    const __m256i p32 = _mm256_madd_epi16(p16, _mm256_set1_epi16(1));
+    const __m128i lo = _mm256_castsi256_si128(p32);
+    const __m128i hi = _mm256_extracti128_si256(p32, 1);
+    auto hsum4 = [](__m128i x) noexcept {
+        x = _mm_add_epi32(x, _mm_srli_si128(x, 8));
+        x = _mm_add_epi32(x, _mm_srli_si128(x, 4));
+        return _mm_cvtsi128_si32(x);
+    };
+    sum0 = hsum4(lo);
+    sum1 = hsum4(hi);
+}
+
+inline void i8_prep_act(int type, const void* const* act_q8_1, int nt, int n_sb, float* ax, float* sb_sums,
+                        int32_t* sum0_all, int32_t* sum1_all) noexcept {
+    const bool need_sum = (type == 8 || type == 12 || type == 13 || type == 14);
+    for (int t = 0; t < nt; ++t) {
+        const uint8_t* a = (const uint8_t*) act_q8_1[t];
+        for (int sb = 0; sb < n_sb; ++sb) {
+            const uint8_t* blk = a + (size_t) sb * 36;
+            float d_ax = 0.0f;
+            std::memcpy(&d_ax, blk, 4);
+            const size_t idx = (size_t) t * (size_t) n_sb + (size_t) sb;
+            ax[idx] = d_ax;
+            if (need_sum) {
+                int s0 = 0, s1 = 0;
+                q8_1_block_sums(blk + 4, s0, s1);
+                sum0_all[idx] = s0;
+                sum1_all[idx] = s1;
+                sb_sums[idx] = d_ax * (float) (s0 + s1);
+            }
+        }
+    }
+}
+
+template <int T>
+inline void i8_unpack_16rows(const uint8_t* w_base, size_t row_bytes, int r0, int count, int sb,
+                             uint32_t (&wcols)[8][16], float (&wbase)[16], int32_t (&wm0)[16],
+                             int32_t (&wm1)[16], float (&wminv)[16]) noexcept {
+    const int bi = sb >> 3;
+    const int ib = sb & 7;
+    for (int i = 0; i < count; ++i) {
+        const uint8_t* row = w_base + (size_t) (r0 + i) * row_bytes;
+        if constexpr (T == 8) {
+            const uint8_t* blk = row + (size_t) sb * 34;
+            wbase[i] = half_at(blk, 0);
+            for (int j = 0; j < 8; ++j) {
+                uint32_t dw = 0;
+                std::memcpy(&dw, blk + 2 + 4 * j, 4);
+                wcols[j][i] = dw ^ 0x80808080u;
+            }
+        } else if constexpr (T == 12 || T == 13) {
+            constexpr size_t BB = T == 12 ? sizeof(block_q4_K) : sizeof(block_q5_K);
+            const uint8_t* blk = row + (size_t) bi * BB;
+            wbase[i] = half_at(blk, 0);
+            const uint8_t* sc_ptr = blk + 4;
+            uint32_t sc = 0, m = 0;
+            if (ib < 4) {
+                sc = sc_ptr[ib] & 63u;
+                m = sc_ptr[ib + 4] & 63u;
+            } else {
+                sc = (sc_ptr[ib + 4] & 15u) | ((sc_ptr[ib - 4] >> 6) << 4);
+                m = (sc_ptr[ib + 4] >> 4) | ((sc_ptr[ib] >> 6) << 4);
+            }
+            wm0[i] = (int32_t) sc;
+            wminv[i] = -half_at(blk, 1) * (float) m;
+            const uint8_t* qs = blk + (T == 12 ? 16 : 48) + 32 * (ib >> 1);
+            const int nshift = 4 * (ib & 1);
+            if constexpr (T == 12) {
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t dw = 0;
+                    std::memcpy(&dw, qs + 4 * j, 4);
+                    wcols[j][i] = (dw >> nshift) & 0x0F0F0F0Fu;
+                }
+            } else {
+                const uint8_t* qh = blk + 16;
+                for (int j = 0; j < 8; ++j) {
+                    uint32_t dw = 0, qhdw = 0;
+                    std::memcpy(&dw, qs + 4 * j, 4);
+                    std::memcpy(&qhdw, qh + 4 * j, 4);
+                    wcols[j][i] = ((dw >> nshift) & 0x0F0F0F0Fu) | (((qhdw >> ib) & 0x01010101u) << 4);
+                }
+            }
+        } else if constexpr (T == 14) {
+            const block_q6_K* blk = (const block_q6_K*) row + bi;
+            const int h = ib >> 2, k4 = ib & 3;
+            wbase[i] = h2f(blk->d);
+            wm0[i] = (int32_t) blk->scales[2 * ib];
+            wm1[i] = (int32_t) blk->scales[2 * ib + 1];
+            const uint8_t* ql = blk->ql + 64 * h + 32 * (k4 & 1);
+            const uint8_t* qh = blk->qh + 32 * h;
+            const int lshift = 4 * (k4 >> 1);
+            const int hshift = 2 * k4;
+            for (int j = 0; j < 8; ++j) {
+                uint32_t qldw = 0, qhdw = 0;
+                std::memcpy(&qldw, ql + 4 * j, 4);
+                std::memcpy(&qhdw, qh + 4 * j, 4);
+                const uint32_t lo = (qldw >> lshift) & 0x0F0F0F0Fu;
+                const uint32_t hi = ((qhdw >> hshift) & 0x03030303u) << 4;
+                wcols[j][i] = (lo | hi) + 0x60606060u;   // (v - 32) + 128 == v + 96 for exact dpbusd
+            }
+        }
+    }
+    for (int i = count; i < 16; ++i) {
+        wbase[i] = 0.0f;
+        wm0[i] = 0;
+        wm1[i] = 0;
+        wminv[i] = 0.0f;
+        for (int j = 0; j < 8; ++j) wcols[j][i] = 0u;
+    }
+}
+
+template <int T>
+inline void i8_proj_16rows_tile(const uint8_t* w_base, size_t row_bytes, int r0, int count, int n_sb,
+                                const void* const* act_q8_1, int nt, const float* ax, const float* sb_sums,
+                                const int32_t* sum0_all, const int32_t* sum1_all, float (&out_rows)[kI8Tile][16]) noexcept {
+    __m512 acc[kI8Tile];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm512_setzero_ps();
+
+    alignas(64) uint32_t wcols[8][16];
+    alignas(64) float wbase[16];
+    alignas(64) int32_t wm0[16];
+    alignas(64) int32_t wm1[16];
+    alignas(64) float wminv[16];
+
+    for (int sb = 0; sb < n_sb; ++sb) {
+        i8_unpack_16rows<T>(w_base, row_bytes, r0, count, sb, wcols, wbase, wm0, wm1, wminv);
+        const __m512i w0 = _mm512_load_si512((const __m512i*) wcols[0]);
+        const __m512i w1 = _mm512_load_si512((const __m512i*) wcols[1]);
+        const __m512i w2 = _mm512_load_si512((const __m512i*) wcols[2]);
+        const __m512i w3 = _mm512_load_si512((const __m512i*) wcols[3]);
+        const __m512i w4 = _mm512_load_si512((const __m512i*) wcols[4]);
+        const __m512i w5 = _mm512_load_si512((const __m512i*) wcols[5]);
+        const __m512i w6 = _mm512_load_si512((const __m512i*) wcols[6]);
+        const __m512i w7 = _mm512_load_si512((const __m512i*) wcols[7]);
+        const __m512 base_v = _mm512_load_ps(wbase);
+        const __m512i m0_v = (T == 12 || T == 13 || T == 14) ? _mm512_load_si512((const __m512i*) wm0) : _mm512_setzero_si512();
+        const __m512i m1_v = (T == 14) ? _mm512_load_si512((const __m512i*) wm1) : _mm512_setzero_si512();
+        const __m512 minv_v = (T == 12 || T == 13) ? _mm512_load_ps(wminv) : _mm512_setzero_ps();
+
+        for (int t = 0; t < nt; ++t) {
+            const size_t idx = (size_t) t * (size_t) n_sb + (size_t) sb;
+            const uint8_t* aq = (const uint8_t*) act_q8_1[t] + (size_t) sb * 36 + 4;
+            int32_t adw[8];
+            std::memcpy(adw, aq, 32);
+            const __m512 scale = _mm512_mul_ps(base_v, _mm512_set1_ps(ax[idx]));
+
+            if constexpr (T == 8) {
+                __m512i s = _mm512_setzero_si512();
+                s = _mm512_dpbusd_epi32(s, w0, _mm512_set1_epi32(adw[0]));
+                s = _mm512_dpbusd_epi32(s, w1, _mm512_set1_epi32(adw[1]));
+                s = _mm512_dpbusd_epi32(s, w2, _mm512_set1_epi32(adw[2]));
+                s = _mm512_dpbusd_epi32(s, w3, _mm512_set1_epi32(adw[3]));
+                s = _mm512_dpbusd_epi32(s, w4, _mm512_set1_epi32(adw[4]));
+                s = _mm512_dpbusd_epi32(s, w5, _mm512_set1_epi32(adw[5]));
+                s = _mm512_dpbusd_epi32(s, w6, _mm512_set1_epi32(adw[6]));
+                s = _mm512_dpbusd_epi32(s, w7, _mm512_set1_epi32(adw[7]));
+                s = _mm512_sub_epi32(s, _mm512_set1_epi32((sum0_all[idx] + sum1_all[idx]) << 7));
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(s), scale, acc[t]);
+            } else if constexpr (T == 12 || T == 13) {
+                __m512i s = _mm512_setzero_si512();
+                s = _mm512_dpbusd_epi32(s, w0, _mm512_set1_epi32(adw[0]));
+                s = _mm512_dpbusd_epi32(s, w1, _mm512_set1_epi32(adw[1]));
+                s = _mm512_dpbusd_epi32(s, w2, _mm512_set1_epi32(adw[2]));
+                s = _mm512_dpbusd_epi32(s, w3, _mm512_set1_epi32(adw[3]));
+                s = _mm512_dpbusd_epi32(s, w4, _mm512_set1_epi32(adw[4]));
+                s = _mm512_dpbusd_epi32(s, w5, _mm512_set1_epi32(adw[5]));
+                s = _mm512_dpbusd_epi32(s, w6, _mm512_set1_epi32(adw[6]));
+                s = _mm512_dpbusd_epi32(s, w7, _mm512_set1_epi32(adw[7]));
+                const __m512i tvec = _mm512_mullo_epi32(s, m0_v);
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(tvec), scale, acc[t]);
+                acc[t] = _mm512_fmadd_ps(minv_v, _mm512_set1_ps(sb_sums[idx]), acc[t]);
+            } else if constexpr (T == 14) {
+                __m512i s0 = _mm512_setzero_si512();
+                s0 = _mm512_dpbusd_epi32(s0, w0, _mm512_set1_epi32(adw[0]));
+                s0 = _mm512_dpbusd_epi32(s0, w1, _mm512_set1_epi32(adw[1]));
+                s0 = _mm512_dpbusd_epi32(s0, w2, _mm512_set1_epi32(adw[2]));
+                s0 = _mm512_dpbusd_epi32(s0, w3, _mm512_set1_epi32(adw[3]));
+                s0 = _mm512_sub_epi32(s0, _mm512_set1_epi32(sum0_all[idx] << 7));
+                __m512i s1 = _mm512_setzero_si512();
+                s1 = _mm512_dpbusd_epi32(s1, w4, _mm512_set1_epi32(adw[4]));
+                s1 = _mm512_dpbusd_epi32(s1, w5, _mm512_set1_epi32(adw[5]));
+                s1 = _mm512_dpbusd_epi32(s1, w6, _mm512_set1_epi32(adw[6]));
+                s1 = _mm512_dpbusd_epi32(s1, w7, _mm512_set1_epi32(adw[7]));
+                s1 = _mm512_sub_epi32(s1, _mm512_set1_epi32(sum1_all[idx] << 7));
+                const __m512i tvec = _mm512_add_epi32(_mm512_mullo_epi32(s1, m1_v), _mm512_mullo_epi32(s0, m0_v));
+                acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(tvec), scale, acc[t]);
+            }
+        }
+    }
+    alignas(64) float tmp[16];
+    for (int t = 0; t < nt; ++t) {
+        _mm512_store_ps(tmp, acc[t]);
+        for (int i = 0; i < count; ++i) out_rows[t][i] = tmp[i];
+    }
+}
+
+template <int T>
+inline void i8_proj_dispatch(const uint8_t* w_base, size_t row_bytes, int r0, int count, int n_sb,
+                             const void* const* act_q8_1, int nt, const float* ax, const float* sb_sums,
+                             const int32_t* sum0_all, const int32_t* sum1_all, float (&out_rows)[kI8Tile][16]) noexcept {
+    i8_proj_16rows_tile<T>(w_base, row_bytes, r0, count, n_sb, act_q8_1, nt, ax, sb_sums, sum0_all, sum1_all, out_rows);
+}
+
+inline void i8_proj_16rows(int type, const uint8_t* w_base, size_t row_bytes, int r0, int count, int n_sb,
+                           const void* const* act_q8_1, int nt, const float* ax, const float* sb_sums,
+                           const int32_t* sum0_all, const int32_t* sum1_all, float (&out_rows)[kI8Tile][16]) noexcept {
+    switch (type) {
+        case 8:  i8_proj_dispatch<8>(w_base, row_bytes, r0, count, n_sb, act_q8_1, nt, ax, sb_sums, sum0_all, sum1_all, out_rows); break;
+        case 12: i8_proj_dispatch<12>(w_base, row_bytes, r0, count, n_sb, act_q8_1, nt, ax, sb_sums, sum0_all, sum1_all, out_rows); break;
+        case 13: i8_proj_dispatch<13>(w_base, row_bytes, r0, count, n_sb, act_q8_1, nt, ax, sb_sums, sum0_all, sum1_all, out_rows); break;
+        case 14: i8_proj_dispatch<14>(w_base, row_bytes, r0, count, n_sb, act_q8_1, nt, ax, sb_sums, sum0_all, sum1_all, out_rows); break;
+        default: break;
+    }
+}
+
+}  // namespace
+
+void i8_cpu_avx512_quantize(const float* x, void* dst_q8_1, int K) {
+    const int n_sb = K / 32;
+    const __m512 abs_mask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7FFFFFFF));
+    uint8_t* dst = (uint8_t*) dst_q8_1;
+    for (int sb = 0; sb < n_sb; ++sb) {
+        const float* xp = x + (size_t) sb * 32;
+        uint8_t* dp = dst + (size_t) sb * 36;
+        const __m512 v0 = _mm512_and_ps(_mm512_loadu_ps(xp), abs_mask);
+        const __m512 v1 = _mm512_and_ps(_mm512_loadu_ps(xp + 16), abs_mask);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(v0, v1));
+        if (amax == 0.0f) {
+            std::memset(dp, 0, 36);
+        } else {
+            const float d_inv = 127.0f / amax;
+            const float d_f32 = 1.0f / d_inv;
+            std::memcpy(dp, &d_f32, 4);
+            int8_t* qs = (int8_t*) dp + 4;
+            for (int k = 0; k < 32; ++k) qs[k] = (int8_t) std::roundf(xp[k] * d_inv);
+        }
+    }
+}
+
+bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept {
+    return cpu_vnni_ok() &&
+           (gu_type == 8 || gu_type == 12 || gu_type == 13 || gu_type == 14) &&
+           (d_type == 8 || d_type == 12 || d_type == 13 || d_type == 14);
+}
+
+void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const uint8_t* blob, size_t gu_row, size_t up_off,
+                          size_t down_off, size_t d_row, const void* const* act_q8_1, int nt, float* const* out) {
+    if (nt <= 0) return;
+    const int n_sb_gu = n_embd / 32;
+    const int n_sb_d = n_ff / 32;
+    const size_t hq_bytes = (size_t) n_sb_d * 36;
+
+    float ax_stack[kI8Tile * kI8MaxStackSb], sb_stack[kI8Tile * kI8MaxStackSb];
+    int32_t s0_stack[kI8Tile * kI8MaxStackSb], s1_stack[kI8Tile * kI8MaxStackSb];
+    std::vector<float> ax_heap, sb_heap;
+    std::vector<int32_t> s0_heap, s1_heap;
+    const int max_sb = n_sb_gu > n_sb_d ? n_sb_gu : n_sb_d;
+    float* ax = ax_stack;
+    float* sb_sums = sb_stack;
+    int32_t* sum0_all = s0_stack;
+    int32_t* sum1_all = s1_stack;
+    if (max_sb > kI8MaxStackSb) {
+        const size_t need = (size_t) kI8Tile * (size_t) max_sb;
+        ax_heap.resize(need);
+        sb_heap.resize(need);
+        s0_heap.resize(need);
+        s1_heap.resize(need);
+        ax = ax_heap.data();
+        sb_sums = sb_heap.data();
+        sum0_all = s0_heap.data();
+        sum1_all = s1_heap.data();
+    }
+
+    uint8_t hq_stack[kI8Tile * 2304];   // up to n_ff = 2048 (64 * 36 = 2304 B per token)
+    std::vector<uint8_t> hq_heap;
+    uint8_t* hq_buf = hq_stack;
+    if (hq_bytes > 2304) {
+        hq_heap.resize((size_t) kI8Tile * hq_bytes);
+        hq_buf = hq_heap.data();
+    }
+
+    const uint8_t* gate_w = blob;
+    const uint8_t* up_w = blob + up_off;
+    const uint8_t* down_w = blob + down_off;
+
+    for (int t0 = 0; t0 < nt; t0 += kI8Tile) {
+        const int k = nt - t0 < kI8Tile ? nt - t0 : kI8Tile;
+        const void* const* act_tile = act_q8_1 + t0;
+        i8_prep_act(gu_type, act_tile, k, n_sb_gu, ax, sb_sums, sum0_all, sum1_all);
+
+        for (int f0 = 0; f0 < n_ff; f0 += 32) {
+            const int c0 = n_ff - f0 < 16 ? n_ff - f0 : 16;
+            const int c1 = n_ff - (f0 + 16) > 0 ? (n_ff - (f0 + 16) < 16 ? n_ff - (f0 + 16) : 16) : 0;
+            float g0[kI8Tile][16], u0[kI8Tile][16], g1[kI8Tile][16], u1[kI8Tile][16];
+            i8_proj_16rows(gu_type, gate_w, gu_row, f0, c0, n_sb_gu, act_tile, k, ax, sb_sums, sum0_all, sum1_all, g0);
+            i8_proj_16rows(gu_type, up_w, gu_row, f0, c0, n_sb_gu, act_tile, k, ax, sb_sums, sum0_all, sum1_all, u0);
+            if (c1 > 0) {
+                i8_proj_16rows(gu_type, gate_w, gu_row, f0 + 16, c1, n_sb_gu, act_tile, k, ax, sb_sums, sum0_all, sum1_all, g1);
+                i8_proj_16rows(gu_type, up_w, gu_row, f0 + 16, c1, n_sb_gu, act_tile, k, ax, sb_sums, sum0_all, sum1_all, u1);
+            }
+            const int blk = f0 / 32;
+            for (int t = 0; t < k; ++t) {
+                float hblk[32] = {};
+                for (int i = 0; i < c0; ++i) {
+                    const float g = g0[t][i];
+                    hblk[i] = (g / (1.0f + std::exp(-g))) * u0[t][i];
+                }
+                for (int i = 0; i < c1; ++i) {
+                    const float g = g1[t][i];
+                    hblk[16 + i] = (g / (1.0f + std::exp(-g))) * u1[t][i];
+                }
+                i8_cpu_avx512_quantize(hblk, hq_buf + (size_t) t * hq_bytes + (size_t) blk * 36, 32);
+            }
+        }
+
+        const void* hq_ptrs[kI8Tile];
+        for (int t = 0; t < k; ++t) hq_ptrs[t] = hq_buf + (size_t) t * hq_bytes;
+        i8_prep_act(d_type, hq_ptrs, k, n_sb_d, ax, sb_sums, sum0_all, sum1_all);
+
+        for (int r0 = 0; r0 < n_embd; r0 += 16) {
+            const int cnt = n_embd - r0 < 16 ? n_embd - r0 : 16;
+            float d_rows[kI8Tile][16];
+            i8_proj_16rows(d_type, down_w, d_row, r0, cnt, n_sb_d, hq_ptrs, k, ax, sb_sums, sum0_all, sum1_all, d_rows);
+            for (int t = 0; t < k; ++t) {
+                std::memcpy(out[t0 + t] + r0, d_rows[t], (size_t) cnt * sizeof(float));
+            }
+        }
     }
 }
 

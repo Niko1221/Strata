@@ -21,4 +21,12 @@ void kq512_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_
 void kq512_rows(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
                 int r0, int r1);
 
+/// Quantize `K` floats (multiple of 32) into 36-byte `block_q8_1` {fp32 d, int8 qs[32]} matching `i8_expert.cuh` bit-for-bit.
+void i8_cpu_avx512_quantize(const float* x, void* dst_q8_1, int K);
+/// True when AVX-512 VNNI is available and both weight types are in {8=Q8_0, 12=Q4_K, 13=Q5_K, 14=Q6_K}.
+bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept;
+/// Full expert (gate/up -> SwiGLU -> i8 quant -> down) matching `i8_expert.cuh` bit-for-bit along the dot accumulations.
+void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const uint8_t* blob, size_t gu_row, size_t up_off,
+                          size_t down_off, size_t d_row, const void* const* act_q8_1, int nt, float* const* out);
+
 }  // namespace strata::kernels::cpu

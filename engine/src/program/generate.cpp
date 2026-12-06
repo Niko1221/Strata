@@ -5001,6 +5001,9 @@ int main(int argc, char** argv) {
 #endif
             set_default_env("STRATA_ADAPT_OVERLAP_RESIDENT", "1");
             set_default_env("STRATA_PREFILL_ROUTED_STREAM", "1");
+            set_default_env("STRATA_PF_SHARE_OWN", "1");
+            set_default_env("STRATA_SIDE_MIXER", "2");
+            set_default_env("STRATA_Q80_ROWS1", "1");
             if (card == strata::core::Rdna23Card::Rx6700Xt) {
                 const bool gdn_split_unset = std::getenv("STRATA_GDN_SPLIT") == nullptr;
                 static const char* const kRx6700XtExact[][2] = {
