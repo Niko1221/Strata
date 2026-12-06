@@ -13,6 +13,7 @@
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -46,9 +47,10 @@ int run(int fmt, int64_t ctx, int64_t nq, int reps) {   // fmt 1 int8, 0 fp16, 2
         int dev = 0, major = 0;
         ck(cudaGetDevice(&dev), "device");
         ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
-        if (major < 8) {
+        const int eff_major = strata::cc_major_of(major);
+        if (eff_major < 8) {
             std::printf("SKIP q4_0 ctx %lld: the tensor-core kernel takes Q4_0 KV on sm_80+ only (this device: sm_%d)\n",
-                        (long long) ctx, major);
+                        (long long) ctx, eff_major);
             return 0;
         }
     }
@@ -511,6 +513,17 @@ int main(int argc, char** argv) {
 #else
         setenv("STRATA_HIP_WMMA", "1", 1);
 #endif
+    }
+#else
+    {
+        int dev = 0, major = 0;
+        ck(cudaGetDevice(&dev), "device");
+        ck(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev), "cc");
+        const int eff_major = strata::cc_major_of(major);
+        if (eff_major < 7) {
+            std::printf("SKIP: qsa_prompt_attn requires sm_70+ Tensor Cores (this device: sm_%d)\n", eff_major);
+            return 77;
+        }
     }
 #endif
     const int64_t ctx = argc > 1 ? std::atoll(argv[1]) : 32768;

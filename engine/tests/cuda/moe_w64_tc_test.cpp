@@ -2,6 +2,7 @@
 // Spec K7-2 (STRATA_MOE_W64_TC): Blackwell sm_120 O(1) tile-split Swap-AB INT8 TC K-quant MoE (T=16..64).
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -134,7 +135,7 @@ int main(int argc, char** argv) {
     if (cudaGetDevice(&dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess ||
-        maj < 8) {
+        strata::cc_major_of(maj) < 8) {
         std::printf("moe_w64_tc_test: sm_80+ CUDA GPU required (skipped)\n");
         return 77;
     }

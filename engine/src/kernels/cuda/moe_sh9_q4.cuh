@@ -52,6 +52,7 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
                                                                      const uint8_t* sh_up_,
                                                                      block_q8_1* sh_hq_,
                                                                      int sh_ntok) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750)
     pdl_trigger();
     pdl_wait();
     const block_q8_1* STRATA_PDL_RESTRICT xq = xq_;
@@ -251,6 +252,7 @@ __global__ void __launch_bounds__(512, 2) native_gu_fused_sh9_kernel(const unsig
             if (lane == 0) y->ds = q8_1_ds(d, sum);
         }
     }
+#endif
 }
 
 // Launch 2: Down projection with 9th-route Q8_0 shared expert at blockIdx.y == 0.
@@ -266,6 +268,7 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
                                                                      const block_q8_1* sh_hq_,
                                                                      float* sh_out_,
                                                                      int sh_ntok) {
+#if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 750)
     pdl_trigger();
     pdl_wait();
     const unsigned long long* STRATA_PDL_RESTRICT grp_ptr = grp_ptr_;
@@ -412,6 +415,7 @@ __global__ void __launch_bounds__(512, 2) native_down_lds_sh9_kernel(const unsig
             }
         }
     }
+#endif
 }
 
 inline bool moe_sh9_type_ok(int ty) {

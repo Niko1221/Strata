@@ -7391,6 +7391,18 @@ bool native_expert_expdec_takes(const NativeExpertLayout& L, bool& gu, bool& dow
 
 bool native_expert_sh9_enabled() {
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    int dev_cc = 0;
+    {
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            dev_cc = strata::cc_of(maj, mnr);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (dev_cc < 75) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
     const char* v = std::getenv("STRATA_MOE_SH9");
     if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
     static std::atomic<int> per_dev[64];   // 0 unknown, 1 off, 2 on
@@ -7414,6 +7426,18 @@ bool native_expert_sh9_enabled() {
 
 bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) {
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__)
+    int dev_cc = 0;
+    {
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            dev_cc = strata::cc_of(maj, mnr);
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+    if (dev_cc < 75) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
     return n_embd == 2048 && n_ff == 512 && moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) &&
            !g_grouped_v1 && exp_mode() == 8 && gu_nt512() && g_exp_phase == 0;
 #else
