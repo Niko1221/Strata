@@ -293,6 +293,43 @@ __global__ void k_act(const uint8_t* __restrict__ sec4, const ExpertDesc* __rest
     else *reinterpret_cast<float4*>(static_cast<float*>(out) + static_cast<size_t>(p) * I + b * 128 + lane * 4) = make_float4(v[0], v[1], v[2], v[3]);
 }
 
+// Fused k_act + k_split_act_i8: pair p computes swiglu(gu[p]) / S_xd[e] -> FWHT-128 -> int8 slices (q1, q2, sc_out) directly in registers (no float I.act round-trip).
+template <int NS>
+__global__ void k_act_i8(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const int* __restrict__ idx, const float* __restrict__ gu, int I, float lim, int post_silu,
+                         int8_t* __restrict__ q1, int8_t* __restrict__ q2, float* __restrict__ sc_out, const uint8_t* const* __restrict__ slab_ptrs) {
+    const int p = blockIdx.x, lane = threadIdx.x & 31, b = threadIdx.x >> 5;
+    const uint8_t* slab = slab_ptrs ? slab_ptrs[layer_base + idx[p]] : sec4 + desc[layer_base + idx[p]].off;
+    if (!slab) return;
+    const __half* sxd = reinterpret_cast<const __half*>(slab);
+    const float* g = gu + static_cast<size_t>(p) * 2 * I;
+    float v[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int e = b * 128 + lane * 4 + i;
+        v[i] = q4_swiglu(g[e], g[I + e], lim, post_silu) / __half2float(sxd[e]);
+    }
+    dk::fwht128_warp(v, lane);
+    float am = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int off = 8; off >= 1; off >>= 1) am = fmaxf(am, __shfl_xor_sync(kFull, am, off, 16));
+    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+    uint32_t h = 0, l = 0;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float u = v[i] * inv;
+        const float r = rintf(u);
+        h |= (static_cast<uint32_t>(static_cast<int>(r)) & 0xFFu) << (8 * i);
+        if constexpr (NS >= 2) {
+            const float d = rintf((u - r) * 254.0f);
+            l |= (static_cast<uint32_t>(static_cast<int>(d)) & 0xFFu) << (8 * i);
+        }
+    }
+    const size_t base = static_cast<size_t>(p) * I + b * 128 + lane * 4;
+    *reinterpret_cast<uint32_t*>(q1 + base) = h;
+    if constexpr (NS >= 2) *reinterpret_cast<uint32_t*>(q2 + base) = l;
+    if ((lane & 15) == 0) sc_out[static_cast<size_t>(p) * (I / 64) + b * 2 + (lane >> 4)] = NS >= 2 ? am / (127.0f * 254.0f) : am / 127.0f;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------------- one token, all three stages
 __device__ __forceinline__ int ld_volatile_int(const int* p) { return *reinterpret_cast<const volatile int*>(p); }
 
@@ -1523,14 +1560,15 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
 #include "q4_moe_i8_host.inc"   // tc8_go: the int8 tensor-core grouped experts
 
 bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int mode,
-           unsigned mask, cudaStream_t s) {
+           unsigned mask, cudaStream_t s, bool fwht_x = false, bool pre_split = false) {
     if (w.tn == 0) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (g_pf_i8_moe > 0 && tc8_available(dev)) {
         const int ns_moe = bw::pf_ns1_on(dev) ? 1 : tc8_ns(g_pf_i8_moe);
-        return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, s);
+        return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, s, fwht_x, pre_split);
     }
+    if (fwht_x || pre_split) return false;
     if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
     const int K = dn ? I : D;
     if (!tc_split(w, x, dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k), K, mode, s)) return false;
@@ -1942,9 +1980,9 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
         }
     } else {
         const float* xf = static_cast<const float*>(x_in);
-        if (!(reuse_x && !fwht_x && ws->last_x == xf && ws->last_n == N && ws->last_k == K && ws->last_i8 == i8)) {
+        if (!(reuse_x && ws->last_x == xf && ws->last_n == N && ws->last_k == K && ws->last_i8 == i8)) {
             if (!tc8_split(ws->g, xf, static_cast<size_t>(N), K, i8, s, fwht_x)) { ws->last_x = nullptr; return false; }
-            ws->last_x = fwht_x ? nullptr : xf; ws->last_n = N; ws->last_k = K; ws->last_i8 = i8;
+            ws->last_x = xf; ws->last_n = N; ws->last_k = K; ws->last_i8 = i8;
         }
     }
     static const int use_dir = std::getenv("STRATA_Q4_PF_I8_DIR") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIR")) : 1;   // 0: the LDS tile (q4_moe_i8_dev.inc) instead of the register-direct kernel
@@ -2129,13 +2167,27 @@ void grouped_tc_route_rdna23(GroupWork& w, const int* idx, const ExpertDesc* des
 }
 
 bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, int mode,
-                   unsigned code_mask, cudaStream_t s) {
-    return tc_go(false, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, gu, mode, code_mask, s);
+                   unsigned code_mask, cudaStream_t s, bool fwht_x) {
+    return tc_go(false, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, gu, mode, code_mask, s, fwht_x);
 }
 
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
-                   unsigned code_mask, cudaStream_t s) {
-    return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
+                   unsigned code_mask, cudaStream_t s, bool pre_split) {
+    return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s, false, pre_split);
+}
+
+bool moe_act_i8(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu,
+                cudaStream_t s, const uint8_t* const* slab_ptrs) {
+    if (g_pf_i8_moe <= 0 || (I & 127) != 0) return false;
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (!tc8_available(dev)) return false;
+    const int P = N * top_k;
+    if (!tc8_ensure(w, static_cast<size_t>(P) * I)) return false;
+    const int ns = tc8_ns(g_pf_i8_moe);
+    if (ns >= 2) k_act_i8<2><<<P, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, slab_ptrs);
+    else k_act_i8<1><<<P, (I / 128) * 32, 0, s>>>(sec4, desc, layer_base, idx, gu, I, lim, post_silu ? 1 : 0, reinterpret_cast<int8_t*>(w.xh), reinterpret_cast<int8_t*>(w.xl), w.xs, slab_ptrs);
+    return true;
 }
 
 namespace debug {

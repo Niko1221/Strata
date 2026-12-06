@@ -239,13 +239,18 @@ namespace {
 __global__ void moe_merge_inject_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg, const float* __restrict__ raw, int top_k, int D, int hc,
                                         float* __restrict__ h) {
     const int d = blockIdx.x * blockDim.x + threadIdx.x;
+    const int t = blockIdx.y;
     if (d >= D) return;
+    const float* wt = w + static_cast<size_t>(t) * top_k;
+    const float* yet = ye + static_cast<size_t>(t) * top_k * D;
     float s = 0.0f;
-    for (int k = 0; k < top_k; ++k) s += w[k] * ye[static_cast<size_t>(k) * D + d];
-    const float yv = s + sigmoidf_(sg[0]) * sh[d];
+    for (int k = 0; k < top_k; ++k) s += wt[k] * yet[static_cast<size_t>(k) * D + d];
+    const float yv = s + sigmoidf_(sg[t]) * sh[static_cast<size_t>(t) * D + d];
+    const float* rt = raw + static_cast<size_t>(t) * hc;
+    float* ht = h + static_cast<size_t>(t) * hc * D;
     for (int c = 0; c < hc; ++c) {
-        const float wgt = 2.0f * sigmoidf_(raw[c] / static_cast<float>(hc));
-        h[static_cast<size_t>(c) * D + d] += yv * wgt;
+        const float wgt = 2.0f * sigmoidf_(rt[c] / static_cast<float>(hc));
+        ht[static_cast<size_t>(c) * D + d] += yv * wgt;
     }
 }
 __global__ void moe_merge_inject_n_kernel(const float* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg,
@@ -267,7 +272,7 @@ __global__ void moe_merge_inject_n_kernel(const float* __restrict__ ye, const fl
 }
 }  // namespace
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int top_k, int D, int hc, float* h, cudaStream_t s) {
-    moe_merge_inject_kernel<<<(D + 255) / 256, 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
+    moe_merge_inject_kernel<<<dim3((D + 255) / 256, 1), 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
 }
 void moe_merge_inject_n(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s) {
     if (N <= 1) { moe_merge_inject(ye, w, sh, sg, raw, top_k, D, hc, h, s); return; }
