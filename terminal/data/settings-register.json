@@ -2264,6 +2264,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_APPEND_GROUPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 498,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "2a10cc9dae",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "2a10cc9dae",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "kernels",
+   "note": "0 = a K/V and an indexer append launch per slot run in a batch window (the previous launches); default: every run's int8 K/V append (kv_append_q8_groups) and indexer append (native_qsa_indexer_append_slots) in one launch each on the Qwen4 build on sm_86 (per card), =1 elsewhere too; other K/V formats keep the per-run calls; bitwise (batch_rows_parity)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_ATTN_ROWS",
    "backends": [
     "cuda-hip",
@@ -2314,6 +2347,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_ATTN_ROWS_PRE75",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1060,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "1984201412",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "1984201412",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "kernels",
+   "note": "0 = the pre75 (STRATA_ATTN_DAILY) batch attention runs a launch per row unless STRATA_ATTN_PRE75_SLOTS is set (the previous launches); default: the rows in one attn_chunk_rows_pre75_kernel launch, in each row's STRATA_ATTN_PF form, where the PF forms run (sm_86, Qwen4 build), =1 elsewhere too; bitwise (batch_rows_parity)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_CONCURRENT_READ",
    "backends": [
     "cuda-hip"
@@ -2343,6 +2409,39 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_BATCH_CONV_GROUPS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 489,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "e94fc14cce",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "e94fc14cce",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "kernels",
+   "note": "0 = a launch of gdn_conv_l2_multi per slot run in a batch window (the previous launches); default: every run's GDN conv in one gdn_conv_l2_groups launch on the Qwen4 build on sm_86 (per card), =1 elsewhere too; bitwise (batch_rows_parity)",
    "retire_after": "",
    "retired_in": ""
   },
