@@ -60016,6 +60016,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_QSA_PA_V3",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 1863,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "default",
+   "owner": "qsa-prefill",
+   "note": "CUDA sm_80+ G=8 FP16-KV transposed 1-warp cp.async.ca QSA prompt attention + fused CUDA gate epilogue (1=Ozaki exact default, 2=fast single-FP16, 0=legacy prompt_attn_kernel<0>).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_QSA_ROWS",
    "backends": [
     "cuda-hip"
