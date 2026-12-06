@@ -9644,8 +9644,11 @@ int main(int argc, char **argv) try {
         // The vision path (--vision): GENI <max_new> <embeddings file> <id,id,...> carries images.  The file is one
         // or more strata-vision records (int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats) in prompt order;
         // each image's rows go to its run of <|image_pad|> tokens, whose M-RoPE positions are mtmd's: t = p,
-        // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).
+        // h = p + y, w = p + x, and the text after the image continues at p + max(nx, ny).  A run of
+        // <|video_pad|> tokens is one video: its consecutive records are its frames, all on one grid; frame f
+        // puts t = p + f, and only after the whole run does the text continue at p + max(nx, ny).
         constexpr int64_t kImagePad = 248056;   // qwen4exp.ple.image_token_id: the PLE hash reads it for image cells
+        constexpr int64_t kVideoPad = 248057;   // <|video_pad|>: a video is a run of frames, one SVE1 record each
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
@@ -10728,7 +10731,50 @@ int main(int argc, char **argv) try {
                     if (f) std::fclose(f);
                     int64_t p = 0, i = 0;
                     size_t k = 0;
+                    int64_t n_videos = 0;
                     while (ve.empty() && i < n) {
+                        if (ids[(size_t) i] == kVideoPad) {
+                            // one video: its consecutive records are its frames, taken until its run of <|video_pad|>
+                            // tokens is used up.  Every frame must sit on the same grid, and the whole run advances the
+                            // text position once, as mtmd does for one video.
+                            ++n_videos;
+                            int64_t run = 0;
+                            while (i + run < n && ids[(size_t) (i + run)] == kVideoPad) ++run;
+                            int64_t used = 0, f = 0, vnx = 0, vny = 0;
+                            while (used < run && ve.empty()) {
+                                if (k >= imgs.size()) { ve = "the prompt has more videos than the embeddings file"; break; }
+                                const Img& im = imgs[k];
+                                if (f == 0) { vnx = im.nx; vny = im.ny; }
+                                else if (im.nx != vnx || im.ny != vny)
+                                    ve = "video " + std::to_string(n_videos) + " has frames with different grids (" +
+                                         std::to_string((long long) im.nx) + "x" + std::to_string((long long) im.ny) +
+                                         " and " + std::to_string((long long) vnx) + "x" + std::to_string((long long) vny) + ")";
+                                if (ve.empty() && im.n > run - used)
+                                    ve = "video " + std::to_string(n_videos) + " has " + std::to_string((long long) im.n) +
+                                         " rows but fewer <|video_pad|> tokens";
+                                if (!ve.empty()) break;
+                                ++k;
+                                {   // a frame is media to the conversation cache too: its grid and its embeddings
+                                    const int64_t grid[3] = {im.n, im.nx, im.ny};
+                                    uint64_t h = fnv1a(grid, sizeof grid);
+                                    if (req_img_keys.size() == imgs.size())   // #2228: the server's key for frame k
+                                        h = fnv1a(&req_img_keys[k - 1], sizeof(uint64_t), h);
+                                    else
+                                        h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
+                                    req_imgs.push_back({i, h});
+                                }
+                                for (int64_t j = 0; j < im.n; ++j) {
+                                    const int64_t y = j / im.nx, x = j % im.nx;
+                                    put(i + j, p + f, p + y, p + x);
+                                    row_ptr[(size_t) (i + j)] = img_rows.data() + im.off + (size_t) j * (size_t) g.n_embd;
+                                }
+                                i += im.n;
+                                used += im.n;
+                                ++f;
+                            }
+                            p += std::max(vnx, vny);
+                            continue;
+                        }
                         if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
                         if (k >= imgs.size()) { ve = "the prompt has more images than the embeddings file"; break; }
                         const Img& im = imgs[k++];
@@ -10755,6 +10801,7 @@ int main(int argc, char **argv) try {
                     }
                     if (ve.empty() && k != imgs.size()) ve = "the embeddings file has more images than the prompt";
                     if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kImagePad) ve = "the prompt cannot end in an image";
+                    if (ve.empty() && n > 0 && ids[(size_t) (n - 1)] == kVideoPad) ve = "the prompt cannot end in a video";
                     for (int64_t c = n; ve.empty() && c < cells; ++c) put(c, p + (c - n), p + (c - n), p + (c - n));
                 }
                 tr("positions built", (long long) img_rows.size());
