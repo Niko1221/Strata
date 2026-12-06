@@ -1689,10 +1689,20 @@ class StrataEngine:
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
-        """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
-        started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
+        """`cvec=0..1`: the experimental-speed-projection / abliteration control vector scale for this request, when the
+        engine was started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = 1.
+
+        True/False mean the two ends; a number is the scale itself, and a number above 1 is read as a percentage
+        (25 -> 0.25), so `"experimental_speed_projection": 25` and `0.25` mean the same thing.
+        """
         on = sampling.get("experimental_speed_projection")
-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
+        if isinstance(on, bool):
+            return f" cvec={int(on)}"
+        if isinstance(on, (int, float)):
+            frac = float(on) / 100.0 if float(on) > 1.0 else float(on)
+            frac = max(0.0, min(1.0, frac))
+            return f" cvec={frac:.2f}"
+        return ""
 
     def _send(self, text: str):
         btrace("send>", text[:60])
@@ -7040,6 +7050,11 @@ class Service:
                             started = st.get("started", time.time())
                             cvec = (getattr(self.engine, "info", {}) or {}).get("cvec", 0)
                             loaded = str(cvec) not in ("0", "", "None")
+                            _pv = (sampling or {}).get("experimental_speed_projection")
+                            _proj_val = None if not loaded else (
+                                1.0 if (_pv is None or _pv is True)
+                                else 0.0 if _pv is False
+                                else max(0.0, min(1.0, float(_pv) / 100.0 if float(_pv) > 1.0 else float(_pv))))
                             hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
                             # #588: the share the GPU read over PCIe (--pcie-frac) or another GPU computed - not in
                             # the hit rate's lookups, which is the VRAM share of the rest (None: an older engine)
@@ -7053,8 +7068,7 @@ class Service:
                                 image_prompt_tokens = int(last.get("prompt_tokens") or 0)
                             record = ({
                                 "id": request_id,
-                                "projection": (sampling or {}).get("experimental_speed_projection") is not False
-                                if loaded else None,
+                                "projection": _proj_val,
                                 "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
                                 "gen": getattr(self.engine, "gen", None),       # #4636: the engine process this record is from
                                 "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,

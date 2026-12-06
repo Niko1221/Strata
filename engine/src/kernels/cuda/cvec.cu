@@ -12,7 +12,7 @@ constexpr int THREADS = 256;
 constexpr int MAXK = 16;   // n_embd up to 4096, held in registers between the dot and the update
 
 Cvec g_cvec;                 // the description; its device pointers are the uploading device's
-bool g_on_host = false;
+float g_scale_host = 0.0f;
 // the tables on every device that holds them (a layer split applies the vector on several)
 constexpr int kDevices = 64;
 struct DevTables { float* dir = nullptr; float* s = nullptr; int* on = nullptr; };
@@ -26,11 +26,13 @@ int cur_device() {
 bool upload_here(std::string& err) {
     DevTables& t = g_dev[cur_device()];
     if (t.dir != nullptr) return true;
-    const int flag = g_on_host ? 1 : 0;
+    const int flag = g_scale_host > 0.0f ? 1 : 0;
+    std::vector<float> s_scaled(g_s_host.size());
+    for (size_t i = 0; i < g_s_host.size(); ++i) s_scaled[i] = g_s_host[i] * g_scale_host;
     if (cudaMalloc(&t.dir, g_dir_host.size() * sizeof(float)) != cudaSuccess ||
-        cudaMalloc(&t.s, g_s_host.size() * sizeof(float)) != cudaSuccess || cudaMalloc(&t.on, sizeof(int)) != cudaSuccess ||
+        cudaMalloc(&t.s, s_scaled.size() * sizeof(float)) != cudaSuccess || cudaMalloc(&t.on, sizeof(int)) != cudaSuccess ||
         cudaMemcpy(t.dir, g_dir_host.data(), g_dir_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
-        cudaMemcpy(t.s, g_s_host.data(), g_s_host.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(t.s, s_scaled.data(), s_scaled.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess ||
         cudaMemcpy(t.on, &flag, sizeof(int), cudaMemcpyHostToDevice) != cudaSuccess) {
         err = "control vector: device allocation failed";
         t = DevTables{};
@@ -88,7 +90,7 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
         const int d = threadIdx.x + k * THREADS;
         if (d < n) {
             float xv = x[k];
-            if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : xv + v[d];
+            if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : fmaf(s, v[d], xv);
             r[d] = xv;
         }
     }
@@ -116,7 +118,7 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     cudaSetDevice(prev);
     g_dir_host = dir;
     g_s_host = s;
-    g_on_host = true;
+    g_scale_host = 1.0f;
     if (!upload_here(err)) return false;
     const DevTables& t = g_dev[cur_device()];
     g_cvec.dir = t.dir;
@@ -134,22 +136,32 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
 
 bool cvec_replicate(std::string& err) { return !g_cvec.loaded() || upload_here(err); }
 
-void cvec_set_enabled(bool on) {
-    if (!g_cvec.loaded() || on == g_on_host) return;
+void cvec_set_scale(float scale) {
+    if (!g_cvec.loaded()) return;
+    if (scale < 0.0f) scale = 0.0f;
+    if (scale > 1.0f) scale = 1.0f;
+    if (scale == g_scale_host) return;
     int prev = 0;
     cudaGetDevice(&prev);
-    const int v = on ? 1 : 0;
+    const int v = scale > 0.0f ? 1 : 0;
+    std::vector<float> s_scaled(g_s_host.size());
+    for (size_t i = 0; i < g_s_host.size(); ++i) s_scaled[i] = g_s_host[i] * scale;
     for (int d = 0; d < kDevices; ++d) {
         if (g_dev[d].on == nullptr) continue;
         cudaSetDevice(d);
-        cudaDeviceSynchronize();   // nothing in flight may still read the flag
+        cudaDeviceSynchronize();   // nothing in flight may still read the flag or scale table
         cudaMemcpy(g_dev[d].on, &v, sizeof(int), cudaMemcpyHostToDevice);
+        if (v != 0) cudaMemcpy(g_dev[d].s, s_scaled.data(), s_scaled.size() * sizeof(float), cudaMemcpyHostToDevice);
     }
     cudaSetDevice(prev);
-    g_on_host = on;
+    g_scale_host = scale;
 }
 
-bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }
+float cvec_scale() { return g_cvec.loaded() ? g_scale_host : 0.0f; }
+
+void cvec_set_enabled(bool on) { cvec_set_scale(on ? 1.0f : 0.0f); }
+
+bool cvec_enabled() { return g_cvec.loaded() && g_scale_host > 0.0f; }
 
 bool cvec_tables(const float** dir, const float** s, const int** on) {
     if (!g_cvec.loaded()) return false;

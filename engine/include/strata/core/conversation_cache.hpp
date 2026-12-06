@@ -220,7 +220,7 @@ struct SavedConversation {
     ConversationCheckpoint live;
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
-    bool cvec = true;
+    uint8_t cvec = 1;
 #ifdef STRATA_WITH_LOOP
     uint64_t loop_key = 0; // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash)
 #endif
@@ -404,10 +404,10 @@ public:
 
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, uint8_t cvec,
                uint64_t loop_key = 0) const {
 #else
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, uint8_t cvec) const {
 #endif
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
@@ -433,10 +433,10 @@ public:
     /// same pictures, same steering): see conversation_covers.  Read-only; no LRU effect.
     template<class Token>
 #ifdef STRATA_WITH_LOOP
-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec,
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, uint8_t cvec,
                uint64_t loop_key = 0) const {
 #else
-    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    bool holds(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images, uint8_t cvec) const {
 #endif
         for (const auto& e : entries_) {
 #ifdef STRATA_WITH_LOOP
@@ -601,7 +601,7 @@ public:
         return true;
     }
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           const std::vector<ConversationCheckpoint>& checkpoints, uint8_t cvec,
 #ifdef STRATA_WITH_LOOP
                            std::vector<size_t>* dropped_tokens = nullptr, uint64_t loop_key = 0) {
 #else
@@ -644,10 +644,10 @@ public:
     // given chain does not hold.  Nothing is changed.
     bool supersedes_richer(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           const std::vector<ConversationCheckpoint>& checkpoints, uint8_t cvec,
                            uint64_t loop_key = 0) const {
 #else
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                           const std::vector<ConversationCheckpoint>& checkpoints, uint8_t cvec) const {
 #endif
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
@@ -679,10 +679,10 @@ public:
     /// prefix, and the conversation only appends, so the copy stays usable for the reuse it was made for.
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
 #ifdef STRATA_WITH_LOOP
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                const std::vector<ConversationCheckpoint>& checkpoints, uint8_t cvec,
                                 uint64_t loop_key = 0) const {
 #else
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, uint8_t cvec) const {
 #endif
         size_t longest = 0;
         for (const auto& e : entries_) {

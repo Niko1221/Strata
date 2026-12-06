@@ -275,7 +275,7 @@ public:
         uint64_t serial = 0;
         std::filesystem::path file;
         uint64_t bytes = 0;
-        bool cvec = false;
+        uint8_t cvec = 0;
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key = 0;
 #endif
@@ -379,9 +379,9 @@ public:
     template <class Token>
 #ifdef STRATA_WITH_LOOP
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-                                  bool cvec, uint64_t loop_key = 0) const {
+                                  uint8_t cvec, uint64_t loop_key = 0) const {
 #else
-    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
+    ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, uint8_t cvec) const {
 #endif
         std::lock_guard<std::mutex> lk(mu_);
         ConversationCache::Match m;
@@ -458,9 +458,9 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0) {
+                                        uint8_t cvec, uint64_t loop_key = 0) {
 #else
-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, uint8_t cvec) {
 #endif
         SavedConversation image_live;   // (tokens and pictures only)
         image_live.live.ids = ids;
@@ -620,7 +620,7 @@ private:
                 if (good) {
                     r.at = 4;
                     const uint64_t model = r.pod<uint64_t>(), config = r.pod<uint64_t>();
-                    f.e.cvec = r.pod<uint8_t>() != 0;
+                    f.e.cvec = r.pod<uint8_t>();
 #ifdef STRATA_WITH_LOOP
                     f.e.loop_key = is_v2 ? r.pod<uint64_t>() : 0;
 #endif
@@ -678,10 +678,10 @@ private:
 template <class Token>
 std::pair<int64_t, bool> conversation_image_prefix(const SavedConversation& s, const std::vector<Token>& prompt,
 #ifdef STRATA_WITH_LOOP
-                                                   const std::vector<ConversationImageKey>& images, bool cvec,
+                                                   const std::vector<ConversationImageKey>& images, uint8_t cvec,
                                                    uint64_t loop_key = 0) {
 #else
-                                                   const std::vector<ConversationImageKey>& images, bool cvec) {
+                                                   const std::vector<ConversationImageKey>& images, uint8_t cvec) {
 #endif
     std::pair<int64_t, bool> m{0, false};
 #ifdef STRATA_WITH_LOOP

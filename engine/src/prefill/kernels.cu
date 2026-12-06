@@ -317,7 +317,7 @@ __global__ void __launch_bounds__(256) gr_write_cvec_norm_rs_kernel(
 #pragma unroll
     for (int d = threadIdx.x; d < N; d += 256, ++k) {
         float xv = x[k];
-        if (steer) xv = mode == 0 ? fmaf(-dot, v_l[d], xv) : xv + v_l[d];
+        if (steer) xv = mode == 0 ? fmaf(-dot, v_l[d], xv) : fmaf(s, v_l[d], xv);
         r[d] = xv;
         x[k] = xv;
         ss += xv * xv;

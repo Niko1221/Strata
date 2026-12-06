@@ -1,5 +1,6 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "strata/kernels/f16_bits.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -2834,19 +2835,26 @@ bool load_control_vectors(const Options& o, const strata::core::ModelGeometry& g
                 if (t.name.rfind("direction.", 0) != 0) continue;
                 const long l = std::strtol(t.name.c_str() + 10, nullptr, 10);
                 if (l < 1 || l >= L) continue;   // layer 0 has no vector; past the model is ignored, as in llama.cpp
-                if (t.type != 0 || t.elements() != (uint64_t) N) {
-                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32";
+                if ((t.type != 0 && t.type != 1) || t.elements() != (uint64_t) N) {
+                    err = path + ": " + t.name + " must be " + std::to_string((long long) N) + " f32 or f16";
                     return false;
                 }
                 // #6493: validate tensor offset and payload bytes against mapped file bounds before reading.
-                const uint64_t need = (uint64_t) N * sizeof(float);
+                const uint64_t elem_sz = t.type == 1 ? sizeof(uint16_t) : sizeof(float);
+                const uint64_t need = (uint64_t) N * elem_sz;
                 const uint64_t payload = f.file_size() >= f.data_start() ? f.file_size() - f.data_start() : 0;
                 if (t.offset > payload || need > payload - t.offset) {
                     err = path + ": " + t.name + " is truncated";
                     return false;
                 }
-                const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
-                for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                if (t.type == 1) {
+                    const uint16_t* src16 = reinterpret_cast<const uint16_t*>(f.tensor_data(t));
+                    for (int64_t j = 0; j < N; ++j)
+                        data[(size_t) (l * N + j)] += scale * strata::kernels::f32_from_f16(src16[j]);
+                } else {
+                    const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
+                    for (int64_t j = 0; j < N; ++j) data[(size_t) (l * N + j)] += scale * src[j];
+                }
                 have[(size_t) l] = true;
                 ++found;
             }
@@ -14411,7 +14419,7 @@ int main(int argc, char** argv) {
         // --prefill-pipe: the plan of the prompt segment being read (read_part sets it around its runs), for the
         // checkpoints taken inside it
         ConvCheckpoint::PromptPlan seg_plan;
-        bool cvec_cached = true;   // the control vector's state the live session and the checkpoints were read with
+        uint8_t cvec_cached = 1;   // the control vector's state (0=off, 1=100%, 2..100=1..99%) the live session and checkpoints were read with
 #ifdef STRATA_WITH_LOOP
         uint64_t loop_key_cached = strata::kernels::loop_cache_key(
             strata::kernels::loop_adapter().num_passes, strata::kernels::loop_adapter().cd_omega,
@@ -14772,7 +14780,7 @@ int main(int argc, char** argv) {
             const std::vector<int32_t>& ids;
             const std::vector<ImgKey>& imgs;
             std::vector<ConvCheckpoint>& checks;          ///< moved apart into stage parts for the capture, put back after
-            bool cvec;
+            uint8_t cvec;
 #ifdef STRATA_WITH_LOOP
             uint64_t loop_key;
 #endif
@@ -17410,7 +17418,7 @@ int main(int argc, char** argv) {
             int64_t reply0 = 0;            ///< the index in `ids` where its penalty window starts (the last prompt token; 0 with STRATA_PENALTY_PROMPT=1)
             int pen_n = 0;                 ///< its request's penalty window (penalty_last_n) when it has a repeat / frequency / presence penalty, else 0
             bool cached = false;           ///< idle, and its sessions still hold `ids`
-            bool cvec = true;              ///< the control vector setting `ids` were read with
+            uint8_t cvec = 1;              ///< the control vector setting `ids` were read with
             bool img = false;              ///< the conversation has pictures (never reused from the slot)
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
@@ -19485,7 +19493,7 @@ int main(int argc, char** argv) {
             long long req_pen_from = -1;   // pen_from=N: this request continues one that began at token N (the last token of the original prompt): the penalty window starts there
             std::string req_bias_text;
             bool req_bias_present = false;
-            int req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
+            float req_cvec = 1.0f;   // cvec=0..1: a loaded control vector scale for this request (1.0 when absent)
 #ifdef STRATA_WITH_LOOP
             // Looped adapter per-request overrides (absent = engine start-up defaults):
             //   loop_passes=N: 1 (stock 48-layer bypass) or the loaded --loop-passes N
@@ -19549,7 +19557,11 @@ int main(int argc, char** argv) {
                     const float fv = std::strtof(tok.c_str() + eq + 1, nullptr);
                     if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
                     else if (key == "pen_from") req_pen_from = std::atoll(tok.c_str() + eq + 1);
-                    else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
+                    else if (key == "cvec") {
+                        float v = std::strtof(tok.c_str() + eq + 1, nullptr);
+                        if (v > 1.0f) v /= 100.0f;
+                        req_cvec = std::max(0.0f, std::min(1.0f, v));
+                    }
 #ifdef STRATA_WITH_LOOP
                     else if (key == "loop_passes") { req_loop_passes = std::atoi(tok.c_str() + eq + 1); req_loop_passes_set = true; }
                     else if (key == "loop_cd_omega") req_loop_cd_omega = fv;
@@ -19854,7 +19866,13 @@ int main(int argc, char** argv) {
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
             };
-            const bool want_cvec = strata::kernels::cvec().loaded() ? req_cvec != 0 : true;
+            const auto cvec_cache_key = [](float s) -> uint8_t {
+                if (s <= 0.0f) return 0;
+                const int p = (int) std::lround(s * 100.0f);
+                if (p <= 0) return 0;
+                return p >= 100 ? 1 : (uint8_t) (p + 1);
+            };
+            const uint8_t want_cvec = strata::kernels::cvec().loaded() ? cvec_cache_key(req_cvec) : 1;
 #ifdef STRATA_WITH_LOOP
             const uint64_t want_loop_key =
                 strata::kernels::loop_cache_key(req_loop_passes, req_loop_cd_omega, req_loop_cd_thinking);
@@ -20829,7 +20847,7 @@ int main(int argc, char** argv) {
                 loop_key_cached = want_loop_key;
 #endif
             }
-            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_enabled(want_cvec);
+            if (strata::kernels::cvec().loaded()) strata::kernels::cvec_set_scale(req_cvec);
             // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
             // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
             auto off_path = [&](const ConvCheckpoint& c) {
