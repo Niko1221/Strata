@@ -28,6 +28,7 @@ public:
     bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
     void release();
     void set_source(ChunkPool* src) { src_ = src; }
+    ChunkPool* source() const { return src_; }
 
     uint8_t* pool(int i) const;
     int64_t cells_mapped() const;                 // cells every pool can hold now (the smallest)

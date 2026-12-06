@@ -352,7 +352,10 @@ int main(int argc, char** argv) {
         const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
         std::string tier_lc = man.tier;
         for (char& ch : tier_lc) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
-        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, o.max_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
+        const bool no_el_mtp_p = std::getenv("STRATA_Q4_NO_ELASTIC_MTP") && std::getenv("STRATA_Q4_NO_ELASTIC_MTP")[0] == '1';
+        const bool will_el_mtp = !no_el_mtp_p && (o.elastic == 1 || (o.elastic < 0 && strata::core::vmm_available()));
+        const long long mtp_plan_ctx = will_el_mtp ? std::min<long long>(o.max_ctx, std::max(256, o.kv_init_cells)) : o.max_ctx;
+        const Q4MtpPlan plan_m = q4_mtp_plan(free_b >> 20, fec ? 0 : static_cast<uint64_t>(file_b >> 20), o.max_tokens, o.chunk_set, mtp_plan_ctx, std::max(1, o.parallel), o.vram_reserve_mb,
                                              tier_lc.find("ultra") != std::string::npos);
         for (const std::string& n : plan_m.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
         o.max_tokens = plan_m.chunk;
@@ -471,6 +474,13 @@ int main(int argc, char** argv) {
         eopt.ring_slots = o.ring_slots;
         eopt.kv_reserve_bytes = kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
         for (auto& k : kv_els) eopt.kv_reserve_bytes += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // every slot can grow to the full context
+        const bool no_el_mtp_r = std::getenv("STRATA_Q4_NO_ELASTIC_MTP") && std::getenv("STRATA_Q4_NO_ELASTIC_MTP")[0] == '1';
+        if (!o.mtp.empty() && !no_el_mtp_r) {
+            uint64_t n_full = 0;
+            for (const auto& ly : model.layers) if (ly.is_full) ++n_full;
+            if (n_full > 0 && kv_el.full_bytes_total() > kv_el.mapped_bytes())
+                eopt.kv_reserve_bytes += (kv_el.full_bytes_total() - kv_el.mapped_bytes()) / n_full;   // reserve 1 full-attention layer of elastic KV growth for the MTP drafter
+        }
         if (o.ram_budget_mib >= 0) eopt.ram_budget_bytes = static_cast<uint64_t>(o.ram_budget_mib) << 20;
         else {   // auto: leave 10 GiB of the physical RAM to the system, the PLE table's reads and the rest; fewer than that and nothing is held back
             eopt.ram_budget_bytes = auto_ram_budget(strata::platform::total_physical_memory());

@@ -58029,6 +58029,53 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_NO_ELASTIC_MTP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 355,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 477,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_mtp.cu",
+     "line": 324,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/Q4LITE_ELASTIC_MTP.md"
+   ],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: rollback switch that keeps the MTP drafter's attention KV cache statically allocated via cudaMalloc instead of using the shared elastic KvElastic virtual memory pool (default off: elastic MTP KV saves ~240 MiB upfront at 128K and ~496 MiB at 256K while growing on demand inside captured CUDA graphs).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_NO_PACK",
    "backends": [
     "cuda-hip",

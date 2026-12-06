@@ -4,6 +4,7 @@
 
 #include "q4_attn.hpp"
 #include "q4_glue.hpp"
+#include "q4_kv_elastic.hpp"
 #include "q4_moe.hpp"
 #include "q4_spec.hpp"
 #include "ling32_kernels.hpp"
@@ -108,6 +109,16 @@ struct Q4Mtp::Impl {
     AttnWinDev win;
     AttnVerifyBuf vb;
     int K = 2;
+    KvElastic kv_el;
+    bool use_kv_el = false;
+    int kv_pos_hi = 0;
+    bool ensure_kv(int need_cells, std::string& err, bool clamp_lookahead = false) {
+        if (!use_kv_el) return true;
+        if (!clamp_lookahead && need_cells > max_ctx) { err = "MTP elastic KV: context full"; return false; }
+        const int64_t want = std::min<int64_t>(std::max(need_cells, 0), max_ctx);
+        if (want <= kv_el.cells_mapped()) return true;
+        return kv_el.ensure(want, err);
+    }
     bool use_graphs = true;
     int head_rows = 0;              // 0: the full vocabulary
     // embed_tokens on the host (12 GB cards): the drafter keeps its own device copy of the first emb_rows rows (S8_K); other ids embed as id 0 (only the draft quality suffers)
@@ -310,10 +321,36 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     static_assert(sizeof(fl) / sizeof(fl[0]) == sizeof(fp) / sizeof(fp[0]), "scratch table");
     size_t total = al(M * 4) * 2 + al(M * c.top_k * 4);   // d_ids, d_arg, ridx
     for (size_t n : fl) total += al(n * 4);
-    const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx)), ast_b = al(attn_state_bytes(I.as, I.max_ctx));
+    static const bool no_el_mtp = [] { const char* e = std::getenv("STRATA_Q4_NO_ELASTIC_MTP"); return e && e[0] == '1'; }();
+    const bool want_kv_el = (eo.kv_elastic != nullptr && !no_el_mtp);
+    I.use_kv_el = false;
+    int kv_np = 0;
+    if (want_kv_el) {
+        KvPoolSpec sp[4];
+        kv_np = attn_kv_pool_specs(I.as, I.max_ctx, sp);
+        std::vector<KvElastic::Pool> pools(static_cast<size_t>(kv_np));
+        for (int k = 0; k < kv_np; ++k) {
+            pools[static_cast<size_t>(k)].per_cell = sp[k].per_cell;
+            pools[static_cast<size_t>(k)].full = sp[k].full;
+        }
+        I.kv_el.set_source(eo.kv_elastic->source());
+        const int64_t init_c = std::min<int64_t>(I.max_ctx, std::max<int64_t>(256, eo.kv_init_cells));
+        if (!I.kv_el.init(pools, init_c, err)) { err = "MTP elastic KV: " + err; return false; }
+        I.use_kv_el = true;
+    }
+    auto fail_init = [&]() {
+        if (I.use_kv_el) { I.kv_el.release(); I.use_kv_el = false; }
+        if (I.use_kv_el) { I.kv_el.release(); I.use_kv_el = false; }
+    I.kv_pos_hi = 0;
+    if (I.arena) { cudaFree(I.arena); I.arena = nullptr; }
+        I.arena_bytes = 0;
+        return false;
+    };
+    const size_t asc_b = al(attn_scratch_bytes(I.as, I.M, I.max_ctx));
+    const size_t ast_b = al(I.use_kv_el ? attn_state_bytes_ext(I.as, I.max_ctx) : attn_state_bytes(I.as, I.max_ctx));
     const size_t win_b = al(attn_win_dev_bytes(I.as)), vb_b = al(attn_verify_bytes(I.as));
     total += asc_b + ast_b + win_b + vb_b + al(HD * 4) + al(96 * 4);
-    if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return false;
+    if (!cu_ok(cudaMalloc(&I.arena, total), "cudaMalloc (MTP scratch + KV)", err)) return fail_init();
     I.arena_bytes = total;
     uint8_t* p = static_cast<uint8_t*>(I.arena);
     auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return static_cast<void*>(r); };
@@ -321,15 +358,21 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
     I.d_arg = static_cast<int*>(take(M * 4));
     I.ridx = static_cast<int*>(take(M * c.top_k * 4));
     for (size_t i = 0; i < sizeof(fl) / sizeof(fl[0]); ++i) *fp[i] = static_cast<float*>(take(fl[i] * 4));
-    if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return false; }
-    if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return false; }
-    if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return false; }
+    if (!attn_scratch_assign(I.as, I.M, I.max_ctx, take(asc_b), I.asc)) { err = "MTP attn scratch"; return fail_init(); }
+    if (I.use_kv_el) {
+        uint8_t* ext[4] = {nullptr, nullptr, nullptr, nullptr};
+        for (int k = 0; k < kv_np; ++k) ext[k] = I.kv_el.pool(k);
+        if (!attn_state_assign_ext(I.as, I.max_ctx, take(ast_b), ext, kv_np, I.ast)) { err = "MTP attn state (elastic)"; return fail_init(); }
+    } else {
+        if (!attn_state_assign(I.as, I.max_ctx, take(ast_b), I.ast)) { err = "MTP attn state"; return fail_init(); }
+    }
+    if (!attn_win_dev_assign(I.as, take(win_b), I.win) || !attn_verify_assign(I.as, take(vb_b), I.vb)) { err = "MTP attn window buffers"; return fail_init(); }
     I.Rsel = static_cast<float*>(take(HD * 4));
     {
         int* ip = static_cast<int*>(take(96 * 4));
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72);
     }
-    if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return false;
+    if (!I.h_report && !cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_report), 40 * sizeof(int)), "MTP pinned report", err)) return fail_init();
     if (!target.embed.p) {
         const int rows = std::min(c.V, 65536);
         const size_t rb = static_cast<size_t>(c.D / 256) * 262;
@@ -339,8 +382,8 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
             return false;
         I.emb_rows = rows;
     }
-    if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return false; }
-    if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return false; }
+    if (!gpu::moe_init(eo.device)) { err = "moe_init failed (MTP)"; return fail_init(); }
+    if (!gpu::grouped_alloc(I.gw, static_cast<int>(M) * c.top_k, c.n_exp)) { err = "grouped_alloc failed (MTP)"; return fail_init(); }
     I.have_gw = true;
     reset();
     return cu_ok(cudaDeviceSynchronize(), "MTP init", err);
@@ -381,14 +424,24 @@ void Q4Mtp::reset() {
     if (!I.arena) return;
     attn_state_reset(I.as, I.ast, I.s);
     cudaStreamSynchronize(I.s);
+    if (I.use_kv_el) {
+        I.kv_el.shrink_to_initial();
+        I.kv_pos_hi = 0;
+    }
     I.last_n = 0;
 }
 
-uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes; }
+uint64_t Q4Mtp::bytes() const { return p_->warena_bytes + p_->expert_bytes + p_->arena_bytes + (p_->use_kv_el ? p_->kv_el.mapped_bytes() : 0); }
 std::string Q4Mtp::report() const {
-    char b[200];
-    std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s", p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
-                  p_->load_seconds);
+    char b[256];
+    if (p_->use_kv_el) {
+        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch %.0f MiB + KV %.0f/%.0f MiB (elastic), load %.1f s",
+                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0,
+                      p_->kv_el.mapped_bytes() / 1048576.0, p_->kv_el.full_bytes_total() / 1048576.0, p_->load_seconds);
+    } else {
+        std::snprintf(b, sizeof b, "MTP: weights %.0f MiB (fp32), experts %.0f MiB, scratch + KV %.0f MiB, load %.1f s",
+                      p_->warena_bytes / 1048576.0, p_->expert_bytes / 1048576.0, p_->arena_bytes / 1048576.0, p_->load_seconds);
+    }
     return b;
 }
 
@@ -512,6 +565,8 @@ bool Q4Mtp::step(const float* d_R, const int* toks, int n, int pos0, int* next_t
         I.prof[name] += std::chrono::duration<double, std::milli>(t - tprev).count();
         tprev = std::chrono::steady_clock::now();
     };
+    if (!I.ensure_kv(pos0 + n, err)) return false;
+    I.kv_pos_hi = std::max(I.kv_pos_hi, pos0 + n);
     ++I.prof_calls;
     if (!cu_ok(cudaMemcpyAsync(I.d_ids, toks, n * sizeof(int), cudaMemcpyHostToDevice, s), "MTP ids H2D", err)) return false;
     if (!I.body(n, d_R, I.d_ids, 0, pos0, nullptr, next_tok ? I.d_arg : nullptr, sec, err)) return false;
@@ -561,6 +616,8 @@ bool Q4Mtp::spec_init(int K, std::string& err) {
 bool Q4Mtp::spec_prime(int pn, int d1, int* drafts, std::string& err) {
     Impl& I = *p_;
     cudaStream_t s = I.s;
+    if (!I.ensure_kv(pn + I.K + 1, err, true)) return false;
+    I.kv_pos_hi = std::max(I.kv_pos_hi, pn);
     const int hp[2] = {pn, d1};
     const float one = 1.0f;   // the first draft's confidence is not computed by the eager step that made it
     if (!cu_ok(cudaMemcpyAsync(I.d_conf, &one, sizeof(float), cudaMemcpyHostToDevice, s), "conf H2D", err)) return false;
@@ -621,6 +678,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     Impl& I = *p_;
     cudaStream_t s = I.s;
     if (N < 2 || N > 16) { err = "spec: window size out of range (2..16)"; return false; }   // N = K + 1 for MTP windows; host-drafted windows (--lookup) are 2..16 wide
+    if (!I.ensure_kv(I.kv_pos_hi + N + I.K + 1, err, true)) return false;
     auto refresh = [&](cudaStream_t st) -> bool {
         gpu::build_refresh_ids(sd.ids, sd.am, sd.keep, N, I.d_ids, st);
         attn_win_set_pos_dev(I.as, I.win, sd.p0, 0, N, st);
@@ -649,6 +707,7 @@ bool Q4Mtp::spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std:
     gpu::pack_report(sd.keep, sd.am, I.d_dr, I.d_conf, I.d_report, s);
     if (!cu_ok(cudaMemcpyAsync(I.h_report, I.d_report, 40 * sizeof(int), cudaMemcpyDeviceToHost, s), "report D2H", err) || !cu_ok(cudaStreamSynchronize(s), "spec round", err)) return false;
     std::memcpy(rep, I.h_report, 40 * sizeof(int));
+    if (rep[0] > 0) I.kv_pos_hi += rep[0];
     return true;
 }
 
