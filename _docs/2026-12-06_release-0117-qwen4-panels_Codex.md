@@ -83,3 +83,9 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - 修正（`523536ebc`）: `app/host/src/lib/native-catalog.ts` にブリッジを追加 — フィード系を除く `/^qwen4/i` のカタログ family を `QWEN4_FAMILY` 表示グループへ正規化し、`orderQwen4Sizes` で並べる。`sourceFamily` も上流 id にそろえるため `isQ4Selected` が成立し Qwen4Plan が描画される。
 - 回帰テストを `languages-and-catalog.test.mjs` に追加（arch id が自グループになり Qwen3.6 に畳まれないこと）。`tsc --noEmit` exit 0、`qwen4-family` + `qwen4-family-picker` **22/22**、`languages-and-catalog` 8/8（新テスト込み）、`catalog-registered` / `local-shape-import` / `load-refusal` / `family-menu-feed` 合計 **43/43 pass**。
 - フィードファミリーはブリッジ対象外（`!family.feed`）— 最初の実装で `qwen4-test` フィード fixture が失敗し修正済み。
+
+## 追記3（wire id の修正: `92525706f`）
+
+- 最初のブリッジは `sourceFamily` も上流 id に正規化しており、実機検証でユーザー指摘通り **`Family must be one of: … (got 'qwen4-35b-a3b')`** が発生。`/api/native/plan`・`/api/native/operations` は Control の family リスト（`qwen4_35b.py: FAMILY = "qwen4exp_q4_lite"`）で検証するため。
+- 修正: 表示グループの `family` だけ上流 id にし、`sourceFamily` はカタログ本来の id を保持（`values.family = selectedSize?.sourceFamily` がそのままサーバーへ渡るため）。`catalogVersionLabel` の GGUF 判定は `/^qwen4/i` に緩和、`PICTURE_FETCH_FAMILIES` に arch id を追加、`NativeSettings` の Qwen4 判定も arch-id family と `qwen4-35b` サイズ id に対応。
+- 検証: `tsc --noEmit` exit 0、対象 7 テストファイル合計 **44/44 pass**。GUI 検証は安定クラス名（`.native-qwen4-plan` の `.native-choice__label`）で言語非依存に変更（実機 UI は日本語のため英語ラベル照合は常時 false だったのは検証側の欠陥）。`/api/native/plan` への wire チェックスクリプト（plan のみ、ダウンロード無し）も追加。
