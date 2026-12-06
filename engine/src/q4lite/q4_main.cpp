@@ -489,7 +489,12 @@ int main(int argc, char** argv) {
         std::printf("%s, packed S8 copies %.2f GiB%s\n", model.report().c_str(), model.packed_bytes / 1073741824.0, model.h_embed ? ", embed_tokens on the host" : "");
     } else {
         const uint64_t freeb = q4_free_device_bytes(o.device);
-        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20);   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card)
+        // kv mode: the KV pools take their new chunks from the driver as the context grows, so on a card the experts filled they found none ("the KV cannot
+        // grow to 58368 cells: out of device memory", Compact with the card held to 10 GiB).  The room the KV can still grow by is kept free on top of the reserve.
+        uint64_t kv_room = el_mode == 2 && kv_el.full_bytes_total() > kv_el.mapped_bytes() ? kv_el.full_bytes_total() - kv_el.mapped_bytes() : 0;
+        if (el_mode == 2) for (auto& k : kv_els) kv_room += k->full_bytes_total() > k->mapped_bytes() ? k->full_bytes_total() - k->mapped_bytes() : 0;   // --parallel: every slot can grow to the full context
+        const uint64_t reserve = o.vram_reserve_mb * (1ull << 20) + kv_room;   // CUDA graphs, driver workspace, fragmentation (and the desktop on a display card), and the KV's growth
+        if (kv_room) std::printf("kv: %.2f GiB of the card kept for the context to grow to %d tokens (reserve %.2f GiB in all)\n", kv_room / 1073741824.0, o.max_ctx, reserve / 1073741824.0);
         ExpertPlan plan;
         plan.vram_budget = freeb > reserve ? freeb - reserve : 0;
         if (o.vram_budget_gb >= 0.0) plan.vram_budget = static_cast<uint64_t>(o.vram_budget_gb * 1073741824.0);
