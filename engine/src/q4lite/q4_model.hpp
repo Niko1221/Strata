@@ -34,7 +34,8 @@ struct HcWeights {
 
 struct GdnLayer {
     DevMat qkv, z, out;              // S6_K [conv_dim, D], S6_K [val_dim, D], S8_K [D, val_dim]
-    const float *a = nullptr, *b = nullptr;       // fp32 [vheads, D] (BF16 on file)
+    const float *a = nullptr, *b = nullptr;       // fp32 [vheads, D] (fallback when file is not BF16)
+    const uint16_t *a_bf16 = nullptr, *b_bf16 = nullptr;   // native BF16 [vheads, D] (zero widening)
     const float *conv = nullptr;                  // fp32 [conv_dim, conv_k]  (HF conv1d.weight [conv_dim,1,k])
     const float *A_log = nullptr, *dt_bias = nullptr, *norm = nullptr;   // [vheads], [vheads], [vdim]
 };
@@ -47,9 +48,11 @@ struct AttnLayer {
 };
 
 struct MoeLayer {
-    const float* gate = nullptr;     // fp32 [n_exp, D] (BF16 on file)
+    const float* gate = nullptr;     // fp32 [n_exp, D] (fallback when file is not BF16)
+    const uint16_t* gate_bf16 = nullptr;   // native BF16 [n_exp, D] (zero widening)
     DevMat sh_gate, sh_up, sh_down;  // S8_K [I_shared, D] x2, [D, I_shared]
-    const float* sh_gate_w = nullptr;   // fp32 [D] (BF16 [1, D] on file): sigmoid(w . x) scales the shared expert
+    const float* sh_gate_w = nullptr;   // fp32 [D] (fallback when file is not BF16)
+    const uint16_t* sh_gate_w_bf16 = nullptr;   // native BF16 [D] (zero widening)
 };
 
 struct PleLayer {

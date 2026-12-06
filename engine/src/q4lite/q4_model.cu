@@ -107,6 +107,26 @@ struct LoaderImpl {
         return true;
     }
 
+    // Native BF16 upload when stored as BF16 on disk (saves 2x VRAM & 2x decode BW; bit-identical to host bf16->f32 widening).
+    // Set STRATA_Q4_NO_BF16_ROUTER=1 to force legacy FP32 widening for A/B comparison.
+    bool bf16_or_f32(const std::string& name, int rows, int cols, const uint16_t*& out_bf16, const float*& out_f32) {
+        static const bool no_bf16 = [] { const char* e = std::getenv("STRATA_Q4_NO_BF16_ROUTER"); return e && e[0] == '1'; }();
+        const TensorInfo* t = find(name);
+        if (!t) return false;
+        const int64_t numel = static_cast<int64_t>(rows) * cols;
+        if (t->numel() != numel) { err = "tensor " + name + " has " + std::to_string(t->numel()) + " elements, expected " + std::to_string(numel); return false; }
+        if (!no_bf16 && t->fmt == Fmt::BF16 && rows > 0 && cols > 0 && (cols % 4 == 0) && t->bytes == static_cast<uint64_t>(numel) * 2) {
+            const size_t at = slot(t->bytes);
+            if (!upload_raw(*t, 1, at)) return false;
+            out_bf16 = reinterpret_cast<const uint16_t*>(dev(at));
+            out_f32 = nullptr;
+            m.trunk_bytes += t->bytes;
+            return true;
+        }
+        out_bf16 = nullptr;
+        return f32(name, numel, out_f32);
+    }
+
     bool hc(const std::string& p, HcWeights& h, bool inject) {
         const Q4Cfg& c = m.cfg;
         const int hd = c.hcD();
@@ -157,16 +177,16 @@ struct LoaderImpl {
                 GdnLayer& g = L.gdn;
                 const std::string pa = p + ".linear_attn";
                 if (!mat(pa + ".in_proj_qkv.weight", c.conv_dim(), D, g.qkv) || !mat(pa + ".in_proj_z.weight", c.val_dim(), D, g.z) || !mat(pa + ".out_proj.weight", D, c.val_dim(), g.out) ||
-                    !f32(pa + ".in_proj_a.weight", int64_t(c.gdn_vheads) * D, g.a) || !f32(pa + ".in_proj_b.weight", int64_t(c.gdn_vheads) * D, g.b) ||
+                    !bf16_or_f32(pa + ".in_proj_a.weight", c.gdn_vheads, D, g.a_bf16, g.a) || !bf16_or_f32(pa + ".in_proj_b.weight", c.gdn_vheads, D, g.b_bf16, g.b) ||
                     !f32(pa + ".conv1d.weight", int64_t(c.conv_dim()) * c.conv_k, g.conv) || !f32(pa + ".A_log", c.gdn_vheads, g.A_log) ||
                     !f32(pa + ".dt_bias", c.gdn_vheads, g.dt_bias) || !f32(pa + ".norm.weight", c.gdn_vdim, g.norm))
                     return false;
             }
             MoeLayer& e = L.moe;
             const std::string pm = p + ".mlp";
-            if (!f32(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate) || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
+            if (!bf16_or_f32(pm + ".gate.weight", c.n_exp, D, e.gate_bf16, e.gate) || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
                 !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down) ||
-                !f32(pm + ".shared_expert_gate.weight", D, e.sh_gate_w))
+                !bf16_or_f32(pm + ".shared_expert_gate.weight", 1, D, e.sh_gate_w_bf16, e.sh_gate_w))
                 return false;
             if (c.has_ple(il)) {
                 PleLayer& pl = L.ple;

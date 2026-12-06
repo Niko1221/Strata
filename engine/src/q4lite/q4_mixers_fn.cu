@@ -290,8 +290,16 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
-        if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
-        else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
+        if (W.a_bf16 && W.b_bf16) {
+            if (B <= 4) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+            else { gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, B, pj_a_, s); gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, B, pj_b_, s); }
+        } else if (W.a && W.b) {
+            if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
+        } else {
+            if (W.a_bf16) gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, B, pj_a_, s); else L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s);
+            if (W.b_bf16) gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, B, pj_b_, s); else L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s);
+        }
         if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
                 const int sl = il + slots_of[r] * nl_ * T_;
                 G& g = gdn_[sl];
@@ -347,8 +355,16 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        if (W.a_bf16 && W.b_bf16) {
+            if (N <= 4) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else { gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, N, pj_a_, s); gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, N, pj_b_, s); }
+        } else if (W.a && W.b) {
+            if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        } else {
+            if (W.a_bf16) gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, N, pj_a_, s); else L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+            if (W.b_bf16) gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, N, pj_b_, s); else L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        }
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             G& g = gdn_[sl];
@@ -403,10 +419,15 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else {
-            L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
-            L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        if (W.a_bf16 && W.b_bf16) {
+            if (N <= 4) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else { gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, N, pj_a_, s); gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, N, pj_b_, s); }
+        } else if (W.a && W.b) {
+            if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
+        } else {
+            if (W.a_bf16) gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, N, pj_a_, s); else L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+            if (W.b_bf16) gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, N, pj_b_, s); else L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
         }
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
@@ -492,8 +513,16 @@ public:
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
         gemv_dense(W.z, xr, n, pj_z_, c.val_dim(), s);
-        if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
-        else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
+        if (W.a_bf16 && W.b_bf16) {
+            if (n <= 16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, n, pj_a_, pj_b_, s);
+            else { gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, n, pj_a_, s); gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, n, pj_b_, s); }
+        } else if (W.a && W.b) {
+            if (n <= 16) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, n, pj_a_, pj_b_, s);   // windows up to 16 rows: the same per-token arithmetic for every n
+            else { L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s); }
+        } else {
+            if (W.a_bf16) gpu::gemv_bf16(W.a_bf16, gs_.hv, D_, x, n, pj_a_, s); else L::gemv_f32(W.a, gs_.hv, D_, x, n, pj_a_, s);
+            if (W.b_bf16) gpu::gemv_bf16(W.b_bf16, gs_.hv, D_, x, n, pj_b_, s); else L::gemv_f32(W.b, gs_.hv, D_, x, n, pj_b_, s);
+        }
         if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, n, pj_y_, s, err)) return false;
         L::fwht128(pj_y_, pj_r_, n, c.val_dim(), s);
         gemv_dense(W.out, pj_r_, n, y, D_, s);
