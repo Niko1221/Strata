@@ -1,4 +1,5 @@
-"""#4968 (PR by noahark, revised): the Monitor tab's model card, the Speed card's min and max, and the power / temperature averages.
+"""#4968 (PR by noahark, revised): the Monitor tab's model card, the Speed card's min and max, the GPU-temp and CPU cards'
+min and max over the graph window, and the power / temperature averages (the temperature averages now live in the tooltip).
 The min and max cover the newest 500 requests, as many as the server keeps, so an extreme the server has let go of is gone from the
 page too; the averages weigh each poll by the seconds since the one before it (at most 2), leave idle time out, keep a missing sensor
 out of its own average and start afresh with a new totals window or another model. Tooltips are plain English title= text (the tab is
@@ -97,6 +98,17 @@ sampleHw({gpus: []}, true, 'k'); sampleHw({gpu_power: null, gpus: []}, false, 'k
 speedWin = new Map(); fillSpeedRange();
 process.stdout.write(JSON.stringify([$('sr-power').textContent, $('sr-temp').textContent, $('sr-speed').textContent, $('sr-speed').title]));""")
         self.assertEqual(got, ["", "", "", ""])
+
+    def test_hist_range_ignores_missing_samples_and_the_cpu_card_gets_a_line(self):
+        got = run(self.code + """
+process.stdout.write(JSON.stringify([histRange([null, 40, 75, 62, null]), histRange([]), histRange([null, null]),
+  histRange([2.5, 2.5])]));""")
+        self.assertEqual(got[0], {"min": 40, "max": 75, "n": 3})
+        self.assertEqual(got[1], None)
+        self.assertEqual(got[2], None)
+        self.assertEqual(got[3], {"min": 2.5, "max": 2.5, "n": 2})
+        app = (WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn('m.key === "temp" || m.key === "power" || m.key === "cpu"', app)
 
     def test_tooltips_are_english_title_text_and_no_catalog_keys(self):
         app = (WEB / "app.js").read_text(encoding="utf-8")
