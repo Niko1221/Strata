@@ -332,7 +332,8 @@ int main(int argc, char** argv) {
             // (TN=64 tiles!). Prompts < 1024 tokens (incl. cmp27) remain 100% single-chunk bit-identical!
             if (bw::enabled(o.device) && o.mtp.empty() && o.parallel <= 1) {
                 if (gib >= 72.0) o.max_tokens = 4096;
-                else if (gib >= 28.0 && o.max_ctx <= 262144) o.max_tokens = 2048;
+                else if (gib >= 28.0 && o.max_ctx <= 131072) o.max_tokens = 2048;
+                else if (gib >= 14.0 && o.max_ctx <= 65536 && o.jobs.empty()) o.max_tokens = 2048;
                 else if (gib >= 14.0 && o.max_ctx <= 32768) o.max_tokens = 1024;
             }
         }
@@ -440,6 +441,7 @@ int main(int argc, char** argv) {
     eo.device = o.device;
     eo.capture = o.capture;
     if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
+    else if (!o.jobs.empty() && !o.capture && bw::enabled(o.device)) eo.logits_rows = std::min(o.max_tokens, 256);   // teacher-forced jobs use <= 160 rows; cap logits buffer so 2048/4096 chunks don't waste 2-4 GiB VRAM
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
     int slots_asked = std::max(1, std::min(o.parallel, o.max_tokens));
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }

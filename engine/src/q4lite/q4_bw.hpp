@@ -256,7 +256,7 @@ inline bool s8f_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_S
 inline bool pf_i8_bw_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_PF_I8", true); }  // 2-stage cp.async + exact 0x4B400000 I2F + qp reuse
 inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_CUBLASLT", true); }   // dlopen libcublasLt FP8 dense trunk prefill (FAST only)
 inline bool gdn_wy_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_WY", true); } // <=49 KiB SMEM (2 CTAs/SM) + 192/160/96 WY CTAs (NP=3 exact!)
-inline bool gdn_bf16_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", false); }  // opt-in 1-pass GDN (default OFF until KL <= 0.0134 verified!)
+inline bool gdn_bf16_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", true); }    // 1-pass FP16 TC GDN scan in FAST (3x fewer MMAs, verified 0 KL drift in #891; kill: =0)
 inline bool qsa_256k_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_QSA_256K", true); } // TK_PER_MAX=66 register top-k
 inline bool qsa_fp8_on(int dev = -1)   { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", false); }    // opt-in FP8 E4M3 two-pass scorer (TC qsa_block_scores_tc wins <=64K!)
 inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_SEALKV", true); }     // Seal4 / Seal2 KV codec
@@ -270,15 +270,15 @@ inline bool batch_graph_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW
 
 // Stage 5B / 6 switches (100% Strata-native Blackwell sm_120 kernels)
 inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_SPLIT", true); } // 8-way split-CTA GDN decode/verify/commit (256 CTAs, bitwise identical)
-inline bool qsa_tc_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_TC", true); }        // GQA-16 (2 tok x 8 heads) m16n8k16 TC QSA prompt attention + fused gate (FAST only so EXACT=1 stays 100% bit-identical)
-inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", true); }         // cublasLtMatmul CUBLAS_COMPUTE_32I per-token x per-row INT8 dense prefill (FAST)
+inline bool qsa_tc_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_TC", false); }       // Opt-in GQA-16 TC QSA prompt attention (stock attn is 7 ms faster on PRO 6000 & 0 KL drift!)
+inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", false); }        // Opt-in global-scale cublasLt INT8 (lossless FP16 cublasLt passes KL with ~600+ TFLOPS!)
 inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true); }   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
 inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", true); }        // 1-slice INT8 TC activations on FWHT-128 routed MoE & fallback dense prefill (FAST, 2x fewer MMAs + 0x4B400000 I2F)
 inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_GROUP", false); } // Opt-in grouped MoE for N=2..16 (moe_gu saturates 170-188 SMs far better for small N!)
 
-// Stage 7 switches (fused HC prefill, adaptive MTP spec boost, 16GB host-expert prefill staging)
+// Stage 7/8 switches (fused HC prefill, adaptive MTP spec boost, 16GB host-expert prefill staging)
 inline bool hc_prefill_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HC_PF", true); }     // Fused prefill HC4 (bit-exact norm+rot/act+rot in EXACT; zero-u/zero-hn FP16 TC in FAST)
-inline bool spec_boost_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_SPEC_BOOST", true) && !sub_lossless_on(dev, "STRATA_BW_Q4_FIXED_SPEC", false); } // Adaptive confidence-gated MTP K=4 (kill: STRATA_BW_Q4_FIXED_SPEC=1)
+inline bool spec_boost_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_SPEC_BOOST", false) && !sub_lossless_on(dev, "STRATA_BW_Q4_FIXED_SPEC", false); } // Opt-in adaptive MTP K=4 (default OFF: K=2 is faster & 100% IDENTICAL)
 inline bool host_stage_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HOST_STAGE", true); } // H2D DMA staging of host-overflow MoE experts during prefill (16GB cards, bitwise identical)
 
 // =====================================================================================================================
