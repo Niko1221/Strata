@@ -139,6 +139,16 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
             {"STRATA_PREFILL_NVFP4", "w4a4"},
         };
+#ifdef STRATA_Q4_OPT
+        // Qwen4-35B-A3B (q4_lite build only, RTX 5090 sm_120): unlock batch mixer overlap (GDN/QSA side streams),
+        // multi-slot QSA stream opt, and contiguous slot runs; bitwise identical by construction.
+        // STRATA_Q4_OPT=0, STRATA_SM120_PERF=0, STRATA_DEFAULTS=026, or explicit env vars override these.
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_BATCH_SIDE_MIXER", "1"});
+            t.push_back({"STRATA_BATCH_QSA_STREAM_OPT", "1"});
+            t.push_back({"STRATA_BATCH_SLOT_RUNS", "1"});
+        }
+#endif
         // 0.2.17 (owner yes 11-19), a card of 16 GiB or less: the PCIe share also fills the expert cache (not bit-exact: CPU and GPU round differently; the tier is not deterministic).
         // BW-9 (2x RTX 5060 Ti 16 GB, UD-Q4_K_XL, DFlash2 spec 6, tail skip OFF, product flags, 3 paired rounds; phaseA-tests/bw/RESULTS-BW-F.md): decode +4 to +43% by kind (medians 1.087 to 1.325, 3 of 3 rounds up),
         // expert cache hit rate 54.4 -> 62.0%, forced-token KL against the FP16 prompt path 0.948 [0.830, 1.063] of the default's (PASS), prompts level except json 169 at +3 to +5%.  Applies to a one-card run only

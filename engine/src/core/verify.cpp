@@ -1742,16 +1742,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
     static const bool tail_renorm_env = route_tail_renorm_env_on(std::getenv("STRATA_ROUTE_TAIL_RENORM"));
 #endif
+    const bool batch_pdl =
+#ifdef STRATA_Q4_OPT
+        batch_rec_ && strata::core::q4_opt_enabled() && (ar_on() || device_hits_active());
+#else
+        false;
+#endif
+    const bool pdl_on = G == 1 && pdl_supported() &&
+        (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_) || batch_pdl);
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
         ~PdlScope() { pdl_scope() = prev; }
-    } pdl_window(G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_)));
+    } pdl_window(pdl_on);
     // BW-MEASURE (dispatch counters, include/strata/core/dispatch_stats.hpp): the window's counts go to the bin of this T and graph kind
     // (0 = zero-doorbell all-resident, 1 = doorbell graph with CPU / PCIe experts, 2 = batch)
     strata::dispatch::Scope dsp_scope(T, batch_rec_ ? 2 : (ar_on() ? 0 : 1));
     strata::dispatch::notef("win groups=%ld all_resident=%ld device_plan=%ld", (long) G, (long) ar_on(), (long) (dev_hits ? 2 : device_plan_));
-    strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) (G == 1 && pdl_supported() && (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_))), (long) side_mixer_mode, (long) side_proj);
+    strata::dispatch::notef("win pdl=%ld side_mixer=%ld side_proj=%ld", (long) pdl_on, (long) side_mixer_mode, (long) side_proj);
     strata::dispatch::notef("win df_branch=%ld sh_stream=%ld prof=%ld", (long) (df_branch_ && G == 1 && !batch_rec_ && !prof_on_ && !side_mixer), (long) sh_stream_on(), (long) prof_on_);
     // STRATA_DF_BRANCH: mixer work that reads only the layer's input runs on a side stream inside the graph.  fork(i)
     // makes side i depend on everything captured on `cs` so far, join(i) makes `cs` depend on everything captured on
@@ -2315,8 +2323,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 }
-                // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
-                if (batch_rec_ && g_batch_gdn_groups && te - tb <= 8) {
+                // the recurrence from the untouched state over tokens [0, te); parallel across up to 8 slot runs!
+                int n_gdn_grp = 0;
+                if (batch_rec_ && g_batch_gdn_groups) {
+                    for (int t = tb; t < te;) {
+                        const int first = t;
+                        while (t < te && brow_[t] == brow_[first]) ++t;
+                        ++n_gdn_grp;
+                    }
+                }
+                bool gdn_q_done = false;
+                if (batch_rec_ && g_batch_gdn_groups && n_gdn_grp > 0 && n_gdn_grp <= 8) {
                     strata::kernels::GdnGroups gg;
                     for (int t = tb; t < te;) {
                         const int first = t;
@@ -2328,6 +2345,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         gg.keep[gg.n] = keep_rows ? one_ : nullptr;   // STRATA_BATCH_SELF_COMMIT: the window keeps its one-row groups itself
                         ++gg.n;
                     }
+#if !defined(STRATA_GPU_METAL)
+                    if (g_qfuse() && !keep_rows && tb == 0) {
+                        strata::kernels::gdn_step_norm_groups_q8(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
+                                                                 y_, (int) HK, (int) HV, false, cs, (void*) xq_);
+                        gdn_q_done = true;
+                    } else
+#endif
                     strata::kernels::gdn_step_norm_groups(gg, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS,
                                                           y_, (int) HK, (int) HV, keep_rows, cs);
                 } else
@@ -2346,9 +2370,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, self_commit ? one_ : nullptr, cs, tb, g_qfuse() ? (void*) xq_ : nullptr);
                 stamp(l, 6, grp);
-                // STRATA_QFUSE: done above by gdn_step_norm_multi - but a batch's per-slot recurrence passes it no q8_1
-                // destination (#1139: the out-projection read stale bytes), so that case quantizes here as without it
-                if (!g_qfuse() || batch_rec_) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
+                // STRATA_QFUSE: done above by gdn_step_norm_multi (solo) or gdn_step_norm_groups_q8 (batch, tb==0);
+                // fallback batch paths pass no q8_1 destination (#1139) and quantize here as without QFUSE.
+                if (!g_qfuse() || (batch_rec_ && !gdn_q_done)) quant_in(y_ + (size_t) tb * ZV, (int) ZV);
                 else il_ready = false;
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
@@ -6163,6 +6187,7 @@ bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, cons
     return true;
 #endif
     using namespace strata::kernels;
+    if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     split_logits_materialized_ = false;
     const ModelGeometry& g = *g_;
@@ -6273,16 +6298,17 @@ bool Verifier::commit_slots(std::string& err) {
     return commit_slot_prefixes(keep.data(), err);
 }
 
-bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+bool Verifier::commit_slot_prefixes_async(const int* keep, std::string& err) {
 #if defined(STRATA_GPU_METAL)
     (void) keep;   // (greedy one-row windows, committed by window_run_slots)
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     return true;
 #endif
+    if (batch_commit_pending_ && !commit_slot_prefixes_wait(err)) return false;
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     const int S = last_t_;
-    const Clock::time_point t0 = Clock::now();
+    batch_commit_t0_ = Clock::now();
     const int64_t CB = 2 + max_t_;
     // One prefix per slot: rejected draft rows must not enter recurrent state.
     for (int t = 0; t < S;) {
@@ -6300,11 +6326,11 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
             c[2 + j] = j < n ? (int32_t) last_pos_b_[first + j] : -1;
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!batch_self_commits(last_rows_, S)) {   // (else the window has kept its rows)
+    const bool need_sync = !batch_self_commits(last_rows_, S);
+    if (need_sync) {   // (else the window has kept its rows)
         const cudaError_t le = cudaGraphLaunch(commit_bm_[bkey(last_rows_, S, row_base_)], cs_);
         if (le != cudaSuccess) { err = std::string("verify: batch commit launch: ") + cudaGetErrorString(le); return false; }
-        const cudaError_t se = cudaStreamSynchronize(cs_);
-        if (se != cudaSuccess) { err = std::string("verify: batch commit: ") + cudaGetErrorString(se); return false; }
+        (void) cudaStreamQuery(cs_);   // kick the command buffer so commit overlaps immediately with drafting
     }
     if (ple_stage())
         for (int t = 0; t < S;) {
@@ -6316,8 +6342,37 @@ bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
                 sx.ple_prev[1] = last_tokens_[u];
             }
         }
-    ms_commit += ms_since(t0);
-    return next_ == nullptr || next_->commit_slot_prefixes(keep, err);
+    batch_commit_pending_ = true;
+    batch_commit_need_sync_ = need_sync;
+    return next_ == nullptr || next_->commit_slot_prefixes_async(keep, err);
+}
+
+bool Verifier::commit_slot_prefixes_wait(std::string& err) {
+#if defined(STRATA_GPU_METAL)
+    (void) err;
+    return true;
+#endif
+    if (batch_commit_pending_) {
+        const OnDevice on_device(device_);
+        const bool need_sync = batch_commit_need_sync_;
+        batch_commit_pending_ = false;
+        batch_commit_need_sync_ = false;
+        if (need_sync) {
+            const cudaError_t se = cudaStreamSynchronize(cs_);
+            if (se != cudaSuccess) {
+                err = std::string("verify: batch commit: ") + cudaGetErrorString(se);
+                if (next_ != nullptr) { std::string ign; (void) next_->commit_slot_prefixes_wait(ign); }
+                return false;
+            }
+        }
+        ms_commit += ms_since(batch_commit_t0_);
+    }
+    return next_ == nullptr || next_->commit_slot_prefixes_wait(err);
+}
+
+bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+    if (!commit_slot_prefixes_async(keep, err)) return false;
+    return commit_slot_prefixes_wait(err);
 }
 
 bool Verifier::set_slot_logit_bias(int slot, const std::vector<float>& bias, std::string& err) {

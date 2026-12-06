@@ -251,6 +251,35 @@ void gdn_case(const std::vector<int>& ntok, bool commit) {
     for (int i = 0; i < G && i < 8; ++i) std::snprintf(rows + std::strlen(rows), sizeof rows - std::strlen(rows), "%s%d", i ? "," : "", ntok[i]);
     std::snprintf(name, sizeof name, "gdn_step_norm_groups %s, groups of %s rows", commit ? "commit" : "window", rows);
     report(name, same);
+    if (!commit) {
+        // Also verify bit-exact fused Q8_1 quantization (gdn_step_norm_groups_q8 vs per-group gdn_step_norm_multi + xq_out)
+        constexpr size_t kQ81Bytes = 36;   // half2 ds (4 B) + int8_t qs[32] (32 B)
+        const size_t row_q8_bytes = (size_t) (vd / 32) * kQ81Bytes;
+        const size_t total_q8_bytes = (size_t) T * row_q8_bytes;
+        uint8_t *d_xq = nullptr, *d_xqr = nullptr;
+        ck(cudaMalloc(&d_xq, total_q8_bytes), "malloc xq");
+        ck(cudaMalloc(&d_xqr, total_q8_bytes), "malloc xqr");
+        ck(cudaMemset(d_xq, 0x5a, total_q8_bytes), "memset xq");
+        ck(cudaMemset(d_xqr, 0xa5, total_q8_bytes), "memset xqr");
+        ck(cudaMemset(d_y, 0, (size_t) T * vd * 4), "memset y");
+        ck(cudaMemset(d_yr, 0, (size_t) T * vd * 4), "memset yr");
+        k::gdn_step_norm_groups_q8(gg, d_h, C, d_gate, d_beta, d_z, d_gm, eps, d_y, h_k, h_v, false, nullptr, d_xq);
+        for (int i = 0; i < G; ++i) {
+            const int f = gg.first[i];
+            k::gdn_step_norm_multi(st_r[i], d_h + (size_t) f * C, C, d_gate + (size_t) f * h_v, d_beta + (size_t) f * h_v,
+                                   d_z + (size_t) f * vd, d_gm, eps, d_yr + (size_t) f * vd, h_k, h_v, ntok[i],
+                                   nullptr, nullptr, 0, d_xqr + (size_t) f * row_q8_bytes);
+        }
+        ck(cudaDeviceSynchronize(), "sync q8");
+        const std::vector<float> ya = down(d_y, (size_t) T * vd), yb = down(d_yr, (size_t) T * vd);
+        const std::vector<uint8_t> qa = down(d_xq, total_q8_bytes), qb = down(d_xqr, total_q8_bytes);
+        const bool qsame = std::memcmp(ya.data(), yb.data(), ya.size() * 4) == 0 &&
+                           std::memcmp(qa.data(), qb.data(), total_q8_bytes) == 0;
+        std::snprintf(name, sizeof name, "gdn_step_norm_groups_q8 window, groups of %s rows", rows);
+        report(name, qsame);
+        cudaFree(d_xq);
+        cudaFree(d_xqr);
+    }
 }
 }  // namespace
 
