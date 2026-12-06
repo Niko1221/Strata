@@ -18,7 +18,7 @@ not load these files (their routed down experts include IQ2_XXS, IQ2_XS and IQ2_
 - Strata: source build, engine 0.1.75.2, from the reference branch `qwen4-ista-gsq-rco` published with this report's pull
   request: upstream `main` at `209be8e61` + #7896's commit (cherry-picked, same patch) + parity tests for these files' expert
   types + the IQ1_S to IQ1_M step of `qwen4_split_gguf.py`. The runs used commit `e52362f19`; the branch carries the same
-  tree as `65ba19cf9` (only the author email changed), and its head `3ed145717` adds one Python type list that the server
+  tree as `65ba19cf9` (identical files, re-committed), and its head `3ed145717` adds one Python type list that the server
   does not use. Of these commits only #7896's changes the engine binary. "#PR" in the protocol runner's track notes
   (`standard/results.json`, `standard/README.md`, kept as recorded) means this branch. The IQ1_S to IQ1_M step is proposed
   upstream separately, as an opt-in `--iq1s-as-iq1m` flag of `qwen4_split_gguf.py`; it writes the same bytes (sha256 below).
@@ -247,7 +247,7 @@ Disclosed issues:
   one slow request).
 - The no-MTP rows of this session read a little lower than the first session's (85.9 against 86.8 tok/s short chat):
   separate starts with a different background load.
-- After all measurements, the two repeat starts also ran a private 48-item check set: 38 of 48 with and without MTP, the
+- After all measurements, the two repeat starts also ran a 48-item check set of our own (not published): 38 of 48 with and without MTP, the
   same items, identical reply endings. Its files are not included.
 - MTP rows are MTP plus lookup drafting; no MTP-only setting was tried.
 

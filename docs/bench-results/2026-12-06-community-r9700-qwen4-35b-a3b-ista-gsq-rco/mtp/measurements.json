@@ -264,7 +264,7 @@
  "iq2_s-mtp-unsloth-q8-spec3": {
   "engine": "build-hip/strata, engine 0.1.75.2 (main 209be8e61 + #7896's commit, see README)",
   "file": "IQ2_S",
-  "drafter": "ista-blk40-q4k",
+  "drafter": "unsloth-mtp-q8_0",
   "spec": 3,
   "spec_min_p": "0.50",
   "expert_cache": "auto",
