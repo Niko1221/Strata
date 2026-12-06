@@ -2157,6 +2157,26 @@ class Strata:
             return None
 
     # ---- the running server
+    @staticmethod
+    def configured_default_port() -> int | None:
+        """Preferred default model server port from STRATA_MODEL_PORT (1..65535), or None when unset/invalid (#6475)."""
+        raw = (os.environ.get("STRATA_MODEL_PORT") or "").strip()
+        if raw.isdigit():
+            p = int(raw)
+            if 1 <= p <= 65535:
+                return p
+        return None
+
+    @staticmethod
+    def default_port() -> int:
+        """Default model server port: STRATA_MODEL_PORT when set, else DEFAULT_PORT (8080).
+
+        describe_config names this for every config that records no port of its own; missing it made
+        strata_status - the app's only hardware read - crash with AttributeError, so the app showed
+        "no compatible graphics card" and every GPU fit degraded to a CPU-only plan (found live on the
+        owner's RTX 5060 Ti + RTX 3080, where NVFP4 said "0 GB of graphics memory, 39 GB of RAM")."""
+        return Strata.configured_default_port() or DEFAULT_PORT
+
     def ports(self, port: int | None) -> list[int]:
         if port:
             return [port]

@@ -658,6 +658,32 @@ class StartStop(FakeRoot):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_status_survives_a_config_without_a_port(self):
+        """A run config that records no port key (the app's profile writer made one live: owner PC 2026-12-06) used to
+        crash strata_status with AttributeError 'default_port' - the app's only hardware read - so the app showed
+        "no compatible graphics card" and every GPU fit degraded to a CPU-only plan. describe_config takes the
+        configured default port instead, and the status answer keeps its hardware block."""
+        cfg = {"exe": sys.executable, "args": ["--max-context", "32768"],
+               "model_name": "qwen3.8-flash-next-q2_0", "log": str(self.root / "strata-noport.log")}
+        (self.root / "strata-noport.json").write_text(json.dumps(cfg))      # no "port" key at all
+        (self.root / "strata-noport.log").write_text("engine line 1\n")
+        st, err = self.call("strata_status", {"hardware": True})
+        self.assertFalse(err, err)
+        self.assertIn("hardware", st)
+        self.assertIsInstance(st["hardware"].get("gpus", []), list)
+
+    def test_default_port_reads_the_environment(self):
+        self.assertEqual(M.Strata.default_port(), M.DEFAULT_PORT)
+        try:
+            os.environ["STRATA_MODEL_PORT"] = str(free_port())
+            self.assertEqual(M.Strata.configured_default_port(), int(os.environ["STRATA_MODEL_PORT"]))
+            self.assertEqual(M.Strata.default_port(), int(os.environ["STRATA_MODEL_PORT"]))
+            os.environ["STRATA_MODEL_PORT"] = "70000"       # out of range: ignored, not a crash
+            self.assertIsNone(M.Strata.configured_default_port())
+            self.assertEqual(M.Strata.default_port(), M.DEFAULT_PORT)
+        finally:
+            os.environ.pop("STRATA_MODEL_PORT", None)
+
 
 # ------------------------------------------------------------------------------------------------ helpers
 class Helpers(unittest.TestCase):
