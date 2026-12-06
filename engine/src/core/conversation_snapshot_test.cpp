@@ -1,11 +1,13 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
+#include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include <cuda_runtime.h>
 
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -79,18 +81,20 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode, bool single_host = false) {
+    // idx16: STRATA_IDX_FP16's layout, the pooled keys as fp16 bits (2 bytes a key)
+    Fixture(int fmt, int mode, bool single_host = false, bool idx16 = false) {
         auto& st = state;
-        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
+        st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3; st.idx_fp16 = idx16;
         st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
         const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
+        const size_t key = idx16 ? 2 : 4;
         sizes = {rows*per, rows*per, fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0,
-                 fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
+                 fmt==kKvInt8 ? rows*(g.head_dim/64)*2:0, (size_t)st.idx_pooled_rows*g.idx_key_dim*key};
         if (fmt==3)
             sizes = {rows*per, rows*kv_q4_bytes_per_head((int)g.head_dim), rows*(g.head_dim/64)*2, 0,
-                     (size_t)st.idx_pooled_rows*g.idx_key_dim*4};
+                     (size_t)st.idx_pooled_rows*g.idx_key_dim*key};
         std::array<void*,4> mapped{};
         if (mode && single_host) {
             size_t total=0;
@@ -155,7 +159,7 @@ struct Fixture {
     }
     void fill_after(uint8_t salt, int64_t first_dirty) {
         for (size_t i=0;i<sources.size();++i) {
-            const size_t offset = i == 4 ? size_t(first_dirty/4)*g.idx_key_dim*4
+            const size_t offset = i == 4 ? size_t(first_dirty/4)*g.idx_key_dim*(state.idx_fp16 ? 2 : 4)
                                          : (sizes[i]/size_t(state.max_cells))*size_t((first_dirty/4)*4);
             if (sizes[i] > offset)
                 cuda_check(cudaMemset(static_cast<uint8_t*>(sources[i])+offset, salt, sizes[i]-offset));
@@ -165,6 +169,19 @@ struct Fixture {
 };
 bool equal(const ConversationKv& a,const ConversationKv& b) {
     return a.k==b.k && a.v==b.v && a.k_scale==b.k_scale && a.v_scale==b.v_scale && a.pooled==b.pooled;
+}
+// A real indexer keeps its spare pooled row (row `row`) as a copy of idx_dead: dead's fp16 bits in the FP16 key layout
+void put_spare(const QsaState& st, const ModelGeometry& g, size_t row) {
+    const size_t n = (size_t) g.idx_key_dim;
+    if (!st.idx_fp16) {
+        cuda_check(cudaMemcpy(st.idx_pooled+row*n,st.idx_dead,n*4,cudaMemcpyDeviceToDevice));
+        return;
+    }
+    std::vector<float> dead(n);
+    std::vector<uint16_t> bits(n);
+    cuda_check(cudaMemcpy(dead.data(),st.idx_dead,n*4,cudaMemcpyDeviceToHost));
+    for (size_t d=0;d<n;++d) bits[d]=f16_from_f32(dead[d]);
+    cuda_check(cudaMemcpy(reinterpret_cast<uint16_t*>(st.idx_pooled)+row*n,bits.data(),n*2,cudaMemcpyHostToDevice));
 }
 
 void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
@@ -356,8 +373,8 @@ void full_swap(int fmt, size_t a_tokens, size_t b_tokens) {
           "failure restoring B after exchange is fatal, not a fallback");
 }
 
-void full_session(int fmt, int mode, int experts) {
-    Fixture main(fmt,mode), draft(fmt==3?kKvInt8:fmt,2);
+void full_session(int fmt, int mode, int experts, bool idx16 = false) {
+    Fixture main(fmt,mode,false,idx16), draft(fmt==3?kKvInt8:fmt,2,false,idx16);
     auto& g=main.g;
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
@@ -381,9 +398,7 @@ void full_session(int fmt, int mode, int experts) {
                  {ss.gdn_state,sizes.gdn},{ss.ple_hist,sizes.ple},{main.state.idx_tail,sizes.tail},
                  {main.state.idx_dead,sizes.dead},{main.state.idx_block_pos,sizes.block_pos}})
             cuda_check(cudaMemset(p,salt,n));
-        // A real indexer maintains its spare pooled row as a copy of idx_dead.
-        cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
-                              main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
+        put_spare(main.state,g,ids.size()/4);
         cuda_check(cudaDeviceSynchronize());
     };
     fill(13);
@@ -512,8 +527,7 @@ void full_session(int fmt, int mode, int experts) {
         cuda_check(cudaMemset(ss.gdn_state,91,sizes.gdn));
         ids.resize(70);
         for (size_t i=65;i<ids.size();++i) ids[i]=int32_t(i+1);
-        cuda_check(cudaMemcpy(main.state.idx_pooled+(ids.size()/4)*g.idx_key_dim,
-                              main.state.idx_dead,sizes.dead,cudaMemcpyDeviceToDevice));
+        put_spare(main.state,g,ids.size()/4);
         SavedConversation fresh,incremental;
         check(snap_save(fresh,view,ss,g,draft.state,err),"full capture reference after growth or rewind");
         size_t peak=0,reused=0;
@@ -573,10 +587,29 @@ void full_session(int fmt, int mode, int experts) {
         check(!conversation_snapshot_capture_bytes(wrong,view,ss,g,nullptr,peak,err),"a draft image's K/V is not a stage's reuse");
     }
     check(conversation_snapshot_restore(a,ss,g,draft.state,err)==ConversationRestore::restored,"restore A after stage images");
+    // the checkpoint's 3 tokens put the spare in row 0; row 1 holds a completed block the restore must leave alone
+    const size_t row_bytes=(size_t)g.idx_key_dim*(idx16?2:4);
+    std::vector<uint8_t> next_before(row_bytes),next_after(row_bytes);
+    cuda_check(cudaMemcpy(next_before.data(),reinterpret_cast<const uint8_t*>(main.state.idx_pooled)+row_bytes,row_bytes,
+                          cudaMemcpyDeviceToHost));
     check(conversation_checkpoint_restore(a.checkpoints[0],ss,g,err),"restore early running checkpoint");
-    std::vector<uint8_t> spare(sizes.dead);
-    cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,sizes.dead,cudaMemcpyDeviceToHost));
-    check(spare==a.checkpoints[0].dead,"checkpoint rebuilds spare row over a later completed block");
+    std::vector<uint8_t> spare(row_bytes);
+    cuda_check(cudaMemcpy(spare.data(),main.state.idx_pooled,row_bytes,cudaMemcpyDeviceToHost));
+    std::vector<uint8_t> want(a.checkpoints[0].dead.begin(),a.checkpoints[0].dead.begin()+(ptrdiff_t)sizes.dead);
+    if (idx16) {   // the saved f32 key, rounded to nearest even as the indexer stores it
+        std::vector<uint8_t> bits(row_bytes);
+        for (size_t d=0;d<(size_t)g.idx_key_dim;++d) {
+            float v;
+            std::memcpy(&v,want.data()+d*4,4);
+            const uint16_t h=f16_from_f32(v);
+            std::memcpy(bits.data()+d*2,&h,2);
+        }
+        want=bits;
+    }
+    check(spare==want,"checkpoint rebuilds spare row over a later completed block");
+    cuda_check(cudaMemcpy(next_after.data(),reinterpret_cast<const uint8_t*>(main.state.idx_pooled)+row_bytes,row_bytes,
+                          cudaMemcpyDeviceToHost));
+    check(next_after==next_before,"the spare row's write ends at the next row (no f32-sized overrun)");
     check(ss.ple_prev[0]==2 && ss.ple_prev[1]==3,"checkpoint PLE token window");
 }
 }
@@ -689,8 +722,32 @@ int main() {
             for (const auto& lengths : std::array<std::array<size_t,2>,3>{{{65,65},{81,37},{37,81}}})
                 full_swap(fmt,lengths[0],lengths[1]);
 #endif
+    // STRATA_IDX_FP16: the same captures and restores over fp16-key layers, and an image never crosses the two key layouts
+    for (int fmt : {kKvF16,kKvInt8}) for (int mode : {0,1,2}) {
+        Fixture f(fmt,mode,false,true), f32(fmt,mode);
+        const bool index=mode!=2;
+        for (int64_t upto : {0,3,5,65,96}) {
+            std::string err;
+            f.fill(13); f32.fill(13);
+            cuda_check(cudaDeviceSynchronize());
+            ConversationKv a,b,restored,other;
+            check(conversation_kv_save(a,f.state,f.g,upto,index,err),"FP16 keys: save A");
+            check(a.bytes()==conversation_kv_bytes(f.state,f.g,upto,index),"FP16 keys: size estimate equals payload");
+            check(a.pooled.size()==(size_t)(index && upto>0 ? upto/4+1 : 0)*(size_t)f.g.idx_key_dim*2,
+                  "FP16 keys: the pooled part holds 2 bytes a key");
+            f.fill(177);
+            check(conversation_kv_save(b,f.state,f.g,upto,index,err),"FP16 keys: save B");
+            check(conversation_kv_restore(a,f.state,f.g,upto,index,err),"FP16 keys: restore A over B");
+            cuda_check(cudaDeviceSynchronize());
+            check(conversation_kv_save(restored,f.state,f.g,upto,index,err) && equal(a,restored),"FP16 keys: A/B/A byte-exact");
+            check(conversation_kv_save(other,f32.state,f32.g,upto,index,err),"f32 keys: save");
+            check(!conversation_kv_restore(other,f.state,f.g,upto,index,err),"an f32-key image into an FP16-key state rejected");
+            check(!conversation_kv_restore(a,f32.state,f32.g,upto,index,err),"an FP16-key image into an f32-key state rejected");
+        }
+    }
     for (int fmt : {kKvF16,kKvInt8,kKvQ4}) for (int mode : {0,1}) for (int experts : {256,512})
         full_session(fmt,mode,experts);
     for (int experts : {256,512}) full_session(3,0,experts);
+    for (int fmt : {kKvF16,kKvInt8}) for (int mode : {0,1}) full_session(fmt,mode,256,true);
     std::printf("conversation_snapshot_test: %d checks passed\n",checks);
 }

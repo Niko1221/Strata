@@ -44,6 +44,8 @@ void rope_table_release(const float* cos_tab);
 /// The registered table when STRATA_ROPE_TABLE=1 and it was built with `scaling`; otherwise none (the default: the
 /// kernels compute the angle exactly as before).
 RopeTab rope_table_for(const RopeScaling& scaling);
+/// STRATA_ROPE_TABLE=1, read once: the rope kernels read the registered table.
+bool rope_table_enabled();
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 /// ggml rope_multi, is_imrope, sections {11, 11, 10, 0}: sector = pair % 32; sector % 3 == 1 -> h (sector < 33),

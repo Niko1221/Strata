@@ -47,17 +47,18 @@ void check(bool ok, const char* label) {
     ++checks;
     if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
 }
+// STRATA_IDX_FP16: `idx16` holds the pooled keys as fp16 bits - 2 bytes a key, the snapshot format +64
 struct Pools {
     QsaState st;
     std::array<std::vector<uint8_t>, 8> data;
-    Pools(const ModelGeometry& g, int format) {
+    Pools(const ModelGeometry& g, int format, bool idx16 = false) {
         st.max_cells = 96; st.n_pages = st.n_slots = 24; st.idx_pooled_rows = 26;
-        st.kv_int8 = format == 1; st.kv_q4 = format == 2;
+        st.kv_int8 = format == 1; st.kv_q4 = format == 2; st.idx_fp16 = idx16;
         const size_t per = format == 2 ? strata::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                                       : g.head_dim * (format == 1 ? 1 : 2);
         data[0].resize(96 * g.n_head_kv * per, 0xa5); data[1] = data[0];
         data[2].resize(format == 1 ? 96 * g.n_head_kv * (g.head_dim / 64) * 2 : 0, 0xa5); data[3] = data[2];
-        data[4].resize(26 * g.idx_key_dim * 4, 0xa5);
+        data[4].resize(26 * g.idx_key_dim * (idx16 ? 2 : 4), 0xa5);
         data[5].resize(3 * g.idx_key_dim * 4, 0xa5);
         data[6].resize(g.idx_key_dim * 4, 0xa5); data[7].resize(4, 0xa5);
         if (format == 2) { st.k_q4 = data[0].data(); st.v_q4 = data[1].data(); }
@@ -70,17 +71,17 @@ struct Pools {
     }
     ConversationKv image(const ModelGeometry& g, bool index) const {
         ConversationKv k;
-        k.format = qsa_kv_format(st); k.cells = 12; k.page_size = 4;
+        k.format = qsa_kv_format(st) + (st.idx_fp16 ? 64 : 0); k.cells = 12; k.page_size = 4;
         k.heads = g.n_head_kv; k.head_dim = g.head_dim; k.idx_dim = g.idx_key_dim;
         k.pooled_rows = index ? 3 : 0;
         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
         k.k_scale.resize(data[2].size() / 8, 13); k.v_scale = k.k_scale;
-        k.pooled.resize(k.pooled_rows * g.idx_key_dim * 4, 13);
+        k.pooled.resize(k.pooled_rows * g.idx_key_dim * (st.idx_fp16 ? 2 : 4), 13);
         return k;
     }
 };
 
-void fixture(int format, int experts, bool zero_qsa, bool ple) {
+void fixture(int format, int experts, bool zero_qsa, bool ple, bool idx16 = false) {
     ModelGeometry g;
     g.n_layers = zero_qsa ? 3 : 8; g.n_expert = experts;
     g.ssm_state_size = 2; g.ssm_v_heads = 2; g.ssm_conv_channels = 8;
@@ -88,7 +89,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     std::string error;
     ConversationStateSizes z;
     check(conversation_state_sizes(g, z, error), "checked canonical/pruned/zero-QSA sizing");
-    Pools first(g, format), last(g, format), draft(g, format);
+    Pools first(g, format, idx16), last(g, format, idx16), draft(g, format, idx16);
     std::array<QsaState, 2> layers{first.st, last.st};
     std::vector<uint8_t> gdn(z.gdn, 0xa5), history(ple ? z.ple : 0, 0xa5);
     SessionState ss;
@@ -147,6 +148,10 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     reject([](auto& s){s.live.tails.push_back(0);}, "tail size/zero-QSA mismatch rejected");
     if (!zero_qsa) {
         reject([](auto& s){s.kv[1].pooled.pop_back();}, "late indexer spare row corruption rejected");
+        // STRATA_IDX_FP16: a layer saved in the other key layout is refused, whole or with only its format id changed
+        reject([&](auto& s){s.kv[1] = Pools(g, format, !idx16).image(g, true);},
+               idx16 ? "an f32-key layer refused by an FP16-key session" : "an FP16-key layer refused by an f32-key session");
+        reject([](auto& s){s.kv[1].format ^= 64;}, "a layer whose format id names the other key layout refused");
         reject([](auto& s){s.live.dead.pop_back();}, "missing indexer spare key rejected");
         reject([](auto& s){s.live.block_pos.pop_back();}, "missing indexer metadata rejected");
         ss.qsa_states = nullptr;
@@ -469,6 +474,38 @@ void swap_transfer_failure() {
     fail_copy=0;
 }
 #endif
+
+// STRATA_IDX_FP16: an fp16-key layer's snapshot part is half the f32 one, and the pooled row a checkpoint restore writes
+// for the spare key is the key's fp16 bits - idx_key_dim * 2 bytes, so it ends where the next row begins (the f32 key's
+// idx_key_dim * 4 bytes copied there overwrote that row).  The expected bits are IEEE-754 binary16, round to nearest
+// even: normals, ties to even, the largest finite, the smallest normal and subnormal.
+void idx_fp16_rows() {
+    ModelGeometry g;
+    g.n_head_kv = 1; g.head_dim = 64; g.idx_key_dim = 8;
+    std::string error;
+    Pools f32(g, 1), f16(g, 1, true);
+    std::array<uint64_t, 5> p32{}, p16{};
+    check(conversation_kv_part_sizes(f32.st, g, 9, true, p32, error) && conversation_kv_part_sizes(f16.st, g, 9, true, p16, error),
+          "part sizes of both key layouts");
+    check(p32[4] == 3 * 8 * 4 && p16[4] == 3 * 8 * 2, "the FP16 pooled part holds 2 bytes a key (3 rows of 8)");
+    check(p16[0] == p32[0] && p16[1] == p32[1] && p16[2] == p32[2] && p16[3] == p32[3], "the K/V parts do not change");
+    std::array<uint64_t, 5> pd{};
+    check(conversation_kv_part_sizes(f16.st, g, 9, false, pd, error) && pd[4] == 0, "no index: no pooled part");
+    const float dead[8] = {1.0f, -2.0f, 0.5f, 65504.0f, 1.0f + 0x1p-11f, 1.0f + 0x3p-11f, 0x1p-14f, 0x1p-24f};
+    const uint16_t want[8] = {0x3C00, 0xC000, 0x3800, 0x7BFF, 0x3C00, 0x3C02, 0x0400, 0x0001};
+    const std::vector<uint8_t> row16 = conversation_spare_row(f16.st, g, dead);
+    check(row16.size() == 8 * 2, "the FP16 spare row is idx_key_dim * 2 bytes");
+    bool same = true;
+    for (size_t d = 0; d < 8; ++d) {
+        uint16_t h = 0;
+        std::memcpy(&h, row16.data() + d * 2, 2);
+        same = same && h == want[d];
+    }
+    check(same, "the FP16 spare row holds the round-to-nearest-even fp16 bits of dead");
+    const std::vector<uint8_t> row32 = conversation_spare_row(f32.st, g, dead);
+    check(row32.size() == sizeof dead && std::memcmp(row32.data(), dead, sizeof dead) == 0,
+          "the f32 spare row is dead's bytes unchanged");
+}
 }
 
 int main() {
@@ -477,5 +514,7 @@ int main() {
 #endif
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
+    for (int format : {0,1,2}) for (bool zero_qsa : {false,true}) fixture(format,256,zero_qsa,true,true);
+    idx_fp16_rows();
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);
 }
