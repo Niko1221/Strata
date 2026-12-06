@@ -1656,7 +1656,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_prefill_kernel(
             }
             __syncthreads();
 
-            if ((v0 || v1) && (n0 + tok_base < T)) {
+            if ((m0 + wm * 16 < N) && (n0 + tok_base < T)) {
                 eval_kchunk_tc<GTYPE, NTILES_W>(w0, w1, v0, v1, nb_here, k_blk0, my_xq, my_dx, my_xs, g, tig, acc, s_grid);
             }
             __syncthreads();
@@ -1783,7 +1783,7 @@ __global__ void __launch_bounds__((BM / 16) * 32) dense_i8_tc_decode_wide_kernel
             }
         }
         __syncthreads();
-        if (v0 || v1) {
+        if (m0 + warp * 16 < n_out) {
             eval_kchunk_tc<GTYPE, NTILES>(w0, w1, v0, v1, nb_here, k_blk0, s_xq, s_dx, s_xs, g, tig, acc, s_grid);
         }
         __syncthreads();

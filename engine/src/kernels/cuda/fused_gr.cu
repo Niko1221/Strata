@@ -2608,7 +2608,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
-                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+                ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
         }
@@ -2626,7 +2626,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+            ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -3775,7 +3775,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_kernel(GrMulti m, const f
         float ss = 0.0f;
 #pragma unroll
         for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
-        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
         rsS[k][c] = r;
         if (blockIdx.x == 0) m.a[k].rs[c] = r;
     }
@@ -4012,7 +4012,7 @@ gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
                         r.x = fmaf(b.x, gwk[j], r.x); r.y = fmaf(b.y, gwk[j], r.y);
                         r.z = fmaf(b.z, gwk[j], r.z); r.w = fmaf(b.w, gwk[j], r.w);
                     }
-                    if (rg == 0) ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+                    if (rg == 0) ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
                     *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * gn.x, r.y * gn.y, r.z * gn.z, r.w * gn.w);
                 }
             }
@@ -4095,7 +4095,7 @@ __global__ void __launch_bounds__(THREADS) gr_mid_q8_tc_q4_kernel(GrMulti m, con
         float ss = 0.0f;
 #pragma unroll
         for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + t * Q8_CPS + j];
-        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
         rsS[t] = r;
         m.a[k].rs[t] = r;
         mid_rs[k * HC + t] = r;
@@ -4182,7 +4182,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_8_kernel(GrMulti m, co
             float ss = 0.0f;
 #pragma unroll
             for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
-            const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+            const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
             rsS[k][c] = r;
             if (blockIdx.x == 0) m.a[k].rs[c] = r;
         }
@@ -4356,7 +4356,7 @@ __global__ void __launch_bounds__(THREADS) gr_mid_q8_tc_q4_fast_kernel(GrMulti m
         float ss = 0.0f;
 #pragma unroll
         for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + t * Q8_CPS + j];
-        const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+        const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
         rsS[t] = r;
         m.a[k].rs[t] = r;
         mid_rs[k * HC + t] = r;
@@ -4453,7 +4453,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_fast_kernel(GrMulti m,
             float ss = 0.0f;
 #pragma unroll
             for (int j = 0; j < Q8_CPS; ++j) ss += ssg[k * Q8_NKC + c * Q8_CPS + j];
-            const float r = rsqrtf(ss / (float) N + m.a[k].eps);
+            const float r = rsqrtf(fmaf(ss, 1.0f / (float) N, m.a[k].eps));
             rsS[k][c] = r;
             if (blockIdx.x == 0) m.a[k].rs[c] = r;
         }

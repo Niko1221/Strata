@@ -10239,14 +10239,15 @@ int main(int argc, char** argv) {
     NibbleCache nib_x;
     std::vector<NibbleCache> nib_st;
     nib_st.reserve(stages.size());
-    if (profile.empty() && native_pack && o.expert_cache_per_layer &&
+    if (profile.empty() && native_pack &&
         xcache.slots() >= g.n_layers * g.n_expert && srcp != nullptr && !o.no_pool) {
         profile.reserve((size_t) (g.n_layers * g.n_expert));
         for (int64_t l = 0; l < g.n_layers; ++l)
             for (int64_t e = 0; e < g.n_expert; ++e)
                 profile.emplace_back((int32_t) l, (int32_t) e);
-        std::fprintf(stderr, "strata generate: full-VRAM per-layer cache (%lld slots): pre-filling all %zu experts "
+        std::fprintf(stderr, "strata generate: full-VRAM %scache (%lld slots): pre-filling all %zu experts "
                              "without --expert-profile\n",
+                     o.expert_cache_per_layer ? "per-layer " : "",
                      (long long) xcache.slots(), profile.size());
     }
     if (!profile.empty() && srcp != nullptr) {
