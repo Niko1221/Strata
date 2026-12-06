@@ -27,6 +27,8 @@
 #include <initializer_list>
 #include <memory>
 #include <string>
+#include "strata/spec/ubtree.hpp"
+
 #include <vector>
 
 namespace strata::core {
@@ -149,6 +151,11 @@ public:
     /// many rows only: the first `n` drafts and probabilities are bitwise the ones a full block makes (every row is its own column, the walk goes left to right);
     /// draft() returns token 0 with probability 0 for the rest.  Before prepare() / the first draft(); a later change drops the captured graphs.
     void set_max_drafts(int n);
+    /// Spec S2 (STRATA_UBTREE): enable zero-retrain compact T<=8 UBTree selection inside the draft graph.
+    void set_tree_mode(bool on, bool tail_sink = true);
+    bool tree_mode() const { return tree_mode_; }
+    /// Populate `plan` from the most recent draft() / draft_finish() when tree_mode() is enabled.
+    void last_tree(strata::spec::TreePlan& plan) const;
 
     uint64_t vram_bytes() const { return vram_; }
     int64_t n_draft_vocab() const { return n_dvocab_; }
@@ -241,8 +248,11 @@ private:
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
+    cudaGraphExec_t exec_tree_[kRows + 1] = {};
     const float* graph_taps_ = nullptr;
-    int ndraft_ = kDrafts;          ///< drafts a window can use (set_max_drafts)
+    int ndraft_ = kDrafts;
+    bool tree_mode_ = false;
+    bool tree_sink_ = true;          ///< drafts a window can use (set_max_drafts)
     int64_t have_ctx_ = 0;
     // ---- ring log (see begin_request)
     static constexpr int kLogChunk = 256;   ///< positions per log chunk (allocated on first use: a window logged near the end of a long prompt costs 8 chunks)

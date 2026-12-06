@@ -71237,6 +71237,43 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_UBTREE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 25579,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "default": "auto",
+   "in_docs": true,
+   "in_readme": false,
+   "introduced": "",
+   "first_date": "2026-12-06",
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "spec",
+   "note": "Default 1 on desktop sm_120 (opt-in elsewhere; 0 disables): zero-retrain T<=8 UBTree DFlash2 selector + 0-ULP DFS GDN tree verify with piecewise Dinkelbach prefix.",
+   "retire_after": "",
+   "retired_in": "",
+   "parse": "int",
+   "default_state": "default",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "a2ca43e53b",
+   "since": "v0.2.19"
+  },
+  {
    "name": "STRATA_UMA",
    "backends": [
     "sycl"
