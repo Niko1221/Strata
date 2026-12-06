@@ -7,6 +7,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cerrno>
@@ -723,6 +724,72 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
+        if (strata::core::rdna23_enabled() && n >= 512) {
+            std::vector<uint32_t> unique_rows;
+            unique_rows.reserve(n);
+            std::vector<uint32_t> row_map(n);
+            size_t cap = 1024;
+            while (cap < n * 2) cap <<= 1;
+            const uint32_t mask = (uint32_t) (cap - 1);
+            std::vector<uint32_t> ht_key(cap, 0xFFFFFFFFu), ht_val(cap, 0u);
+            uint32_t sentinel_idx = 0xFFFFFFFFu;
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t r = rows[i];
+                if (r == 0xFFFFFFFFu) {
+                    if (sentinel_idx == 0xFFFFFFFFu) {
+                        sentinel_idx = (uint32_t) unique_rows.size();
+                        unique_rows.push_back(r);
+                    }
+                    row_map[i] = sentinel_idx;
+                    continue;
+                }
+                uint32_t h = (r * 0x9e3779b1u) & mask;
+                for (;;) {
+                    const uint32_t k = ht_key[h];
+                    if (k == 0xFFFFFFFFu) {
+                        const uint32_t idx = (uint32_t) unique_rows.size();
+                        ht_key[h] = r;
+                        ht_val[h] = idx;
+                        unique_rows.push_back(r);
+                        row_map[i] = idx;
+                        break;
+                    }
+                    if (k == r) {
+                        row_map[i] = ht_val[h];
+                        break;
+                    }
+                    h = (h + 1u) & mask;
+                }
+            }
+            std::vector<uint8_t> raw(unique_rows.size() * impl_->rb);
+            const auto ticket = impl_->reader.issue(unique_rows.data(), unique_rows.size(), raw.data());
+            if (!impl_->reader.collect(ticket, err)) return false;
+            if (!Impl::check_on() && n >= 2048) {
+                const unsigned n_thr = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> workers;
+                workers.reserve(n_thr);
+                const size_t chunk = (n + n_thr - 1) / n_thr;
+                for (unsigned t = 0; t < n_thr; ++t) {
+                    const size_t i0 = (size_t) t * chunk;
+                    if (i0 >= n) break;
+                    const size_t i1 = std::min(n, i0 + chunk);
+                    workers.emplace_back([&, i0, i1]() {
+                        for (size_t i = i0; i < i1; ++i) {
+                            impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    const uint8_t* src = raw.data() + (size_t) row_map[i] * impl_->rb;
+                    impl_->decode(src, out + i * PLE_HEAD_DIM);
+                    if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], src, out + i * PLE_HEAD_DIM);
+                }
+            }
+            impl_->bytes_read += (uint64_t) unique_rows.size() * impl_->rb;
+            return true;
+        }
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;

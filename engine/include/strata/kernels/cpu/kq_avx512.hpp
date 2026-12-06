@@ -28,5 +28,8 @@ bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept;
 /// Full expert (gate/up -> SwiGLU -> i8 quant -> down) matching `i8_expert.cuh` bit-for-bit along the dot accumulations.
 void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const uint8_t* blob, size_t gu_row, size_t up_off,
                           size_t down_off, size_t d_row, const void* const* act_q8_1, int nt, float* const* out);
+/// Wide 1-pass L1-tiled expert (arbitrary `nt >= 1`, 0-ULP bitwise identical to `i8_cpu_avx512_expert`).
+void i8_cpu_avx512_expert_wide(int gu_type, int d_type, int n_embd, int n_ff, const uint8_t* blob, size_t gu_row, size_t up_off,
+                               size_t down_off, size_t d_row, const uint8_t* const* act_ptrs, int nt, float* const* out_ptrs);
 
 }  // namespace strata::kernels::cpu
