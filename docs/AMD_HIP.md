@@ -157,6 +157,13 @@ source-checkout option for developers, not a way to start the released app.
   that range and the ones after it stay unpinned and the log says so (`strata pin: ... (#3431)`); that start reads prompts more
   slowly but correctly. `STRATA_STACK_ISOLATE=0` runs the engine as before, without the reservation below 1 TiB.
 - **WMMA prompt attention** is opt-in on Windows (`STRATA_HIP_WMMA=1`); it is the default on gfx12 on Linux.
+- **Long prompts slower with the draft layer (`STRATA_PF_STREAM_PAD`, opt-in):** Windows' HIP runtime places a stream's hardware queue
+  by the order the streams were created, and with the prompt path's copy stream in the wrong place every layer that streams experts
+  waits about 20 ms longer for them. The draft layer makes its streams first and can move it. On an RX 7900 XT (Qwen4-35B-A3B UD-Q6_K,
+  half the experts streamed) an 8.7K-token prompt read at 1,730 tok/s with `--mtp` and 2,410 without at the same cache size;
+  with `--mtp`, `STRATA_PF_STREAM_PAD=1` (one stream made before the copy stream) gave 2,380, `2` gave 1,510 and `3` 2,385.
+  Without the draft layer the same `1` costs what it gains with it (1,660). So the right number depends on the start's stream
+  count, not on the card: measure it, `STRATA_PREFILL_TIMING=1` prints the "wait copy" share of a prompt. Default 0: unchanged.
 
 **Reporting a Windows AMD run.** Give your card, the driver version (AMD Software > System), the output of the two commands
 below (from the Strata folder, after `set PATH=%CD%\engine\rocm\bin;%PATH%`), the end of `strata-<model>.log`, and the speed

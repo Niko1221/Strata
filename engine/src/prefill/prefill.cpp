@@ -2559,6 +2559,29 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         m.tok_host.resize((size_t) chunk);
         m.tok_up.init((size_t) chunk);
     }
+#if defined(_WIN32) && (defined(STRATA_USE_HIP) || defined(__HIPCC__))
+    {   // STRATA_PF_STREAM_PAD=N (Windows + HIP, opt-in, default 0): N streams are made, and kept, before the copy stream.
+        // Windows' HIP runtime places a stream's hardware queue by the order the streams were created, and with the copy
+        // stream in the wrong place every layer that streams experts waits about 20 ms longer for them.  Which place it
+        // gets depends on the streams made before it: the draft layer (--mtp) makes its own first, and on an RX 7900 XT
+        // that alone took an 8.7K-token prompt from 2,410 to 1,730 tok/s; N=1 gave it back (N=2 did not, N=3 did; without
+        // the draft layer N=1 costs the same).  The
+        // right N is a property of this start's stream count, not of the card: measure with STRATA_PREFILL_TIMING=1
+        // (the "wait copy" share).  The same copies in the same order: only where they queue.
+        static const int pad = [] { const char* v = std::getenv("STRATA_PF_STREAM_PAD"); return v ? std::max(0, std::min(8, std::atoi(v))) : 0; }();
+        static std::vector<cudaStream_t> pads;   // (kept for the process: a destroyed stream's place could be reused)
+        while ((int) pads.size() < pad) {
+            cudaStream_t d = nullptr;
+            if (cudaStreamCreateWithFlags(&d, cudaStreamNonBlocking) != cudaSuccess) { cudaGetLastError(); break; }
+            pads.push_back(d);
+        }
+        static bool said = false;
+        if (pad > 0 && !said) {
+            said = true;
+            std::fprintf(stderr, "strata prefill: %zu stream(s) made before the copy stream (STRATA_PF_STREAM_PAD)\n", pads.size());
+        }
+    }
+#endif
     if (cudaStreamCreateWithFlags(&m.copy, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: copy stream"; return false; }
     const size_t T = (size_t) chunk;
     m.T_max = chunk;

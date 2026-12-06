@@ -50094,6 +50094,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_STREAM_PAD",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 2571,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:160",
+    "docs/AMD_HIP.md:164"
+   ],
+   "first_commit": "9e6ddd0d39",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "9e6ddd0d39",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Windows + HIP: N streams made before the prompt path's copy stream (docs/AMD_HIP.md, Windows). RX 7900 XT, --mtp, 8.7K prompt: 1,730 -> 2,380 tok/s at N=1; without --mtp N=1 costs the same.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_SWITCH_MIN_T",
    "backends": [
     "cuda-hip",
