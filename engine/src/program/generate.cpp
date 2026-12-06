@@ -8421,8 +8421,10 @@ int main(int argc, char** argv) {
                    ? (int) strata::kernels::kVerifyNarrowT : rows;
     };
     auto pm_drafter_rows = [&]() -> int {
+        // (the slots' drafters are built for kVerifyNarrowT rows: an explicit --lookup-max-t that widened --spec past it ended the
+        // start, 'batch MTP slot 0: mtp: max_t out of range'; a --spec within it is unchanged)
         return piped_mtp && pm_read_wide && o.batch_groups > 1 ? std::max<int>(o.spec, strata::kernels::kVerifyNarrowT)
-                                                               : o.spec;
+                                                               : std::min<int>(o.spec, strata::kernels::kVerifyNarrowT);
     };
     // The verifiers' window: the solo path's drafts (--spec rows), the plain batch windows (the slots) and, with
     // STRATA_PIPED_MTP, a group's rows: its slots, each its token and its proposals ((slots) * (1 + proposals), one slot
