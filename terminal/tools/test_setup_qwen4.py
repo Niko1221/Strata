@@ -519,7 +519,7 @@ class GgufBuild(unittest.TestCase):
                            engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
                            hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [])
             unpinned = pins or {r: (v[0], None, None) for r, v in qwen4_family.gguf_files(model).items()}      # the fixtures are a few bytes: the real pins would refuse them
-            quant_row = {"shard1": unpinned["shard1"]}                                                          # another quant's shard 1 lives in the per-quant table
+            quant_row = {r: unpinned[r] for r in ("shard1", "shard2") if qwen4_family.GGUF_QUANTS[model].get(r)}   # a quant's shard 1 lives in the per-quant table; a build that publishes its own second file (the GSQ-RCO packs' n-gram table) lives there too
             with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, {}), mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
                     mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), qwen4_switch(False):
                 if source:
@@ -565,15 +565,15 @@ class GgufBuild(unittest.TestCase):
         self.assertTrue(any("no pinned size or SHA-256" in s for s in says), says)     # nothing is verified by hash yet: said plainly
 
     def test_each_quant_installs_with_the_same_flow_and_its_own_files(self):
-        for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
+        for quant in qwen4_family.GGUF_BUILDS:
             with self.subTest(quant=quant):
                 rc, w, says, ran, downloaded, root = self.run_install(model=quant)
                 self.assertEqual(rc, 0)
                 cfg, low = w["cfg"], quant.lower()
                 folder = root / "models" / "qwen4-35b-a3b"
                 trunk = folder / qwen4_family.gguf_trunk_view(quant)
-                self.assertEqual(trunk.name, f"trunk40-{quant}.gguf")                               # its own trunk view: two quants share one folder
-                shard2 = folder / qwen4_family.GGUF_FILES["shard2"][0]                              # the ONE shard 2 of every quant
+                self.assertEqual(trunk.name, qwen4_family.GGUF_TRUNK_VIEW if quant == qwen4_family.GGUF_BUILD else f"trunk40-{quant}.gguf")   # the default keeps its old name; every other quant has its own view: two quants share one folder
+                shard2 = folder / qwen4_family.gguf_files(quant)["shard2"][0]                      # this quant's second file: Unsloth's shard 2 shared by the three UD quants, or the GSQ-RCO pack's own n-gram table
                 mmproj = folder / qwen4_family.GGUF_FILES["mmproj"][0]
                 pack = root / "data" / "packs" / f"qwen4-35b-a3b-{low}"
                 self.assertEqual(cfg["args"], qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=folder / qwen4_family.GGUF_PROFILE_FILE, vision=mmproj, ctx=65536, vram_gb=24.0, ram_gb=64))
@@ -589,11 +589,12 @@ class GgufBuild(unittest.TestCase):
                 self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "mtp_fetch.py", "mtp_pack.py", "mtp_rt.py"])
                 self.assertEqual(ran[0][2:], ["--gguf", str(folder / qwen4_family.GGUF_QUANTS[quant]["shard1"][0]), "--out", str(trunk)])
                 self.assertEqual(ran[1][ran[1].index("--gguf") + 1], str(trunk))
-                self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, the shared shard 2, the picture reader
-                self.assertTrue(any(u.endswith(f"/{quant}/Qwen4-35B-A3B-{quant}-00001-of-00002.gguf") for u in downloaded), downloaded)
-                self.assertTrue(any(u.endswith("/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf") for u in downloaded), downloaded)      # shard 2: one file, fetched once
-                self.assertTrue(all(f"/resolve/{qwen4_family.GGUF_REVISION}/" in u for u in downloaded), downloaded)                              # every file at the one pinned revision
-                self.assertTrue(any(f"{quant} (Unsloth GGUF)" in s or f"Unsloth's {quant} GGUF" in s for s in says), says)
+                self.assertEqual(len(downloaded), 3)                                                          # shard 1 of this quant, this quant's second file, the picture reader
+                for role in ("shard1", "shard2", "mmproj"):                                                 # each from its own source at its own pinned revision: Unsloth's folder, the GSQ-RCO repo, the shared picture reader
+                    repo, revision = qwen4_family.gguf_repo(role, quant)
+                    self.assertTrue(any(u.endswith(f"/{repo}/resolve/{revision}/{qwen4_family.gguf_remote(quant)[role]}") for u in downloaded), (role, downloaded))
+                maker = "Unsloth" if qwen4_family.gguf_repo("shard1", quant)[0] == qwen4_family.GGUF_REPO else "ISTA-DASLab"   # the one line naming who made this quant
+                self.assertTrue(any(f"{maker}'s {quant} GGUF" in s for s in says), says)
 
     def test_the_second_quant_finds_the_shared_files_already_there(self):
         for quant in ("UD-IQ4_XS", "UD-IQ3_XXS"):
@@ -625,6 +626,7 @@ class GgufBuild(unittest.TestCase):
         for b in ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_S"):
             self.assertEqual(qwen4_family.GGUF_QUANTS[b]["shard2"], g["shard2"], b)          # the same n-gram table, one download per folder
             self.assertEqual(qwen4_family.gguf_files(b)["shard2"], g["shard2"], b)
+        self.assertEqual((qwen4_family.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["trunk_view"], qwen4_family.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["pack"]), (12_899_605_824, 1_868_714_496))   # IQ2_S measured on this machine 2026-12-06 (setup ran it); Q2_K_XL and IQ3_S are still estimates
         for b, q in qwen4_family.GGUF_QUANTS.items():
             name, size, sha = q["shard1"]
             self.assertTrue(size and re.fullmatch(r"[0-9a-f]{64}", sha), b)

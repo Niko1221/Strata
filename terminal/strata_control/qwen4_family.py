@@ -399,7 +399,7 @@ GGUF_REVISION = "85a51187d937d87d799be9a10fa30732ee31432c"   # pinned by Q4-GGUF
 
 #: THE per-quant table (all three at the SAME revision, pinned by Q4-GGUF 2026-12-04).  Only shard 1 differs per quant: (local name, bytes, sha256 = the HF LFS oid, checked after the download).  `trunk_view` is the
 #: size of the prepared trunk view (qwen4_split_gguf) and `pack` the iq_pack output, `extra_gb` the disk the install writes beyond the download (trunk view + pack + the drafter runtime), `vram_min_gib` the
-#: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS and the three added GSQ-RCO packs (IQ2_S, Q2_K_XL, IQ3_S) is an ESTIMATE (not run); every other number was measured.
+#: card that holds the trunk (below it the rest streams from RAM: a warning, never a block), `top1`/`kl` the golden probe against BF16.  trunk_view for UD-IQ4_XS and the GSQ-RCO packs Q2_K_XL and IQ3_S is an ESTIMATE (not opened on this machine); every other number was measured.
 GGUF_QUANTS = {
     "UD-Q4_K_XL": {"title": "UD-Q4_K_XL (Unsloth GGUF)", "hint": "the default Unsloth pick", "top1": 0.9769, "kl": 0.0153, "vram_min_gib": 22.0, "extra_gb": 27.0, "trunk_view": 24_125_226_112, "pack": 782_000_000,
                    "shard1": ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24_719_106_144, "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8")},
@@ -419,11 +419,11 @@ GGUF_QUANTS = {
                 "repo": GSQ_REPO, "revision": GSQ_REVISION, "credit": GSQ_CREDIT,
                 "remote": {"shard1": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "shard2": GSQ_NGRAM_REMOTE},
                 "ngram_q8": (GSQ_NGRAM_Q8_REMOTE, GSQ_NGRAM_Q8_BYTES, GSQ_NGRAM_Q8_SHA)},
-    # The three packs added alongside IQ3_XXS (the repo's other sizes): shard 1 is pinned from the repo's API (size + LFS sha256, checked after the download);
-    # trunk_view and pack are ESTIMATES (these packs were not opened on this machine; the IQ3_XXS row above is the only measurement).  They share IQ3_XXS's
-    # n-gram table and Q8_0 alternative, and every pack carries 2-bit down experts (the repo's tensor-allocation files list IQ2_XXS / IQ2_XS / IQ2_S in all four).
+    # The three packs added alongside IQ3_XXS (the repo's other sizes): shard 1 is pinned from the repo's API (size + LFS sha256, checked after the download).
+    # They share IQ3_XXS's n-gram table and Q8_0 alternative, and every pack carries 2-bit down experts (the repo's tensor-allocation files list IQ2_XXS / IQ2_XS / IQ2_S in all four).
+    # IQ2_S was opened on this machine 2026-12-06 (setup ran it): trunk view 12,899,605,824 B; dense.bin 1,868,714,496 B - the same dense part as IQ3_XXS.  Q2_K_XL and IQ3_S stay estimates.
     "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "GSQ + RCO: the smallest pack", "top1": None, "kl": None,
-                "vram_min_gib": 14.0, "extra_gb": 14.9, "trunk_view": 13_000_000_000, "pack": 1_900_000_000,
+                "vram_min_gib": 14.0, "extra_gb": 14.8, "trunk_view": 12_899_605_824, "pack": 1_868_714_496,
                 "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
                 "shard2": (GSQ_NGRAM_FILE, GSQ_NGRAM_BYTES, GSQ_NGRAM_SHA), "ple_bytes": GSQ_NGRAM_BYTES,
                 "repo": GSQ_REPO, "revision": GSQ_REVISION, "credit": GSQ_CREDIT,
