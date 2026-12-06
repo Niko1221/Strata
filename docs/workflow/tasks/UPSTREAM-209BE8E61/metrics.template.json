@@ -57,18 +57,18 @@
    "baseline": {
     "window": "200k",
     "profile": "qwen4-abiray IQ4_XS; kv q4_0; spec 2; chunk 2048; 17956 промпт / 256 ген",
-    "pp_tok_s": 665.9,
-    "tg_tok_s": 34.5
+    "pp_tok_s": 628.2,
+    "tg_tok_s": 55.0
    },
    "runs": [
     {
      "window": "200k",
-     "pp_tok_s": 633.1,
-     "tg_tok_s": 55.1,
-     "slots": 1456
+     "pp_tok_s": 801.8,
+     "tg_tok_s": 49.7,
+     "note": "медиана 3 повторов; разброс pp 750.8..825.7"
     }
    ],
-   "decision": "no_change"
+   "decision": "progress"
   }
  }
 }
