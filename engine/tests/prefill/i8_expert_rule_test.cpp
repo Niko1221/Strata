@@ -194,6 +194,30 @@ int main() {
         CHECK(i8_tile_volta(3, 508, false) == 3);
         CHECK(i8_tile_volta(2, 40, true) == 2);
     }
+    {
+        // tile 6: only the measured configurations (sm_86, the 7 measured format pairs at 2048 x 512, the q4_lite build with STRATA_Q4_OPT on), default and switches alike
+        CHECK(i8t_allowed(true, 23, 12, 2048, 512, true));        // UD-IQ4_XS: IQ4_XS / Q4_K
+        CHECK(i8t_allowed(true, 12, 12, 2048, 512, true) && i8t_allowed(true, 12, 14, 2048, 512, true));   // Q4_K_M: Q4_K / Q4_K, Q4_K / Q6_K
+        CHECK(i8t_allowed(true, 12, 13, 2048, 512, true) && i8t_allowed(true, 13, 14, 2048, 512, true));   // UD-Q4_K_XL: Q4_K / Q5_K, Q5_K / Q6_K
+        CHECK(i8t_allowed(true, 21, 12, 2048, 512, true) && i8t_allowed(true, 14, 14, 2048, 512, true));   // UD-Q3_K_XL: IQ3_S / Q4_K; UD-Q5_K_XL: Q6_K / Q6_K
+        CHECK(!i8t_allowed(false, 23, 12, 2048, 512, true));      // sm_80 / sm_89 / sm_120, below sm_80, HIP
+        CHECK(!i8t_allowed(true, 23, 12, 2048, 512, false));      // another build, or STRATA_Q4_OPT=0
+        CHECK(!i8t_allowed(true, 12, 8, 2048, 512, true));        // an unmeasured pair: Q4_K / Q8_0
+        CHECK(!i8t_allowed(true, 13, 13, 2048, 512, true));       // an unmeasured pair: Q5_K / Q5_K
+        CHECK(!i8t_allowed(true, 23, 8, 2048, 512, true));        // UD-IQ4_XS's Q8_0 downs elsewhere
+        CHECK(!i8t_allowed(true, 21, 20, 2048, 512, true));       // the IQ3_S / IQ4_NL packs
+        CHECK(!i8t_allowed(true, 23, 12, 2560, 640, true));       // the same formats at Flash-Next's shape
+        CHECK(!i8t_allowed(true, 23, 12, 2048, 768, true));
+        const bool A = true;
+        CHECK(i8t_takes(A, -1, 0, kI8tMinAvg));                   // unset: from kI8tMinAvg entries
+        CHECK(!i8t_takes(A, -1, 0, kI8tMinAvg - 1));
+        CHECK(i8t_takes(A, 1, 0, kI8tMinAvg) && !i8t_takes(A, 1, 0, kI8tMinAvg - 1));   // =1 is the default where allowed
+        CHECK(!i8t_takes(A, 0, 0, 4096) && !i8t_takes(A, 0, 6, 4096));                  // =0 wins, STRATA_I8_TM=6 included
+        CHECK(i8t_takes(A, -1, 6, 1));                             // STRATA_I8_TM=6 forces it where allowed
+        CHECK(!i8t_takes(A, -1, 4, 4096) && !i8t_takes(A, 1, 3, 4096));                  // another forced tile keeps it
+        for (int mode : {-1, 0, 1})                                // outside: never, the switches included
+            for (int tm : {0, 4, 6}) CHECK(!i8t_takes(false, mode, tm, 4096));
+    }
     if (failed) {
         std::fprintf(stderr, "i8_expert_rule_test: %d check(s) failed\n", failed);
         return 1;

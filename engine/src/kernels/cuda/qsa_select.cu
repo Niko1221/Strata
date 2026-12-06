@@ -2,6 +2,10 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
+#include "strata/kernels/window_limits.hpp"
+#include "s26_tsum.cuh"
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
@@ -1041,6 +1045,68 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 8
+// dec2: a wide window's 9..16 queries in one pass over the keys.  block_scores_multi_body's work per (block, query): the
+// same lane partial of each head's dot, the same xor-butterfly tree for its warp sum (s26ts::tsum: 64 sums with 62
+// moves instead of 320, each value added in the same pairs), then score = 0 + relu(h0) + relu(h1) + relu(h2) +
+// relu(h3) in that order, the open block's 1e9 - the same bits (qsa_scores_wide_parity).
+constexpr int WQ = 16;
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_wide_kernel(const float* __restrict__ pooled,
+                                                                             const float* __restrict__ dead,
+                                                                             const float* __restrict__ q_idx,
+                                                                             const int32_t* __restrict__ steps, int nq,
+                                                                             int64_t max_blocks, float* __restrict__ out) {
+    __shared__ __align__(16) float qs[WQ * IDX_HEADS * IDX_DIM];
+    __shared__ int64_t s_nkv[WQ], s_nbid[WQ];
+    if (threadIdx.x < WQ) {
+        const bool live = (int) threadIdx.x < nq;
+        s_nkv[threadIdx.x] = live ? steps[threadIdx.x * kStepCount + kStepNKv] : 0;
+        s_nbid[threadIdx.x] = live ? steps[threadIdx.x * kStepCount + kStepNBid] : -1;
+    }
+    __syncthreads();
+    int64_t top = 0;
+    for (int q = 0; q < nq; ++q) top = s_nbid[q] > top ? s_nbid[q] : top;
+    if ((int64_t) blockIdx.x * SCORE_WARPS > top) return;   // CTA-uniform, as the multi kernel's early exit
+    for (int i = threadIdx.x; i < WQ * IDX_HEADS * IDX_DIM; i += blockDim.x) qs[i] = i < nq * IDX_HEADS * IDX_DIM ? q_idx[i] : 0.0f;
+    __syncthreads();
+    const int lane = threadIdx.x & 31;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    for (int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5); b <= top && b < max_blocks; b += wstride) {
+        const float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+        const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float v[32];   // value j = (query 8 * half + j / 4, head j % 4)
+#pragma unroll
+            for (int qq = 0; qq < 8; ++qq) {
+                const int qi = half * 8 + qq;
+                const float4 k4 = (b == s_nbid[qi]) ? kd : kp;
+                const float* q = qs + qi * IDX_HEADS * IDX_DIM + lane * 4;
+#pragma unroll
+                for (int h = 0; h < IDX_HEADS; ++h) {
+                    const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+                    v[qq * 4 + h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+                }
+            }
+            const float d = s26ts::tsum<32>(v, lane);   // the sum of value tsum_token<32>(lane)
+            // lane qq < 8 gathers its query's four heads
+            const int qq = lane & 7;
+            float score = 0.0f;
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float dh = __shfl_sync(0xffffffffu, d, s26ts::tsum_lane<32>(qq * 4 + h));
+                score += dh > 0.0f ? dh : 0.0f;
+            }
+            const int qi = half * 8 + qq;
+            if (lane < 8 && qi < nq && b <= s_nbid[qi]) {
+                if (b == s_nbid[qi] && s_nkv[qi] % R != 0) score += 1e9f;
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+}
+#endif
+
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
 struct ScoreSlotKeys {
@@ -1609,6 +1675,32 @@ bool scores_multi_on() {
     return on;
 }
 // STRATA_QSA_EARLY_EXIT=0 keeps the old staging (every CTA loads the queries first); the scores are the same bits
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 8
+int scores_wide_mode() {   // STRATA_QSA_SCORES_WIDE: 1 (default) the one-pass kernel, 2 the two multi calls
+    static const int m = [] { const char* v = std::getenv("STRATA_QSA_SCORES_WIDE"); return v != nullptr && v[0] == '2' ? 2 : 1; }();
+    return m;
+}
+bool scores_wide_on() {   // dec2: CUDA sm_86 (STRATA_QSA_SCORES_WIDE=0: off)
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_SCORES_WIDE");
+        if ((v != nullptr && v[0] == '0') || !strata::core::q4_opt_enabled()) return false;
+        return true;
+    }();
+    if (!on) return false;
+    static strata::core::PerDeviceFlag<> sm86;   // per card: a layer split can mix architectures
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return ma == 8 && mi == 6;
+    });
+}
+#endif
 bool scores_early_exit() {
     static const bool on = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
@@ -2199,6 +2291,39 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         std::exit(1);
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid (C-1)
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 16
+    // dec2 (exact wide windows, a 32 / 64-row build): 17+ queries in pieces of 16 (every query's scores are its own), so a
+    // piece takes the 9..16-query kernel below instead of block_scores_kernel's grid
+    if (nq > 2 * MQ && nq <= STRATA_VERIFY_MAX_T && active_blocks <= 0) {
+        for (int64_t t0 = 0; t0 < nq; t0 += 2 * MQ)
+            qsa_block_scores(pooled, dead, q_idx + t0 * IDX_HEADS * IDX_DIM, steps + t0 * kStepCount,
+                             nq - t0 < 2 * MQ ? nq - t0 : 2 * MQ, max_blocks, s, scores + t0 * max_blocks, stream, active_blocks);
+        return;
+    }
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT) && STRATA_VERIFY_MAX_T > 8
+    // dec2: a wide window's 9..16 queries as two calls of the multi kernel (8 + the rest) instead of block_scores_kernel's
+    // (max_blocks / 8) x nq grid (65536 blocks at a 262144 context: 131K mostly idle CTAs a layer at 16 queries).  Every
+    // query's scores are its own; qsa_scores_wide_parity checks the bits against block_scores_kernel.  sm_86;
+    // STRATA_QSA_SCORES_WIDE=0 keeps the old grid.
+    if (nq > MQ && nq <= 2 * MQ && active_blocks <= 0 && scores_multi_on() && !scores_halve_on() && scores_wide_on()) {
+        const cudaStream_t st = (cudaStream_t) stream;
+        if (scores_wide_mode() == 1) {
+            block_scores_wide_kernel<<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, (int) nq, max_blocks, scores);
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores wide: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+        block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, MQ, max_blocks, scores,
+                                                                    scores_early_exit());
+        block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx + MQ * IDX_HEADS * IDX_DIM,
+                                                                    steps + MQ * kStepCount, (int) nq - MQ, max_blocks,
+                                                                    scores + MQ * max_blocks, scores_early_exit());
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores wide: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+#endif
     if (scores_multi_on() && nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not) and prefill's pooled16
         // QSAROWS: STRATA_QSA_ROWS=1 (exactly) takes block_scores_rows_kernel for calls of up to 4 queries - the same bits
         static const bool rows_env = [] { const char* v = std::getenv("STRATA_QSA_ROWS"); return v != nullptr && v[0] == '1' && v[1] == '\0'; }();

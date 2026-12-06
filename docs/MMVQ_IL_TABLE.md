@@ -37,7 +37,7 @@ Which table a card gets:
 The emit rule: per cell, the fastest rows count if it takes at least 3% off the plain kernel's time, else 0; shapes of one
 class that disagree give 0; a class with no measured shape copies its neighbour below.
 
-## The hoisted-load kernels (STRATA_MMVQ_IL_PF, sm_80 only so far)
+## The hoisted-load kernels (STRATA_MMVQ_IL_PF; sm_80 table, sm_86 Qwen4 cells)
 
 `STRATA_MMVQ_IL_PF=1` lets a second table pick, per cell, a variant of `native_mmvq_il` that issues every weight load of a
 group before its dots and forms the dots as exact integers (`kIlPf_80` for 2-4 tokens and `kIlPf58_80` for 5-8, in
@@ -45,6 +45,12 @@ group before its dots and forms the dots as exact integers (`kIlPf_80` for 2-4 t
 variant gives the same bits as the plain kernels. Only Q6_K has cells so far: on the CMP 170HX the variants tie the plain
 kernel for Q4_K / Q5_K / IQ4_XS within the run-to-run noise. Unset or 0 keeps today's kernels; `=2` to `=6` run one variant
 for every type and shape (A/B only).
+
+sm_86 (RTX 3090) has cells for the Qwen4-35B-A3B UD-IQ4_XS dense Q5_K shapes (`kIlPf_86_q4`: attn_gate 2048 -> 4096 and
+attn_qkv 2048 -> 8192; variant 4 at 2 tokens, variant 6 at 4 tokens, rows 1; 3 tokens keeps the plain kernel) and the verify LM head (Q6_K 2048 -> 248320: variant 3 at 2 rows a warp for 2-4 tokens, the 2-token cell
+taking the interleaved kernel in place of b6_mmvq_rows: one call 555 -> 483 us, 534 -> 490, 561 -> 511 us). They are taken by
+default when the Qwen4 path is on (`STRATA_Q4_OPT`, q4_lite builds) and `STRATA_MMVQ_IL_PF` is unset; `STRATA_MMVQ_IL_PF=0` turns
+them off. Back-to-back calls: qkv 19.5 -> 17.0 us (2 tokens), 22.2 -> 20.4 us (4 tokens); gate 10.6 -> 9.8, 13.6 -> 12.3 us.
 
 To measure a card: `build/mmvq_il_parity --bench --emit-table --pf 0,3,4` (`--emit-table` must come right after `--bench`).
 Every listed variant is bit-checked against native_mmvq first, then timed interleaved per case (`--rounds N` rounds of 100

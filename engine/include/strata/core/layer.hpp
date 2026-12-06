@@ -305,6 +305,9 @@ int64_t qsa_kv_elastic_need(int64_t cells);
 bool qsa_kv_elastic_grow(int64_t cells, const std::function<VmmChunk()>& take);
 /// Unmaps the chunks past `cells` cells, each handed to `give`.  Returns how many.
 int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>& give);
+/// The mapped chunks past `cells` cells, each handed to `f` and left mapped (STRATA_PREFILL_KV_LEND maps them a second
+/// time, for the prompt buffers).  Returns how many.
+int64_t qsa_kv_elastic_tail(int64_t cells, const std::function<void(VmmChunk)>& f);
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();

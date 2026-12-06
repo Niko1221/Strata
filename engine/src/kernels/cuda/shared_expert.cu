@@ -224,6 +224,38 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
 #else
                          int64_t n_ff, void* stream, const void* x_q8_1_ready, int lfuse) {
 #endif
+#if STRATA_VERIFY_MAX_T > 16
+    // dec2 (exact wide windows, a 32 / 64-row build): 17+ rows in pieces of 16 - the reference of the contract (every
+    // buffer is per row; the scratch nw.q8_1 / q8_1_il is reused in stream order).
+    // cuda (wide64): by default the rows in ONE pass instead - every step below is the pieces' bit for bit at 17..64
+    // rows: the q8_1 quantizers and SwiGLU are per row; gate / up / down take native_mmvq (the il and pair forms take
+    // <= 8 columns, so a piece of 16 never took them either), whose 17..64-column calls are every column's
+    // 16-column bits (the INT8 TC wide path, or the small_mmvq groups of 8: mmvq_cg_wide_parity); the gate gemv cuts
+    // its own pieces.  STRATA_SHEXP_PIECES16=1 keeps the pieces; so does a STRATA_WITH_LOOP build's adapter pass.
+    static const bool pieces16 = [] { const char* v = std::getenv("STRATA_SHEXP_PIECES16"); return v != nullptr && v[0] == '1'; }();
+#ifdef STRATA_WITH_LOOP
+    const bool keep_pieces = pieces16 || loop_pass >= 0;
+#else
+    const bool keep_pieces = pieces16;
+#endif
+    if (n_tok > 16 && n_tok <= kVerifyMaxT && keep_pieces) {
+        for (int t0 = 0; t0 < n_tok; t0 += 16) {
+            const int nt = n_tok - t0 < 16 ? n_tok - t0 : 16;
+            const size_t e = (size_t) t0 * (size_t) n_embd, f = (size_t) t0 * (size_t) n_ff;
+            const size_t qo = (size_t) t0 * (size_t) (n_embd / 32) * 36;
+            const void* xq = x_q8_1_ready ? (const void*) ((const uint8_t*) x_q8_1_ready + qo) : nullptr;
+            NativeSharedWeights pw = nw;   // (a descriptor's ready q8_1 is per row too)
+            if (pw.x_q8_1 != nullptr) pw.x_q8_1 = (const void*) ((const uint8_t*) pw.x_q8_1 + qo);
+            shared_expert_multi(nt, x + e, x_bf16 ? x_bf16 + e : nullptr, pw, gate_inp_bf16, gate + f, up + f, g + t0, out + e,
+#ifdef STRATA_WITH_LOOP
+                                n_embd, n_ff, stream, xq, lfuse, loop_pass, loop_layer);
+#else
+                                n_embd, n_ff, stream, xq, lfuse);
+#endif
+        }
+        return;
+    }
+#endif
     const bool gate_deferred = (lfuse & 1) != 0, pair = (lfuse & 2) != 0;
 #ifdef STRATA_WITH_LOOP
     const bool has_sh_lora = loop_pass >= 0 && loop_layer >= 0 && loop_adapter().has_sh_lora(loop_pass, loop_layer);

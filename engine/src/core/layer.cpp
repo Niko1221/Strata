@@ -729,6 +729,20 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(strata::co
     }
     return n;
 }
+int64_t qsa_kv_elastic_tail(int64_t cells, const std::function<void(strata::core::VmmChunk)>& f) {
+    const uint64_t G = strata::core::vmm_granularity();
+    int64_t n = 0;
+    for (auto& p : g_pools) {
+        const int64_t slots = pool_slots(*p, cells);
+        for (size_t a = 0; a < p->off.size(); ++a) {
+            const int64_t c0 = (int64_t) (p->off[a] / G), c1 = c0 + pool_chunks(*p, a, slots);
+            const int64_t end = a + 1 < p->off.size() ? (int64_t) (p->off[a + 1] / G) : p->range.chunks();
+            for (int64_t c = c1; c < end; ++c)
+                if (const strata::core::VmmChunk h = p->range.handle(c)) { f(h); ++n; }
+        }
+    }
+    return n;
+}
 uint64_t qsa_kv_elastic_mapped_bytes() {
     uint64_t n = 0;
     for (const auto& p : g_pools) n += (uint64_t) p->range.mapped_count() * strata::core::vmm_granularity();

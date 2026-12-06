@@ -4,6 +4,7 @@
 #include "strata/kernels/dp4a.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/per_device_flag.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -212,7 +213,7 @@ __global__ void __launch_bounds__(128) attn_part_kernel(const float* __restrict_
     for (int i = tid; i < 32 * HD / 4; i += 128) {   // Q: 32 queries x 128, float4
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+        float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * kDf2Nh + kvh * kDf2Gqa + g) * HD + d4 * 4);
         v.x *= scale; v.y *= scale; v.z *= scale; v.w *= scale;
         *reinterpret_cast<float4*>(&Qs[a * AS + d4 * 4]) = v;
     }
@@ -402,7 +403,7 @@ __global__ void __launch_bounds__(128) attn_part_wmma_gfx11_kernel(
     for (int i = tid; i < 32 * HD / 4; i += 128) {
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, g = a & 3;
-        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + g) * HD + d4 * 4);
+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * kDf2Nh + kvh * kDf2Gqa + g) * HD + d4 * 4);
         _Float16 h4[4] = {(_Float16) (v.x * scale), (_Float16) (v.y * scale), (_Float16) (v.z * scale), (_Float16) (v.w * scale)};
         *reinterpret_cast<uint2*>(&Qs[a * AS_H + d4 * 4]) = *reinterpret_cast<const uint2*>(h4);
     }
@@ -629,7 +630,7 @@ __global__ void __launch_bounds__(128) attn_part_tc_kernel(
     for (int i = tid; i < 32 * (HD / 4); i += 128) {
         const int a = i / (HD / 4), d4 = i % (HD / 4);
         const int row = a >> 2, gq = a & 3;
-        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * 32 + kvh * kDf2Gqa + gq) * HD + d4 * 4);
+        const float4 v = *reinterpret_cast<const float4*>(q + ((size_t) row * kDf2Nh + kvh * kDf2Gqa + gq) * HD + d4 * 4);
         const uint32_t p0 = f2bf16x2(v.x * scale, v.y * scale);
         const uint32_t p1 = f2bf16x2(v.z * scale, v.w * scale);
         *reinterpret_cast<uint2*>(&Qs[a * AS16 + d4 * 4]) = make_uint2(p0, p1);
@@ -820,7 +821,7 @@ __global__ void attn_merge_kernel(const float* __restrict__ part, int8_t* __rest
     }
     const int row = qi >> 2, g = qi & 3;
     // the output row `row`, head kvh * 4 + g, dims d: quant block (kvh * 4 + g) * 4 + d / 32 of the 4096-wide row
-    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, 32 * HD, xq, xd);
+    quant_block(L > 0.0f ? o / L : 0.0f, (kvh * kDf2Gqa + g) * (HD / 32) + (d >> 5), row, kDf2Nh * HD, xq, xd);
 }
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
@@ -1784,6 +1785,31 @@ static int df2_q4_auto(int rows) {
 #ifndef DF2_Q4_AUTO
 #define DF2_Q4_AUTO(rows) df2_q4_auto(rows)
 #endif
+// The Q8 pack's variants on sm_86 in the Qwen4 (q4_lite, STRATA_Q4_OPT) build: dflash2_gemm_bench on the Qwen4 shapes (8 columns, cold weights, home RTX 3090
+// at 350 W, median of 3) - the table below gives gate+up 12288 rows 41.9 us (variant 1), down 32.1 / qkv 17.2 / o 9.2 / fc 10240 -> 2048 50.5 (13), the small
+// ones 6.4 / 5.6 / 4.7 (20); two warps a block with 8 rows a warp and unroll 4 (6: gemm8_kernel<2, true, 4>, 254 registers: fewer warps, but each has
+// four 4 KB steps of weights in flight) gives 37.1 / 22.2 / 11.9 / 8.6 / 32.0, and variant 11 (4 warps, 2 rows a warp) the small ones 6.4 / 5.5 / 4.6.  Every variant is bitwise the
+// same result (the same per-lane steps and shuffle tree).  Other cards and builds keep the table.
+static bool df2_q8_sm86_q4() {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    if (!strata::core::q4_opt_enabled()) return false;
+    static strata::core::PerDeviceFlag<> sm86;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return sm86.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return major == 8 && minor == 6;
+    });
+#endif
+}
+
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream) {
     if (n < 1 || n > 3 || n_in % 512 != 0 || ncols < 1) throw std::invalid_argument("df2_gemm: unsupported shape");
     Df2Segs segs;
@@ -1905,9 +1931,10 @@ void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_
         check("gemm4");
         return;
     }
-    static const int tune = [] { const char* e = std::getenv("STRATA_DF2_GEMM"); return e ? std::atoi(e) : 1; }();   // 1 (default): rows a warp by matrix size, bitwise the same results; 0: 8 rows a warp as before
+    static const int tune = [] { const char* e = std::getenv("STRATA_DF2_GEMM"); return e ? std::atoi(e) : 1; }();   // 1 (default): rows a warp by matrix size, bitwise the same results; 0: 8 rows a warp as before; 2: the table below without the sm_86 Qwen4 cells
     const int variant = g_gemm_variant != 0 ? g_gemm_variant
                         : tune == 0         ? (rows % 32 == 0 ? 1 : 2)
+                        : tune == 1 && df2_q8_sm86_q4() ? (rows <= 1024 ? 11 : 6)
                         : rows <= 1024      ? 20
                         : rows <= 3072      ? 13
                         : rows >= 15000     ? 10

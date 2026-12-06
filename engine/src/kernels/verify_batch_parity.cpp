@@ -18,6 +18,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/window_limits.hpp"
 #include "strata/core/sm120_series.hpp"
 
 #include <cuda_runtime.h>
@@ -79,7 +80,11 @@ void gr_post(cudaStream_t s) {
     const int N = 2560, HC = 4;
     std::mt19937 rng(12);
     std::normal_distribution<float> nd(0.f, 1.f);
+#if STRATA_VERIFY_MAX_T > 8
+    for (int n : {2, 4, 8, 12, 16}) {   // (a wide build's windows too)
+#else
     for (int n : {2, 4, 8}) {
+#endif
         std::vector<float> r((size_t) n * HC * N), bo((size_t) n * N), inj((size_t) n * HC);
         for (auto& x : r) x = nd(rng);
         for (auto& x : bo) x = nd(rng);
@@ -117,7 +122,11 @@ void ple(cudaStream_t s) {
     w.conv1d_f16 = upload(conv);
     std::vector<float> hist0((size_t) HS);
     for (auto& x : hist0) x = nd(rng);
+#if STRATA_VERIFY_MAX_T > 8
+    for (int n : {2, 3, 4, 8, 9, 12, 16}) {   // (a wide build's windows too)
+#else
     for (int n : {2, 3, 4, 8}) {
+#endif
         std::vector<float> key((size_t) n * D), hid((size_t) n * D), val((size_t) n * N);
         for (auto& x : key) x = 4.f * nd(rng);
         for (auto& x : hid) x = nd(rng);

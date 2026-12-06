@@ -9,12 +9,15 @@
 // then the plan is untouched) and without one (the all-resident graph: a non-resident expert gives an empty plan and
 // sets *plan_err).
 // Every word of the plan the host pool would read is compared with memcmp. GPU, synthetic, no model.
+// dec2 (a 32 / 64-row build): also n up to kVerifyMaxT x 10 (the 320 / 640-thread kernel and its O(warps) grouping for
+// 256 experts) and the wide window's group cap (STRATA_PLAN_GCAP, default 4: an expert's entries in groups of 4).
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -45,7 +48,7 @@ int main() {
     int32_t *d_ids, *d_res, *d_plan;
     unsigned long long* d_off;
     uint32_t* d_skip;
-    ck(cudaMalloc(&d_ids, 256 * 4), "ids");
+    ck(cudaMalloc(&d_ids, 1024 * 4), "ids");
     ck(cudaMalloc(&d_res, NE * 4), "res");
     ck(cudaMalloc(&d_off, 1024 * 8), "off");
     ck(cudaMalloc(&d_plan, plan_words * 4), "plan");
@@ -61,11 +64,20 @@ int main() {
     ck(cudaMemcpy(d_off, off.data(), 1024 * 8, cudaMemcpyHostToDevice), "off");
 
     int cases = 0, bad = 0;
-    for (int n = 1; n <= 80; ++n) {
+    std::vector<int> ns;
+    for (int n = 1; n <= 80; ++n) ns.push_back(n);
+    for (int n : {81, 100, 159, 160, 161, 200, 255, 256, 257, 320, 321, 480, 500, 639, 640})
+        if (n <= k::kVerifyMaxT * K) ns.push_back(n);
+    const char* gce = std::getenv("STRATA_PLAN_GCAP");
+    const int gcap_env = gce ? std::max(0, std::atoi(gce)) : 4;
+    for (int ne : {512, 256})
+    for (int n : ns) {
+        if (ne == 256 && n <= 16 * K && n % 7 != 0) continue;   // (the narrow sizes: the 512 pass covers them)
+        const int gcap = (k::kVerifyMaxT > 16 && n > 16 * K) ? gcap_env : 0;
         for (int variant = 0; variant < 4; ++variant) {
-            const int pool = variant == 0 ? 3 : (variant == 1 ? 12 : (variant == 2 ? 40 : 512));
+            const int pool = variant == 0 ? 3 : (variant == 1 ? 12 : (variant == 2 ? 40 : ne));
             std::vector<int32_t> ids(n);
-            for (int i = 0; i < n; ++i) ids[i] = (int32_t) ((rng() % pool) * (512 / pool));
+            for (int i = 0; i < n; ++i) ids[i] = (int32_t) ((rng() % pool) * (ne / pool));
             const bool use_off = (n + variant) % 2 == 1;
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
 
@@ -79,24 +91,27 @@ int main() {
                     if (first_seen[q] == ids[i]) g = (int) q;
                 if (g < 0) { first_seen.push_back(ids[i]); g = (int) first_seen.size() - 1; }
             }
-            const int groups = (int) first_seen.size();
-            counts[0] = groups;
-            start.assign(groups + 1, 0);
+            const int experts = (int) first_seen.size();
             int pos = 0;
-            for (int g = 0; g < groups; ++g) {
-                start[g] = pos;
-                ptr.push_back((unsigned long long) (uintptr_t) cache_base +
-                              (use_off ? off[res[first_seen[g]]] : (unsigned long long) res[first_seen[g]] * (unsigned long long) blob));
+            for (int g = 0; g < experts; ++g) {
+                const unsigned long long p = (unsigned long long) (uintptr_t) cache_base +
+                              (use_off ? off[res[first_seen[g]]] : (unsigned long long) res[first_seen[g]] * (unsigned long long) blob);
+                int c = 0;
+                for (int i = 0; i < n; ++i) c += ids[i] == first_seen[g];
+                const int ng = gcap > 0 ? (c + gcap - 1) / gcap : 1;
+                for (int q = 0; q < ng; ++q) { start.push_back(pos + q * gcap); ptr.push_back(p); }
                 for (int i = 0; i < n; ++i)
                     if (ids[i] == first_seen[g]) { dst[pos] = i; tok[pos] = i / K; ++pos; }
             }
-            start[groups] = n;
+            const int groups = (int) ptr.size();
+            counts[0] = groups;
+            start.push_back(n);
 
             for (int mode = 0; mode < 2; ++mode) {   // 0: general kernel with a skip word, 1: all resident
                 ck(cudaMemset(d_plan, 0xAB, plan_words * 4), "fill");
                 ck(cudaMemset(d_skip, 0, 4), "skip0");
                 ck(cudaMemset(d_err, 0, 4), "err0");
-                k::resident_plan(d_ids, n, K, d_res, NE, cache_base, use_off ? d_off : nullptr, blob, d_plan, capx,
+                k::resident_plan(d_ids, n, K, d_res, ne, cache_base, use_off ? d_off : nullptr, blob, d_plan, capx,
                                  mode == 0 ? d_skip : nullptr, 7u, nullptr, d_err);
                 ck(cudaDeviceSynchronize(), "sync");
                 std::vector<int32_t> plan(plan_words);
@@ -113,8 +128,8 @@ int main() {
                 ok = ok && plan[(size_t) (ptr_off + 4 * capx)] == n;
                 ++cases;
                 if (!ok) {
-                    std::printf("    *** n=%d pool=%d %s %s: the plan differs from the host replay ***\n", n, pool,
-                                use_off ? "slot_off" : "blob", mode ? "all_resident" : "general");
+                    std::printf("    *** n=%d experts=%d pool=%d gcap=%d %s %s: the plan differs from the host replay ***\n", n, ne, pool,
+                                gcap, use_off ? "slot_off" : "blob", mode ? "all_resident" : "general");
                     ++bad;
                 }
             }
@@ -232,11 +247,16 @@ int main() {
                               std::memcmp(gdst + capx, rdst + capx, (size_t) entries * 4) == 0 &&
                               std::memcmp(got.data() + ptr_off, ref_plan.data() + ptr_off, (size_t) groups * 8) == 0 &&
                               got[(size_t) (ptr_off + 4 * capx)] == entries;
-                    ++cases;
-                    if (!ok) {
-                        std::printf("    *** resident_plan allow_partial pct=%d n=%d use_off=%d skip=%u differs ***\n", pct, n, use_off, skip);
-                        ++bad;
+                    // dec2: past 16 x K entries the plan splits groups by STRATA_PLAN_GCAP (the replay does not): compared with it 0
+                    const bool split = k::kVerifyMaxT > 16 && n > 16 * K && gcap_env != 0;
+                    if (!split) {
+                        ++cases;
+                        if (!ok) {
+                            std::printf("    *** resident_plan allow_partial pct=%d n=%d use_off=%d skip=%u differs ***\n", pct, n, use_off, skip);
+                            ++bad;
+                        }
                     }
+                    if (n > 256) continue;   // peer_plan: at most 256 entries (the second card's plan)
                     // peer_plan
                     ck(cudaMemset(d_pstart, 0xAB, (capx + 2) * 4), "fill_pp");
                     ck(cudaMemset(d_pdst, 0xAB, (capx + 1) * 4), "fill_pp2");

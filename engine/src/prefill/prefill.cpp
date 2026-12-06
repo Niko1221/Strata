@@ -40,6 +40,8 @@
 #include "strata/core/mtp.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/q4_opt.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/stream_watch.hpp"
 #include "strata/platform/aux_cpus.hpp"
@@ -833,6 +835,23 @@ inline bool emb_reuse_account() {
     static const bool on = [] { const char* v = std::getenv("STRATA_EMB_REUSE_ACCOUNT"); return v != nullptr && v[0] == '1'; }();
     return on;
 }
+// the layer's tokens as q8_1 rows for the int8 / few-row experts: T rows of N / 32 blocks of 36 bytes (carve takes it in bo's room)
+inline size_t fr_xq_bytes(size_t T) { return T * (size_t) (N / 32) * 36; }
+static_assert((N / 32) * 36 <= 4 * N, "fr_xq and the int8 record fit the T x N floats bytes_needed counts for bo");
+// carve takes fr_xq and the int8 record only in the measured configuration (review G4): the current card an sm_86 and the q4_lite build
+// with STRATA_Q4_OPT on.  Everywhere else the plan's layout is the previous one, byte for byte, and both stay lazy allocations.
+inline bool carve_xq_measured() {
+    static strata::core::PerDeviceFlag<> f;
+    int d = 0;
+    if (cudaGetDevice(&d) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return f.get(d, [](int dev) {
+        int mj = 0, mn = 0;
+        const bool read = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
+        if (!read) (void) cudaGetLastError();
+        return read && mj == 8 && mn == 6 && strata::core::q4_opt_enabled();
+    });
+}
 inline bool ring_bytes_on() {
     static const bool on = [] { const char* v = std::getenv("STRATA_RING_BYTES"); return v == nullptr || v[0] != '0'; }();
     return on;
@@ -1085,6 +1104,9 @@ inline void pf_mark(const char* what, int64_t& last, uint64_t asked_bytes = 0) {
 
 // Either cudaMalloc (owned, freed with the object) or a bump allocation from a borrowed region; with no base and
 // no region it only counts, which is how `bytes_needed` sizes the region.
+static std::atomic<bool> g_borrow_first_fit{false};   // Prefill::set_borrow_first_fit
+static thread_local uint64_t g_sim_cap = 0, g_sim_owned = 0;   // Prefill::bytes_spilled
+
 struct Alloc {
     uint64_t tr_asked = 0, tr_n = 0;   ///< STRATA_PF_ALLOC_TRACE: the cudaMalloc takes' sizes, and how far the free figure fell over them
     int64_t tr_drop = 0;
@@ -1094,15 +1116,42 @@ struct Alloc {
     uint64_t granule = 0;               ///< count_only: each take rounds up to this (cudaMalloc's 2 MiB pages: owned buffers)
     bool count_only = false;
     bool spill = false, spilled = false;
+    bool first_fit = false;             ///< Prefill::set_borrow_first_fit: after a spill, later takes that fit still go to the lent region
+    uint64_t lent_used = 0;             ///< bytes of the lent region taken (first-fit only)
+    uint64_t sim_cap = 0;               ///< count_only: simulate a first-fit spilling borrow of this many lent bytes (bytes_spilled)
+    uint64_t sim_owned = 0;             ///< count_only + sim_cap: the bytes the takes that miss the lent region allocate
     std::vector<void*>* owned = nullptr;
-    template <typename T> T* take(size_t n, bool& ok) {
+#if defined(__GNUC__) || defined(__clang__)
+#define STRATA_PF_TAKE_LINE __builtin_LINE()
+#else
+#define STRATA_PF_TAKE_LINE 0
+#endif
+    // STRATA_PF_TAKE_LIST=1 (diagnostic, no behaviour change): every take of 8 MiB or more, with the source line that asked
+    template <typename T> T* take(size_t n, bool& ok, int line = STRATA_PF_TAKE_LINE) {
         uint64_t bytes = ((uint64_t) n * sizeof(T) + 256 + 255) & ~255ull;
+        static const bool take_list = [] { const char* e = std::getenv("STRATA_PF_TAKE_LIST"); return e != nullptr && e[0] == '1'; }();
+        if (take_list && !count_only && bytes >= (8ull << 20))
+            std::fprintf(stderr, "PF_TAKE line %d %.1f MiB%s\n", line, (double) bytes / 1048576.0, base != nullptr ? " (sub/lent)" : "");
         if (count_only) {
+            if (sim_cap > 0) {   // bytes_spilled: first-fit into the lent region, the misses at cudaMalloc's 2 MiB page
+                if (lent_used + bytes <= sim_cap) { lent_used += bytes; used += bytes; return nullptr; }
+                const uint64_t b = (bytes + (2ull << 20) - 1) / (2ull << 20) * (2ull << 20);
+                sim_owned += b;
+                used += b;
+                return nullptr;
+            }
             if (granule > 0) bytes = (bytes + granule - 1) / granule * granule;
             used += bytes;
             return nullptr;
         }
-        if (base != nullptr && !spilled && used + bytes <= cap) {
+        if (first_fit && base != nullptr && spill) {   // the lent region by its own offset, whatever was allocated before
+            if (lent_used + bytes <= cap) {
+                T* p = (T*) (base + lent_used);
+                lent_used += bytes;
+                used += bytes;
+                return p;
+            }
+        } else if (base != nullptr && !spilled && used + bytes <= cap) {
             T* p = (T*) (base + used);
             used += bytes;
             return p;
@@ -1682,6 +1731,15 @@ struct Prefill::Impl {
     uint8_t* fr_rec = nullptr;
     void* fr_scr = nullptr;
     int64_t fr_xq_rows = 0;
+    bool fr_xq_carved = false;   // fr_xq (and i8_rec below) are carve's: in the prompt buffers' plan, never cudaFree'd here
+    // The FP16 expert path's overlap (ex_overlap: sm_86 + q4_opt, STRATA_PF_EXP_OVERLAP=0 turns it off): expert j's GEMMs, SwiGLU and
+    // rotation run on ex_gs while the compute stream dequantizes expert j + 1 into the other ring buffer.  ex_dq[q]: "the dequant into
+    // ring buffer q landed" (compute stream); ex_gd[q]: "the GEMMs read ring buffer q" (ex_gs); ex_pend[q]: ex_gd[q] not yet waited for.
+    cudaStream_t ex_gs = nullptr;
+    cudaEvent_t ex_dq[2] = {}, ex_gd[2] = {};
+    bool ex_pend[2] = {false, false};
+    bool ex_tried = false, ex_ok = false;
+    bool i8_rec_carved = false;
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
     uint8_t* i8_rec = nullptr;
@@ -1771,6 +1829,35 @@ struct Prefill::Impl {
         cudaEvent_t ev_in[2] = {}, ev_done[2] = {}, ev_out[2] = {};
     } lm;
 };
+
+namespace {
+// The FP16 expert path's overlap (Impl::ex_*, passed member by member): on in its measured configuration only - CUDA, an sm_86 card, the q4_lite build with the
+// q4_opt changes on - and there unless STRATA_PF_EXP_OVERLAP=0; elsewhere the serial form, byte for byte.  The stream and events are made
+// once, on the first expert that asks; a failure there keeps the serial form.  Same kernels and GEMMs, same order per expert; events order
+// every write and read of the two ring buffers and of Dm: the products are the serial form's, bit for bit.
+bool ex_overlap(cudaStream_t& gs, cudaEvent_t (&dq)[2], cudaEvent_t (&gd)[2], bool& tried, bool& ok_out) {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)
+    (void) gs; (void) dq; (void) gd; (void) tried; (void) ok_out;
+    return false;
+#else
+    static const bool env_off = [] { const char* v = std::getenv("STRATA_PF_EXP_OVERLAP"); return v != nullptr && v[0] == '0'; }();
+    if (env_off) return false;
+    if (!tried) {
+        tried = true;
+        int d = 0, mj = 0, mn = 0;
+        const bool sm86 = cudaGetDevice(&d) == cudaSuccess && cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                          cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && mj == 8 && mn == 6;
+        bool ok = sm86 && strata::core::q4_opt_enabled() && cudaStreamCreateWithFlags(&gs, cudaStreamNonBlocking) == cudaSuccess;
+        for (int b = 0; ok && b < 2; ++b)
+            ok = cudaEventCreateWithFlags(&dq[b], cudaEventDisableTiming) == cudaSuccess &&
+                 cudaEventCreateWithFlags(&gd[b], cudaEventDisableTiming) == cudaSuccess;
+        cudaGetLastError();
+        ok_out = ok;
+    }
+    return ok_out;
+#endif
+}
+}  // namespace
 
 namespace {
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
@@ -1881,10 +1968,15 @@ void Prefill::release() {
     }
     if (impl_->p2p_ev) cudaEventDestroy(impl_->p2p_ev);
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
-    if (impl_->fr_xq) cudaFree(impl_->fr_xq);
+    if (impl_->fr_xq && !impl_->fr_xq_carved) cudaFree(impl_->fr_xq);
+    for (int b = 0; b < 2; ++b) {
+        if (impl_->ex_dq[b]) cudaEventDestroy(impl_->ex_dq[b]);
+        if (impl_->ex_gd[b]) cudaEventDestroy(impl_->ex_gd[b]);
+    }
+    if (impl_->ex_gs) cudaStreamDestroy(impl_->ex_gs);
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
-    if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+    if (impl_->i8_rec && !impl_->i8_rec_carved) cudaFree(impl_->i8_rec);
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -2762,6 +2854,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     o.base = (uint8_t*) borrow;
     o.cap = borrow_bytes;
     o.spill = m.borrow_spill;
+    o.first_fit = g_borrow_first_fit.load(std::memory_order_relaxed);
     o.owned = &m.owned;
     {
         uint16_t* gs = o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
@@ -2834,6 +2927,21 @@ bool Prefill::carve(size_t T, void* alloc) {
     m.inj = o.take<float>(T * HC, ok);
     m.mixed = o.take<float>(T * N, ok); m.mixed_bf = o.take<uint16_t>(T * N, ok);
     m.mixed_h = o.take<uint16_t>(T * N, ok);
+    // The int8 experts' (and the few-row route's) q8_1 image of the layer's tokens, and the int8 group record, in the plan: made
+    // lazily at the first layer they ran, they were a cudaMalloc after the verify graphs were captured, which a card at a 64 MiB
+    // reserve could not always serve ('no memory for the activations' on a long prompt).  bytes_needed counts them in bo's place
+    // (bo aliases emb, carve never takes it; with STRATA_EMB_REUSE_ACCOUNT=1 it counts them on their own), so the plan's size and
+    // every chunk and loan stay as they were.  The bytes the kernels read are the same; only where they live changed.
+    if (carve_xq_measured()) {
+        void* xq = o.take<uint8_t>(fr_xq_bytes(T), ok);
+        uint8_t* rec = o.take<uint8_t>(strata::prefill::i8grp::kRecBytes, ok);
+        if (xq != nullptr && rec != nullptr) {
+            if (m.fr_xq && !m.fr_xq_carved) cudaFree(m.fr_xq);
+            if (m.i8_rec && !m.i8_rec_carved) cudaFree(m.i8_rec);
+            m.fr_xq = xq; m.fr_xq_rows = (int64_t) T; m.fr_xq_carved = true;
+            m.i8_rec = rec; m.i8_rec_carved = true;
+        }
+    }
     // Embedding rows are dead after gr_broadcast on m.cs; subsequent half outputs use the same stream.
     m.bo = m.emb;
     if (!hcr && bf16x2_hc(m.f16_io)) { m.xn16_lo = o.take<uint16_t>(T * D, ok); m.lo16_lo = o.take<uint16_t>(T * LR, ok); }
@@ -3783,6 +3891,7 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     Alloc o;
     o.count_only = true;
     if (owned_pages) o.granule = 2ull << 20;
+    o.sim_cap = g_sim_cap;   // bytes_spilled (thread-local, 0 otherwise)
     o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);
     o.take<uint8_t>(GEMM_WS, ok);
     if (gemm_dequant_side()) o.take<uint16_t>((size_t) GEMM_SCRATCH, ok);   // STRATA_DEQUANT_SIDE: the second scratch
@@ -3811,7 +3920,9 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     const bool hcr = pf_hc_region();
     if (!hcr) { o.take<uint16_t>(T * (D + (hc_pad() ? XN_PAD : 0)), ok); f(T * LR); o.take<uint16_t>(T * LR, ok); f(T * D); }
     f(T * HC); f(T * N); o.take<uint16_t>(T * N, ok); o.take<uint16_t>(T * N, ok);
-    if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1
+    if (!emb_reuse_account()) f(T * N);   // bo: aliases emb in carve; still counted unless STRATA_EMB_REUSE_ACCOUNT=1 - carve's fr_xq and
+                                          // i8_rec (1.125 x T x N bytes and a record) are taken in this room
+    else if (carve_xq_measured()) { o.take<uint8_t>(fr_xq_bytes(T), ok); o.take<uint8_t>(strata::prefill::i8grp::kRecBytes, ok); }
     const bool f16_io = prompt_f16();   // the current device's mode (the stage's), as Prefill::init will decide it
     if (!hcr && bf16x2_hc(f16_io)) { o.take<uint16_t>(T * D, ok); o.take<uint16_t>(T * LR, ok); }
     if (bf16x2(f16_io)) o.take<uint16_t>(T * N, ok);
@@ -3849,7 +3960,18 @@ uint64_t Prefill::bytes_needed_impl(const core::ModelGeometry& g, const core::Se
     f((size_t) strata::kernels::NG_HC_DIM);
     strata::kernels::KvHostPools stage;
     take_stage(o, ss, s, stage, ok);
+    if (o.sim_cap > 0) g_sim_owned = o.sim_owned;
     return o.used + (8u << 20);   // alignment slack
+}
+
+uint64_t Prefill::bytes_spilled(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk, bool src,
+                                uint64_t lent_bytes) {
+    if (lent_bytes == 0) return bytes_needed_owned(g, ss, chunk, src);
+    g_sim_cap = lent_bytes;
+    g_sim_owned = 0;
+    (void) bytes_needed_impl(g, ss, chunk, false, src, 0);
+    g_sim_cap = 0;
+    return g_sim_owned;
 }
 
 uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core::SessionState& ss, int64_t chunk,
@@ -3972,6 +4094,8 @@ void Prefill::disarm_default_cpu_share() {
     g_share_nt_arch = 0;
     if (cpu_share_explicit() == -2.0) g_stream_min_share = 0;
 }
+
+void Prefill::set_borrow_first_fit(bool on) { g_borrow_first_fit.store(on, std::memory_order_relaxed); }
 
 void Prefill::set_share_blocked(bool blocked) { g_share_blocked.store(blocked, std::memory_order_release); }
 
@@ -4279,6 +4403,49 @@ struct KvaTap {
     }
 };
 }  // namespace
+
+// STRATA_PREFILL_ISSUER unset, sm_86 q4_lite (STRATA_Q4_OPT on, STRATA_SM86_PERF not 0): the prompt's expert copies are issued
+// by the thread that launches the layers, not by the D-5 issuer thread, when the prompt plan MIXES layers on the fused
+// kernels with layers on another path (mmq_plan().fo set on some layers only: UD-IQ3_XXS 8 fused + 32 FP16, Q4_K_M 20 fused
+// + 20 int8).  There the issuer's ring-full hand-off left the GPU idle for 20-230 ms at a time.  The same copies in the same
+// order into the same slots: bitwise.  RTX 3090 at 350 W, 64K prompt, 3 rotated rounds (medians): UD-IQ3_XXS 4,265 ->
+// 5,408 tok/s (+26.8%), Q4_K_M 4,819 -> 5,597 (+16.2%, one run); where every layer is fused the thread is worth 0.3-0.5%
+// (UD-IQ4_XS 5,921 vs 5,893, UD-Q4_K_XL 5,691 vs 5,676), so it stays.  STRATA_PREFILL_ISSUER=1 / =0 picks either way.
+static bool issuer_inline_default(int dev) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP)
+    if (!strata::core::q4_opt_enabled()) return false;
+    static const bool sm86_off = [] { const char* v = std::getenv("STRATA_SM86_PERF"); return v != nullptr && v[0] == '0'; }();
+    if (sm86_off) return false;
+    static const bool mixed = [] {
+        const MmqPlan& p = mmq_plan();
+        if (!p.any || p.fo.empty()) return false;
+        size_t nfo = 0;
+        for (char f : p.fo) nfo += f != 0;
+        return nfo > 0 && nfo < p.fo.size();
+    }();
+    if (!mixed) return false;
+    static strata::core::PerDeviceFlag<> sm86;
+    const bool on = sm86.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        if (cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return ma == 8 && mi == 6;
+    });
+    if (on) {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true))
+            std::fprintf(stderr, "prefill: expert copies issued inline (layers mixed between the fused kernels and another path; "
+                                 "STRATA_PREFILL_ISSUER=1 brings the issuer thread back)\n");
+    }
+    return on;
+#else
+    (void) dev;
+    return false;
+#endif
+}
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err) {
     err.clear();
@@ -4913,10 +5080,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // behind a host copy of an unpinned blob (that wait left the GPU idle: the 'wait copy' / 'dequant' time of the
         // i-quant prompts).  The same copies in the same order into the same slots, and a slot is refilled only once
         // the compute stream has recorded that it is done with it: the same results.  STRATA_PREFILL_ISSUER=0: inline.
-        static const bool issuer_on = [] {
+        // Unset on sm_86 q4_lite: inline where the prompt plan mixes layers on the fused kernels with layers on another path
+        // (issuer_inline_default).  The variable wins either way.
+        static const int issuer_env = [] {
             const char* v = std::getenv("STRATA_PREFILL_ISSUER");
-            return v == nullptr || std::atoi(v) != 0;
+            return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
         }();
+        const bool issuer_on = issuer_env >= 0 ? issuer_env != 0 : !issuer_inline_default(m.device);
         static const int copy_event_every = [] {
             const char* v = std::getenv("STRATA_PREFILL_COPY_EVENT_EVERY");
             return strata::prefill::copy_event_every_from(v ? std::atoi(v) : 1);
@@ -6731,11 +6901,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 } else
                                     std::fprintf(stderr, "strata: prompt experts on our own int8 dot-product kernels (STRATA_EXPERT_I8=1)\n");
                             }
-                            if (m.fr_xq == nullptr || m.fr_xq_rows < T) {
-                                if (m.fr_xq) cudaFree(m.fr_xq);
+                            if (m.fr_xq == nullptr || m.fr_xq_rows < T) {   // (carve's buffer holds every chunk it was carved for)
+                                if (m.fr_xq && !m.fr_xq_carved) cudaFree(m.fr_xq);
                                 m.fr_xq = nullptr;
                                 m.fr_xq_rows = 0;
-                                if (cudaMalloc(&m.fr_xq, (size_t) T * (size_t) (N / 32) * 36) != cudaSuccess) {
+                                m.fr_xq_carved = false;
+                                if (cudaMalloc(&m.fr_xq, fr_xq_bytes(T)) != cudaSuccess) {
                                     m.fr_xq = nullptr;
                                     err = "prefill: int8 experts: no memory for the activations";
                                     return false;
@@ -7479,6 +7650,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // Few-row experts (fewrows.hpp): research switch STRATA_PF_FEWROWS, off unless set
                         static const bool fr_env = fewrows_switch(std::getenv("STRATA_PF_FEWROWS"), gp100_fp16_default(std::getenv("STRATA_PREFILL_MMQ")));
                         bool fr_q_done = false;   // the layer's rows quantized to q8_1 (once per layer)
+                        // the FP16 overlap's join: the compute stream waits for every expert GEMM still on ex_gs - on this block's every
+                        // exit, the layer's end (before the combine or the CPU tail reads Dm) and each error return (so a recovery that syncs
+                        // the compute stream, or a retry writing GU / Dm, never meets GEMMs still running); nothing pending: nothing done
+                        auto ex_join = [&m]() {
+                            for (int b = 0; b < 2; ++b)
+                                if (m.ex_pend[b]) {
+                                    cudaStreamWaitEvent(m.cs, m.ex_gd[b], 0);
+                                    m.ex_pend[b] = false;
+                                }
+                        };
+                        struct ExJoinAtExit { decltype(ex_join)& f; ~ExJoinAtExit() { f(); } } ex_join_at_exit{ex_join};
                         auto compute = [&](size_t j, const uint8_t* blob_dev, int slot, int32_t cslot) -> bool {
                             const int32_t e = order[j];
 #if STRATA_EXPERT_NIBBLE_BUILT
@@ -7713,11 +7895,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 const int64_t fo0 = m.off[(size_t) e], fne = m.cnt[(size_t) e];
                                 if (fewrows_takes(fr_env, !use_mmq, lay.native, had_gu || had_d, fne)) {
                                     const auto& f = lay.fmt[(size_t) l];
-                                    if (m.fr_rec == nullptr || m.fr_xq_rows < T) {
-                                        if (m.fr_xq) cudaFree(m.fr_xq);
-                                        m.fr_xq = nullptr;
-                                        const size_t xb = (size_t) T * (size_t) (N / 32) * 36;
-                                        if (cudaMalloc(&m.fr_xq, xb) != cudaSuccess ||
+                                    if (m.fr_rec == nullptr || m.fr_xq == nullptr || m.fr_xq_rows < T) {
+                                        const bool keep_xq = m.fr_xq != nullptr && m.fr_xq_rows >= T;   // carve's, or one that holds T rows
+                                        if (!keep_xq) {
+                                            if (m.fr_xq && !m.fr_xq_carved) cudaFree(m.fr_xq);
+                                            m.fr_xq = nullptr;
+                                            m.fr_xq_carved = false;
+                                        }
+                                        const size_t xb = fr_xq_bytes(T);
+                                        if ((!keep_xq && cudaMalloc(&m.fr_xq, xb) != cudaSuccess) ||
                                             (m.fr_rec == nullptr && cudaMalloc((void**) &m.fr_rec, (size_t) m.g->n_expert * kFewRowsRecBytes) != cudaSuccess) ||
                                             (m.fr_scr == nullptr && cudaMalloc(&m.fr_scr, strata::kernels::native_expert_scratch_bytes(kFewRows, f.n_ff)) != cudaSuccess)) {
                                             err = "prefill: few-row experts: no memory";
@@ -7743,6 +7929,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                             }
                             const int q = (int) (j % DQ);
+                            const bool ov = ex_overlap(m.ex_gs, m.ex_dq, m.ex_gd, m.ex_tried, m.ex_ok);
+                            if (ov && m.ex_pend[q]) {   // the GEMMs of expert j - 2 read ring buffer q: done before this dequant overwrites it
+                                cudaStreamWaitEvent(m.cs, m.ex_gd[q], 0);
+                                m.ex_pend[q] = false;
+                            }
                             if (lay.native) {
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
@@ -7758,8 +7949,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             if (slot >= 0) { cudaEventRecord(m.used[slot], m.cs); m.used_of[slot] = slot; }
                             const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
                             pt.mark(kPfGemmGU, cs);
+                            // the overlap: everything below on ex_gs after this expert's dequant (and, as the compute stream's
+                            // order, after all the work queued before it); the same kernels and GEMMs in the same order
+                            cudaStream_t gs = m.cs;
+                            if (ov) {
+                                cudaEventRecord(m.ex_dq[q], m.cs);
+                                cudaStreamWaitEvent(m.ex_gs, m.ex_dq[q], 0);
+                                gs = m.ex_gs;
+                                m.gemm.set_stream(gs);
+                            }
                             m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * kFF2, ne, kFF2, N);
-                            swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, m.cs);
+                            swiglu_interleaved(m.GU + o0 * kFF2, m.Hh + o0 * kFF, ne, gs);
                             // APR, deliberately in place on the fp16 H: hadamard_rows_f16 reads fp16, runs the
                             // butterflies in fp32 and rounds once on the store, so against an fp32 rotation the only
                             // extra error is the one fp16 rounding of the SwiGLU output before it (~2^-11 relative per
@@ -7768,9 +7968,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             // of types and builds without MMQ (the MMQ path rotates fp32 H).  native_expert_parity
                             // bounds the fp16 rotation against the float one at relative L1 error < 2e-3.  The
                             // gate/up input (Xs above) is handled the same way.
-                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, m.cs);
+                            if (had_d) strata::kernels::hadamard_rows_f16(m.Hh + o0 * kFF, ne, kFF, had_block, had_sh, gs);
                             pt.mark(kPfGemmD, cs);
                             m.gemm.f16(m.Hh + o0 * kFF, m.dq_d[q], m.Dm + o0 * N, ne, N, kFF);
+                            if (ov) {
+                                m.gemm.set_stream(m.cs);
+                                cudaEventRecord(m.ex_gd[q], m.ex_gs);
+                                m.ex_pend[q] = true;
+                            }
                             return true;
                         };
                         if (ws_layer) {
@@ -7884,7 +8089,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             release_to(m.g->n_expert);
                         }
                     }
-                    pt.mark(kPfCombine, cs);
+                    pt.mark(kPfCombine, cs);   // the FP16 overlap's GEMMs were joined at the expert block's exit (ex_join_at_exit)
                     if (cpu_fut.valid()) {   // set_cpu_pool: the CPU's rows into Dm's tail, row_sd 1 (s_down is in them)
                         if (cpu_share_env() < 0.0) cudaEventRecord(m.cpu_ev[1], m.cs);   // after the GPU's expert work
                         if (!cpu_fut.get()) { err = "prefill: a CPU expert has no blob"; return false; }

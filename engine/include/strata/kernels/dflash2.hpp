@@ -12,8 +12,15 @@
 namespace strata::kernels {
 
 constexpr int kDf2Rows = 8;            ///< block rows (the anchor + 7 masks) and the most context rows one update takes
+#ifdef STRATA_Q4_OPT
+// Qwen4-35B-A3B's drafter (RadixArk/Qwen4-35B-A3B-Dflash2): 16 query heads over 2 K/V heads, packed (tools/dflash2_pack.py) as 4 K/V
+// heads - each real one repeated twice - so a K/V head still serves 4 query heads and every kernel below keeps its 32-query tile.
+constexpr int kDf2Kv = 4;              ///< K/V heads (as packed)
+#else
 constexpr int kDf2Kv = 8;              ///< K/V heads
+#endif
 constexpr int kDf2Gqa = 4;             ///< query heads per K/V head
+constexpr int kDf2Nh = kDf2Kv * kDf2Gqa;   ///< query heads (Flash-Next 32, Qwen4 16)
 constexpr int kDf2Hd = 128;            ///< head dim
 constexpr int kDf2Chunk = 128;         ///< keys per attention block
 constexpr int kDf2MaxChunks = 17;      ///< ceil((2047 context keys + 8 block keys) / kDf2Chunk)

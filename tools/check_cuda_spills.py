@@ -365,6 +365,30 @@ for _key, _per_sm in _SM89_OTHER_LIBS_ALLOWED.items():
         _old = _merged.get(_sm, (0, 0))
         _merged[_sm] = (max(_stack, _old[0]), max(_local, _old[1]))
 
+# The q4_lite / window-16 work (dec2, 2026-12-05), measured with CUDA 13.0 (ptxas -v and cuobjdump) for sm_75 / sm_86 / sm_89 / sm_120 and
+# by arch's spill check of the series tree (list-mat).  Same rule as above: the measured maximum, so any growth fails.
+_WIDE16_ALLOWED = {
+    # 32-byte stack frame, 0 bytes spilled (ptxas -v): a local array in the 14..16-column instances, new in a window-16 build. They run where the
+    # BF16 rows kernel does not: other cards and models in a wide build, and STRATA_MMVF_ROWS16=0 on sm_86 (the q4_lite default takes the rows kernel)
+    "strata::kernels::{anonymous}::bf16_f32_mmvf_multi_kernel": {"sm_75": (32, 0), "sm_86": (32, 0), "sm_89": (32, 0)},
+    # spill 4 / 4 at 80 registers under __launch_bounds__(SCORE_WARPS * 32): the wide window's indexer scores (STRATA_QSA_SCORES_WIDE, q4_lite
+    # window-16 build); its v[32] stays in registers
+    "strata::kernels::{anonymous}::block_scores_wide_kernel": {"sm_86": (8, 0), "sm_89": (8, 0)},
+    # spill at 15 / 16 columns at the 128-register cap of __launch_bounds__(128, 4) (the q4_lite window-16 build's 9..16-row LM head,
+    # 2 rows a warp): kept because the spill-free bound (3 blocks an SM) was slower, 1683 -> 1836 us a 16-column head (rental 3090,
+    # nsys node trace, rename prompt, 29 calls each).  Other instances: no stack
+    # upstream's instance attn_chunk_kernel_pre75<2, 2, false> (Q4_0 pools), renamed by the VC_ template parameter STRATA_ATTN_PF added
+    # (<2, 2, false, 4>, the same code): before the parameter the same instance used the same 8-byte frame on sm_75 (arch's spill list of
+    # the series tree, CUDA 13); sm_75 only reaches it under STRATA_ATTN_PRE75 / STRATA_ATTN_DAILY
+    "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_75": (8, 0)},
+    "strata::kernels::{anonymous}::il16_q6k_kernel": {"sm_75": (72, 0), "sm_86": (64, 0), "sm_89": (64, 0), "sm_120": (64, 0)},
+}
+for _key, _per_sm in _WIDE16_ALLOWED.items():
+    _merged = ALLOWED.setdefault(_key, {})
+    for _sm, (_stack, _local) in _per_sm.items():
+        _old = _merged.get(_sm, (0, 0))
+        _merged[_sm] = (max(_stack, _old[0]), max(_local, _old[1]))
+
 
 
 

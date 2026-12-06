@@ -47,7 +47,17 @@ asked, with a note when it is more than setup would recommend.
 
 With MTP (`--mtp` and `--spec`), `--batch-mtp` (in the config's `args`, or `STRATA_BATCH_MTP=1` in the server's
 environment) lets each batch slot verify one MTP proposal per window. It is opt-in; without it the batch behaviour
-described below is exactly the one without MTP. It needs VRAM per slot for the draft state and buffers, so check the
+described below is exactly the one without MTP.
+
+On an RTX 30xx card (one GPU, the q4_lite build, `--mtp`), a server with 2 or more slots does a lighter form by default:
+a window carries an MTP proposal for each slot only while at most 2 requests are running, and plain rows when more run.
+A proposal row costs about as much as another request's row, and only about two in three are taken, so it pays only
+when the window has rows to spare. Only 2 drafters are made, so the expert cache keeps its room.
+`STRATA_BATCH_MTP_SLOTS=N` changes the 2, `STRATA_BATCH_MTP=0` turns it off.
+
+> **Measured on:** RTX 3090 (rental), Qwen4-35B-A3B UD-IQ4_XS, 8 slots of 32K, MTP `--spec 4`, greedy, 512 new tokens
+> per request, total tok/s, two runs per arm, off / on: 2 requests 241-257 / 296-301 (+19%); 3 requests 305-317 /
+> 313-315; 4 requests 346-350 / 352-353; 8 requests 403-404 / 402-404. It needs VRAM per slot for the draft state and buffers, so check the
 engine's free-memory log before using it on a smaller card. If it cannot run (one slot, no `--mtp`, a layer split with
 `--batch-groups` above 1 or with helper-GPU expert caches or `--remote-expert-opt`, a layer split with two stages on one
 GPU) the engine says so and batches as usual. RTX PRO 5000 owners measured +31% to +39% total throughput with 2 to 4

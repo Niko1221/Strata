@@ -154,6 +154,8 @@ All 10,240 expert pairs resident; cards at 11.8 / 13.1 / 15.1 GiB of 16.
 | 4 streams | 136-176 tok/s | 51-81 tok/s |
 | 8 streams | 232-266 tok/s | 38-54 tok/s |
 
+On one RTX 30xx card (q4_lite build), a server of 2 or more slots takes no PCIe share and plans its VRAM expert hits on the GPU; the rare missed experts run on the CPU. `STRATA_BATCH_DEVICE_HITS=0` restores the share. RTX 3090 at 350 W, 8 slots x 32K, UD-IQ4_XS, MTP, greedy, aggregate tok/s, median of 4 (2 ABBA holds): c1 202.1 -> 216.0 (+6.9%), c2 243.4 -> 259.0 (+6.4%), c4 347.5 -> 360.4 (+3.7%), c8 398.8 -> 406.1 (+1.8%). Not bitwise against the share; no loops in either arm.
+
 ### The known limit: one reader beside writers
 
 A 45K-token prompt read beside 3 decoding streams still slows the writers to 9-33 tok/s (reader ~5,900-6,000
@@ -256,9 +258,9 @@ aggregate, 50.4-53.9 per stream - slightly *worse* than the automatic split's st
 refused on a layer split ("the pipelined groups run no slot drafts") and measured 315.7.  Both stay off.
 
 **DFlash2.** The RadixArk/Qwen4-35B-A3B-Dflash2 checkpoint (395M, 5 GQA layers, taps [19,23,27,31,35], width 8)
-packs with the existing `tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carried in the pack and read by
+packs with the existing `terminal/tools/dflash2_pack.py`: 81 tensors, 539.4 MB, taps carried in the pack and read by
 `df2.tap_layers()`.  Section 13 has the server keys, the corrected block-input tap and the engine geometry port
-that still blocks it; the numbers above are raw decode, no slot drafting.
+(landed opt-in, with its measurements); the numbers above are raw decode, no slot drafting.
 
 ## 12. 16 x 128K profile (more users, same aggregate KV)
 
@@ -293,7 +295,7 @@ The even mix is the best writer experience: eight readers prefilling serially wh
 writers nothing (35+ tok/s each, above the all-decode 30.6-33.4), and every reader still reads at 5.2-6.1K tok/s.
 Fewer writers buy much faster per-stream decode (4+12: 78-80 tok/s). This is the profile to optimize for.
 
-## 13. DFlash2 through the server: a config-chosen pack, the Qwen4 tap, and what still blocks it
+## 13. DFlash2 through the server: a config-chosen pack, the Qwen4 tap, and the geometry port
 
 Since this section was first written the server takes a run config's own drafter (strata_control/drafting.py):
 `"drafting": "dflash2"` with either `"draft_model": "<path>"` or
@@ -313,12 +315,47 @@ GemmaRMSNorm, immediately before attention, shape [tokens, 2048] - vLLM captures
 the verifier's `mixed` buffer of layer `target + 1` and shifts the layer split's per-stage share and slot0 with it.
 The Metal engine refuses the flag (its window writes output taps only).
 
-**What still blocks the Qwen4 drafter in Strata's engine (not fixed here):** `Dflash2Drafter::load` refuses the
-pack's geometry outright - `NH_ != 32 || NKV_ != 8 || HD_ != 128 || rank_ != 256 || N_ != 2560` - and that is not a
-conservative check: the attention kernel is written for 8 K/V heads x 4 query heads (32 queries) and the ring log's
-activation row is 2560 bytes.  The Qwen4 pack is 16 heads / 2 K/V heads / hidden 2048.  Running it needs a second
-kernel instantiation (64 queries per K/V head, a 2048-byte log row), a port, not a flag.  So a Qwen4 config now
-reaches the engine with the right flags and fails there with the engine's own message until that port lands.
+**The Qwen4 geometry port (q4_lite builds).**  `Dflash2Drafter::load` checks the pack against the build:
+Flash-Next (32 heads, 8 K/V heads, hidden 2560) on the default geometry, Qwen4 (16 heads, hidden 2048) on q4_lite,
+and the engine checks that the drafter's hidden width is the model's.  The attention kernels keep 4 query heads per
+K/V head: `terminal/tools/dflash2_pack.py` repeats each of the checkpoint's 2 K/V heads (k_proj / v_proj rows, order
+kv0 kv0 kv1 kv1) and writes `kv_heads 4` and `kv_dup 2` (so query head h still meets real K/V head h / 8), and the
+kernels' query row width is `kDf2Nh` (16 on q4_lite, 32 otherwise).  The convolution offsets and the ring log's row
+(N codes + N/32 scales) come from the pack's width.  A lookup window longer than the 8-row block (the 16-token
+windows of section 14) enters the drafter as context first, then the newest 8 rows draft.  The Flash-Next build's
+kernels and checks are unchanged.  The pack: 545 MB (Q8_0), 629 MiB of VRAM with its buffers, no MTP layer loaded
+(`--draft-fallback none`), so the 10,240 expert slots stay as they are.
+
+Opt-in: `--draft dflash2 --draft-model PACK --draft-tap block-input` (or the run config keys above); the lookup
+defaults of section 14 apply with it too (not with `--draft auto`).  Home 3090 at 350 W, greedy, 512 tokens, one
+binary, median of 3 with alternating arm order, against the MTP defaults:
+
+| Row | MTP | DFlash2 | Change | DFlash2 tokens / round |
+| --- | ---: | ---: | ---: | ---: |
+| code from scratch | 291.7 | **335.5** | +15.0% | 3.07 (MTP 2.45) |
+| prose | 242.9 | **257.8** | +6.1% | 2.13 (MTP 1.81) |
+| rename edit | 528.5 | **539.8** | +2.1% | 12.63 (MTP 11.77) |
+| refactor edit | **419.9** | 386.8 | -7.9% | 5.33 (MTP 6.13) |
+
+DFlash2's outputs were the same in all three runs of every row; the rename edit's equals the MTP's (and plain decode's).
+Through the server (Strata's own `bench run`, temperature 1.0, thinking prompts, rented 3090 at 320 W, n = 3, the run
+config keys above): decode 267.8 / 224.3 / 228.1 -> 296.9 / 267.0 / 263.1 tok/s (short / 4K / 16K prompts), prompt
+speed unchanged, a 75K-token request served at `--vram-reserve-mib 64`.  The server starts DFlash2 with its own window rule
+(`--spec 6 --draft-conf 0.35`, strata_control/drafting.py); the CLI's greedy best (`--spec 4`, min-p 0.50) measured lower there
+under sampling (254.4 / 235.5 / 231.1), so the server's rule stays.  That reserve needs the prefill fix f1ac746a6
+(the int8 experts' activations planned with the prompt buffers): without it a long prompt can end with "prefill: int8
+experts: no memory for the activations", with or without DFlash2.
+
+The refactor row loses on DFlash2's own text, and the cause is the text, not the drafter: DFlash2's greedy output words one passage differently (a near-tie the
+different window sizes settle the other way), and that wording copies less from the prompt.  On the same text
+(`--spec-follow`) DFlash2 is ahead on both wordings: 412.3 -> 418.9 on the MTP's text, 371.6 -> 381.9 on its own.
+Windows wider than the MTP's 4 lose (window of 8: more tokens per round, fewer tokens per second, the verify cost of
+the wider window), so `--spec` stays 4.  Drafting costs 1.05 ms a round.  Quality: `tools/quant_quality.py` gives the
+same file byte for byte as the MTP's drafted read (KL 0.04507, p99 0.782, top-1 93.45%, perplexity 6.343 vs 6.373):
+the teacher-forced read does not depend on the drafter.  Greedy outputs of the four rows: no loops (distinct 4-grams
+0.857 / 0.992 / 0.923 / 0.974 for code / prose / rename / refactor, MTP 0.878 / 1.000 / 0.923 / 0.971; the longest
+repeated stretch 10 tokens, MTP 9).  Drafted output may differ from plain decode and between drafters; plain decode is
+deterministic and untouched.
 
 **The vLLM Qwen4 notes that do not apply to Strata:** the draft K/V is already a fixed ring (`kRing` 2064 slots per
 layer, ~84 MB total, independent of the context; the "1520 MiB of draft head and buffers" in the old log is the
@@ -329,3 +366,43 @@ top-k per verify row, where vLLM's `index_share_for_mtp_iteration` reuses the an
 (a speed/accuracy trade-off to measure, not a correctness fix).  Per-slot DFlash2 drafts on a layer split still
 need serial windows (`--batch-groups 1`), where a draft-carrying window holds 8 rows: at 16 slots every row is a
 slot's token, so nothing is left to draft with - the reason `--batch-mtp` reads the same there.
+
+## 14. Draft defaults on sm_86 (16-row build): lookup windows of 16, long matches, MTP min-p 0.50
+
+On the Qwen4 shape the CUDA build now holds 16-row verify windows by default (`STRATA_WINDOW_MAX_T` auto = 16 for
+`q4_lite`; ~6 MiB of VRAM and +3 MB of binary, all 10,240 expert slots kept on a 24 GB card).  When every visible card is
+compute capability 8.6 (`STRATA_SM86_PERF=0` keeps them off), and a flag is not given:
+
+| Flag | Default | Why |
+| --- | --- | --- |
+| `--lookup-max-t` / `--lookup-sizes` | `16` / `8,16` | prompt-lookup windows of 8 or 16 tokens beside the MTP's (copy-heavy edits) |
+| `--lookup-long-match` | `8` | a lookup match of >= 8 tokens at lookup acceptance >= 0.9 takes the widest window it fills; the cost model's T8-vs-T16 pick is a near tie that flipped between runs |
+| `--spec-min-p` | `0.50` | what setup writes; 0.35 was 3-5% slower on code and edits, 0.20 slower still; `--spec 6` slower everywhere |
+
+Each flag still works by hand on other cards.  One RTX 3090 at 350 W, UD-IQ4_XS trunk pack, MTP rt-q4_0 with the draft
+vocabulary, 512 new tokens, median of 3 interleaved runs, tok/s:
+
+| Row | 8-row build, `--spec 4 --spec-min-p 0.35` | 16-row build, default flags | |
+| --- | ---: | ---: | ---: |
+| Rename edit (one identifier, 3,942-token file) | 396.2 | 527.9 | +33% |
+| Refactor edit (docstrings + type hints on 30 functions, 4,342 tokens) | 346.6 | 420.4 | +21% |
+| Code from scratch | 286.3 | 291.3 | +1.7% |
+| Prose | 243.1 | 242.6 | even |
+| Plain decode (no drafts), code / prose | 182.8 / 182.4 | 182.8 / 182.1 | same tokens |
+
+Quality, by the speculation rule (drafts may change the output, quality must not move; plain decode and the prompt stay
+bitwise): `tools/quant_quality.py` (5 x 1,000 tokens read through the decode windows, top-64 KL against the plain
+`--spec 2` read on the same binary) gives KL 0.04507, p99 0.782, top-1 93.45%, perplexity 6.343 vs 6.373 for these
+defaults, the same file byte for byte as the earlier drafted command lines (8-row `--spec 4 --spec-min-p 0.35` and the
+16-row build's `--lookup-max-t 16 --lookup-sizes 8,16`).  The full draft head (`STRATA_MTP_FULL_HEAD=1`) accepts no more
+tokens per round than the 40.5K-token subset and is 8-15% slower.  Greedy outputs of the four rows: no loops, the share of
+distinct 4-grams within 0.014 of plain.  The rename edit's output equals plain decode; on the refactor and on fresh text
+the drafted output departs from plain a few hundred tokens in (a different, equally valid wording of a docstring),
+as the 8-row build's drafted windows already do.
+The 8-row build's rename runs spread 391-422 tok/s (an hour earlier: 422.7, so +25% against that).  The refactor's
+drafted output was not the same in all three default runs on the home card (three wordings, one equal to plain): the
+MTP windows' sizes (1-4) come from the cost learner's live round times, so a near tie can fall either way between runs,
+as before these defaults.  The kernels are not the cause: on a second 3090 three traced runs gave the same draft
+probabilities and windows round for round.  Drafted output may differ run to run; plain decode is deterministic, and
+`--deterministic` (which sets the fixed cost table, `STRATA_SPEC_FIXED=1`) gives the same drafted output on every run
+(refactor: 2 of 2 and 3 of 3 runs identical, about 2.5% slower there).

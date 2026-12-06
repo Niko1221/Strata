@@ -172,7 +172,7 @@ int main() {
         // --lookup-max-t: only the allowed sizes are taken; a proposal between two sizes takes the smaller; a size
         // disabled (its graph found no VRAM) is never proposed again; sizes past 8 work like the others
         DraftPolicy p(16);
-        p.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 5) | (1u << 8) | (1u << 16));
+        { strata::spec::SizeMask m = strata::spec::SizeMask::none(); for (int t : {1, 2, 3, 5, 8, 16}) m.set(t); p.set_sizes(m); }
         for (int i = 0; i < 50; ++i) p.observe(false, 3, 2, 0, cost(3));
         for (int i = 0; i < 40; ++i) p.observe(true, 16, 15, 40, 19.0 + 3.0 * 15);   // long windows: cheap, all accepted
         for (int i = 0; i < 40; ++i) p.observe(true, 8, 7, 40, 19.0 + 3.0 * 7);
@@ -192,7 +192,7 @@ int main() {
         check(d.lookup && d.t == 8, "sizes: a disabled size falls back to the next one");
         check(p.fit(7) == 5 && p.fit(16) == 8 && p.fit(1) == 1, "sizes: fit() finds the largest allowed size");
         DraftPolicy q(16);
-        q.set_sizes((1u << 1) | (1u << 2) | (1u << 3) | (1u << 8));
+        { strata::spec::SizeMask m = strata::spec::SizeMask::none(); for (int t : {1, 2, 3, 8}) m.set(t); q.set_sizes(m); }
         bool cok = true;
         for (int k = 0; k <= 13; ++k) {
             const int n = q.chain(3, 1.0, k, 40);
@@ -551,7 +551,7 @@ int main() {
         using strata::spec::CostLearner;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};
@@ -671,7 +671,7 @@ int main() {
         using strata::spec::write_cost_file;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};
@@ -951,6 +951,51 @@ int main() {
         check(held.table_held() && held.calibrating() && !held.fixed(), "learn (b): a table without marks is still held back (the passive path is unchanged)");
         std::error_code ec;
         fs::remove_all(dir, ec);
+    }
+    if (DraftPolicy::kMaxT >= 32) {   // dec2: the wide-window back-off (a 32 / 64-row build)
+        DraftPolicy p(32);
+        strata::spec::SizeMask m = strata::spec::SizeMask::none();
+        m.set(2); m.set(4); m.set(16); m.set(32);
+        p.set_sizes(m);
+        double flat[32];
+        for (double& v : flat) v = 10.0;
+        p.set_fixed_costs(flat, 32, 0);
+        for (int i = 0; i < 40; ++i) p.observe(true, 32, 31, 30, 10.0);   // long matches, all accepted at 32 rows
+        for (int i = 0; i < 10; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: a paying wide window keeps 32 rows");
+        p.observe(true, 32, 3, 30, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: one miss does not cap");
+        p.observe(true, 32, 5, 30, 10.0);
+        check(p.choose(2, 31, 30).t <= 16, "back-off: two misses in a row cap the lookup at 16 rows");
+        for (int i = 0; i < 31; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t <= 16, "back-off: held for 32 rounds");
+        p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: released after 32 rounds");
+        p.observe(true, 32, 2, 30, 10.0);
+        p.observe(true, 32, 2, 30, 10.0);
+        for (int i = 0; i < 40; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t <= 16, "back-off: a repeat doubles the hold (64 rounds)");
+        for (int i = 0; i < 30; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 31, 30).t == 32, "back-off: released after the doubled hold");
+    }
+    if (DraftPolicy::kMaxT >= 64) {   // dec2: the miss threshold follows the cost ratio (64 rows at 2.5x the 16-row cost: 40 tokens)
+        DraftPolicy p(64);
+        strata::spec::SizeMask m = strata::spec::SizeMask::none();
+        m.set(2); m.set(16); m.set(64);
+        p.set_sizes(m);
+        double tab[64];
+        for (int t = 1; t <= 64; ++t) tab[t - 1] = t <= 16 ? 10.0 : 10.0 + 15.0 * (t - 16) / 48.0;   // cost(64) = 25 = 2.5 x cost(16)
+        p.set_fixed_costs(tab, 64, 0);
+        for (int i = 0; i < 40; ++i) p.observe(true, 64, 63, 30, 25.0);
+        for (int i = 0; i < 10; ++i) p.observe(false, 2, 1, 0, 10.0);
+        check(p.choose(2, 63, 30).t == 64, "back-off (cost): a paying 64-row window keeps 64 rows");
+        p.observe(true, 64, 30, 30, 25.0);   // 31 tokens < 40: a miss although more than 16
+        p.observe(true, 64, 38, 30, 25.0);
+        check(p.choose(2, 63, 30).t <= 16, "back-off (cost): two windows under 16 x cost(64) / cost(16) tokens cap at 16 rows");
+        for (int i = 0; i < 40; ++i) p.observe(false, 2, 1, 0, 10.0);
+        p.observe(true, 64, 45, 30, 25.0);   // 46 tokens: paid
+        p.observe(true, 64, 30, 30, 25.0);
+        check(p.choose(2, 63, 30).t == 64, "back-off (cost): a paying window between misses resets the count");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

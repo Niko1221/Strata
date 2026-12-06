@@ -42,6 +42,8 @@ public:
     template <class Take> bool map_range(int64_t lo, int64_t hi, Take take);
     /// Unmaps chunk i and hands back its physical chunk (0 when it was not mapped).
     VmmChunk unmap(int64_t i);
+    /// The physical chunk mapped at chunk i (0 when none); it stays mapped here.
+    VmmChunk handle(int64_t i) const { return mapped(i) ? h_[(std::size_t) i] : 0; }
 
 private:
     bool map_one(int64_t i, VmmChunk h);

@@ -12,6 +12,7 @@
 //     64-row x 64-token INT8 Tensor Core tiles reading quantized GGUF weight blocks directly (no global FP16 weight
 //     dequantization round-trip).
 #include "strata/kernels/dense_i8_tc.hpp"
+#include "strata/core/q4_opt.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -20,6 +21,7 @@
 #define GGML_COMMON_IMPL_CUDA
 #include "ggml-common.h"
 
+#include "strata/kernels/window_limits.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -985,8 +987,8 @@ __device__ __forceinline__ void eval_kchunk_tc_smem(
 //   - Compute phase: warp w (0..7) owns sub-block b = w (32 elements of the 256-elem superblock), executing just ONE
 //     mma.m16n8k32.s8 (or two m16n8k16 for Q6_K) per 8-token tile!
 //   - Epilogue: single warp-reduction across the 8 warps at the very end of the K loop!
-template <int GTYPE, int NTILES>
-__global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
+template <int GTYPE, int NTILES, bool PF = false, int NW = 8>
+__global__ void __launch_bounds__(NW * 32) dense_i8_tc_decode_ksplit_kernel(
     const uint8_t* __restrict__ weights, const Q81Block* __restrict__ xq, float* __restrict__ y,
     int n_in, int n_out, int T) {
 #if STRATA_DENSE_I8_SM80
@@ -1015,16 +1017,132 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     __shared__ float s_xs[kNeedXs ? (MAX_T * 8 * kXsMul) : 1];
     __shared__ alignas(16) uint32_t s_w[16][MAX_U32];
     __shared__ alignas(16) uint32_t s_grid[grid_u32_of<GTYPE>()];
-    stage_type_grid<GTYPE>(s_grid, tid, 256);
+    // NW (STRATA_I8TC_W4): 4 warps a block, warp w evaluating sub-blocks w and w + 4 into separate accumulators - each
+    // sub-block's chain and the final sum over b = 0..7 are the 8-warp kernel's, so every output is the same bits
+    static_assert(NW == 8 || NW == 4, "8 or 4 warps");
+    static_assert(MAX_T * 8 <= NW * 32, "the activation staging is one (token, q8_1 block) a thread");
+    constexpr int RPW = 16 / NW;   // weight rows each warp stages
+    stage_type_grid<GTYPE>(s_grid, tid, NW * 32);
 
-    float acc[NTILES][4];
+    float accs[8 / NW][NTILES][4];
 #pragma unroll
-    for (int nt = 0; nt < NTILES; ++nt) {
-        acc[nt][0] = 0.0f; acc[nt][1] = 0.0f; acc[nt][2] = 0.0f; acc[nt][3] = 0.0f;
-    }
+    for (int bb = 0; bb < 8 / NW; ++bb)
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            accs[bb][nt][0] = 0.0f; accs[bb][nt][1] = 0.0f; accs[bb][nt][2] = 0.0f; accs[bb][nt][3] = 0.0f;
+        }
 
     const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(s_w[g]);
     const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(s_w[8 + g]);
+
+    // PF (STRATA_I8TC_PF, i8tc_pf_on): the same staging, split in two - pf_load issues chunk k+1's global loads into registers
+    // before chunk k's tensor-core work, pf_store writes them to shared memory at the top of the next iteration.  The
+    // shared-memory contents of each chunk and every arithmetic operation are unchanged: the result is the same bits.
+    constexpr int kWU = (MAX_U32 + 31) / 32;
+    [[maybe_unused]] uint32_t px[9];
+    [[maybe_unused]] uint32_t pw[RPW][kWU];
+    [[maybe_unused]] uint32_t pt[RPW];
+    auto geom = [&](int kb, int& nbh, int& fu32, bool& tail2, size_t& boff) {
+        nbh = min(8, nb32 - kb);
+        const int nby = (GTYPE == kTypeQ8_0) ? (nbh * 34) : (GTYPE == kTypeIQ4_NL) ? (nbh * 18) : (int) kChunkBytes;
+        fu32 = nby >> 2;
+        tail2 = (nby & 2) != 0;
+        boff = (GTYPE == kTypeQ8_0) ? ((size_t) kb * 34u) : (GTYPE == kTypeIQ4_NL) ? ((size_t) kb * 18u) : ((size_t) (kb >> 3) * kChunkBytes);
+    };
+    [[maybe_unused]] auto pf_load = [&](int kb) {
+        int nbh, fu32; bool tail2; size_t boff;
+        geom(kb, nbh, fu32, tail2, boff);
+        if (tid < MAX_T * 8) {
+            const int t = tid >> 3, b = tid & 7;
+            if (t < T && b < nbh) {
+                const Q81Block& blk = xq[(size_t) t * nb32 + kb + b];
+                const uint32_t* src32 = reinterpret_cast<const uint32_t*>(blk.qs);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) px[i] = src32[i];
+                px[8] = *reinterpret_cast<const uint32_t*>(&blk.ds);
+            }
+        }
+#pragma unroll
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int lr = warp * RPW + rr;
+            if (r_base + lr < n_out) {
+                const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + boff;
+                const bool al4 = (((uintptr_t) p & 3u) == 0u);
+#pragma unroll
+                for (int i = 0; i < kWU; ++i) {
+                    const int u = lane + 32 * i;
+                    if (u < fu32) {
+                        if ((GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) || al4) {
+                            pw[rr][i] = __ldg(reinterpret_cast<const uint32_t*>(p) + u);
+                        } else {
+                            const uint16_t* p16 = reinterpret_cast<const uint16_t*>(p + u * 4);
+                            pw[rr][i] = (uint32_t) __ldg(p16) | ((uint32_t) __ldg(p16 + 1) << 16);
+                        }
+                    }
+                }
+                if (!(GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) && tail2 && lane == 0)
+                    pt[rr] = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(p + fu32 * 4));
+            }
+        }
+    };
+    [[maybe_unused]] auto pf_store = [&](int kb) {
+        int nbh, fu32; bool tail2; size_t boff;
+        geom(kb, nbh, fu32, tail2, boff);
+        if (tid < MAX_T * 8) {
+            const int t = tid >> 3, b = tid & 7;
+            if (t < T && b < nbh) {
+                half2 ds;
+                *reinterpret_cast<uint32_t*>(&ds) = px[8];
+                const float dx = __low2float(ds);
+                s_dx[tid] = dx;
+                const uint32_t x0 = px[0], x1 = px[1], x2 = px[2], x3 = px[3];
+                const uint32_t x4 = px[4], x5 = px[5], x6 = px[6], x7 = px[7];
+                if constexpr (kNeedXs) {
+                    int qsum0 = __dp4a(0x01010101, (int) x0, 0);
+                    qsum0 = __dp4a(0x01010101, (int) x1, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x2, qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) x3, qsum0);
+                    int qsum1 = __dp4a(0x01010101, (int) x4, 0);
+                    qsum1 = __dp4a(0x01010101, (int) x5, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x6, qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) x7, qsum1);
+                    if constexpr (GTYPE == kTypeQ2_K) {
+                        s_xs[tid * 2 + 0] = dx * (float) qsum0;
+                        s_xs[tid * 2 + 1] = dx * (float) qsum1;
+                    } else {
+                        s_xs[tid] = dx * (float) (qsum0 + qsum1);
+                    }
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
+                dst4[0] = make_uint4(x0, x1, x2, x3);
+                dst4[1] = make_uint4(x4, x5, x6, x7);
+            } else {
+                s_dx[tid] = 0.0f;
+                if constexpr (GTYPE == kTypeQ2_K) {
+                    s_xs[tid * 2 + 0] = 0.0f;
+                    s_xs[tid * 2 + 1] = 0.0f;
+                } else if constexpr (kNeedXs) {
+                    s_xs[tid] = 0.0f;
+                }
+                uint4* dst4 = reinterpret_cast<uint4*>(s_xq + tid * 32);
+                dst4[0] = make_uint4(0u, 0u, 0u, 0u);
+                dst4[1] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+#pragma unroll
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int lr = warp * RPW + rr;
+            if (r_base + lr < n_out) {
+#pragma unroll
+                for (int i = 0; i < kWU; ++i) {
+                    const int u = lane + 32 * i;
+                    if (u < fu32) s_w[lr][u] = pw[rr][i];
+                }
+                if (!(GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) && tail2 && lane == 0) s_w[lr][fu32] = pt[rr];
+            }
+        }
+    };
+    if constexpr (PF) pf_load(0);
 
     for (int k_blk0 = 0; k_blk0 < nb32; k_blk0 += 8) {
         const int nb_here = min(8, nb32 - k_blk0);
@@ -1036,6 +1154,10 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                                (GTYPE == kTypeIQ4_NL) ? ((size_t) k_blk0 * 18u) :
                                ((size_t) (k_blk0 >> 3) * kChunkBytes);
 
+        if constexpr (PF) {
+            pf_store(k_blk0);
+            if (k_blk0 + 8 < nb32) pf_load(k_blk0 + 8);   // the next chunk's global loads fly while this one computes
+        } else {
         // 256 threads load <= 128 activation blocks (at most 1 block per 2 threads -> 1 cycle!).
         if (tid < MAX_T * 8) {
             const int t = tid >> 3;
@@ -1082,8 +1204,8 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
 
         // 8 warps cooperatively load 16 weight rows (ONLY 2 rows per warp, 100% coalesced 128B transactions!).
 #pragma unroll
-        for (int rr = 0; rr < 2; ++rr) {
-            const int lr = warp * 2 + rr;
+        for (int rr = 0; rr < RPW; ++rr) {
+            const int lr = warp * RPW + rr;
             if (r_base + lr < n_out) {
                 const uint8_t* p = weights + (size_t) (r_base + lr) * rbytes + blk_off;
                 if constexpr (GTYPE == kTypeQ4_K || GTYPE == kTypeQ5_K || GTYPE == kTypeQ2_K) {
@@ -1105,10 +1227,14 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                 }
             }
         }
+        }
         __syncthreads();
 
         // Each warp w (0..7) evaluates ONLY sub-block b = warp (32 elements)!
-        const int b = warp;
+#pragma unroll
+        for (int bb = 0; bb < 8 / NW; ++bb) {
+        const int b = warp + bb * NW;
+        float (&acc)[NTILES][4] = accs[bb];
         if (b < nb_here) {
             if constexpr (GTYPE == kTypeQ8_0) {
                 const uint8_t* p0 = blk0 + b * 34;
@@ -1414,6 +1540,7 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
                 }
             }
         }
+        }
         __syncthreads();
     }
 
@@ -1424,14 +1551,17 @@ __global__ void __launch_bounds__(256) dense_i8_tc_decode_ksplit_kernel(
     for (int nt = 0; nt < NTILES; ++nt) {
         const int t0 = nt * 8 + 2 * tig;
         const int t1 = t0 + 1;
-        s_red[warp][t0][g] = acc[nt][0];
-        s_red[warp][t1][g] = acc[nt][1];
-        s_red[warp][t0][8 + g] = acc[nt][2];
-        s_red[warp][t1][8 + g] = acc[nt][3];
+#pragma unroll
+        for (int bb = 0; bb < 8 / NW; ++bb) {
+            s_red[warp + bb * NW][t0][g] = accs[bb][nt][0];
+            s_red[warp + bb * NW][t1][g] = accs[bb][nt][1];
+            s_red[warp + bb * NW][t0][8 + g] = accs[bb][nt][2];
+            s_red[warp + bb * NW][t1][8 + g] = accs[bb][nt][3];
+        }
     }
     __syncthreads();
 
-    for (int idx = tid; idx < T * 16; idx += 256) {
+    for (int idx = tid; idx < T * 16; idx += NW * 32) {
         const int tk = idx >> 4;
         const int lr = idx & 15;
         const int row = r_base + lr;
@@ -1729,13 +1859,594 @@ bool dense_i8_tc_prefill_enabled() {
     return dense_i8_tc_supported();
 }
 
+// STRATA_I8TC_PF: the decode kernel's next K chunk loaded into registers while the current one runs on the tensor cores
+// (dense_i8_tc_decode_ksplit_kernel<..., PF = true>): the same shared-memory contents and the same operations in the same
+// order, so every output is the bits of the kernel without it (hash-equal at T 9, 12, 16 on the Qwen4 UD-IQ4_XS shapes).
+// On by default where measured: a q4_lite build (STRATA_Q4_OPT) on sm_86 for that model's dense Q8_0 / Q5_K matrices;
+// RTX 3090, T16: qkv Q5_K 2048->8192 53.2 -> 38.9 us, attn_q Q8_0 62.5 -> 53.2 us.  Not the Q6_K head (2048 -> 248320:
+// 1305 -> 1354 us, slower).  STRATA_I8TC_PF=0 turns it off; it never runs outside that configuration.
+
+// ---- dec2 (STRATA_I8TC_RING, default on sm_86 / q4_lite, =0 off): dense_i8_tc_decode_ksplit_kernel<GTYPE, 2, ...> for Q8_0 / Q5_K at 9..16 columns
+// as a persistent kernel with a cp.async ring.  A block takes 16-row tiles blockIdx.x, + gridDim.x, ...; the raw bytes of
+// each (tile, K chunk) - the 16 rows' chunk and the T tokens' 8 q8_1 blocks - go into a ring of STG stages STG - 1 steps
+// ahead, across tile boundaries, and the tensor-core work reads them in place.  Per tile every operation is the ksplit
+// kernel's: the same mma on the same int8 bytes, the same fmaf chain per (row, token, sub-block) over the chunks in order
+// (dw * dx and Q5_K's xs = dx * (float) (sum of the 32 qs) from the same values), and the same sum over b = 0..7, so every
+// output is its bits (dense_i8_tc_variant_parity).  NW 8: warp w evaluates sub-block w; NW 4: w and w + 4 (W4's split).
+template <int GTYPE, int NW, int STG>
+__global__ void __launch_bounds__(NW * 32) dense_i8_tc_ring_kernel(const uint8_t* __restrict__ weights,
+                                                                   const Q81Block* __restrict__ xq, float* __restrict__ y,
+                                                                   int n_in, int n_out, int T) {
+#if STRATA_DENSE_I8_SM80 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)   // cp.async: sm_80+ (chosen on sm_86 only)
+    static_assert(GTYPE == kTypeQ8_0 || GTYPE == kTypeQ5_K, "Q8_0 / Q5_K");
+    static_assert(NW == 8 || NW == 4, "8 or 4 warps");
+    static_assert(STG >= 2, "two stages at least");
+    constexpr int NTILES = 2, MAX_T = 16;
+    constexpr int kRB = (int) chunk_bytes_of<GTYPE>();   // a row's chunk: 272 / 176 bytes, a multiple of 16
+    constexpr bool kXs = GTYPE == kTypeQ5_K;
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int nb32 = n_in >> 5, nck = n_in >> 8;
+    const size_t rbytes = row_bytes_of(GTYPE, n_in);
+    const int ntile = (n_out + 15) >> 4;
+    const int my_tiles = ntile > (int) blockIdx.x ? (ntile - (int) blockIdx.x + (int) gridDim.x - 1) / (int) gridDim.x : 0;
+    const int steps = my_tiles * nck;
+
+    __shared__ alignas(16) uint32_t r_x[STG][MAX_T * 8 * 9];   // q8_1 block t * 8 + b: word 0 ds, words 1..8 qs
+    __shared__ alignas(16) uint32_t r_w[STG][16 * kRB / 4];   // row lr's chunk at lr * kRB bytes
+    __shared__ float s_xs[kXs ? MAX_T * 8 : 1];
+    __shared__ float s_red[8][MAX_T][16];
+
+    auto issue = [&](int step) {   // step's copies into stage step % STG; one group always (the wait counts groups)
+        if (step < steps) {
+            const int st = step % STG;
+            const int tile = (int) blockIdx.x + (step / nck) * (int) gridDim.x, kc = step % nck, rb = tile * 16;
+            constexpr int XC = 18, WC = kRB / 16;   // 16-byte copies: a token's 8 blocks (288 bytes), a row's chunk
+            const int nx = T * XC;
+            for (int c = tid; c < nx + 16 * WC; c += NW * 32) {
+                if (c < nx) {
+                    const int t = c / XC, i = c - t * XC;
+                    const unsigned sa = (unsigned) __cvta_generic_to_shared(reinterpret_cast<uint8_t*>(r_x[st]) + t * 288 + i * 16);
+                    const uint8_t* src = reinterpret_cast<const uint8_t*>(xq + (size_t) t * nb32 + kc * 8) + i * 16;
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(src));
+                } else {
+                    const int lr = (c - nx) / WC, i = (c - nx) - lr * WC;
+                    if (rb + lr < n_out) {
+                        const unsigned sa = (unsigned) __cvta_generic_to_shared(reinterpret_cast<uint8_t*>(r_w[st]) + lr * kRB + i * 16);
+                        const uint8_t* src = weights + (size_t) (rb + lr) * rbytes + (size_t) kc * kRB + i * 16;
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(src));
+                    }
+                }
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+#pragma unroll
+    for (int s0 = 0; s0 < STG - 1; ++s0) issue(s0);
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(STG - 2));
+    __syncthreads();
+
+    float accs[8 / NW][NTILES][4];
+    int step = 0;
+    for (int ti = 0; ti < my_tiles; ++ti) {
+        const int r_base = ((int) blockIdx.x + ti * (int) gridDim.x) * 16;
+        const bool v0 = r_base + g < n_out, v1 = r_base + 8 + g < n_out;
+#pragma unroll
+        for (int bb = 0; bb < 8 / NW; ++bb)
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) { accs[bb][nt][0] = 0.0f; accs[bb][nt][1] = 0.0f; accs[bb][nt][2] = 0.0f; accs[bb][nt][3] = 0.0f; }
+        for (int kc = 0; kc < nck; ++kc, ++step) {
+            const int st = step % STG;
+            issue(step + STG - 1);   // into the stage step - 1 used: every thread passed the sync after its reads
+            const uint32_t* xs_raw = r_x[st];
+            if constexpr (kXs) {   // the ksplit kernel's s_xs, from the same 32 qs and dx (tokens >= T: never read for an output)
+                if (tid < MAX_T * 8) {
+                    const uint32_t* src = xs_raw + tid * 9;
+                    half2 ds;
+                    *reinterpret_cast<uint32_t*>(&ds) = src[0];
+                    const float dx = __low2float(ds);
+                    int qsum0 = __dp4a(0x01010101, (int) src[1], 0);
+                    qsum0 = __dp4a(0x01010101, (int) src[2], qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) src[3], qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) src[4], qsum0);
+                    int qsum1 = __dp4a(0x01010101, (int) src[5], 0);
+                    qsum1 = __dp4a(0x01010101, (int) src[6], qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) src[7], qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) src[8], qsum1);
+                    s_xs[tid] = dx * (float) (qsum0 + qsum1);
+                }
+                __syncthreads();
+            }
+            const uint8_t* blk0 = reinterpret_cast<const uint8_t*>(r_w[st]) + g * kRB;
+            const uint8_t* blk1 = reinterpret_cast<const uint8_t*>(r_w[st]) + (8 + g) * kRB;
+            auto dx_of = [&](int t, int b) { half2 ds; *reinterpret_cast<uint32_t*>(&ds) = xs_raw[(t * 8 + b) * 9]; return __low2float(ds); };
+#pragma unroll
+            for (int bb = 0; bb < 8 / NW; ++bb) {
+                const int b = warp + bb * NW;
+                float (&acc)[NTILES][4] = accs[bb];
+                uint32_t a0, a1, a2, a3;
+                float ds0, ds1, ms0 = 0.0f, ms1 = 0.0f;
+                if constexpr (GTYPE == kTypeQ8_0) {
+                    const uint8_t* p0 = blk0 + b * 34;
+                    const uint8_t* p1 = blk1 + b * 34;
+                    ds0 = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+                    ds1 = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+                    a0 = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0u;
+                    a2 = v0 ? smem_ld32_b2(p0 + 18 + tig * 4) : 0u;
+                    a1 = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0u;
+                    a3 = v1 ? smem_ld32_b2(p1 + 18 + tig * 4) : 0u;
+                } else {
+                    const half2 dm0 = v0 ? *reinterpret_cast<const half2*>(blk0) : __floats2half2_rn(0.0f, 0.0f);
+                    const half2 dm1 = v1 ? *reinterpret_cast<const half2*>(blk1) : __floats2half2_rn(0.0f, 0.0f);
+                    float s0 = 0.0f, mn0 = 0.0f, s1 = 0.0f, mn1 = 0.0f;
+                    if (v0) decode_k4_scale_min(blk0 + 4, b, s0, mn0);
+                    if (v1) decode_k4_scale_min(blk1 + 4, b, s1, mn1);
+                    ds0 = __low2float(dm0) * s0; ms0 = __high2float(dm0) * mn0;
+                    ds1 = __low2float(dm1) * s1; ms1 = __high2float(dm1) * mn1;
+                    const int j = b >> 1, hi = b & 1;
+                    const uint32_t qh0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + tig * 4) : 0u;
+                    const uint32_t qh0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 32 + tig * 4) : 0u;
+                    const uint32_t qh1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + tig * 4) : 0u;
+                    const uint32_t qh1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 32 + tig * 4) : 0u;
+                    const uint32_t raw0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + tig * 4) : 0u;
+                    const uint32_t raw0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                    const uint32_t raw1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + tig * 4) : 0u;
+                    const uint32_t raw1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                    const uint32_t q4_0l = hi ? ((raw0_lo >> 4) & 0x0F0F0F0Fu) : (raw0_lo & 0x0F0F0F0Fu);
+                    const uint32_t q4_0h = hi ? ((raw0_hi >> 4) & 0x0F0F0F0Fu) : (raw0_hi & 0x0F0F0F0Fu);
+                    const uint32_t q4_1l = hi ? ((raw1_lo >> 4) & 0x0F0F0F0Fu) : (raw1_lo & 0x0F0F0F0Fu);
+                    const uint32_t q4_1h = hi ? ((raw1_hi >> 4) & 0x0F0F0F0Fu) : (raw1_hi & 0x0F0F0F0Fu);
+                    a0 = q4_0l | (((qh0_lo >> b) & 0x01010101u) << 4);
+                    a2 = q4_0h | (((qh0_hi >> b) & 0x01010101u) << 4);
+                    a1 = q4_1l | (((qh1_lo >> b) & 0x01010101u) << 4);
+                    a3 = q4_1h | (((qh1_hi >> b) & 0x01010101u) << 4);
+                }
+#pragma unroll
+                for (int nt = 0; nt < NTILES; ++nt) {
+                    const int tg = nt * 8 + g;
+                    const uint32_t b0 = xs_raw[(tg * 8 + b) * 9 + 1 + tig];
+                    const uint32_t b1 = xs_raw[(tg * 8 + b) * 9 + 5 + tig];
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k32(d, a0, a1, a2, a3, b0, b1);
+                    const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+                    const float dx0 = dx_of(t0, b), dx1 = dx_of(t1, b);
+                    if constexpr (GTYPE == kTypeQ8_0) {
+                        acc[nt][0] = fmaf(ds0 * dx0, (float) d[0], acc[nt][0]);
+                        acc[nt][1] = fmaf(ds0 * dx1, (float) d[1], acc[nt][1]);
+                        acc[nt][2] = fmaf(ds1 * dx0, (float) d[2], acc[nt][2]);
+                        acc[nt][3] = fmaf(ds1 * dx1, (float) d[3], acc[nt][3]);
+                    } else {
+                        acc[nt][0] = fmaf(ds0 * dx0, (float) d[0], fmaf(-ms0, s_xs[t0 * 8 + b], acc[nt][0]));
+                        acc[nt][1] = fmaf(ds0 * dx1, (float) d[1], fmaf(-ms0, s_xs[t1 * 8 + b], acc[nt][1]));
+                        acc[nt][2] = fmaf(ds1 * dx0, (float) d[2], fmaf(-ms1, s_xs[t0 * 8 + b], acc[nt][2]));
+                        acc[nt][3] = fmaf(ds1 * dx1, (float) d[3], fmaf(-ms1, s_xs[t1 * 8 + b], acc[nt][3]));
+                    }
+                }
+            }
+            asm volatile("cp.async.wait_group %0;\n" ::"n"(STG - 2));   // the next step's copies (this thread's) landed
+            __syncthreads();
+        }
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+#pragma unroll
+            for (int bb = 0; bb < 8 / NW; ++bb) {
+                s_red[warp + bb * NW][t0][g] = accs[bb][nt][0];
+                s_red[warp + bb * NW][t1][g] = accs[bb][nt][1];
+                s_red[warp + bb * NW][t0][8 + g] = accs[bb][nt][2];
+                s_red[warp + bb * NW][t1][8 + g] = accs[bb][nt][3];
+            }
+        }
+        __syncthreads();
+        for (int idx = tid; idx < T * 16; idx += NW * 32) {
+            const int tk = idx >> 4, lr = idx & 15, row = r_base + lr;
+            if (row < n_out) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) sum += s_red[w][tk][lr];
+                y[(size_t) tk * n_out + row] = sum;
+            }
+        }
+        __syncthreads();   // s_red is written again by the next tile
+    }
+#else
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+#endif
+}
+
+static int g_force_pf = -1, g_force_w4 = -1;   // dense_i8_tc_set_decode_variant (tests)
+void dense_i8_tc_set_decode_variant(int pf, int w4) { g_force_pf = pf; g_force_w4 = w4; }
+static int g_force_ring = -1;   // dense_i8_tc_set_decode_ring (tests)
+void dense_i8_tc_set_decode_ring(int stages) { g_force_ring = stages; }
+
+// dec2 STRATA_I8TC_RING (default on: unset = 1; =0 rolls back to the ksplit kernel; 2..4 force the stages, Q8_0 at most 3):
+// 9..16 columns of Q8_0 / Q5_K through dense_i8_tc_ring_kernel on sm_86 in a q4_lite build, n_in a multiple of 256 and the
+// weights and activations 16-byte aligned.  Bitwise either way (dense_i8_tc_variant_parity).
+static int i8tc_ring_stages(int ggml_type, const void* w, const void* xq, int n_in, int T) {
+    if (T <= 8 || T > 16 || (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ5_K)) return 0;   // the cheap tests first
+    static const int env = [] { const char* v = std::getenv("STRATA_I8TC_RING"); const int x = v ? std::atoi(v) : 1; return x >= 1 && x <= 4 ? x : 0; }();
+    int st = g_force_ring >= 0 ? g_force_ring : env;
+    if (st == 1) st = ggml_type == kTypeQ8_0 ? 3 : 2;   // 1: each format's faster stage count (RTX 3090, T16)
+    if (st == 0 || T <= 8 || T > 16 || (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ5_K) || (n_in % 256) != 0 ||
+        (((uintptr_t) w | (uintptr_t) xq) & 15u) != 0 || !strata::core::q4_opt_enabled() || current_cc() != 86)
+        return 0;
+    return ggml_type == kTypeQ8_0 && st > 3 ? 3 : st;
+}
+template <int GT, int NW, int S>
+static void i8tc_ring_launch(const uint8_t* w, const Q81Block* xq, float* y, int n_in, int n_out, int T, cudaStream_t s) {
+#if defined(__HIPCC__)
+    (void) w; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) s;   // never chosen (current_cc() is 0)
+#else
+    static int per_sm[64] = {};
+    static int sms[64] = {};
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) dev = 0;
+    if (per_sm[dev] == 0) {
+        int n = 0, m = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, dense_i8_tc_ring_kernel<GT, NW, S>, NW * 32, 0) != cudaSuccess || n < 1) n = 1;
+        if (cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || m < 1) m = 1;
+        (void) cudaGetLastError();
+        sms[dev] = m;
+        per_sm[dev] = n;
+    }
+    const int ntile = (n_out + 15) / 16;
+    const int grid = std::min(ntile, per_sm[dev] * sms[dev]);
+    dense_i8_tc_ring_kernel<GT, NW, S><<<(unsigned) grid, NW * 32, 0, s>>>(w, xq, y, n_in, n_out, T);
+#endif
+}
+
+#if STRATA_VERIFY_MAX_T > 16
+// ---- dec2 (exact wide windows, a 32 / 64-row build; STRATA_I8TC_RINGW, default on sm_86 / q4_lite, =0 off): the ring for
+// 17..64 columns of Q8_0 / Q5_K.  dense_i8_tc_ring_kernel's operations on RT 16-row tiles a block (the tokens' chunk is
+// staged once for the RT tiles - it is TT * 288 bytes, larger than a 16-row tile's weights at 64 tokens) and TT tokens
+// (NTILES = TT / 8 mma columns) in one pass, so the weights are read once.  Per (row, token): the same mma on the same int8
+// bytes, the same fmaf chain per sub-block over the chunks in order (Q5_K's s_xs from the same 32 qs and dx), the same
+// sum over b = 0..7 from 0 - the ring's / the ksplit kernel's bits (dense_i8_tc_wide_parity: vs columns of 16 and of 1).
+// 8 warps, warp w = sub-block w.  Dynamic shared memory: STG stages of [TT tokens' 8 q8_1 blocks | RT * 16 rows' chunk];
+// the reduction runs per 8-token group in the stage the last chunk freed.
+template <int GTYPE, int RT, int TT, int STG>
+__global__ void __launch_bounds__(256) dense_i8_tc_ringw_kernel(const uint8_t* __restrict__ weights,
+                                                                const Q81Block* __restrict__ xq, float* __restrict__ y,
+                                                                int n_in, int n_out, int T) {
+#if STRATA_DENSE_I8_SM80 && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 800)
+    static_assert(GTYPE == kTypeQ8_0 || GTYPE == kTypeQ5_K, "Q8_0 / Q5_K");
+    static_assert(TT % 8 == 0 && TT <= 64 && STG >= 2 && RT >= 1, "shape");
+    constexpr int NTILES = TT / 8, NW = 8, ROWS = RT * 16;
+    constexpr int kRB = (int) chunk_bytes_of<GTYPE>();
+    constexpr int XB = TT * 288, WB = ROWS * kRB, SB = XB + WB;   // a stage's bytes
+    static_assert(SB >= NW * 8 * ROWS * 4, "the reduction of 8 tokens fits a stage");
+    constexpr bool kXs = GTYPE == kTypeQ5_K;
+    extern __shared__ __align__(16) uint8_t dsm[];
+    float* s_xs = reinterpret_cast<float*>(dsm + STG * SB);   // TT * 8 (Q5_K)
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, tig = lane & 3;
+    const int nb32 = n_in >> 5, nck = n_in >> 8;
+    const size_t rbytes = row_bytes_of(GTYPE, n_in);
+    const int nbt = (n_out + ROWS - 1) / ROWS;   // block tiles
+    const int my_tiles = nbt > (int) blockIdx.x ? (nbt - (int) blockIdx.x + (int) gridDim.x - 1) / (int) gridDim.x : 0;
+    const int steps = my_tiles * nck;
+
+    auto issue = [&](int step) {
+        if (step < steps) {
+            uint8_t* stg = dsm + (step % STG) * SB;
+            const int tile = (int) blockIdx.x + (step / nck) * (int) gridDim.x, kc = step % nck, rb = tile * ROWS;
+            constexpr int XC = 18, WC = kRB / 16;
+            const int nx = T * XC;
+            for (int c = tid; c < nx + ROWS * WC; c += NW * 32) {
+                if (c < nx) {
+                    const int t = c / XC, i = c - t * XC;
+                    const unsigned sa = (unsigned) __cvta_generic_to_shared(stg + t * 288 + i * 16);
+                    const uint8_t* src = reinterpret_cast<const uint8_t*>(xq + (size_t) t * nb32 + kc * 8) + i * 16;
+                    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(src));
+                } else {
+                    const int lr = (c - nx) / WC, i = (c - nx) - lr * WC;
+                    if (rb + lr < n_out) {
+                        const unsigned sa = (unsigned) __cvta_generic_to_shared(stg + XB + lr * kRB + i * 16);
+                        const uint8_t* src = weights + (size_t) (rb + lr) * rbytes + (size_t) kc * kRB + i * 16;
+                        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"(sa), "l"(src));
+                    }
+                }
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+#pragma unroll
+    for (int s0 = 0; s0 < STG - 1; ++s0) issue(s0);
+    asm volatile("cp.async.wait_group %0;\n" ::"n"(STG - 2));
+    __syncthreads();
+
+    const int b = warp;   // this warp's sub-block
+    float acc[RT][NTILES][4];
+    int step = 0;
+    for (int ti = 0; ti < my_tiles; ++ti) {
+        const int r_base = ((int) blockIdx.x + ti * (int) gridDim.x) * ROWS;
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt)
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) { acc[rt][nt][0] = 0.0f; acc[rt][nt][1] = 0.0f; acc[rt][nt][2] = 0.0f; acc[rt][nt][3] = 0.0f; }
+        for (int kc = 0; kc < nck; ++kc, ++step) {
+            const uint8_t* stg = dsm + (step % STG) * SB;
+            issue(step + STG - 1);
+            const uint32_t* xs_raw = reinterpret_cast<const uint32_t*>(stg);
+            if constexpr (kXs) {
+                for (int i = tid; i < TT * 8; i += NW * 32) {
+                    const uint32_t* src = xs_raw + i * 9;
+                    half2 ds;
+                    *reinterpret_cast<uint32_t*>(&ds) = src[0];
+                    const float dx = __low2float(ds);
+                    int qsum0 = __dp4a(0x01010101, (int) src[1], 0);
+                    qsum0 = __dp4a(0x01010101, (int) src[2], qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) src[3], qsum0);
+                    qsum0 = __dp4a(0x01010101, (int) src[4], qsum0);
+                    int qsum1 = __dp4a(0x01010101, (int) src[5], 0);
+                    qsum1 = __dp4a(0x01010101, (int) src[6], qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) src[7], qsum1);
+                    qsum1 = __dp4a(0x01010101, (int) src[8], qsum1);
+                    s_xs[i] = dx * (float) (qsum0 + qsum1);
+                }
+                __syncthreads();
+            }
+            uint32_t A[RT][4];
+            float DS0[RT], DS1[RT], MS0[RT], MS1[RT];
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                const bool v0 = r_base + rt * 16 + g < n_out, v1 = r_base + rt * 16 + 8 + g < n_out;
+                const uint8_t* blk0 = stg + XB + (rt * 16 + g) * kRB;
+                const uint8_t* blk1 = stg + XB + (rt * 16 + 8 + g) * kRB;
+                MS0[rt] = 0.0f; MS1[rt] = 0.0f;
+                if constexpr (GTYPE == kTypeQ8_0) {
+                    const uint8_t* p0 = blk0 + b * 34;
+                    const uint8_t* p1 = blk1 + b * 34;
+                    DS0[rt] = v0 ? smem_ld_fp16_b2(p0) : 0.0f;
+                    DS1[rt] = v1 ? smem_ld_fp16_b2(p1) : 0.0f;
+                    A[rt][0] = v0 ? smem_ld32_b2(p0 + 2 + tig * 4) : 0u;
+                    A[rt][2] = v0 ? smem_ld32_b2(p0 + 18 + tig * 4) : 0u;
+                    A[rt][1] = v1 ? smem_ld32_b2(p1 + 2 + tig * 4) : 0u;
+                    A[rt][3] = v1 ? smem_ld32_b2(p1 + 18 + tig * 4) : 0u;
+                } else {
+                    const half2 dm0 = v0 ? *reinterpret_cast<const half2*>(blk0) : __floats2half2_rn(0.0f, 0.0f);
+                    const half2 dm1 = v1 ? *reinterpret_cast<const half2*>(blk1) : __floats2half2_rn(0.0f, 0.0f);
+                    float s0 = 0.0f, mn0 = 0.0f, s1 = 0.0f, mn1 = 0.0f;
+                    if (v0) decode_k4_scale_min(blk0 + 4, b, s0, mn0);
+                    if (v1) decode_k4_scale_min(blk1 + 4, b, s1, mn1);
+                    DS0[rt] = __low2float(dm0) * s0; MS0[rt] = __high2float(dm0) * mn0;
+                    DS1[rt] = __low2float(dm1) * s1; MS1[rt] = __high2float(dm1) * mn1;
+                    const int j = b >> 1, hi = b & 1;
+                    const uint32_t qh0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 16 + tig * 4) : 0u;
+                    const uint32_t qh0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 32 + tig * 4) : 0u;
+                    const uint32_t qh1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 16 + tig * 4) : 0u;
+                    const uint32_t qh1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 32 + tig * 4) : 0u;
+                    const uint32_t raw0_lo = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + tig * 4) : 0u;
+                    const uint32_t raw0_hi = v0 ? *reinterpret_cast<const uint32_t*>(blk0 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                    const uint32_t raw1_lo = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + tig * 4) : 0u;
+                    const uint32_t raw1_hi = v1 ? *reinterpret_cast<const uint32_t*>(blk1 + 48 + 32 * j + 16 + tig * 4) : 0u;
+                    const uint32_t q4_0l = hi ? ((raw0_lo >> 4) & 0x0F0F0F0Fu) : (raw0_lo & 0x0F0F0F0Fu);
+                    const uint32_t q4_0h = hi ? ((raw0_hi >> 4) & 0x0F0F0F0Fu) : (raw0_hi & 0x0F0F0F0Fu);
+                    const uint32_t q4_1l = hi ? ((raw1_lo >> 4) & 0x0F0F0F0Fu) : (raw1_lo & 0x0F0F0F0Fu);
+                    const uint32_t q4_1h = hi ? ((raw1_hi >> 4) & 0x0F0F0F0Fu) : (raw1_hi & 0x0F0F0F0Fu);
+                    A[rt][0] = q4_0l | (((qh0_lo >> b) & 0x01010101u) << 4);
+                    A[rt][2] = q4_0h | (((qh0_hi >> b) & 0x01010101u) << 4);
+                    A[rt][1] = q4_1l | (((qh1_lo >> b) & 0x01010101u) << 4);
+                    A[rt][3] = q4_1h | (((qh1_hi >> b) & 0x01010101u) << 4);
+                }
+            }
+#pragma unroll
+            for (int nt = 0; nt < NTILES; ++nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = xs_raw[(tg * 8 + b) * 9 + 1 + tig];
+                const uint32_t b1 = xs_raw[(tg * 8 + b) * 9 + 5 + tig];
+                const int t0 = nt * 8 + 2 * tig, t1 = t0 + 1;
+                half2 hx0, hx1;
+                *reinterpret_cast<uint32_t*>(&hx0) = xs_raw[(t0 * 8 + b) * 9];
+                *reinterpret_cast<uint32_t*>(&hx1) = xs_raw[(t1 * 8 + b) * 9];
+                const float dx0 = __low2float(hx0), dx1 = __low2float(hx1);
+                float xs0 = 0.0f, xs1 = 0.0f;
+                if constexpr (kXs) { xs0 = s_xs[t0 * 8 + b]; xs1 = s_xs[t1 * 8 + b]; }
+#pragma unroll
+                for (int rt = 0; rt < RT; ++rt) {
+                    int32_t d[4] = {0, 0, 0, 0};
+                    mma_s8_m16n8k32(d, A[rt][0], A[rt][1], A[rt][2], A[rt][3], b0, b1);
+                    float (&a)[4] = acc[rt][nt];
+                    if constexpr (GTYPE == kTypeQ8_0) {
+                        a[0] = fmaf(DS0[rt] * dx0, (float) d[0], a[0]);
+                        a[1] = fmaf(DS0[rt] * dx1, (float) d[1], a[1]);
+                        a[2] = fmaf(DS1[rt] * dx0, (float) d[2], a[2]);
+                        a[3] = fmaf(DS1[rt] * dx1, (float) d[3], a[3]);
+                    } else {
+                        a[0] = fmaf(DS0[rt] * dx0, (float) d[0], fmaf(-MS0[rt], xs0, a[0]));
+                        a[1] = fmaf(DS0[rt] * dx1, (float) d[1], fmaf(-MS0[rt], xs1, a[1]));
+                        a[2] = fmaf(DS1[rt] * dx0, (float) d[2], fmaf(-MS1[rt], xs0, a[2]));
+                        a[3] = fmaf(DS1[rt] * dx1, (float) d[3], fmaf(-MS1[rt], xs1, a[3]));
+                    }
+                }
+            }
+            asm volatile("cp.async.wait_group %0;\n" ::"n"(STG - 2));
+            __syncthreads();
+        }
+        // the reduction, 8 tokens at a time, in the stage the last chunk freed (the next issue into it follows a sync)
+        float* s_red = reinterpret_cast<float*>(dsm + ((step - 1) % STG) * SB);   // [8 sub-blocks][8 tokens][ROWS]
+#pragma unroll
+        for (int nt = 0; nt < NTILES; ++nt) {
+            if (nt * 8 >= T) break;
+            const int u0 = 2 * tig, u1 = u0 + 1;
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                s_red[(b * 8 + u0) * ROWS + rt * 16 + g] = acc[rt][nt][0];
+                s_red[(b * 8 + u1) * ROWS + rt * 16 + g] = acc[rt][nt][1];
+                s_red[(b * 8 + u0) * ROWS + rt * 16 + 8 + g] = acc[rt][nt][2];
+                s_red[(b * 8 + u1) * ROWS + rt * 16 + 8 + g] = acc[rt][nt][3];
+            }
+            __syncthreads();
+            for (int idx = tid; idx < 8 * ROWS; idx += NW * 32) {
+                const int u = idx / ROWS, lr = idx - u * ROWS, tk = nt * 8 + u, row = r_base + lr;
+                if (tk < T && row < n_out) {
+                    float sum = 0.0f;
+#pragma unroll
+                    for (int w = 0; w < 8; ++w) sum += s_red[(w * 8 + u) * ROWS + lr];
+                    y[(size_t) tk * n_out + row] = sum;
+                }
+            }
+            __syncthreads();
+        }
+    }
+#else
+    (void) weights; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T;
+#endif
+}
+
+static int g_force_ringw = -1;   // dense_i8_tc_set_decode_ringw (tests): 0 off, else RT * 10 + STG
+void dense_i8_tc_set_decode_ringw(int v) { g_force_ringw = v; }
+
+// RT * 10 + STG for T 17..64 columns of a Q8_0 / Q5_K matrix (0: not this path).  STRATA_I8TC_RINGW: unset = the default,
+// 0 = off, RS = RT * 10 + STG (RT 1 / 2 / 4, STG 2 / 3).  The default by the rows (dense_i8_tc_wide_parity I8TC_TIME=1,
+// rent3090b, T64 us, ksplit -> ring: Q5_K 2048->8192 153 -> 70 (42), 2048->4096 84 -> 35 (22); Q8_0 2048->8192 148 -> 59
+// (42), 4096->2048 80 -> 31 (22), 2048->512 24 -> 12 (13), 512->2048 13 -> 8 (22), 2048->1048 24 -> 13 (13)): few rows
+// want more blocks (RT 1), many want the activations staged for more rows (RT 4).
+static int i8tc_ringw_pick(int ggml_type, const void* w, const void* xq, int n_in, int n_out, int T) {
+    if (T <= 16 || T > 64 || (ggml_type != kTypeQ8_0 && ggml_type != kTypeQ5_K)) return 0;
+    static const int env = [] { const char* v = std::getenv("STRATA_I8TC_RINGW"); return v ? std::atoi(v) : -1; }();
+    int pick = g_force_ringw >= 0 ? g_force_ringw : env >= 0 ? env : n_out <= 1536 ? 13 : n_out >= 6144 ? 42 : 22;
+    if (pick == 0 || (n_in % 256) != 0 || (((uintptr_t) w | (uintptr_t) xq) & 15u) != 0 || !strata::core::q4_opt_enabled() ||
+        current_cc() != 86)
+        return 0;
+    return pick;
+}
+
+template <int GT, int RT, int TT, int STG>
+static bool i8tc_ringw_launch_t(const uint8_t* w, const Q81Block* xq, float* y, int n_in, int n_out, int T, cudaStream_t s) {
+#if defined(__HIPCC__)
+    (void) w; (void) xq; (void) y; (void) n_in; (void) n_out; (void) T; (void) s;
+    return false;
+#else
+    constexpr int kRB = (int) chunk_bytes_of<GT>();
+    constexpr int smem = STG * (TT * 288 + RT * 16 * kRB) + (GT == kTypeQ5_K ? TT * 8 * 4 : 0);
+    static int per_sm[64] = {};
+    static int sms[64] = {};
+    int dev = 0;
+    (void) cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) dev = 0;
+    if (per_sm[dev] == 0) {
+        int n = 0, m = 0;
+        if (cudaFuncSetAttribute(dense_i8_tc_ringw_kernel<GT, RT, TT, STG>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) != cudaSuccess ||
+            cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, dense_i8_tc_ringw_kernel<GT, RT, TT, STG>, 256, smem) != cudaSuccess || n < 1) {
+            (void) cudaGetLastError();
+            per_sm[dev] = -1;
+        } else {
+            if (cudaDeviceGetAttribute(&m, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || m < 1) m = 1;
+            sms[dev] = m;
+            per_sm[dev] = n;
+        }
+        (void) cudaGetLastError();
+    }
+    if (per_sm[dev] < 0) return false;
+    const int nbt = (n_out + RT * 16 - 1) / (RT * 16);
+    const int grid = std::min(nbt, per_sm[dev] * sms[dev]);
+    dense_i8_tc_ringw_kernel<GT, RT, TT, STG><<<(unsigned) grid, 256, smem, s>>>(w, xq, y, n_in, n_out, T);
+    return true;
+#endif
+}
+
+template <int GT>
+static bool i8tc_ringw_launch(int pick, const uint8_t* w, const Q81Block* xq, float* y, int n_in, int n_out, int T, cudaStream_t s) {
+    const bool t32 = T <= 32;
+    switch (pick) {
+#define RW(RT, STG) case RT * 10 + STG: return t32 ? i8tc_ringw_launch_t<GT, RT, 32, STG>(w, xq, y, n_in, n_out, T, s) \
+                                                  : i8tc_ringw_launch_t<GT, RT, 64, STG>(w, xq, y, n_in, n_out, T, s);
+        RW(1, 2) RW(1, 3) RW(2, 2) RW(2, 3) RW(4, 2)
+#undef RW
+        default: return false;
+    }
+}
+#else
+void dense_i8_tc_set_decode_ringw(int) {}
+#endif
+
+static bool i8tc_pf_on(int ggml_type) {
+    if (g_force_pf >= 0) return g_force_pf == 1;
+    static const bool off = [] { const char* v = std::getenv("STRATA_I8TC_PF"); return v != nullptr && v[0] == '0'; }();
+    return !off && strata::core::q4_opt_enabled() && current_cc() == 86 &&   // per call: a split may mix cards
+           (ggml_type == kTypeQ8_0 || ggml_type == kTypeQ5_K);
+}
+
+// STRATA_I8TC_W4: 9..16 columns in 4-warp blocks (128 threads), warp w evaluating sub-blocks w and w + 4 into separate
+// accumulators: each sub-block's fmaf chain and the final sum over b = 0..7 are the 8-warp kernel's, so every output is
+// the same bits (hash-equal at T 9, 12, 16), and twice the blocks fit on a multiprocessor.  With the prefetch it is the
+// faster form for Q8_0 (RTX 3090, T16: attn_q 2048->8192 53.2 -> 41.0 us, ssm_out 4096->2048 45.1 -> 29.7 us), not for
+// Q5_K (qkv 38.9 -> 45.1 us); without the prefetch it is slower everywhere.  Default: Q8_0 wherever the prefetch is on;
+// STRATA_I8TC_W4=0 turns it off; it never runs outside that configuration.
+static bool i8tc_w4_on(int ggml_type, bool pf) {
+    if (g_force_w4 >= 0) return g_force_w4 == 1;
+    static const bool off = [] { const char* v = std::getenv("STRATA_I8TC_W4"); return v != nullptr && v[0] == '0'; }();
+    return !off && pf && ggml_type == kTypeQ8_0 && strata::core::q4_opt_enabled();
+}
+
+// cuda/wide64-exact: windows of 17..kWindowMaxT columns (STRATA_VERIFY_MAX_T 32 / 64).  Every output (row, token) of
+// dense_i8_tc_decode_ksplit_kernel is its own chain: the same mma on the same int8 bytes, the same fmaf chain per
+// (row, token, sub-block) over the K chunks in order and the same sum over b = 0..7, whatever NTILES (the tokens a block
+// holds) and whichever tile the token sits in - so a block of up to 32 tokens (NTILES 3 / 4) gives every token the bits
+// the 16-column call gives it (the reference: the window cut into columns of 16; dense_i8_tc_wide_parity).  One block
+// stages a (token, q8_1 block) a thread, 256 threads: at most 32 tokens a pass, so 33..64 columns take two passes
+// (two reads of the weights; one pass needs the staging as a loop and s_red aliased into s_xq, 55 KB of static shared
+// memory otherwise).  8 warps (not W4, whose 128 threads stage 16 tokens), PF as the 9..16 path decides; not the ring.
+static bool dense_i8_tc_mmvq_wide(int ggml_type, const void* weights, const void* x_q8_1, float* y, int n_in, int n_out,
+                                  int T, void* stream) {
+    const cudaStream_t s = static_cast<cudaStream_t>(stream);
+    const unsigned grid = (unsigned) ((n_out + 15) / 16);
+    const auto* w = reinterpret_cast<const uint8_t*>(weights);
+    const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    const int nb32 = n_in / 32;
+    auto launch = [&](auto type_tag) {
+        constexpr int GT = decltype(type_tag)::value;
+        const bool pf = i8tc_pf_on(ggml_type);
+        for (int t0 = 0; t0 < T; t0 += 32) {
+            const int tn = std::min(32, T - t0);
+            const Q81Block* xp = xq + (size_t) t0 * nb32;
+            float* yp = y + (size_t) t0 * n_out;
+            auto go = [&](auto nt_tag) {
+                constexpr int NT = decltype(nt_tag)::value;
+                if (pf) dense_i8_tc_decode_ksplit_kernel<GT, NT, true><<<grid, 256, 0, s>>>(w, xp, yp, n_in, n_out, tn);
+                else dense_i8_tc_decode_ksplit_kernel<GT, NT><<<grid, 256, 0, s>>>(w, xp, yp, n_in, n_out, tn);
+            };
+            switch ((tn + 7) / 8) {
+                case 1: go(std::integral_constant<int, 1>{}); break;
+                case 2: go(std::integral_constant<int, 2>{}); break;
+                case 3: go(std::integral_constant<int, 3>{}); break;
+                default: go(std::integral_constant<int, 4>{}); break;
+            }
+        }
+    };
+    switch (ggml_type) {   // the Qwen4 dense types only: Q8_0, Q5_K (and Q6_K for a head that comes here)
+        case kTypeQ8_0: launch(std::integral_constant<int, kTypeQ8_0>{}); break;
+        case kTypeQ5_K: launch(std::integral_constant<int, kTypeQ5_K>{}); break;
+        case kTypeQ6_K: launch(std::integral_constant<int, kTypeQ6_K>{}); break;
+        case kTypeIQ4_XS: launch(std::integral_constant<int, kTypeIQ4_XS>{}); break;
+        default: return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream) {
     if (!dense_i8_tc_supported() || !dense_i8_tc_type_ok(ggml_type)) return false;
-    if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > 16 || n_out <= 0 || n_in <= 0)
+    if (weights == nullptr || x_q8_1 == nullptr || y == nullptr || T < 1 || T > kWindowMaxT || n_out <= 0 || n_in <= 0)
         return false;
     const int align_k = (ggml_type == kTypeQ8_0 || ggml_type == kTypeIQ4_NL) ? 32 : 256;
     if ((n_in % align_k) != 0) return false;
+#if STRATA_VERIFY_MAX_T > 16
+    if (T > 16) {
+        const int pick = i8tc_ringw_pick(ggml_type, weights, x_q8_1, n_in, n_out, T);
+        if (pick != 0) {
+            const auto* w8 = reinterpret_cast<const uint8_t*>(weights);
+            const auto* xq8 = reinterpret_cast<const Q81Block*>(x_q8_1);
+            const cudaStream_t s8 = static_cast<cudaStream_t>(stream);
+            const bool ok = ggml_type == kTypeQ8_0 ? i8tc_ringw_launch<kTypeQ8_0>(pick, w8, xq8, y, n_in, n_out, T, s8)
+                                                   : i8tc_ringw_launch<kTypeQ5_K>(pick, w8, xq8, y, n_in, n_out, T, s8);
+            if (ok) return cudaGetLastError() == cudaSuccess;
+        }
+    }
+#endif
+    if (T > 16) return dense_i8_tc_mmvq_wide(ggml_type, weights, x_q8_1, y, n_in, n_out, T, stream);
 
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const unsigned grid = (unsigned) ((n_out + 15) / 16);
@@ -1744,10 +2455,29 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
 
     auto launch = [&](auto type_tag) {
         constexpr int GT = decltype(type_tag)::value;
+        const bool pf = i8tc_pf_on(ggml_type);
+        if constexpr (GT == kTypeQ8_0 || GT == kTypeQ5_K) {
+            const int rs = i8tc_ring_stages(ggml_type, w, xq, n_in, T);
+            if (rs != 0) {
+                // NW: Q8_0 4 warps (W4's choice), Q5_K 8
+                constexpr int NWR = GT == kTypeQ8_0 ? 4 : 8;
+                if (rs == 2) i8tc_ring_launch<GT, NWR, 2>(w, xq, y, n_in, n_out, T, s);
+                else if (rs == 3) i8tc_ring_launch<GT, NWR, 3>(w, xq, y, n_in, n_out, T, s);
+                else if constexpr (GT == kTypeQ5_K) i8tc_ring_launch<GT, NWR, 4>(w, xq, y, n_in, n_out, T, s);
+                return;
+            }
+        }
+        if (T > 8 && i8tc_w4_on(ggml_type, pf)) {
+            if (pf) dense_i8_tc_decode_ksplit_kernel<GT, 2, true, 4><<<grid, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else dense_i8_tc_decode_ksplit_kernel<GT, 2, false, 4><<<grid, 128, 0, s>>>(w, xq, y, n_in, n_out, T);
+            return;
+        }
         if (T <= 8) {
-            dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            if (pf) dense_i8_tc_decode_ksplit_kernel<GT, 1, true><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else dense_i8_tc_decode_ksplit_kernel<GT, 1><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         } else {
-            dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            if (pf) dense_i8_tc_decode_ksplit_kernel<GT, 2, true><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
+            else dense_i8_tc_decode_ksplit_kernel<GT, 2><<<grid, 256, 0, s>>>(w, xq, y, n_in, n_out, T);
         }
     };
 

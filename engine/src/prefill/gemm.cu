@@ -3,6 +3,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
+#include "strata/core/q4_opt.hpp"   // q4_opt_enabled (PR-5 STRATA_PF_F16ACC gate)
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -122,6 +123,29 @@ __global__ void bf16_to_f16_rows(const uint16_t* __restrict__ s, __half* __restr
         const float f = __uint_as_float((uint32_t) s[i] << 16);
         if (g_f16_range_on_g) f16_range_note_g(0, f);
         d[i] = __float2half(isnan(f) ? f : fminf(fmaxf(f, -65504.0f), 65504.0f));   // as hf_sat: a NaN stays NaN
+    }
+}
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+// PR-5, opt-in fast prompt GEMMs (STRATA_PF_F16ACC=1, not bit-identical to the default): the dense FP16 GEMMs accumulate in FP16
+// (tensor-core HMMA f16.f16, twice the FP32-accumulate rate on Ampere GeForce) and write FP16 at the start of each FP32 row of Y
+// (ldc = 2 ldy halves); f16acc_widen_rows then widens each row in place, walking it from its end in blocks as the HIP widen does.
+// Non-finite outputs (an FP16 sum past 65504) are counted for STRATA_DBG_NAN.
+__device__ unsigned long long g_f16acc_nonfinite = 0;
+__global__ void f16acc_widen_rows(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite, unsigned int* nonfinite_flag) {
+    float* y = Y + (int64_t) blockIdx.x * ldy;
+    const __half* h = reinterpret_cast<const __half*>(y);
+    const int64_t nb = (n + blockDim.x - 1) / blockDim.x;
+    for (int64_t b = nb - 1; b >= 0; --b) {
+        const int64_t c = b * blockDim.x + threadIdx.x;
+        const float v = c < n ? __half2float(h[c]) : 0.0f;
+        if (c < n && !isfinite(v)) {   // FP16 accumulation overflowed (|partial sum| > 65504): never taken in the measured runs
+            *(volatile unsigned int*) nonfinite_flag = 1u;   // host-mapped flag, read lazily by Gemm::f16 (no sync)
+            if (count_nonfinite) atomicAdd(&g_f16acc_nonfinite, 1ull);
+        }
+        __syncthreads();
+        if (c < n) y[c] = v;
+        __syncthreads();
     }
 }
 #endif
@@ -799,6 +823,20 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
     return true;
 }
 
+bool Gemm::set_stream(void* stream) {
+#if defined(__HIPCC__)
+    (void) stream;
+    return false;
+#else
+    if (handle_ == nullptr) return false;
+    if (stream == stream_) return true;
+    stream_ = stream;
+    cublasSetStream((cublasHandle_t) handle_, (cudaStream_t) stream);
+    cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes_);
+    return true;
+#endif
+}
+
 void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes) {
     scratch_ = scratch;
     scratch_elems_ = scratch_elems;
@@ -1300,6 +1338,32 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+// STRATA_PF_F16ACC=1 on the measured configuration only (sm_86 card, q4_lite build, q4_opt_enabled); per device, said once per process.
+// Unset or 0: false, and the default path runs as before.  Set elsewhere: false, with one line saying why.
+static bool f16acc_on() {
+    static const bool asked = [] { const char* v = std::getenv("STRATA_PF_F16ACC"); return v != nullptr && v[0] == '1'; }();
+    if (!asked) return false;
+    static int per[64];   // 0 unknown, 1 on, 2 off
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (per[dev] == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();   // only this call's error
+            major = minor = 0;
+        }
+        const bool ok = major == 8 && minor == 6 && strata::core::q4_opt_enabled();
+        per[dev] = ok ? 1 : 2;
+        std::fprintf(stderr, ok ? "strata prefill: device %d: STRATA_PF_F16ACC=1 - the dense prompt GEMMs accumulate in FP16 (faster, NOT bit-identical "
+                                  "to the default; quality numbers in the PR)\n"
+                                : "strata prefill: device %d: STRATA_PF_F16ACC=1 ignored - it is measured only on sm_86 with the Qwen4 path on\n",
+                     dev);
+    }
+    return per[dev] == 1;
+}
+#endif
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;
@@ -1357,6 +1421,66 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
 #if defined(__HIPCC__)
     if (rdna2_sgemm(X, W, Y, T, N, K, ldy, beta, false)) return;
+#endif
+#if !defined(__HIPCC__) && defined(STRATA_Q4_OPT)
+    // PR-5 (opt-in, STRATA_PF_F16ACC=1): FP16 accumulation for the dense prompt GEMMs, only where it was measured - an sm_86 card in the
+    // q4_lite build with the Qwen4 path on (q4_opt_enabled) - and only for a plain product (beta 0, Y not accumulated into).  Everything
+    // else, and every call with the switch unset, takes the default FP32-accumulate call below unchanged.  Not bit-identical: its quality
+    // numbers (KL / top-1 / PPL against the default and Q8_0, tools/quant_quality.py) are in the PR.
+    if (beta == 0.0f && f16acc_on()) {
+        // the overflow flag: host-mapped, written by f16acc_widen_rows when an output is not finite, read here without a sync (a later
+        // call, or the process end, reports what earlier GEMMs wrote); one line per process
+        static unsigned int* flag_h = nullptr;
+        static unsigned int* flag_d = nullptr;
+        static bool told = false;
+        if (flag_h == nullptr) {
+            if (cudaHostAlloc((void**) &flag_h, sizeof *flag_h, cudaHostAllocMapped) != cudaSuccess ||
+                cudaHostGetDevicePointer((void**) &flag_d, flag_h, 0) != cudaSuccess) {
+                cudaGetLastError();
+                flag_h = flag_d = nullptr;
+            } else {
+                *flag_h = 0;
+                std::atexit([] {
+                    if (!told && flag_h && *(volatile unsigned int*) flag_h)
+                        std::fprintf(stderr, "strata prefill: STRATA_PF_F16ACC: an FP16-accumulated prompt GEMM overflowed (non-finite outputs); "
+                                             "run without STRATA_PF_F16ACC\n");
+                });
+            }
+        }
+        if (flag_d == nullptr) goto f16acc_exact;   // no flag memory: the exact call
+        if (!told && *(volatile unsigned int*) flag_h) {
+            told = true;
+            std::fprintf(stderr, "strata prefill: STRATA_PF_F16ACC: an FP16-accumulated prompt GEMM overflowed (non-finite outputs); "
+                                 "run without STRATA_PF_F16ACC\n");
+        }
+        const __half one_h = __float2half(1.0f), zero_h = __float2half(0.0f);
+        const cublasStatus_t st = cublasGemmEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K, &one_h, W,
+                                               CUDA_R_16F, (int) K, X, CUDA_R_16F, (int) K, &zero_h, Y, CUDA_R_16F, (int) (2 * ldy),
+                                               CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+        if (st != CUBLAS_STATUS_SUCCESS) {   // e.g. #1650's INTERNAL_ERROR: this product takes the default FP32 call below (beta 0: a full write)
+            cudaGetLastError();
+            static bool said = false;
+            if (!said) {
+                said = true;
+                std::fprintf(stderr, "strata prefill: STRATA_PF_F16ACC: cuBLAS status %d on an FP16-accumulate GEMM; that product runs the default way\n",
+                             (int) st);
+            }
+            goto f16acc_exact;
+        }
+        static const bool dbg_nan = std::getenv("STRATA_DBG_NAN") != nullptr;
+        f16acc_widen_rows<<<(unsigned) T, 256, 0, (cudaStream_t) stream_>>>(Y, N, ldy, dbg_nan ? 1 : 0, flag_d);
+        if (dbg_nan) {   // debug only: a sync per GEMM
+            unsigned long long bad = 0, zero_count = 0;
+            cudaStreamSynchronize((cudaStream_t) stream_);
+            if (cudaMemcpyFromSymbol(&bad, g_f16acc_nonfinite, sizeof bad) == cudaSuccess && bad != 0) {
+                std::fprintf(stderr, "strata prefill: STRATA_DBG_NAN: %llu non-finite FP16-accumulated outputs (T=%lld N=%lld K=%lld)\n", bad,
+                             (long long) T, (long long) N, (long long) K);
+                cudaMemcpyToSymbol(g_f16acc_nonfinite, &zero_count, sizeof zero_count);
+            }
+        }
+        return;
+    }
+f16acc_exact:
 #endif
 #if !defined(__HIPCC__)
     const auto f16_gemm = [&](cublasGemmAlgo_t algo) {

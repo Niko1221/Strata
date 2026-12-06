@@ -50,13 +50,27 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
 /// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
+constexpr int kGdnGroupsMax = 16;   ///< slot groups one gdn_step_norm_groups launch takes (the CUDA batch path uses 9..16 on the q4_lite build only)
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kGdnGroupsMax] = {};
+    const int32_t* keep[kGdnGroupsMax] = {};
+    int first[kGdnGroupsMax] = {};
+    int ntok[kGdnGroupsMax] = {};
     int n = 0;
 };
+/// cuda (batch c4/c8): several slots' GDN conv calls (gdn_conv_l2_multi, t_begin 0) in one launch - group i: history
+/// hist[i], rows [first[i], first[i] + ntok[i]) of qkv / h.  Every (channel block, row) runs gdn_conv_l2_body on the same
+/// inputs as its own call: bit-identical.  `commit`: one row a group, each history keeping it (distinct histories).
+struct GdnConvGroups {
+    float* hist[kGdnGroupsMax] = {};
+    int first[kGdnGroupsMax] = {};
+    int ntok[kGdnGroupsMax] = {};
+    int n = 0;
+};
+/// false: not taken (no groups, more than kGdnGroupsMax, a row count out of range, or a commit with a shared history):
+/// the caller keeps its per-slot calls.
+bool gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const float* conv_w, float* h, int channels,
+                        int qk_heads, float eps, bool commit, void* stream);
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
@@ -144,10 +158,26 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
 /// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
 /// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal, the two-launch path runs there).
 bool route_and_plan_256x8_supported();
+/// dec2: whether 9..16 rows take the fused launch too (CUDA sm_86, a wide build; STRATA_ROUTE_PLAN16=0: the two launches).
+bool route_and_plan_256x8_wide_on();
+/// route_and_plan_256x8's 9..16-row launch (route_plan16.cu, built with native_router.cu's --use_fast_math so its top-8
+/// weights are native_router_topk_logits' bits).
+void route_plan16_launch(const float* logits, int32_t* ids, float* weights, int n_tok, const int32_t* res_layer,
+                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                         long long capx, void* stream, uint32_t* plan_err);
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// dec2: a one-row window's router GEMV (bf16_gemv_fp32_mmvf_multi_aux: the n_out router rows into `logits` and the
+/// w_aux row into y_aux[0]) and route_and_plan_256x8(n_tok = 1) in one launch, bitwise the two (router_fuse_parity).
+/// `counter`: one zeroed unsigned the launch leaves zero.  False (nothing launched) where it does not apply (n_in 2048,
+/// n_out 256, the non-BW-DENSE GEMV).  router_aux_plan_t1_on(): opt-in STRATA_ROUTER_FUSE=1, CUDA sm_86, q4_lite.
+bool router_aux_plan_t1_on();
+bool router_aux_plan_t1(const float* x, const uint16_t* w, float* logits, const uint16_t* w_aux, float* y_aux, int n_in,
+                        int n_out, unsigned* counter, int32_t* ids, float* weights, const int32_t* res_layer,
+                        const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
+                        long long capx, void* stream, uint32_t* plan_err = nullptr);
 #endif
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,
