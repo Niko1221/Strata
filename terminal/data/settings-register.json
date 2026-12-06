@@ -48858,13 +48858,13 @@
    "reads": [
     {
      "file": "engine/src/prefill/prefill.cpp",
-     "line": 2282,
+     "line": 2295,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "int",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -48879,9 +48879,9 @@
    "since": "v0.2.16",
    "last_commit": "4058aa782b",
    "last_date": "2026-11-17",
-   "status": "opt-in",
+   "status": "default",
    "owner": "prefill",
-   "note": "[reviewed] Listed as opt-in, checked as off unless set. [gh-sweep-1031/INT-TRIAL2.md:95]",
+   "note": "[reviewed] Places HC read scratch (xn16/lo/lo16/gated) in the shared attention/MoE region (~63 KiB/tok less, bit-exact); default ON on CUDA sm_80+, =0 disables.",
    "retire_after": "",
    "retired_in": ""
   },

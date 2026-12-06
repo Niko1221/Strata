@@ -24809,14 +24809,60 @@ int main(int argc, char** argv) {
                     return e != nullptr && e[0] == '1';
                 }();
                 if (!no_free_skip && !o.kv_grow) {
+                    size_t fb = 0, tb = 0;
+                    const bool have_mem = (cudaMemGetInfo(&fb, &tb) == cudaSuccess);
+                    if (!have_mem) (void) cudaGetLastError();
                     const uint64_t own_need =
                         strata::prefill::Prefill::bytes_needed_owned(g, ss, chunk, srcp != nullptr);
-                    size_t fb = 0, tb = 0;
-                    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess &&
-                        fb > own_need + (4ull << 30)) {
+                    if (have_mem && fb > own_need + (4ull << 30)) {
                         k = 0;
-                    } else {
-                        (void) cudaGetLastError();
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    } else if (have_mem && !multi_gpu && !peer.valid() && !host_res.empty()) {
+                        // When 100% of the model's experts are already resident in VRAM, an owned prompt pass streams
+                        // ZERO experts over PCIe: a 16-slot ring (STAGE_GRP, keeping fused_layout active) saves ~1 GiB
+                        // vs the 512-slot DMA ring, and prefill.reset() frees all owned buffers right after the prompt
+                        // before verify capture. Fit the largest clean owned chunk under 768 MiB headroom to avoid
+                        // borrowing cache slots and paying ~315 ms of PCIe refill + host DMA staging.
+                        bool all_res = true;
+                        for (int32_t sl : host_res) {
+                            if (sl < 0) { all_res = false; break; }
+                        }
+                        if (all_res) {
+                            constexpr uint64_t kOwnedHeadroom = 768ull << 20;
+                            strata::prefill::Prefill::set_ring_override(16);
+                            int64_t picked = 0;
+                            auto try_chunk = [&](int64_t cand) -> bool {
+                                if (cand <= 0) return false;
+                                const uint64_t need =
+                                    strata::prefill::Prefill::bytes_needed_owned(g, ss, cand, srcp != nullptr);
+                                if (fb > need + kOwnedHeadroom) {
+                                    picked = cand;
+                                    return true;
+                                }
+                                return false;
+                            };
+                            if (!try_chunk(o.prefill_chunk) && o.prefill_auto) {
+                                const int64_t min_c = std::min<int64_t>(n_batched, 4096);
+                                for (int64_t nchunks = 2; nchunks <= 16; ++nchunks) {
+                                    int64_t cand = (n_batched + nchunks - 1) / nchunks;
+                                    cand = ((cand + 127) / 128) * 128;
+                                    if (cand > n_batched) cand = n_batched;
+                                    if (cand < min_c) break;
+                                    if (try_chunk(cand)) break;
+                                }
+                            }
+                            if (picked > 0) {
+                                if (picked != o.prefill_chunk) {
+                                    std::fprintf(stderr, "strata generate: all experts resident (%.2f GiB free): owned chunk %lld -> %lld tokens (0 borrowed slots, 0 refill)\n",
+                                                 (double) fb / 1073741824.0, (long long) o.prefill_chunk, (long long) picked);
+                                    o.prefill_chunk = picked;
+                                }
+                                k = 0;
+                            } else {
+                                strata::prefill::Prefill::set_ring_override(0);
+                            }
+                        }
+#endif
                     }
                 }
             }
@@ -24954,6 +25000,8 @@ int main(int argc, char** argv) {
         if (ps.experts_direct > 0)
             std::fprintf(stderr, "strata generate: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(STRATA_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
+        // CLI mode never runs prefill again after the prompt: release owned prompt buffers before verify capture & decode.
+        if (borrow == nullptr) prefill.reset();
     }
 
     if (!kvg_started) {   // the elastic K/V of a prompt that was not read in batches
