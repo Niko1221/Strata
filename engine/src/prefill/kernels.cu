@@ -1423,7 +1423,11 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
     // super-block k's scan runs on a high-priority side stream: the scan's HV blocks take their SMs first and the prep fills the
     // idle ones.  Same kernels, same inputs, same scratch contents: the same bits.  Events order the sets (a prep waits for the
     // scan two back, which read its set) and `s` waits for the last scan; any setup failure runs the one-stream loop.
-    static const bool ov_off = [] { const char* v = std::getenv("STRATA_GDN_TC_OVERLAP"); return v && v[0] == '0'; }();
+    static const bool ov_off = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_OVERLAP");
+        const char* p = std::getenv("STRATA_SM86_PERF");   // the sm_86 defaults off: the overlap too
+        return (v && v[0] == '0') || (p && p[0] == '0');
+    }();
     struct Ov {
         bool ok = false, tried = false;
         cudaStream_t hs = nullptr;
@@ -1450,7 +1454,18 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
                 o.ok = ok;
                 if (!ok) cudaGetLastError();   // (review G8: clears only what this setup raised, never an earlier error)
             }
-            if (o.ok) {
+            // The second set (60.3 MB) is kept for the process, so it is made only while the card keeps 256 MiB free past it:
+            // the stages after the prompt read (the verifier's arena, graph captures) size themselves from what is left, and
+            // upstream does not hold this set.  A card without that room runs the one-stream loop (the same bits).
+            static bool room[64] = {}, room_checked[64] = {};
+            if (o.ok && !room_checked[dev]) {
+                room_checked[dev] = true;
+                size_t fr = 0, tot = 0;
+                constexpr size_t kSet = kTcTiBytes + kTcTeBytes + kTcScBytes + kTcKqBytes + kTcPiBytes;
+                if (cudaMemGetInfo(&fr, &tot) == cudaSuccess) room[dev] = fr >= kSet + ((size_t) 256 << 20);
+                else cudaGetLastError();
+            }
+            if (o.ok && room[dev]) {
                 sc2 = gdn_tc_scratch(1);
                 if (sc2.ti != nullptr) ov = &o;
                 else cudaGetLastError();   // (the second scratch set could not be made: the one-stream loop)
