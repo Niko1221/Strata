@@ -445,7 +445,9 @@ def refuse(engine, req: dict) -> None:
     if top_logprobs(req) is not None:
         raise ValueError(REFUSED["logprobs"])
     if isinstance(req, dict) and req.get("logit_bias"):
-        raise ValueError(REFUSED["logit_bias"])
+        # the q4lite logit_bias port advertises it as `logit_bias=1` in its INFO line; refuse only when the running engine does not support it (released builds stay fail-closed; a supporting build then goes through bias_api.validate_request)
+        if (getattr(engine, "info", None) or {}).get("logit_bias") != 1:
+            raise ValueError(REFUSED["logit_bias"])
 
 
 def engine_serves(cfg: dict, exe: str | None = None) -> bool:

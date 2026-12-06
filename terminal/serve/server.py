@@ -1548,6 +1548,7 @@ class StrataEngine:
                 keys += f" loop_cd_thinking={1 if lct else 0}"
             for p in sampling.get("strata_hy4_images") or []:                  # the pictures of the request: files the engine reads (strata-q4-lite --vision), one key each, in prompt order, ONE <|image_pad|> per picture in the ids
                 keys += " image=" + ling32_kind.encode_path(p)
+            keys += bias_api.engine_key(sampling.get("logit_bias"))   # the engine answers ERR logit_bias: ... if it does not support it (older builds); fail closed until it says logit_bias=1 in INFO
             return keys
         if ling32:
             # Ling-3.2-Air (serve/ling32_kind.py): the GEN keys it takes are temperature, top_p, top_k and seed; anything else is `ERR unsupported key` (a request that asks for min_p
