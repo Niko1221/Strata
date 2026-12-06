@@ -19006,6 +19006,12 @@ int main(int argc, char** argv) {
         };
         // STRATA_P4_TIMING=1 / STRATA_P4_TRACE=PATH: where a pipelined window's time goes (pipe_probe.hpp; off: a branch)
         strata::program::PipeProbe p4(n_pipe, pg.size());
+        // Deferred MTP verdicts use verifier-owned logits and queue commits, so only reorder
+        // the one-row-per-slot, immediately committed path. Keep default scheduling unchanged.
+        const char* launch_first_env = std::getenv("STRATA_PIPED_LAUNCH_FIRST");
+        const bool launch_first = launch_first_env && std::strcmp(launch_first_env, "1") == 0 && !pmtp;
+        if (launch_first_env && std::strcmp(launch_first_env, "1") == 0 && pmtp)
+            std::fprintf(stderr, "strata generate: STRATA_PIPED_LAUNCH_FIRST is unavailable with piped MTP\n");
         // one turn: serve every running stage, hand finished groups on, start what can start
         auto pump = [&](bool may_start) -> bool {
             ++pipe_tick;
@@ -19038,28 +19044,20 @@ int main(int argc, char** argv) {
                 bt_miss0 = drive.d.multi_misses; bt_hits0 = drive.d.cache_hits; bt_pcie0 = drive.d.pcie_experts;
                 if (pc.on()) pc.begin(pc_ex(), (int) g.n_layers);
             }
-            for (int k = 0; k < n_pipe; ++k) {
-                const int gi = stage_group[(size_t) k];
-                if (gi < 0) continue;
-                strata::core::Verifier& vk = stage_verifier(k);
-                const auto p4_p0 = p4.now();
-                const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
-                p4.polled(p4_p0);
-                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
-                if (r == 0) continue;
-                p4.done(k, gi);
-                if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
-                stage_group[(size_t) k] = -1;
+            int done_g = -1;
+            std::array<int32_t, strata::kernels::kVerifyMaxT> done_out{};
+            std::array<bool, strata::kernels::kVerifyMaxT> done_nonfinite{};
+            auto finish_group = [&](int gi, bool deferred) -> bool {
                 PGroup& G = pg[(size_t) gi];
-                if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
+                strata::core::Verifier& vk = stage_verifier(n_pipe - 1);
                 // the last stage: the group's picks
-                const int32_t* outb = vk.batch_out();
+                const int32_t* outb = deferred ? done_out.data() : vk.batch_out();
                 if (pmtp && !pmtp_verdict(G, vk, outb)) return false;
                 const strata::program::PipeProbe::VerdictScope p4_verdict(p4);
                 for (int t = 0; t < G.S && !pmtp; ++t) {
                     BSlot& sl = bs[(size_t) (gi * GS + t)];
                     if (!sl.active) continue;
-                    if (vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
+                    if (deferred ? done_nonfinite[(size_t) t] : vk.nonfinite_in(t)) {   // #879: the slot ends, nothing emitted
                         std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it "
                                              "ends (BDONE nonfinite) and the next request reads its prompt from token 0\n",
                                      gi * GS + t, (long long) sl.p);
@@ -19108,9 +19106,38 @@ int main(int argc, char** argv) {
                 G.inflight = false;
                 report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
                 pc.window(G.S, G.active);
+                return true;
+            };
+            for (int k = 0; k < n_pipe; ++k) {
+                const int gi = stage_group[(size_t) k];
+                if (gi < 0) continue;
+                strata::core::Verifier& vk = stage_verifier(k);
+                const auto p4_p0 = p4.now();
+                const int r = vk.batch_poll(win_pool_fn, win_pool_user, err);
+                p4.polled(p4_p0);
+                if (r < 0) { std::printf("ERR %s\n", err.c_str()); return false; }
+                if (r == 0) continue;
+                p4.done(k, gi);
+                if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
+                stage_group[(size_t) k] = -1;
+                PGroup& G = pg[(size_t) gi];
+                if (k + 1 < n_pipe) { G.stage = k + 1; G.since = pipe_tick; continue; }
+                if (launch_first && G.S <= strata::kernels::kVerifyMaxT) {
+                    // batch_launch reuses the last verifier's result buffers and row metadata.
+                    // Snapshot its completed verdict before launching a different group.
+                    done_g = gi;
+                    for (int t = 0; t < G.S; ++t) {
+                        done_out[(size_t) t] = vk.batch_out()[t];
+                        done_nonfinite[(size_t) t] = vk.nonfinite_in(t);
+                    }
+                    G.stage = -1;  // still inflight, but not waiting to relaunch
+                } else if (!finish_group(gi, false)) return false;
             }
             // start waiting groups on free stages, the longest waiting first; a new step on stage 0 round-robin
             for (int k = n_pipe - 1; k >= 0; --k) {
+                // All later stages have had a chance to launch; finish before stage 0
+                // tests adaptive rounds, checkpoints, or starts the completed group.
+                if (k == 0 && done_g >= 0 && !finish_group(done_g, true)) return false;
                 if (stage_group[(size_t) k] >= 0) continue;
                 int pick = -1;
                 if (k > 0) {
