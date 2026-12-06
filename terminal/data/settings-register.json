@@ -63185,6 +63185,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SELECT_F16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 3312,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/SETTINGS.md"
+   ],
+   "first_commit": "49bb9b99b",
+   "first_date": "2026-12-06",
+   "since": "v0.2.17",
+   "last_commit": "49bb9b99b",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "qsa",
+   "note": "Opt-in FP16 (=1) or BF16 (=2) m16n8k16 32x32 tensor-core QSA block scorer (sm_80+); 2x TC throughput and 2x fewer pooled key loads vs 3xTF32.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SELECT_GEMM",
    "backends": [
     "sycl"
@@ -63421,6 +63456,39 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "[auto] documented for users (docs/AMD_HIP.md:518), 5 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SELECT_TC_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 3308,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool-int",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "49bb9b99b",
+   "first_date": "2026-12-06",
+   "since": "v0.2.17",
+   "last_commit": "49bb9b99b",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "qsa",
+   "note": "Bit-exact V2 3xTF32 tensor-core QSA block scorer (sm_80+, =0 falls back to block_scores_tc_kernel): early upper-triangle exit, XOR-swizzled sK, 32 KB SMEM (3 CTAs/SM), coalesced stores.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70122,6 +70190,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_TOPK_512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4042,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "bool-int",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "49bb9b99b",
+   "first_date": "2026-12-06",
+   "since": "v0.2.17",
+   "last_commit": "49bb9b99b",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "qsa",
+   "note": "Bit-exact 512-thread warp-striped __match_any_sync register top-k for prefill active_blocks <= 4096 (=0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_TOPK_ACTIVE_ANY",
    "backends": [
     "cuda-hip",
@@ -70517,6 +70618,39 @@
    "status": "rollback",
    "owner": "kernels/cuda",
    "note": "[auto] on unless set to 0 (src/kernels/cuda/qsa_select.cu:2979); rollback wording at docs/TROUBLESHOOTING.md:253; name first appears in v0.1.40.1",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_TOPK_WIDE_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_select.cu",
+     "line": 4033,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "4096",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "49bb9b99b",
+   "first_date": "2026-12-06",
+   "since": "v0.2.17",
+   "last_commit": "49bb9b99b",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "qsa",
+   "note": "Minimum active_blocks threshold (default 4096 = 16K cells, =0 disables) for the bit-exact 2-pass coalesced float4 12-bit radix + SMEM candidate-resolve QSA top-k kernel.",
    "retire_after": "",
    "retired_in": ""
   },
