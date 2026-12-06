@@ -1730,7 +1730,7 @@ bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, c
     if (!W || (K & 255) || N < 1 || rows < 1) return false;
     int dev = 0;
     cudaGetDevice(&dev);
-    if (N >= 16 && rows >= 9 && (code == 4 || code == 5 || code == 6 || code == 8) && rdna23_rdna2_pf_on(dev)) {
+    if (N >= 16 && rows >= 9 && (code == 4 || code == 5 || code == 6 || code == 8) && !rdna23_exact_enabled() && rdna23_rdna2_pf_on(dev)) {
         const dim3 grid(static_cast<unsigned>((rows + 15) / 16), static_cast<unsigned>((N + 31) / 32));
         switch (code) {
         case 4: k_rdna2_dense_f32<4><<<grid, 256, 0, s>>>(W, rows, K, N, x, out, out_stride); break;
