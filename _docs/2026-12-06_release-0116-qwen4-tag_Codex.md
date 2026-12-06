@@ -46,10 +46,12 @@ Qwen4 の**コード**はリポジトリにあった（配布物が古かった�
 ```powershell
 py -3 tools/bump_hakua_product_version.py --set 0.11.6     # VERSION + 全 product sources を同期
 py -3 tools/bump_hakua_product_version.py --check           # OK product sources match 0.11.6
-py -3 tools/release_manifest.py --check                     # 8 problem -> 3 problem（残りは既存）
-git push origin v0.11.5 --force                             # -> remote rejected（ルール）
-git tag -a v0.11.6 -m "..." && git push origin v0.11.6     # 新しい版で公開
-gh release create / edit                                      # 0.11.6 を公開
+py -3 tools/release_manifest.py --check                     # ok (0.11.6) - 0 problem
+py -3 tools/check --only docs                               # docs 7 passed / 0 failed, exit 0
+git push origin v0.11.5 --force                             # -> remote rejected（リポジトリルール）
+git tag -a v0.11.6 4c66df3f8 -m "..."                       # 新しい版のタグ
+git push origin v0.11.6                                     # * [new tag] v0.11.6
+gh release create v0.11.6 --title ... --notes-file ...      # GitHub Release を公開
 ```
 
 ## テスト・検証結果
@@ -57,7 +59,10 @@ gh release create / edit                                      # 0.11.6 を公開
 | 検証 | 結果 |
 |---|---|
 | `bump_hakua_product_version.py --check` | **OK product sources match 0.11.6** |
-| `release_manifest.py --check` | **3 problem → 0 problem**（残り 3 件は未追跡 `_docs/2026-11-27_v085-genn-release_Antigravity.md` の既存失敗で、本変更とは無関係） |
+| `release_manifest.py --check` | **ok (0.11.6, engine 0.11.6) / 0 problem**（`v0.8.5` を実在成果物つき historical として宣言し、未追跡ドキュメントにあった既存失敗 3 件も解消） |
+| `tools/check --only docs` | **7 passed / 0 failed、exit 0** |
+| タグ `v0.11.6` | `git ls-remote` で `dc53183da53a0ef4c1bccdf80468b4223b96746e` を確認。指す commit は `4c66df3f8`（= HEAD = origin/main tip） |
+| GitHub Release | **https://github.com/zapabob/Strata/releases/tag/v0.11.6**（title のとおり、draft=false / prerelease=false / assets=0） |
 | `release.json` JSON 妥当性 | tag=v0.11.6 / product=0.11.6 / terminal=0.11.6 / engine=0.11.6 |
 | `npm run build` | exit 0、796 sources / 95 assets / node 26.12.1 |
 | `host/dist/` 上書きインストール | 96/96 一致、stale 0、`release-build.json` バイト一致 |
@@ -74,7 +79,8 @@ gh release create / edit                                      # 0.11.6 を公開
 - **Control バンドルの再配布が未実施。** 今回は差分適用での修正。
 - **Qwen4 の重みがこの PC に無い** ため推論は未実施（カタログ表示と選択可能性のみ確認）。
 - 一般モデル品質・長文生成・GPU 並列は非保持（`releaseQualified=false`）。Windows Authenticode 署名なし。
-- `release_manifest --check` の残る既存失敗: `_docs/2026-11-27_v085-genn-release_Antigravity.md` が `Strata-0.8.5-windows-x64-setup.exe` を名乗るが、宣言されたどのリリースのアセット一覧にも無い。
+- `release_manifest --check` は緑になった（0.8.5 の宣言後）。ただし **0.8.5 の historical 宣言は `docs/data/release.json` での宣言**であり、タグそのものは GitHub 側に存在する（`gh release view v0.8.5` で `Strata-0.8.5-windows-x64-setup.exe` の実在を確認済み）。
+- `_docs/2026-11-27_v085-genn-release_Antigravity.md` は未追跡ファイル。この修正で checker は通るが、git には入っていないため、別途コミットするか履歴として扱うかは利用者判断。
 
 ## 次の推奨アクション
 
