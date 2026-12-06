@@ -36,6 +36,12 @@ inline MslLib lib_loop(const std::string& engine_dir) { return {{engine_dir + "/
 // the MTP draft layer
 inline MslLib lib_mtp(const std::string& engine_dir) { return {{engine_dir + "/mtp.metal"}, kNoQuantHeader}; }
 inline MslLib lib_mtp_chain(const std::string& engine_dir) { return {{"quant.metal", "units.metal", engine_dir + "/mtp_chain.metal"}, ""}; }
+// the MTP draft layer's routed experts in the formats the decode window's library has no kernels for (moe_mtp.metal); compiled by
+// Window::mtp_load only for such a head, so the window's own libraries keep their text
+// `heads`: the head's kernels (MTP_GU_TYPE / MTP_DN_TYPE / MTP_DN_L / MTP_DN_R / MTP_DN_K defines, see moe_mtp.metal)
+inline MslLib lib_mtp_moe(const std::string& heads) {
+    return {{"quant.metal", "units.metal", "moe.metal", "moe_mtp.metal"}, geo::prelude() + "#define STRATA_MOE_NO_SETS 1\n" + heads};
+}
 // DFlash2
 inline MslLib lib_dflash2(const std::string& engine_dir) { return {{engine_dir + "/dflash2.metal"}, kNoQuantHeader}; }
 // the prompt on the matrix units: PromptGemm (window.cpp) and the prompt chain (prompt_chain.inc) share the lists

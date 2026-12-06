@@ -675,6 +675,7 @@ private:
     // MTP
     bool mtp_on_ = false;
     int lmtp_ = -1;
+    int lmoe_mtp_ = -1;   // moe_mtp.metal: the draft layer's experts in formats the window's library has no kernels for (-1: lib_)
     gguf::File fm_;
     mtl::Buffer Wm_, mnorm_, mR_, memb_, men_, me2_, mhn_, mh2_, midx_, mbo_, minj_[2], mqids_, mlm_;
     std::map<std::string, size_t> mnorm_off_;
@@ -2841,6 +2842,34 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         const strata_metal::MslLib L = strata_metal::lib_mtp(engine_msl_dir());
         lmtp_ = cx_->compile(L.files, L.prelude);
     }
+    if (!mtp_sx_) {
+        // the routed experts' kernels: moe.metal's sets in the window's library cover Q2_0 / Q8_0 (and the main model's types); a
+        // head in another format gets moe_mtp.metal's (Q4_0, IQ4_NL, Q5_0, Q5_1, BF16 gate/up; Q4_0, BF16, K-quant, IQ4_XS down)
+        const int gt = TM("mtp.layers.0.mlp.experts.gate_up_proj").type, dt = TM("mtp.layers.0.mlp.experts.down_proj").type;
+        const bool kq = !kq_down_prelude(f_).empty();
+        const int gu_lib[] = {ref::Q2_0, ref::IQ3_XXS, ref::IQ2_XXS, ref::IQ2_XS, ref::IQ2_S, ref::IQ3_S, ref::IQ4_XS, ref::IQ1_M,
+                              ref::Q2_K, ref::Q3_K, ref::Q4_K, ref::Q5_K, ref::Q6_K, ref::Q8_0, ref::NVFP4};
+        const int dn_lib[] = {ref::Q5_1, ref::Q8_0, ref::Q5_0, ref::Q2_0, ref::IQ4_NL, ref::NVFP4, ref::IQ3_XXS};
+        const int dn_kq[] = {ref::IQ4_XS, ref::IQ3_S, ref::Q2_K, ref::Q3_K, ref::Q4_K, ref::Q5_K, ref::Q6_K};
+        const bool gu_ok = std::find(std::begin(gu_lib), std::end(gu_lib), gt) != std::end(gu_lib);
+        const bool dn_ok = std::find(std::begin(dn_lib), std::end(dn_lib), dt) != std::end(dn_lib) ||
+                           (kq && std::find(std::begin(dn_kq), std::end(dn_kq), dt) != std::end(dn_kq));
+        if (!gu_ok || !dn_ok) {
+            // the two kernels mtp_encode asks for (its down tile rule, M5 layout: 4,2; Q2_0 8,1 as the Q2_0R name 142)
+            const bool dq2 = dt == ref::Q2_0, m4 = !m5_layout();
+            const int dl = dq2 || (m4 && dt == ref::Q8_0) ? 8 : 4,
+                      dr = dq2 || (m4 && (dt == ref::Q8_0 || dt == ref::Q5_1 || dt == ref::Q5_0)) ? 1 : 2;
+            const bool dk = dt == ref::Q2_K || dt == ref::Q3_K || dt == ref::Q4_K || dt == ref::Q5_K || dt == ref::Q6_K;
+            const std::string heads = "#define MTP_GU_TYPE " + std::to_string(gt) + "\n#define MTP_DN_TYPE " + std::to_string(dq2 ? 142 : dt) +
+                                      "\n#define MTP_DN_L " + std::to_string(dl) + "\n#define MTP_DN_R " + std::to_string(dr) + "\n" +
+                                      (dk ? "#define MTP_DN_K 1\n" : "");
+            const auto t0 = std::chrono::steady_clock::now();
+            const strata_metal::MslLib L = strata_metal::lib_mtp_moe(heads);
+            lmoe_mtp_ = cx_->compile(L.files, L.prelude);
+            std::fprintf(stderr, "strata metal: MTP experts gate/up type %d, down type %d: moe_mtp.metal kernels (compiled in %.0f ms)\n", gt, dt,
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+        }
+    }
     {
         const char* e = std::getenv("STRATA_METAL_MTP_Q8");
         if (!(e && std::string(e) == "0")) {
@@ -2851,6 +2880,8 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
                 uint64_t ne = 1;
                 for (uint64_t d : x.shape) ne *= d;
                 if (x.type != ref::BF16 || x.shape.size() < 2 || x.shape[0] % 32 != 0) continue;
+                // the routed experts stay as stored (a BF16 head's experts run in BF16; the dense rows are what this is for)
+                if (x.name.find(".mlp.experts.") != std::string::npos) continue;
                 gguf::Tensor q = x;
                 q.type = ref::Q8_0;
                 q.offset = tot;
@@ -3193,7 +3224,9 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         const std::string dnn = "moe_down_" + std::to_string(dq2 ? 142 : td.type) + "_" + std::to_string(dl) + "_" +
                                 std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
-        g.p = P(lib_, gun, mtl::Constants().b(23, metal_ctab()), gun + (metal_ctab() ? "#ct" : ""));
+        const int ml = lmoe_mtp_ >= 0 ? lmoe_mtp_ : lib_;   // (the keys differ by library: "m:" for moe_mtp.metal's)
+        const std::string mk = lmoe_mtp_ >= 0 ? "m:" : "";
+        g.p = P(ml, gun, mtl::Constants().b(23, metal_ctab()), mk + gun + (metal_ctab() ? "#ct" : ""));
         g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
@@ -3203,7 +3236,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         nb_ = true;
         gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, 1);
         mtl::Dispatch dd;
-        dd.p = P(lib_, dnn, {}, dnn);
+        dd.p = P(ml, dnn, {}, mk + dnn);
         dd.args = {mtl::Arg::B(Wm_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         dd.tg[0] = 32 * ds_;
         dd.indirect = &plan_;

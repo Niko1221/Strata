@@ -73,6 +73,12 @@ foreach(src ${STRATA_METAL_TESTS})
     add_test(NAME arena_budget COMMAND arena_budget_test)
   endif()
 endforeach()
+# device tests (opt-in: they need a Metal GPU): the MTP draft layer's expert formats against the CPU reference
+option(STRATA_METAL_DEVICE_TESTS "Register the parity tests that need a Metal device with ctest" OFF)
+if(STRATA_METAL_DEVICE_TESTS)
+  add_test(NAME mtp_moe_parity COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/mtp_moe_parity.sh ${CMAKE_CURRENT_BINARY_DIR})
+  set_tests_properties(mtp_moe_parity PROPERTIES TIMEOUT 600)
+endif()
 
 # tqp_parity: the TQP5/6/7 pair trellis against the agention fork's CPU reference, compiled straight out of
 # the fork's ggml-quants.c (STRATA_FORK_GGML_SRC = the fork checkout's ggml/src) - no fork ggml build; without
