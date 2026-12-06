@@ -511,8 +511,14 @@ int main(int argc, char** argv) {
         }
         std::printf("  Q8_CPASYNC 8-layer PDL+Graph chain T={8,16,32,48,64} 0-ULP parity OK\n");
     }
-    // Q6_K cp.async edge, +2B weight alignment, +2B xq fallback, beta/ldy prefill, CUDA Graph, and real-shape tests.
+    // Q6_K cp.async edge, +2B weight alignment, +2B xq fallback, beta/ldy prefill, CUDA Graph, and real-shape tests (sm_80+).
     {
+        int q6_dev = 0, q6_mj = 0, q6_mn = 0;
+        const bool q6_sm80 = cudaGetDevice(&q6_dev) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&q6_mj, cudaDevAttrComputeCapabilityMajor, q6_dev) == cudaSuccess &&
+                             cudaDeviceGetAttribute(&q6_mn, cudaDevAttrComputeCapabilityMinor, q6_dev) == cudaSuccess &&
+                             strata::cc_of(q6_mj, q6_mn) >= 80;
+        if (q6_sm80) {
         std::mt19937 rng(14140u);
         std::normal_distribution<float> nd(0.0f, 0.5f);
         struct EdgeCase { int n_in; int n_out; int T; int w_off; int xq_off; };
@@ -722,6 +728,7 @@ int main(int argc, char** argv) {
             cudaFree(dw); cudaFree(dxq); cudaFree(dx); cudaFree(dy0); cudaFree(dy1);
         }
         std::printf("  Q6K_CPASYNC edges (+2B weight, +4B xq), beta/ldy prefill, 5x graph det & shapes OK\n");
+        }
     }
 #if !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 32)
     // Verify opt-in STRATA_DENSE_I8_TC_L2ACT=1/auto on Qwen4 Q8_0 shapes at T=33,48,64.

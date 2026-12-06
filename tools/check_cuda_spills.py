@@ -79,6 +79,10 @@ ALLOWED = {
     "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_86": (8, 0)},
     # float qr[G][8] (G = 12): the thread's query rows (no spill; sm_120 keeps them in registers)
     "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_86": (384, 0)},
+    # same attn_chunk_body qr[G][8] (256 B on q4_lite G=8, 384 B on flash_next G=12; 400 B on sm_75<1>; 0 on sm_120)
+    "strata::kernels::{anonymous}::attn_chunk_slots64_kernel": {"sm_75": (400, 0), "sm_86": (384, 0)},
+    # pre75 64-slot mirror of attn_chunk_kernel_pre75 (8 B stack on sm_75<3,2,false>, 0 on sm_86/89/120)
+    "strata::kernels::{anonymous}::attn_chunk_slots64_pre75_kernel": {"sm_75": (8, 0)},
     # spill 4 / 4 at 80 registers under __launch_bounds__(SCORE_WARPS * 32 = 256); its qr[NQ][IDX_HEADS] /
     # qv[IDX_HEADS][8] stay in registers
     "strata::kernels::{anonymous}::block_scores_rows_kernel": {"sm_120": (8, 0)},
@@ -300,6 +304,7 @@ _SM89_ALLOWED = {
     "strata::kernels::{anonymous}::attn_chunk_kernel": {"sm_89": (384, 0)},
     "strata::kernels::{anonymous}::attn_chunk_kernel_pre75": {"sm_89": (8, 0)},
     "strata::kernels::{anonymous}::attn_chunk_slots_kernel": {"sm_89": (384, 0)},
+    "strata::kernels::{anonymous}::attn_chunk_slots64_kernel": {"sm_89": (384, 0)},
     "strata::kernels::{anonymous}::block_scores_simt_kernel": {"sm_89": (8, 0)},
     "strata::kernels::{anonymous}::block_topk_reg_kernel": {"sm_89": (96, 0)},
     "strata::kernels::{anonymous}::copy_kernel": {"sm_89": (88, 0)},

@@ -1759,13 +1759,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1086,
+     "line": 1088,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1372,
+     "line": 1374,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -1834,7 +1834,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1099,
+     "line": 1101,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2922,7 +2922,7 @@
    ],
    "parse": "flag",
    "default_state": "off",
-   "code_default": null,
+   "code_default": "0",
    "engine_sets": [],
    "engine_defaults": [
     {
@@ -3503,7 +3503,7 @@
     },
     {
      "file": "engine/src/kernels/mmvf_rows_parity.cpp",
-     "line": 29,
+     "line": 30,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -12920,13 +12920,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1138,
+     "line": 1140,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1290,
+     "line": 1292,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -12962,7 +12962,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1142,
+     "line": 1144,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -12995,7 +12995,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1166,
+     "line": 1168,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -13030,7 +13030,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1173,
+     "line": 1175,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -42966,7 +42966,7 @@
     },
     {
      "file": "engine/src/kernels/mmvf_rows_parity.cpp",
-     "line": 76,
+     "line": 77,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -61175,7 +61175,13 @@
     },
     {
      "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
-     "line": 1248,
+     "line": 1079,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1250,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63049,7 +63055,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/mmvf_rows_parity.cpp",
-     "line": 27,
+     "line": 28,
      "backend": "cuda-hip",
      "fn": "getenv"
     },

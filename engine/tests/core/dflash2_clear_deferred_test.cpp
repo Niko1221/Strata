@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -20,29 +21,66 @@ static int g_fail = 0;
 namespace {
 
 bool write_min_df2p(const std::string& path) {
-    const std::string index =
-        "cfg hidden 2560\n"
+    constexpr int N = 512, L = 1, NH = 4, NKV = 1, HD = 128, I = 512, GROUP = 16, RANK = 256, VOCAB = 1;
+    constexpr int CONV_STRIDE = 4 * (N / GROUP);
+    std::string index =
+        "cfg hidden 512\n"
         "cfg layers 1\n"
-        "cfg heads 32\n"
-        "cfg kv_heads 8\n"
+        "cfg heads 4\n"
+        "cfg kv_heads 1\n"
         "cfg head_dim 128\n"
-        "cfg inter 7680\n"
-        "cfg window 2048\n"
+        "cfg inter 512\n"
+        "cfg window 64\n"
         "cfg rope_theta 10000\n"
         "cfg eps 1e-6\n"
         "cfg conv_group 16\n"
         "cfg rank 256\n"
         "cfg mask_token 0\n"
         "cfg vocab 1\n"
-        "cfg taps 1\n"
-        "t dummy f32 1 1 0 4\n";
+        "cfg taps 0\n";
+    uint64_t off = 0;
+    auto add_tensor = [&](const std::string& name, const char* dtype, int rows, int cols) {
+        const uint64_t ne = static_cast<uint64_t>(rows) * static_cast<uint64_t>(cols);
+        uint64_t bytes = 0;
+        if (std::strcmp(dtype, "q4_0") == 0) bytes = (ne / 32u) * 18u;
+        else if (std::strcmp(dtype, "bf16") == 0) bytes = ne * 2u;
+        else bytes = ne * 4u;
+        index += "t " + name + " " + dtype + " " + std::to_string(rows) + " " + std::to_string(cols) + " " +
+                 std::to_string(off) + " " + std::to_string(bytes) + "\n";
+        off = (off + bytes + 15u) & ~uint64_t{15u};
+    };
+    add_tensor("fc.weight", "q4_0", N, N);
+    add_tensor("hidden_norm.weight", "f32", 1, N);
+    add_tensor("norm.weight", "f32", 1, N);
+    for (int l = 0; l < L; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        add_tensor(p + "attention_conv.kernel_projection.weight", "q4_0", CONV_STRIDE, N);
+        add_tensor(p + "attention_conv.base_kernel", "f32", 1, 4 * N);
+        add_tensor(p + "mlp_conv.kernel_projection.weight", "q4_0", CONV_STRIDE, N);
+        add_tensor(p + "mlp_conv.base_kernel", "f32", 1, 4 * N);
+        add_tensor(p + "input_layernorm.weight", "f32", 1, N);
+        add_tensor(p + "post_attention_layernorm.weight", "f32", 1, N);
+        add_tensor(p + "self_attn.q_norm.weight", "f32", 1, HD);
+        add_tensor(p + "self_attn.k_norm.weight", "f32", 1, HD);
+        add_tensor(p + "self_attn.q_proj.weight", "q4_0", NH * HD, N);
+        add_tensor(p + "self_attn.k_proj.weight", "q4_0", NKV * HD, N);
+        add_tensor(p + "self_attn.v_proj.weight", "q4_0", NKV * HD, N);
+        add_tensor(p + "self_attn.o_proj.weight", "q4_0", N, NH * HD);
+        add_tensor(p + "mlp.gate_proj.weight", "q4_0", I, N);
+        add_tensor(p + "mlp.up_proj.weight", "q4_0", I, N);
+        add_tensor(p + "mlp.down_proj.weight", "q4_0", N, I);
+    }
+    add_tensor("candidate_selector.hidden_projection.weight", "q4_0", RANK, N);
+    add_tensor("candidate_selector.predecessor_codebook", "bf16", VOCAB, RANK);
+    add_tensor("candidate_selector.successor_codebook", "bf16", VOCAB, RANK);
+
     std::FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) return false;
     const uint32_t hdr[3] = {0x50324644u, 1u, static_cast<uint32_t>(index.size())};  // "DF2P" LE
-    const uint32_t dummy = 0u;
+    std::vector<uint8_t> zeros(static_cast<size_t>(off), 0u);
     const bool ok = std::fwrite(hdr, 4, 3, f) == 3 &&
                     std::fwrite(index.data(), 1, index.size(), f) == index.size() &&
-                    std::fwrite(&dummy, 4, 1, f) == 1;
+                    std::fwrite(zeros.data(), 1, zeros.size(), f) == zeros.size();
     std::fclose(f);
     return ok;
 }
