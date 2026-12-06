@@ -2,10 +2,10 @@
 /**
  * tstrat — The Strats in your terminal, opencode-style.
  *
- *   tstrat              full-screen terminal UI: transcript, input box,
+ *   tstrat              full-screen terminal UI: transcript, composer box,
  *                       live-streamed answers, slash commands (/launch,
  *                       /mode, /status, /models, /unload, /stop, /help).
- *                       Ctrl-C cancels a generation, Ctrl-D or /exit leaves.
+ *                       Ctrl-C cancels a reply, Ctrl-D or /exit leaves.
  *   tstrat status|models|launch <x>|unload <x>|stop|mode <m>|chat "<msg>"
  *                       one-liners for scripts and quick jobs.
  *
@@ -17,7 +17,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { homedir, tmpdir, totalmem } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -262,6 +262,22 @@ const HELP = `commands (type /name, or just type to chat):
 
 // --------------------------------------------------------------------- TUI
 
+const C = {
+  reset: '\x1b[0m',
+  bg: '\x1b[48;2;18;18;24m',
+  panel: '\x1b[48;2;24;24;32m',
+  userBg: '\x1b[48;2;30;30;40m',
+  text: '\x1b[38;2;232;232;236m',
+  dim: '\x1b[38;2;154;154;165m',
+  faint: '\x1b[38;2;98;98;110m',
+  border: '\x1b[38;2;44;44;56m',
+  accent: '\x1b[38;2;52;211;153m',
+  err: '\x1b[38;2;248;113;113m',
+  bold: '\x1b[1m',
+  boldOff: '\x1b[22m',
+};
+const SPINNER = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
 function wrap(text, width) {
   const out = [];
   for (const para of String(text).split('\n')) {
@@ -277,17 +293,21 @@ function wrap(text, width) {
   return out.length ? out : [''];
 }
 
+const stripMd = (t) => String(t).replace(/\*\*/g, '').replace(/`/g, '').replace(/^#{1,6}\s+/gm, '');
+
 async function tui() {
   const state = {
     mode: '…',
     modelName: 'no model loaded',
     ctx: '',
     busy: false,
+    busyLabel: '',
+    busySince: 0,
     statusText: 'connecting…',
     input: '',
     history: [],
     histIdx: -1,
-    transcript: [{ role: 'system', text: 'The Strats — terminal. Type a message to chat, or /help for commands.' }],
+    transcript: [],
     abort: null,
   };
   const chatHistory = [];
@@ -300,71 +320,157 @@ async function tui() {
       state.modelName = inst ? display(inst.model || inst.label || inst.id) : 'no model loaded';
       const ctx = inst?.metrics?.engine?.max_context ?? inst?.context;
       state.ctx = ctx ? ` · ctx ${ctx}` : '';
-      if (!state.busy) state.statusText = inst ? 'ready — type to chat' : 'no model loaded: /launch inkling (native) or /launch qwen4 (sidecar)';
+      if (!state.busy) state.statusText = inst ? 'ready' : 'no model loaded — /launch inkling or just ask';
     } catch { /* keep last header */ }
   }
 
   function render() {
-    const rows = Math.max(6, process.stdout.rows || 24);
-    const cols = Math.max(20, process.stdout.columns || 80);
-    const header = ` The Strats · ${state.modelName} · ${state.mode}${state.ctx}`.slice(0, cols).padEnd(cols);
-    const bodyH = rows - 3;
-    const lines = [];
-    for (const msg of state.transcript) {
-      if (msg.role === 'user') lines.push(...wrap(`❯ ${msg.text}`, cols));
-      else if (msg.role === 'assistant') {
-        if (msg.reasoning) lines.push(...wrap(msg.reasoning, cols).map((l) => `\x1b[90m${l}\x1b[0m`));
-        lines.push(...wrap(msg.text || '…', cols));
-      } else lines.push(...wrap(msg.text, cols).map((l) => `\x1b[90m${l}\x1b[0m`));
+    const rows = Math.max(8, process.stdout.rows || 24);
+    const cols = Math.max(24, process.stdout.columns || 80);
+    const W = cols;
+    const bodyH = rows - 5; // header + composer(3) + footer
+    const prow = (parts, base) => {
+      const vis = parts.reduce((a, p) => a + p.t.length, 0);
+      let s = base;
+      for (const p of parts) s += (p.s || '') + p.t + (p.s ? C.text : '');
+      return s + ' '.repeat(Math.max(0, W - vis)) + C.reset;
+    };
+
+    // header
+    const right = `${state.modelName}${state.ctx} · ${state.mode}`;
+    const leftVis = 1 + 1 + 1 + 'the strats'.length + 2;
+    const rightShown = right.length > W - leftVis - 1 ? right.slice(-(W - leftVis - 1)) : right;
+    const header = prow([
+      { t: ' ' },
+      { t: '▌', s: C.accent },
+      { t: ' ' },
+      { t: 'the strats', s: C.bold },
+      { t: '  ' },
+      { t: rightShown, s: C.dim },
+    ], C.panel + C.text);
+
+    // body
+    let bodyLines;
+    if (!state.transcript.length) {
+      const rowsArt = [
+        [' ', '█', ' '],
+        ['█', '█', '█'],
+        ['█', '█', '█'],
+        ['█', '█', '█'],
+      ];
+      const artW = 5;
+      const padL = ' '.repeat(Math.max(0, Math.floor((W - artW) / 2)));
+      const artLines = rowsArt.map(([a, b, c], i) => prow([
+        { t: padL },
+        { t: a, s: i === 0 && a === ' ' ? '' : C.dim },
+        { t: ' ' },
+        { t: b, s: C.accent },
+        { t: ' ' },
+        { t: c, s: C.dim },
+      ], C.bg + C.text));
+      const title = prow([{ t: ' '.repeat(Math.max(0, Math.floor((W - 10) / 2))) }, { t: 'the strats', s: C.bold }], C.bg + C.text);
+      const hint = prow([{ t: ' '.repeat(Math.max(0, Math.floor((W - 42) / 2))) }, { t: 'type a message · /launch a model · /help', s: C.faint }], C.bg + C.text);
+      const block = [...artLines, prow([{ t: '' }], C.bg), title, hint];
+      const topPad = Math.max(0, Math.floor((bodyH - block.length) / 2));
+      bodyLines = [
+        ...Array.from({ length: topPad }, () => prow([{ t: '' }], C.bg)),
+        ...block,
+      ];
+      while (bodyLines.length < bodyH) bodyLines.push(prow([{ t: '' }], C.bg));
+      bodyLines = bodyLines.slice(0, bodyH);
+    } else {
+      const lines = [];
+      for (const msg of state.transcript) {
+        if (msg.role === 'user') {
+          for (const l of wrap(msg.text, W - 5)) {
+            lines.push(prow([{ t: ' ▍ ', s: C.accent }, { t: l }], C.userBg + C.text));
+          }
+          lines.push(prow([{ t: '' }], C.userBg + C.text));
+        } else if (msg.role === 'assistant') {
+          if (msg.reasoning) {
+            wrap(stripMd(msg.reasoning), W - 4).forEach((l, i) => {
+              lines.push(prow([{ t: ` ${(i === 0 ? '∴ ' : '  ') + l}` }], C.bg + C.faint));
+            });
+          }
+          for (const l of wrap(stripMd(msg.text || '…'), W - 2)) {
+            lines.push(prow([{ t: ` ${l}` }], C.bg + C.text));
+          }
+          lines.push(prow([{ t: '' }], C.bg));
+        } else {
+          for (const l of wrap(msg.text, W - 4)) {
+            lines.push(prow([{ t: ` • ${l}` }], C.bg + C.faint));
+          }
+        }
+      }
+      bodyLines = lines.slice(-bodyH);
+      while (bodyLines.length < bodyH) bodyLines.unshift(prow([{ t: '' }], C.bg));
     }
-    const body = lines.slice(-bodyH);
-    while (body.length < bodyH) body.push('');
-    const status = ` ${state.statusText}`.slice(0, cols);
-    const tailInput = state.input.length > cols - 3 ? state.input.slice(-(cols - 3)) : state.input;
-    let out = '\x1b[H\x1b[7m' + header + '\x1b[0m\r\n';
-    out += body.map((l) => `\x1b[2K${l}`).join('\r\n') + '\r\n';
-    out += `\x1b[2K\x1b[90m${status}\x1b[0m\r\n`;
-    out += `\x1b[2K› ${tailInput}`;
-    process.stdout.write(out);
+
+    // composer box
+    const innerW = W - 4;
+    const tail = state.input.length > innerW ? state.input.slice(-innerW) : state.input;
+    const placeholder = 'Ask The Strats anything...  (/help)';
+    const midStyle = state.input ? C.text : C.faint;
+    const midPlain = state.input ? tail : placeholder.slice(0, innerW);
+    const boxTop = C.border + C.bg + '╭' + '─'.repeat(W - 2) + '╮' + C.reset;
+    const boxMid = C.border + C.bg + '│ ' + C.reset + C.bg + midStyle + midPlain + ' '.repeat(Math.max(0, innerW - midPlain.length)) + C.border + C.bg + ' │' + C.reset;
+    const boxBot = C.border + C.bg + '╰' + '─'.repeat(W - 2) + '╯' + C.reset;
+
+    // footer
+    const spinCh = state.busy ? SPINNER[Math.floor(Date.now() / 90) % SPINNER.length] : '●';
+    const elapsed = state.busy ? ` ${Math.round((Date.now() - state.busySince) / 1000)}s` : '';
+    const leftTxt = ` ${state.statusText}${elapsed}`;
+    const rightTxt = 'enter send · ^c cancel · ^d exit ';
+    const gap = Math.max(1, W - leftTxt.length - 1 - rightTxt.length - 1);
+    const footer = prow([
+      { t: ' ', s: state.busy ? C.accent : C.faint },
+      { t: spinCh, s: state.busy ? C.accent : C.faint },
+      { t: ' ' + leftTxt.slice(1) },
+      { t: ' '.repeat(gap) },
+      { t: rightTxt, s: C.faint },
+    ], C.bg + C.dim);
+
+    const inputRow = 1 + bodyH + 2; // 1-based: header, body, boxtop, mid
+    const cursorCol = 3 + tail.length;
+    const frame = [header, ...bodyLines, boxTop, boxMid, boxBot, footer].join('\r\n');
+    process.stdout.write('\x1b[H' + frame + `\x1b[${inputRow};${cursorCol}H`);
   }
 
   const sys = (text) => { state.transcript.push({ role: 'system', text }); };
-  let spinner = null;
-  function spin(label) {
-    stopSpin();
-    const t0 = Date.now();
-    spinner = setInterval(() => {
-      state.statusText = `${label}… ${Math.round((Date.now() - t0) / 1000)}s (Ctrl-C to cancel)`;
-      render();
-    }, 250);
-  }
-  function stopSpin() { if (spinner) { clearInterval(spinner); spinner = null; } }
-
-  async function withBusy(label, fn) {
+  function setBusy(label) {
     state.busy = true;
-    if (label) spin(label);
-    try { return await fn(); }
-    finally { stopSpin(); state.busy = false; state.abort = null; }
+    state.busyLabel = label;
+    state.busySince = Date.now();
+    state.statusText = label;
   }
+  function clearBusy() {
+    state.busy = false;
+    state.busyLabel = '';
+    state.abort = null;
+  }
+
+  // spinner/elapsed ticker
+  const ticker = setInterval(() => { if (state.busy) render(); }, 120);
 
   async function runChat(text) {
     state.transcript.push({ role: 'user', text });
     const msg = { role: 'assistant', text: '', reasoning: '' };
     state.transcript.push(msg);
     state.abort = new AbortController();
+    setBusy('generating');
+    render();
     try {
-      await withBusy('generating', async () => {
-        const answer = await streamChat(text, chatHistory, {
-          onDelta: (t) => { msg.text += t; render(); },
-          onReasoning: (t) => { msg.reasoning += t; render(); },
-          onError: (m) => { msg.text += `\n[error] ${m}`; },
-        }, state.abort.signal);
-        chatHistory.push({ role: 'user', content: text });
-        if (answer) chatHistory.push({ role: 'assistant', content: answer });
-      });
+      const answer = await streamChat(text, chatHistory, {
+        onDelta: (t) => { msg.text += t; render(); },
+        onReasoning: (t) => { msg.reasoning += t; render(); },
+        onError: (m) => { msg.text += `\n[error] ${m}`; },
+      }, state.abort.signal);
+      chatHistory.push({ role: 'user', content: text });
+      if (answer) chatHistory.push({ role: 'assistant', content: answer });
     } catch (err) {
       msg.text += err.name === 'AbortError' ? '\n(stopped)' : `\n[error] ${err.message}`;
     }
+    clearBusy();
     await refreshHeader();
     render();
   }
@@ -377,7 +483,7 @@ async function tui() {
       if (cmd === 'exit' || cmd === 'quit') { exitTui(); return; }
       if (cmd === 'help') sys(HELP);
       else if (cmd === 'clear') state.transcript = [];
-      else if (cmd === 'chat') { if (arg) await runChat(arg); else sys('usage: /chat <message>'); }
+      else if (cmd === 'chat') { if (arg) return void runChat(arg); sys('usage: /chat <message>'); }
       else if (cmd === 'status') sys(summaryLines(await fetchSummary()).join('\n'));
       else if (cmd === 'models') {
         const native = await api('/api/native');
@@ -385,19 +491,22 @@ async function tui() {
         const list = (native?.installed?.models ?? []).map((m) => `${loaded.has(m.model) ? '●' : '○'} ${display(m.model)}`).join('\n');
         sys(list || 'no installed models found');
       } else if (cmd === 'mode') {
-        await cmdMode(arg);
-        sys(`mode ${arg} set`);
+        if (!['normal', 'performance', 'sport'].includes(arg)) sys('usage: /mode <normal|performance|sport>');
+        else {
+          const r = await api('/api/machine-guard/settings', { method: 'POST', body: { mode: arg } });
+          sys(`mode → ${r.mode} (cap ${r.effectiveCapGb} GB${arg === 'sport' ? ', thermal guard off' : ''})`);
+        }
       } else if (cmd === 'launch') {
         if (!arg) sys('usage: /launch <model|qwen4>');
         else if (arg.toLowerCase() === 'qwen4') {
           const r = await api('/api/qwen4/launch', { method: 'POST', body: {} });
-          sys(r.alreadyRunning ? `qwen4 already running (pid ${r.pid})` : `qwen4 launching (pid ${r.pid}, arena ${r.arenaGb} GB @ ${r.mode}) — resident in ~25 s. Note: chat talks to native models; the sidecar is managed from the Models card.`);
+          sys(r.alreadyRunning ? `qwen4 already running (pid ${r.pid})` : `qwen4 launching (pid ${r.pid}, arena ${r.arenaGb} GB @ ${r.mode}) — resident in ~25 s; manage it from the Models card (chat uses native models)`);
         } else {
-          const { model, jobId } = await withBusy(`loading ${display(arg)}`, async () => {
-            const started = await startNativeLoad(arg);
-            if (started.jobId) await waitForJob(started.jobId, () => {});
-            return started;
-          });
+          setBusy(`loading ${display(arg)}`);
+          render();
+          const { model, jobId } = await startNativeLoad(arg);
+          if (jobId) await waitForJob(jobId, () => {});
+          clearBusy();
           sys(`loaded ${display(model)}`);
         }
       } else if (cmd === 'unload') {
@@ -413,6 +522,7 @@ async function tui() {
         else { const r = await api('/api/qwen4/stop', { method: 'POST', body: { pid: q4.running.pid } }); sys(`qwen4 stopped (pid ${r.stopped})`); }
       } else sys(`unknown command /${cmd} — try /help`);
     } catch (err) {
+      clearBusy();
       sys(`[error] ${err.message}`);
     }
     await refreshHeader();
@@ -427,7 +537,7 @@ async function tui() {
     state.histIdx = -1;
     const lower = text.toLowerCase();
     if (lower === '/exit' || lower === '/quit') { state.abort?.abort(); exitTui(); return; }
-    if (state.busy) { sys('busy — Ctrl-C to cancel, or wait for it to finish'); render(); return; }
+    if (state.busy) { sys('busy — ^c to cancel, or wait for it to finish'); render(); return; }
     if (text.startsWith('/')) void runSlash(text.slice(1));
     else void runChat(text);
     render();
@@ -437,9 +547,8 @@ async function tui() {
   function exitTui() {
     if (cleaned) return;
     cleaned = true;
-    stopSpin();
-    process.stdout.write('\x1b[?1049l');
-    process.stdout.write('\x1b[?25h');
+    clearInterval(ticker);
+    process.stdout.write('\x1b[?1049l\x1b[?25h');
     if (process.stdin.isTTY) process.stdin.setRawMode(false);
     process.exit(process.exitCode || 0);
   }
@@ -471,6 +580,9 @@ async function tui() {
         render(); i++; continue;
       }
       if (c === '\x04') { if (!state.input && !state.busy) exitTui(); i++; continue; }
+      if (c === '\x15') { state.input = ''; render(); i++; continue; } // Ctrl-U
+      if (c === '\x17') { state.input = state.input.replace(/\s*\S+\s*$/, ''); render(); i++; continue; } // Ctrl-W
+      if (c === '\t') { if (!state.input) state.input = '/'; render(); i++; continue; }
       if (c === '\r' || c === '\n') { submit(); i++; continue; }
       if (c === '\x7f' || c === '\x08') { state.input = state.input.slice(0, -1); render(); i++; continue; }
       if (c >= ' ') { state.input += c; render(); }
