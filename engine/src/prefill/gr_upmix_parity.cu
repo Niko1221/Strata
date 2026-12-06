@@ -1,3 +1,4 @@
+#include "strata/core/emulate.hpp"
 // src/prefill/gr_upmix_parity.cu - the hyper-connection read's fused up projection + mix (gr_upmix, STRATA_HC_UPMIX=1)
 // against the default pair (Gemm::bf16 - cuBLAS - writing `gated`, then gr_mix_r), on synthetic inputs of the model's
 // shapes (N = 2560, 4 streams, K = 320).  Where cuBLAS's kernel sums K in the fused kernel's order the outputs are the
@@ -435,6 +436,7 @@ int main(int argc, char** argv) {
             return 77;
         }
 #else
+        major = strata::cc_major_of(major);
         if (major < 8) { std::printf("gr_upmix_parity: sm_%d0, the fused read needs sm_80+: skipped\n", major); return 77; }
 #endif
     }

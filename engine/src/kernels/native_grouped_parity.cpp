@@ -14,6 +14,7 @@
 // set, small enough that the SwiGLU outputs keep a finite fp16 q8_1 scale.
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_runtime.h>
 
@@ -379,6 +380,18 @@ void bench(cudaStream_t s, std::mt19937& rng) {
 
 #if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
 void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
+    {
+        int dev = 0, maj = 0, mnr = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess) {
+            const int cc = strata::cc_of(maj, mnr);
+            if (cc < 75) {
+                std::printf("SKIP moe_sh9: requires sm_75+ (this device: sm_%d)\n", cc);
+                return;
+            }
+        }
+    }
     auto set_env = [](const char* k, const char* v) {
 #if defined(_WIN32)
         _putenv_s(k, v ? v : "");

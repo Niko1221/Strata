@@ -16,6 +16,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1822,7 +1823,7 @@ int current_cc() {
         (void) cudaGetLastError();
         return 0;
     }
-    return mj * 10 + mn;
+    return strata::cc_of(mj, mn);
 #endif
 }
 

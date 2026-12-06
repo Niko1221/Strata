@@ -295,7 +295,11 @@ __global__ void __launch_bounds__(256) gr_write_norm_rs_kernel(float* __restrict
 // - Fuses next-half HC inject dot product (xn16 @ w_inj^T) when FUSE_INJ=true (0 atomics, 0 memsets, 0 xn16 re-read).
 // Reloads xv from xs[N] (already in SMEM for exact scalar ss order) after block_sum to keep regs <= 48 and STACK:0.
 template <bool FUSE_INJ, bool FUSE_COMBINE>
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
+__global__ void __launch_bounds__(256) gr_write_norm_rs_tok_kernel(
+#else
 __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
+#endif
     float* __restrict__ R,
     const float* __restrict__ bo,
     const float* __restrict__ dm_ptr,
