@@ -289,7 +289,7 @@ async function cmdChat(text) {
   if (answer) replHistory.push({ role: 'assistant', content: answer });
 }
 
-const HELP = `commands (type /name, or just type to chat):
+const HELP = `commands (type / and a list pops up — ↑/↓ + Tab/Enter to pick):
   /launch <model>   load a model — name substring, or qwen4 for the sidecar
   /unload <model>   unload a loaded native model
   /stop             stop the qwen4 sidecar
@@ -299,6 +299,20 @@ const HELP = `commands (type /name, or just type to chat):
   /clear            clear the transcript
   /help             this text
   /exit             leave (Ctrl-D also works; Ctrl-C cancels a reply)`;
+
+const COMMANDS = [
+  { name: 'launch', desc: 'load a model — /launch inkling | qwen4', arg: true },
+  { name: 'unload', desc: 'unload a loaded native model', arg: true },
+  { name: 'stop', desc: 'stop the qwen4 sidecar' },
+  { name: 'models', desc: 'list installed models (● = loaded)' },
+  { name: 'model', desc: 'alias for /models' },
+  { name: 'mode', desc: 'normal | performance | sport', arg: true },
+  { name: 'status', desc: 'mode, caps, swap, loaded models, qwen4' },
+  { name: 'chat', desc: 'send a chat message', arg: true },
+  { name: 'clear', desc: 'clear the transcript' },
+  { name: 'help', desc: 'show commands' },
+  { name: 'exit', desc: 'leave tstrat' },
+];
 
 // --------------------------------------------------------------------- TUI
 
@@ -347,6 +361,8 @@ async function tui() {
     input: '',
     history: [],
     histIdx: -1,
+    cmdIdx: 0,
+    cmdDismissed: false,
     transcript: [],
     abort: null,
   };
@@ -368,11 +384,21 @@ async function tui() {
     } catch { /* keep last header */ }
   }
 
+  function getCmdMatches() {
+    if (state.cmdDismissed || !state.input.startsWith('/') || state.input.includes(' ')) return [];
+    const q = state.input.slice(1).toLowerCase();
+    const out = COMMANDS.filter((c) => c.name.startsWith(q));
+    if (state.cmdIdx >= out.length) state.cmdIdx = 0;
+    return out;
+  }
+
   function render() {
     const rows = Math.max(8, process.stdout.rows || 24);
     const cols = Math.max(24, process.stdout.columns || 80);
     const W = cols;
-    const bodyH = rows - 5; // header + composer(3) + footer
+    const cmdMatches = getCmdMatches();
+    const popupH = cmdMatches.length ? Math.min(cmdMatches.length, 6) : 0;
+    const bodyH = rows - 5 - popupH; // header + composer(3) + footer + popup
     const prow = (parts, base) => {
       const vis = parts.reduce((a, p) => a + p.t.length, 0);
       let s = base;
@@ -478,9 +504,28 @@ async function tui() {
       { t: rightTxt, s: C.faint },
     ], C.bg + C.dim);
 
-    const inputRow = 1 + bodyH + 2; // 1-based: header, body, boxtop, mid
+    const popupLines = [];
+    if (popupH) {
+      let start = 0;
+      if (cmdMatches.length > 6) {
+        start = Math.min(Math.max(0, state.cmdIdx - 2), cmdMatches.length - 6);
+        if (state.cmdIdx < start) start = state.cmdIdx;
+        if (state.cmdIdx >= start + 6) start = state.cmdIdx - 5;
+      }
+      cmdMatches.slice(start, start + 6).forEach((cmd, vi) => {
+        const sel = start + vi === state.cmdIdx;
+        const desc = cmd.desc.slice(0, Math.max(0, W - (6 + cmd.name.length)));
+        popupLines.push(prow([
+          { t: sel ? ' ▍ ' : '   ', s: sel ? C.accent : '' },
+          { t: '/' + cmd.name, s: sel ? C.bold : C.dim },
+          { t: '  ' + desc, s: C.faint },
+        ], (sel ? C.userBg : C.panel) + C.text));
+      });
+    }
+
+    const inputRow = 1 + bodyH + popupH + 2; // 1-based: header, body, popup, boxtop, mid
     const cursorCol = 3 + tail.length;
-    const frame = [header, ...bodyLines, boxTop, boxMid, boxBot, footer].join('\r\n');
+    const frame = [header, ...bodyLines, ...popupLines, boxTop, boxMid, boxBot, footer].join('\r\n');
     process.stdout.write('\x1b[H' + frame + `\x1b[${inputRow};${cursorCol}H`);
   }
 
@@ -538,7 +583,7 @@ async function tui() {
       else if (cmd === 'clear') state.transcript = [];
       else if (cmd === 'chat') { if (arg) return void runChat(arg); sys('usage: /chat <message>'); }
       else if (cmd === 'status') sys(summaryLines(await fetchSummary()).join('\n'));
-      else if (cmd === 'models') {
+      else if (cmd === 'models' || cmd === 'model') {
         const native = await api('/api/native');
         const loaded = new Set((native?.instances ?? []).map((i) => i.model));
         const list = (native?.installed?.models ?? []).map((m) => `${loaded.has(m.model) ? '●' : '○'} ${display(m.model)}`).join('\n');
@@ -618,12 +663,17 @@ async function tui() {
       if (c === '\x1b') {
         const m = /^\x1b\[([A-D])/.exec(s.slice(i));
         if (m) {
-          if (m[1] === 'A' && state.history.length) { state.histIdx = Math.min(state.histIdx + 1, state.history.length - 1); state.input = state.history[state.histIdx]; }
-          if (m[1] === 'B' && state.histIdx > 0) { state.histIdx -= 1; state.input = state.history[state.histIdx]; }
+          const matches = getCmdMatches();
+          if (matches.length && (m[1] === 'A' || m[1] === 'B')) {
+            state.cmdIdx = (state.cmdIdx + (m[1] === 'A' ? -1 : 1) + matches.length) % matches.length;
+          } else if (m[1] === 'A' && state.history.length) { state.histIdx = Math.min(state.histIdx + 1, state.history.length - 1); state.input = state.history[state.histIdx]; }
+          else if (m[1] === 'B' && state.histIdx > 0) { state.histIdx -= 1; state.input = state.history[state.histIdx]; }
           render();
           i += m[0].length;
           continue;
         }
+        state.cmdDismissed = true; // lone Esc closes the command popup
+        render();
         i++;
         continue;
       }
@@ -635,10 +685,23 @@ async function tui() {
       if (c === '\x04') { if (!state.input && !state.busy) exitTui(); i++; continue; }
       if (c === '\x15') { state.input = ''; render(); i++; continue; } // Ctrl-U
       if (c === '\x17') { state.input = state.input.replace(/\s*\S+\s*$/, ''); render(); i++; continue; } // Ctrl-W
-      if (c === '\t') { if (!state.input) state.input = '/'; render(); i++; continue; }
-      if (c === '\r' || c === '\n') { submit(); i++; continue; }
-      if (c === '\x7f' || c === '\x08') { state.input = state.input.slice(0, -1); render(); i++; continue; }
-      if (c >= ' ') { state.input += c; render(); }
+      if (c === '\t') {
+        const matches = getCmdMatches();
+        if (matches.length) { const cmd = matches[state.cmdIdx % matches.length]; state.input = '/' + cmd.name + (cmd.arg ? ' ' : ''); state.cmdIdx = 0; }
+        else if (!state.input) state.input = '/';
+        render(); i++; continue;
+      }
+      if (c === '\r' || c === '\n') {
+        const matches = getCmdMatches();
+        if (matches.length && !state.input.includes(' ')) {
+          const cmd = matches[state.cmdIdx % matches.length];
+          if (cmd.arg) { state.input = '/' + cmd.name + ' '; state.cmdIdx = 0; render(); }
+          else { state.input = '/' + cmd.name; submit(); }
+        } else submit();
+        i++; continue;
+      }
+      if (c === '\x7f' || c === '\x08') { state.input = state.input.slice(0, -1); state.cmdIdx = 0; state.cmdDismissed = false; render(); i++; continue; }
+      if (c >= ' ') { state.cmdIdx = 0; state.cmdDismissed = false; state.input += c; render(); }
       i++;
     }
   });
