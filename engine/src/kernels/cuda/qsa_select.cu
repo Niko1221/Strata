@@ -1922,6 +1922,20 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(co
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
 }
 
+// Wide decode windows (nq = 9..64, no active_blocks): tile block_scores_multi_body across blockIdx.y in groups of MQ.
+// Preserves the exact 0-ULP per-(block, query) arithmetic and early_exit of block_scores_multi_kernel while avoiding
+// launching up to (max_blocks / SCORE_WARPS) * nq empty CTAs in block_scores_kernel on large --max-context reservations.
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_tiled_kernel(
+    const float* __restrict__ pooled, const float* __restrict__ dead, const float* __restrict__ q_idx,
+    const int32_t* __restrict__ steps, int nq_total, int64_t max_blocks, float* __restrict__ out, bool early_exit) {
+    const int q0 = (int) blockIdx.y * MQ;
+    const int nq = nq_total - q0 < MQ ? (nq_total - q0) : MQ;
+    if (nq <= 0) return;
+    block_scores_multi_body(pooled, dead, q_idx + (size_t) q0 * IDX_HEADS * IDX_DIM,
+                            steps + (size_t) q0 * kStepCount, nq, max_blocks,
+                            out + (size_t) q0 * (size_t) max_blocks, early_exit, {});
+}
+
 // Queries of different slots, each with its own indexer keys: blockIdx.y is the query, and its CTAs run exactly the
 // single-query call of block_scores_multi_kernel (qsa_block_scores_slots).
 struct ScoreSlotKeys {
@@ -3107,6 +3121,14 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                                                                                      max_blocks, scores, scores_early_exit());
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
+    if (scores_multi_on() && nq > MQ && nq <= 64 && active_blocks <= 0) {
+        const unsigned gy = (unsigned) ((nq + MQ - 1) / MQ);
+        block_scores_multi_tiled_kernel<<<dim3(256, gy), SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(
+            pooled, dead, q_idx, steps, (int) nq, max_blocks, scores, scores_early_exit());
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi_tiled: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
