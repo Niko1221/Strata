@@ -598,12 +598,14 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         iq256_gu_rows_exact_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
         return;
     }
-    // 0.2.5 (AVX-512 CPUs where a gather is cheap: Intel Sapphire Rapids and later): ONE token of an IQ3_XXS / IQ3_S expert on the
-    // 512-bit exact rows, ggml-cpu's single-token AVX2 dot bit for bit with the grid words gathered: 1.3x ggml's dot on a Xeon 8468
-    // (x512_bench), the same output.  Where the multi-token rule (#152) already sends one token to the multi-token kernel
-    // (STRATA_IQ_MT_MIN=1) that stays; STRATA_NO_IQ512X1=1 turns this off; the first use checks the bits against this ggml.
-    static const bool x512_one = avx512 && iq512_gather_on() && std::getenv("STRATA_NO_IQ512X1") == nullptr;
-    if (x512_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && f.tail_off == 0 && (f.gu_type == 18 || f.gu_type == 21) &&
+    // 0.2.5 / Zen 5: ONE token of an IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S expert on the 512-bit exact rows
+    // (iq512x_rows: ggml-cpu's single-token AVX2 dot bit-for-bit, using AVX-512 VNNI + VPOPCNTDQ and vector-register
+    // LUT loads when !gather on Zen 4/5 or gathers on Intel).  Where the multi-token rule (#152) already sends one token
+    // to the multi-token kernel (STRATA_IQ_MT_MIN=1) that stays; STRATA_NO_IQ512X1=1 turns this off; the first use
+    // checks the bits against this ggml (x512_one_ok).
+    static const bool x512_one = avx512 && std::getenv("STRATA_NO_IQ512X1") == nullptr;
+    if (x512_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && f.tail_off == 0 &&
+        (f.gu_type == 16 || f.gu_type == 17 || f.gu_type == 18 || f.gu_type == 21 || f.gu_type == 22) &&
         x512_one_ok(f.gu_type)) {
         const int n1 = (int) f.n_embd;
         float g[64], u[64];
