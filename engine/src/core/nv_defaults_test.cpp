@@ -1,5 +1,5 @@
-// src/core/nv_defaults_test.cpp - the NVIDIA per-architecture default tables (no GPU needed): the sm_121 (GB10, DGX Spark) table, its
-// two off switches, and that no other card's table changed.
+// src/core/nv_defaults_test.cpp - the NVIDIA per-architecture default tables (no GPU needed): the sm_121 (GB10, DGX Spark) and
+// sm_110 (Jetson AGX Thor) tables, their off switches, and that no other card's table changed.
 #include "strata/core/emulate.hpp"
 #include "strata/core/lookup_default.hpp"
 #include "strata/core/nv_chunk.hpp"
@@ -37,6 +37,7 @@ static const std::string* find(const std::vector<std::pair<std::string, std::str
 int main() {
     using namespace strata::core;
     unset("STRATA_SM121_PERF");
+    unset("STRATA_SM110_PERF");
     unset("STRATA_SM86_PERF");
     unset("STRATA_SM70_PERF");
     unset("STRATA_SM60_PERF");
@@ -118,6 +119,23 @@ int main() {
         put("STRATA_SM120_PERF", "1");
         CHECK(nv_default_env(12, 0, false).size() == 12);
         unset("STRATA_SM120_PERF");
+    }
+    // Jetson AGX Thor (11.0): the switches measured on the part (#4559), and nothing else
+    {
+        const auto t110 = nv_default_env(11, 0, false);
+        CHECK(t110.size() == 5);
+        CHECK(find(t110, "STRATA_SPEC_COST") && *find(t110, "STRATA_SPEC_COST") == "1");
+        CHECK(find(t110, "STRATA_HC_Q8") && *find(t110, "STRATA_HC_Q8") == "1");
+        CHECK(find(t110, "STRATA_PF_FUSED") && *find(t110, "STRATA_PF_FUSED") == "1");
+        CHECK(find(t110, "STRATA_HC_UPMIX") && *find(t110, "STRATA_HC_UPMIX") == "1");
+        CHECK(find(t110, "STRATA_SIDE_MIXER") && *find(t110, "STRATA_SIDE_MIXER") == "2");
+        CHECK(!find(t110, "STRATA_DEQUANT_SIDE") && !find(t110, "STRATA_PREFILL_NVFP4"));   // no sm_120a/sm_121a FP4 fast path on 11.0
+        CHECK(nv_default_env(11, 0, true).empty());          // STRATA_DEFAULTS=026 leaves it out, as sm_121's
+        put("STRATA_SM110_PERF", "0");
+        CHECK(nv_default_env(11, 0, false).empty());         // its own off switch
+        put("STRATA_SM110_PERF", "1");
+        CHECK(nv_default_env(11, 0, false).size() == 5);     // any other value keeps it
+        unset("STRATA_SM110_PERF");
     }
     // sm_89 (RTX 40 / Ada Lovelace): 17 switches (#6462 bit-exact + 0.2.19; L2_PF opt-in per #6431, QFUSE opt-in per #6583) + VERIFY_DEVICE_HITS for > 16 GiB (RTX 4090 24 GB)
     {

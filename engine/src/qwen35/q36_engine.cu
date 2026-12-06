@@ -31,6 +31,8 @@
 #include "strata/prefill/fused_tile_rule.hpp"
 #include "strata/prefill/own_only_switches.hpp"
 #include "strata/core/volta_forever.hpp"
+#include "strata/core/uma_mem.hpp"
+#include "strata/platform/cgroup_mem.hpp"
 #include "strata/prefill/moe_fused_q36.hpp"
 #include "strata/prefill/mmq_ids_margin.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -87,6 +89,28 @@ namespace FQ = strata::prefill::fused_q36;      // the fused kernels for Qwen3.6
             std::exit(1);                                                                                              \
         }                                                                                                              \
     } while (0)
+
+// The free memory this engine may plan against.  `cudaMemGetInfo` on one memory for the CPU and the GPU (the Jetson
+// AGX Thor, sm_110: #4559; the DGX Spark) reports the pool minus used AND minus the kernel's page cache, so a run that
+// has just read its pack sees the cache as gone: on a Thor with a 122 GiB pool the driver answered 2.5 GiB free while
+// the kernel offered 97, and four batch slots at a 32 K context were refused - the engine exited and the server
+// restarted it.  `MemAvailable` is the kernel's estimate of what it can give back; the tightest cgroup bounds it.  A
+// discrete card keeps the driver's answer.  (The same credit inkling2's `ink_cuda_mem_info` makes.)
+cudaError_t q36_mem_info(size_t* free_b, size_t* total_b) {
+    const cudaError_t ce = cudaMemGetInfo(free_b, total_b);
+    if (ce != cudaSuccess) return ce;
+    int dev = -1;
+    cudaDeviceProp p{};
+    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
+        (p.integrated != 0 || (p.major == 12 && p.minor == 1))) {
+        const auto cg = strata::platform::cgroup_mem::probe_cgroup_room((uint64_t) *total_b);
+        const auto credit = strata::core::uma_mem::credit_reclaimable(
+            (uint64_t) *free_b, (uint64_t) *total_b, strata::core::uma_mem::mem_available_bytes(),
+            cg.limited ? cg.available_bytes : strata::core::uma_mem::kUnlimited);
+        if (credit.credited) *free_b = (size_t) credit.free_bytes;
+    }
+    return cudaSuccess;
+}
 
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
@@ -2147,7 +2171,7 @@ struct Engine {
             const size_t per = kv_tok_1 * (size_t) ctx +
                                (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4 * n_gdn;
             size_t fr0 = 0, tot0 = 0;
-            CK(cudaMemGetInfo(&fr0, &tot0));
+            CK(q36_mem_info(&fr0, &tot0));
             if (n_sess > 1)
                 std::fprintf(stderr, "strata-q36: %d sessions (--batch): %.2f GiB of VRAM each at a context of %d (%.2f GiB in "
                              "all), %.2f GiB free before them\n", n_sess, (double) per / (1 << 30), ctx,
@@ -2220,7 +2244,7 @@ struct Engine {
         load_cur();
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
         size_t fr = 0, tot = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(q36_mem_info(&fr, &tot));
         {   // GDN checkpoints: the two knobs and the geometry each one costs (nothing hardcoded: the runtime's own sizes)
             auto envn = [](const char* name, long long dflt) -> long long {
                 const char* v = std::getenv(name);
@@ -4124,7 +4148,7 @@ static bool open_peer_tier(Model& m, Engine& E, int64_t keep0, std::string& err)
         return false;
     }
     size_t fr = 0, tot = 0;
-    const bool info_ok = cudaMemGetInfo(&fr, &tot) == cudaSuccess;
+    const bool info_ok = q36_mem_info(&fr, &tot) == cudaSuccess;
     if (!info_ok) (void) cudaGetLastError();
     const size_t reserve = (size_t) std::max(0, E.peer_reserve_mib) << 20;
     const size_t budget = fr > reserve ? fr - reserve : 0;
@@ -4260,7 +4284,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         max_layer = std::max(max_layer, L->stride * (size_t) ne);
     }
     size_t fr = 0, tot = 0;
-    CK(cudaMemGetInfo(&fr, &tot));
+    CK(q36_mem_info(&fr, &tot));
     const size_t reserve = (size_t) 768 << 20;
     const size_t budget = vram_gib >= 0 ? (size_t) (vram_gib * (double) (1ull << 30))
                                         : (fr > reserve ? fr - reserve : 0);
@@ -4284,7 +4308,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         }
         m.packed.clear();
         E.reset_graphs();
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(q36_mem_info(&fr, &tot));
         std::fprintf(stderr, "strata-q36: the packed Q8_0 decode copies (%.2f GiB) given back so that every routed "
                      "expert fits in VRAM (STRATA_Q36_KEEP_PACKED=1 keeps them and runs the hybrid mode)\n",
                      (double) packed_bytes / (1 << 30));
@@ -4306,7 +4330,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
             mtp_only = true;
         } else if (total_main + ((size_t) 64 << 20) <= room) {
             E.shrink_att((size_t) 16 << 20);
-            CK(cudaMemGetInfo(&fr, &tot));
+            CK(q36_mem_info(&fr, &tot));
             budget2 = fr > small_reserve ? fr - small_reserve : 0;
             mtp_only = total_main + ((size_t) 64 << 20) <= budget2;
             std::fprintf(stderr, "strata-q36: the experts nearly fit: the attention scores buffer at 64 MB and the VRAM "
@@ -4414,7 +4438,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         const cudaError_t e = cudaMalloc(p, bytes);
         if (e == cudaSuccess) return true;
         size_t free_b = 0, total_b = 0;
-        cudaMemGetInfo(&free_b, &total_b);
+        q36_mem_info(&free_b, &total_b);
         std::fprintf(stderr, "strata-q36: %s allocation failed: need %.1f MiB, free %.1f MiB "
                      "(ctx %d, chunk %zu, top_k %lld, n_embd %lld): %s; try a smaller --prefill chunk, "
                      "a smaller --max-context, --mtp 0, fewer --parallel slots or more free VRAM\n",
@@ -4487,7 +4511,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                 if (hin.allow_drop) {
                     (void) cudaGetLastError();
                     size_t free_b = 0, total_b = 0;
-                    cudaMemGetInfo(&free_b, &total_b);
+                    q36_mem_info(&free_b, &total_b);
                     for (int j = 0; j < b; ++j) {
                         if (E.stage[j]) { cudaFree(E.stage[j]); E.stage[j] = nullptr; }
                     }
@@ -4502,7 +4526,7 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
                     break;
                 }
                 size_t free_b = 0, total_b = 0;
-                cudaMemGetInfo(&free_b, &total_b);
+                q36_mem_info(&free_b, &total_b);
                 const char* what = b == 0 ? "prompt staging (E.stage[0])" : "prompt staging (E.stage[1])";
                 std::fprintf(stderr, "strata-q36: %s allocation failed: need %.1f MiB, free %.1f MiB "
                              "(ctx %d, chunk %zu, top_k %lld, n_embd %lld): %s; try a smaller --prefill chunk, "
@@ -5476,7 +5500,7 @@ int strata::qwen35::run(int argc, char** argv) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
         size_t fr = 0, tot = 0, experts = 0;
-        CK(cudaMemGetInfo(&fr, &tot));
+        CK(q36_mem_info(&fr, &tot));
         for (const Layer& L : m.layers) experts += L.stride * (size_t) m.g.n_expert;
         const size_t fr_raw = fr;   // before the packed Q8_0 copies count as given back
         // (the MTP block's experts can go to the CPU, the packed Q8_0 copies can be given back: see place_experts)

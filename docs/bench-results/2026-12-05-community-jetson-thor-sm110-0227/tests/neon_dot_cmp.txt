@@ -1,0 +1,12 @@
+  MISMATCH q8_0_q8_0 nb=8 wmode=0: oracle 0x1.8ba6p+38 (52c5d300) opt 0x1.8ba604p+38 (52c5d302)
+  MISMATCH q8_0_q8_0 nb=8 wmode=0: oracle 0x1.984b0ap+21 (4a4c2585) opt 0x1.984b08p+21 (4a4c2584)
+  MISMATCH q8_0_q8_0 nb=5 wmode=0: oracle 0x1.99de1ep+19 (494cef0f) opt 0x1.99de1ap+19 (494cef0d)
+FAIL q8_0_q8_0    1200000 rows: 76151 mismatches (0 NaN-vs-NaN)
+ok   dispatcher kernel "neon_q8_0_q8_0" equals the oracle (0 / 2000 differ)
+ok   q4_K_q8_K    1200000 rows: 0 mismatches (0 NaN-vs-NaN)
+ok   dispatcher kernel "neon_q4_K_q8_K" equals the oracle (0 / 2000 differ)
+ok   q5_K_q8_K    1200000 rows: 0 mismatches (0 NaN-vs-NaN)
+ok   dispatcher kernel "neon_q5_K_q8_K" equals the oracle (0 / 2000 differ)
+ok   iq4_xs_q8_K  1200000 rows: 0 mismatches (0 NaN-vs-NaN)
+ok   dispatcher kernel "neon_iq4_xs_q8_K" equals the oracle (0 / 2000 differ)
+FAILED

@@ -1,0 +1,5 @@
+pool_cores_test: 14 logical processors
+pool_cores_test: 14 logical processors, 14 physical cores by sysfs sibling lists, 14 by the pool's key
+  default: CPU workers on logical processors 1,2 (2 workers, one per physical core; host on 0)
+  list 3,1: CPU workers on logical processors 3,1 (2 workers, your --pool-cores list, one per physical core; host on 0)
+pool_cores_test: OK
