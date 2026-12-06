@@ -61,7 +61,11 @@ struct GdnGroups {
 /// same arithmetic as one call each: bit-identical).  `commit`: every group keeps *keep[i] tokens, no outputs used.
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
                           const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
-                          void* stream);
+                          void* stream, bool state_only = false);
+/// gdn_step_norm_groups with fused Q8_1 quantization (STRATA_QFUSE) when !commit and xq_out != nullptr.
+void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,
+                             const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, bool commit,
+                             void* stream, bool state_only, void* xq_out);
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_out = nullptr);
@@ -141,13 +145,19 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr,
                    bool allow_partial = false);
 #ifdef STRATA_Q4_OPT
-/// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
+/// Fused router top-8 (256 experts) + all-resident plan in a single launch (n_tok in 1..8, or 1..64 LPT-sorted when STRATA_VERIFY_MAX_T>=16); alesha-pro/Strata qwen4-opt.  CUDA sm_70+ only:
 /// `route_and_plan_256x8_supported()` says whether the device takes it (false on HIP and on Pascal, the two-launch path runs there).
 bool route_and_plan_256x8_supported();
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err = nullptr);
+/// Fused single-row MTP greedy argmax + top-1 softmax probability + optional dvocab map + R_src->R_dst select.
+void mtp_greedy_select_prob(const float* logits, int n_vocab, const int32_t* dvocab,
+                            const float* R_src, int64_t R_stride, const int32_t* row_dev,
+                            float* R_dst, int32_t* out_ids, float* out_probs,
+                            int32_t* tok_dst, int32_t* m_out, int j, float* m_prob,
+                            void* scratch, void* stream);
 #endif
 /// Partial-VRAM on-device hit plan (`STRATA_VERIFY_DEVICE_HITS=1`, `--pcie-frac 0`, CUDA / HIP): groups only the
 /// resident routed experts (`res_layer[e] >= 0`) in first-occurrence routing order into `plan` (`counts = {hit_groups,

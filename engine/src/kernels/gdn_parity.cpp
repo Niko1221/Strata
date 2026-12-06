@@ -100,9 +100,11 @@ double rel_l1(const std::vector<float>& a, const std::vector<float>& b) {
 int main(int argc, char** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);   // (progress lines survive a crash)
     bool selftest = false;
+    bool do_bench = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
-        else { std::fprintf(stderr, "usage: gdn_parity [--selftest]\n"); return 2; }
+        else if (std::string(argv[i]) == "--bench") do_bench = true;
+        else { std::fprintf(stderr, "usage: gdn_parity [--selftest] [--bench]\n"); return 2; }
     }
 
     const int S = 128, h_k = 16, h_v = 48;      // the artifact's real geometry
@@ -617,6 +619,90 @@ int main(int argc, char** argv) {
         else
             std::printf("  %-42s skipped (the per-layer commit is not the state-only kernel here)\n", "gdn_commit_layers");
         bad += lb_bad;
+    }
+
+    // ================= 7. Wide-T (T=16, 32, 64) bitwise check + optional --bench =================
+    if constexpr (strata::kernels::kVerifyMaxT >= 16) {
+        cudaStream_t wst = nullptr;
+        check(cudaStreamCreate(&wst), "wstr");
+        const int h_k_w = 16, h_v_w = 32;
+        const int qk = S * h_k_w, vd = S * h_v_w, C = 2 * qk + vd;
+        const int ts[] = {2, 4, 8, 16, 32, 64};
+        int w_bad = 0, w_n = 0;
+        for (int T : ts) {
+            if (T > strata::kernels::kVerifyMaxT) continue;
+            std::vector<float> st0((size_t) S * h_v_w * S), hb((size_t) T * C), gt((size_t) T * h_v_w),
+                bt((size_t) T * h_v_w), zv((size_t) T * vd), gm(S, 1.0f);
+            for (auto& x : st0) x = gauss(rng) * 0.1f;
+            for (auto& x : hb) x = gauss(rng) * 0.1f;
+            for (auto& x : gt) x = -(0.5f + (float) (rng() % 100) / 50.0f);
+            for (auto& x : bt) x = (float) (rng() % 100) / 100.0f;
+            for (auto& x : zv) x = gauss(rng);
+            for (auto& x : gm) x = 0.5f + (float) (rng() % 100) / 100.0f;
+            float *d_st = nullptr, *d_sr = nullptr, *d_h = nullptr, *d_g = nullptr, *d_b = nullptr,
+                  *d_z = nullptr, *d_gm = nullptr, *d_y = nullptr, *d_yr = nullptr;
+            void *d_q = nullptr, *d_qr = nullptr;
+            const size_t qb = strata::kernels::native_q8_1_bytes(vd, T);
+            check(cudaMalloc(&d_st, st0.size() * 4), "wst"); check(cudaMalloc(&d_sr, st0.size() * 4), "wsr");
+            check(cudaMalloc(&d_h, hb.size() * 4), "wh"); check(cudaMalloc(&d_g, gt.size() * 4), "wg");
+            check(cudaMalloc(&d_b, bt.size() * 4), "wb"); check(cudaMalloc(&d_z, zv.size() * 4), "wz");
+            check(cudaMalloc(&d_gm, gm.size() * 4), "wgm"); check(cudaMalloc(&d_y, (size_t) T * vd * 4), "wy");
+            check(cudaMalloc(&d_yr, (size_t) T * vd * 4), "wyr");
+            check(cudaMalloc(&d_q, qb), "wq"); check(cudaMalloc(&d_qr, qb), "wqr");
+            check(cudaMemcpy(d_st, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "wcst");
+            check(cudaMemcpy(d_sr, st0.data(), st0.size() * 4, cudaMemcpyHostToDevice), "wcsr");
+            check(cudaMemcpy(d_h, hb.data(), hb.size() * 4, cudaMemcpyHostToDevice), "wch");
+            check(cudaMemcpy(d_g, gt.data(), gt.size() * 4, cudaMemcpyHostToDevice), "wcg");
+            check(cudaMemcpy(d_b, bt.data(), bt.size() * 4, cudaMemcpyHostToDevice), "wcb");
+            check(cudaMemcpy(d_z, zv.data(), zv.size() * 4, cudaMemcpyHostToDevice), "wcz");
+            check(cudaMemcpy(d_gm, gm.data(), gm.size() * 4, cudaMemcpyHostToDevice), "wcgm");
+            // Reference: single-token fused_gdn_step_norm loop + native_quantize_q8_1
+            for (int t = 0; t < T; ++t) {
+                const float* ht = d_h + (size_t) t * C;
+                strata::kernels::fused_gdn_step_norm(d_sr, ht, ht + qk, ht + 2 * qk, d_g + (size_t) t * h_v_w,
+                                                     d_b + (size_t) t * h_v_w, d_z + (size_t) t * vd, d_gm, 1e-6f,
+                                                     d_yr + (size_t) t * vd, h_k_w, h_v_w, wst);
+            }
+            strata::kernels::native_quantize_q8_1(d_yr, d_qr, vd, T, wst);
+            strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_g, d_b, d_z, d_gm, 1e-6f, d_y, h_k_w, h_v_w, T,
+                                                 nullptr, wst, 0, d_q);
+            check(cudaStreamSynchronize(wst), "wsync");
+            std::vector<float> y((size_t) T * vd), yr((size_t) T * vd);
+            std::vector<uint8_t> q(qb), qr(qb);
+            check(cudaMemcpy(y.data(), d_y, y.size() * 4, cudaMemcpyDeviceToHost), "wdy");
+            check(cudaMemcpy(yr.data(), d_yr, yr.size() * 4, cudaMemcpyDeviceToHost), "wdyr");
+            check(cudaMemcpy(q.data(), d_q, qb, cudaMemcpyDeviceToHost), "wdq");
+            check(cudaMemcpy(qr.data(), d_qr, qb, cudaMemcpyDeviceToHost), "wdqr");
+            const bool ok = (std::memcmp(y.data(), yr.data(), y.size() * 4) == 0) &&
+                            (std::memcmp(q.data(), qr.data(), qb) == 0);
+            ++w_n;
+            if (!ok) {
+                std::printf("    *** wide gdn_step_norm_multi T=%d (h_v=32, qfuse) differs from single-token ***\n", T);
+                ++w_bad;
+            }
+            if (do_bench) {
+                for (int i = 0; i < 20; ++i)
+                    strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_g, d_b, d_z, d_gm, 1e-6f, d_y, h_k_w, h_v_w, T,
+                                                         nullptr, wst, 0, d_q);
+                check(cudaStreamSynchronize(wst), "wbw");
+                cudaEvent_t ea, eb; check(cudaEventCreate(&ea), "wea"); check(cudaEventCreate(&eb), "web");
+                check(cudaEventRecord(ea, wst), "wrea");
+                for (int i = 0; i < 100; ++i)
+                    strata::kernels::gdn_step_norm_multi(d_st, d_h, C, d_g, d_b, d_z, d_gm, 1e-6f, d_y, h_k_w, h_v_w, T,
+                                                         nullptr, wst, 0, d_q);
+                check(cudaEventRecord(eb, wst), "wreb"); check(cudaEventSynchronize(eb), "wseb");
+                float ms = 0; cudaEventElapsedTime(&ms, ea, eb);
+                cudaEventDestroy(ea); cudaEventDestroy(eb);
+                const double us = (double) ms * 1000.0 / 100.0;
+                std::printf("  [bench] gdn_step_norm_multi T=%2d (h_v=32, qfuse): %.2f us/layer (30L = %.3f ms)\n",
+                            T, us, us * 30.0 / 1000.0);
+            }
+            cudaFree(d_st); cudaFree(d_sr); cudaFree(d_h); cudaFree(d_g); cudaFree(d_b);
+            cudaFree(d_z); cudaFree(d_gm); cudaFree(d_y); cudaFree(d_yr); cudaFree(d_q); cudaFree(d_qr);
+        }
+        check(cudaStreamDestroy(wst), "wstrd");
+        std::printf("  %-42s %s (%d cases)\n", "gdn_step_norm_multi wide T=2..64 qfuse", w_bad ? "*** NO ***" : "bitwise", w_n);
+        bad += w_bad;
     }
 
     std::printf("\ngdn: %d failures\n", bad);
