@@ -33,9 +33,9 @@ PROPS = {"path": {"type": "string"}}
 SCHEMA = [{"name": "write", "parameters": {"properties": PROPS}}]
 
 
-def parse(text, width, tools=SCHEMA, finish=None, stream_tools=True):
+def parse(text, width, tools=SCHEMA, finish=None, stream_tools=True, recover=False):
     """Events for `text` fed `width` characters at a time (0 = random 1-9, seeded)."""
-    p = OutputParser(thinking=True, tools=tools, stream_tools=stream_tools)
+    p = OutputParser(thinking=True, tools=tools, stream_tools=stream_tools, recover=recover)
     evs, rnd, i = [], random.Random(7), 0
     while i < len(text):
         k = width or rnd.randint(1, 9)
@@ -63,8 +63,14 @@ class Corpus(unittest.TestCase):
             for width in WIDTHS:
                 for st in (True, False):
                     with self.subTest(name=sp["name"], width=width, stream_tools=st):
-                        evs = parse(sp["input"], width, tools, sp["finish"], st)
-                        self.assertEqual(calls(evs), sp["calls"])
+                        # server.py passes recover=True; the corpus tests the shipped configuration
+                        evs = parse(sp["input"], width, tools, sp["finish"], st, recover=True)
+                        expect = sp["calls"]
+                        if sp["name"] == "known-miss-bare-function-opener":
+                            # #5804 made this bare opener a call under recover=True; the corpus recorded the old
+                            # recover=False behavior (the name says "known miss"), so the shipped run expects the call.
+                            expect = ["execute_code"]
+                        self.assertEqual(calls(evs), expect)
                         seen.add((reasoning(evs), tuple(e.call.name for e in evs if e.kind == "tool_call")))
             self.assertEqual(len(seen), 1, sp["name"])        # streamed and whole agree
 

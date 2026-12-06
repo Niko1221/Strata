@@ -68,6 +68,14 @@ class BareCallInReasoning(unittest.TestCase):
         for evs in self.each("Let me check." + wrapped + wrapped):
             self.assertEqual(calls(evs), [("exec", {"path": "a.py"})] * 2)
 
+    def test_a_call_after_prose_on_the_written_end_marker_line(self):
+        # #8057: the model wrote the marker as text, then prose and a wrapped call on the same line; the stray
+        # closer must not turn the call back into reasoning.
+        marker = "`" + "<" + "/think>" + "`"
+        t = "Plan.\n" + marker + "\nFixing: <tool_call>\n" + PLAIN + "\n</tool_call>"
+        for evs in self.each(t):
+            self.assertEqual(calls(evs), [("exec", {"path": "a.py"})])
+
     def test_the_quote_guards_hold(self):
         for t in ("I would write `" + PLAIN + "` like this.\n</think>\n\nok",
                   "Mid-sentence " + PLAIN + " and on.\n</think>\n\nok",
