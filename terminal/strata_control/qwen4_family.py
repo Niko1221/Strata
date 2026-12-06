@@ -400,7 +400,7 @@ def loop_drops_mtp(build, backend=None, loop=None) -> bool:
 TOKENIZER_FILE = "tokenizer.json"
 CHAT_TEMPLATE_FILE = "chat_template.jinja"
 #: the tokenizer files, in the folder tokenizer/ of the Hugging Face repo (copied unchanged from Qwen/Qwen4-35B-A3B rev 849378c8 tokenizer-compat/, Q4-INTAKE 2026-12-04), pinned (bytes, sha256).
-#: Strata reads tokenizer.json (Tokenizer.from_hf, pre="qwen35"), tokenizer_config.json, chat_template.jinja and generation_config.json (the stop ids 248046 / 248044); tiktoken.model is reference only.
+#: Strata reads tokenizer.json (Tokenizer.from_hf, pre="qwen4"), tokenizer_config.json, chat_template.jinja and generation_config.json (the stop ids 248046 / 248044); tiktoken.model is reference only.
 TOKENIZER_DIR = "tokenizer"
 TOKENIZER_FILES = {
     "tokenizer.json": (13_305_274, "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"),
@@ -408,7 +408,7 @@ TOKENIZER_FILES = {
     "chat_template.jinja": (11_897, "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"),
     "generation_config.json": (201, "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"),
 }
-TOKENIZER_PRE = "qwen35"
+TOKENIZER_PRE = "qwen4"
 TOKENIZER_FIT_NAMES = tuple(TOKENIZER_FILES)
 DEFAULT_CONTEXT = qwen4_fit.DEFAULT_CONTEXT
 CONTEXTS = qwen4_fit.CONTEXTS
