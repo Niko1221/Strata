@@ -1028,7 +1028,7 @@ static int bf16_tc_dsm_ks_mode() {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        maj == 12 && mnr == 0;   // Desktop sm_120 (RTX 5090) default ON; Spark sm_121 excluded
+                        strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026();   // Desktop sm_120 (RTX 5090) default ON; Spark sm_121 excluded
         if (!ok) (void) cudaGetLastError();
         s = ok ? 1 : -1;
         is_5090[dev].store(s, std::memory_order_release);
@@ -1054,8 +1054,10 @@ static bool bf16_tc_dsm_ks_launch(const float* x, int64_t ldx, const uint16_t* w
         probe.dynamicSmemBytes = 0;
         probe.attrs = &pattr;
         probe.numAttrs = 1;
-        int max_c = 0;
-        const bool ok = cudaFuncGetAttributes(&fa, bf16_gemm_tc_dsm_ks_kernel<NTILES, KS>) == cudaSuccess &&
+        int ma = 0, max_c = 0;
+        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        strata::cc_major_of(ma) >= 9 &&
+                        cudaFuncGetAttributes(&fa, bf16_gemm_tc_dsm_ks_kernel<NTILES, KS>) == cudaSuccess &&
                         fa.binaryVersion >= 90 && fa.ptxVersion >= 90 &&
                         cudaOccupancyMaxActiveClusters(&max_c, bf16_gemm_tc_dsm_ks_kernel<NTILES, KS>, &probe) == cudaSuccess &&
                         max_c >= 1;

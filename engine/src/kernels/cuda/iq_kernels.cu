@@ -7401,7 +7401,7 @@ bool native_expert_sh9_enabled() {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        maj == 12 && mnr == 0;   // RTX 5090 / desktop sm_120 only
+                        strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026();   // RTX 5090 / desktop sm_120 only
         (void) cudaGetLastError();
         cur = ok ? 2 : 1;
         per_dev[dev].store(cur, std::memory_order_release);

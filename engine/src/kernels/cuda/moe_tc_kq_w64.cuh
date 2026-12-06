@@ -16,6 +16,8 @@
 
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
 
+#include "strata/core/sm120_series.hpp"
+
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -724,7 +726,7 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
         const bool ok_bin = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                             cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
                             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                            maj >= 8 && sms > 0 &&
+                            strata::cc_major_of(maj) >= 8 && sms > 0 &&
                             cudaFuncGetAttributes(&fa, moe_tc_kq_gu_kernel<kW64TcQ4K>) == cudaSuccess &&
                             fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
         if (!ok_bin) {
@@ -732,7 +734,7 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
             c = -1;
         } else {
             sm_cache[dev].store(sms, std::memory_order_relaxed);
-            c = (maj == 12 && mnr == 0) ? 2 : 1;   // Desktop sm_120 default ON; sm_121 Spark opt-in only
+            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026()) ? 2 : 1;   // Desktop sm_120 default ON; sm_121 Spark opt-in only
         }
         cap[dev].store(c, std::memory_order_release);
     }
