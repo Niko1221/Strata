@@ -5047,8 +5047,7 @@ int main(int argc, char **argv) try {
         return mib + 64;   // a margin for the allocator
     };
     if (o.expert_cache < 0) {
-        size_t free_b = 0, total_b = 0;
-        free_b = strata::core::device_free_bytes(); (void) total_b;
+        const size_t free_b = strata::core::expert_cache_available_bytes();
         // Plan v0.3 P5: the batched prompt path's chunk buffers are allocated later, so they are reserved here -
         // under WDDM an over-subscribed allocation does not fail, it pages to system memory and crawls.
         // (with borrowing - the default with a profile - the prompt path lends cache slots instead; `pf_borrow` is
@@ -5241,8 +5240,7 @@ int main(int argc, char **argv) try {
                          (double) ((uint64_t) q * per_layer_bytes) / 1073741824.0);
         }
     } else if (native_pack && o.expert_cache > 0 && !profile.empty()) {
-        size_t free_b = 0, total_b = 0;
-        free_b = strata::core::device_free_bytes(); (void) total_b;
+        const size_t free_b = strata::core::expert_cache_available_bytes();
         const auto& lay = strata::kernels::cpu::expert_layout();
         const uint64_t budget = (uint64_t) o.expert_cache * lay.max_blob;   // what the uniform sizing granted
         uint64_t used = 0;
@@ -5330,7 +5328,7 @@ int main(int argc, char **argv) try {
         // #5578: the cache is one allocation (no segmented cache on Level Zero yet), so an auto cache larger than the GPU's
         // largest single allocation cannot be had: size it to that limit at once and say so, instead of two failed tries
         // ending at three quarters of three quarters of it ("cudaMalloc(7.06 GiB) failed: no error" on a 16 GB A770)
-        if (auto_cache && !o.vram_elastic) {
+        if (auto_cache && !o.vram_elastic && !strata::core::sycl_fixed_expert_cache_enabled()) {
             const uint64_t max_alloc = strata::device_max_alloc(dpct::get_in_order_queue());
             const int64_t before = cache_bytes();
             if (max_alloc > (64ull << 20) && before > (int64_t) max_alloc && shrink_to((int64_t) max_alloc - (32ll << 20)))
@@ -5392,8 +5390,7 @@ int main(int argc, char **argv) try {
             if (!auto_cache || attempt - failed >= 6) break;
             if (uint8_t* slot0 = xcache.device_slot(0)) strata::big_fill_zero(dpct::get_in_order_queue(), slot0, (size_t)xcache.bytes());
             dpct::get_current_device().queues_wait_and_throw();
-            size_t free_b = 0, total_b = 0;
-            free_b = strata::core::device_free_bytes(); (void) total_b;
+            const size_t free_b = strata::core::expert_cache_available_bytes();
             const int64_t want = ((int64_t) o.vram_reserve_mib << 20) + pipe_first;
             if ((int64_t) free_b >= want - (64ll << 20)) break;
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
@@ -5413,6 +5410,8 @@ int main(int argc, char **argv) try {
                          o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
     }
     if (o.expert_cache > 0) {
+        if (strata::core::sycl_fixed_expert_cache_enabled() && !o.vram_elastic)
+            std::fprintf(stderr, "strata generate: Level Zero expert cache uses a fixed virtual range with 1 GiB physical chunks\n");
         std::fprintf(stderr, "strata generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
                      (long long) xcache.slots(), xcache.gib());
         // #4698: STRATA_VERIFY_NO_HOST=1 with the host arena (no --stream-experts) and fewer slots than experts: no host serves the rest and the device plan
