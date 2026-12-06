@@ -265,6 +265,11 @@ struct Up {
     CardW& c;
     Store* store = nullptr;               // the lab's holder: the shared memory instead of cudaMalloc / cudaHostAlloc
     std::vector<void*>* track = nullptr;  // a worker placing its experts: what it allocates (Model::free_experts)
+#if FNX_SM75_MEMORY
+    const std::vector<std::vector<char>>* static_res = nullptr;
+    int static_layer = -1;
+    std::vector<Model::ColdExpertBuffer>* cold_expert_buffers = nullptr;
+#endif
     template <typename T> T* put(const void* host, size_t bytes) {
         void* d = nullptr;
         if (store) d = store->dev(c.dev, bytes);
@@ -274,6 +279,12 @@ struct Up {
         c.bytes += bytes;
         return (T*) d;
     }
+#if FNX_SM75_MEMORY
+    template <typename T> void table(T*& dst, const void* host, size_t bytes) {
+        if (!dst) dst = put<T>(host, bytes);
+        else ck(cudaMemcpy((void*) dst, host, bytes, cudaMemcpyHostToDevice), "refresh expert table");
+    }
+#endif
     // a norm as the window reads it: exactly n floats. A tensor of another width would feed garbage rows silently;
     // the whole tensor must match, so extra rows fail too (the window never reads them)
     float* f32(const Tensor& t, size_t n) {
@@ -286,7 +297,11 @@ struct Up {
     // where a tensor's routed experts are assembled: with an ExpertCache (host_of) their mapped page-locked host copy,
     // else tmp
     uint8_t* expert_buf(size_t bytes, const char** host_of, std::vector<uint8_t>& tmp) {
+#if FNX_SM75_MEMORY
+        if (!host_of || static_res) {
+#else
         if (!host_of) {
+#endif
             tmp.resize(bytes);
             return tmp.data();
         }
@@ -301,6 +316,34 @@ struct Up {
     // routed experts (h from expert_buf: every expert's matrix, stride bytes apart): to VRAM at p, or with an
     // ExpertCache each one's address in host_of (the layer's row of the card's host addresses)
     void place(DW& w, const uint8_t* h, size_t bytes, size_t stride, const char** host_of) {
+#if FNX_SM75_MEMORY
+        if (static_res && host_of) {
+            const auto& res = static_res->at((size_t) static_layer);
+            const size_t count = bytes / stride;
+            if (res.size() != count) throw std::runtime_error("static experts: residency shape");
+            const size_t hot = std::count(res.begin(), res.end(), (char) 1), cold = count - hot;
+            uint8_t* hp = nullptr;
+            uint8_t* dp = nullptr;
+            if (cold) {
+                ck(cudaHostAlloc((void**) &hp, cold * stride, cudaHostAllocMapped), "static experts: cold host copy");
+                Model::ColdExpertBuffer buffer(hp);
+                ck(cudaHostGetDevicePointer((void**) &dp, hp, 0), "static experts: mapped pointer");
+                cold_expert_buffers->push_back(std::move(buffer));
+                c.host_bytes += cold * stride;
+            }
+            std::vector<uint8_t> packed(hot * stride);
+            size_t ih = 0, ic = 0;
+            for (size_t e = 0; e < count; ++e) {
+                if (res[e]) std::memcpy(packed.data() + ih++ * stride, h + e * stride, stride);
+                else std::memcpy(hp + ic++ * stride, h + e * stride, stride);
+            }
+            const uint8_t* gpu = hot ? put<uint8_t>(packed.data(), packed.size()) : nullptr;
+            ih = ic = 0;
+            for (size_t e = 0; e < count; ++e)
+                host_of[e] = (const char*) (res[e] ? gpu + ih++ * stride : dp + ic++ * stride);
+            return;
+        }
+#endif
         if (!host_of) {
             w.p = put<uint8_t>(h, bytes);
             return;
@@ -310,6 +353,68 @@ struct Up {
         else ck(cudaHostGetDevicePointer(&dp, (void*) h, 0), "place: mapped pointer");
         for (size_t e = 0; e < bytes / stride; ++e) host_of[e] = (const char*) dp + e * stride;
     }
+#if FNX_SM75_MEMORY
+    // Fixed hot experts have no RAM duplicate. Only cold experts use CLOCK slots.
+    // Virtual slot IDs >= n_slots keep hot experts out of the miss list; their
+    // reference bytes exist, but CLOCK only visits the physical [0,n_slots) range.
+    void static_cache(const std::vector<std::vector<char>>& res, const std::vector<const char*>& hgu,
+                      const std::vector<const char*>& hdn) {
+        ExpertCache& ec = c.ec;
+        ec.fixed_residency = true;
+        ec.n_pools = 1;
+        int cold = 0;
+        for (const auto& layer : res) cold += (int) std::count(layer.begin(), layer.end(), char{0});
+        // If every cold expert fits, every lookup hits and CLOCK never needs a victim.
+        ec.n_slots = ec.n[0] = std::min(cold, EXPERT_WINDOW_SLOTS);
+        if (env_int("FNX_PF_DECODE_CACHE", 0)) ec.max_extra_slots = cold - ec.n_slots;
+        size_t gu_max = 0, dn_max = 0;
+        for (const LayerW& L : c.L) gu_max = std::max(gu_max, L.gu_e_stride), dn_max = std::max(dn_max, L.down_e_stride);
+        ec.dn_off[0] = gu_max;
+        ec.slot_bytes[0] = gu_max + dn_max;
+        if (!ec.pool[0]) {
+            ck(cudaMalloc((void**) &ec.pool[0], ec.n_slots * ec.slot_bytes[0]), "cold expert cache");
+            c.bytes += ec.n_slots * ec.slot_bytes[0];
+        }
+        std::vector<int> slots(hgu.size(), -1), owner;
+        std::vector<const char*> epg(hgu), epd(hdn);
+        for (size_t i = 0; i < hgu.size(); ++i) {
+            const int l = (int) i / NEXP, e = (int) i % NEXP;
+            if (res[(size_t) l][(size_t) e]) slots[i] = ec.n_slots + ec.max_extra_slots + (int) i;
+            else if ((int) owner.size() < ec.n_slots) {
+                const int s = (int) owner.size();
+                owner.push_back((int) i);
+                slots[i] = s;
+                char* at = ec.pool[0] + s * ec.slot_bytes[0];
+                ck(cudaMemcpy(at, hgu[i], c.L[l].gu_e_stride, cudaMemcpyDefault), "cold cache: gate/up");
+                ck(cudaMemcpy(at + gu_max, hdn[i], c.L[l].down_e_stride, cudaMemcpyDefault), "cold cache: down");
+                epg[i] = at; epd[i] = at + gu_max;
+            }
+        }
+        table(ec.ep_gu, epg.data(), epg.size() * sizeof(char*));
+        table(ec.ep_dn, epd.data(), epd.size() * sizeof(char*));
+        table(ec.host_gu, hgu.data(), hgu.size() * sizeof(char*));
+        table(ec.host_dn, hdn.data(), hdn.size() * sizeof(char*));
+        table(ec.slot_of, slots.data(), slots.size() * sizeof(int));
+        owner.resize(ec.n_slots + ec.max_extra_slots, -1);
+        table(ec.owner, owner.data(), owner.size() * sizeof(int));
+        const std::vector<unsigned char> ref(owner.size() + hgu.size(), 0);
+        table(ec.ref, ref.data(), ref.size());
+        const int zero[EC_POOLS] = {};
+        if (ec.max_extra_slots) {
+            ec.extra_count = put<int>(zero, sizeof(int));
+            const std::vector<char*> empty(ec.max_extra_slots, nullptr);
+            ec.extra_slots = put<char*>(empty.data(), empty.size() * sizeof(char*));
+        }
+        table(ec.hand, zero, sizeof zero);
+        table(ec.lent, zero, sizeof zero);
+        c.ec_owner0 = owner;
+        c.ec_slot0 = slots;
+        for (int l = 0; l < NL; ++l) {
+            c.L[l].gu_e.ep = ec.ep_gu + l * NEXP;
+            c.L[l].down_e.ep = ec.ep_dn + l * NEXP;
+        }
+    }
+#endif
     // the card's ExpertCache: a slot for each resident expert (res) in its size's pool, filled from its host copy; the
     // layers' tables. With arena_score (FNX_ARENA) the largest pool's slots go coldest first and are neither allocated
     // nor filled here: the engine puts them in its arena (Engine::arena_fill); until then its experts point at RAM
@@ -756,9 +861,28 @@ void load_layers_27b(Stager& st, CardW& c, Up& up, const std::vector<int>& conv_
 // once this card is through with it.
 // host_experts: every routed expert to a host copy (an ExpertCache, or the lab's holder); store: the holder's shared memory
 void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resident, const std::vector<double>* arena_score,
-               Store* store, bool host_experts) {
+               Store* store, bool host_experts
+#if FNX_SM75_MEMORY
+               , std::vector<Model::ColdExpertBuffer>& cold_expert_buffers
+#endif
+               ) {
     ck(cudaSetDevice(c.dev), "cudaSetDevice");
     Up up{c, store};
+#if FNX_SM75_MEMORY
+    const bool fixed = env_int("FNX_STATIC_EXPERTS", 0) != 0;
+    if (fixed) {
+        if (store || arena_score || resident.empty())
+            throw std::runtime_error("FNX_STATIC_EXPERTS needs a plain load, FNX_ARENA=0 and an expert RAM budget");
+        // A zero RAM budget uses the ordinary contiguous device weights.
+        host_experts = std::any_of(resident.begin(), resident.end(), [](const auto& layer) {
+            return std::find(layer.begin(), layer.end(), char{0}) != layer.end();
+        });
+        if (host_experts) {
+            up.static_res = &resident;
+            up.cold_expert_buffers = &cold_expert_buffers;
+        }
+    }
+#endif
     auto L = [&](int l, const char* s) -> const Tensor& { return st.t(l, "blk." + std::to_string(l) + "." + s); };
     // recurrent channel lists: q, k for this card's key heads; v for its value heads (s * NKH + k)
     std::vector<int> qch, kch, vch, vblocks;
@@ -806,6 +930,9 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     std::vector<const char*> hgu(host_experts ? (size_t) NL * NEXP : 0), hdn(hgu.size());   // the experts' host copies
     for (int l = 0; l < NL; ++l) {
         LayerW& w = c.L[l];
+#if FNX_SM75_MEMORY
+        up.static_layer = l;
+#endif
         const char** hg = host_experts ? hgu.data() + (size_t) l * NEXP : nullptr;
         const char** hd = host_experts ? hdn.data() + (size_t) l * NEXP : nullptr;
         const char* hp[2] = {"hc_attn_", "hc_ffn_"};
@@ -887,7 +1014,19 @@ void load_card(Stager& st, CardW& c, const std::vector<std::vector<char>>& resid
     c.head_up = up.q8split(st.t(NL, "output_hc_up.weight"));
     c.out = up.dense(up.rows(st.t(NL, "output.weight"), range(c.v0, c.v1)));
     st.done(NL);
+#if FNX_SM75_MEMORY
+    if (fixed) {
+        if (host_experts) {
+            up.static_cache(resident, hgu, hdn);
+            c.ec_host_gu = std::move(hgu);
+            c.ec_host_dn = std::move(hdn);
+        }
+        std::fprintf(stderr, "fnx: card %d: fixed expert placement, %zu MiB of cold host copies, %zu MiB device weights\n",
+                     c.dev, c.host_bytes >> 20, c.bytes >> 20);
+    } else if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
+#else
     if (!resident.empty()) {   // tracked, so the engine can place them again with more in RAM (Engine: VRAM short)
+#endif
         const size_t before = c.bytes;
         Up ue{c, store, &c.expert_mem};
         ue.expert_cache(resident, hgu, hdn, arena_score);
@@ -1370,10 +1509,23 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
         const auto t0 = std::chrono::steady_clock::now();
         // the PLE table first: the host reads about 24 scattered rows of it a token against one row of the token embedding, so when only part fits it is the part
         // that matters (measured on 2x A6000: with the unlocked pages dropped, locking the token embedding alone left prompts at 160 tokens/s, 4K, against 2,996 locked)
+#if FNX_SM75_MEMORY
+        const bool direct_ple = env_int("FNX_PLE_DIRECT",0) != 0;
+        const bool all = (direct_ple ? lock_tables({tok_embd}) : lock_tables({ple_table, tok_embd})).empty();
+        if (direct_ple)
+            std::fprintf(stderr,"fnx: %s (%.1f GB) %s in RAM in %.1f s; PLE uses the direct row reader\n",
+                         tok_embd->name.c_str(),tok_embd->nbytes/1e9,all?"locked":"read",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now()-t0).count());
+        else
+            std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
+                         (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+#else
         const bool all = lock_tables({ple_table, tok_embd}).empty();
         std::fprintf(stderr, "fnx: %s and %s (%.1f GB) %s in RAM in %.1f s\n", tok_embd->name.c_str(), ple_table->name.c_str(),
                      (tok_embd->nbytes + ple_table->nbytes) / 1e9, all ? "locked" : "read",
                      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+#endif
     }
     for (int64_t v : g.ia(p + "ple.layer_multipliers")) ple_mult.push_back((uint64_t) v);
     for (int64_t v : g.ia(p + "ple.head_offsets")) ple_off.push_back((uint64_t) v);
@@ -1487,17 +1639,32 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     if (how == Load::PLAIN) choose_residency();   // the holder leaves that to its workers: every expert to a host copy
 #endif
     const auto t0 = std::chrono::steady_clock::now();
+#if FNX_SM75_MEMORY
+    // Both cards slice the same layer. Once both finish, its input buffer can
+    // serve the next layer without holding extra groups beside pinned experts.
+    const int ahead = env_int("FNX_STATIC_EXPERTS", 0) ? 1 : 3;
+    Stager st(g, stage_groups(g), NCARD, ahead);
+#else
     Stager st(g, stage_groups(g), NCARD);
+#endif
     std::vector<std::thread> th;
     std::vector<std::string> errs(NCARD);
     for (int c = 0; c < NCARD; ++c)
         th.emplace_back([&, c] {
             try {
                 load_card(st, cards[c], resident, arena ? &score : nullptr, how == Load::HOLD ? store : nullptr,
-                          how == Load::HOLD || !resident.empty());
+                          how == Load::HOLD || !resident.empty()
+#if FNX_SM75_MEMORY
+                          , cold_expert_buffers[c]
+#endif
+                          );
             } catch (const std::exception& e) {
                 errs[c] = e.what();
+#if FNX_SM75_MEMORY
+                st.abort("card " + std::to_string(c) + ": " + errs[c]);   // wake consumers with the original error
+#else
                 st.abort("card " + std::to_string(c) + " failed");   // the other cards wait on groups no one gives back
+#endif
             }
         });
     for (auto& t : th) t.join();
@@ -1510,6 +1677,12 @@ Model::Model(const std::string& path, Load how, Store* store, const std::string*
     std::fprintf(stderr, "fnx: weights read in %.1f s of reading (%.1f GB from the disk%s, %.1f GB from the page cache), placed in %.1f s\n",
                  st.read_seconds(), disk, rate, cache, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
+
+#if FNX_SM75_MEMORY
+void Model::ColdExpertFree::operator()(void* ptr) const noexcept {
+    cudaFreeHost(ptr);
+}
+#endif
 
 void Model::choose_residency() {
     resident.clear();
@@ -1653,7 +1826,14 @@ void card_fields(CardW& c, F f) {
         f(c.ple_norm_query), f(c.ple_norm_conv), f(c.ple_conv), f(c.bytes), f(c.host_bytes);
 }
 #if !FNX_27B   // the 27B has no holder (plain loads only)
-static_assert(sizeof(CardW) == 896, "CardW changed: put what load_card stores in card_fields, then update this size");
+#if FNX_SM75_MEMORY
+// Fixed expert placement is plain-load only. Its 24 bytes of device cache
+// bookkeeping belong to the live model and have no fields in the holder image.
+constexpr size_t card_bytes = 920;
+#else
+constexpr size_t card_bytes = 896;
+#endif
+static_assert(sizeof(CardW) == card_bytes, "CardW changed: put what load_card stores in card_fields, then update this size");
 #endif
 // every address load_card stores, in a card and in a layer: a worker moves them to where it mapped the holder's memory
 template <typename F>

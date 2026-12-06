@@ -4,6 +4,9 @@
 #pragma once
 
 #include <cstdint>
+#if FNX_SM75_MEMORY
+#include <memory>
+#endif
 #include <string>
 #include <vector>
 
@@ -95,6 +98,12 @@ struct DW {
 // follow. All device memory; the same steps on every card.
 constexpr int EC_POOLS = 4;
 struct ExpertCache {
+#if FNX_SM75_MEMORY
+    bool fixed_residency = false;
+    int max_extra_slots = 0;
+    int* extra_count = nullptr;        // device value so captured graphs see each phase transition
+    char** extra_slots = nullptr;      // addresses in idle prompt buffers and free KV pages
+#endif
     int n_slots = 0;                     // all pools'
     int n_pools = 0;
     int pool_of[NL] = {};                // each layer's pool
@@ -238,6 +247,12 @@ struct Store;
 // here by this process's settings)
 enum class Load { PLAIN, HOLD, ATTACH };
 struct Model {
+#if FNX_SM75_MEMORY
+    struct ColdExpertFree { void operator()(void* ptr) const noexcept; };
+    using ColdExpertBuffer = std::unique_ptr<void, ColdExpertFree>;
+    // Each load worker owns its card's vector. Storage outlives the card tables.
+    std::vector<ColdExpertBuffer> cold_expert_buffers[NCARD];
+#endif
     Gguf g;
     std::vector<CardW> cards;
     const Tensor* tok_embd = nullptr;  // stays in the mapping: rows are gathered on the host

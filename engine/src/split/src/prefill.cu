@@ -11,6 +11,10 @@
 #include "engine.hpp"
 #include "engine_impl.hpp"
 #include "env.hpp"
+#if FNX_SM75_MEMORY
+#include "cuda/reclaim_experts.cuh"
+#include <exception>
+#endif
 #include "pf_ring_plan.hpp"
 #if FNX_HIP
 #include "hip/rccl.h"
@@ -1259,6 +1263,84 @@ void Engine::prefill_stages() {
     }
 }
 
+#if FNX_SM75_MEMORY
+void Engine::lend_decode_storage() {
+    if (warming_ || pf_.empty() || lanes_.size() != 1 || !m_.cards[0].ec.max_extra_slots ||
+        pos_ < 4096 || borrowed_slots_[0] || borrowed_slots_[1]) return;
+    const long long keep = env_int("FNX_PF_DECODE_CACHE_KV_KEEP_PAGES", 8192 / KVP_POS + 2);
+    if (keep < 1) throw std::runtime_error("FNX_PF_DECODE_CACHE_KV_KEEP_PAGES must be positive");
+    const size_t pages = env_int("FNX_PF_DECODE_CACHE_KV", 0) && free_pages_.size() > (size_t) keep
+                             ? free_pages_.size() - (size_t) keep : 0;
+    std::vector<char*> slots[NCARD];
+    size_t used_pages = 0;
+    for (int c = 0; c < NCARD; ++c) {
+        const ExpertCache& ec = m_.cards[c].ec;
+        const size_t span = (ec.slot_bytes[0] + 255) & ~size_t(255);
+        auto carve = [&](char* start, size_t bytes) {
+            const size_t n = std::min(bytes / span, (size_t) ec.max_extra_slots - slots[c].size());
+            for (size_t i = 0; i < n; ++i) slots[c].push_back(start + i * span);
+            return n * span;
+        };
+        for (char* stage : pf_[c]->stage) carve(stage, pf_[c]->stage_bytes);
+        const size_t page_bytes = cb_[c]->pg.page * sizeof(uint16_t);
+        for (size_t i = 0; i < pages && slots[c].size() < (size_t) ec.max_extra_slots;) {
+            size_t end = i + 1;
+            while (end < pages && free_pages_[end] == free_pages_[end - 1] - 1) ++end;
+            // Allocate from the high end of this descending run so the prefix
+            // removed from the free list covers every address that gets published.
+            const size_t limit = std::min((end - i) * page_bytes / span, (size_t) ec.max_extra_slots - slots[c].size());
+            const size_t take = (limit * span + page_bytes - 1) / page_bytes;
+            if (take) {
+                const int low = free_pages_[i + take - 1];
+                carve(reinterpret_cast<char*>(cb_[c]->pool) + (size_t) low * page_bytes, take * page_bytes);
+                used_pages = std::max(used_pages, i + take);
+            }
+            i = end;
+        }
+    }
+    // Prepare both address tables before either CLOCK hand can reach them.
+    for (int c = 0; c < NCARD; ++c) {
+        if (slots[c].empty()) continue;
+        ckc(cudaSetDevice(cb_[c]->dev), "lend expert slots: device");
+        ckc(cudaDeviceSynchronize(), "lend expert slots: idle");
+        ckc(cudaMemcpy(m_.cards[c].ec.extra_slots, slots[c].data(), slots[c].size() * sizeof(char*),
+                       cudaMemcpyHostToDevice), "lend expert slots: addresses");
+    }
+    borrowed_pages_.assign(free_pages_.begin(), free_pages_.begin() + used_pages);
+    free_pages_.erase(free_pages_.begin(), free_pages_.begin() + used_pages);
+    try {
+        for (int c = 0; c < NCARD; ++c) {
+            if (slots[c].empty()) continue;
+            borrowed_slots_[c] = (int) slots[c].size();
+            ckc(cudaSetDevice(cb_[c]->dev), "lend expert slots: device");
+            ckc(cudaMemcpy(m_.cards[c].ec.extra_count, &borrowed_slots_[c], sizeof(int), cudaMemcpyHostToDevice),
+                "lend expert slots: count");
+        }
+    } catch (...) {
+        reclaim_decode_storage();
+        throw;
+    }
+}
+
+void Engine::reclaim_decode_storage() {
+    for (int c = 0; c < NCARD; ++c) {
+        const int n = borrowed_slots_[c];
+        if (!n) continue;
+        ckc(cudaSetDevice(cb_[c]->dev), "reclaim expert slots: device");
+        ckc(cudaDeviceSynchronize(), "reclaim expert slots: idle");
+        reclaim_expert_slots<<<(n + 255) / 256, 256>>>(m_.cards[c].ec, n);
+        ckc(cudaGetLastError(), "reclaim expert slots");
+        ckc(cudaDeviceSynchronize(), "reclaim expert slots: finish");
+        borrowed_slots_[c] = 0;
+    }
+    if (!borrowed_pages_.empty()) {
+        free_pages_.insert(free_pages_.end(), borrowed_pages_.begin(), borrowed_pages_.end());
+        borrowed_pages_.clear();
+        std::sort(free_pages_.begin(), free_pages_.end(), std::greater<int>());
+    }
+}
+#endif
+
 // the draft layer over a chunk's rows, for its state only (its K/V and QSA keys; its outputs over a prompt are never
 // read): row t's source is the chunk's final residual (p.R, as the last layer's FFN-half read leaves it), paired with
 // the token after the row. As mtp_enqueue up to its attention, every card computing every row (no sums across them)
@@ -1300,6 +1382,9 @@ void Engine::prefill_draft(int C, int set) {
 void Engine::prefill(const std::vector<int>& tokens, int after) {
     if (!pending_.empty() || !rows_pending_.lanes.empty()) throw std::runtime_error("prefill: a window is not committed");
     if (mtp_ && after < 0) throw std::runtime_error("prefill: the draft layer needs the token after the last row");
+#if FNX_SM75_MEMORY
+    reclaim_decode_storage();
+#endif
     if (pf_[0]->seq >= PF_SEQ_RESET) {
         std::fprintf(stderr, "fnx: prompt ring sequence numbers at %u: flags zeroed, numbers from 0 again\n", pf_[0]->seq);
         pf_seq_reset(0);
@@ -1474,6 +1559,13 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
                 for (int e = 0; e < NEXP; ++e) {
                     const size_t i = (size_t) l * NEXP + e;
                     const int s = p.slot_h[i];
+#if FNX_SM75_MEMORY
+                    if (ec.fixed_residency && s >= ec.n_slots) {
+                        p.ep_hgu[i] = w.ec_host_gu[i];
+                        p.ep_hdn[i] = w.ec_host_dn[i];
+                        continue;
+                    }
+#endif
                     if (s >= 0) {
                         const int q = ec.pool_of[l];
                         const char* at = ec.pool[q] + (size_t) (s - ec.s0[q]) * ec.slot_bytes[q];
@@ -1783,7 +1875,18 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
         for (int j = 0; j < nk; ++j)
             each([&](int, CardBuf& b, const CardW&, Pf& p) { ckc(cudaStreamWaitEvent(b.st, p.ev_rg[j], 0), "R swap"); });
     const auto t_enq = std::chrono::steady_clock::now();
+#if FNX_SM75_MEMORY
+    std::exception_ptr embed_error;
+    try {
+        between();
+    } catch (...) {
+        // Later PLE reads can fail while this pass is running. Finish and commit
+        // this pass before reporting the error so its device and host state agree.
+        embed_error = std::current_exception();
+    }
+#else
     between();
+#endif
     unsigned err = 0;
     // bounded: a copy-engine ring step waits on its flag without a timeout of its own
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
@@ -1827,6 +1930,9 @@ void Engine::prefill_pass(const std::vector<PfChunk>& chunks, bool staging, cons
             else L.lo = a, L.hi = e;
         }
     }
+#endif
+#if FNX_SM75_MEMORY
+    if (embed_error) std::rethrow_exception(embed_error);
 #endif
     static const bool timing = env_flag("FNX_PF_TIMING");
     if (timing) {

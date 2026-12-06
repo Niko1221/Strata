@@ -14,6 +14,10 @@
 #include "df2_bridge.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
+#if FNX_SM75_MEMORY
+#include <mutex>
+#include "strata/ngram/ple_reader.hpp"
+#endif
 
 namespace fnx {
 
@@ -154,7 +158,13 @@ public:
     int lane() const { return cur_; }
     int lanes() const { return (int) lanes_.size(); }
     // pages a lane can still take: the free ones, and with FNX_ARENA the ones the experts' slots can still lend
-    int free_pages() const { return (int) free_pages_.size() + (arena_cap_ - arena_w_); }
+    int free_pages() const {
+        int n = (int) free_pages_.size() + (arena_cap_ - arena_w_);
+#if FNX_SM75_MEMORY
+        n += (int) borrowed_pages_.size();
+#endif
+        return n;
+    }
     // when set: called when lane `lane` needs `pages` more pages than the pool has free (after any arena lend), before
     // the call is refused, to free them by parking other lanes (it may switch lanes, but must leave the current lane
     // current, its state untouched). Not called again from inside itself, nor while a window is uncommitted (lanes
@@ -237,6 +247,10 @@ public:
 
 private:
     Model& m_;
+#if FNX_SM75_MEMORY
+    std::unique_ptr<strata::ngram::PleReader> ple_reader_;
+    mutable std::mutex ple_reader_mutex_;
+#endif
     int max_ctx_, pos_ = 0;
     // the rotary's constants, YaRN's included when scaled, set at construction (before any graph capture: they ride
     // into the graphs as kernel arguments). rope_of hands a kernel them with that call's M-RoPE table
@@ -271,6 +285,12 @@ private:
     std::vector<LaneHost> lanes_;
     int cur_ = 0;
     std::vector<int> free_pages_;
+#if FNX_SM75_MEMORY
+    std::vector<int> borrowed_pages_;
+    int borrowed_slots_[NCARD] = {};
+    void lend_decode_storage();
+    void reclaim_decode_storage();
+#endif
     bool in_pool_short_ = false;   // on_pool_short is running
     // FNX_ARENA: pages [0, arena_base_) are the K/V pool's own, [arena_base_, arena_w_) borrowed from the arena pool's
     // slots (the coldest first), up to arena_cap_ (the pool keeps 2 MAXT TOPK slots on every card); all 0 without one

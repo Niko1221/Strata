@@ -436,6 +436,81 @@ static int env_ctx(int need) {
 }
 static int lab_check(fnx::Model& m, int argc, char** argv) {
     const std::string mode = argv[2];
+#if FNX_SM75_MEMORY
+    if (mode == "reclaim") {
+        constexpr int first = 4096, windows = 16, second = 4096;
+        constexpr int resume = first + windows;
+        std::ifstream input(argv[3], std::ios::binary);
+        std::vector<int> toks(resume + second + 1);
+        for (int& token : toks) {
+            unsigned char raw[4];
+            if (!input.read(reinterpret_cast<char*>(raw), sizeof(raw)))
+                throw std::runtime_error("reclaim: expected at least " + std::to_string(toks.size()) +
+                                         " little-endian int32 token IDs in " + argv[3]);
+            const uint32_t id = uint32_t(raw[0]) | (uint32_t(raw[1]) << 8) |
+                                (uint32_t(raw[2]) << 16) | (uint32_t(raw[3]) << 24);
+            if (id >= (uint32_t) m.vocab)
+                throw std::runtime_error("reclaim: token ID outside the model vocabulary");
+            token = (int) id;
+        }
+        for (const auto& card : m.cards)
+            if (!card.ec.max_extra_slots)
+                throw std::runtime_error("reclaim: enable FNX_PF_DECODE_CACHE with a nonzero cold-expert budget");
+        fnx::Engine e(m, env_ctx(first + second + 8192), 1);
+        auto require = [](bool ok, const char* message) {
+            if (!ok) throw std::runtime_error(std::string("reclaim: ") + message);
+        };
+        auto download = [&](void* host, const void* device, size_t bytes) {
+            require(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost) == cudaSuccess, "device table read failed");
+        };
+        e.prefill({toks.begin(), toks.begin() + first});
+        for (int i = first; i < resume; ++i) {
+            e.verify({toks[i]});
+            e.commit(1);
+        }
+        std::vector<int> seen[fnx::NCARD];
+        for (int c = 0; c < fnx::NCARD; ++c) {
+            const auto& card = m.cards[c];
+            const auto& cache = card.ec;
+            require(cudaSetDevice(card.dev) == cudaSuccess, "device selection failed");
+            int count = 0;
+            download(&count, cache.extra_count, sizeof(count));
+            require(count > 0 && count <= cache.max_extra_slots, "decode did not borrow slots");
+            seen[c].resize(count);
+            download(seen[c].data(), cache.owner + cache.n_slots, count * sizeof(int));
+            const auto occupied = std::count_if(seen[c].begin(), seen[c].end(), [](int owner) { return owner >= 0; });
+            require(occupied > 0, "decode left every borrowed slot unused");
+            std::printf("reclaim: card %d occupied borrowed slots %zu/%d\n", c, (size_t) occupied, count);
+        }
+        e.prefill({toks.begin() + resume, toks.begin() + resume + second});
+        for (int c = 0; c < fnx::NCARD; ++c) {
+            const auto& card = m.cards[c];
+            const auto& cache = card.ec;
+            require(cudaSetDevice(card.dev) == cudaSuccess, "device selection failed");
+            int count = -1;
+            download(&count, cache.extra_count, sizeof(count));
+            require(count == 0, "second prefill left borrowed slots published");
+            int restored = 0;
+            for (int owner : seen[c]) {
+                if (owner < 0) continue;
+                int slot = 0;
+                const char* gu = nullptr;
+                const char* dn = nullptr;
+                download(&slot, cache.slot_of + owner, sizeof(slot));
+                download(&gu, cache.ep_gu + owner, sizeof(gu));
+                download(&dn, cache.ep_dn + owner, sizeof(dn));
+                require(slot == -1 && gu == card.ec_host_gu[owner] && dn == card.ec_host_dn[owner],
+                        "an evicted expert still uses its borrowed address");
+                ++restored;
+            }
+            std::printf("reclaim: card %d owner addresses restored %d\n", c, restored);
+        }
+        e.verify({toks[resume + second]});
+        e.commit(1);
+        std::puts("reclaim: both prefills and decode after reclamation passed");
+        return 0;
+    }
+#endif
     const char* long64 = "ref/long64.bin";
     const std::vector<int> toks = ref_tokens(long64);
     if (mode == "read") {
@@ -959,6 +1034,9 @@ static int lab_check(fnx::Model& m, int argc, char** argv) {
 // bin/fnx_lab calls it from libfnx_lab.so for each command, around a model it keeps loaded
 static bool lab_mode(const std::string& mode) {
     return mode == "exact" || mode == "read" || mode == "batch" || mode == "compare" || mode == "decode" || mode == "bdecode" ||
+#if FNX_SM75_MEMORY
+           mode == "reclaim" ||
+#endif
            mode == "cache2";
 }
 // a known mode with at least its first argument (each mode checks the rest); else the usage on stderr
@@ -966,12 +1044,21 @@ static bool args_ok(int argc, char** argv) {
     const std::string mode = argc >= 3 ? argv[2] : "";
     const bool plain = mode == "check" || mode == "gen" || mode == "rows" || mode == "bench" || mode == "bench_step" || mode == "mtp" ||
                        mode == "spec" || mode == "logits";
+#if FNX_SM75_MEMORY
+    if (mode == "reclaim" && argc != 4) {
+        std::fputs("usage: fnx_run MODEL.gguf reclaim PROMPT.i32\n", stderr);
+        return false;
+    }
+#endif
     if (lab_mode(mode) || (plain && argc >= 4)) return true;
     std::fputs("usage: fnx_run MODEL.gguf MODE ARGS...\n"
                "  check REF.bin OUT.bin [W] | gen REF.bin N | rows REF.bin T N | bench REF.bin T N | bench_step REF.bin L N C [step]\n"
                "  mtp RT_DIR REF.bin N K [VOCAB [LK]] | spec REF.bin GEN.txt K [BAD%] | logits PROMPT.bin CONT.lgr T OUT.lgr\n"
-               "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n",
-               stderr);
+               "  exact [NAME] | read N [N...] | decode [N] [K] [LK] [SAMPLES] | bdecode [LANES] [N] [PROMPTS] | cache2 | batch [GEN] | compare REF.lgr OTHER.lgr\n"
+#if FNX_SM75_MEMORY
+               "  reclaim PROMPT.i32\n"
+#endif
+               , stderr);
     return false;
 }
 
