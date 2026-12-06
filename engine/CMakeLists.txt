@@ -127,8 +127,9 @@ endif()
 # 32 / 64: a build option for long lookup windows (code edits that quote their input), CUDA only (a HIP build refuses it
 # here).  Each row of a 17..64-row window has exactly the bits it would have in the window cut into pieces of 16 rows
 # (the window-identity gate: tests/cuda/*_wide_parity, --window-hashes with STRATA_WINDOW_HASH_ROWS=1).  The one-pass
-# kernels of 17..64 rows run on sm_86 with q4_lite; other cards and shapes take the pieces of 16.  Measured: strata
-# generate on one sm_86 card (a 3090), MTP or DFlash2 drafts with lookup windows up to 64 rows; serve not yet.
+# kernels of 17..64 rows run on sm_86 with q4_lite; other cards and shapes take the pieces of 16.  Measured on one sm_86
+# card (a 3090), MTP or DFlash2 drafts with lookup windows up to 64 rows: strata generate, serve (one request: the ids of
+# generate) and serve --batch 4 (STRATA_BATCH_DF2=0; with the batch DFlash2 drafts it stops the same way in a 16-row build).
 # Held to fewer rows in such a build: serve --batch's windows (16, as in the 16-row build) and a layer split's (8).
 set(STRATA_WINDOW_MAX_T "auto" CACHE STRING "rows of a verify / batch window: 8, 12, 16, 32, 64 or auto (HIP 16, CUDA 8, CUDA q4_lite 16)")
 set_property(CACHE STRATA_WINDOW_MAX_T PROPERTY STRINGS auto 8 12 16 32 64)
