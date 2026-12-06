@@ -64,11 +64,13 @@ This page was written on one Jetson AGX Thor Developer Kit:
   keeps `sm_110` out and the Terminal still says the default pairing was never measured); serving a DeepSeek-V4.1 set
   (ISTA-DAS Coder, 191 GB, at 8K and 64K context - speed cells in the report; whether a given set downloads is a link-speed
   question, not an engine one); the locked-clock pair; NVFP4 (correct, slower).
-- **Not run on this part yet:** picture reading, Qwen3.6 UD-Q6_K_XL / Q8_0 (the same install path as UD-Q4_K_XL, each a further
-  33/38 GB download), the 128K context, the other DeepSeek sets (239-274 GB), more than one module, a long soak.
+- **Not run on this part yet:** picture reading (including Inkling-2-Mini's, whose reader is on the card by default), Qwen3.6 UD-Q6_K_XL / Q8_0 (the same install path as UD-Q4_K_XL, each a further
+  33/38 GB download), the other DeepSeek sets (239-274 GB), more than one module, a long soak.
   For Qwen4-35B-A3B all three `.strata` tiers (Compact / Balanced / Ultra) and contexts up to 262144 were served and
   measured here; not exercised are the Vision shard, the `Loop` adapter, the `PLE-Q4` table (the fit rule picked
-  `PLE-Q8_0` for all three tiers on this machine) and the family's GGUF builds.
+  `PLE-Q8_0` for all three tiers on this machine) and the family's GGUF builds. For Inkling-2-Mini only the **SQ-20**
+  `.strata` tier at 32768 was measured; `SQ-15` / `SQ-10`, the `Vision-v2` shard, the GGUF builds (UD-Q4_K_XL,
+  GSQ-RCO IQ3_S) and contexts past 32768 were not.
 - **Qwen4-35B-A3B (the `q4_lite` shape, family `qwen4exp_q4_lite`): measured on the Thor, with this branch's engine.**
   It does **not** run with the published aarch64 shape package: `strata-q4-lite-0.1.74-linux-aarch64-cuda-cuda13.tar.gz`
   (v0.2.26) has `archs ["sm_121","compute_121"]`, `min_driver nvidia 580.65` and 32 `sm_121` cubins with no `sm_110`,
@@ -88,6 +90,19 @@ This page was written on one Jetson AGX Thor Developer Kit:
   `q4_lite`, `hy4` and `inkling2` all still carry the Spark-only archs and the 580.65 floor; whether they are
   re-published for `sm_110` is a release decision. (While reading that feed: the `ling32` aarch64 row names
   `sm_75, sm_80, sm_86, sm_89, sm_120, compute_120`, which is not the arm64 card list either.)
+- **Inkling-2-Mini (the `inkling2` shape, `strata-inkling`, family arch `inkling2_loop`): measured on the Thor, with this branch's engine.**
+  Built `ARCHS="121-real;110-real;110-virtual"` (engine 0.1.75.1, `strata-inkling` version string `0.1.74` like the hy4
+  one — cosmetic, `_test_start` only checks the first line): 1 `sm_110` cubin + 3 `sm_121`/`sm_121a` + `sm_110` PTX, RUNPATH
+  `$ORIGIN`, `package_engine.py --verify ok`, and the component reads `in use, newest` where the published `inkling2`
+  aarch64 row would not. **`SQ-20` serves on the Thor** (`.strata` SQv2-20, DFlash2 drafter auto-on: the Terminal's own probe
+  measured 1.35x, code 1.82x, chat 1.01x): `standard-v1` at 32768 / four slots gives decode **24.7 / 24.3** and prompt
+  **833** tok/s (short / 4K), TTFT 0.4 / 4.1 s, and **sanity 12 of 12**; `serving-smoke` gives 22.9 serial / 28.2 four-up,
+  TTFT 0.20 s serial / 2.69 s four-up. The engine places it all on the card itself: `trunk=3.67 GB (0.48s), experts=3072
+  VRAM / 0 host (2.17s)`, 98377 MiB free after the load, picture reader held back 1025 MiB on the card, DFlash2 943 MiB,
+  elastic global K/V 4096 → 16384 tokens for four slots. **One honest gap:** the suite's `prompt-16k` cell is unusable on
+  this engine — the completion returns `truncated` and the engine reports no prompt-token count, so the tool prints
+  64,700 tok/s, which cannot be true (TTFT 16.4 s on a 16K prompt says ~1.0K tok/s); the same happens with the conversation
+  cache on and off, so it is the cell, not the cache. Data: `bench-results/2026-12-05-community-jetson-thor-sm110-0227/inkling2-sq20-32k-{standard,standard-nocache,smoke}/`.
 - **Not built for ARM64 at all:** the desktop app, the HIP, SYCL and CPU-only engines, and the Q2_0 and Gyro packs, whose CPU kernels are
   x86-only.
 

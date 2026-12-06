@@ -25,6 +25,44 @@
 
 **Free, open source, and yours to run.** Use Strata on your desktop or with your favorite coding tools. No account needed.
 
+## Jetson AGX Thor (`sm_110`): measured on the machine
+
+This fork carries the Jetson AGX Thor support (upstream [issue #4559](https://github.com/Niko1221/Strata/issues/4559),
+tracked in [PR #5592](https://github.com/Niko1221/Strata/pull/5592)): the arm64 CUDA engine is built fat for both
+arm64 machines (`sm_121` DGX Spark + `sm_110` Thor + `compute_110` PTX), the driver floor is the `580.00` that L4T R38
+actually reports, and the shape engines (`strata-hy4`, `strata-q4-lite`, `strata-inkling`) get the same treatment.
+Every number below was measured on one Thor (122 GiB unified memory, driver 580.00, CUDA 13.0.48, MAXN, four slots,
+engine built on the machine); the raw data is in
+[`docs/bench-results/2026-12-05-community-jetson-thor-sm110-0227/`](docs/bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md).
+
+![Decode tok/s per model family on one Jetson AGX Thor](docs/images/thor-model-family-decode.svg)
+
+| Family / pack | Decode tok/s (short / 4K / 16K) | Prompt tok/s (4K / 16K) | Four at once | Sanity |
+| --- | ---: | ---: | ---: | :-: |
+| Qwen3.6-35B-A3B UD-Q4_K_XL | 49.7 / 38.2 / 20.8 | 1508 / 1354 | ~100 total | 11/12 |
+| Qwen4-35B-A3B `Ultra` (`.strata`) | **47.2** / 41.3 / 42.4 | 879 / 840 | — | **10/12** |
+| Qwen4-35B-A3B `Balanced` (`.strata`) | 44.0 / 44.3 / 40.1 | 890 / 850 | — | **10/12** |
+| Qwen4-35B-A3B `Compact` (`.strata`) | 43.3 / 41.5 / 42.3 | 903 / 853 | 43.0 | 9/12 |
+| Qwen3.8-Flash-Next IQ3_S | 38.3 / 34.0 / 35.6 | 769 / 1000 | 51-54 total | 12/12 |
+| Inkling-2-Mini SQ-20 (`.strata`) | 24.7 / 24.3 / —¹ | 833 / ~1.0K² | 28.2 | **12/12** |
+| Hy4-Flash SQ-64 (`.strata`, 62 GB) | 17.2 serial | TTFT 0.62 s | 16.5 | served |
+
+¹ the suite's 16K cell is not trustworthy on Inkling-2-Mini: its completion comes back `truncated` and the engine
+reports no prompt-token count for it, so the tool prints 64,700 tok/s, which cannot be right (TTFT 16.4 s on a 16K
+prompt says ~1.0K tok/s). ² derived from that TTFT, not from the suite's figure.
+
+Context is not the bottleneck on this part: the same four Qwen4 `Compact` slots measured 43.0 / 43.7 / 43.6 tok/s
+four-up at 32768 / 131072 / **262144** context, and Inkling-2-Mini carries a disk conversation cache (default on,
+8 GiB cap) that re-parks a conversation across a slot overwrite.
+
+Against the DGX Spark on the same engine and pack, the Thor is ~55-71 % on prefill and ~81-83 % on decode:
+
+![Jetson AGX Thor versus DGX Spark](docs/images/thor-vs-spark-iq3s.svg)
+
+Prebuilt arm64 packages (engine + the three shape engines) are on the
+[Thor preview release](https://github.com/DobricLilujun/Strata/releases/tag/v0.2.28-thor-preview). What is still not
+measured here, and why, is listed in [docs/JETSON_THOR.md](docs/JETSON_THOR.md).
+
 ## Models
 
 We recommend **ISTA-DASLab first**, then **Unsloth** and other providers, where a compatible model fits.

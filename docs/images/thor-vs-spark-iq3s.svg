@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="470" viewBox="0 0 900 470" role="img" aria-label="Jetson AGX Thor versus DGX Spark, IQ3_S">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="24" y="34" font-family="system-ui,-apple-system,Segoe UI,Helvetica,Arial" font-size="19" font-weight="600" fill="#1f2328">Jetson AGX Thor vs DGX Spark - same engine, same pack (Qwen3.8-Flash-Next IQ3_S, T=0)</text>
+<text x="24" y="54" font-family="system-ui" font-size="12.5" fill="#59636e">tok/s, medians; prompt 32K is the 950-1,051 band mid-point. November 2026 campaign, engine 0.1.56 family (see docs/bench-results/2026-11-05-community-jetson-thor-sm110/)</text>
+<line x1="70" y1="366.0" x2="860" y2="366.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="60" y="370.0" text-anchor="end" font-family="system-ui" font-size="11.5" fill="#59636e">0</text>
+<line x1="70" y1="291.0" x2="860" y2="291.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="60" y="295.0" text-anchor="end" font-family="system-ui" font-size="11.5" fill="#59636e">450</text>
+<line x1="70" y1="216.0" x2="860" y2="216.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="60" y="220.0" text-anchor="end" font-family="system-ui" font-size="11.5" fill="#59636e">900</text>
+<line x1="70" y1="141.0" x2="860" y2="141.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="60" y="145.0" text-anchor="end" font-family="system-ui" font-size="11.5" fill="#59636e">1,350</text>
+<line x1="70" y1="66.0" x2="860" y2="66.0" stroke="#d8dee4" stroke-width="1"/>
+<text x="60" y="70.0" text-anchor="end" font-family="system-ui" font-size="11.5" fill="#59636e">1,800</text>
+<rect x="90" y="212.5" width="54" height="153.5" fill="#0a8f6c" rx="2"/>
+<text x="117.0" y="206.5" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">921</text>
+<rect x="90" y="150.0" width="54" height="216.0" fill="#8c959f" rx="2"/>
+<text x="117.0" y="144.0" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">1296</text>
+<text x="157.0" y="386.0" text-anchor="middle" font-family="system-ui" font-size="12" fill="#1f2328">prompt 4K</text>
+<text x="157.0" y="404.0" text-anchor="middle" font-family="system-ui" font-size="11" fill="#59636e">71% of Spark</text>
+<rect x="224" y="176.3" width="54" height="189.7" fill="#0a8f6c" rx="2"/>
+<text x="251.0" y="170.3" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">1138</text>
+<rect x="224" y="86.0" width="54" height="280.0" fill="#8c959f" rx="2"/>
+<text x="251.0" y="80.0" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">1680</text>
+<text x="291.0" y="386.0" text-anchor="middle" font-family="system-ui" font-size="12" fill="#1f2328">prompt 16K</text>
+<text x="291.0" y="404.0" text-anchor="middle" font-family="system-ui" font-size="11" fill="#59636e">68% of Spark</text>
+<rect x="358" y="199.3" width="54" height="166.7" fill="#0a8f6c" rx="2"/>
+<text x="385.0" y="193.3" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">1000</text>
+<rect x="358" y="76.8" width="54" height="289.2" fill="#8c959f" rx="2"/>
+<text x="385.0" y="70.8" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">1735</text>
+<text x="425.0" y="386.0" text-anchor="middle" font-family="system-ui" font-size="12" fill="#1f2328">prompt 32K</text>
+<text x="425.0" y="404.0" text-anchor="middle" font-family="system-ui" font-size="11" fill="#59636e">58% of Spark</text>
+<rect x="492" y="359.7" width="54" height="6.3" fill="#0a8f6c" rx="2"/>
+<text x="519.0" y="353.7" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">37.6</text>
+<rect x="492" y="358.4" width="54" height="7.6" fill="#8c959f" rx="2"/>
+<text x="519.0" y="352.4" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">45.5</text>
+<text x="559.0" y="386.0" text-anchor="middle" font-family="system-ui" font-size="12" fill="#1f2328">decode 4K</text>
+<text x="559.0" y="404.0" text-anchor="middle" font-family="system-ui" font-size="11" fill="#59636e">83% of Spark</text>
+<rect x="626" y="359.8" width="54" height="6.2" fill="#0a8f6c" rx="2"/>
+<text x="653.0" y="353.8" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">37.5</text>
+<rect x="626" y="358.2" width="54" height="7.8" fill="#8c959f" rx="2"/>
+<text x="653.0" y="352.2" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">46.5</text>
+<text x="693.0" y="386.0" text-anchor="middle" font-family="system-ui" font-size="12" fill="#1f2328">decode 16K</text>
+<text x="693.0" y="404.0" text-anchor="middle" font-family="system-ui" font-size="11" fill="#59636e">81% of Spark</text>
+<rect x="760" y="359.7" width="54" height="6.3" fill="#0a8f6c" rx="2"/>
+<text x="787.0" y="353.7" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">38.0</text>
+<rect x="760" y="358.2" width="54" height="7.8" fill="#8c959f" rx="2"/>
+<text x="787.0" y="352.2" text-anchor="middle" font-family="system-ui" font-size="11.5" fill="#1f2328">46.5</text>
+<text x="827.0" y="386.0" text-anchor="middle" font-family="system-ui" font-size="12" fill="#1f2328">decode 32K</text>
+<text x="827.0" y="404.0" text-anchor="middle" font-family="system-ui" font-size="11" fill="#59636e">82% of Spark</text>
+<rect x="650" y="18" width="12" height="12" fill="#0a8f6c" rx="2"/><text x="668" y="29" font-family="system-ui" font-size="12" fill="#1f2328">Jetson AGX Thor (sm_110)</text>
+<rect x="782" y="18" width="12" height="12" fill="#8c959f" rx="2"/><text x="800" y="29" font-family="system-ui" font-size="12" fill="#1f2328">DGX Spark (sm_121)</text>
+</svg>

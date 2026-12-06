@@ -216,6 +216,45 @@ each against its pin in `terminal/strata_control/qwen4_family.py`. **Not** measu
 `PLE-Q8_0` (which is what the fit rule chose for these tiers), the Vision shard and the `Loop` adapter, and the
 family's GGUF builds.
 
+### Inkling-2-Mini SQ-20 (`.strata`, the `inkling2` shape)
+
+Built here (`ARCHS="121-real;110-real;110-virtual"`, `strata-inkling` 0.1.75.1 package / `0.1.74` version string),
+`package_engine.py --verify ok`, component reads `in use, newest`. Served through the Terminal with four slots at
+32768; the Terminal's own probe turned DFlash2 drafting on (1.35x on its code+chat probe, code 1.82x, chat 1.01x).
+Engine's own placement (`~/.local/state/strata/launch/sq-20-32k.engine.log`): `trunk=3.67 GB (0.48s), experts=3072
+VRAM / 0 host (2.17s, hyb=0, promo=0, pf_buf=0MB)`, `98377 MiB free after load`, picture reader `1025 MiB held back
+from the experts`, DFlash2 `weights 943 MiB + scratch 22 MiB`, `Elastic global KV grown: 4096 -> 16384 tokens`.
+
+| arm | suite | decode tok/s (short / 4K) | prompt tok/s 4K | TTFT s (short / 4K / four-up) | four-up tok/s | sanity | run id |
+| --- | --- | --- | ---: | --- | ---: | ---: | --- |
+| SQ-20, conversation cache on (the default, 8 GiB cap) | `standard-v1` | 23.6 / 23.7 | 738.9 | 0.5 / 4.6 | — | **12/12** | `20261206T163950Z-84d7173f` |
+| SQ-20, cache off (`--set conversation_cache_gb=0`) | `standard-v1` | **24.7 / 24.3** | **832.8** | 0.4 / 4.1 | — | **12/12** | `20261206T164846Z-3d82a6bd` |
+| SQ-20 | `serving-smoke` | serial 22.9 | — | 0.20 serial, 2.69 four-up | **28.2** | — | `c164664f87e54b39815ff29c429eabf8` |
+
+The cache is worth about 4 % here (the suite re-uses its own prompts), which is small because the suite's prompts are
+short; a real 14K-token conversation is parked to disk in 0.30-0.39 s per slot and comes back across a slot overwrite
+or an engine restart.
+
+**The `prompt-16k` cell is not usable on this engine and is left out of every table.** In both runs its three requests
+come back `status: truncated`, with `duration 0` and no `prompt_tokens` in the usage the engine reports, and the tool
+then prints ~64,700 tok/s (62,105 / 64,702 / 62,050), which cannot be true for a 16K prompt that took `TTFT 16.4-18.9 s`
+(~1.0K tok/s derived from the TTFT). It is the same with the conversation cache on and off, so it is not the cache
+talking. Flagged upstream rather than smoothed over.
+
+Commands:
+
+```sh
+STRATA_COMPONENTS_DIR=$HOME/inkcomp-fat strata launch --family inkling-2-mini --model sq-20 \
+  --context 32k --parallel 4 --no-api-key --no-tui --tune skip --yes --port 8091
+# and with the disk conversation cache off, to be sure the cache is not what the numbers show:
+#   ... --set conversation_cache_gb=0
+strata bench run --url http://127.0.0.1:8091 --suite standard-v1 --out <this folder>/inkling2-sq20-32k-standard
+strata bench run --url http://127.0.0.1:8091 --suite serving-smoke --out <this folder>/inkling2-sq20-32k-smoke
+```
+
+Not measured: `SQ-15` (14.35 GB) and `SQ-10` (10.47 GB), the `Vision-v2` shard with real pictures, the GGUF builds
+(UD-Q4_K_XL, GSQ-RCO IQ3_S), and any context past 32768 for this family.
+
 ## The spill guard on this build, measured
 
 `tools/check_cuda_spills.py` over the release libraries of this branch's fat ARM build - the same set the
