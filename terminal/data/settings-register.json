@@ -11333,6 +11333,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_NORM_WARP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 2694,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "03c43c4bd",
+   "first_date": "2026-12-06",
+   "since": "v0.2.28",
+   "last_commit": "03c43c4bd",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "1-warp-per-row GDN output norm kernel (gdn_out_norm_warp4_kernel: 4 heads/block, zero __syncthreads(), zero SMEM, 4x ILP, bitwise identical to gdn_out_norm_kernel). Default on for desktop sm_120 (cc == 120, excluding sm_121 Spark), opt-in elsewhere; STRATA_GDN_NORM_WARP=0 keeps gdn_out_norm_kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_NOY",
    "backends": [
     "hip",
@@ -11894,7 +11927,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/kernels.cu",
-     "line": 1368,
+     "line": 1708,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11912,10 +11945,10 @@
    "first_date": "2026-12-04",
    "since": "v0.2.28",
    "last_commit": "cc169b5ea6",
-   "last_date": "2026-12-04",
+   "last_date": "2026-12-06",
    "status": "opt-in",
    "owner": "q4lite",
-   "note": "The automatic value tiling of the tensor-core GDN scan takes four tiles a head (4 x HV blocks of 2 warps) on a card with 4 x HV SMs or more (128 for the 32 value heads of the q4_lite shape). Off by default: on an RTX 5090 it was no faster than two tiles (scan 19.9 ms against 18.8 ms at 4,096 tokens). STRATA_GDN_TC_TILES=4 asks for four tiles directly. Same bits as one or two tiles' scan.",
+   "note": "Automatic 4-tile split tensor-core GDN scan (gdn_tc_scan_8c_kernel<4>: 4 x HV blocks of 4 warps = 128 threads, 8 columns/warp, 512 active TC pipes vs 256) when sms >= 4 * HV (128 blocks for q4_lite 32 heads on 170-SM RTX 5090). Default on for desktop sm_120 (cc == 120, excluding sm_121 Spark), opt-in elsewhere; STRATA_GDN_TC_TILES4=0 keeps two tiles. Same bits as two-tile scan via warp-pair max parity.",
    "retire_after": "",
    "retired_in": ""
   },
