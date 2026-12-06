@@ -12985,7 +12985,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 607,
+     "line": 753,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13018,13 +13018,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 606,
+     "line": 752,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 606,
+     "line": 752,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13396,7 +13396,7 @@
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
      "line": 1553,
-     "backend": "cuda-hip",
+     "backend": "hip",
      "fn": "getenv"
     }
    ],
@@ -14050,6 +14050,12 @@
    ],
    "reads": [
     {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 5175,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/kernels/fused_gr_bench.cpp",
      "line": 60,
      "backend": "cuda-hip",
@@ -14069,31 +14075,25 @@
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 894,
+     "line": 1224,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 896,
+     "line": 1226,
      "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5175,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/sycl/src/kernels/gr_parity.cpp",
-     "line": 488,
-     "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/fused_gr.dp.cpp",
      "line": 3205,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/gr_parity.cpp",
+     "line": 488,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14112,11 +14112,11 @@
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 748
+     "line": 1224
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 750
+     "line": 1226
     },
     {
      "file": "engine/src/kernels/gr_v3_screen.cpp",
@@ -14533,13 +14533,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6662,
+     "line": 7501,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6682,
+     "line": 7521,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14750,14 +14750,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 536,
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4337,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4337,
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 536,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -14953,7 +14953,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 6246,
+     "line": 7085,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -15155,7 +15155,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5725,
+     "line": 6514,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 909,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15188,7 +15194,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 5760,
+     "line": 6549,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -15210,6 +15216,58 @@
    "status": "default",
    "owner": "kernels/cuda",
    "note": "[reviewed] K-split Q8 down projection inside wide hyper-connection path on sm_80+; set =0 to use dense_i8_tc_mmvq. [engine/src/kernels/cuda/fused_gr.cu:5324]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_WIDE_FUSED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 6478,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 915,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "on",
+   "code_default": "1",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 919
+    },
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 921
+    },
+    {
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 922
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "",
+   "last_date": "2026-12-06",
+   "status": "default",
+   "owner": "kernels/cuda",
+   "note": "[reviewed] Fused PDL wide-64 Q8 hyper-connection pipeline (SMEM norm, folded BF16/Q8 inject, fused Q8_0 up+mix+Q8_1) default 1 on desktop sm_120 (0 off, 2 forces double-buffered BN_T=32).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45357,14 +45415,14 @@
      "fn": "env_on"
     },
     {
-     "file": "engine/src/kernels/cuda/gr.cu",
-     "line": 468,
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1822,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1822,
+     "file": "engine/src/kernels/cuda/gr.cu",
+     "line": 468,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -60426,14 +60484,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 678,
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 1560,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 1560,
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 678,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -60444,31 +60502,31 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 535
+     "line": 681
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 537
+     "line": 683
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 569
+     "line": 715
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 571
+     "line": 717
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 585
+     "line": 731
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 587
+     "line": 733
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 588
+     "line": 734
     }
    ],
    "engine_defaults": [],
@@ -71302,12 +71360,6 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 481,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
      "line": 4863,
      "backend": "cuda-hip",
@@ -71338,14 +71390,20 @@
      "fn": "getenv"
     },
     {
-     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
-     "line": 1356,
-     "backend": "sycl",
+     "file": "engine/src/kernels/gr_parity.cpp",
+     "line": 481,
+     "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/native_bf16.dp.cpp",
      "line": 323,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/kernels/cuda/native_mmvq.dp.cpp",
+     "line": 1356,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71356,15 +71414,15 @@
    "engine_sets": [
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 478
+     "line": 485
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 480
+     "line": 487
     },
     {
      "file": "engine/src/kernels/gr_parity.cpp",
-     "line": 481
+     "line": 488
     }
    ],
    "engine_defaults": [
