@@ -1,0 +1,157 @@
+{
+  "taskId": "ADAPTER-ROUTE",
+  "title": "Stage B: route adapter без переноса support logic",
+  "nodes": [
+    {
+      "id": "start",
+      "label": "Pinned base a0c8d17b5",
+      "shape": "start"
+    },
+    {
+      "id": "header",
+      "label": "Создать host-only inline q36route adapter",
+      "shape": "process"
+    },
+    {
+      "id": "mask",
+      "label": "fused_mask_from_env в field initializer",
+      "shape": "process"
+    },
+    {
+      "id": "requested",
+      "label": "requested_mode_from_env(route_env) в Engine::init",
+      "shape": "process"
+    },
+    {
+      "id": "trace",
+      "label": "trace_enabled в прежней точке init",
+      "shape": "process"
+    },
+    {
+      "id": "trace_on",
+      "label": "Trace включён?",
+      "shape": "decision"
+    },
+    {
+      "id": "events",
+      "label": "Создать route events",
+      "shape": "process"
+    },
+    {
+      "id": "default",
+      "label": "Requested mode Default?",
+      "shape": "decision"
+    },
+    {
+      "id": "support",
+      "label": "Support checks остаются в core",
+      "shape": "process"
+    },
+    {
+      "id": "select",
+      "label": "select_mode с готовым bool supported",
+      "shape": "process"
+    },
+    {
+      "id": "log",
+      "label": "i8_few и logging через mode_name",
+      "shape": "process"
+    },
+    {
+      "id": "verify",
+      "label": "Точный text-only transform?",
+      "shape": "decision"
+    },
+    {
+      "id": "fix",
+      "label": "Исправить только разрешённые replacements",
+      "shape": "process"
+    },
+    {
+      "id": "package",
+      "label": "Зафиксировать SHA и READY_FOR_A",
+      "shape": "process"
+    },
+    {
+      "id": "finish",
+      "label": "Stage B готов к review",
+      "shape": "end"
+    }
+  ],
+  "edges": [
+    {
+      "from": "start",
+      "to": "header"
+    },
+    {
+      "from": "header",
+      "to": "mask"
+    },
+    {
+      "from": "mask",
+      "to": "requested"
+    },
+    {
+      "from": "requested",
+      "to": "trace"
+    },
+    {
+      "from": "trace",
+      "to": "trace_on"
+    },
+    {
+      "from": "trace_on",
+      "to": "events",
+      "label": "да"
+    },
+    {
+      "from": "trace_on",
+      "to": "default",
+      "label": "нет"
+    },
+    {
+      "from": "events",
+      "to": "default"
+    },
+    {
+      "from": "default",
+      "to": "log",
+      "label": "да"
+    },
+    {
+      "from": "default",
+      "to": "support",
+      "label": "нет"
+    },
+    {
+      "from": "support",
+      "to": "select"
+    },
+    {
+      "from": "select",
+      "to": "log"
+    },
+    {
+      "from": "log",
+      "to": "verify"
+    },
+    {
+      "from": "verify",
+      "to": "fix",
+      "label": "нет"
+    },
+    {
+      "from": "fix",
+      "to": "header"
+    },
+    {
+      "from": "verify",
+      "to": "package",
+      "label": "да"
+    },
+    {
+      "from": "package",
+      "to": "finish"
+    }
+  ]
+}

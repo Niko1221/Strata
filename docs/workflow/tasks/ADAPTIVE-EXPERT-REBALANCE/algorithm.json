@@ -1,0 +1,39 @@
+{
+  "taskId": "ADAPTIVE-EXPERT-REBALANCE",
+  "title": "#65: adaptive expert-slot rebalance policy",
+  "nodes": [
+    {"id": "start", "label": "Существующий safe boundary", "shape": "start"},
+    {"id": "active", "label": "Adaptive или shadow включён?", "shape": "decision"},
+    {"id": "fixed", "label": "Прежний fixed rebalance", "shape": "process"},
+    {"id": "collect", "label": "Собрать L, U, top-S coverage и misses", "shape": "process"},
+    {"id": "valid", "label": "Stats и условия валидны?", "shape": "decision"},
+    {"id": "fallback", "label": "Fixed 32/8 с fallback reason", "shape": "process"},
+    {"id": "policy", "label": "Bounded table: cadence и swap cap", "shape": "process"},
+    {"id": "due", "label": "Активная next boundary достигнута?", "shape": "decision"},
+    {"id": "shadow", "label": "Shadow mode?", "shape": "decision"},
+    {"id": "shadow_count", "label": "Посчитать planned swaps/H2D без apply", "shape": "process"},
+    {"id": "apply", "label": "rebalance: prompt cap 2048 или decode policy cap", "shape": "process"},
+    {"id": "commit_schedule", "label": "Зафиксировать active cadence/next boundary", "shape": "process"},
+    {"id": "counters", "label": "Обновить candidates/executed/swaps/H2D", "shape": "process"},
+    {"id": "finish", "label": "Вернуться на следующий safe boundary", "shape": "end"}
+  ],
+  "edges": [
+    {"from": "start", "to": "active"},
+    {"from": "active", "to": "fixed", "label": "нет"},
+    {"from": "active", "to": "collect", "label": "да"},
+    {"from": "fixed", "to": "finish"},
+    {"from": "collect", "to": "valid"},
+    {"from": "valid", "to": "fallback", "label": "нет"},
+    {"from": "valid", "to": "policy", "label": "да"},
+    {"from": "fallback", "to": "due"},
+    {"from": "policy", "to": "due"},
+    {"from": "due", "to": "finish", "label": "нет"},
+    {"from": "due", "to": "shadow", "label": "да"},
+    {"from": "shadow", "to": "shadow_count", "label": "да"},
+    {"from": "shadow", "to": "apply", "label": "нет"},
+    {"from": "shadow_count", "to": "counters"},
+    {"from": "apply", "to": "commit_schedule"},
+    {"from": "commit_schedule", "to": "counters"},
+    {"from": "counters", "to": "finish"}
+  ]
+}

@@ -1,0 +1,806 @@
+diff --git a/engine/CMakeLists.txt b/engine/CMakeLists.txt
+index a3e64d015..482ded98d 100644
+--- a/engine/CMakeLists.txt
++++ b/engine/CMakeLists.txt
+@@ -568,6 +568,14 @@ if(STRATA_BUILD_TESTS)
+   target_include_directories(q36_divergence_trace_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35")
+   target_compile_features(q36_divergence_trace_test PRIVATE cxx_std_17)
+   add_test(NAME q36_divergence_trace_test COMMAND q36_divergence_trace_test)
++  add_executable(q36_stream_depth_test tests/prefill/q36_stream_depth_test.cpp)
++  target_include_directories(q36_stream_depth_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35")
++  target_compile_features(q36_stream_depth_test PRIVATE cxx_std_17)
++  add_test(NAME q36_stream_depth_test COMMAND q36_stream_depth_test)
++  add_executable(q36_stream_plan_test tests/prefill/q36_stream_plan_test.cpp)
++  target_include_directories(q36_stream_plan_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/qwen35" "${CMAKE_CURRENT_SOURCE_DIR}/include")
++  target_compile_features(q36_stream_plan_test PRIVATE cxx_std_17)
++  add_test(NAME q36_stream_plan_test COMMAND q36_stream_plan_test)
+   # from which chunk size a prompt chunk takes the long-prompt path: 1,024, or the lower floor of a layer set that is fused-only on every layer on Windows gfx1151 (header-only, no GPU)
+   add_executable(stream_floor_rule_test tests/prefill/stream_floor_rule_test.cpp)
+   target_include_directories(stream_floor_rule_test PRIVATE include)
+diff --git a/engine/src/qwen35/q36_engine.cu b/engine/src/qwen35/q36_engine.cu
+index 0569ca454..9c2a3ca13 100644
+--- a/engine/src/qwen35/q36_engine.cu
++++ b/engine/src/qwen35/q36_engine.cu
+@@ -42,6 +42,9 @@
+ #include "q36_fdec_decode.cuh"   // the code unpackers, also checked by tests/cuda/fdec_decode_golden.cu
+ #include "q36_route_adapter.cuh"
+ #include "q36_divergence_trace.cuh"
++#include "q36_stream_depth.cuh"
++#include "q36_stream_plan.cuh"
++#include "q36_stream_ring.cuh"
+ #if defined(STRATA_Q36_CPU_POOL)
+ #include "strata/kernels/cpu/native_expert.hpp"
+ #include "strata/kernels/cpu/pool.hpp"
+@@ -1741,8 +1744,7 @@ struct ImgKey {
+ 
+ struct Engine {
+     ~Engine() {   // 0216-accel D1: the prefetch readers must not outlive the buffers they fill
+-        for (int b = 0; b < 2; ++b)
+-            if (mread[b].joinable()) mread[b].join();
++        q36stream::join_readers(*this);
+         if (route_ev0) cudaEventDestroy(route_ev0);
+         if (route_ev1) cudaEventDestroy(route_ev1);
+     }
+@@ -1924,7 +1926,7 @@ struct Engine {
+ 
+     // ---- the hybrid mode (Model::hybrid): per state index (the layers, then the MTP block) the slot tables; a
+     // batch of up to hybrid_t rows runs its VRAM-resident experts on the GPU and the others on the CPU pool, side by
+-    // side; a bigger prompt chunk streams each layer's experts into a staging buffer for MMQ (two, double-buffered)
++    // side; a bigger prompt chunk streams each layer's experts through a configurable staging ring
+     struct Hy {
+         std::vector<int> slot_of, exp_in_slot;
+         std::vector<int> init_slot_of, init_exp_in_slot;   // the placement after load: restored for a deterministic request
+@@ -1980,16 +1982,19 @@ struct Engine {
+     int32_t *h_ids = nullptr, *h_miss = nullptr, *d_miss = nullptr, *h_cnt = nullptr;
+     uint8_t* acts = nullptr;   // per token: its quantized activation (kNativeActBytes)
+     cudaEvent_t ev_route = nullptr;
+-    uint8_t* stage[2] = {};
++    uint8_t* stage[q36stream::kMaxDepth] = {};
+     cudaStream_t cst = nullptr;
+-    cudaEvent_t ev_copy[2] = {}, ev_used[2] = {};
++    cudaEvent_t ev_copy[q36stream::kMaxDepth] = {}, ev_used[q36stream::kMaxDepth] = {};
+     // 0216-accel D1: the mapped-GGUF prefetch (STRATA_Q36_EXPERT_CACHE_MB): pinned host copies the reader
+     // threads fill ahead of the staging copy, so the disk read of a layer overlaps the previous layer's compute
+-    uint8_t* mstage[2] = {};
+-    std::thread mread[2];
+-    cudaEvent_t ev_mread[2] = {};
++    uint8_t* mstage[q36stream::kMaxDepth] = {};
++    std::thread mread[q36stream::kMaxDepth];
++    cudaEvent_t ev_mread[q36stream::kMaxDepth] = {};
+     std::vector<int> stream_seq;   // the state indices a streamed forward visits, in order
+     int stream_pos = 0;
++    int stream_depth = q36stream::kDefaultDepth;
++    int stream_prefetch = q36stream::kDefaultDepth;
++    bool stream_active = false;
+     long long hy_cpu = 0, hy_gpu = 0, hy_swaps = 0;   // entries computed on the CPU / GPU, slot replacements
+     double hy_cpu_ms = 0;
+     // decode / verify rows: their routing is counted once the rows are kept (commit), so a verify window's rejected
+@@ -3109,7 +3114,8 @@ struct Engine {
+         // grouped kernels; decode keeps the slots + the CPU pool (hy_rows).
+         const bool grp_prompt = !use_mmq && T > kGemmT &&
+                                 (route_mode != RouteMode::Default || K::native_expert_supported(L.L.gu_type, L.L.d_type, N, FF));
+-        const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid || (!layer_mmq && !grp_prompt));
++        const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid || (!layer_mmq && !grp_prompt) ||
++                                        (graph_mode && !stream_base));
+         const bool mmq_rows = !hy_rows && T > kGemmT && layer_mmq;
+         if (!(!(mmq_rows || grp_prompt) && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
+             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
+@@ -3614,7 +3620,7 @@ struct Engine {
+             std::vector<int> seq;
+             for (size_t l = 0; l < m->layers.size(); ++l)
+                 if (lhy(l) && (mmq_layer[l] != 0 || !use_mmq)) seq.push_back((int) l);
+-            stream_begin(seq);
++            stream_begin(seq, graph_mode);
+         }
+         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
+         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
+@@ -3646,7 +3652,7 @@ struct Engine {
+             std::vector<int> seq;
+             for (size_t l = 0; l < m->layers.size(); ++l)
+                 if (lhy(l) && (mmq_layer[l] != 0 || !use_mmq)) seq.push_back((int) l);
+-            stream_begin(seq);
++            stream_begin(seq, false);
+         }
+         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_super, T, N, xsuper, st);
+         k_rms<<<T, kThreads, 0, st>>>(xsuper, m->layers[0].attn_norm, hsuper, N, m->eps);
+@@ -3751,7 +3757,7 @@ struct Engine {
+         const int N = (int) g.n_embd;
+         // 0216-accel P0: the stream is armed without MMQ too (layer() calls stream_take for the MTP block then)
+         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && (mmq_layer[m->layers.size()] != 0 || !use_mmq))
+-            stream_begin({(int) m->layers.size()});
++            stream_begin({(int) m->layers.size()}, graph_mode);
+         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
+         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
+         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);              // [e | ...]
+@@ -3779,102 +3785,12 @@ struct Engine {
+     // ---- the hybrid mode
+     const Layer& layer_at(int li) const { return li < (int) m->layers.size() ? m->layers[(size_t) li] : m->mtp; }
+ 
+-    /// A streamed forward over the state indices `seq`: the first two layers' experts start copying now.
+-    void stream_begin(const std::vector<int>& seq) {
+-        if (cst == nullptr) { stream_seq.clear(); stream_pos = 0; return; }   // staging не создан (VRAM не хватило): поток не вооружён
+-        stream_seq = seq;
+-        stream_pos = 0;
+-        for (int b = 0; b < 2; ++b)
+-            if (mread[b].joinable()) mread[b].join();
+-        if (mstage[0] != nullptr)   // the first two layers are read up front (the page cache keeps them warm)
+-            for (int i = 0; i < 2 && i < (int) seq.size(); ++i) {
+-                const Layer& L0 = layer_at(seq[(size_t) i]);
+-                for (int64_t e = 0; e < (int64_t) m->g.n_expert; ++e) expert_blob(L0, e, mstage[i] + (size_t) e * L0.stride);
+-            }
+-        const bool one_ = std::getenv("STRATA_Q36_STAGING_ONE") != nullptr;
+-        // STRATA_Q36_STREAM_DEPTH=1: one layer prefetched at a time on the pair (separates the prefetch depth
+-        // from the single-buffer plan, e.g. to price the 704->618 pp drop of the 200k point)
+-        static const bool depth1_ = [] { const char* e = std::getenv("STRATA_Q36_STREAM_DEPTH"); return e && e[0] == '1'; }();
+-        for (int i = 0; i < ((one_ || depth1_) ? 1 : 2) && i < (int) seq.size(); ++i) stream_kick(i);
+-    }
+-    void stream_kick(int i) {   // the i-th layer of the sequence into staging buffer i % 2, after its last reader
+-        static const bool one_ = std::getenv("STRATA_Q36_STAGING_ONE") != nullptr;
+-        const int b = one_ ? 0 : i % 2;
+-        const Layer& L = layer_at(stream_seq[(size_t) i]);
+-        CK(cudaStreamWaitEvent(cst, ev_used[b], 0));
+-        // the experts with a VRAM slot come from it (device to device, at VRAM speed), only the others over PCIe; runs
+-        // of consecutive experts from the same source in one copy each.  STRATA_Q36_STREAM_ALL=1: the whole layer from
+-        // host memory (the first version: PCIe-bound)
+-        static const bool all = std::getenv("STRATA_Q36_STREAM_ALL") != nullptr;
+-        const int ne = (int) m->g.n_expert;
+-        const Hy& H = hy[(size_t) stream_seq[(size_t) i]];
+-        if (H.ram_slots > 0) {   // 0216-accel: the mapped GGUF into the staging buffer, prefetched on the reader thread
+-            if (mstage[b] != nullptr) {
+-                if (mread[b].joinable()) mread[b].join();   // the reader of this layer has finished
+-                CK(cudaMemcpyAsync(stage[b], mstage[b], L.stride * (size_t) ne, cudaMemcpyHostToDevice, cst));
+-                CK(cudaEventRecord(ev_mread[b], cst));      // the host buffer is free once this copy is done
+-                const int j = i + 2;
+-                if (j < (int) stream_seq.size()) {          // read the layer after the next one meanwhile
+-                    const Layer& Lj = layer_at(stream_seq[(size_t) j]);
+-                    const int64_t ne_j = (int64_t) m->g.n_expert;
+-                    uint8_t* dst = mstage[b];
+-                    cudaEvent_t ev = ev_mread[b];
+-                    mread[b] = std::thread([dst, &Lj, ne_j, ev] {
+-                        CK(cudaEventSynchronize(ev));
+-                        for (int64_t e = 0; e < ne_j; ++e) expert_blob(Lj, e, dst + (size_t) e * Lj.stride);
+-                    });
+-                }
+-                CK(cudaEventRecord(ev_copy[b], cst));
+-                return;
+-            }
+-            CK(cudaMemcpy2DAsync(stage[b], L.stride, L.src_g, L.src_gsz, L.src_gsz, (size_t) ne, cudaMemcpyHostToDevice, cst));
+-            CK(cudaMemcpy2DAsync(stage[b] + L.L.up_off, L.stride, L.src_u, L.src_gsz, L.src_gsz, (size_t) ne, cudaMemcpyHostToDevice, cst));
+-            CK(cudaMemcpy2DAsync(stage[b] + L.L.down_off, L.stride, L.src_d, L.src_dsz, L.src_dsz, (size_t) ne, cudaMemcpyHostToDevice, cst));
+-            CK(cudaEventRecord(ev_copy[b], cst));
+-            return;
+-        }
+-        // fewer than half the experts resident (a 12 GB card): the one whole-layer copy is faster than many small ones
+-        // (RTX 3060, UD-Q4_K_XL at 37 of 256: pp2048 1970 whole vs 1540 in runs)
+-        if (all || 2 * L.n_slots < ne) {
+-            CK(cudaMemcpyAsync(stage[b], L.hblobs, L.stride * (size_t) ne, cudaMemcpyHostToDevice, cst));
+-        } else {
+-            for (int x = 0; x < ne;) {
+-                const bool dev = H.slot_of[(size_t) x] >= 0;
+-                int y = x + 1;
+-                if (dev)   // consecutive slots holding consecutive experts
+-                    while (y < ne && H.slot_of[(size_t) y] == H.slot_of[(size_t) y - 1] + 1) ++y;
+-                else
+-                    while (y < ne && H.slot_of[(size_t) y] < 0) ++y;
+-                const size_t n = (size_t) (y - x) * L.stride;
+-                if (dev)
+-                    CK(cudaMemcpyAsync(stage[b] + (size_t) x * L.stride, L.blobs + (size_t) H.slot_of[(size_t) x] * L.stride,
+-                                       n, cudaMemcpyDeviceToDevice, cst));
+-                else
+-                    CK(cudaMemcpyAsync(stage[b] + (size_t) x * L.stride, L.hblobs + (size_t) x * L.stride, n,
+-                                       cudaMemcpyHostToDevice, cst));
+-                x = y;
+-            }
+-        }
+-        CK(cudaEventRecord(ev_copy[b], cst));
+-    }
+-    const uint8_t* stream_take(int li) {
+-        if (cst == nullptr) return layer_at(li).blobs;   // 200k+q8: staging не влез, эксперты берём из слотов как без потока
+-        if (stream_pos >= (int) stream_seq.size() || stream_seq[(size_t) stream_pos] != li) {
+-            std::fprintf(stderr, "strata-q36: the expert stream is out of step (layer %d)\n", li);
+-            std::exit(1);
+-        }
+-        static const bool one_ = std::getenv("STRATA_Q36_STAGING_ONE") != nullptr;
+-        const int b = one_ ? 0 : stream_pos % 2;
+-        CK(cudaStreamWaitEvent(st, ev_copy[b], 0));
+-        return stage[b];
+-    }
+-    void stream_done() {
+-        static const bool one_ = std::getenv("STRATA_Q36_STAGING_ONE") != nullptr;
+-        const int b = one_ ? 0 : stream_pos % 2;
+-        CK(cudaEventRecord(ev_used[b], st));
+-        if (stream_pos + 2 < (int) stream_seq.size()) stream_kick(stream_pos + 2);
+-        ++stream_pos;
++    void stream_begin(const std::vector<int>& seq, bool graph_mode) {
++        q36stream::begin(*this, seq, graph_mode, expert_blob);
+     }
++    void stream_kick(int i) { q36stream::kick(*this, i, expert_blob); }
++    const uint8_t* stream_take(int li) { return q36stream::take(*this, li); }
++    void stream_done() { q36stream::done(*this, expert_blob); }
+ 
+     /// The GPU half of a hybrid MoE: the routing to the host, the resident experts' entries grouped and run.
+     void moe_hybrid_gpu(const Layer& L, size_t li, int T) {
+@@ -4527,7 +4443,7 @@ struct Engine {
+ // ------------------------------------------------------------------------------------------------ expert placement
+ /// The routed experts after the engine's buffers: all in VRAM when they fit in `vram_gib` (< 0: the free VRAM less a
+ /// reserve), else the hybrid mode - every expert in host memory, the same number of VRAM slots per layer, a decode
+-/// batch's other experts on the CPU pool and a prompt chunk's streamed through two staging buffers.
++/// batch's other experts on the CPU pool and a prompt chunk's streamed through a configurable staging pool.
+ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid_t, int slots, size_t reserve,
+                    std::string& err) {
+     const auto t0 = Clock::now();
+@@ -4639,7 +4555,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+     // 200k+q8 on 8 GiB: the staging pair (0.80 GiB) does not fit, a single buffer (0.40 GiB) does; a single buffer
+     // runs without prefetching the next layer (STRATA_Q36_STAGING_ONE=1)
+     const bool staging_one = std::getenv("STRATA_Q36_STAGING_ONE") != nullptr;
+-    hin.staging_full = (staging_one ? 1 : 2) * (max_layer + kMmqTail);
++    const int requested_depth = q36stream::requested_depth_from_env();
++    const size_t staging_bytes = max_layer + kMmqTail;
+     hin.streamed = E.use_pf && E.main_hybrid;
+     hin.allow_drop = std::getenv("STRATA_Q36_KEEP_STAGING") == nullptr;   // =1: the old plan, no fallback
+     hin.ne = ne;
+@@ -4647,15 +4564,15 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+     hin.mtp_only = mtp_only;
+     hin.total_main = total_main;
+     hin.mtp_stride = m.has_mtp ? m.mtp.stride : 0;
+-    strata::qwen35::HybridPlan plan = strata::qwen35::hybrid_plan(hin);
++    const q36stream::RingPlan ring_plan = q36stream::plan_ring(hin, staging_bytes, requested_depth, staging_one);
++    const strata::qwen35::HybridPlan& plan = ring_plan.plan;
+     if (plan.dropped_staging) {
+         E.use_pf = false;                 // no streamed prompt path: every batch on slots + the pool, as for a layer set with no fast prompt route
+         E.hybrid_t = E.tmax;
+-        std::fprintf(stderr, "strata-q36: the streamed prompt path's two staging buffers (%.2f GiB) do not fit the free VRAM (%.2f GiB): "
+-                     "prompts are read on the experts in VRAM and the CPU pool instead (slower prompts)\n",
+-                     (double) hin.staging_full / (1 << 30), (double) fr / (1 << 30));
+     }
+-    const size_t staging = plan.staging;
++    E.stream_depth = q36stream::pool_depth(ring_plan.effective_requested_depth, staging_one);
++    E.stream_prefetch = q36stream::prefetch_depth(ring_plan.effective_requested_depth, staging_one);
++    size_t staging = plan.staging;
+     const int S = plan.S;
+     if (!plan.fits) {
+         err = "not enough VRAM left for the hybrid experts' buffers and slots (" + std::to_string((plan.need >> 20)) +
+@@ -4778,24 +4695,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
+     if (!alloc_vram((void**) &E.d_miss, T * Kp * 4, "expert misses (E.d_miss)")) return false;
+     E.acts = (uint8_t*) std::malloc(T * C::kNativeActBytes + 64);
+     CK(cudaEventCreateWithFlags(&E.ev_route, cudaEventDisableTiming));
+-    if (staging) {
+-        CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
+-        // STRATA_Q36_STAGING_ONE: a single staging buffer, no prefetched next layer (the plan counted one, allocate one)
+-        const int n_stage = std::getenv("STRATA_Q36_STAGING_ONE") != nullptr ? 1 : 2;
+-        for (int b = 0; b < n_stage; ++b) {
+-            if (!alloc_vram((void**) &E.stage[b], max_layer + kMmqTail,
+-                            b == 0 ? "prompt staging (E.stage[0])" : "prompt staging (E.stage[1])")) return false;
+-            CK(cudaMemset(E.stage[b], 0, max_layer + kMmqTail));
+-            CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
+-            CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));
+-            CK(cudaEventRecord(E.ev_used[b], E.st));
+-            if (cache_limit_on()) {   // 0216-accel D1: the prefetch buffers for the mapped-GGUF mode
+-                if (cudaHostAlloc((void**) &E.mstage[b], max_layer + kMmqTail, cudaHostAllocDefault) != cudaSuccess)
+-                    E.mstage[b] = nullptr;
+-                CK(cudaEventCreateWithFlags(&E.ev_mread[b], cudaEventDisableTiming));
+-            }
+-        }
+-    }
++    if (staging)
++        if (!q36stream::allocate_ring(E, staging_bytes, requested_depth, cache_limit_on(), alloc_vram, staging)) return false;
+     E.pool = std::make_unique<C::ExpertPool>(threads);
+     CK(cudaDeviceSynchronize());
+     if (mtp_only)
+diff --git a/engine/src/qwen35/q36_stream_depth.cuh b/engine/src/qwen35/q36_stream_depth.cuh
+new file mode 100644
+index 000000000..00c914e79
+--- /dev/null
++++ b/engine/src/qwen35/q36_stream_depth.cuh
+@@ -0,0 +1,55 @@
++#pragma once
++
++#include <algorithm>
++#include <cstdlib>
++
++namespace q36stream {
++
++constexpr int kDefaultDepth = 2;
++constexpr int kMaxDepth = 4;
++
++struct DepthParse {
++    int value = kDefaultDepth;
++    bool valid = true;
++};
++
++inline DepthParse parse_depth(const char* value) {
++    if (value == nullptr || value[0] == '\0') return {};
++    if (value[0] < '0' || value[0] > '9') return {kDefaultDepth, false};
++    char* end = nullptr;
++    const long parsed = std::strtol(value, &end, 10);
++    if (end == value || *end != '\0' || parsed < 1 || parsed > kMaxDepth) return {kDefaultDepth, false};
++    return {static_cast<int>(parsed), true};
++}
++
++inline int pool_depth(int requested, bool staging_one) {
++    if (staging_one) return 1;
++    return requested > kDefaultDepth ? requested : kDefaultDepth;
++}
++
++inline int prefetch_depth(int requested, bool staging_one) {
++    if (staging_one || requested == 1) return 1;
++    return requested;
++}
++
++inline int effective_requested_after_fallback(int requested, bool staging_one) {
++    return !staging_one && requested > kDefaultDepth ? kDefaultDepth : requested;
++}
++
++inline int ring_index(int position, int depth) {
++    return depth <= 1 ? 0 : position % depth;
++}
++
++inline int initial_kick_count(int prefetch, int sequence_size) {
++    return std::min(prefetch, std::max(0, sequence_size));
++}
++
++inline int next_kick_position(int position, int prefetch) {
++    return position + prefetch;
++}
++
++inline int warm_count(int requested, bool staging_one) {
++    return staging_one ? 1 : std::max(kDefaultDepth, requested);
++}
++
++}  // namespace q36stream
+diff --git a/engine/src/qwen35/q36_stream_plan.cuh b/engine/src/qwen35/q36_stream_plan.cuh
+new file mode 100644
+index 000000000..34ccc5b03
+--- /dev/null
++++ b/engine/src/qwen35/q36_stream_plan.cuh
+@@ -0,0 +1,66 @@
++#pragma once
++
++#include "q36_stream_depth.cuh"
++#include "strata/qwen35/hybrid_fit.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++namespace q36stream {
++
++struct RingPlan {
++    strata::qwen35::HybridPlan plan;
++    int requested_depth = kDefaultDepth;
++    int planned_depth = kDefaultDepth;
++    int effective_requested_depth = kDefaultDepth;
++    bool dropped_extra_depth = false;
++};
++
++inline int requested_depth_from_env() {
++    const char* value = std::getenv("STRATA_Q36_STREAM_DEPTH");
++    const DepthParse parsed = parse_depth(value);
++    if (!parsed.valid)
++        std::fprintf(stderr, "strata-q36: invalid STRATA_Q36_STREAM_DEPTH=%s; default depth=%d kept\n",
++                     value, kDefaultDepth);
++    return parsed.value;
++}
++
++inline RingPlan plan_ring(strata::qwen35::HybridIn in, size_t staging_bytes, int requested_depth, bool staging_one) {
++    RingPlan result;
++    result.requested_depth = requested_depth;
++    result.planned_depth = pool_depth(requested_depth, staging_one);
++    result.effective_requested_depth = requested_depth;
++    in.staging_full = (size_t) result.planned_depth * staging_bytes;
++    const size_t fallback_staging = result.planned_depth > kDefaultDepth ? (size_t) kDefaultDepth * staging_bytes : 0;
++
++    const size_t staging = in.streamed ? in.staging_full : 0;
++    strata::qwen35::HybridPlan plan = strata::qwen35::hybrid_plan_with(in, staging);
++    if (!plan.fits && staging > fallback_staging && fallback_staging > 0) {
++        const strata::qwen35::HybridPlan fallback = strata::qwen35::hybrid_plan_with(in, fallback_staging);
++        if (fallback.fits) {
++            plan = fallback;
++            result.dropped_extra_depth = true;
++        }
++    }
++    if (!plan.fits && staging > 0 && in.allow_drop) {
++        const strata::qwen35::HybridPlan fallback = strata::qwen35::hybrid_plan_with(in, 0);
++        if (fallback.fits) {
++            plan = fallback;
++            plan.dropped_staging = true;
++        }
++    }
++    if (result.dropped_extra_depth) {
++        result.effective_requested_depth = effective_requested_after_fallback(requested_depth, staging_one);
++        std::fprintf(stderr, "strata-q36: stream depth fallback: requested %d, effective %d "
++                             "(the deeper staging pool does not fit the free VRAM)\n",
++                     requested_depth, kDefaultDepth);
++    }
++    if (plan.dropped_staging)
++        std::fprintf(stderr, "strata-q36: the streamed prompt path's %d staging buffers (%.2f GiB) do not fit the free VRAM (%.2f GiB): "
++                             "prompts are read on the experts in VRAM and the CPU pool instead (slower prompts)\n",
++                     result.planned_depth, (double) in.staging_full / (1 << 30), (double) in.fr / (1 << 30));
++    result.plan = plan;
++    return result;
++}
++
++}  // namespace q36stream
+diff --git a/engine/src/qwen35/q36_stream_ring.cuh b/engine/src/qwen35/q36_stream_ring.cuh
+new file mode 100644
+index 000000000..dd144a410
+--- /dev/null
++++ b/engine/src/qwen35/q36_stream_ring.cuh
+@@ -0,0 +1,217 @@
++#pragma once
++
++#include "q36_stream_depth.cuh"
++
++#include <cuda_runtime.h>
++
++#include <algorithm>
++#include <cstddef>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <thread>
++#include <vector>
++
++#define Q36_STREAM_CK(x)                                                                                                         \
++    do {                                                                                                                          \
++        const cudaError_t q36_stream_error_ = (x);                                                                                \
++        if (q36_stream_error_ != cudaSuccess) {                                                                                   \
++            std::fprintf(stderr, "strata-q36: %s failed: %s (%s:%d)\n", #x, cudaGetErrorString(q36_stream_error_), __FILE__, __LINE__); \
++            std::exit(1);                                                                                                         \
++        }                                                                                                                         \
++    } while (0)
++
++namespace q36stream {
++
++template <class EngineT>
++void join_readers(EngineT& engine) {
++    for (int b = 0; b < engine.stream_depth; ++b)
++        if (engine.mread[b].joinable()) engine.mread[b].join();
++}
++
++template <class EngineT, class ReadExpert>
++void kick(EngineT& engine, int i, ReadExpert read_expert) {
++    const int b = ring_index(i, engine.stream_depth);
++    const auto& layer = engine.layer_at(engine.stream_seq[(size_t) i]);
++    Q36_STREAM_CK(cudaStreamWaitEvent(engine.cst, engine.ev_used[b], 0));
++    static const bool all = std::getenv("STRATA_Q36_STREAM_ALL") != nullptr;
++    const int ne = (int) engine.m->g.n_expert;
++    const auto& hybrid = engine.hy[(size_t) engine.stream_seq[(size_t) i]];
++    if (hybrid.ram_slots > 0) {
++        if (engine.mstage[b] != nullptr) {
++            if (engine.mread[b].joinable()) engine.mread[b].join();
++            Q36_STREAM_CK(cudaMemcpyAsync(engine.stage[b], engine.mstage[b], layer.stride * (size_t) ne,
++                                          cudaMemcpyHostToDevice, engine.cst));
++            Q36_STREAM_CK(cudaEventRecord(engine.ev_mread[b], engine.cst));
++            const int j = next_kick_position(i, engine.stream_prefetch);
++            if (j < (int) engine.stream_seq.size()) {
++                const auto& next_layer = engine.layer_at(engine.stream_seq[(size_t) j]);
++                const int64_t next_ne = (int64_t) engine.m->g.n_expert;
++                uint8_t* dst = engine.mstage[b];
++                cudaEvent_t event = engine.ev_mread[b];
++                engine.mread[b] = std::thread([dst, &next_layer, next_ne, event, read_expert] {
++                    Q36_STREAM_CK(cudaEventSynchronize(event));
++                    for (int64_t e = 0; e < next_ne; ++e)
++                        read_expert(next_layer, e, dst + (size_t) e * next_layer.stride);
++                });
++            }
++            Q36_STREAM_CK(cudaEventRecord(engine.ev_copy[b], engine.cst));
++            return;
++        }
++        Q36_STREAM_CK(cudaMemcpy2DAsync(engine.stage[b], layer.stride, layer.src_g, layer.src_gsz, layer.src_gsz,
++                                        (size_t) ne, cudaMemcpyHostToDevice, engine.cst));
++        Q36_STREAM_CK(cudaMemcpy2DAsync(engine.stage[b] + layer.L.up_off, layer.stride, layer.src_u, layer.src_gsz,
++                                        layer.src_gsz, (size_t) ne, cudaMemcpyHostToDevice, engine.cst));
++        Q36_STREAM_CK(cudaMemcpy2DAsync(engine.stage[b] + layer.L.down_off, layer.stride, layer.src_d, layer.src_dsz,
++                                        layer.src_dsz, (size_t) ne, cudaMemcpyHostToDevice, engine.cst));
++        Q36_STREAM_CK(cudaEventRecord(engine.ev_copy[b], engine.cst));
++        return;
++    }
++    if (all || 2 * layer.n_slots < ne) {
++        Q36_STREAM_CK(cudaMemcpyAsync(engine.stage[b], layer.hblobs, layer.stride * (size_t) ne,
++                                      cudaMemcpyHostToDevice, engine.cst));
++    } else {
++        for (int x = 0; x < ne;) {
++            const bool dev = hybrid.slot_of[(size_t) x] >= 0;
++            int y = x + 1;
++            if (dev)
++                while (y < ne && hybrid.slot_of[(size_t) y] == hybrid.slot_of[(size_t) y - 1] + 1) ++y;
++            else
++                while (y < ne && hybrid.slot_of[(size_t) y] < 0) ++y;
++            const size_t bytes = (size_t) (y - x) * layer.stride;
++            if (dev)
++                Q36_STREAM_CK(cudaMemcpyAsync(engine.stage[b] + (size_t) x * layer.stride,
++                                              layer.blobs + (size_t) hybrid.slot_of[(size_t) x] * layer.stride,
++                                              bytes, cudaMemcpyDeviceToDevice, engine.cst));
++            else
++                Q36_STREAM_CK(cudaMemcpyAsync(engine.stage[b] + (size_t) x * layer.stride,
++                                              layer.hblobs + (size_t) x * layer.stride, bytes,
++                                              cudaMemcpyHostToDevice, engine.cst));
++            x = y;
++        }
++    }
++    Q36_STREAM_CK(cudaEventRecord(engine.ev_copy[b], engine.cst));
++}
++
++template <class EngineT, class ReadExpert>
++void begin(EngineT& engine, const std::vector<int>& seq, bool graph_mode, ReadExpert read_expert) {
++    engine.stream_seq.clear();
++    engine.stream_pos = 0;
++    engine.stream_active = false;
++    if (engine.cst == nullptr || graph_mode) return;
++    engine.stream_seq = seq;
++    join_readers(engine);
++    const int warm = warm_count(engine.stream_depth, engine.stream_depth == 1);
++    if (engine.mstage[0] != nullptr)
++        for (int i = 0; i < warm && i < (int) seq.size(); ++i) {
++            const auto& layer = engine.layer_at(seq[(size_t) i]);
++            for (int64_t e = 0; e < (int64_t) engine.m->g.n_expert; ++e)
++                read_expert(layer, e, engine.mstage[i] + (size_t) e * layer.stride);
++        }
++    engine.stream_active = true;
++    const int kicks = initial_kick_count(engine.stream_prefetch, (int) seq.size());
++    for (int i = 0; i < kicks; ++i) kick(engine, i, read_expert);
++}
++
++template <class EngineT>
++const uint8_t* take(EngineT& engine, int li) {
++    if (engine.cst == nullptr) return engine.layer_at(li).blobs;
++    if (!engine.stream_active || engine.stream_pos >= (int) engine.stream_seq.size() ||
++        engine.stream_seq[(size_t) engine.stream_pos] != li) {
++        std::fprintf(stderr, "strata-q36: the expert stream is out of step (layer %d)\n", li);
++        std::exit(1);
++    }
++    const int b = ring_index(engine.stream_pos, engine.stream_depth);
++    Q36_STREAM_CK(cudaStreamWaitEvent(engine.st, engine.ev_copy[b], 0));
++    return engine.stage[b];
++}
++
++template <class EngineT, class ReadExpert>
++void done(EngineT& engine, ReadExpert read_expert) {
++    if (!engine.stream_active) return;
++    const int b = ring_index(engine.stream_pos, engine.stream_depth);
++    Q36_STREAM_CK(cudaEventRecord(engine.ev_used[b], engine.st));
++    const int next = next_kick_position(engine.stream_pos, engine.stream_prefetch);
++    if (next < (int) engine.stream_seq.size()) kick(engine, next, read_expert);
++    ++engine.stream_pos;
++}
++
++template <class EngineT, class AllocVram>
++bool allocate_ring(EngineT& engine, size_t staging_bytes, int requested_depth, bool cache_on,
++                   AllocVram& alloc_vram, size_t& staging) {
++    Q36_STREAM_CK(cudaStreamCreateWithFlags(&engine.cst, cudaStreamNonBlocking));
++    const int n_stage = engine.stream_depth;
++    auto release_slot = [&](int b) {
++        if (engine.ev_mread[b]) { (void) cudaEventDestroy(engine.ev_mread[b]); engine.ev_mread[b] = nullptr; }
++        if (engine.ev_copy[b]) { (void) cudaEventDestroy(engine.ev_copy[b]); engine.ev_copy[b] = nullptr; }
++        if (engine.ev_used[b]) { (void) cudaEventDestroy(engine.ev_used[b]); engine.ev_used[b] = nullptr; }
++        if (engine.mstage[b]) { (void) cudaFreeHost(engine.mstage[b]); engine.mstage[b] = nullptr; }
++        if (engine.stage[b]) { (void) cudaFree(engine.stage[b]); engine.stage[b] = nullptr; }
++    };
++    auto fallback_to_two = [&](int b, const char* reason, cudaError_t error) {
++        for (int k = kDefaultDepth; k < n_stage; ++k) release_slot(k);
++        engine.stream_depth = kDefaultDepth;
++        engine.stream_prefetch = kDefaultDepth;
++        staging = (size_t) kDefaultDepth * staging_bytes;
++        (void) cudaGetLastError();
++        std::fprintf(stderr, "strata-q36: stream depth fallback: requested %d, effective %d "
++                             "(slot %d %s: %s)\n",
++                     requested_depth, kDefaultDepth, b, reason, cudaGetErrorString(error));
++    };
++    for (int b = 0; b < n_stage; ++b) {
++        const std::string stage_name = "prompt staging (E.stage[" + std::to_string(b) + "])";
++        if (b < kDefaultDepth) {
++            if (!alloc_vram((void**) &engine.stage[b], staging_bytes, stage_name.c_str())) return false;
++        } else {
++            const cudaError_t error = cudaMalloc((void**) &engine.stage[b], staging_bytes);
++            if (error != cudaSuccess) {
++                fallback_to_two(b, "staging allocation failed", error);
++                break;
++            }
++        }
++        Q36_STREAM_CK(cudaMemset(engine.stage[b], 0, staging_bytes));
++        cudaError_t event_error = cudaEventCreateWithFlags(&engine.ev_copy[b], cudaEventDisableTiming);
++        if (event_error != cudaSuccess) {
++            if (b < kDefaultDepth) Q36_STREAM_CK(event_error);
++            fallback_to_two(b, "copy event allocation failed", event_error);
++            break;
++        }
++        event_error = cudaEventCreateWithFlags(&engine.ev_used[b], cudaEventDisableTiming);
++        if (event_error != cudaSuccess) {
++            if (b < kDefaultDepth) Q36_STREAM_CK(event_error);
++            fallback_to_two(b, "used event allocation failed", event_error);
++            break;
++        }
++        Q36_STREAM_CK(cudaEventRecord(engine.ev_used[b], engine.st));
++        if (cache_on) {
++            const cudaError_t host_error = cudaHostAlloc((void**) &engine.mstage[b], staging_bytes, cudaHostAllocDefault);
++            if (host_error != cudaSuccess) {
++                if (b >= kDefaultDepth) {
++                    fallback_to_two(b, "pinned host allocation failed", host_error);
++                    break;
++                }
++                engine.mstage[b] = nullptr;
++            }
++            event_error = cudaEventCreateWithFlags(&engine.ev_mread[b], cudaEventDisableTiming);
++            if (event_error != cudaSuccess) {
++                if (b < kDefaultDepth) Q36_STREAM_CK(event_error);
++                fallback_to_two(b, "reader event allocation failed", event_error);
++                break;
++            }
++        }
++    }
++    if (requested_depth != kDefaultDepth) {
++        size_t pinned_prefetch = 0;
++        for (int b = 0; b < engine.stream_depth; ++b)
++            if (engine.mstage[b] != nullptr) pinned_prefetch += staging_bytes;
++        std::fprintf(stderr, "strata-q36: stream depth=%d prefetch=%d staging=%.2f GiB pinned prefetch=%.2f GiB\n",
++                     engine.stream_depth, engine.stream_prefetch, (double) staging / (1 << 30),
++                     (double) pinned_prefetch / (1 << 30));
++    }
++    return true;
++}
++
++}  // namespace q36stream
++
++#undef Q36_STREAM_CK
+diff --git a/engine/tests/prefill/q36_stream_depth_test.cpp b/engine/tests/prefill/q36_stream_depth_test.cpp
+new file mode 100644
+index 000000000..9e6d26f69
+--- /dev/null
++++ b/engine/tests/prefill/q36_stream_depth_test.cpp
+@@ -0,0 +1,83 @@
++#include "q36_stream_depth.cuh"
++
++#include <cstdio>
++#include <vector>
++
++#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
++
++static int check_schedule(int requested, bool staging_one, int expected_initial, int expected_stride) {
++    const int pool = q36stream::pool_depth(requested, staging_one);
++    const int prefetch = q36stream::prefetch_depth(requested, staging_one);
++    CHECK(q36stream::initial_kick_count(prefetch, 10) == expected_initial);
++    for (int pos = 0; pos < 10; ++pos) {
++        CHECK(q36stream::next_kick_position(pos, prefetch) == pos + expected_stride);
++        CHECK(q36stream::ring_index(pos, pool) == (pool <= 1 ? 0 : pos % pool));
++    }
++    std::vector<int> kicked;
++    for (int i = 0; i < q36stream::initial_kick_count(prefetch, 10); ++i) kicked.push_back(i);
++    for (int pos = 0; pos < 10; ++pos) {
++        const int next = q36stream::next_kick_position(pos, prefetch);
++        if (next < 10) kicked.push_back(next);
++    }
++    CHECK(kicked.size() == 10);
++    for (int i = 0; i < 10; ++i) CHECK(kicked[(size_t) i] == i);
++    return 0;
++}
++
++int main() {
++    CHECK(q36stream::parse_depth(nullptr).value == 2);
++    CHECK(q36stream::parse_depth("").value == 2);
++    CHECK(q36stream::parse_depth("1").value == 1);
++    CHECK(q36stream::parse_depth("2").value == 2);
++    CHECK(q36stream::parse_depth("3").value == 3);
++    CHECK(q36stream::parse_depth("4").value == 4);
++    CHECK(!q36stream::parse_depth("0").valid);
++    CHECK(!q36stream::parse_depth("5").valid);
++    CHECK(!q36stream::parse_depth("-1").valid);
++    CHECK(!q36stream::parse_depth("3x").valid);
++    CHECK(!q36stream::parse_depth(" 3").valid);
++    CHECK(q36stream::parse_depth("5").value == 2);
++
++    CHECK(q36stream::pool_depth(1, false) == 2);
++    CHECK(q36stream::pool_depth(2, false) == 2);
++    CHECK(q36stream::pool_depth(3, false) == 3);
++    CHECK(q36stream::pool_depth(4, false) == 4);
++    CHECK(q36stream::pool_depth(4, true) == 1);
++    CHECK(q36stream::prefetch_depth(1, false) == 1);
++    CHECK(q36stream::prefetch_depth(2, false) == 2);
++    CHECK(q36stream::prefetch_depth(3, false) == 3);
++    CHECK(q36stream::prefetch_depth(4, false) == 4);
++    CHECK(q36stream::prefetch_depth(4, true) == 1);
++
++    CHECK(q36stream::ring_index(0, 2) == 0);
++    CHECK(q36stream::ring_index(1, 2) == 1);
++    CHECK(q36stream::ring_index(2, 2) == 0);
++    CHECK(q36stream::ring_index(0, 3) == 0);
++    CHECK(q36stream::ring_index(2, 3) == 2);
++    CHECK(q36stream::ring_index(3, 3) == 0);
++    CHECK(q36stream::ring_index(3, 4) == 3);
++    CHECK(q36stream::ring_index(4, 4) == 0);
++    CHECK(q36stream::ring_index(9, 1) == 0);
++
++    CHECK(check_schedule(1, false, 1, 1) == 0);
++    CHECK(check_schedule(2, false, 2, 2) == 0);
++    CHECK(check_schedule(3, false, 3, 3) == 0);
++    CHECK(check_schedule(4, false, 4, 4) == 0);
++    CHECK(check_schedule(4, true, 1, 1) == 0);
++
++    CHECK(q36stream::warm_count(1, false) == 2);
++    CHECK(q36stream::warm_count(2, false) == 2);
++    CHECK(q36stream::warm_count(3, false) == 3);
++    CHECK(q36stream::warm_count(4, false) == 4);
++    CHECK(q36stream::warm_count(4, true) == 1);
++
++    for (int requested = 1; requested <= 4; ++requested) {
++        const int effective = q36stream::effective_requested_after_fallback(requested, false);
++        CHECK(effective == (requested > 2 ? 2 : requested));
++        CHECK(q36stream::prefetch_depth(effective, false) == effective);
++    }
++    CHECK(q36stream::effective_requested_after_fallback(4, true) == 4);
++    CHECK(q36stream::pool_depth(q36stream::effective_requested_after_fallback(4, true), true) == 1);
++    std::puts("q36_stream_depth_test: all ok");
++    return 0;
++}
+diff --git a/engine/tests/prefill/q36_stream_plan_test.cpp b/engine/tests/prefill/q36_stream_plan_test.cpp
+new file mode 100644
+index 000000000..abf9bb9b6
+--- /dev/null
++++ b/engine/tests/prefill/q36_stream_plan_test.cpp
+@@ -0,0 +1,66 @@
++#include "q36_stream_plan.cuh"
++
++#include <cstdio>
++
++using strata::qwen35::HybridIn;
++using strata::qwen35::hybrid_plan;
++
++#define CHECK(condition) do { if (!(condition)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #condition); return 1; } } while (0)
++
++static HybridIn input(size_t fr_mib) {
++    constexpr size_t MiB = (size_t) 1 << 20;
++    HybridIn in;
++    in.fr = fr_mib * MiB;
++    in.budget2 = in.fr;
++    in.per_slot = 10 * MiB;
++    in.n_layers = 1;
++    in.staging_full = 200 * MiB;
++    in.streamed = true;
++    in.ne = 10;
++    in.slots_forced = 10;
++    return in;
++}
++
++int main() {
++    constexpr size_t MiB = (size_t) 1 << 20;
++    {
++        const HybridIn in = input(450);
++        const auto old_plan = hybrid_plan(in);
++        const auto ring = q36stream::plan_ring(in, 100 * MiB, 2, false);
++        CHECK(old_plan.fits == ring.plan.fits);
++        CHECK(old_plan.S == ring.plan.S);
++        CHECK(old_plan.staging == ring.plan.staging);
++        CHECK(old_plan.need == ring.plan.need);
++        CHECK(old_plan.dropped_staging == ring.plan.dropped_staging);
++        CHECK(!ring.dropped_extra_depth && ring.effective_requested_depth == 2);
++    }
++    {
++        const auto ring = q36stream::plan_ring(input(600), 100 * MiB, 4, false);
++        CHECK(ring.plan.fits && !ring.dropped_extra_depth && !ring.plan.dropped_staging);
++        CHECK(ring.planned_depth == 4 && ring.plan.staging == 400 * MiB);
++    }
++    {
++        const auto ring = q36stream::plan_ring(input(450), 100 * MiB, 4, false);
++        CHECK(ring.plan.fits && ring.dropped_extra_depth && !ring.plan.dropped_staging);
++        CHECK(ring.effective_requested_depth == 2 && ring.plan.staging == 200 * MiB);
++    }
++    {
++        const auto ring = q36stream::plan_ring(input(250), 100 * MiB, 4, false);
++        CHECK(ring.plan.fits && !ring.dropped_extra_depth && ring.plan.dropped_staging);
++        CHECK(ring.plan.staging == 0);
++    }
++    {
++        const auto ring = q36stream::plan_ring(input(450), 100 * MiB, 1, false);
++        CHECK(ring.planned_depth == 2 && ring.effective_requested_depth == 1);
++        CHECK(q36stream::pool_depth(ring.effective_requested_depth, false) == 2);
++        CHECK(q36stream::prefetch_depth(ring.effective_requested_depth, false) == 1);
++    }
++    {
++        const auto ring = q36stream::plan_ring(input(450), 100 * MiB, 4, true);
++        CHECK(ring.planned_depth == 1 && ring.plan.staging == 100 * MiB);
++        CHECK(q36stream::pool_depth(ring.effective_requested_depth, true) == 1);
++        CHECK(q36stream::prefetch_depth(ring.effective_requested_depth, true) == 1);
++    }
++    std::puts("q36_stream_plan_test: all ok");
++    return 0;
++}

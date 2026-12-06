@@ -1,0 +1,40 @@
+flowchart TD
+  start(["Чтение STRATA_Q36_STREAM_DEPTH"])
+  parse["Строгий parse 1..4; default 2"]
+  diagnostic{"Запрошена depth=1?"}
+  depth1["Pool=2, prefetch=1"]
+  pool["Pool=prefetch=2|3|4"]
+  graph{"Graph mode?"}
+  eager["Streaming off; eager hybrid rows"]
+  plan{"plan_ring: запрошенный pool помещается в VRAM?"}
+  plan_fallback["plan_ring: effective depth=2 и diagnostic"]
+  allocate["allocate_ring: staging/events/pinned buffers"]
+  allocated{"Дополнительные allocations успешны?"}
+  alloc_fallback["Освободить extras; depth=2 и diagnostic"]
+  begin["Прогреть буферы; запустить первые prefetch слоёв"]
+  take["Take pos: ждать ev_copy pos % pool"]
+  done["Record ev_used pos % pool; kick pos + prefetch"]
+  more{"Есть следующий слой?"}
+  finish(["Поток завершён; lifetime guards сохранены"])
+
+  start --> parse
+  parse --> diagnostic
+  diagnostic -- "да" --> depth1
+  diagnostic -- "нет" --> pool
+  depth1 --> graph
+  pool --> graph
+  graph -- "да" --> eager
+  graph -- "нет" --> plan
+  eager --> finish
+  plan -- "да" --> allocate
+  plan -- "нет" --> plan_fallback
+  plan_fallback --> allocate
+  allocate --> allocated
+  allocated -- "да" --> begin
+  allocated -- "нет" --> alloc_fallback
+  alloc_fallback --> begin
+  begin --> take
+  take --> done
+  done --> more
+  more -- "да" --> take
+  more -- "нет" --> finish

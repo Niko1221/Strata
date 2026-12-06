@@ -1,0 +1,25 @@
+flowchart TD
+  start(["Pinned base 2b74ad1c7"])
+  extract["Выбрать полные определения parity helpers"]
+  header["Создать moe_fused_iq_parity.cuh с #pragma once"]
+  copy["Перенести текст дословно, сохранив 8 STRATA_DP4A"]
+  include["Подключить header один раз внутри anonymous namespace"]
+  keep_init["Оставить i8_parity_init и вызовы в .cu"]
+  text_ok{"Текст и порядок совпадают с HEAD?"}
+  fix["Исправить перенос без изменения арифметики"]
+  scope_ok{"Изменены только два разрешённых файла?"}
+  package["Зафиксировать SHA, numstat и READY_FOR_A"]
+  finish(["Stage A готов к review"])
+
+  start --> extract
+  extract --> header
+  header --> copy
+  copy --> include
+  include --> keep_init
+  keep_init --> text_ok
+  text_ok -- "нет" --> fix
+  fix --> copy
+  text_ok -- "да" --> scope_ok
+  scope_ok -- "да" --> package
+  scope_ok -- "нет" --> fix
+  package --> finish

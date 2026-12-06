@@ -1,0 +1,1288 @@
+{
+  "aheadBehind": {
+    "oursOnly": 281,
+    "upstreamOnly": 296
+  },
+  "candidateRef": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+  "mergeBase": "2af30ccaa0729177c4725ee2073f72bf550e2f86",
+  "ours": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+  "readyForPlan": true,
+  "rows": [
+    {
+      "candidate": {
+        "anchor": "## Workflow v3",
+        "evidence": "evidence/anchors/agents-workflow.txt",
+        "location": {
+          "line": 80,
+          "path": "AGENTS.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "## Workflow v3"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "4356a467780900923cbf83d92675790e7fbeb32a",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/agents-workflow.txt"
+      ],
+      "files": [
+        "AGENTS.md"
+      ],
+      "id": "agents-workflow",
+      "oursAnchor": {
+        "line": 80,
+        "path": "AGENTS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "## Workflow v3"
+      },
+      "reason": "Upstream меняет только версии; fork workflow-раздел сохраняется.",
+      "title": "Workflow v3 в AGENTS",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": "AGENTS.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "AGENTS.md"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "Version 0.2.23",
+        "evidence": "evidence/anchors/agents-version.txt",
+        "location": {
+          "line": 3,
+          "path": "AGENTS.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "Version 0.2.23"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "4560d03793482ef367294cfbd86a4df8d5679e72",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/agents-version.txt"
+      ],
+      "files": [
+        "AGENTS.md"
+      ],
+      "id": "agents-version",
+      "oursAnchor": {
+        "line": 3,
+        "path": "AGENTS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "Version 0.2.21"
+      },
+      "reason": "Берём upstream version line 0.2.23 / engine 0.1.70; workflow-раздел остаётся отдельной ours-строкой.",
+      "title": "Версии AGENTS",
+      "upstreamAnchor": {
+        "line": 3,
+        "path": "AGENTS.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "Version 0.2.23"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "## Fork measurement charts",
+        "evidence": "evidence/anchors/readme-fork-notes.txt",
+        "location": {
+          "line": 256,
+          "path": "README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "## Fork measurement charts"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "b715b778995776a9a51831903086352bed65dee0",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/readme-fork-notes.txt"
+      ],
+      "files": [
+        "README.md"
+      ],
+      "id": "readme-fork-notes",
+      "oursAnchor": {
+        "line": 247,
+        "path": "README.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "## Fork measurement charts"
+      },
+      "reason": "Upstream не заменяет fork-заметки, research-ссылки и диаграммы измерений.",
+      "title": "Fork notes и charts",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": "README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "README.md"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "Ornith-1.5-35B-A3B",
+        "evidence": "evidence/anchors/readme-upstream-catalog.txt",
+        "location": {
+          "line": 89,
+          "path": "README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "Ornith-1.5-35B-A3B"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "484a0204893c9d91359744d6b74365ad6a798c4f",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/readme-upstream-catalog.txt"
+      ],
+      "files": [
+        "README.md"
+      ],
+      "id": "readme-upstream-catalog",
+      "oursAnchor": {
+        "line": 84,
+        "path": "README.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "Model guide and compatibility"
+      },
+      "reason": "Добавляем Ornith/Inkling 0.2.23 и release 0.2.23, не удаляя fork-блоки.",
+      "title": "Upstream catalog и release",
+      "upstreamAnchor": {
+        "line": 71,
+        "path": "README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "Ornith-1.5-35B-A3B"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_FDEC",
+        "evidence": "evidence/anchors/settings-fork-knobs.txt",
+        "location": {
+          "line": 48,
+          "path": "docs/reports/2026-11-23-fdec-q4.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_FDEC"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "1843ebcc4f29f6b545250071c9ad39e1fb0aebfe",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/settings-fork-knobs.txt"
+      ],
+      "files": [
+        "docs/SETTINGS.md"
+      ],
+      "id": "settings-fork-knobs",
+      "oursAnchor": {
+        "line": 281,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_FDEC"
+      },
+      "reason": "FDEC/DOWN_SUB8 и связанные fork-настройки отсутствуют в upstream delta.",
+      "title": "Fork knobs в SETTINGS",
+      "upstreamAnchor": {
+        "line": 76,
+        "path": "engine/src/prefill/moe_fused_iq.cu",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "STRATA_PF_SYNC_DEBUG"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_PF_SYNC_DEBUG",
+        "evidence": "evidence/anchors/settings-upstream-register.txt",
+        "location": {
+          "line": 10,
+          "path": "docs/workflow/tasks/UPSTREAM-4560D0379/DOC_IMPL.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_PF_SYNC_DEBUG"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "6d6e9064efdc442bf8d12565b61dd06ab64f8085",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/settings-upstream-register.txt"
+      ],
+      "files": [
+        "docs/SETTINGS.md"
+      ],
+      "id": "settings-upstream-register",
+      "oursAnchor": {
+        "line": 54,
+        "path": "engine/include/strata/kernels/cpu/native_expert.hpp",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_ACT_DUMP"
+      },
+      "reason": "Берём upstream settings additions; итоговый register/docs перегенерировать после объединения.",
+      "title": "Upstream settings additions",
+      "upstreamAnchor": {
+        "line": 76,
+        "path": "engine/src/prefill/moe_fused_iq.cu",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "STRATA_PF_SYNC_DEBUG"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "q2_K/iq4_xs",
+        "evidence": "evidence/anchors/cmake-expert-parity.txt",
+        "location": {
+          "line": 841,
+          "path": "engine/CMakeLists.txt",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "q2_K/iq4_xs"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "a8ebf5d598583e8a1001d39232e957e14157a2a5",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/cmake-expert-parity.txt"
+      ],
+      "files": [
+        "engine/CMakeLists.txt"
+      ],
+      "id": "cmake-expert-parity",
+      "oursAnchor": {
+        "line": 1346,
+        "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "q2_K/iq4_xs"
+      },
+      "reason": "Upstream не содержит наших parity pairs 10/11/18/21 и whole-block geometry.",
+      "title": "Fork expert parity tests",
+      "upstreamAnchor": {
+        "line": 14,
+        "path": "docs/ORCA_Q4_K_S.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "STRATA_NATIVE_EXPERTS"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "project(strata VERSION 0.1.70",
+        "evidence": "evidence/anchors/cmake-upstream-build.txt",
+        "location": {
+          "line": 13,
+          "path": "engine/CMakeLists.txt",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "project(strata VERSION 0.1.70"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "4560d03793482ef367294cfbd86a4df8d5679e72",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/cmake-upstream-build.txt"
+      ],
+      "files": [
+        "engine/CMakeLists.txt"
+      ],
+      "id": "cmake-upstream-build",
+      "oursAnchor": {
+        "line": 147,
+        "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "project(strata VERSION 0.1.68"
+      },
+      "reason": "Берём version 0.1.70, symbols, sm120/draft-rule tests и dot-x4 policy; fork parity tests сохраняются отдельно.",
+      "title": "Upstream build/release infrastructure",
+      "upstreamAnchor": {
+        "line": 13,
+        "path": "engine/CMakeLists.txt",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "project(strata VERSION 0.1.70"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_PF_FUSED_Q4NL",
+        "evidence": "evidence/anchors/fused-format-support.txt",
+        "location": {
+          "line": 2715,
+          "path": "engine/src/prefill/moe_fused_iq.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_PF_FUSED_Q4NL"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "08fff0bb555ed75606dbdade36402c0052b99a5d",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/fused-format-support.txt"
+      ],
+      "files": [
+        "engine/src/prefill/moe_fused_iq.cu"
+      ],
+      "id": "fused-format-support",
+      "oursAnchor": {
+        "line": 217,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_PF_FUSED_Q4NL"
+      },
+      "reason": "Upstream добавляет диагностику, но не нашу поддержку IQ4_XS down и IQ4_NL gate/up.",
+      "title": "Fused IQ4_XS/IQ4_NL support",
+      "upstreamAnchor": {
+        "line": 220,
+        "path": "engine/cmake/backends/cuda.cmake",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "experts_native"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_PF_SYNC_DEBUG",
+        "evidence": "evidence/anchors/fused-sync-debug.txt",
+        "location": {
+          "line": 76,
+          "path": "engine/src/prefill/moe_fused_iq.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_PF_SYNC_DEBUG"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "fd5fc4aa76ecfda8491f7897be0797ac9da0069f",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/fused-sync-debug.txt"
+      ],
+      "files": [
+        "engine/src/prefill/moe_fused_iq.cu"
+      ],
+      "id": "fused-sync-debug",
+      "oursAnchor": {
+        "line": 39,
+        "path": "engine/bench/micro/fusions_parity.cu",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "void ck(cudaError_t"
+      },
+      "reason": "Берём default-off dbg_sync; он оборачивает launches и не меняет bits при выключенном флаге.",
+      "title": "Upstream fused launch diagnostics",
+      "upstreamAnchor": {
+        "line": 76,
+        "path": "engine/src/prefill/moe_fused_iq.cu",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "STRATA_PF_SYNC_DEBUG"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "IQ4_XS-KAT",
+        "evidence": "evidence/anchors/setup-kat-huihui.txt",
+        "location": {
+          "line": 815,
+          "path": "terminal/setup.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "IQ4_XS-KAT"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "58569c234cf5afbd54e300df7d89813d1c08d75a",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/setup-kat-huihui.txt"
+      ],
+      "files": [
+        "terminal/setup.py"
+      ],
+      "id": "setup-kat-huihui",
+      "oursAnchor": {
+        "line": 54,
+        "path": "docs/reports/expert-types-2026-11-24.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "IQ4_XS-KAT"
+      },
+      "reason": "Upstream добавляет Ornith/custom builds, но не KAT/Huihui pins и per-model own_file/own_hf.",
+      "title": "KAT/Huihui own-path models",
+      "upstreamAnchor": {
+        "line": 10046,
+        "path": "terminal/setup.py",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "def install_own_path"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "def run_tag",
+        "evidence": "evidence/anchors/setup-upstream-features.txt",
+        "location": {
+          "line": 7865,
+          "path": "terminal/setup.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "def run_tag"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "e28d9222fa326cdd09322cfcb3d2e0e5d04331c1",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/setup-upstream-features.txt"
+      ],
+      "files": [
+        "terminal/setup.py"
+      ],
+      "id": "setup-upstream-features",
+      "oursAnchor": {
+        "line": 1462,
+        "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "def install_own_path"
+      },
+      "reason": "Берём Ornith, custom-label, hardware refresh, DFlash2 и setup error hint; KAT/Huihui остаются отдельной ours-строкой.",
+      "title": "Upstream setup features",
+      "upstreamAnchor": {
+        "line": 7841,
+        "path": "terminal/setup.py",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "def run_tag"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "DFLASH2_GB",
+        "evidence": "evidence/anchors/inkling-upstream-lineup.txt",
+        "location": {
+          "line": 46,
+          "path": "terminal/strata_control/inkling_fit.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "DFLASH2_GB"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "4adbc88135bba02005b2c3f60ef02bc0b86e2550",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/inkling-upstream-lineup.txt"
+      ],
+      "files": [
+        "terminal/strata_control/inkling_fit.py"
+      ],
+      "id": "inkling-upstream-lineup",
+      "oursAnchor": {
+        "line": 1625,
+        "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "def launch_parallel"
+      },
+      "reason": "Наш единственный diff — удаление финальной пустой строки; семантической ours-реализации нет. Берём upstream lineup/DFlash2.",
+      "title": "Upstream Inkling 0.2.23 lineup",
+      "upstreamAnchor": {
+        "line": 46,
+        "path": "terminal/strata_control/inkling_fit.py",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "DFLASH2_GB"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "self.setup_module().own_size(d, model)",
+        "evidence": "evidence/anchors/mcp-own-size.txt",
+        "location": {
+          "line": 771,
+          "path": "terminal/tools/strata_mcp.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "self.setup_module().own_size(d, model)"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "ba9ae196e15cdbc9235b7db95d174ddfe6a248a8",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/mcp-own-size.txt"
+      ],
+      "files": [
+        "terminal/tools/strata_mcp.py"
+      ],
+      "id": "mcp-own-size",
+      "oursAnchor": {
+        "line": 754,
+        "path": "terminal/tools/strata_mcp.py",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "self.setup_module().own_size(d, model)"
+      },
+      "reason": "Upstream не заменяет наш per-model own_size lookup.",
+      "title": "MCP own-size для KAT/Huihui",
+      "upstreamAnchor": {
+        "line": 669,
+        "path": "terminal/tools/strata_mcp.py",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "def own_size"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "def _refresh_hardware_later",
+        "evidence": "evidence/anchors/mcp-upstream-features.txt",
+        "location": {
+          "line": 1157,
+          "path": "terminal/tools/strata_mcp.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "def _refresh_hardware_later"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "82623cd60c04087e72a4c9020c8d69f9bd27933d",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/mcp-upstream-features.txt"
+      ],
+      "files": [
+        "terminal/tools/strata_mcp.py"
+      ],
+      "id": "mcp-upstream-features",
+      "oursAnchor": {
+        "line": 8214,
+        "path": "terminal/setup.py",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "def hardware"
+      },
+      "reason": "Берём stale-ok hardware refresh, custom models, Inkling legacy/update metadata; наша own-size строка сохраняется.",
+      "title": "Upstream MCP features",
+      "upstreamAnchor": {
+        "line": 1157,
+        "path": "terminal/tools/strata_mcp.py",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "def _refresh_hardware_later"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "This fork keeps only the kit workflows",
+        "evidence": "evidence/anchors/packaging-fork-notes.txt",
+        "location": {
+          "line": 137,
+          "path": "tools/packaging/README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "This fork keeps only the kit workflows"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "c8f9562ed3df5b34368b509290f264e04c46ab8f",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/packaging-fork-notes.txt"
+      ],
+      "files": [
+        "tools/packaging/README.md"
+      ],
+      "id": "packaging-fork-notes",
+      "oursAnchor": {
+        "line": 1647,
+        "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "This fork keeps only the kit workflows"
+      },
+      "reason": "Upstream меняет только version line; fork CI/gap notes сохраняются.",
+      "title": "Fork packaging CI notes",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": "tools/packaging/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "# Strata packaging"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "current release (app and Terminal 0.2.23",
+        "evidence": "evidence/anchors/packaging-upstream-version.txt",
+        "location": {
+          "line": 4,
+          "path": "tools/packaging/README.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "current release (app and Terminal 0.2.23"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "4560d03793482ef367294cfbd86a4df8d5679e72",
+      "decision": "upstream",
+      "evidence": [
+        "evidence/anchors/packaging-upstream-version.txt"
+      ],
+      "files": [
+        "tools/packaging/README.md"
+      ],
+      "id": "packaging-upstream-version",
+      "oursAnchor": {
+        "line": 1638,
+        "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "current release (app and Terminal 0.2.21"
+      },
+      "reason": "Обновляем version line до 0.2.23 / Control 0.1.70 / engines 0.1.70.",
+      "title": "Upstream packaging version",
+      "upstreamAnchor": {
+        "line": 4,
+        "path": "tools/packaging/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "current release (app and Terminal 0.2.23"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "q36_engine",
+        "evidence": "evidence/anchors/qwen35-no-delta.txt",
+        "location": {
+          "line": 3,
+          "path": "engine/include/strata/qwen35/engine.hpp",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "q36_engine"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "e799f0d933fcd9dd2039ad03c00ffdd516edfbb1",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/qwen35-no-delta.txt"
+      ],
+      "files": [
+        "engine/src/qwen35",
+        "engine/include/strata/qwen35"
+      ],
+      "id": "qwen35-no-delta",
+      "oursAnchor": {
+        "line": 7,
+        "path": "docs/architecture/qwen35-core/architecture-understanding.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "q36_engine"
+      },
+      "reason": "Upstream delta не меняет qwen35; candidate обязан быть побитово равен ours по этим путям.",
+      "title": "qwen35 upstream no-delta guard",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_FA_TILE",
+        "evidence": "evidence/anchors/q36-fa-v2.txt",
+        "location": {
+          "line": 1737,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_FA_TILE"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "30d71e3162ece3a900d27ebb01cb01f8c0d6502c",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/q36-fa-v2.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_fa.cuh",
+        "engine/src/qwen35/q36_engine.cu"
+      ],
+      "id": "q36-fa-v2",
+      "oursAnchor": {
+        "line": 280,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_FA_TILE"
+      },
+      "reason": "Upstream не содержит fork FA tile/map/check/prof контракта.",
+      "title": "Q36 FA v2/tile/prof",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_FDEC",
+        "evidence": "evidence/anchors/q36-fdec.txt",
+        "location": {
+          "line": 1739,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_FDEC"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "8e2f2af948f2949bff97b0788a5ac050b3b3d53f",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/q36-fdec.txt"
+      ],
+      "files": [
+        "engine/src/qwen35"
+      ],
+      "id": "q36-fdec",
+      "oursAnchor": {
+        "line": 281,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_FDEC"
+      },
+      "reason": "Upstream не содержит fork FDEC decode route.",
+      "title": "Q36 FDEC",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_EXPERT_CACHE_MB",
+        "evidence": "evidence/anchors/q36-expert-cache.txt",
+        "location": {
+          "line": 1703,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_EXPERT_CACHE_MB"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "0678f6ff6d4498941ba81ce38ca3854fc85da9a0",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/q36-expert-cache.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu"
+      ],
+      "id": "q36-expert-cache",
+      "oursAnchor": {
+        "line": 88,
+        "path": "docs/QUICKSTART.ru.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_EXPERT_CACHE_MB"
+      },
+      "reason": "Upstream не содержит fork LRU host expert cache и rebalance cadence.",
+      "title": "Q36 expert cache/rebalance",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_P4",
+        "evidence": "evidence/anchors/q36-p4.txt",
+        "location": {
+          "line": 3086,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_P4"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "9a1700f22154ed5fe336b0b3607cd7aa020a32a5",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/q36-p4.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu"
+      ],
+      "id": "q36-p4",
+      "oursAnchor": {
+        "line": 284,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_P4"
+      },
+      "reason": "Upstream не содержит fork P4 fused prompt route.",
+      "title": "Q36 P4 fused prompt experts",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_STAGING_ONE",
+        "evidence": "evidence/anchors/q36-memory-staging.txt",
+        "location": {
+          "line": 3324,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_STAGING_ONE"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "11ff82f935316b006c620cf4525b0c8854833565",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/q36-memory-staging.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu",
+        "engine/src/qwen35/q36_metadata_test.cpp"
+      ],
+      "id": "q36-memory-staging",
+      "oursAnchor": {
+        "line": 292,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_STAGING_ONE"
+      },
+      "reason": "Upstream не содержит fork staging-one и memory controls.",
+      "title": "Q36 memory/staging controls",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_SUPER_CHUNK",
+        "evidence": "evidence/anchors/q36-super-chunk.txt",
+        "location": {
+          "line": 2077,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_SUPER_CHUNK"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "36dddeb10477c348adaa097279162176ebd8c243",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/q36-super-chunk.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu"
+      ],
+      "id": "q36-super-chunk",
+      "oursAnchor": {
+        "line": 293,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_SUPER_CHUNK"
+      },
+      "reason": "Upstream не содержит fork layer-major super-chunk route.",
+      "title": "Q36 super-chunk",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_Q36_ATT_MB",
+        "evidence": "evidence/anchors/q36-knobs.txt",
+        "location": {
+          "line": 1795,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_Q36_ATT_MB"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "d53ebc8fb3841458527b48f197d895476ca81064",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/q36-knobs.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu"
+      ],
+      "id": "q36-knobs",
+      "oursAnchor": {
+        "line": 25,
+        "path": "LOCAL.en.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_Q36_ATT_MB"
+      },
+      "reason": "Upstream не содержит fork attention/profile/swap knobs.",
+      "title": "Q36 knobs/profile/rebalance",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "STRATA_DOWN_SUB8",
+        "evidence": "evidence/anchors/down-sub8.txt",
+        "location": {
+          "line": 6214,
+          "path": "engine/src/kernels/cuda/iq_kernels.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "STRATA_DOWN_SUB8"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "adapted"
+      },
+      "commitRef": "da404b74a559d830a23bca69412b4fa8255a7816",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/down-sub8.txt"
+      ],
+      "files": [
+        "engine/src/kernels",
+        "docs/SETTINGS.md",
+        "terminal/data/settings-register.json"
+      ],
+      "id": "down-sub8",
+      "oursAnchor": {
+        "line": 387,
+        "path": "docs/SETTINGS.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "STRATA_DOWN_SUB8"
+      },
+      "reason": "Upstream не содержит fork opt-out для 32-lane down reduction.",
+      "title": "DOWN_SUB8 opt-out",
+      "upstreamAnchor": {
+        "line": 11,
+        "path": ".gitattributes",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "native_expert"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "native_expert_i8_set_mmq_free",
+        "evidence": "evidence/anchors/int8-prompt-experts.txt",
+        "location": {
+          "line": 2147,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "native_expert_i8_set_mmq_free"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "cc820825d96af7a1e6d0361c9ff059f7dc12826a",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/int8-prompt-experts.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu",
+        "engine/src/kernels/cuda/i8_expert.cuh"
+      ],
+      "id": "int8-prompt-experts",
+      "oursAnchor": {
+        "line": 108,
+        "path": "engine/include/strata/kernels/iq_kernels.hpp",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "native_expert_i8_set_mmq_free"
+      },
+      "reason": "Upstream не содержит fork no-MMQ int8 prompt route.",
+      "title": "Int8 prompt experts/no-MMQ",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "a.kq[l] && a.pos > 0",
+        "evidence": "evidence/anchors/copy-session-quantized-kv.txt",
+        "location": {
+          "line": 3919,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "a.kq[l] && a.pos > 0"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "b24caaaf4a9876624356fc5588c679fbe23142d5",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/copy-session-quantized-kv.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu"
+      ],
+      "id": "copy-session-quantized-kv",
+      "oursAnchor": {
+        "line": 3919,
+        "path": "engine/src/qwen35/q36_engine.cu",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "a.kq[l] && a.pos > 0"
+      },
+      "reason": "Upstream delta не содержит fork copy_session для квантованного KV.",
+      "title": "Quantized KV copy_session",
+      "upstreamAnchor": {
+        "line": 144,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "copy_session"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "exceeds the context",
+        "evidence": "evidence/anchors/qwen35-cli-context-guard.txt",
+        "location": {
+          "line": 4829,
+          "path": "engine/src/qwen35/q36_engine.cu",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "exceeds the context"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "e799f0d933fcd9dd2039ad03c00ffdd516edfbb1",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/qwen35-cli-context-guard.txt"
+      ],
+      "files": [
+        "engine/src/qwen35/q36_engine.cu"
+      ],
+      "id": "qwen35-cli-context-guard",
+      "oursAnchor": {
+        "line": 161,
+        "path": "app/host/server/agent/context-budget.mjs",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "exceeds the context"
+      },
+      "reason": "Upstream delta не содержит fork overflow guard.",
+      "title": "Qwen35 CLI context guard",
+      "upstreamAnchor": {
+        "line": 43,
+        "path": "docs/bench-results/2026-11-20-q36-kv-precision/README.md",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "q36_engine"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "terminal/tools/check_qwen36_200k_launch.py",
+        "evidence": "evidence/anchors/qwen36-200k-launch.txt",
+        "location": {
+          "line": 1,
+          "path": "terminal/tools/check_qwen36_200k_launch.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "terminal/tools/check_qwen36_200k_launch.py"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "153f6a1cdfa998860374bfdd9447828c9aca28a0",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/qwen36-200k-launch.txt"
+      ],
+      "files": [
+        "terminal/run-qwen36-iq4_xs-kat.bat",
+        "terminal/run-qwen36-iq4_xs-huihui.bat",
+        "terminal/tools/check_qwen36_200k_launch.py"
+      ],
+      "id": "qwen36-200k-launch",
+      "oursAnchor": {
+        "line": 1,
+        "path": "terminal/tools/check_qwen36_200k_launch.py",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "terminal/tools/check_qwen36_200k_launch.py"
+      },
+      "reason": "Upstream не заменяет fork launch profiles и static checker.",
+      "title": "Qwen36 200k launch profiles",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": "terminal/serve/server.py",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "terminal/serve/server.py"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "tools/workflow/workflow.py",
+        "evidence": "evidence/anchors/workflow-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "tools/workflow/workflow.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "tools/workflow/workflow.py"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/workflow-tooling.txt"
+      ],
+      "files": [
+        "tools/workflow",
+        "docs/workflow"
+      ],
+      "id": "workflow-tooling",
+      "oursAnchor": {
+        "line": 1,
+        "path": "tools/workflow/workflow.py",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "tools/workflow/workflow.py"
+      },
+      "reason": "Upstream не содержит fork A/H/N workflow tooling.",
+      "title": "Workflow v3 tooling",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": "docs",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "docs"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "tools/upstream_merge/upstream_merge.py",
+        "evidence": "evidence/anchors/upstream-merge-tooling.txt",
+        "location": {
+          "line": 1,
+          "path": "tools/upstream_merge/upstream_merge.py",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "tools/upstream_merge/upstream_merge.py"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "f976c71c2d81faed0853c6c2bba63d86c8b96e24",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/upstream-merge-tooling.txt"
+      ],
+      "files": [
+        "tools/upstream_merge"
+      ],
+      "id": "upstream-merge-tooling",
+      "oursAnchor": {
+        "line": 1,
+        "path": "tools/upstream_merge/upstream_merge.py",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "tools/upstream_merge/upstream_merge.py"
+      },
+      "reason": "Upstream не содержит fork merge profile/matrix/gate framework.",
+      "title": "Evidence-gated upstream merge tooling",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": "tools",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "tools"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": ".github/workflows/kit-build.yml",
+        "evidence": "evidence/anchors/packaging-kit.txt",
+        "location": {
+          "line": 1,
+          "path": ".github/workflows/kit-build.yml",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": ".github/workflows/kit-build.yml"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "7da004a97f94dca6d2b7c26cc410dbc3de4b6787",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/packaging-kit.txt"
+      ],
+      "files": [
+        ".github/workflows/kit-build.yml",
+        ".github/workflows/kit-release.yml",
+        "tools/packaging/kit"
+      ],
+      "id": "packaging-kit",
+      "oursAnchor": {
+        "line": 1,
+        "path": ".github/workflows/kit-build.yml",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": ".github/workflows/kit-build.yml"
+      },
+      "reason": "Upstream workflows не заменяют fork portable kit pipelines.",
+      "title": "Portable kit workflows",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": ".github/workflows",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": ".github/workflows"
+      }
+    },
+    {
+      "candidate": {
+        "anchor": "docs/research/full-measurement-report.md",
+        "evidence": "evidence/anchors/fork-docs-evidence.txt",
+        "location": {
+          "line": 1,
+          "path": "docs/research/full-measurement-report.md",
+          "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+          "symbol": "docs/research/full-measurement-report.md"
+        },
+        "ref": "2195f9b0f412d7e1f5447dad82a657e4db6904cc",
+        "status": "preserved"
+      },
+      "commitRef": "60cac8270213a59c54a69aea2eeae7b7053694d4",
+      "decision": "ours",
+      "evidence": [
+        "evidence/anchors/fork-docs-evidence.txt"
+      ],
+      "files": [
+        "docs/research",
+        "docs/reports",
+        "docs/profile-q36.md",
+        "LOCAL.ru.md",
+        "LOCAL.en.md"
+      ],
+      "id": "fork-docs-evidence",
+      "oursAnchor": {
+        "line": 1,
+        "path": "docs/research/full-measurement-report.md",
+        "ref": "34bd46b86641d4fe34b3ab523e31b816718347e1",
+        "symbol": "docs/research/full-measurement-report.md"
+      },
+      "reason": "Upstream delta не заменяет fork measurement corpus и provenance docs.",
+      "title": "Fork research/evidence docs",
+      "upstreamAnchor": {
+        "line": 1,
+        "path": "docs",
+        "ref": "4560d03793482ef367294cfbd86a4df8d5679e72",
+        "symbol": "docs"
+      }
+    }
+  ],
+  "status": "candidate-metadata-closed",
+  "taskId": "UPSTREAM-4560D0379",
+  "upstream": "4560d03793482ef367294cfbd86a4df8d5679e72"
+}

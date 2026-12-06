@@ -1,0 +1,2294 @@
+{
+  "version": 1,
+  "tasks": {
+    "CANARY-001": {
+      "taskId": "CANARY-001",
+      "gate": "CLEANUP",
+      "baseSha": "4356a467780900923cbf83d92675790e7fbeb32a",
+      "branch": "task/CANARY-001",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/CANARY-001/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "a446ff444332f64fab224d728e6a8a9c0d43d7c0d81f33d7612340aac8355393",
+          "status": null,
+          "recordedAt": "2026-11-25T01:00:03+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/CANARY-001/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "b1df50bb6b2a67c2d1eadca912354c3f1b1275405594baefb6508b3321691e8b",
+          "status": null,
+          "recordedAt": "2026-11-25T01:13:28+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/CANARY-001/PATCH.diff",
+          "author": "H",
+          "sha256": "717b921eb7e3eda1939b9e822751340da446cddf4ba2759af602459ae4b5c20a",
+          "status": null,
+          "recordedAt": "2026-11-25T01:13:29+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/CANARY-001/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "30434a243d4063d1f3eec81cbb3966d729e9a9da0b5a3279f46904669387ab67",
+          "status": null,
+          "recordedAt": "2026-11-25T01:13:29+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/CANARY-001/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "2bd49cb02ce9cc0e026f5a70828b82436ba522d125dbd2b4f72f98a3694a9e22",
+          "status": null,
+          "recordedAt": "2026-11-25T01:17:10+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/CANARY-001/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "fce58f1509b4935ca63cb07ae3387337533a1b67317c9fc4ad3f1772d348bd71",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-25T01:35:02+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/CANARY-001/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "1e9f8b83f453183c1828b0c4e4255273a0920bb1957d547e9891255bfec0edc9",
+          "status": null,
+          "recordedAt": "2026-11-25T01:55:40+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/CANARY-001/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "beeb21bd2a1d1704e5b7a5b2af1f61e5ed6c9addd00ee8228577b4ff9e3bdf74",
+          "status": "ARCHIVED",
+          "recordedAt": "2026-11-25T01:55:40+00:00"
+        },
+        "DECISION_RECORD": {
+          "path": "docs/workflow/tasks/CANARY-001/DECISION_RECORD.md",
+          "author": "A",
+          "sha256": "6ec6d29a63b79b367c4daa9017db182eebcc008640044f152e43b64971e1d4a2",
+          "status": "ARCHIVED",
+          "recordedAt": "2026-11-25T01:55:40+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0",
+          "baseline": {
+            "window": "32k",
+            "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0",
+            "medianPp": 1439.3
+          },
+          "runs": [
+            {
+              "window": "32k",
+              "readWindows": 1,
+              "pp": 1438.9,
+              "tg": 26.1,
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-fast\\rw1-32k-1.log"
+            },
+            {
+              "window": "32k",
+              "readWindows": 1,
+              "pp": 1446.4,
+              "tg": 24.0,
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-fast\\rw1-32k-2.log"
+            },
+            {
+              "window": "32k",
+              "readWindows": 1,
+              "pp": 1439.3,
+              "tg": 22.1,
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-fast\\rw1-32k-3.log"
+            },
+            {
+              "window": "32k",
+              "readWindows": 2,
+              "pp": 1445.5,
+              "tg": 25.5,
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-fast\\rw2-32k-1.log"
+            },
+            {
+              "window": "32k",
+              "readWindows": 2,
+              "pp": 1435.8,
+              "tg": 23.5,
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-fast\\rw2-32k-2.log"
+            },
+            {
+              "window": "32k",
+              "readWindows": 2,
+              "pp": 1432.6,
+              "tg": 25.5,
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-fast\\rw2-32k-3.log"
+            }
+          ],
+          "medianPp": 1435.8,
+          "spreadPp": 12.9,
+          "decision": "pass",
+          "notes": "delta -0.24%, шум; sanity pass"
+        },
+        "160k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0",
+          "baseline": {
+            "window": "160k",
+            "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0",
+            "pp": 886.7,
+            "tg": 14.8
+          },
+          "runs": [
+            {
+              "window": "160k",
+              "readWindows": 2,
+              "pp": 896.6,
+              "tg": 15.9,
+              "rc": 0,
+              "promptTokens": 139299,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-full\\combo-fa-160k.log"
+            }
+          ],
+          "deltaPp": 1.12,
+          "deltaTg": 7.43,
+          "decision": "no_change",
+          "notes": "pp внутри шумового диапазона 1–1.5%"
+        },
+        "200k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0",
+          "baseline": {
+            "window": "200k",
+            "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0",
+            "pp": 731.2,
+            "tg": 12.4
+          },
+          "runs": [
+            {
+              "window": "200k",
+              "readWindows": 2,
+              "pp": 735.7,
+              "tg": 12.5,
+              "rc": 0,
+              "promptTokens": 202665,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-merge-tool\\canary-001-full\\combo-fa-200k.log"
+            }
+          ],
+          "deltaPp": 0.62,
+          "deltaTg": 0.81,
+          "decision": "no_change",
+          "notes": "pp внутри шумового диапазона 1–1.5%"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/CANARY-001/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "ARCHIVED",
+        "at": "2026-11-25T01:57:46+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-25T00:59:04+00:00",
+      "updatedAt": "2026-11-25T01:57:46+00:00"
+    },
+    "UPSTREAM-2AF30CCA": {
+      "taskId": "UPSTREAM-2AF30CCA",
+      "gate": "CLEANUP",
+      "baseSha": "996eb9195b1790f954dd48f50be27893cae93937",
+      "branch": "sync/upstream-2af30cca",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "eb20d6da3b1db93da2abb1baa1cc518c013fcb210fad6f6f40b021e275008c37",
+          "status": null,
+          "recordedAt": "2026-11-25T11:14:21+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "f43938f348c96429b0a1662664cc64f2cee255999db6edbafae9d6f47621a07f",
+          "status": null,
+          "recordedAt": "2026-11-25T14:30:34+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/PATCH.diff",
+          "author": "H",
+          "sha256": "4126c26b1b4ca775b118ee15cd234ac5664dfb2917df9361a32eb8c25eead760",
+          "status": null,
+          "recordedAt": "2026-11-25T14:30:34+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "efbf142bbf758a9ec3e664800e8247f1422e42e9ef43d2941c5de04e146c5896",
+          "status": null,
+          "recordedAt": "2026-11-25T14:30:35+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "fa2b1acf08e330ea18df0c09c88d98cb6cf80e8bb92a642425007821108c6811",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-25T15:49:10+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "f9c13d9c9ddab96966dc9d5260a388c50a554e40963949369288c8e9f67f7d22",
+          "status": null,
+          "recordedAt": "2026-11-25T17:54:59+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "d699980a70b46a239c1830bdc697b16d243d31c23e172ae8974d0625dca8827a",
+          "status": null,
+          "recordedAt": "2026-11-25T17:54:59+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "6655df637e7d7c3ce783384b5b5d0521259d8a493bdac4c311efeb812c28b28e",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-25T17:54:59+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "eadffd84728cc4bc95ca2937097abcbd88f8c5a1281e329439458a0d50c8aaa2",
+          "status": "pass",
+          "recordedAt": "2026-11-25T17:54:59+00:00"
+        },
+        "DECISION_RECORD": {
+          "path": "docs/workflow/tasks/UPSTREAM-2AF30CCA/DECISION_RECORD.md",
+          "author": "A",
+          "sha256": "3ba390d1355736e68ba3699ab5fafcb029c5481af734e8704a582bdcd81424e5",
+          "status": "MERGED",
+          "recordedAt": "2026-11-25T17:54:59+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0; graph и eager fallback",
+          "runs": [
+            {
+              "window": "32k",
+              "name": "candidate-32k",
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-2af30cca\\gpu-acceptance\\candidate-32k.log"
+            },
+            {
+              "window": "32k",
+              "name": "candidate-32k-eager",
+              "rc": 0,
+              "log": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-25_session\\upstream-2af30cca\\gpu-acceptance\\candidate-32k-eager.log"
+            }
+          ],
+          "decision": "pass",
+          "notes": "Два smoke run разрешены утверждённым upstream sync планом; generic optimization workflow требует три."
+        },
+        "160k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph super8 att256 reserve512",
+          "baseline": {
+            "window": "160k",
+            "pp": 890.6699574163353,
+            "tg": 15.942941053073211
+          },
+          "candidate": {
+            "window": "160k",
+            "pp": 888.6698564593302,
+            "tg": 15.797131573477449
+          },
+          "deltaPp": -0.22,
+          "deltaTg": -0.91,
+          "decision": "no_change"
+        },
+        "200k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph super8 att256 reserve512",
+          "baseline": {
+            "window": "200k",
+            "pp": 733.7989615693772,
+            "tg": 12.543664655446172
+          },
+          "candidate": {
+            "window": "200k",
+            "pp": 732.9868495291004,
+            "tg": 12.484197218710493
+          },
+          "deltaPp": 0.02,
+          "deltaTg": -1.58,
+          "rawMedianDeltaTg": -2.24,
+          "decision": "no_confirmed_regression",
+          "warning": "Порог 1.5% превышен оценкой с контролем порядка, но обратный порядок даёт противоположный знак; регрессия не подтверждена.",
+          "runs": [
+            {
+              "label": "full",
+              "order": "baseline->candidate",
+              "generatedTokens": 79,
+              "baselinePp": 733.0504796215114,
+              "candidatePp": 733.7033255859418,
+              "deltaPp": 0.09,
+              "baselineTg": 12.870641902899967,
+              "candidateTg": 12.484197218710493,
+              "deltaTg": -3.0
+            },
+            {
+              "label": "repeat",
+              "order": "baseline->candidate",
+              "generatedTokens": 79,
+              "baselinePp": 733.7989615693772,
+              "candidatePp": 731.0540611709707,
+              "deltaPp": -0.37,
+              "baselineTg": 12.543664655446172,
+              "candidateTg": 12.26327227569078,
+              "deltaTg": -2.24
+            },
+            {
+              "label": "repeat2",
+              "order": "candidate->baseline",
+              "generatedTokens": 79,
+              "baselinePp": 734.309441509598,
+              "candidatePp": 732.9868495291004,
+              "deltaPp": -0.18,
+              "baselineTg": 12.456638284452854,
+              "candidateTg": 12.523779327837667,
+              "deltaTg": 0.54
+            }
+          ]
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/UPSTREAM-2AF30CCA/REVIEW_REPORT.md",
+        "finalVerdict": "INTEGRATION_APPROVED",
+        "finalReport": "docs/reports/2026-11-25-upstream-2af30cca-final-review.md",
+        "finalReportSha256": "18ff7c6816389867da91cdf2cc31242ebcb8c921d59dd1bc257e5fbdc9657b37"
+      },
+      "integration": {
+        "verdict": "MERGED",
+        "at": "2026-11-25T17:54:59+00:00",
+        "candidateRef": "36e044b045bf18e35e3089a9527fc9c86c57ee88",
+        "mainRef": "36e044b045bf18e35e3089a9527fc9c86c57ee88",
+        "mergeMode": "ff-only",
+        "pushMode": "atomic",
+        "archiveTag": "archive/upstream-2af30cca-36e044b04",
+        "semanticGate": "pass"
+      },
+      "upstreamPr": {
+        "status": "not-run",
+        "reason": "Upstream PR запрещён решением пользователя; изменения остаются в форке."
+      },
+      "createdAt": "2026-11-25T11:13:43+00:00",
+      "updatedAt": "2026-11-25T17:54:59+00:00",
+      "toolOverrides": [
+        {
+          "id": "schema-author",
+          "status": "accepted",
+          "semanticValue": "443fddf1-c6a1-4de1-a762-0b61e5ca941c",
+          "canonicalSchemaError": "unknown top-level field author",
+          "reason": "Расхождение metadata-контракта; semantic-проверка независимости корректна; schema/tool не ослаблялись.",
+          "reviewerIndependent": true
+        },
+        {
+          "id": "schema-warning-code",
+          "status": "accepted",
+          "semanticCode": "evidence-not-applicable:implementationCombinations",
+          "canonicalAlias": "evidence-not-applicable:implementation-combinations",
+          "reason": "Расхождение представления; waiver evidence/reviewer/date/manualVerdict заполнены; проверка не пропущена и не ослаблена."
+        }
+      ],
+      "workflowNote": "Generic state-machine требует optimization progress и три fast runs; утверждённый upstream sync план допускает no_change/no_confirmed_regression и два smoke run. Закрытие выполнено A после N INTEGRATION_APPROVED и semantic gate PASS."
+    },
+    "MMQ-DEVICE-METADATA": {
+      "taskId": "MMQ-DEVICE-METADATA",
+      "gate": "CLEANUP",
+      "baseSha": "c5e4212c610f908390f1341bc53bdd2f53813058",
+      "branch": "task/MMQ-DEVICE-METADATA",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/MMQ-DEVICE-METADATA/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "45c7430aeec264e9a8ac5a6630a897580389c6a09cecc3b897a8e8bcabd42c72",
+          "status": null,
+          "recordedAt": "2026-11-25T17:58:03+00:00"
+        },
+        "DECISION_RECORD": {
+          "path": "docs/workflow/tasks/MMQ-DEVICE-METADATA/DECISION_RECORD.md",
+          "author": "A",
+          "sha256": "ea807aa7257f90cb1b9e1cd5886124bb9e2ce254b6fb0fee97dc7a63109ee172",
+          "status": "ARCHIVED",
+          "recordedAt": "2026-11-25T18:25:19+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "not-required",
+        "reason": "Эксперимент исключён до code/review/build/GPU."
+      },
+      "integration": {
+        "verdict": "ARCHIVED",
+        "at": "2026-11-25T18:25:19+00:00",
+        "reason": "Ожидаемый эффект +1–3% pp ниже пользовательского порога 5%."
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-25T17:57:45+00:00",
+      "updatedAt": "2026-11-25T18:25:19+00:00",
+      "threshold": {
+        "minimumEndToEndPct": 5,
+        "expectedUpperPct": 3,
+        "decision": "excluded"
+      }
+    },
+    "Q35-ROUTE-SELECTOR": {
+      "taskId": "Q35-ROUTE-SELECTOR",
+      "gate": "G1",
+      "baseSha": "91120267f0d55da976cce99aa464cd2bf9b6b164",
+      "branch": "task/Q35-ROUTE-SELECTOR",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/Q35-ROUTE-SELECTOR/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "1147291482219347a75e91e92effe4d4a3dd4a29f4af53470dd5069475a36da2",
+          "status": null,
+          "recordedAt": "2026-11-25T18:54:49+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "pending",
+        "criteria": {}
+      },
+      "integration": {
+        "verdict": "pending"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-25T18:54:49+00:00",
+      "updatedAt": "2026-11-25T18:54:49+00:00"
+    },
+    "Q35-VRAM-RECLAIM": {
+      "taskId": "Q35-VRAM-RECLAIM",
+      "gate": "G1",
+      "baseSha": "65a7012e5ab39dff8bbddd0b35de10764269f2b0",
+      "branch": "task/Q35-VRAM-RECLAIM",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/Q35-VRAM-RECLAIM/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "dd3d7ca02ff19ccc57aaefdc7262ea6fea2752bd0d48c37d836c0d002b7bdeb1",
+          "status": null,
+          "recordedAt": "2026-11-25T18:56:58+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "pending",
+        "criteria": {}
+      },
+      "integration": {
+        "verdict": "pending"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-25T18:56:58+00:00",
+      "updatedAt": "2026-11-25T18:56:58+00:00"
+    },
+    "Q35-MTP-LONG": {
+      "taskId": "Q35-MTP-LONG",
+      "gate": "G1",
+      "baseSha": "3f01707a2295aae5bdb5dbb83bd42be4d2e185e9",
+      "branch": "task/Q35-MTP-LONG",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/Q35-MTP-LONG/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "982a4f45ba0b7326fb25cad901c744c242949b9e7452343e6095db7315cb1861",
+          "status": null,
+          "recordedAt": "2026-11-25T18:57:40+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "pending",
+        "criteria": {}
+      },
+      "integration": {
+        "verdict": "pending"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-25T18:57:40+00:00",
+      "updatedAt": "2026-11-25T18:57:40+00:00"
+    },
+    "Q35-ADAPT-SUPER": {
+      "taskId": "Q35-ADAPT-SUPER",
+      "gate": "G1",
+      "baseSha": "316bb4a962832f0203dd7d52078b0b862ea2902f",
+      "branch": "task/Q35-ADAPT-SUPER",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/Q35-ADAPT-SUPER/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "b6dc69eaa3df321950ff0fbe613334fcd682fd69ae21b5b840a6cac6fe2b790f",
+          "status": null,
+          "recordedAt": "2026-11-25T18:58:24+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "pending",
+        "criteria": {}
+      },
+      "integration": {
+        "verdict": "pending"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-25T18:58:24+00:00",
+      "updatedAt": "2026-11-25T18:58:24+00:00"
+    },
+    "Q35-PREFIX-CACHE": {
+      "taskId": "Q35-PREFIX-CACHE",
+      "gate": "G1",
+      "baseSha": "5fb5f913dd7f63b6b09b5ef9a3e1db9c8414833a",
+      "branch": "task/Q35-PREFIX-CACHE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/Q35-PREFIX-CACHE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "98be4193d80a1ad51b33612737dfdef59a3d7f197db20fb9a8fa34489748e85a",
+          "status": null,
+          "recordedAt": "2026-11-25T19:01:59+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "pending",
+        "criteria": {}
+      },
+      "integration": {
+        "verdict": "pending"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-25T19:01:59+00:00",
+      "updatedAt": "2026-11-25T19:01:59+00:00"
+    },
+    "ADAPTER-EXTRACTION": {
+      "taskId": "ADAPTER-EXTRACTION",
+      "gate": "UPSTREAM_PR_CHECK",
+      "baseSha": "2b74ad1c7cfc31deecd4121f101753d3facd959b",
+      "branch": "task/ADAPTER-EXTRACTION",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "ee38ff634468a3aabea11c174eb4c2f491dcc0aa75f9067d2230833f08d5e367",
+          "status": null,
+          "recordedAt": "2026-11-29T03:45:03+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/idea.json",
+          "author": "A",
+          "sha256": "317ac1e60d98741a0b721076a572fa86c2b446dbf90886183156b346883f6d89",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:45:03+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/idea-flow.mmd",
+          "author": "A",
+          "sha256": "5687e9ca0ed3902af9e94bf4bbe4cf032b12a21d0aca074b585699e4892d838a",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:45:03+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "410d3f6df92d2801623bba5ca437137655bde65472e774d890f17d443212c4ba",
+          "status": null,
+          "recordedAt": "2026-11-29T03:49:08+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/algorithm.json",
+          "author": "H",
+          "sha256": "fb3bf9ab6a5fdcc4e0b3963e052af392d67f6e80ae127ff9948bba15e0b992ae",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:49:10+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "0801d3fee3f78da2d648aaca592927ef5994aca00f682e263b85518408d55546",
+          "status": "generated",
+          "recordedAt": "2026-11-29T03:49:10+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/PATCH.diff",
+          "author": "H",
+          "sha256": "ecce0f83ac161b9a48a30a705b043d7147f5b6b399aa84539f1f06002e7013c9",
+          "status": null,
+          "recordedAt": "2026-11-29T05:02:54+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "41d1d5aa678027d569e5667b5dc0a696aa47830db1cf2022389d5af76fc4513a",
+          "status": null,
+          "recordedAt": "2026-11-29T05:02:54+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "d676ff63c121190c90fed507607bb7ec72e9299568af44fd158902a1ce697979",
+          "status": null,
+          "recordedAt": "2026-11-29T05:13:19+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "1229a3252db97dbf003f138ac5d5a513b23b4c3348c8aa76ab7c4673987c4ec3",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T05:26:35+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "1434e32bf4411fb3c2025b7acb4050470836efcbb1ee0220dc078f29fc60696c",
+          "status": null,
+          "recordedAt": "2026-11-29T05:27:13+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "04e94de75c48290445a2cc3f39ddd6261ed10ae79884833cb05dd8352ab362e7",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T05:27:13+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/ADAPTER-EXTRACTION/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "63bdce38c459b74d52f5e1d0868a28c57f0f1060a4f5a11e682f679de9dea0f2",
+          "status": "pass",
+          "recordedAt": "2026-11-29T05:27:13+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "32k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "d239b775c58e0459f8deabbae7cf8924a4f83e06e5a283dc5871cb665fc8c80f"
+          },
+          "runs": [
+            {
+              "window": "32k",
+              "pp": 1480.8,
+              "tg": 22.8,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            },
+            {
+              "window": "32k",
+              "pp": 1469.3,
+              "tg": 22.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            },
+            {
+              "window": "32k",
+              "pp": 1466.5,
+              "tg": 23.0,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "160k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "d239b775c58e0459f8deabbae7cf8924a4f83e06e5a283dc5871cb665fc8c80f"
+          },
+          "runs": [
+            {
+              "window": "160k",
+              "pp": 931.6,
+              "tg": 16.2,
+              "completionTokens": 512,
+              "contentSha256": "aa623c6ccf39c4b153e45923d7f9a6114ef4ab34ea0fcf95f3134a4036b64df5",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            }
+          ],
+          "decision": "progress"
+        },
+        "200k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "200k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "d239b775c58e0459f8deabbae7cf8924a4f83e06e5a283dc5871cb665fc8c80f"
+          },
+          "runs": [
+            {
+              "window": "200k",
+              "pp": 763.5,
+              "tg": 12.9,
+              "completionTokens": 512,
+              "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708",
+              "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+            }
+          ],
+          "decision": "progress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/ADAPTER-EXTRACTION/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T05:27:13+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T03:42:21+00:00",
+      "updatedAt": "2026-11-29T05:27:13+00:00"
+    },
+    "ADAPTER-ROUTE": {
+      "taskId": "ADAPTER-ROUTE",
+      "gate": "CLEANUP",
+      "baseSha": "a0c8d17b559274c2a8ec876e7a6800b2f05e919f",
+      "branch": "task/ADAPTER-ROUTE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "4f50a9c512b64751a4c443badafff5be6f1387a71919eb07411e6a4df82d1ac8",
+          "status": null,
+          "recordedAt": "2026-11-29T11:02:59+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/idea.json",
+          "author": "A",
+          "sha256": "5ec57ca9f8c265a7cb555d656aca1bba5ea8976e3b66ada4aa303dd9e64d29a9",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:02:59+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/idea-flow.mmd",
+          "author": "A",
+          "sha256": "577f60e1d6034a54c873c93facbca255e8448ad23037a67fc7ed2578d4d3308b",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "58e14da7ba155a620bdacef4ea34ae0437b524a08123059b65edd9348df599c5",
+          "status": null,
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/algorithm.json",
+          "author": "H",
+          "sha256": "6aedfea699fcd85484c707e3cec26c407fee758cab9b888f4c990b943b06c7eb",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "75f4a6ce6596c26593ee5d362ed7ccbffe43e454d65640032fe2b68f0f5ffeab",
+          "status": "generated",
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/PATCH.diff",
+          "author": "H",
+          "sha256": "c36dabc3f274f709048ea641843abbe484cbd61d439cd7e3cbc9f9b519f8a50e",
+          "status": null,
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "16277822f03f2419643a7ae3faa00f8f5ea0315256bbdb4a001cd52858f70011",
+          "status": null,
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "b2df8bf46d248dc1d1571fc498400725fd4d9f51049649183b75ad8851b6d537",
+          "status": null,
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "c498c4eb7149ced27a6362cdc9996dc66fd88260470872ec20bb2191fa0382ff",
+          "status": null,
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "5b9d1dbfe18d780afe3b5a1389fd407190e2ffa355a0db8bb2901664373cb4e4",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T11:03:00+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "9a32c1c468a0ff0966e38802227081fc6fc802873d3fbc586961ec871e629496",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T11:03:01+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "135fe1a838eeff9961d39d4e799bb77a6a06cc2240e6ce83af7aed8bbeb7a541",
+          "status": "pass",
+          "recordedAt": "2026-11-29T11:03:01+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-ROUTE/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "02d37053657f58d31834dcd6f58dbceaeaab8e33edac40b172590acf3181b80a",
+          "status": "PASS",
+          "recordedAt": "2026-11-29T11:03:01+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "32k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+          },
+          "runs": [
+            {
+              "window": "32k",
+              "pp": 1464.4,
+              "tg": 21.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            },
+            {
+              "window": "32k",
+              "pp": 1481.3,
+              "tg": 21.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            },
+            {
+              "window": "32k",
+              "pp": 1480.5,
+              "tg": 22.5,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "160k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+          },
+          "runs": [
+            {
+              "window": "160k",
+              "pp": 908.1,
+              "tg": 16.0,
+              "completionTokens": 512,
+              "contentSha256": "aa623c6ccf39c4b153e45923d7f9a6114ef4ab34ea0fcf95f3134a4036b64df5",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            }
+          ],
+          "decision": "progress"
+        },
+        "200k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "200k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "cf98c40af9bdb5aed8aca809d2acde6d204e4976895b439db27a48a9cc42e7a4"
+          },
+          "runs": [
+            {
+              "window": "200k",
+              "pp": 747.5,
+              "tg": 12.7,
+              "completionTokens": 512,
+              "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708",
+              "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+            }
+          ],
+          "decision": "progress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/ADAPTER-ROUTE/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T10:45:58+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T08:15:17+00:00",
+      "updatedAt": "2026-11-29T11:03:01+00:00"
+    },
+    "ADAPTER-LAYER-ROUTE": {
+      "taskId": "ADAPTER-LAYER-ROUTE",
+      "gate": "CLEANUP",
+      "baseSha": "78de93b766a486dede9e4c4c744c38a64d2a8839",
+      "branch": "task/ADAPTER-ROUTE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "ae117267fc80ee44d7d0217930fe6788d7b882d80b990e979a62791b21bfdfcb",
+          "status": null,
+          "recordedAt": "2026-11-29T13:14:11+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/idea.json",
+          "author": "A",
+          "sha256": "caae8740487e9f032f7787b712ab71b70ad32757b7868f22abf2bd22921738ec",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/idea-flow.mmd",
+          "author": "A",
+          "sha256": "25357cc77b118c8e6d8bec34838bffabe78c326e37a0a071cbca3a31572c6ce9",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "1c55692b4890dc8cfaa80ea9a12da6afa263431edb7cdd33f619becb03b8e9f1",
+          "status": null,
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "ddd99b352261d06b7a04702f610c2a7ccdef67b75594f661f7865ee942c5318b",
+          "status": null,
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/algorithm.json",
+          "author": "H",
+          "sha256": "99afcc3b92c36fddd39f610bb1348d4634eceb1ece2337ce4c1135382ce2b824",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "410393dcc91ed5d5b2f02e833475a63adba84cc8a1e196c67d4bf80037464b7e",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/PATCH.diff",
+          "author": "H",
+          "sha256": "b7e746376d54e23cefedf1bd5b8fb44bc13c57e7430a0b5156995606910428e5",
+          "status": null,
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "f57270bb2442c8bc12e9c4f10ad6550d3e298d82aa7c0c28210e334ff7b83174",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T13:14:13+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "2b1b60cc04e92ae047a467eaeed3eef2e1cf3c772c903d23249655e39d49cc6e",
+          "status": null,
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "ee5440bce0e2e6655577fbb359ce92957aea2c24eb4546eb7f7d99fa1d5361a8",
+          "status": null,
+          "recordedAt": "2026-11-29T13:14:12+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "9998d4ccd34d1d4663e1130dd92f2e70771346fb28ceb193925a2f130c20934e",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T13:14:13+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "6da1db3d04c5d6f99ac82ae1645c815b50f305ab20607e1b44f08e296232894e",
+          "status": "pass",
+          "recordedAt": "2026-11-29T13:14:13+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "46e09cb4f418eb2bbc1bdb34f4ce4e8f6195bde60d1d9fe3f0b8cd0c8fef4959",
+          "status": "PASS",
+          "recordedAt": "2026-11-29T13:14:13+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "32k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+          },
+          "runs": [
+            {
+              "window": "32k",
+              "pp": 1480.1,
+              "tg": 22.7,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            },
+            {
+              "window": "32k",
+              "pp": 1481.2,
+              "tg": 23.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            },
+            {
+              "window": "32k",
+              "pp": 1481.1,
+              "tg": 23.3,
+              "completionTokens": 32,
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "160k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+          },
+          "runs": [
+            {
+              "window": "160k",
+              "pp": 908.1,
+              "tg": 16.3,
+              "completionTokens": 512,
+              "contentSha256": "aa623c6ccf39c4b153e45923d7f9a6114ef4ab34ea0fcf95f3134a4036b64df5",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            }
+          ],
+          "decision": "progress"
+        },
+        "200k": {
+          "profile": "q4_0_graph_fa-2_super8_mtp0",
+          "baseline": {
+            "window": "200k",
+            "profile": "q4_0_graph_fa-2_super8_mtp0",
+            "exeSha256": "c1dfb9cbc70e281ca2f351475cd8147190a50c9832a073312b498c0a13f0eaf2"
+          },
+          "runs": [
+            {
+              "window": "200k",
+              "pp": 748.2,
+              "tg": 12.8,
+              "completionTokens": 512,
+              "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708",
+              "exeSha256": "44fb2ed33ee4ae1685e8820e330a75fdebcc2f4456db2c3ef6047d76974d5410"
+            }
+          ],
+          "decision": "progress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/ADAPTER-LAYER-ROUTE/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T13:11:31+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T11:07:15+00:00",
+      "updatedAt": "2026-11-29T13:14:13+00:00"
+    },
+    "DIVERGENCE-TRACE": {
+      "taskId": "DIVERGENCE-TRACE",
+      "gate": "CLEANUP",
+      "baseSha": "ffac21ce7a61a9df02cc91687620c19d3b9936c6",
+      "branch": "task/DIVERGENCE-TRACE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "939fe33859dfeafcf945f1c3d337c151ca9148af13ed438e985c92a9dd79d49d",
+          "status": null,
+          "recordedAt": "2026-11-29T13:18:08+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/idea.json",
+          "author": "A",
+          "sha256": "5d32c595476b1e255f2392da7f6a04e141b59440d3b488d8f6b313003c028153",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:18:08+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/idea-flow.mmd",
+          "author": "A",
+          "sha256": "dd36b21ade8378e849130e8ffae0ddaca7a1763a21d4752a95a4ad0e64de4284",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:18:08+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "d5f74ac52a87b377183d1361cc3f82db555d3268541325405d741d4c6c39b782",
+          "status": null,
+          "recordedAt": "2026-11-29T13:50:19+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "5d9ab1e313c62e77300ec3ad11fcc38d596f2b485d99505ecb8f5ce4f60fd7bc",
+          "status": null,
+          "recordedAt": "2026-11-29T20:11:12+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/algorithm.json",
+          "author": "H",
+          "sha256": "eaf3738b4abaeda752b8518647ddfc1c5915348af5424101b5b93eb17fe71aa3",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:50:34+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "853b965000cc1bffae76c759929d7f542c1ef6b3eca8fbad60e3b6173d179768",
+          "status": "generated",
+          "recordedAt": "2026-11-29T13:50:34+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/PATCH.diff",
+          "author": "H",
+          "sha256": "354dd27ea3f9d0bfddf0ff53ac42d08a16aac85fffae9dbd8425567a4fa1bcf0",
+          "status": null,
+          "recordedAt": "2026-11-29T20:52:36+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "3ac92f1a0410f570755f14c540d8af286869621179a8daf9837c566a51fa36ac",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-29T20:52:36+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "6e0921c07854e539be3ebb31842d5a9388cf4d9b06cec6e7c4a1927b0a87b719",
+          "status": "INTEGRATION_APPROVED",
+          "recordedAt": "2026-11-29T20:19:50+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "7f110e2f38673f06c2aec8fa595bf9cd10ff187c6337dde567cfc0c728188c89",
+          "status": "pass",
+          "recordedAt": "2026-11-29T20:19:50+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/DIVERGENCE-TRACE/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "ec3a696a4ad4d504b78e211ec30b9f7c0515ca2b5270400c0727a116cebd19b8",
+          "status": "PASS",
+          "recordedAt": "2026-11-29T20:52:36+00:00"
+        }
+      },
+      "metrics": {},
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/DIVERGENCE-TRACE/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "INTEGRATION_APPROVED",
+        "at": "2026-11-29T20:20:01Z"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "workflowNote": "#68 DIVERGENCE-TRACE — diagnostic feature. N scope требует один real AB-pair и default-off smoke; optimization metrics 32k/160k/200k и improvement speed gate не применяются. Final acceptance основан на build rc=0, CTest 6/6, default-off exact parity 2/2 с JSONL 0/0 и real AB 2200/2200 records / 440 groups с payload parity без route/layout. Optimization metrics не fabricate. Refs: N-final-runtime-review.md SHA 216e4edb7287c5f2daab3e807170c190fbf6d43cdb27efd2f59162aff051f0d1; runtime-proof-68.json SHA a9244a10e1b2061c060c69880b51d0c91efec6211638d69f1cfb1a0eedcd9c0a; raw bundle real-ab-layout-fix-2026-11-29.",
+      "createdAt": "2026-11-29T13:17:21+00:00",
+      "updatedAt": "2026-11-29T20:52:36+00:00"
+    },
+    "STREAM-DEPTH-3-4": {
+      "taskId": "STREAM-DEPTH-3-4",
+      "gate": "CLEANUP",
+      "baseSha": "5bf71e8e627bcf2cf007a89983fe521e6af7f3a0",
+      "branch": "task/STREAM-DEPTH-3-4",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "6a13cc31c672f8b560c49f167b289c2aa87a64768a27a54ccc3daeb3bfbe27d8",
+          "status": null,
+          "recordedAt": "2026-11-29T21:11:13+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/idea.json",
+          "author": "A",
+          "sha256": "72250051b3052bcad3fbd6f3d827e98eb291631af413fbbcdd699940a4b33f53",
+          "status": "generated",
+          "recordedAt": "2026-11-29T20:55:30+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/idea-flow.mmd",
+          "author": "A",
+          "sha256": "43d63ee506706b8c0f597c5330159f7ec7047c52e27bc86af43c8d4eb959c0ed",
+          "status": "generated",
+          "recordedAt": "2026-11-29T20:55:30+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "6222c0df050da7f191d44edeba696e4ed31f38efbb20029ecf4ace0a7d445968",
+          "status": null,
+          "recordedAt": "2026-11-29T21:20:27+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/algorithm.json",
+          "author": "H",
+          "sha256": "95b31f401f64ea7c00a1ccca1ec95676fd9331d01103d95be55aeb2e169ae187",
+          "status": "generated",
+          "recordedAt": "2026-11-29T21:20:27+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "64df7a850204a75bf2c191b69211d3241c3a189dd8e73f0b1e2777cd329b6807",
+          "status": "generated",
+          "recordedAt": "2026-11-29T21:20:27+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/PATCH.diff",
+          "author": "H",
+          "sha256": "f0ea45637bef708e1f9fb14cf6aa3800ad8e5815ec32a5c70ed01f9de58b8592",
+          "status": null,
+          "recordedAt": "2026-11-29T21:48:04+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "b4cec5ab972541aef9c692707ab93f3a4c578a2bbec77028198c228bc5665727",
+          "status": null,
+          "recordedAt": "2026-11-29T21:20:28+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "d740ca66b36fa2cc6970fb42f794be8bcae5677f0e4dd943b49dff17954e2cad",
+          "status": null,
+          "recordedAt": "2026-11-30T06:25:24+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "0e98d06457982b3c35d7470a7939f0282ce3fed65c2523ec247108c0fd855757",
+          "status": null,
+          "recordedAt": "2026-11-30T06:25:24+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "92da60f221d077e7db6162b94493a3b3e0351ebffe146e3ff9efbaaaa4376d52",
+          "status": "ARCHIVED",
+          "recordedAt": "2026-11-30T06:25:25+00:00"
+        },
+        "DECISION_RECORD": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/DECISION_RECORD.md",
+          "author": "A",
+          "sha256": "c8f44c266e9b06f126f04b7491a76141e91e9263a1861eab2d47dba65307859f",
+          "status": null,
+          "recordedAt": "2026-11-30T06:25:25+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "75cae210074950bbf534a70d199856ed53a8e0be3bbba03a2e3df8a62c12361e",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-30T06:43:19+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/STREAM-DEPTH-3-4/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "3735c53eeddcbed1f1384d1924a393a62d934647bc0ce5d8dfd8e989f5ca694c",
+          "status": "PASS",
+          "recordedAt": "2026-11-30T06:53:47+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "KAT IQ4_XS; ctx32768; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens32",
+          "baseline": {
+            "window": "32k",
+            "profile": "KAT IQ4_XS; ctx32768; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens32"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-32k-AB-1-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 1,
+              "startedAt": "2026-11-30T04:16:32.974770+00:00",
+              "endedAt": "2026-11-30T04:18:20.472624+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-1-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1475.2,
+              "tg": 20.2,
+              "prefillMs": 19827,
+              "genMs": 1586,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "92e4dee7f073ae1530ecd98ae896977ceb37453219d5c411bd507787ae4aec8f",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6908,
+              "minRamAvailableGiB": 0.23,
+              "error": null,
+              "streamDepth": 2,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=2",
+              "actualStreamDepth": 2,
+              "streamDepthIdentityOk": true
+            },
+            {
+              "runId": "manual-fused-32k-AB-2-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T04:18:21.955629+00:00",
+              "endedAt": "2026-11-30T04:20:05.502062+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-2-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1457.6,
+              "tg": 21.9,
+              "prefillMs": 20066,
+              "genMs": 1458,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "b28f232ce138372d120a833e782bb3a83b130266829d7646513fe7246b2fbea9",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6908,
+              "minRamAvailableGiB": 0.23,
+              "error": null,
+              "streamDepth": 2,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=2",
+              "actualStreamDepth": 2,
+              "streamDepthIdentityOk": true
+            },
+            {
+              "runId": "manual-fused-32k-AB-3-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 3,
+              "startedAt": "2026-11-30T04:20:06.966887+00:00",
+              "endedAt": "2026-11-30T04:21:50.599294+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\acceptance-fast-depth-dirs\\fast-32k\\depth2\\32k-AB-3-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1460.4,
+              "tg": 22.3,
+              "prefillMs": 20027,
+              "genMs": 1437,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "71df026c8539f3f6e06518ef4ee44438be664307f113e4f3b014e9e9a11e7970",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6908,
+              "minRamAvailableGiB": 0.26,
+              "error": null,
+              "streamDepth": 2,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=2",
+              "actualStreamDepth": 2,
+              "streamDepthIdentityOk": true
+            }
+          ],
+          "decision": "pass"
+        },
+        "160k": {
+          "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512",
+          "baseline": {
+            "window": "160k",
+            "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-160k-AB-2-candidate",
+              "side": "candidate",
+              "window": "160k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T05:08:38.112100+00:00",
+              "endedAt": "2026-11-30T05:13:07.309766+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3\\depth3\\160k-AB-2-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 908.1,
+              "tg": 15.4,
+              "prefillMs": 153408,
+              "genMs": 33307,
+              "chars": 430080,
+              "answerSha256": "5bc124cee4196d42511f402d8b7efebe6eced532447b79f7ef70cdd31ab11db3",
+              "provenanceSha256": "31e57c4fbb4787a990e9889fa41e38e34dcbe8cc4160ce4ce54dba857ad7ee9f",
+              "contentSha256": "4e55c63bac39f691b66cf7b0ae68b371cea87972afb3cd718b8a98f044007fa8",
+              "completionTokens": 512,
+              "finishReason": "length",
+              "peakVramMiB": 6899,
+              "minRamAvailableGiB": 0.04,
+              "error": null,
+              "streamDepth": 3,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=3",
+              "actualStreamDepth": 3,
+              "streamDepthIdentityOk": true
+            }
+          ],
+          "decision": "regress"
+        },
+        "200k": {
+          "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512",
+          "baseline": {
+            "window": "200k",
+            "profile": "KAT IQ4_XS; graph on; q4_0; MTP0; super8; att256; reserve512; FA-2/tile4; prefill2048; max_tokens512"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-200k-AB-2-candidate",
+              "side": "candidate",
+              "window": "200k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T06:16:32.222518+00:00",
+              "endedAt": "2026-11-30T06:23:18.144599+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-stream-depth-build\\strata-q36.exe",
+              "exeSha256": "84c98c2db0bcd1be2b5178cc7258c8581f428cb2e0e6ab453ac77c958bc4b707",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\stream-depth\\full-depth3-200k\\depth3\\200k-AB-2-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 747.5,
+              "tg": 12.7,
+              "prefillMs": 271128,
+              "genMs": 40183,
+              "chars": 616000,
+              "answerSha256": "e0e7c19359c2e26c41c7886b65d114bde12b2127b3aace09c9fc0111bc8fbfce",
+              "provenanceSha256": "bb7b469b2ea7009cc883f09992ce98d21b3f57c720cb581cf2c3847040b28827",
+              "contentSha256": "c15596adfa8d7809db15b68514696b85919e04ad0171d59245f9b7b681808653",
+              "completionTokens": 512,
+              "finishReason": "length",
+              "peakVramMiB": 7099,
+              "minRamAvailableGiB": 0.14,
+              "error": null,
+              "streamDepth": 3,
+              "streamDepthEnv": "STRATA_Q36_STREAM_DEPTH=3",
+              "actualStreamDepth": 3,
+              "streamDepthIdentityOk": true
+            }
+          ],
+          "decision": "regress"
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/STREAM-DEPTH-3-4/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "ARCHIVED",
+        "at": "2026-11-30T06:43:19+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-29T20:54:49+00:00",
+      "updatedAt": "2026-11-30T06:53:47+00:00"
+    },
+    "ADAPTIVE-EXPERT-REBALANCE": {
+      "taskId": "ADAPTIVE-EXPERT-REBALANCE",
+      "gate": "CLEANUP",
+      "baseSha": "4be1261acaf7dae1734c4c90f0036f04db7d01ab",
+      "branch": "task/ADAPTIVE-EXPERT-REBALANCE",
+      "codeAuthor": "b8bd12b8-6374-404d-a27b-d1937edfbc11",
+      "artifacts": {
+        "TASK_IDEA": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/TASK_IDEA.md",
+          "author": "A",
+          "sha256": "6a7f404f5028e6c19a7423679972038baa9d1b9435227e462d1be2d4e386382c",
+          "status": null,
+          "recordedAt": "2026-11-30T06:57:08+00:00"
+        },
+        "IDEA": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/idea.json",
+          "author": "A",
+          "sha256": "dab63235e71c5974a32cb7117e6a48a32bc3563e863578cc8686edd1720233d3",
+          "status": "generated",
+          "recordedAt": "2026-11-30T06:57:08+00:00"
+        },
+        "IDEA_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/idea-flow.mmd",
+          "author": "A",
+          "sha256": "1c49b8fa59eb6194f784b318c494079a4e16cb487204305d703ee3ee540afdea",
+          "status": "generated",
+          "recordedAt": "2026-11-30T06:57:08+00:00"
+        },
+        "IMPL_PLAN": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/IMPL_PLAN.md",
+          "author": "H",
+          "sha256": "cc6c7e0cd0434eb03532511a09444bfb1523160b90a76bd62994f96c29739e59",
+          "status": null,
+          "recordedAt": "2026-11-30T11:49:57+00:00"
+        },
+        "PATCH": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/PATCH.diff",
+          "author": "H",
+          "sha256": "47a96cd3c634d32606394d5c939bfaf02887c6cd02c2e1ff22aadd004321c850",
+          "status": null,
+          "recordedAt": "2026-11-30T11:49:57+00:00"
+        },
+        "DOC_IMPL": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/DOC_IMPL.md",
+          "author": "H",
+          "sha256": "ad1f2dd4d24a186d78951172371826118bb3e8582d9dd6c6ac431b17f5ed9fa9",
+          "status": null,
+          "recordedAt": "2026-11-30T11:49:57+00:00"
+        },
+        "ALGORITHM": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/algorithm.json",
+          "author": "H",
+          "sha256": "098cf5d9e6eedcf2ae1be093c51adc9e24acc65635ee2bb5a6e1195bb032ba4b",
+          "status": "generated",
+          "recordedAt": "2026-11-30T11:49:58+00:00"
+        },
+        "ALGORITHM_DIAGRAM": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/algorithm-flow.mmd",
+          "author": "H",
+          "sha256": "ef7990b907c8f8e9d1e55e91eccd66dd2f205a4b8daef4ac8b0a3d4fe50f56cd",
+          "status": "generated",
+          "recordedAt": "2026-11-30T11:49:58+00:00"
+        },
+        "FAST_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/FAST_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "7789fd2bf12d223131c9a40b650ba0756d44f108f3f17ee991f2daa1ee6f57af",
+          "status": null,
+          "recordedAt": "2026-11-30T12:04:20+00:00"
+        },
+        "REVIEW_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/REVIEW_REPORT.md",
+          "author": "N",
+          "sha256": "a309419afdcd4fda0653fc3b7cbdc94f7f80b9ff7df842c3890a4c894f053c9b",
+          "status": "CODE_APPROVED",
+          "recordedAt": "2026-11-30T12:05:24+00:00"
+        },
+        "FULL_RUN_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/FULL_RUN_REPORT.md",
+          "author": "A",
+          "sha256": "947fe499f008013d05af8941bb08ccfe5a06501287c42ccef570fe94d2910480",
+          "status": null,
+          "recordedAt": "2026-11-30T12:05:24+00:00"
+        },
+        "DECISION_RECORD": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/DECISION_RECORD.md",
+          "author": "A",
+          "sha256": "e5e2d8ae97786f010656aaed9d04ddceeff57c2cedbff6b38a2aea27a67ceffe",
+          "status": "ARCHIVED",
+          "recordedAt": "2026-11-30T12:04:21+00:00"
+        },
+        "INTEGRATION_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/INTEGRATION_REPORT.md",
+          "author": "A",
+          "sha256": "fefa87cfc6c18d64c2ec580b3afddb15d3ae26d471fd61b0db4d86504041a943",
+          "status": "ARCHIVED",
+          "recordedAt": "2026-11-30T12:04:21+00:00"
+        },
+        "UPSTREAM_PR_CHECK": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/UPSTREAM_PR_CHECK.md",
+          "author": "A",
+          "sha256": "e3e73ce9393f0900aeef25d2bc020917fa31ee15a453f6ac1ada8019aa965f97",
+          "status": "not-run",
+          "recordedAt": "2026-11-30T12:04:21+00:00"
+        },
+        "CLEANUP_REPORT": {
+          "path": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/CLEANUP_REPORT.json",
+          "author": "A",
+          "sha256": "3a748eb83b145554554a6349e5a691047920aea5afc4bbd415f9c5810078a390",
+          "status": "PASS",
+          "recordedAt": "2026-11-30T12:09:43+00:00"
+        }
+      },
+      "metrics": {
+        "32k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph on super8 att256 reserve512 maxTokens32",
+          "baseline": {
+            "window": "32k",
+            "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph on super8 att256 reserve512 maxTokens32"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-32k-AB-1-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 1,
+              "startedAt": "2026-11-30T09:56:59.147794+00:00",
+              "endedAt": "2026-11-30T09:58:34.261267+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "137ea473d63e2dde5fbf880acdf82f2e60e8da5f648b08cbf9514d01f88fe899",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-1-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-1-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-1-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-1-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-1-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1479.4,
+              "tg": 22.4,
+              "prefillMs": 19770,
+              "genMs": 1428,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "b40e04ece2f6e33f8df96ce1012b282abff4de3c0120a2ed93e4708b64d502af",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6935,
+              "minRamAvailableGiB": 0.23,
+              "error": null,
+              "policyPhase": "apply",
+              "expectedPolicyMode": "off",
+              "actualPolicyMode": "off",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "candidate_rebalances": 0,
+                "executed_rebalances": 0,
+                "swaps": 0,
+                "h2d_bytes": 0
+              },
+              "hybridCounters": {}
+            },
+            {
+              "runId": "manual-fused-32k-AB-2-candidate",
+              "side": "candidate",
+              "window": "32k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T09:58:35.734391+00:00",
+              "endedAt": "2026-11-30T10:00:19.050118+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "137ea473d63e2dde5fbf880acdf82f2e60e8da5f648b08cbf9514d01f88fe899",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-2-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-2-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-2-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-2-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-2-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1480.4,
+              "tg": 22.5,
+              "prefillMs": 19756,
+              "genMs": 1423,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "2b8ad8485117f8902843386ef6dd5720784ed995c6ffb1c482c2abd0eac758f6",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6935,
+              "minRamAvailableGiB": 0.24,
+              "error": null,
+              "policyPhase": "apply",
+              "expectedPolicyMode": "apply",
+              "actualPolicyMode": "apply",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "l": 0,
+                "s": 0,
+                "coverage": 0,
+                "ctx": 32768,
+                "cadence": 32,
+                "cap": 8,
+                "planned": 8,
+                "estimated_h2d": 0,
+                "swaps": 0,
+                "h2d_bytes": 0,
+                "budget": 67108864,
+                "shadow": 0,
+                "applied": 1,
+                "cpu": 0,
+                "gpu": 0,
+                "candidate_rebalances": 3,
+                "executed_rebalances": 3
+              },
+              "hybridCounters": {}
+            },
+            {
+              "runId": "manual-fused-32k-AB-3-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 3,
+              "startedAt": "2026-11-30T10:00:20.607544+00:00",
+              "endedAt": "2026-11-30T10:02:04.001068+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "137ea473d63e2dde5fbf880acdf82f2e60e8da5f648b08cbf9514d01f88fe899",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-3-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-3-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-3-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-3-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-3-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1473.6,
+              "tg": 23.0,
+              "prefillMs": 19848,
+              "genMs": 1394,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "1d631a5409204682ff0e80b75c1a3abff4adb98c83314f76fdf3f1179a40e994",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6935,
+              "minRamAvailableGiB": 0.24,
+              "error": null,
+              "policyPhase": "apply",
+              "expectedPolicyMode": "off",
+              "actualPolicyMode": "off",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "candidate_rebalances": 0,
+                "executed_rebalances": 0,
+                "swaps": 0,
+                "h2d_bytes": 0
+              },
+              "hybridCounters": {}
+            },
+            {
+              "runId": "manual-fused-32k-AB-4-candidate",
+              "side": "candidate",
+              "window": "32k",
+              "order": "AB",
+              "index": 4,
+              "startedAt": "2026-11-30T10:02:05.545749+00:00",
+              "endedAt": "2026-11-30T10:03:48.915777+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "137ea473d63e2dde5fbf880acdf82f2e60e8da5f648b08cbf9514d01f88fe899",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-4-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-4-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-4-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-4-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-4-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1480.4,
+              "tg": 22.4,
+              "prefillMs": 19757,
+              "genMs": 1426,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "a44ee0858b33ee80de1aed44a2ab6a25c10b869a3357d995f6b766a6bbbc553f",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6935,
+              "minRamAvailableGiB": 0.22,
+              "error": null,
+              "policyPhase": "apply",
+              "expectedPolicyMode": "apply",
+              "actualPolicyMode": "apply",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "l": 0,
+                "s": 0,
+                "coverage": 0,
+                "ctx": 32768,
+                "cadence": 32,
+                "cap": 8,
+                "planned": 8,
+                "estimated_h2d": 0,
+                "swaps": 0,
+                "h2d_bytes": 0,
+                "budget": 67108864,
+                "shadow": 0,
+                "applied": 1,
+                "cpu": 0,
+                "gpu": 0,
+                "candidate_rebalances": 3,
+                "executed_rebalances": 3
+              },
+              "hybridCounters": {}
+            },
+            {
+              "runId": "manual-fused-32k-AB-5-baseline",
+              "side": "baseline",
+              "window": "32k",
+              "order": "AB",
+              "index": 5,
+              "startedAt": "2026-11-30T10:03:50.459112+00:00",
+              "endedAt": "2026-11-30T10:05:34.065764+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "137ea473d63e2dde5fbf880acdf82f2e60e8da5f648b08cbf9514d01f88fe899",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-5-baseline.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-5-baseline.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-5-baseline.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-5-baseline.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-5-baseline.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1464.1,
+              "tg": 21.5,
+              "prefillMs": 19977,
+              "genMs": 1492,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "43cd683adbec19dc64dad60043ce083c09b0916920403548a0197ae6120c5cea",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6935,
+              "minRamAvailableGiB": 0.22,
+              "error": null,
+              "policyPhase": "apply",
+              "expectedPolicyMode": "off",
+              "actualPolicyMode": "off",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "candidate_rebalances": 0,
+                "executed_rebalances": 0,
+                "swaps": 0,
+                "h2d_bytes": 0
+              },
+              "hybridCounters": {}
+            },
+            {
+              "runId": "manual-fused-32k-AB-6-candidate",
+              "side": "candidate",
+              "window": "32k",
+              "order": "AB",
+              "index": 6,
+              "startedAt": "2026-11-30T10:05:35.651746+00:00",
+              "endedAt": "2026-11-30T10:07:19.225784+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "137ea473d63e2dde5fbf880acdf82f2e60e8da5f648b08cbf9514d01f88fe899",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-6-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-6-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-6-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-6-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\apply\\32k-AB-6-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 1461.2,
+              "tg": 21.9,
+              "prefillMs": 20016,
+              "genMs": 1462,
+              "chars": 80000,
+              "answerSha256": "7176c3a2541baf6ec4bca333e6112e3de3da3037493b31f385845bd0cdc42ec0",
+              "provenanceSha256": "9ab87ac1cfc6f845b72c45540abe36a60959deaa4694f100fb1aa78622d46e04",
+              "contentSha256": "60a3efbf594d9fb272555ecc57a9a9cf85bd6aa0e47eb835dec265b8432653e3",
+              "completionTokens": 32,
+              "finishReason": "length",
+              "peakVramMiB": 6935,
+              "minRamAvailableGiB": 0.23,
+              "error": null,
+              "policyPhase": "apply",
+              "expectedPolicyMode": "apply",
+              "actualPolicyMode": "apply",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "l": 0,
+                "s": 0,
+                "coverage": 0,
+                "ctx": 32768,
+                "cadence": 32,
+                "cap": 8,
+                "planned": 8,
+                "estimated_h2d": 0,
+                "swaps": 0,
+                "h2d_bytes": 0,
+                "budget": 67108864,
+                "shadow": 0,
+                "applied": 1,
+                "cpu": 0,
+                "gpu": 0,
+                "candidate_rebalances": 3,
+                "executed_rebalances": 3
+              },
+              "hybridCounters": {}
+            }
+          ],
+          "decision": "flag",
+          "note": "B1 fast apply: exact parity PASS, pp +0.4615%, tg 0%, speed gate FAIL; full required.",
+          "controls": {
+            "defaultOff": "glm/2026-11-30_session/adaptive-rebalance/acceptance-b1/default-off/summary.json",
+            "shadow": "glm/2026-11-30_session/adaptive-rebalance/acceptance-b1/shadow/summary.json"
+          }
+        },
+        "160k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph on super8 att256 reserve512 maxTokens512",
+          "baseline": {
+            "window": "160k",
+            "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph on super8 att256 reserve512 maxTokens512"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-160k-AB-2-candidate",
+              "side": "candidate",
+              "window": "160k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T11:55:43.013446+00:00",
+              "endedAt": "2026-11-30T12:00:05.580037+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "dcb21af82f096d52d0571317d9a66b248e60fe07f239c29908e9667f7bda7ad2",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-apply-prompt-cap\\160k-AB-2-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-apply-prompt-cap\\160k-AB-2-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-apply-prompt-cap\\160k-AB-2-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-apply-prompt-cap\\160k-AB-2-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-apply-prompt-cap\\160k-AB-2-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 907.0,
+              "tg": 15.8,
+              "prefillMs": 153593,
+              "genMs": 32398,
+              "chars": 430080,
+              "answerSha256": "244f79f1d26197d6d9f11524bb8b7d0c2c135331136b3675c7e71cb95d2c3d22",
+              "provenanceSha256": "41923cdc63e78bda8fde67a91513242cf7e3088ec8ed9a7bb64433527158b73d",
+              "contentSha256": "883a231deceb153fe4311dc431ab9aefa05a28fecc5436e40db41424b4e09eec",
+              "completionTokens": 512,
+              "finishReason": "length",
+              "peakVramMiB": 6954,
+              "minRamAvailableGiB": 0.23,
+              "error": null,
+              "policyPhase": "apply",
+              "expectedPolicyMode": "apply",
+              "actualPolicyMode": "apply",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "l": 133406,
+                "s": 21,
+                "coverage": 0,
+                "ctx": 163840,
+                "cadence": 32,
+                "cap": 16,
+                "apply_cap": 16,
+                "planned": 16,
+                "estimated_h2d": 26755072,
+                "swaps": 484,
+                "h2d_bytes": 808945664,
+                "budget": 67108864,
+                "shadow": 0,
+                "applied": 1,
+                "cpu": 136886,
+                "gpu": 30794,
+                "candidate_rebalances": 14,
+                "executed_rebalances": 14
+              },
+              "hybridCounters": {}
+            }
+          ],
+          "decision": "regress",
+          "note": "Final prompt-cap apply: exact parity FAIL, pp +0.0331%, tg -0.6289%, 484 swaps, 808945664 H2D bytes.",
+          "controls": {
+            "fullDefaultOff": "glm/2026-11-30_session/adaptive-rebalance/acceptance-b1/full-default-off/summary.json",
+            "initialApplyFail": "glm/2026-11-30_session/adaptive-rebalance/acceptance-b1/full-apply/summary.json",
+            "fixedSlots": "glm/2026-11-30_session/adaptive-rebalance/acceptance-b1/full-apply-fixed-slots/summary.json",
+            "promptCapRepeat": "glm/2026-11-30_session/adaptive-rebalance/acceptance-b1/full-apply-prompt-cap/summary.json"
+          }
+        },
+        "200k": {
+          "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph on super8 att256 reserve512 maxTokens512",
+          "baseline": {
+            "window": "200k",
+            "profile": "KAT IQ4_XS FA v2 tile4 q4_0 MTP0 graph on super8 att256 reserve512 maxTokens512"
+          },
+          "runs": [
+            {
+              "runId": "manual-fused-200k-AB-2-candidate",
+              "side": "candidate",
+              "window": "200k",
+              "order": "AB",
+              "index": 2,
+              "startedAt": "2026-11-30T10:58:11.482508+00:00",
+              "endedAt": "2026-11-30T11:04:46.848112+00:00",
+              "rc": 0,
+              "exe": "F:\\tmp\\workflow-adaptive-rebalance-build\\strata-q36.exe",
+              "exeSha256": "137ea473d63e2dde5fbf880acdf82f2e60e8da5f648b08cbf9514d01f88fe899",
+              "console": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-default-off\\200k-AB-2-candidate.console.log",
+              "engineLog": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-default-off\\200k-AB-2-candidate.engine.log",
+              "answer": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-default-off\\200k-AB-2-candidate.answer.json",
+              "provenance": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-default-off\\200k-AB-2-candidate.provenance.json",
+              "resources": "E:\\eXample\\Documents\\Source\\Github\\_work_with_llm\\glm\\2026-11-30_session\\adaptive-rebalance\\acceptance-b1\\full-default-off\\200k-AB-2-candidate.resources.json",
+              "routeSelector": "default",
+              "routeTrace": "0",
+              "pp": 746.1,
+              "tg": 12.4,
+              "prefillMs": 271660,
+              "genMs": 41132,
+              "chars": 616000,
+              "answerSha256": "f1256500ab3b268701490abe4268ac5fee8b51b5eb3133422bee02e5f810f4c0",
+              "provenanceSha256": "f61a7a53ffdc7c21543884af499975e81b5f9908650ee3e2699c6a9c8306fb9e",
+              "contentSha256": "80da283900013e75ef679585cddda22a3650d526493975add66b9c6b40a24708",
+              "completionTokens": 512,
+              "finishReason": "length",
+              "peakVramMiB": 6908,
+              "minRamAvailableGiB": 0.1,
+              "error": null,
+              "policyPhase": "default-off",
+              "expectedPolicyMode": "off",
+              "actualPolicyMode": "off",
+              "policyIdentityOk": true,
+              "policyCounters": {
+                "candidate_rebalances": 0,
+                "executed_rebalances": 0,
+                "swaps": 0,
+                "h2d_bytes": 0
+              },
+              "hybridCounters": {}
+            }
+          ],
+          "decision": "no_change",
+          "note": "Default-off control only: exact parity PASS, pp +0.0201%, tg +1.6260%. Apply not run because 160k hard failed exact parity.",
+          "controls": {
+            "fullDefaultOff": "glm/2026-11-30_session/adaptive-rebalance/acceptance-b1/full-default-off/summary.json"
+          }
+        }
+      },
+      "review": {
+        "verdict": "CODE_APPROVED",
+        "reviewer": "9ba7a8a6-9973-4bce-8a66-93acde030932",
+        "criteria": {
+          "C1": true,
+          "C2": true,
+          "C3": true,
+          "C4": true,
+          "C5": true,
+          "C6": true,
+          "C7": true,
+          "C8": true,
+          "C9": true,
+          "C10": true
+        },
+        "report": "docs/workflow/tasks/ADAPTIVE-EXPERT-REBALANCE/REVIEW_REPORT.md"
+      },
+      "integration": {
+        "verdict": "ARCHIVED",
+        "at": "2026-11-30T12:05:49+00:00"
+      },
+      "upstreamPr": {
+        "status": "not-run"
+      },
+      "createdAt": "2026-11-30T06:56:15+00:00",
+      "updatedAt": "2026-11-30T12:09:43+00:00"
+    }
+  }
+}

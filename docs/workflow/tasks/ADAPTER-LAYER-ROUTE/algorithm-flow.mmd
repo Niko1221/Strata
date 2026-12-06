@@ -1,0 +1,28 @@
+flowchart TD
+  start(["Pinned base 78de93b76"])
+  preamble["Сохранить wbase/group_entries/quant/p4_on"]
+  selected["fused_layer_selected с guard li &lt; 64"]
+  fused_support["Fused support по baseline short-circuit"]
+  i8_support["Int8 support/prompt по baseline short-circuit"]
+  default_i8["Default: int8 считается даже при fused_ok=true"]
+  context["Заполнить PromptRouteContext/Support"]
+  select["select_prompt_route: Fused → Int8 → Grouped"]
+  dispatch["Switch dispatch с прежними телами и route_id"]
+  verify{"Truth table и call order совпадают?"}
+  fix["Исправить только selection/dispatch регион"]
+  package["PATCH/DOC_IMPL/SHA и READY_FOR_A"]
+  finish(["Stage C готов к review"])
+
+  start --> preamble
+  preamble --> selected
+  selected --> fused_support
+  fused_support --> i8_support
+  i8_support --> default_i8
+  default_i8 --> context
+  context --> select
+  select --> dispatch
+  dispatch --> verify
+  verify -- "нет" --> fix
+  fix --> selected
+  verify -- "да" --> package
+  package --> finish

@@ -1,0 +1,383 @@
+{
+ "version": 1,
+ "generated": "2026-11-22",
+ "measure": "registry_counts.py (рядом со скриптом гейта): числа сняты ею и переснимаются той же командой; имена маркеров взяты из «+»-строк наших диффов, отфильтрованы по отсутствию в базе апстрима и подтверждены побайтно в носителях комплекта",
+ "note": "Бинарник доказуемо несёт два класса имён: строковые литералы (переменные среды, CLI-флаги, тексты) и имена CUDA-ядер из fatbin. Локальные имена функций и переменных компилятор не сохраняет, поэтому коммиты без такого следа в реестр не входят - их отсутствие здесь не значит, что патч не собран.",
+ "engines": {
+  "strata": {
+   "upstream": "upstream/main",
+   "commits_ours": 166,
+   "commits_ours_cmd": "b=$(git merge-base upstream/main main); git rev-list --count --no-merges $b..57944d38e",
+   "commits_ours_base": "c6f6427d9",
+   "commits_ours_head": "57944d38e",
+   "commits_ours_at": "2026-11-22",
+   "commits_ours_note": "снимок на названный head: число считается по истории, которой в Actions нет (actions/checkout с fetch-depth: 1), поэтому это документация, а не гейт; head - родитель коммита, несущего эту запись (коммит не может записать собственный хеш), поэтому число привязано к названной голове и не ползёт от новых коммитов; пересъёмка - отдельный прогон registry_counts.py",
+   "markers": 29,
+   "commits_with_marker": 16,
+   "carriers": [
+    "strata-q36.exe",
+    "strata.exe"
+   ],
+   "carrier_note": "cubin-ядра Страты живут в strata-q36.exe и strata.exe",
+   "list": [
+    {
+     "token": "k_fa_prefill",
+     "kind": "kernel",
+     "commit": "cc4da32c",
+     "subject": "q36: FA-пилот — prompt attention на mma.m16n8k16 (fp16 K/V)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "k_kv_f16_kv",
+     "kind": "kernel",
+     "commit": "28f39156",
+     "subject": "RU: q36: KV-кэш квантуется q4_0, q5_0, q5_1 и q8_0",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "k_route_count_scan",
+     "kind": "kernel",
+     "commit": "4569b243",
+     "subject": "RU: q36: count+scan маршрутизации в одном блоке",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "strata-q36: --cache-type takes fp32, q8_0, q5_1, q5_0 or q4_0",
+     "kind": "literal",
+     "commit": "9ecacd60",
+     "subject": "q36: флаги KV как у llama — --kv, --cache-type-k/-v, k8v4 отвергается",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "strata-q36: --cache-type-k and --cache-type-v only work as a pair",
+     "kind": "literal",
+     "commit": "9ecacd60",
+     "subject": "q36: флаги KV как у llama — --kv, --cache-type-k/-v, k8v4 отвергается",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "expert misses (E.d_miss)",
+     "kind": "literal",
+     "commit": "2e1c2a04",
+     "subject": "RU: q36: диагностика OOM при экспертных буферах",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "expert scratch (E.ecpu)",
+     "kind": "literal",
+     "commit": "2e1c2a04",
+     "subject": "RU: q36: диагностика OOM при экспертных буферах",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "expert slot table (H.slot_of_d)",
+     "kind": "literal",
+     "commit": "2033a9dc",
+     "subject": "RU: q36: диагностика OOM для слотов экспертов и staging",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "expert slots (L.blobs), layer",
+     "kind": "literal",
+     "commit": "2033a9dc",
+     "subject": "RU: q36: диагностика OOM для слотов экспертов и staging",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "expert slots, all in VRAM (L.blobs)",
+     "kind": "literal",
+     "commit": "2033a9dc",
+     "subject": "RU: q36: диагностика OOM для слотов экспертов и staging",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "no host memory for a layer's experts (",
+     "kind": "literal",
+     "commit": "4b679a76",
+     "subject": "RU: q36: pinned host-арена экспертов по слоям — 96k pp +73 %",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "prompt staging (E.stage[0])",
+     "kind": "literal",
+     "commit": "2e1c2a04",
+     "subject": "RU: q36: диагностика OOM при экспертных буферах",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "prompt staging (E.stage[1])",
+     "kind": "literal",
+     "commit": "2e1c2a04",
+     "subject": "RU: q36: диагностика OOM при экспертных буферах",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "strata-q36: --kv k8v4 wants a format per cache and q36 stores K and V in one",
+     "kind": "literal",
+     "commit": "9ecacd60",
+     "subject": "q36: флаги KV как у llama — --kv, --cache-type-k/-v, k8v4 отвергается",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_ATT_MB",
+     "kind": "literal",
+     "commit": "efec68e7",
+     "subject": "RU: q36: размер attention-буфера — env-флаг STRATA_Q36_ATT_MB",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_FA_CHECK",
+     "kind": "literal",
+     "commit": "cc4da32c",
+     "subject": "q36: FA-пилот — prompt attention на mma.m16n8k16 (fp16 K/V)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_FA_LAYER",
+     "kind": "literal",
+     "commit": "cc4da32c",
+     "subject": "q36: FA-пилот — prompt attention на mma.m16n8k16 (fp16 K/V)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_FA_LOG",
+     "kind": "literal",
+     "commit": "cc4da32c",
+     "subject": "q36: FA-пилот — prompt attention на mma.m16n8k16 (fp16 K/V)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_FA_TILE",
+     "kind": "literal",
+     "commit": "cc4da32c",
+     "subject": "q36: FA-пилот — prompt attention на mma.m16n8k16 (fp16 K/V)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_PINNED_LAYERS",
+     "kind": "literal",
+     "commit": "53a8f8ca",
+     "subject": "RU: q36: доля pinned-арены — флаг STRATA_Q36_PINNED_LAYERS",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_PROFILE",
+     "kind": "literal",
+     "commit": "59855142",
+     "subject": "RU: q36: профилировщик attention/GDN/MoE по STRATA_Q36_PROFILE",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_SUPER_CHUNK",
+     "kind": "literal",
+     "commit": "36dddeb1",
+     "subject": "super-chunk: слой-мажорный обход промпта, эксперты слоя стейджатся один раз",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_P4",
+     "kind": "literal",
+     "commit": "9a1700f22",
+     "subject": "q36: fused-ядра prompt-экспертов по STRATA_Q36_P4=1",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_EXPERT_CACHE_MB",
+     "kind": "literal",
+     "commit": "0678f6ff6",
+     "subject": "q36: префетч mmap-режима в pinned-буферы (STRATA_Q36_EXPERT_CACHE_MB)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_REBALANCE",
+     "kind": "literal",
+     "commit": "d53ebc8fb",
+     "subject": "q36: prep пишет q16 сразу; env-кадэнс rebalance",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_SWAPS",
+     "kind": "literal",
+     "commit": "d53ebc8fb",
+     "subject": "q36: prep пишет q16 сразу; env-кадэнс rebalance",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_FA_PROF",
+     "kind": "literal",
+     "commit": "30d71e316",
+     "subject": "q36: FA v2 — 16x32-плитка, регистровая softmax-схема, ldmatrix",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_FDEC",
+     "kind": "literal",
+     "commit": "0987a29d8",
+     "subject": "q36: decode-attention FDEC на тензорных ядрах для KV_Q8 (A14 этап 2)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    },
+    {
+     "token": "STRATA_Q36_FDEC_CHECK",
+     "kind": "literal",
+     "commit": "0987a29d8",
+     "subject": "q36: decode-attention FDEC на тензорных ядрах для KV_Q8 (A14 этап 2)",
+     "bins": [
+      "strata-q36.exe",
+      "strata.exe"
+     ]
+    }
+   ],
+   "marker_rule": "маркер = ASCII-имя (переменная среды, флаг CLI, текст или имя cuda-ядра), которого нет в дереве базы апстрима и которое найдено побайтно в названных носителях; commit - самый старый наш коммит, изменивший число вхождений имени, то есть коммит, внедривший маркер"
+  },
+  "llama": {
+   "upstream": "origin/master",
+   "commits_ours": 15,
+   "commits_ours_cmd": "b=$(git merge-base origin/master kit-all-sync); git rev-list --count --no-merges $b..39628e5a4",
+   "commits_ours_base": "81f21f4b2",
+   "commits_ours_head": "39628e5a4",
+   "commits_ours_at": "2026-11-13",
+   "commits_ours_note": "тот же снимок и та же оговорка, что у Страты: числа в Actions не переснимаются (нет истории), гейт меряет маркеры в dll; head у llama - живой tip kit-all-sync, реестр лежит в репе Страты, поэтому само-ссылки, как у Страты, нет",
+   "markers": 5,
+   "commits_with_marker": 3,
+   "carriers": [
+    "ggml-base.dll",
+    "ggml-cuda.dll",
+    "llama.dll"
+   ],
+   "carrier_note": "маркеры сборки llama распределены по ggml-cuda.dll, ggml-base.dll и llama.dll",
+   "list": [
+    {
+     "token": "GGML_CUDA_GRAPH_NODES",
+     "kind": "literal",
+     "commit": "1e54377d6",
+     "subject": "llama: GGML_CUDA_GRAPH_NODES — счётчик узлов и чанков decode-графа",
+     "bins": [
+      "ggml-cuda.dll",
+      "llama.dll"
+     ]
+    },
+    {
+     "token": "GGML_CUDA_UPLOAD_STREAM",
+     "kind": "literal",
+     "commit": "62d89edc2",
+     "subject": "llama : upload expert copies on a separate stream with an event-lifetime fix",
+     "bins": [
+      "ggml-cuda.dll"
+     ]
+    },
+    {
+     "token": "GGML_MOE_HIST",
+     "kind": "literal",
+     "commit": "8d3325728",
+     "subject": "llama: диагностика H2D и гистограмма экспертов в MoE",
+     "bins": [
+      "llama.dll"
+     ]
+    },
+    {
+     "token": "GGML_MOE_TRACE",
+     "kind": "literal",
+     "commit": "62d89edc2",
+     "subject": "llama : upload expert copies on a separate stream with an event-lifetime fix",
+     "bins": [
+      "llama.dll"
+     ]
+    },
+    {
+     "token": "GGML_SCHED_COPIES",
+     "kind": "literal",
+     "commit": "62d89edc2",
+     "subject": "llama : upload expert copies on a separate stream with an event-lifetime fix",
+     "bins": [
+      "ggml-base.dll"
+     ]
+    }
+   ],
+   "marker_rule": "маркер = ASCII-имя (переменная среды, флаг CLI, текст или имя cuda-ядра), которого нет в дереве базы апстрима и которое найдено побайтно в названных носителях; commit - самый старый наш коммит, изменивший число вхождений имени, то есть коммит, внедривший маркер"
+  }
+ }
+}

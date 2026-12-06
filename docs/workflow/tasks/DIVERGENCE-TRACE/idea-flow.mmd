@@ -1,0 +1,14 @@
+flowchart TD
+  start(["Один prompt/SHA"])
+  baseline["Baseline default trace"]
+  candidate["Candidate fused trace"]
+  compare{"Сравнение layer/stage/hash"}
+  stop["Early stop при mismatch"]
+  bundle(["JSON/raw bundle"])
+
+  start --> baseline
+  baseline --> candidate
+  candidate --> compare
+  compare -- "mismatch" --> stop
+  compare -- "parity" --> bundle
+  stop --> bundle

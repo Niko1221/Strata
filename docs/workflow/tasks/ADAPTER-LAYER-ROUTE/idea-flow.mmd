@@ -1,0 +1,11 @@
+flowchart TD
+  start(["Вход в grp_prompt"])
+  context["Явный PromptRouteContext"]
+  support["Ленивые support-предикаты в core"]
+  select["select_prompt_route"]
+  dispatch(["Fused / Int8 / Grouped launches"])
+
+  start --> context
+  context --> support
+  support --> select
+  select --> dispatch

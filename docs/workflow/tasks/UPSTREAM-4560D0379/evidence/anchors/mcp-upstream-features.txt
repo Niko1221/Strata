@@ -1,0 +1,11 @@
+taskId=UPSTREAM-4560D0379
+id=mcp-upstream-features
+oursRef=34bd46b86641d4fe34b3ab523e31b816718347e1
+upstreamRef=4560d03793482ef367294cfbd86a4df8d5679e72
+candidateRef=2195f9b0f412d7e1f5447dad82a657e4db6904cc
+ours command: git grep -n -F -m 1 def hardware 34bd46b86641d4fe34b3ab523e31b816718347e1 --
+34bd46b86641d4fe34b3ab523e31b816718347e1:terminal/setup.py:8214:def hardware_key(cfg: dict) -> str:
+upstream command: git grep -n -F -m 1 def _refresh_hardware_later 4560d03793482ef367294cfbd86a4df8d5679e72 --
+4560d03793482ef367294cfbd86a4df8d5679e72:terminal/tools/strata_mcp.py:1157:    def _refresh_hardware_later(self) -> threading.Thread | None:
+candidate command: git grep -n -F -m 1 def _refresh_hardware_later 2195f9b0f412d7e1f5447dad82a657e4db6904cc --
+candidate: 2195f9b0f412d7e1f5447dad82a657e4db6904cc:terminal/tools/strata_mcp.py:1157

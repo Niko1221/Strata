@@ -1,0 +1,11 @@
+taskId=UPSTREAM-4560D0379
+id=qwen36-200k-launch
+oursRef=34bd46b86641d4fe34b3ab523e31b816718347e1
+upstreamRef=4560d03793482ef367294cfbd86a4df8d5679e72
+candidateRef=2195f9b0f412d7e1f5447dad82a657e4db6904cc
+ours command: git ls-tree -z --full-tree 34bd46b86641d4fe34b3ab523e31b816718347e1 -- terminal/tools/check_qwen36_200k_launch.py
+100644 blob 82776295231bb5ff50da812101df95eb1a3eded0	terminal/tools/check_qwen36_200k_launch.py
+upstream command: git ls-tree -z --full-tree 4560d03793482ef367294cfbd86a4df8d5679e72 -- terminal/serve/server.py
+100644 blob cb4a70f4bc1fac91b73a27f7a69cc6a274868faa	terminal/serve/server.py
+candidate command: git ls-tree -z --full-tree 2195f9b0f412d7e1f5447dad82a657e4db6904cc -- terminal/tools/check_qwen36_200k_launch.py
+candidate: 2195f9b0f412d7e1f5447dad82a657e4db6904cc:terminal/tools/check_qwen36_200k_launch.py:1

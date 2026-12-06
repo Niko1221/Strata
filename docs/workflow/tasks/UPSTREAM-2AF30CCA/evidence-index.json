@@ -1,0 +1,252 @@
+{
+  "taskId": "UPSTREAM-2AF30CCA",
+  "baseSha": "996eb9195b1790f954dd48f50be27893cae93937",
+  "upstream": "2af30ccaa0729177c4725ee2073f72bf550e2f86",
+  "candidateCodeRef": "cc5f3e668ed66cba6cc862ab10e1b6ebc569c2b1",
+  "docsRef": "c8c939c05a4ef26de6daf55ec27c1677e97b916a",
+  "evidenceRef": "dcb524a6fe06f25fc0ba951d2017bb28ec9d07d1",
+  "finalTip": "POST_MERGE",
+  "planSha256": "35724947f9859b2be5dba048afbc18a863d03c1de04f557776a72adc4a2b0d8c",
+  "matrixSha256": "c9f33e8a399d30b6c598c41b7d61a6731ea6f381cf16f643c53bdabafe91422e",
+  "files": [
+    {
+      "path": "anchor-evidence.json",
+      "bytes": 12235,
+      "sha256": "cf812deaf4ff39f2c559dae68949429feca8f0d81d00e73e08889198336154c5"
+    },
+    {
+      "path": "anchor-matrix-draft.json",
+      "bytes": 10235,
+      "sha256": "c9f33e8a399d30b6c598c41b7d61a6731ea6f381cf16f643c53bdabafe91422e"
+    },
+    {
+      "path": "candidate-manifest.json",
+      "bytes": 1463,
+      "sha256": "d22986c489feb435dd007b9629352954bc47d94e6d7c59d90f162aa031c40571"
+    },
+    {
+      "path": "DECISION_RECORD.md",
+      "bytes": 978,
+      "sha256": "3ba390d1355736e68ba3699ab5fafcb029c5481af734e8704a582bdcd81424e5"
+    },
+    {
+      "path": "DOC_IMPL.md",
+      "bytes": 958,
+      "sha256": "16de9fcb2bd88e82a3284598cc8d50561985cfdb02c85d6017217cb4a44d2fef"
+    },
+    {
+      "path": "evidence/acceptance/baseline-mtp2-route-console.txt",
+      "bytes": 123,
+      "sha256": "5f53daf6944870f11caeab95c8f4e0929035e47513aec908af49531b13c7f1dc"
+    },
+    {
+      "path": "evidence/acceptance/baseline-mtp2-route-engine.txt",
+      "bytes": 1627,
+      "sha256": "447b67c9cb9e03dfd45a07831297bc26cf87bdfeca1a523fefd17148790051c9"
+    },
+    {
+      "path": "evidence/acceptance/build-identity.json",
+      "bytes": 10492,
+      "sha256": "0eb12f6061afc224478fec6918b6279c0e84e22aa2c8f51d65b5f45bc5876f85"
+    },
+    {
+      "path": "evidence/acceptance/build.json",
+      "bytes": 969,
+      "sha256": "5a43b5d8cad078cbbce542f457f1120083c28e091a1b5d9b70c6a4de7928e548"
+    },
+    {
+      "path": "evidence/acceptance/candidate-mtp2-route-console.txt",
+      "bytes": 123,
+      "sha256": "dffeba642e0c34a077fbea6ed0bfbc3765dcbabc6eec5f1f396a2356e32d5257"
+    },
+    {
+      "path": "evidence/acceptance/candidate-mtp2-route-engine.txt",
+      "bytes": 1624,
+      "sha256": "f97cd4469c4c29f806f3c03da24cf8268440762ac77aacab0e1ce4e75c6ef944"
+    },
+    {
+      "path": "evidence/acceptance/kv-quality.json",
+      "bytes": 264,
+      "sha256": "0086ee7b83e10b96fede7ac6fa46307d22bfbd8d41f292357ccb4bd93952141b"
+    },
+    {
+      "path": "evidence/acceptance/mtp-cli-failed.txt",
+      "bytes": 644,
+      "sha256": "bdad1eb2cd9cabda76936e1a69263515837ad9c4533129824efeb6b5aaf799e2"
+    },
+    {
+      "path": "evidence/acceptance/mtp-route.json",
+      "bytes": 3066,
+      "sha256": "e99cd84f08f780da41c7b2faf16a1d85530117688c6456851660058d88267b92"
+    },
+    {
+      "path": "evidence/acceptance/performance.json",
+      "bytes": 2787,
+      "sha256": "15179458ada483b31689c7b829fa5ef4843dcdf671f7bbee08df8a80738c2cbf"
+    },
+    {
+      "path": "evidence/acceptance/performance.md",
+      "bytes": 961,
+      "sha256": "a516bdec9387f032ab11afa6166f7225bbc28c880365ca0827428f1b139b9058"
+    },
+    {
+      "path": "evidence/acceptance/quality-general.jsonl",
+      "bytes": 2000,
+      "sha256": "6f53c89bad7c0a824789b0efa26801c8eba85a8e0c4fe0d8cb58073535a8aa37"
+    },
+    {
+      "path": "evidence/acceptance/resources.json",
+      "bytes": 4581,
+      "sha256": "4f8272b5cb692180c78786eb9c8e91fa7c5a64314113039977fab5f29e35e80e"
+    },
+    {
+      "path": "evidence/acceptance/smoke.json",
+      "bytes": 2876,
+      "sha256": "fadee87287b769127be931ae4bfd0278eec8c6a5092e3cf13e99160330b683ca"
+    },
+    {
+      "path": "evidence/acceptance/static.json",
+      "bytes": 16412,
+      "sha256": "4e71e94c3a4f2ccddd6f3a126e00f2612a187811a5286f62b92be5dca13f930a"
+    },
+    {
+      "path": "evidence/acceptance/summary.json",
+      "bytes": 32478,
+      "sha256": "a5764d8ee78c1da4ed6d471e7d2de17850d231b9303ea6f69b259af4528938a0"
+    },
+    {
+      "path": "evidence/acceptance/summary.md",
+      "bytes": 1481,
+      "sha256": "5b6baeacd8e11377c894527de390c0212fa6ec3dd4e882b35c3ea960790f4c74"
+    },
+    {
+      "path": "evidence/anchor-audit.txt",
+      "bytes": 9168,
+      "sha256": "2d9bd0dd3d6497476f0c969aedc09e66eb28e030730b785b57f9c66b76dae24e"
+    },
+    {
+      "path": "evidence/candidate-anchor-audit.txt",
+      "bytes": 4406,
+      "sha256": "0d2c622b614fb05e1a3816b38801392112597d71d648d77e38496eb827cd3f79"
+    },
+    {
+      "path": "evidence/commit-history.txt",
+      "bytes": 954,
+      "sha256": "a30194568e7214219de2396a72cf069e783fced9d59991a3a305b2fd5c11199f"
+    },
+    {
+      "path": "evidence/conflict-decisions.json",
+      "bytes": 57,
+      "sha256": "e358664b98d9c33a29d922bfa294e153353a3e9c76da2d73db8a0c2db051d46a"
+    },
+    {
+      "path": "evidence/content-commits.json",
+      "bytes": 1720,
+      "sha256": "1600addec1876c6464be2513a7d80d13622709d6bef8090481a0d0c96107f08f"
+    },
+    {
+      "path": "evidence/h-package-copy-verify.json",
+      "bytes": 1156,
+      "sha256": "d3b9536e3326dcc3704e58c76ca96d1feb6df9f3e2d14b746097a83a1b5c9c0a"
+    },
+    {
+      "path": "evidence/h-package-verification.json",
+      "bytes": 3771,
+      "sha256": "bc3951dc06f53cbfc3e717953893b6c65c9c132a2b4c4d0d7188e127367f52f5"
+    },
+    {
+      "path": "evidence/M-audit.txt",
+      "bytes": 277,
+      "sha256": "05c72b94c264c12e5b61831b4bc2d603603b46de2b7198b8fd5d7eddc2cf5342"
+    },
+    {
+      "path": "evidence/main-upstream-overlap.diff",
+      "bytes": 25812,
+      "sha256": "d71a113e4016b2a74cb46f323edb6a5e2439477709d77e133e1811f4cc80e195"
+    },
+    {
+      "path": "evidence/merge-tree.txt",
+      "bytes": 193,
+      "sha256": "b5a92eb6a0fa16c7ed8e7965eaf88797a80e94594ecd4765b03734ab03ccd54e"
+    },
+    {
+      "path": "evidence/pre-M-audit.txt",
+      "bytes": 170,
+      "sha256": "0245b5d56ab967df1720c27def2fbdf42a44db7de546ed13dcc758b22fce2e03"
+    },
+    {
+      "path": "evidence/predicted-tree-audit.txt",
+      "bytes": 5810,
+      "sha256": "f85798a0931bf5489fb264da71503142633fc83147c813b5ead9f8890547c2ec"
+    },
+    {
+      "path": "evidence/provisional-merge-plan.json",
+      "bytes": 80147,
+      "sha256": "bd92da5e6ee63221aa216fa43652a43d8a613231c8a73d7968013a20017f4306"
+    },
+    {
+      "path": "evidence/upstream-delta.txt",
+      "bytes": 1015,
+      "sha256": "93a3151498660a936a003ab67f7b1969a3ad678679219a5ef5c5925da3772f4c"
+    },
+    {
+      "path": "FAST_RUN_REPORT.md",
+      "bytes": 154,
+      "sha256": "f9c13d9c9ddab96966dc9d5260a388c50a554e40963949369288c8e9f67f7d22"
+    },
+    {
+      "path": "FULL_RUN_REPORT.md",
+      "bytes": 782,
+      "sha256": "d699980a70b46a239c1830bdc697b16d243d31c23e172ae8974d0625dca8827a"
+    },
+    {
+      "path": "IMPL_PLAN.md",
+      "bytes": 1651,
+      "sha256": "20d32e18695b2b9530f58e666de6b5b5bd2b2df4f6a4f728dd4707a101cac381"
+    },
+    {
+      "path": "INTEGRATION_REPORT.md",
+      "bytes": 923,
+      "sha256": "6655df637e7d7c3ce783384b5b5d0521259d8a493bdac4c311efeb812c28b28e"
+    },
+    {
+      "path": "merge-matrix.json",
+      "bytes": 11766,
+      "sha256": "fa7652bbe119bdde527c25af676764c9364f4e4d25701dcfd98459b8a8f993a0"
+    },
+    {
+      "path": "merge-profile.json",
+      "bytes": 4880,
+      "sha256": "1d2ce2813e3509ae93bf1dfaa615b825a58f09a2f93f53a6e479eaf0dbb34cba"
+    },
+    {
+      "path": "metrics.template.json",
+      "bytes": 3204,
+      "sha256": "40f0f017776f8a56a196bc7ce708614f2cc8724ea60bc8cdf627dc45ed40180f"
+    },
+    {
+      "path": "PLAN.md",
+      "bytes": 9692,
+      "sha256": "35724947f9859b2be5dba048afbc18a863d03c1de04f557776a72adc4a2b0d8c"
+    },
+    {
+      "path": "REVIEW_REPORT.md",
+      "bytes": 7502,
+      "sha256": "fa2b1acf08e330ea18df0c09c88d98cb6cf80e8bb92a642425007821108c6811"
+    },
+    {
+      "path": "TASK_IDEA.md",
+      "bytes": 2989,
+      "sha256": "eb20d6da3b1db93da2abb1baa1cc518c013fcb210fad6f6f40b021e275008c37"
+    },
+    {
+      "path": "UPSTREAM_PR_CHECK.md",
+      "bytes": 322,
+      "sha256": "eadffd84728cc4bc95ca2937097abcbd88f8c5a1281e329439458a0d50c8aaa2"
+    }
+  ],
+  "patch": {
+    "path": "PATCH.diff",
+    "note": "Historical H aggregate additions diff; excluded from index to avoid circular dependency."
+  }
+}

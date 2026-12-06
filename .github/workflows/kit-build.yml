@@ -1,0 +1,217 @@
+# =============================================================================
+# Portable-комплект, автоматика: сборка серверов Страты по требованию.
+# =============================================================================
+#
+# Что здесь проверяется и почему именно так:
+#   * пути сборки задаются только параметрами CI-скриптов (пути собираются из runner-
+#     переменных), поэтому прогон не знает ничего о стенде и не может «случайно» собрать
+#     то, что на стенде работает, а в Actions падает;
+#   * тулчейн CUDA собирается из redist-архивов NVIDIA с закреплением sha256 по каждому
+#     архиву: в образе windows-2022 CUDA отсутствует, а full-дистрибутив требует
+#     подтверждения лицензии и весит гигабайты больше;
+#   * гейт маркеров (patch_markers.py) обязателен: зелёная сборка НЕ доказывает, что в exe
+#     лежат наши патчи - Actions с тем же логом соберёт чистое дерево апстрима. Реестр
+#     маркеров сверяется с байтами носителей, и rc=1 означает «патч утрачен»;
+#   * запуск только по требованию (workflow_dispatch), а не на каждом push: прогон тянет
+#     тулчейн CUDA и полную компиляцию движка, а состав и маркеры нужно проверять точечно;
+#   * по умолчанию собирается одна архитектура (86): -Arch влияет только на ширину codegen,
+#     списки -D-ключей, цели и линковки те же, что в комплекте, а время прогона падает
+#     примерно втрое. Полный набор 86;89;120 собирает kit-release.yml - он же и публикует
+#     ассет релиза.
+#
+# Что в Actions отсутствует по сравнению со стендом и потому не мерится: предельная цена
+# каждой архитектуры (-ProbeScript живёт в harness и время жрёт), запуск серверов
+# прогоном с моделью (GPU-раннеров нет). Оба пропуска печатаются явно.
+#
+# Чего здесь НЕ МОЖЕТ БЫТЬ в принципе: живой приёмки распакованного комплекта
+# (smoke_kit.ps1 с настоящим прогоном движка). Этот workflow не собирает zip и ничего не
+# публикует ассетом релиза - мерить «что получит пользователь» нечем, а публикуют именно
+# kit-release.yml, и гейт стоит там: распаковка готового архива и запуск сервера Страты из
+# него. Ранее в комплект входил llama.cpp; нога удалена в 0.2.19-форке (Q4). Здесь же
+# smoke_kit.ps1 участвует только своим -SelfTest (неполный носитель обязан краснеть), тулчейн
+# и исходники ему не нужны.
+name: Strata-Portable build (CUDA servers)
+
+on:
+  workflow_dispatch:
+    inputs:
+      arch:
+        description: >-
+          CUDA-архитектуры через ; (86 - быстрый контроль, 86;89;120 - как в комплекте)
+        required: false
+        default: '86'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kit-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: '13.3.1'
+  # Русские строки python-гейтов идут в лог шага. Без этих переменных python выбирает кодовую
+  # страницу консоли - замер 12.11 на стенде даёт sys.stdout.encoding=cp1251, и строка
+  # «приёмка комплекта» уходит 19 байтами cp1251 вместо 35 байт UTF-8. Код возврата при этом 0,
+  # то есть прогон зелёный, а приёмка в логе Actions читается как mojibake.
+  PYTHONIOENCODING: 'utf-8'
+  PYTHONUTF8: '1'
+  # Набор серверов сборки ОДНИМ списком: его читает и гейт полноты, и upload-artifact.
+  # Две раздельные копии (paths в шаге + список в гейте) - это ровно класс «названные пути
+  # ≠ загруженные файлы», и он же расходится молча, когда список правят только в одном месте.
+  ARTIFACT_FILES: |
+    strata\engine\build-kit\strata-q36.exe
+    strata\engine\build-kit\strata.exe
+
+jobs:
+  ci-gates:
+    name: "CI-скрипты: selftest без тулчейна и исходников"
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: strata
+          persist-credentials: false
+
+      - name: Контроли скриптов сборки, упаковки и тулчейна
+        shell: pwsh
+        run: |
+          $ci = "strata\tools\packaging\kit\ci"
+          $bad = @()
+          # Здесь меряется ТОЛЬКО самоконтроль smoke_kit.ps1 (битый носитель обязан дать rc=1,
+          # плохие входы - rc=2): он не требует ни тулчейна, ни исходников, ни архива.
+          # Живой прогон распакованного комплекта физически возможен лишь в kit-release.yml -
+          # только там есть шаг упаковки zip и публикация ассета релиза; в этом workflow нет ни
+          # того, ни другого (сборка серверов уходит в artifacts), поэтому мерить «что получит
+          # пользователь» здесь нечем. Публикацию гейтит kit-release.yml.
+          foreach ($s in @('build_kit.ps1', 'pack_kit.ps1', 'install_cuda_redist.ps1', 'smoke_kit.ps1')) {
+            & pwsh -NoProfile -NonInteractive -File "$ci\$s" -SelfTest
+            Write-Host "rc($s -SelfTest)=$LASTEXITCODE"
+            if ($LASTEXITCODE -ne 0) { $bad += $s }
+          }
+          # Тот же класс, что упал в репетиции 43359812438: путь стенда в распространяемом README
+          # обнаруживался только на шаге упаковки, то есть после долгой компиляции.
+          & pwsh -NoProfile -NonInteractive -File "$ci\pack_kit.ps1" -TextGate `
+              -KitSrc "strata\tools\packaging\kit" -RepoSrc "strata\terminal"
+          Write-Host "rc(pack_kit -TextGate)=$LASTEXITCODE"
+          if ($LASTEXITCODE -ne 0) { $bad += 'pack_kit.ps1 -TextGate' }
+          if ($bad) { Write-Host "::error:selftest не прошёл: $($bad -join ', ')"; exit 1 }
+
+      - name: Реестр маркеров, нативных зависимостей, замыкание импортов и формат-гейт zip
+        shell: bash
+        run: |
+          python strata/tools/packaging/kit/ci/patch_markers.py --selftest; rc1=$?
+          python strata/tools/packaging/kit/ci/kit_dll_deps.py --selftest; rc3=$?
+          python strata/tools/packaging/kit/ci/web_closure.py --selftest; rc4=$?
+          bash strata/tools/packaging/kit/ci/verify_zip.sh --selftest; rc2=$?
+          echo "rc(patch_markers --selftest)=$rc1 rc(verify_zip --selftest)=$rc2"
+          echo "rc(kit_dll_deps --selftest)=$rc3 rc(web_closure --selftest)=$rc4"
+          # web_closure - носитель AST-семантики для гейта 1c: его код 2 означает «проверка не
+          # состоялась» (битый вход), а не «находок нет», поэтому шаг требует ровно 0.
+          [ "$rc1" = 0 ] && [ "$rc2" = 0 ] && [ "$rc3" = 0 ] && [ "$rc4" = 0 ]
+
+  strata-cuda:
+    name: Сборка strata + strata-q36 под CUDA
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      ARCH: ${{ github.event.inputs.arch || '86' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: strata
+
+      - name: Кэш redist-архивов CUDA
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}\cuda-dl
+          key: cuda-dl-${{ env.CUDA_VERSION }}-strata
+
+      - name: Тулчейн CUDA из redist-архивов
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $ci = Join-Path $ws 'strata\tools\packaging\kit\ci'
+          & pwsh -NoProfile -NonInteractive -File $ci\install_cuda_redist.ps1 `
+              -Root (Join-Path $env:RUNNER_TEMP 'cuda') `
+              -CacheDir (Join-Path $env:RUNNER_TEMP 'cuda-dl') `
+              -CudaVersion $env:CUDA_VERSION
+          Write-Host "rc(install_cuda_redist)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: Сборка серверов Страты
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $ci = Join-Path $ws 'strata\tools\packaging\kit\ci'
+          & pwsh -NoProfile -NonInteractive -File $ci\build_kit.ps1 `
+              -StrataSrc (Join-Path $ws 'strata\engine') `
+              -Cuda (Join-Path $env:RUNNER_TEMP 'cuda') `
+              -Out (Join-Path $env:RUNNER_TEMP 'kit') `
+              -Engines strata -Arch $env:ARCH -SkipProbe
+          Write-Host "rc(build_kit)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: Гейт «наши патчи в собранном exe»
+        shell: pwsh
+        run: |
+          $ws = $env:GITHUB_WORKSPACE
+          $bd = Join-Path $ws 'strata\engine\build-kit'
+          python (Join-Path $ws 'strata\tools\packaging\kit\ci\patch_markers.py') `
+              --engine strata `
+              --bin (Join-Path $bd 'strata-q36.exe') --bin (Join-Path $bd 'strata.exe') `
+              --out (Join-Path $env:RUNNER_TEMP 'kit\markers-strata.json')
+          Write-Host "rc(patch_markers)=$LASTEXITCODE"
+          exit $LASTEXITCODE
+
+      - name: Меры и логи прогона
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: kit-measures-strata-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}\kit\build-measure.partial.json
+            ${{ runner.temp }}\kit\elf-proof.partial.json
+            ${{ runner.temp }}\kit\markers-strata.json
+            ${{ runner.temp }}\kit\build-strata.log
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Гейт «набор артефакта собран полностью»
+        shell: pwsh
+        run: |
+          # why not if-no-files-found: error: первичник actions/upload-artifact
+          # (src/upload/upload-artifact.ts:31) включает его только на ПУСТОЕ множество
+          # (filesToUpload.length === 0), а поиск - один глоб по всем путям сразу
+          # (src/shared/search.ts:82-91). Красный прогон 43345549955 показал этот класс на
+          # неполном наборе бинарников: множество непустое, и флаг молчит.
+          # Здесь меряется наличие каждого названного файла, а не «есть ли хоть один».
+          $files = @($env:ARTIFACT_FILES -split '\r?\n' | Where-Object { $_ })
+          if ($files.Count -eq 0) {
+              Write-Host "::error::ARTIFACT_FILES пуст - набор не назван, мерять нечего"
+              exit 2
+          }
+          $missing = @($files | Where-Object {
+              -not (Test-Path -LiteralPath (Join-Path $env:GITHUB_WORKSPACE $_))
+          })
+          if ($missing) {
+              Write-Host ("::error::нет {0} файлов из набора ({1} названо): {2}" -f
+                  $missing.Count, $files.Count, ($missing -join ', '))
+              exit 1
+          }
+          Write-Host "набор артефакта: $($files.Count) файлов на месте"
+
+      - name: Бинарники серверов
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: strata-cuda-servers-${{ github.sha }}
+          # Список лежит в env.ARTIFACT_FILES: его же проверяет гейт полноты выше.
+          # 0.2.16: strata_kq.dll больше не собирается (3e26b4e15 удалил MMQ-путь), набор — два сервера.
+          path: ${{ env.ARTIFACT_FILES }}
+          retention-days: 14
+          # Пустое множество - отдельная поломка (сборка не произвела ничего), и она обязана
+          # быть красной, а не warn. Шаги мер выше остаются на warn осознанно: у них
+          # if: always(), и пустой лог меры - симптом уже упавшего job, а не новая причина.
+          if-no-files-found: error
