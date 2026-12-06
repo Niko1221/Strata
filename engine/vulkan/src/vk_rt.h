@@ -55,8 +55,24 @@ struct Constants {
 struct Arg {
     const Buffer* buf = nullptr;
     size_t off = 0;
+    // bind -1: next declared descriptor binding in ascending order (args are
+    // listed in Metal [[buffer(n)]] order, skipping unused indices).
+    // bind >=0: pin this arg to that descriptor binding.
+    int bind = -1;
+    // Arrayed bindings (e.g. sec4[4] chunk select): extra elements.
+    const Buffer* extra[3] = {};
+    int n_bufs = 1;
     std::vector<uint8_t> bytes;
     static Arg B(const Buffer& b, size_t off = 0) { Arg a; a.buf = &b; a.off = off; return a; }
+    static Arg BAt(const Buffer& b, int binding, size_t off = 0) {
+        Arg a = B(b, off); a.bind = binding; return a;
+    }
+    // n<=4 buffers bound to one arrayed binding (e.g. sec4[4]).
+    static Arg BArr(const Buffer* bs, int n, int binding, size_t off = 0) {
+        Arg a; a.buf = &bs[0]; a.off = off; a.bind = binding; a.n_bufs = n;
+        for (int i = 1; i < n && i < 4; ++i) a.extra[i - 1] = &bs[i];
+        return a;
+    }
     template <class T> static Arg V(const T& v) {
         Arg a; a.bytes.resize(sizeof(T)); std::memcpy(a.bytes.data(), &v, sizeof(T)); return a;
     }
@@ -76,6 +92,9 @@ struct Dispatch {
 struct FlatArg {
     const Buffer* buf = nullptr;
     size_t off = 0;
+    int8_t bind = -1;
+    const Buffer* extra[3] = {};
+    uint8_t n_bufs = 1;
     uint8_t val_len = 0;
     uint8_t val[64]{};
     static FlatArg B(const Buffer& b, size_t off = 0) noexcept {
@@ -128,6 +147,11 @@ public:
     // set ("library" id). Uses shaderc when available; fatal-log on failure
     // like the Metal side. compile_try returns -1 with *why set.
     int compile(const std::vector<std::string>& files, const std::string& prelude = "", bool fast_math = false);
+    // Concatenate files into ONE translation unit (prelude-file convention:
+    // compile_cat({common.glsl, moe_common.glsl, kernel.comp})). Module is
+    // keyed by the last file's stem. Returns library id or -1.
+    int compile_cat(const std::vector<std::string>& files, const std::string& prelude = "",
+                    bool fast_math = false);
     int compile_try(const std::vector<std::string>& files, const std::string& prelude, bool fast_math,
                     std::string* why);
     Pipeline pipeline(int lib, const std::string& fn, const Constants& c = {});

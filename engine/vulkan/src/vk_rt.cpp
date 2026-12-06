@@ -50,11 +50,15 @@ struct PipelineImpl {
     VkPipeline pipe = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorSetLayout dset_layout = VK_NULL_HANDLE;
+    // Ascending (binding, descriptor_count) pairs declared by the shader.
+    std::vector<std::pair<uint32_t, uint32_t>> bindings;
 };
 
 struct LibraryImpl {
-    // one VkShaderModule per entry point in the source set
-    std::unordered_map<std::string, VkShaderModule> mods;
+    struct Mod { VkShaderModule mod; std::vector<uint32_t> spv; };
+    // one VkShaderModule per entry point in the source set (+ SPIR-V for
+    // descriptor reflection at pipeline build).
+    std::unordered_map<std::string, Mod> mods;
 };
 
 struct Context::Impl {
@@ -145,24 +149,40 @@ Context::Context() : impl_(new Impl) {
         VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME,
 #endif
         VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+        VK_KHR_8BIT_STORAGE_EXTENSION_NAME,
+        VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
     };
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     dci.enabledExtensionCount = sizeof(dev_exts) / sizeof(dev_exts[0]);
     dci.ppEnabledExtensionNames = dev_exts;
-    // Cooperative matrix needs its feature chain; query first, tolerate absence.
+    // Feature chain: coopmat + 8/16-bit storage + float16/int8 shader types.
+    // All queried then tolerated-absent (fallback create below drops the chain).
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features f11{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f2.pNext = &f11;
+    f11.pNext = &f12;
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cm{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-    f2.pNext = &cm;
+    f12.pNext = &cm;
 #elif defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
     VkPhysicalDeviceCooperativeMatrixFeaturesNV cm{
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_NV};
-    f2.pNext = &cm;
+    f12.pNext = &cm;
 #endif
     vkGetPhysicalDeviceFeatures2(i.phys, &f2);
+    // keep only what the device actually offers
+    f12.storageBuffer8BitAccess &= VK_TRUE;
+    f12.uniformAndStorageBuffer8BitAccess &= VK_TRUE;
+    f11.storageBuffer16BitAccess &= VK_TRUE;
+    f12.shaderFloat16 &= VK_TRUE;
+    f12.shaderInt8 &= VK_TRUE;
+    f2.features.shaderInt16 &= VK_TRUE;
     dci.pNext = &f2;
     VkResult dr = vkCreateDevice(i.phys, &dci, nullptr, &i.dev);
     if (dr != VK_SUCCESS) {
@@ -171,7 +191,10 @@ Context::Context() : impl_(new Impl) {
         dci.pNext = nullptr;
         vk_check(vkCreateDevice(i.phys, &dci, nullptr, &i.dev), "vkCreateDevice");
     } else {
+#if defined(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) || \
+    defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
         i.coopmat = cm.cooperativeMatrix == VK_TRUE;
+#endif
     }
     vkGetDeviceQueue(i.dev, i.qfamily, 0, &i.queue);
     VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
@@ -190,7 +213,7 @@ Context::~Context() {
             vkDestroyDescriptorSetLayout(impl_->dev, kv.second.dset_layout, nullptr);
         }
         for (auto& l : impl_->libs)
-            for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second, nullptr);
+            for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second.mod, nullptr);
         for (auto* b : impl_->bufs) {
             vkDestroyBuffer(impl_->dev, b->buf, nullptr);
             if (!b->imported) vkFreeMemory(impl_->dev, b->mem, nullptr);
@@ -330,14 +353,103 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
         // each (vkShaderModule covers all entry points in one SPIR-V anyway).
         std::string stem = f.substr(f.find_last_of('/') + 1);
         stem = stem.substr(0, stem.find_last_of('.'));
-        lib.mods[stem] = m;
+        lib.mods[stem] = {m, std::move(spv)};
     }
     impl_->libs.push_back(std::move(lib));
     return (int)impl_->libs.size() - 1;
 #else
-    (void)files; (void)prelude; (void)fast_math;
-    *why = "built without STRATA_VK_SHADERC; provide precompiled .spv or rebuild with shaderc";
-    return -1;
+    // No shaderc: load precompiled .spv next to each .comp (build-time
+    // glslang step produces <stem>.spv).
+    LibraryImpl lib;
+    for (auto& f : files) {
+        std::string path = f;
+        if (path.rfind('/', 0) != 0 && !kernel_dir.empty()) path = kernel_dir + "/" + f;
+        std::string spvp = path;
+        const auto dot = spvp.find_last_of('.');
+        if (dot != std::string::npos) spvp = spvp.substr(0, dot) + ".spv";
+        const std::string raw = read_file(spvp);
+        if (raw.size() < 20 || raw.size() % 4) { *why = spvp + ": missing/bad .spv"; return -1; }
+        std::vector<uint32_t> spv(raw.size() / 4);
+        std::memcpy(spv.data(), raw.data(), raw.size());
+        VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        smi.codeSize = spv.size() * 4;
+        smi.pCode = spv.data();
+        VkShaderModule m;
+        if (vkCreateShaderModule(impl_->dev, &smi, nullptr, &m) != VK_SUCCESS) {
+            *why = spvp + ": vkCreateShaderModule failed";
+            return -1;
+        }
+        std::string stem = f.substr(f.find_last_of('/') + 1);
+        stem = stem.substr(0, stem.find_last_of('.'));
+        lib.mods[stem] = {m, std::move(spv)};
+    }
+    impl_->libs.push_back(std::move(lib));
+    return (int)impl_->libs.size() - 1;
+#endif
+}
+
+int Context::compile_cat(const std::vector<std::string>& files, const std::string& prelude,
+                         bool fast_math) {
+#ifdef STRATA_VK_SHADERC
+    Impl& i = *impl_;
+    shaderc::Compiler cc;
+    shaderc::CompileOptions opts;
+    opts.SetTargetSpirv(shaderc_spirv_version_1_3);
+    opts.SetOptimizationLevel(fast_math ? shaderc_optimization_level_performance
+                                        : shaderc_optimization_level_zero);
+    std::string src = prelude;
+    std::string last;
+    for (auto& f : files) {
+        std::string path = f;
+        if (path.rfind('/', 0) != 0 && !kernel_dir.empty()) path = kernel_dir + "/" + f;
+        src += read_file(path);
+        last = f;
+    }
+    auto res = cc.CompileGlslToSpv(src, shaderc_compute_shader, last.c_str(), opts);
+    if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
+        fatal("compile_cat", last + ": " + std::string(res.GetErrorMessage().c_str()));
+        return -1;
+    }
+    std::vector<uint32_t> spv(res.cbegin(), res.cend());
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = spv.size() * 4;
+    smi.pCode = spv.data();
+    VkShaderModule m;
+    if (vkCreateShaderModule(i.dev, &smi, nullptr, &m) != VK_SUCCESS) {
+        fatal("compile_cat", last + ": vkCreateShaderModule failed");
+        return -1;
+    }
+    LibraryImpl lib;
+    std::string stem = last.substr(last.find_last_of('/') + 1);
+    stem = stem.substr(0, stem.find_last_of('.'));
+    lib.mods[stem] = {m, std::move(spv)};
+    impl_->libs.push_back(std::move(lib));
+    return (int)impl_->libs.size() - 1;
+#else
+    (void)prelude; (void)fast_math;
+    if (files.empty()) return -1;
+    std::string last = files.back();
+    std::string path = last;
+    if (path.rfind('/', 0) != 0 && !kernel_dir.empty()) path = kernel_dir + "/" + last;
+    std::string spvp = path;
+    const auto dot = spvp.find_last_of('.');
+    if (dot != std::string::npos) spvp = spvp.substr(0, dot) + ".spv";
+    const std::string raw = read_file(spvp);
+    if (raw.size() < 20 || raw.size() % 4)
+        fatal("compile_cat", spvp + ": missing/bad .spv (no shaderc)");
+    std::vector<uint32_t> spv(raw.size() / 4);
+    std::memcpy(spv.data(), raw.data(), raw.size());
+    VkShaderModuleCreateInfo smi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    smi.codeSize = spv.size() * 4;
+    smi.pCode = spv.data();
+    VkShaderModule m;
+    vk_check(vkCreateShaderModule(impl_->dev, &smi, nullptr, &m), "vkCreateShaderModule");
+    LibraryImpl lib;
+    std::string stem = last.substr(last.find_last_of('/') + 1);
+    stem = stem.substr(0, stem.find_last_of('.'));
+    lib.mods[stem] = {m, std::move(spv)};
+    impl_->libs.push_back(std::move(lib));
+    return (int)impl_->libs.size() - 1;
 #endif
 }
 
@@ -357,21 +469,86 @@ Pipeline Context::pipeline(int lib, const std::string& fn, const Constants& c) {
     return p;
 }
 
+// Scan SPIR-V for StorageBuffer OpVariable declarations and return their
+// (binding, array_size) pairs in ascending binding order. Covers
+// non-arrayed buffers (count 1) and arrays of buffer blocks (sec4[4]).
+static std::vector<std::pair<uint32_t, uint32_t>> reflect_bindings(
+    const std::vector<uint32_t>& w) {
+    enum { OpTypePointer = 32, OpTypeArray = 28, OpConstant = 43,
+           OpVariable = 59, OpDecorate = 71 };
+    enum { StorageBuffer = 12 };
+    std::unordered_map<uint32_t, uint32_t> binding_of, type_ptr_tgt, arr_len_id,
+        const_val, var_type;
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    for (size_t i = 5; i < w.size();) {
+        const uint32_t op = w[i] & 0xFFFF, n = w[i] >> 16;
+        if (n == 0) break;
+        if (op == OpDecorate && n >= 4 && w[i + 2] == 33) {  // Binding
+            binding_of[w[i + 1]] = w[i + 3];
+        } else if (op == OpVariable && n >= 4 && w[i + 3] == StorageBuffer) {
+            var_type[w[i + 2]] = w[i + 1];
+        } else if (op == OpTypePointer && n >= 4) {
+            type_ptr_tgt[w[i + 1]] = w[i + 3];
+        } else if (op == OpTypeArray && n >= 4) {
+            arr_len_id[w[i + 1]] = w[i + 3];
+        } else if (op == OpConstant && n >= 4) {
+            const_val[w[i + 2]] = w[i + 3];
+        }
+        i += n;
+    }
+    for (auto& kv : var_type) {
+        auto b = binding_of.find(kv.first);
+        if (b == binding_of.end()) continue;
+        uint32_t count = 1;
+        auto pt = type_ptr_tgt.find(kv.second);
+        if (pt != type_ptr_tgt.end()) {
+            auto al = arr_len_id.find(pt->second);
+            if (al != arr_len_id.end()) {
+                auto cv = const_val.find(al->second);
+                if (cv != const_val.end()) count = cv->second;
+            }
+        }
+        out.push_back({b->second, count});
+    }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+
 Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Constants& c) {
     Impl& i = *impl_;
     if (lib < 0 || lib >= (int)i.libs.size()) fatal("pipeline", "bad library id");
     auto mit = i.libs[lib].mods.find(fn);
     VkShaderModule mod = VK_NULL_HANDLE;
-    if (mit != i.libs[lib].mods.end()) mod = mit->second;
-    else if (!i.libs[lib].mods.empty()) mod = i.libs[lib].mods.begin()->second;  // single-entry lib
+    if (mit != i.libs[lib].mods.end()) mod = mit->second.mod;
+    else if (!i.libs[lib].mods.empty()) mod = i.libs[lib].mods.begin()->second.mod;
     if (!mod) fatal("pipeline", "no module for " + fn);
 
     PipelineImpl* p = new PipelineImpl;  // owned by pipe_cache copy; Phase 1 leaks on uncached reuse
-    // One descriptor set: N storage buffers (arg order) + one push-constant
-    // block covering inline Arg::V bytes. Layout is built lazily per pipeline;
-    // the runner declares arg counts via a small naming convention for now.
+    // Descriptor layout from SPIR-V reflection: exactly the storage-buffer
+    // bindings the shader declares, with their array sizes.
+    const LibraryImpl::Mod* mm = nullptr;
+    if (mit != i.libs[lib].mods.end()) mm = &mit->second;
+    else if (!i.libs[lib].mods.empty()) mm = &i.libs[lib].mods.begin()->second;
+    if (mm) p->bindings = reflect_bindings(mm->spv);
+    std::vector<VkDescriptorSetLayoutBinding> lbs;
+    for (auto& bc : p->bindings) {
+        VkDescriptorSetLayoutBinding lb{};
+        lb.binding = bc.first;
+        lb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        lb.descriptorCount = bc.second;
+        lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        lbs.push_back(lb);
+    }
+    VkDescriptorSetLayoutCreateInfo dli{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    dli.bindingCount = (uint32_t)lbs.size();
+    dli.pBindings = lbs.data();
+    vk_check(vkCreateDescriptorSetLayout(i.dev, &dli, nullptr, &p->dset_layout),
+             "vkCreateDescriptorSetLayout");
     VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 128};
     VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &p->dset_layout;
     pli.pushConstantRangeCount = 1;
     pli.pPushConstantRanges = &pc;
     vk_check(vkCreatePipelineLayout(i.dev, &pli, nullptr, &p->layout), "vkCreatePipelineLayout");
@@ -435,8 +612,9 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(cb, &bi);
 
-    // Descriptor pool sized for this tape: one set per dispatch.
-    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)count * 16};
+    // Descriptor pool sized for this tape: one set per dispatch, up to
+    // 4 descriptors per declared binding (sec4[4] chunk select).
+    VkDescriptorPoolSize ps{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t)count * 64};
     VkDescriptorPoolCreateInfo dpi{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     dpi.maxSets = (uint32_t)count;
     dpi.poolSizeCount = 1;
@@ -457,9 +635,73 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                                  0, nullptr);
         }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
-        // Phase 1: buffers bound via write descriptor sets built here; inline
-        // bytes go through push constants. A real dset layout lands with the
-        // first kernel port — left as a marked seam for Phase 2.
+
+        // Buffer args (in arg order) fill the shader's declared bindings in
+        // ascending order; Arg::bind pins a specific binding instead. Inline
+        // Arg::V bytes accumulate into the push-constant block.
+        VkDescriptorSet dset = VK_NULL_HANDLE;
+        uint8_t pc_bytes[128]; size_t pc_len = 0;
+        if (!p->bindings.empty()) {
+            VkDescriptorSetAllocateInfo dai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+            dai.descriptorPool = dpool;
+            dai.descriptorSetCount = 1;
+            dai.pSetLayouts = &p->dset_layout;
+            vk_check(vkAllocateDescriptorSets(i.dev, &dai, &dset), "vkAllocateDescriptorSets");
+        }
+        std::vector<VkWriteDescriptorSet> wrs;
+        std::vector<VkDescriptorBufferInfo> infos;
+        infos.reserve(64);  // keep pointer-stable for wrs
+        size_t next_decl = 0;  // next declared binding slot (ascending)
+        for (const Arg& a : d.args) {
+            if (!a.buf) {  // inline bytes -> push constants
+                if (pc_len + a.bytes.size() > sizeof(pc_bytes))
+                    fatal("run_graph", "push-constant overflow (>128B)");
+                std::memcpy(pc_bytes + pc_len, a.bytes.data(), a.bytes.size());
+                pc_len += a.bytes.size();
+                continue;
+            }
+            uint32_t binding;
+            if (a.bind >= 0) {
+                binding = (uint32_t)a.bind;
+            } else {
+                if (next_decl >= p->bindings.size())
+                    fatal("run_graph", "more buffer args than declared bindings");
+                binding = p->bindings[next_decl].first;
+            }
+            size_t di = SIZE_MAX;
+            for (size_t q = 0; q < p->bindings.size(); ++q)
+                if (p->bindings[q].first == binding) { di = q; break; }
+            if (di == SIZE_MAX)
+                fatal("run_graph", "arg pins undeclared binding " + std::to_string(binding));
+            if (a.bind < 0) next_decl = di + 1;  // only sequential args advance
+            const uint32_t want = p->bindings[di].second;
+            const uint32_t base = (uint32_t)infos.size();
+            const BufferImpl* first = (BufferImpl*)a.buf->handle;
+            for (uint32_t e = 0; e < want; ++e) {
+                const BufferImpl* bi = (e == 0) ? first
+                    : (e <= (uint32_t)(a.n_bufs - 1) && a.extra[e - 1]
+                        ? (BufferImpl*)a.extra[e - 1]->handle : first);
+                VkDescriptorBufferInfo dbi{bi->buf, a.off, VK_WHOLE_SIZE};
+                infos.push_back(dbi);
+            }
+            VkWriteDescriptorSet wr{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            wr.dstSet = dset;
+            wr.dstBinding = binding;
+            wr.dstArrayElement = 0;
+            wr.descriptorCount = want;
+            wr.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            wr.pBufferInfo = &infos[base];
+            wrs.push_back(wr);
+        }
+        if (!wrs.empty())
+            vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
+        if (dset)
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
+                                    &dset, 0, nullptr);
+        if (pc_len)
+            vkCmdPushConstants(cb, p->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                               (uint32_t)pc_len, pc_bytes);
+
         if (d.indirect)
             vkCmdDispatchIndirect(cb, ((BufferImpl*)d.indirect->handle)->buf, d.ind_off);
         else
@@ -489,7 +731,11 @@ double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
         up[k].p = ds[k].p;
         for (uint8_t a = 0; a < ds[k].n_args; ++a) {
             Arg x;
-            if (ds[k].args[a].buf) { x.buf = ds[k].args[a].buf; x.off = ds[k].args[a].off; }
+            if (ds[k].args[a].buf) {
+                x.buf = ds[k].args[a].buf; x.off = ds[k].args[a].off;
+                x.bind = ds[k].args[a].bind; x.n_bufs = ds[k].args[a].n_bufs;
+                for (int e = 0; e < 3; ++e) x.extra[e] = ds[k].args[a].extra[e];
+            }
             else { x.bytes.assign(ds[k].args[a].val, ds[k].args[a].val + ds[k].args[a].val_len); }
             up[k].args.push_back(std::move(x));
         }
