@@ -117,6 +117,43 @@ class Tables(unittest.TestCase):
             self.assertEqual(F.parallel_args("x", "Compact", "cuda"), [])
 
 
+class DraftingFlagsReachTheEngine(unittest.TestCase):
+    """strata_engine_args() filters the run config's args through STRATA_SERVE_FLAGS and
+    silently discards anything absent from it. The engine's drafting / prompt-lookup
+    options are real flags of strata-q4-lite --serve (they are in its own option table)
+    but were missing from that set, so every one was dropped with no message at all --
+    worse than the STRATA_SERVE_IGNORED path, which at least prints "accepted and
+    ignored".
+
+    Measured on node001 (gfx1151, Ryzen AI Max+ 395), strata-q4-lite 0.1.75.1, live
+    agent load, 300 s windows, 8 requests each: with the flags dropped the seat decoded
+    at 2.2 tok/s with drafts_offered=0; with --lookup 1 --lookup-max-t 12 reaching the
+    engine it decoded at 39.98 and 45.38 tok/s with drafts_offered 9110 / 8431 and
+    accepted 3510 / 3025 (38.5% / 35.9% acceptance).
+    """
+
+    DRAFTING = ["--lookup", "1", "--lookup-max-t", "12"]
+
+    def _cfg(self, extra=None):
+        cfg = dict(CFG)
+        cfg["args"] = list(CFG["args"]) + list(extra or [])
+        return cfg
+
+    def test_the_drafting_flags_are_in_the_serve_table(self):
+        for flag in ("--lookup", "--lookup-max-t", "--lookup-cons", "--num-draft",
+                     "--mtp-tail", "--mtp-vocab", "--mtp-conf", "--mtp-screen",
+                     "--spec-min-p", "--spec-eager", "--spec-host"):
+            self.assertIn(flag, F.STRATA_SERVE_FLAGS, f"{flag} would be dropped silently")
+
+    def test_lookup_survives_into_the_engine_argv(self):
+        from serve import qwen4_kind
+        out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING), announce=False)
+        self.assertIn("--lookup", out)
+        self.assertEqual(out[out.index("--lookup") + 1], "1")
+        self.assertIn("--lookup-max-t", out)
+        self.assertEqual(out[out.index("--lookup-max-t") + 1], "12")
+
+
 class Fit(unittest.TestCase):
     def test_a_slot_costs_the_state_and_its_own_kv(self):
         self.assertEqual(T.PARALLEL_SLOT_GDN_BYTES, 30 * 32 * 128 * 128 * 4)
