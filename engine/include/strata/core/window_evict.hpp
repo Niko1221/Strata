@@ -16,4 +16,31 @@ inline int pick_window_victim(const bool* have, int max_t, int keep, int pinned)
     return 0;
 }
 
+/// A captured window graph: its variant (exec_'s first index), residency (0 exec_, 1 exec_nr_, #871) and size.
+/// t 0: none.
+struct WindowGraph {
+    int v = 0, nr = 0, t = 0;
+};
+
+/// The graph freed first when a window of variant `var` and residency `nr_now` cannot instantiate its graph, among
+/// those with one (`have(v, nr, t)`, variants 0..n_var-1, sizes 1..MaxT).  First another variant's, which this window
+/// never launches: one with the `short_kv` bit this variant lacks (the context has grown past it; it comes back only
+/// with a new sequence), then any other; then this variant's other residency; then pick_window_victim over this
+/// variant and residency.  The prelaunched size (`pinned`) stays in every variant and residency: the prelaunch
+/// records only the size.
+template <int MaxT, class Have>
+inline WindowGraph pick_window_graph(const Have& have, int n_var, int var, int nr_now, int short_kv, int keep,
+                                     int pinned) {
+    for (int pass = 0; pass < 3; ++pass)
+        for (int v = 0; v < n_var; ++v) {
+            if (pass == 2 ? v != var : v == var || (pass == 0) != ((v & ~var & short_kv) != 0)) continue;
+            for (int t = MaxT; t >= 1; --t)
+                for (int nr = 0; nr < 2; ++nr)
+                    if (t != pinned && !(pass == 2 && nr == nr_now) && have(v, nr, t)) return {v, nr, t};
+        }
+    bool cur[MaxT + 1] = {};
+    for (int t = 1; t <= MaxT; ++t) cur[t] = have(var, nr_now, t);
+    return {var, nr_now, pick_window_victim(cur, MaxT, keep, pinned)};
+}
+
 }  // namespace strata::core

@@ -131,10 +131,10 @@ public:
     /// One window: `tokens[0..T)` at positions pos0.., the pool served per layer; `out[t]` = argmax after token t.
     /// The PLE rows are gathered here from `ss.ple_prev` and the tokens.  Captures the T-token graph on first use.
     bool run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out, std::string& err);
-    /// --lookup-max-t: capture the T-token window graph now instead of on first use.  false with `no_vram` set: the
-    /// graph found no VRAM - nothing else changed, and a smaller window can run instead.  A layer split's stages
-    /// keep the capture on first use (true, nothing done).
-    bool prepare(int T, bool& no_vram, std::string& err);
+    /// --lookup-max-t: capture now, instead of on first use, the graph run(T, ..., pos0) will launch (its variant
+    /// depends on the window's rows).  false with `no_vram` set: the graph found no VRAM - nothing else changed, and a
+    /// smaller window can run instead.  A layer split's stages keep the capture on first use (true, nothing done).
+    bool prepare(int T, int64_t pos0, bool& no_vram, std::string& err);
     /// Diagnostics: row `t` of the last window's head logits (n_vocab floats) to the host. Valid after run().
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return next_ ? next_->vocab() : n_vocab_; }
@@ -590,7 +590,8 @@ private:
         static std::atomic<uint64_t> n{0};
         return n;
     }
-    /// Free the graph of the largest window size other than `keep_t` (and the prelaunched one); `evicted`: there was one.
+    /// Free one window graph: another variant's first (an outgrown short one before the rest), else the largest size
+    /// of this variant other than `keep_t` (and the prelaunched one); `evicted`: there was one.
     bool evict_window_graph(int keep_t, bool& evicted, std::string& err);
     bool no_window_eviction_ = false;   ///< capture_all wants every size at once: it must not free one to capture another
     // STRATA_GRAPH_PRIO (record_window / capture): the captured tails of the priority streams at their joins and the
@@ -682,14 +683,16 @@ private:
     bool chain_overlap() const;          ///< this stage hands off through a flag to a next stage that waits on it
     Verifier* next_ = nullptr;
     void* next_user_ = nullptr;
+    /// The window graphs' variants, the first index of exec_ / exec_nr_ (gvar_, set_variant).
+    static constexpr int kVarShortKv = 2, kGraphVariants = 4;
 #ifdef STRATA_WITH_LOOP
     // set_cyclic: this stage's visits, their hand-offs, the shared itinerary, the visit being recorded / run, and
     // the window graphs of the visits not loaded into exec_ / exec_nr_ (cyc_select swaps them in)
     struct CycGraphs {
-        cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
-        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
-        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
-        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_nr[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_nr[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};
     };
     std::vector<strata::kernels::LoopVisit> cyc_visits_;
     std::vector<float*> cyc_out_;
@@ -763,13 +766,18 @@ private:
     cudaStream_t df_side_[2] = {};
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
-    // [sel_long_][T]: 1 is the long-context QSA select (STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode
-    // scores; see run()); without it only [0] is ever captured
+    // [gvar_][T], the window's graph variant (set_variant): bit 0 is the long-context QSA select (sel_long_,
+    // STRATA_SELECT_LONG=1: multi-CTA top-k, shuffle-free decode scores; see run()), bit 1 an identity-resident K/V
+    // (kVarShortKv, STRATA_KV_SHORT_FAST=1: no resolve); a variant nothing asks for is never captured
     // (per window size T = 1..kVerifyLongT: a solo window is at most 8 rows (16 with --lookup-max-t), but a merge window of a wide batch is not)
-    cudaGraphExec_t exec_[2][strata::kernels::kVerifyLongT + 1] = {};
-    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};
+    cudaGraphExec_t exec_nr_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[kGraphVariants][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int sel_long_ = 0;
+    int gvar_ = 0;
+    /// Sets gvar_ and sel_long_ for a solo window of rows [pos0, pos0 + T) on this stage (STRATA_SELECT_LONG,
+    /// STRATA_KV_SHORT_FAST); with `retire`, a state the window takes past its identity cells leaves them here.
+    void set_variant(int64_t pos0, int T, bool retire = true);
     // fork 34a35db (STRATA_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
     cudaStream_t side_ = nullptr;
