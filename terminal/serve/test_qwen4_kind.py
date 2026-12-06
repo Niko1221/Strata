@@ -447,6 +447,30 @@ class StrataServe(unittest.TestCase):
         args = K.strata_engine_args(cfg, None, announce=False)
         self.assertEqual(args[args.index("--chunk") + 1], "512")
 
+    def test_usage_swaps_is_forwarded_only_when_the_engine_accepts_it(self):
+        cfg = {**self.CFG, "user_args": ["--usage-swaps", "512"]}
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "strata-q4-lite"
+            exe.touch()
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="strata-q4-lite 0.1.75.1\n", stderr="")) as run:
+                args = K.strata_engine_args(cfg, str(exe), announce=False)
+                self.assertEqual(args[args.index("--usage-swaps") + 1], "512")
+                self.assertEqual(run.call_args.args[0], [str(exe), "--usage-swaps", "0", "--version"])
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=2, stdout="", stderr="strata-q4-lite: unknown option --usage-swaps\n")):
+                args = K.strata_engine_args(cfg, str(exe), announce=False)
+                self.assertNotIn("--usage-swaps", args)
+                self.assertNotIn("512", args)
+            with mock.patch("subprocess.run") as run:
+                args = K.strata_engine_args(self.CFG, str(exe), announce=False)
+                self.assertNotIn("--usage-swaps", args)
+                run.assert_not_called()
+            import subprocess
+            with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(str(exe), 15)):
+                self.assertNotIn("--usage-swaps", K.strata_engine_args(cfg, str(exe), announce=False))
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                self.assertNotIn("--usage-swaps", K.strata_engine_args(cfg, str(exe), announce=False))
+            self.assertNotIn("--usage-swaps", K.strata_engine_args(cfg, None, announce=False))
+
     def test_the_gguf_build_keeps_the_strata_engine_path(self):
         gguf = {"exe": "component:strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
                 "args": ["--native", "C:/m/trunk40.gguf", "--native-dense-gguf", "C:/m/trunk40.gguf", "--ple-gguf", "C:/m/s2.gguf", "--spec", "2", "--max-context", "32768"]}
