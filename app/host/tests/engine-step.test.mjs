@@ -67,13 +67,15 @@ test('a failed engine download keeps the model and says how to retry', async () 
   assert.equal(merged.download.remaining_gb, 0, 'a failed engine does not leave the progress bar short');
 });
 
-test('a feed that cannot be reached is a failure only when there is no engine yet', async () => {
+test('a feed that cannot be reached is reported as a failed check, with or without an engine on disk', async () => {
   const none = await createEngineStep({ control: control({ usable: false, checkError: 'could not be read' }) }).run();
   assert.equal(none.state, 'failed');
-  const have = await createEngineStep({ control: control({ usable: true, checkError: 'could not be read' }) }).run();
-  assert.equal(have.state, 'skipped');
-  assert.match(have.message, /engine for this PC is installed/);
-  assert.equal(have.details, undefined, 'nothing to say when an engine is installed');
+  const step = createEngineStep({ control: control({ usable: true, checkError: 'could not be read' }) });
+  const have = await step.run();
+  assert.equal(have.state, 'failed', 'a failed update check is never reported as "installed"');
+  assert.match(have.message, /^Your model is ready\. Strata could not check for a newer engine, so the engine you have stays in use\./);
+  assert.equal(have.retry, 'Update engine');
+  assert.equal(step.summaryNote(), have.message);
 });
 
 test('an engine that is already current downloads nothing; one with no package for this PC is a failure', async () => {
@@ -149,4 +151,16 @@ test('a first engine keeps the plain download words', async () => {
   await step.run();
   assert.ok(messages.includes('Downloading the engine for this PC…'));
   assert.ok(!messages.some(m => /Updating the engine from/.test(m)));
+});
+
+test('rc1 fix #8: the step runs for a Qwen model, so it asks for the Strata engine in the check and in the update (an Inkling-only PC would otherwise answer not-used)', async () => {
+  const asked = [];
+  const c = {
+    async engine() { return { usable: false }; },
+    async updateCheck(options = {}) { asked.push(['check', options.wantEngine === true]); return offer(); },
+    async update(options) { asked.push(['update', options.wantEngine === true]); return updated; },
+  };
+  const part = await createEngineStep({ control: c }).run();
+  assert.equal(part.state, 'done');
+  assert.deepEqual(asked, [['check', true], ['update', true]]);
 });

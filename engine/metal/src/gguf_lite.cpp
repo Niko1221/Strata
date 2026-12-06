@@ -3,6 +3,7 @@
 
 #include "ref_quant.h"
 #include "strata/artifact/fused_split.hpp"
+#include "gguf_geometry.h"
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -105,7 +106,12 @@ bool File::open(const std::string& p, std::string& err) {
         t.offset += data;
         uint64_t n = 1;
         for (uint64_t d : t.shape) n *= d;
-        t.bytes = n / ref::block_elems(t.type) * ref::block_bytes(t.type);
+        uint64_t be = 0, bb = 0;
+        if (!type_geometry(t.type, be, bb) || be == 0) {
+            err = "tensor " + t.name + " has type " + std::to_string(t.type) + ", whose block size this build does not know";
+            return false;
+        }
+        t.bytes = n / be * bb;
         tensors[t.name] = t;
     }
     // Qwen4exp stores four canonical tensor pairs fused into one tensor each (attn_qkv_gate, ssm_beta_alpha,

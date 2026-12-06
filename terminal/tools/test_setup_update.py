@@ -26,7 +26,7 @@ class Update(unittest.TestCase):
         rt.mkdir(parents=True)
         p = d / "strata-iq3_s.json"
         p.write_text(json.dumps({"model_name": "Qwen IQ3_S", "exe": str(d / "engine" / setup.EXE),
-                                 "args": ["--native", "x", "--mtp", str(rt)], **extra}), encoding="utf-8")
+                                 "args": ["--native", "x", "--mtp", str(rt)], "state_epoch": setup.state_epoch.CURRENT, **extra}), encoding="utf-8")
         return p
 
     def run_update(self, have, argv=()):

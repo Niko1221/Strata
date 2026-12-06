@@ -1,5 +1,6 @@
 """A user-pinned drafter must reach the engine instead of the automatic pack."""
 from strata_control import drafting, user_args
+from tests.terminal.strata_fixtures import df2p_pack
 from tests.terminal.test_drafting_tuned import Base, V31, flag
 
 
@@ -12,7 +13,7 @@ class PinnedDrafter(Base):
 
     def pinned(self):
         path = self.root / "measured-drafter.pack"
-        path.write_bytes(b"p" * (2 << 20))
+        path.write_bytes(df2p_pack())            # a whole DF2P v1 pack (the server checks the file it hands the engine: custom_pack_ok)
         return path
 
     def apply_cuda(self, cfg):

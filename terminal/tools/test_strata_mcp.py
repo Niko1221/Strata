@@ -248,7 +248,7 @@ class Protocol(FakeRoot):
         self.assertIn("tools", init["capabilities"])
         self.assertEqual(init["serverInfo"]["name"], "strata")
         names = [t["name"] for t in r[2]["result"]["tools"]]
-        self.assertEqual(names, ["strata_status", "strata_models", "strata_remove", "strata_install", "strata_start", "strata_stop",
+        self.assertEqual(names, ["strata_status", "strata_models", "strata_scan", "strata_remove", "strata_reset_model", "strata_install", "strata_start", "strata_stop",
                                  "strata_logs", "strata_benchmark", "strata_connect_info"])
         for t in r[2]["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
@@ -287,7 +287,7 @@ class Protocol(FakeRoot):
                            timeout=60, env=dict(os.environ))
         lines = [json.loads(x) for x in p.stdout.splitlines()]
         self.assertEqual(sorted(m["id"] for m in lines), [1, 2, 3])
-        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 9)
+        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 11)
         self.assertIn("ready", p.stderr)
 
     def test_not_a_strata_folder(self):
@@ -773,6 +773,17 @@ class Helpers(unittest.TestCase):
         schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]["properties"]
         self.assertEqual(schema["mtp"]["enum"], ["on", "off"])
 
+    def test_every_context_memory_format_the_app_offers_for_qwen4_reaches_setup(self):
+        # the app's Context memory list for Qwen4-35B-A3B is qwen4_family.KV_CHOICES (int8, fp16, k8v4, fp8, q4_0); the tool's schema listed three of them,
+        # so "FP16" or "FP8" ended in `kv must be one of: int8, q4_0, k8v4` before setup ran
+        from strata_control import qwen4_family
+        s = M.Strata(HERE.parent)
+        models, families, contexts, _src = s.tables()
+        schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]
+        for source, words in qwen4_family.KV_CHOICES.items():
+            for word in words:
+                M.check_schema(schema, {"kv": word})          # raises ToolError for a word the schema refuses
+
     def test_recommendation_follows_ram(self):
         s = M.Strata(HERE.parent)
         gpu = [{"index": 0, "name": "x", "vram_gb": 24.0, "usable": True, "vendor": "nvidia"}]
@@ -838,6 +849,41 @@ class PhysicalCores(unittest.TestCase):
 class MacCatalog(unittest.TestCase):
     """A Mac (Apple Silicon): one pool of unified memory, judged by strata_control/mac_fit.py (the rules metal/setup_mac.py uses)."""
 
+    @staticmethod
+    def ling32_released(released):
+        """The shipped Ling-3.2-Air switch (terminal/data/ling32-sources.json "released") pinned: 0.2.25 ships it true; false is a build that does not publish the model
+        (no source set by hand, no STRATA_LING32_SHOW, nothing on the disk)."""
+        import contextlib
+        from strata_control import ling32_family
+
+        @contextlib.contextmanager
+        def pinned():
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+                os.environ.pop(ling32_family.SOURCE_ENV, None)
+                os.environ.pop("STRATA_LING32_SHOW", None)
+                f = Path(d) / "ling32-sources.json"
+                f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/ling"}]}), encoding="utf-8")
+                with mock.patch.object(ling32_family, "SOURCES_FILE", f), mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+                    yield
+        return pinned()
+
+    @staticmethod
+    def qwen4_released(released):
+        """The shipped Qwen4-35B-A3B switch (terminal/data/qwen4-sources.json "released") pinned: 0.2.26 ships it true; false is a build that does not publish the model."""
+        import contextlib
+        from strata_control import qwen4_family
+
+        @contextlib.contextmanager
+        def pinned():
+            with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {}):
+                os.environ.pop(qwen4_family.SOURCE_ENV, None)
+                os.environ.pop(qwen4_family.SHOW_ENV, None)
+                f = Path(d) / "qwen4-sources.json"
+                f.write_text(json.dumps({"released": released, "sources": [{"kind": "http", "base": "https://example.invalid/qwen4"}]}), encoding="utf-8")
+                with mock.patch.object(qwen4_family, "SOURCES_FILE", f), mock.patch.object(M.Strata, "data_dir", return_value=Path(d) / "no-such-strata-dir"):
+                    yield
+        return pinned()
+
     def hw(self, ram, macos="27.2", chip="Apple M4"):
         from strata_control import mac_fit
         s = M.Strata(HERE.parent)
@@ -880,9 +926,11 @@ class MacCatalog(unittest.TestCase):
 
     def test_the_model_list_is_the_macs_sizes_with_unified_memory_verdicts(self):
         s, hw = self.hw(32)
-        fams = s.model_table(hw)
-        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini"],
-                         "Unsloth's sets since round 0214 (the app repacks them), no Swift or NVFP4 on a Mac; Gyro after the regular sizes; Hy4-Flash & Inkling-2-Mini when offered")
+        with self.ling32_released(True), self.qwen4_released(False):
+            fams = s.model_table(hw)
+        self.assertEqual([f["family"] for f in fams], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini", "ling-3.2-air"],
+                         "Unsloth's sets since round 0214 (the app repacks them), no Swift or NVFP4 on a Mac; Gyro after the regular sizes; Hy4-Flash, Inkling-2-Mini and (released in 0.2.25) Ling-3.2-Air when offered")
+        self.assertEqual([x["model"] for x in fams[-1]["sizes"]], ["SQ-96"])
         by = {x["model"]: x for x in fams[0]["sizes"]}
         self.assertEqual(list(by), ["Q2_0", "IQ3_XXS", "IQ3_S"])
         un = {x["model"]: x for x in fams[1]["sizes"]}
@@ -898,8 +946,9 @@ class MacCatalog(unittest.TestCase):
         self.assertEqual(by["IQ3_S"]["on_this_pc"], "may run slower")
         self.assertTrue(all(x["images"] for x in by.values()), "the Mac engine carries the Metal picture reader: pictures are on")
         s, hw = self.hw(128)
-        table_128 = s.model_table(hw)
-        fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini") for x in f["sizes"]}
+        with self.ling32_released(True), self.qwen4_released(False):
+            table_128 = s.model_table(hw)
+        fits = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] not in ("hy4-flash", "inkling-2-mini", "ling-3.2-air") for x in f["sizes"]}
         from strata_control import mac_fit
         for m, v in fits.items():                       # the 128 GB Mac keeps ~96 GB resident: UD-Q5_K_XL and UD-Q6_K_XL (104 / 115 GB to map) stream, said not refused
             self.assertEqual(v == "fits", not mac_fit.streams(m, 128.0), m)
@@ -908,7 +957,20 @@ class MacCatalog(unittest.TestCase):
         hy4_128 = {x["model"]: x["on_this_pc"] for f in table_128 if f["family"] == "hy4-flash" for x in f["sizes"]}
         self.assertEqual(hy4_128, {"SQ-64": "fits", "SQ-96": "fits", "SQ-128": "fits"})
         s, hw = self.hw(8)
-        self.assertEqual({x["on_this_pc"] for f in s.model_table(hw) for x in f["sizes"]}, {"may run slower"})      # too little memory: the same two words
+        with self.ling32_released(False), self.qwen4_released(False):               # the regular sizes (Ling-3.2-Air has its own fit rule, pinned in test_setup_ling32.py)
+            self.assertEqual({x["on_this_pc"] for f in s.model_table(hw) for x in f["sizes"]}, {"may run slower"})      # too little memory: the same two words
+
+    def test_the_model_list_is_without_ling_while_it_is_unreleased(self):
+        s, hw = self.hw(32)
+        with self.ling32_released(False), self.qwen4_released(False):
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini"])
+
+    def test_the_model_list_ends_with_qwen4_when_it_is_released(self):          # 0.2.26: Qwen4-35B-A3B is released (data/qwen4-sources.json)
+        s, hw = self.hw(32)
+        with self.ling32_released(True), self.qwen4_released(True):
+            self.assertEqual([f["family"] for f in s.model_table(hw)], ["qwen", "unsloth", "gyro", "hy4-flash", "inkling-2-mini", "ling-3.2-air", "qwen4-35b-a3b"])
+        with self.ling32_released(True), self.qwen4_released(False):
+            self.assertNotIn("qwen4-35b-a3b", [f["family"] for f in s.model_table(hw)])
 
     def test_the_install_plan_on_a_mac_has_no_card_kv_or_ram_options(self):
         s, hw = self.hw(32)
@@ -1198,6 +1260,21 @@ class DiskUsageTest(unittest.TestCase):
         desc = s.describe_config(s.configs()[0])
         self.assertEqual([m for m in desc["missing_files"] if m.endswith(".gguf")], [])
 
+    def test_the_shared_ple_shard_of_an_iq_quant_does_not_need_the_other_quants_first_part(self):
+        # Qwen4-35B-A3B UD-IQ4_XS / UD-IQ3_XXS: setup keeps Unsloth's shared PLE table under its Q4_K_XL name (...-UD-Q4_K_XL-00002-of-00002.gguf) and names it
+        # as --ple-gguf; the config's "ready" looked for ...-UD-Q4_K_XL-00001-of-00002.gguf, which only the Q4_K_XL quant has: the app could not load the model
+        trunk = self.blob(self.own / "trunk40-UD-IQ4_XS.gguf", 10)
+        ple = self.blob(self.own / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 10)
+        self.write_config("qwen4-iq4xs", ["--native", trunk, "--native-dense-gguf", trunk, "--ple-gguf", ple])
+        s = M.Strata(self.root)
+        desc = s.describe_config(s.configs()[0])
+        self.assertEqual(desc["missing_files"], [])
+        self.assertEqual(desc["parts_missing"], 0)
+        self.assertTrue(desc["ready"])
+        os.remove(ple)                                    # a PLE table that is really gone is still missing
+        desc = s.describe_config(s.configs()[0])
+        self.assertFalse(desc["ready"])
+
     def test_the_engine_component_is_missing_only_when_it_is_not_installed(self):
         # every install writes "exe": "component:strata-engine"; it is not a path, so it was always counted missing and the app listed
         # "the engine program" beside any file that really was missing (0.2.15 release test)
@@ -1274,6 +1351,46 @@ class DraftLayerAndCancel(unittest.TestCase):
             for pid in (grand, top.pid):
                 subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True)
             top.wait(10)
+
+
+class LocalFilesOnDiskTest(unittest.TestCase):
+    """Models/inkling-2-mini/Inkling-2-Mini-SQv2-20.strata dropped into the models folder is recognized before any run config exists."""
+
+    @staticmethod
+    def _sparse_file(path: Path, size: int) -> None:
+        path.write_bytes(b"")
+        if M.WIN:
+            subprocess.run(["fsutil", "sparse", "setflag", str(path)], capture_output=True)
+        with open(path, "r+b") as f:
+            f.truncate(size)
+
+    def test_sqv2_20_recognized_without_run_config(self):
+        from strata_control import inkling_family
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            install = d / "install"
+            data = d / "data"
+            ink_dir = data / "Models" / "inkling-2-mini"
+            install.mkdir(parents=True)
+            ink_dir.mkdir(parents=True)
+            (d / "settings.json").write_text(json.dumps({"data_dir": str(data)}), encoding="utf-8")
+            self._sparse_file(ink_dir / inkling_family.SQ20_FILE, inkling_family.FILES[inkling_family.SQ20_FILE][0])
+            self._sparse_file(ink_dir / inkling_family.VISION_FILE, inkling_family.FILES[inkling_family.VISION_FILE][0])
+            with mock.patch.dict(os.environ, {"STRATA_SETTINGS_FILE": str(d / "settings.json"), "STRATA_INKLING_SHOW": "1"}):
+                s = M.Strata(install, src=HERE.parent)
+                hw = {"ram_gb": 64.0, "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 5090", "vram_gb": 32.0, "usable": True}]}
+                table = s.model_table(hw)
+                ink_fam = next(f for f in table if f["family"] == "inkling-2-mini")
+                sq20 = next(x for x in ink_fam["sizes"] if x["model"] == "SQ-20")
+                sq15 = next(x for x in ink_fam["sizes"] if x["model"] == "SQ-15")
+                self.assertFalse(sq20["installed"])
+                self.assertTrue(sq20.get("files_on_disk"))
+                self.assertEqual(sq20.get("remaining_download_gb"), round(inkling_family.size_of(inkling_family.DFLASH2_FILE) / 1e9, 1))
+                self.assertNotIn("files_on_disk", sq15)
+                self._sparse_file(ink_dir / inkling_family.DFLASH2_FILE, inkling_family.size_of(inkling_family.DFLASH2_FILE))
+                sq20_full = next(x for x in next(f for f in s.model_table(hw) if f["family"] == "inkling-2-mini")["sizes"] if x["model"] == "SQ-20")
+                self.assertTrue(sq20_full.get("files_on_disk"))
+                self.assertEqual(sq20_full.get("remaining_download_gb"), 0.0)
 
 
 if __name__ == "__main__":

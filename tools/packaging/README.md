@@ -1,7 +1,7 @@
 # Strata packaging: targets, recipes and locks
 
 This page is for developers who build the desktop app, the Terminal archive and the engine packages. To install Strata, use
-[docs/INSTALL.md](../../docs/INSTALL.md). It describes the current release (app and Terminal 0.2.23, Control 0.1.70, engines 0.1.70).
+[docs/INSTALL.md](../../docs/INSTALL.md). It describes the current release (app and Terminal 0.2.28, Control 0.1.75.0, engines 0.1.74).
 How packages are signed and published is in [UPDATES.md](UPDATES.md), and the package format is in [ENGINE-COMPONENT.md](ENGINE-COMPONENT.md).
 
 Release assets show what was published; the platform guides and retained reports show what was tested. A published package does not
@@ -15,6 +15,7 @@ qualify every GPU, model or feature on its platform.
 | Build an engine package | [ENGINE-COMPONENT.md](ENGINE-COMPONENT.md#building-a-package) |
 | Build the Terminal archive | [The Terminal archive](#the-terminal-archive) |
 | Sign and publish a release | [UPDATES.md](UPDATES.md#releasing) |
+| Assemble, check and publish a release with the scripts (one release plan) | [release/README.md](release/README.md) |
 | Test an update against a local feed | [UPDATES.md](UPDATES.md#testing-locally) |
 
 ## The target matrix

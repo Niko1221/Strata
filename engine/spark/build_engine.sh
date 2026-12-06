@@ -23,8 +23,6 @@ vision_dir=${BUILD_VISION_DIR:-$repo/build-vision-spark}
 jobs=${JOBS:-$(nproc)}
 py=${PYTHON:-python3}
 cmake=${CMAKE:-cmake}
-llama=${STRATA_GGML_DIR:-}     # an override: a llama.cpp checkout to take ggml from (kept for two releases); empty: the vendored engine/third_party/strata-ggml
-ggml=""; [ -z "$llama" ] || ggml="-DSTRATA_GGML_DIR=$llama"
 
 case "$(uname -s)-$(uname -m)" in
   Linux-aarch64|Linux-arm64) ;;
@@ -52,7 +50,7 @@ cd "$repo"
 "$cmake" -G Ninja -S engine -B "$build" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF \
     -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_PORTABLE=ON -DSTRATA_Q6K_EXPERTS=ON \
     -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN' \
-    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $ggml ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
+    "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake
 # without llama.cpp's MMQ, as the x86 release builds since 0.2.14 (the MMQ build path left the tree in 0.2.16).
 # Such a build turns Strata's fused prompt kernels on for every layer they cover (engine/src/prefill/prefill.cpp, own_only_switches.hpp), on the
 # GB10 too: IQ3_S, UD-IQ4_XS and UD-Q4_K_XL ran 48 of 48 layers on them on a GB10 (par/RESULTS-SPARK-R1.md, 11-14 / 11-15), the rest
@@ -65,8 +63,21 @@ targets=$(engine_targets "$cmake" "$build")
 # shellcheck disable=SC2086
 "$cmake" --build "$build" --target $targets -j "$jobs"
 
+# SHAPE=q4_lite: the package carries TWO programs, `strata` (the GGUF engine above) and `strata-q4-lite` (the standalone host of the owner's .strata
+# files, engine/src/q4lite: its own CMake project, the main engine CMake does not build it); as tools/packaging/build_cuda_linux.sh does on x86.
+# Without SHAPE nothing here changes.
+q4lite_bin=""
+if [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
+  q4a=$(echo "$archs" | tr ',' ';')      # 121 on a GB10 (Q4-CORE's q4lite CMake takes the list as CMAKE_CUDA_ARCHITECTURES)
+  q4build=${Q4LITE_BUILD:-$repo/build-q4lite-spark}
+  "$cmake" -G Ninja -S engine/src/q4lite -B "$q4build" -DCMAKE_BUILD_TYPE=Release "-DQ4LITE_CUDA_ARCH=$q4a" -DQ4LITE_VENDORED_ZSTD=ON \
+      -DCMAKE_BUILD_WITH_INSTALL_RPATH=ON -DCMAKE_SKIP_BUILD_RPATH=OFF '-DCMAKE_INSTALL_RPATH=$ORIGIN'
+  "$cmake" --build "$q4build" --target strata-q4-lite -j "$jobs"
+  q4lite_bin="$q4build/strata-q4-lite"
+fi
+
 if [ "${BUILD_VISION:-1}" = 1 ]; then
-  # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source, STRATA_GGML_DIR does not reach it
+  # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
   "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
       -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON \
       "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $sym_cmake
@@ -77,6 +88,7 @@ ver=$(sed -n 's/^[[:space:]]*project([^)]*VERSION[[:space:]]*\([0-9][0-9.]*\).*/
 rm -rf "$out"
 mkdir -p "$out"
 cp "$build/strata" "$out/"
+[ -n "$q4lite_bin" ] && cp "$q4lite_bin" "$out/strata-q4-lite"
 [ -f "$build/libstrata_kq.so" ] && cp "$build/libstrata_kq.so" "$out/"
 vision_json=""
 if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
@@ -85,6 +97,12 @@ if [ "${BUILD_VISION:-1}" = 1 ] && [ -f "$vision_dir/bin/strata-vision" ]; then
 fi
 # the CUDA libraries the engine loads (cuBLAS, cuBLASLt, cudart) go beside it: the Spark needs only its driver
 "$py" tools/packaging/collect_libs.py --binary "$build/strata" --search /usr/local/cuda/lib64 --out "$out" --also 'libcublasLt.so*'
+if [ -n "$q4lite_bin" ]; then      # the second program: its libraries beside it too, and its own version check
+  "$py" tools/packaging/collect_libs.py --binary "$q4lite_bin" --search /usr/local/cuda/lib64 --out "$out"
+  said=$(env LD_LIBRARY_PATH="$out" "$out/strata-q4-lite" --version | head -n 1)
+  [ "$said" = "strata-q4-lite $ver" ] || { echo "build_engine.sh: strata-q4-lite --version says '$said', not 'strata-q4-lite $ver'" >&2; exit 1; }
+  echo "build_engine.sh: $said"
+fi
 echo "{\"version\": \"$ver\", \"source\": \"engine/spark/build_engine.sh\", \"platform\": \"linux-aarch64\", \"archs\": \"$archs\", \"ptx\": true, \"cuda\": \"$cudafull\", \"portable\": true$vision_json}" > "$out/BUILD.json"
 "$out/strata" --version 2>/dev/null || true
 echo "built: $out"

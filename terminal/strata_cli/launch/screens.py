@@ -1204,7 +1204,7 @@ class PicturesScreen(Base):
         return pick_row(self.ctx.rows, s)
 
     def is_hy4(self) -> bool:
-        return self.ctx.settings.family == "hy4-flash"
+        return self.ctx.settings.family == "hy4-flash" and not S.is_hy4_gguf(self.ctx.settings)
 
     def is_inkling(self) -> bool:
         return self.ctx.settings.family == "inkling-2-mini"
@@ -1215,6 +1215,10 @@ class PicturesScreen(Base):
     def reader(self) -> str:
         """"present" when the installed engine carries the picture reader (strata-vision; built into strata-hy4 / strata-inkling), "missing" when an engine is installed without it,
         "unknown" before any engine is installed (the first launch fetches it)."""
+        if S.is_hy4_gguf(self.ctx.settings):
+            from strata_control import hy4_flash
+            exe = hy4_flash.find_engine(self.ctx.settings, self.ctx.catalog.src)
+            return "present" if exe and "vision" in hy4_flash.runtime_capabilities(str(exe)) else "missing"
         if self.is_native_strata():
             return "present"
         return self.ctx.catalog.reader_state()
@@ -1231,11 +1235,14 @@ class PicturesScreen(Base):
             items.append(Item(["Yes, read pictures" + ("  (this engine has no picture reader)" if self.reader() == "missing" else "")], key="on"))
         else:
             items.append(Item([Cell("Yes, read pictures: not available for this model yet", MUTE)], key="on", enabled=False))
-        sel = 1 if s.vision not in ("off", "no") and self.supported and not self.not_on_card and self.reader() != "missing" else 0       # pictures are on unless someone said off
+        sel = 1 if (s.vision is not None or not S.is_hy4_gguf(s)) and s.vision not in ("off", "no") and self.supported and not self.not_on_card and self.reader() != "missing" else 0       # pictures are on unless someone said off
         self.query_one(Menu).set_items(items, sel)
         self.paint()
 
     def explain(self) -> Text:
+        if S.is_hy4_gguf(self.ctx.settings):
+            return Text("hy4-flash reads pictures with an optional CUDA encoder. Put the hy4-flash mmproj GGUF beside the language model. "
+                        "Turning pictures on sets aside 2 GiB of GPU memory.", style=MUTE)
         if not self.supported:
             return Text("This model cannot read pictures yet, so pictures stay off. Pick another model if you need them.", style=WARN)
         if self.is_hy4():
@@ -1333,7 +1340,9 @@ class DraftingScreen(Base):
 
     def explain(self) -> Text:
         if self.ctx.settings.family == "inkling-2-mini":
-            return Text("DFlash 2 is the one drafter of every Inkling-2-Mini build: a 1 GB file (dflash2.safetensors) that setup downloads beside the model; without it the model runs with no drafter. Choose Off to pass --draft off (uses less VRAM and skips speculative drafting).", style=MUTE)
+            from strata_control import inkling_fit
+            size = f"{inkling_fit.DFLASH2_GB:.2f}".rstrip("0").rstrip(".")                # the file's real size (0.55 GB), not a rounded 1: LIVE-TEST-0171
+            return Text(f"DFlash 2 is the one drafter of every Inkling-2-Mini build: a {size} GB file (dflash2.safetensors) that setup downloads beside the model; without it the model runs with no drafter. Choose Off to pass --draft off (uses less VRAM and skips speculative drafting).", style=MUTE)
         return Text("")
 
     def commit(self) -> None:
@@ -2074,6 +2083,12 @@ class SaveScreen(Base):
                 from strata_control import drafting
                 size += f" (packed to {float(p.get('disk_gb') or (drafting.PACK_BYTES + drafting.CONVERTED_BYTES) / 1e9):.1f} GB on disk)"
             out.append(f"{p['label'].removeprefix('the ')} {size}" if short else f"{p['label']}, {size}")
+        update = plan.get("engine_update")
+        if update:                                                      # the newer engine of this model's shape, fetched at the launch's Engine step
+            egb = float(update.get("gb") or 0)
+            esize = f"{egb:.2f} GB" if 0 < egb < 1 else f"{egb:.1f} GB" if egb else ""
+            out.append((f"engine update {update['version']}" + (f" {esize}" if esize else "")) if short else
+                       (f"the engine update {update['version']}" + (f", {esize}" if esize else "")))
         return out or ["nothing: everything is on this computer"]
 
     #: S6: what to do for each thing that cannot be downloaded while the computer is offline (plain words, one short line each)

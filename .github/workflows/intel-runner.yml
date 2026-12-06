@@ -79,8 +79,12 @@ jobs:
             g++ -O3 -std=c++17 -fPIC $INC -c "$SRC/engine/src/ngram/hy4_engram_reader.cpp" -o "$OUT/obj/hy4_engram_reader.o" &
             g++ -O3 -std=c++17 -fPIC $INC -c "$SRC/engine/src/hy4flash/run/hy4_engram.cpp" -o "$OUT/obj/hy4_engram.o" &
             g++ -O3 -std=c++17 -fPIC -pthread $INC -c "$SRC/engine/src/hy4flash/run/hy4_cpu_experts.cpp" -o "$OUT/obj/hy4_cpu_experts.o" &
+            # hy4_cpu_k512.cpp (the AVX-512 expert kernels) carries its own target pragmas, so it needs no -m flag; the old v0.2.19 base tree does not have the file
+            local K512="$SRC/engine/src/hy4flash/run/hy4_cpu_k512.cpp"
+            if [ -f "$K512" ]; then g++ -O3 -std=c++17 -fPIC -pthread $INC -c "$K512" -o "$OUT/obj/hy4_cpu_k512.o" & fi
             wait
             local HOBJS="$OUT/obj/strata_reader.o $OUT/obj/sk_codecs.o $OUT/obj/hy4_engram_reader.o $OUT/obj/hy4_engram.o $OUT/obj/hy4_cpu_experts.o"
+            if [ -f "$K512" ]; then HOBJS="$HOBJS $OUT/obj/hy4_cpu_k512.o"; fi
             icpx -O3 -std=c++17 -fiopenmp $SYCL_FLAGS $MKL_FLAGS $INC \
               "$SRC/engine/src/hy4flash/sycl/sy_main.cpp" \
               "$SRC/engine/src/hy4flash/sycl/sy_mla.cpp" \
@@ -93,7 +97,7 @@ jobs:
 
           echo "== Build sy_opt_test (bmg_g31 GPU) =="
           INC_OPT="-I$PWD/engine/include -I$PWD/engine/src/hy4flash/sycl -I$PWD/engine/src/hy4flash/run -I$PWD/engine/third_party/stb -I$PWD/engine/third_party/zstd-dec"
-          HOBJS_OPT="$BUILD/opt/obj/strata_reader.o $BUILD/opt/obj/sk_codecs.o $BUILD/opt/obj/hy4_engram_reader.o $BUILD/opt/obj/hy4_engram.o $BUILD/opt/obj/hy4_cpu_experts.o"
+          HOBJS_OPT="$BUILD/opt/obj/strata_reader.o $BUILD/opt/obj/sk_codecs.o $BUILD/opt/obj/hy4_engram_reader.o $BUILD/opt/obj/hy4_engram.o $BUILD/opt/obj/hy4_cpu_experts.o $BUILD/opt/obj/hy4_cpu_k512.o"
           icpx -O3 -std=c++17 -fiopenmp $SYCL_FLAGS $MKL_FLAGS $INC_OPT \
             "$PWD/engine/src/hy4flash/sycl/sy_opt_test.cpp" \
             "$PWD/engine/src/hy4flash/sycl/sy_mla.cpp" \

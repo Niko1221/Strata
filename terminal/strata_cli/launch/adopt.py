@@ -13,10 +13,11 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from pathlib import Path
 
 SHARD = re.compile(r"^(?P<stem>.+)-(?P<i>\d{5})-of-(?P<n>\d{5})\.gguf$")
-FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
+FAMILIES = ("qwen", "swift", "coder", "gyro", "unsloth", "inkling-2-mini", "hy4-flash", "ling-3.2-air", "qwen4-35b-a3b")      # the catalog offers Gyro-S / Gyro-M on an Arc card too (round 8, N11); Unsloth's sets since round 0214; Inkling-2-Mini & Hy4-Flash local .strata/.gguf/.safetensors since 0.2.20
 _INKLING_AUX = re.compile(r"^(?:mmproj|dspark|imatrix|mtp[-_]).*\.gguf$", re.I)
 UNSUPPORTED = ("no nvidia gpu found", "no amd gpu", "nvidia gpu", "not supported", "cannot be used")
 
@@ -116,6 +117,19 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
         stratas = [p for p in sorted(target.glob("*.strata"))
                    if p.is_file() and "vision" not in p.name.lower() and "engram" not in p.name.lower()]
         return stratas[:1] if len(stratas) == 1 else []
+    if family == "ling-3.2-air":                             # Ling-3.2-Air: the one .strata (the Vision shard is not a model)
+        target = Path(folder)
+        if target.is_file() and target.suffix.lower() == ".strata":
+            return [target]
+        stratas = [p for p in sorted(target.glob("*.strata")) if p.is_file() and "vision" not in p.name.lower()]
+        return stratas[:1] if len(stratas) == 1 else []
+    if family == "qwen4-35b-a3b":                            # Qwen4-35B-A3B: the one build's .strata (the sidecar and the Vision shard are not models)
+        from strata_control import qwen4_family
+        target = Path(folder)
+        if target.is_file() and target.suffix.lower() == ".strata":
+            return [target]
+        stratas = [p for p in sorted(target.glob("*.strata")) if p.is_file() and p.name in qwen4_family.MODEL_FILES.values()]
+        return stratas[:1] if len(stratas) == 1 else []
     if family == "hy4-flash":
         target = Path(folder)
         if target.is_file() and target.suffix.lower() == ".strata":
@@ -128,9 +142,49 @@ def model_files(folder: Path, family: str, family_def: dict | None = None) -> li
     return find_shards(folder) or (find_single(folder) if (family_def or {}).get("feed") else [])
 
 
+def _is_qwen4_gguf(model) -> bool:
+    from strata_control import qwen4_family
+    return qwen4_family.is_gguf_build(model)
+
+
+def _qwen4_metal_plan(folder: Path, build: str, model_name: str, context: int, kv: str | None, log: Path, src: Path, data_dir: Path, ple: str | None, backend: str | None, loop: str | None = None) -> tuple[dict | None, list[str]]:
+    """(config, problems) for a .strata tier on a Mac: the files the Mac install made under <models>/qwen4-35b-a3b/metal/<tier>/ (the converted GGUF, the pack, the neutral profile, the MTP runtime when
+    there is one), the PLE table beside the .strata, the engine arguments of qwen4_family.metal_engine_args, the environment the recipe wants.  No pictures; Loop only when asked (`loop` "on") and its file is there."""
+    from strata_control import qwen4_family
+    paths = qwen4_family.metal_paths(folder, build)
+    places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
+    problems: list[str] = []
+    for key, what in (("gguf", "the converted model"), ("profile", "the expert profile")):
+        if not paths[key].is_file():
+            problems.append(f"{paths[key].name} ({what}) is not in {paths['dir']}: setup makes it from the .strata file")
+    if not (paths["pack"] / "native_experts.txt").is_file():
+        problems.append(f"the pack {paths['pack']} is not made yet: setup makes it from the converted model")
+    tokenizer = paths["pack"] / "tokenizer"
+    if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
+        problems.append(f"the tokenizer {tokenizer} is missing")
+    ple_kind = "Q8" if str(ple or "").upper() == "Q8" else "Q4"
+    ple_path = next((p for p in (qwen4_family.find_file(qwen4_family.PLE_FILES[k], None, places) for k in ((ple_kind, "Q4") if ple_kind == "Q8" else ("Q4", "Q8"))) if p is not None), None)
+    if ple_path is None:
+        problems.append(f"the PLE table ({qwen4_family.PLE_FILES['Q4']}) is not beside the model in {folder}")
+    if problems:
+        return None, problems
+    loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, paths["gguf"], places) if loop == "on" and qwen4_family.loop_ready(build, "metal") else None
+    cfg = {"exe": qwen4_family.exe_reference(build, backend), "args": qwen4_family.metal_engine_args(paths, ple_path, context, False, loop_path, build), "cwd": str(src), "tokenizer": str(tokenizer),
+           "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080, "drafting": "off", "backend": "metal",
+           "env": dict(qwen4_family.METAL_ENV), qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
+    if (paths["mtp_rt"] / "dense.bin").is_file() or paths["mtp_gguf"].is_file():                 # the drafter (Auto / On / Off decide at the start; serve adds --mtp <rt>)
+        cfg[qwen4_family.MTP_CONFIG_KEY] = str(paths["mtp_rt"])
+        cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
+        cfg[qwen4_family.MTP_SPEC_CONFIG_KEY] = int(qwen4_family.METAL_SPEC_ARGS[1])
+    if loop_path is not None:
+        cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+        cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
+    return cfg, []
+
+
 def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path, context: int, kv: str | None, model_name: str, family_def: dict,
          log: Path, backend: str | None, vram_gb: float = 0.0, notes: list | None = None, pack_name: str | None = None,
-         drafting: str | None = None) -> tuple[dict | None, list[str]]:
+         drafting: str | None = None, platform: str | None = None, ram_gb: float = 0.0, pin_half: bool | None = None, ple: str | None = None, loop: str | None = None) -> tuple[dict | None, list[str]]:
     """(config, problems): the config to write, or None with plain-words problems (what is missing). `pack_name`: the pack folder under
     packs/ (default the model's name in lower case; Gyro's is its tag, gyro-gyro-s)."""
     problems: list[str] = []
@@ -231,6 +285,121 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         if backend:
             cfg["backend"] = backend
         return cfg, []
+    if family == "ling-3.2-air":
+        from strata_control import ling32_family, ling32_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            cand = Path(model_dir) / ling32_family.MODEL_FILE
+            if cand.is_file():
+                shards = [cand]
+        if not shards:
+            return None, [f"the Ling-3.2-Air .strata file is not in {model_dir}"]
+        native = shards[0]
+        tag = (pack_name or (ling32_family.TAG + model)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not (tokenizer / "vocab.json").is_file() and not (tokenizer / "tokenizer.json").is_file():
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        if problems:
+            return None, problems
+        chunk = ling32_fit.chunk_for(vram_gb or None, backend=backend)
+        if ram_gb and vram_gb and backend in (None, "cuda"):         # NVIDIA: the plan decides the chunk like setup does (Windows, 8 GB class, tier C: 256)
+            import sys as _sys
+            try:
+                got = ling32_fit.plan(float(vram_gb), float(ram_gb), ctx=context, backend=backend, card_gib=float(vram_gb), pin_half=(_sys.platform == "win32") if pin_half is None else pin_half)
+                chunk = int(got["chunk"])
+            except Exception:                                    # noqa: BLE001 - no plan, the card class's chunk
+                pass
+        flags = ling32_family.ENGINE_FLAGS.get(backend or "cuda", ling32_family.ENGINE_FLAGS["cuda"]) if backend in ("hip", "metal", "sycl") else ling32_family.ENGINE_FLAGS["cuda"]       # the tuned set of the backend (Intel and Metal: none; HIP: --graph)
+        args = ["--model", str(native), "--ctx", str(context), "--chunk", str(chunk), *flags]
+        cfg = {"exe": f"component:{ling32_family.COMPONENT}", "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": ling32_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", "thinking": ling32_family.DEFAULT_THINKING}
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "qwen4-35b-a3b" and _is_qwen4_gguf(model):      # the GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS): Unsloth's file, prepared by setup (the trunk view next to the shards, then the MTP rt folder)
+        from strata_control import qwen4_family
+        folder = Path(model_dir)
+        trunk = folder / qwen4_family.gguf_trunk_view(model)
+        shard2 = folder / qwen4_family.gguf_files(model)["shard2"][0]
+        tag = (pack_name or (qwen4_family.TAG + model)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not trunk.is_file():
+            problems.append(f"{qwen4_family.gguf_trunk_view(model)} (the prepared view of the model) is not in {folder}: setup writes it from the two Unsloth files")
+        if not shard2.is_file():
+            problems.append(f"{shard2.name} (it holds the PLE table) is not in {folder}")
+        if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        if problems:
+            return None, problems
+        places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
+        mmproj = next((p for p in (d / qwen4_family.GGUF_FILES["mmproj"][0] for d in places) if p.is_file()), None)
+        mtp_rt = next((p for p in (d / qwen4_family.GGUF_MTP_RT for d in places) if p.exists()), None)
+        pack = Path(data_dir) / 'packs' / tag
+        profile = folder / qwen4_family.GGUF_PROFILE_FILE
+        if not profile.is_file():
+            try:
+                qwen4_family.write_uniform_profile(profile)
+            except OSError:
+                profile = None
+        # pictures need the strata-vision program of the engine package, which only setup places in the config (its "vision" section): a re-adopted config starts without them
+        args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack if pack.is_dir() else None, profile=profile, mtp_rt=None, vision=None, ctx=context, kv=kv, backend=backend, vram_gb=vram_gb or None, ram_gb=ram_gb or None)
+        cfg = {"exe": qwen4_family.exe_reference(model), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
+        if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
+            cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
+            cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, trunk, places) if loop == "on" and qwen4_family.loop_ready(model, backend) else None
+        if loop_path is not None:
+            cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+            cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
+    if family == "qwen4-35b-a3b":
+        from strata_control import qwen4_family, qwen4_fit
+        shards = model_files(model_dir, family, family_def)
+        if not shards:
+            cand = Path(model_dir) / qwen4_family.MODEL_FILES.get(model, "")
+            if model in qwen4_family.MODEL_FILES and cand.is_file():
+                shards = [cand]
+        if not shards:
+            return None, [f"the Qwen4-35B-A3B .strata file ({qwen4_family.MODEL_FILES.get(model, 'Qwen4-35B-A3B-<build>.strata')}) is not in {model_dir}"]
+        native = shards[0]
+        build = qwen4_family.build_of_file(native) or (model if model in qwen4_family.MODEL_FILES else qwen4_family.DEFAULT_BUILD)
+        folder = native.parent
+        if qwen4_family.uses_metal_converter(build, backend):          # a .strata tier on a Mac: the converted GGUF, the pack and the neutral profile setup made beside the files (strata_control/qwen4_family.py METAL_*)
+            return _qwen4_metal_plan(folder, build, model_name, context, kv, log, src, data_dir, ple, backend, loop)
+        tag = (pack_name or (qwen4_family.TAG + build)).lower()
+        tokenizer = Path(data_dir) / "packs" / tag / "tokenizer"
+        if not any((tokenizer / n).is_file() for n in ("vocab.json", "tokenizer.json", "tiktoken.model")):
+            problems.append(f"the tokenizer {tokenizer} is missing")
+        places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
+        ple_kind = "Q8" if str(ple or "").upper() == "Q8" else "Q4"
+        ple_path = next((p for p in (qwen4_family.find_file(qwen4_family.PLE_FILES[k], native, places) for k in ((ple_kind, "Q4") if ple_kind == "Q8" else ("Q4", "Q8"))) if p is not None), None)
+        if ple_path is None:
+            problems.append(f"the PLE table ({qwen4_family.PLE_FILES['Q4']}) is not beside the model in {folder}")
+        if problems:
+            return None, problems
+        vision_path = qwen4_family.find_file(qwen4_family.VISION_FILE, native, places)
+        loop_path = qwen4_family.find_file(qwen4_family.LOOP_FILE, native, places) if loop == "on" and qwen4_family.loop_ready(build, backend) else None          # Loop is off unless asked: its file is only looked for when it is on
+        if loop == "on" and qwen4_family.loop_ready(build, backend) and loop_path is None and notes is not None:
+            notes.append(f"No {qwen4_family.LOOP_FILE} beside the model: it starts without Loop. `strata launch --loop on` downloads it for a model Strata installed.")
+        args = qwen4_family.engine_args(native, ple=ple_path, vision=vision_path, ctx=context, kv=kv, backend=backend)             # the sidecar and the Loop file are config keys (serve makes their flags at the start)
+        cfg = {"exe": qwen4_family.exe_reference(build), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
+               "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
+               "drafting": "off", qwen4_family.EFFORT_CONFIG_KEY: qwen4_family.DEFAULT_EFFORT, "thinking": "off" if qwen4_family.DEFAULT_EFFORT == "off" else "on"}
+        mtp_path = qwen4_family.find_mtp(native, places) if qwen4_family.mtp_ready(build) else None      # (a .strata build: the engine takes no MTP yet, so no key)
+        if mtp_path is not None:                             # the sidecar is a config key (serve makes the engine flags from it at the start, so Auto / On / Off decide)
+            cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_path)
+            cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
+        if loop_path is not None:
+            cfg[qwen4_family.LOOP_CONFIG_KEY] = str(loop_path)
+            cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True                    # the server bypasses the Loop for Effort Off itself (never an engine flag)
+        if backend:
+            cfg["backend"] = backend
+        return cfg, []
     feed = bool((family_def or {}).get("feed"))     # a model of the signed feed (Qwen4 day): the Unsloth layout, its own shape's engine when it has one
     if family not in FAMILIES and not feed:
         # no full stop: the caller joins the problems with "; " and ends the sentence (a "gyro.." came out of the old text, round 8, N11)
@@ -252,7 +421,6 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         return None, problems
     if feed:
         # a model of another shape than the shipped profile's (48 x 512) gets a neutral profile in its pack folder, as setup.py does for it (the owner's line)
-        import sys
         tools = str(Path(src) / "tools")
         if tools not in sys.path:
             sys.path.insert(0, tools)
@@ -270,8 +438,21 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         args += ["--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2", "--suffix-draft", "0",
                  "--max-context", str(context), "--mmap-experts"]
     else:
-        args += ["--expert-profile", str(profile), "--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"]
-        if mtp.exists() and not feed:                    # the Flash-Next draft layer is not a feed model's own (a feed entry carries no MTP head yet)
+        win_sycl = backend == "sycl" and str(platform or sys.platform).startswith("win")
+        if win_sycl:
+            # Windows Intel (QFN-B70's tested flags, literally): --prefill 4096 (auto was not tested on the B70), --spec 2 written here (the sysfs rule of strata_control/intel_spec.py cannot fire on
+            # Windows), no --spec-min-p (no draft head to filter, no data), no --mtp, the Coder pack its own profile and every other pack the SYCL one (the shared expert-profile.bin was not used)
+            prof = profile if family_def.get("profile") else Path(src) / "data" / "expert-profile-sycl.bin"
+            if not prof.exists():
+                return None, [f"the expert profile {prof} is missing"]
+            from strata_control import intel_app
+            args += ["--expert-profile", str(prof), "--expert-cache", "auto", "--prefill", "4096", "--spec", "2"]
+            from strata_control import drafting as _drafting
+            if not intel_app.QWEN_SYCL_WINDOWS_PACKS.get(str(model), True) and (_drafting.INTEL_PLAIN_BY_DEFAULT or _drafting.normalize(drafting) == "off"):
+                args += ["--suffix-draft", "0"]       # IQ2_XS / IQ3_S: plain decode (a 2-token window with the suffix drafter off; the engine needs T >= 2 for a native pack), when it is the default or Off was chosen
+        else:
+            args += ["--expert-profile", str(profile), "--expert-cache", "auto", "--prefill", "auto", "--spec", "4", "--spec-min-p", "0.5"]
+        if mtp.exists() and not feed and not win_sycl:                    # the Flash-Next draft layer is not a feed model's own (a feed entry carries no MTP head yet)
             args += ["--mtp", str(mtp)]
         args += ["--max-context", str(context), "--kv", kv or ("int8" if context > 8192 else "fp16")]
         if backend == "sycl":

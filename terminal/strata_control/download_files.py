@@ -1,0 +1,89 @@
+"""The child process of a download item: fetch the files of a job spec with setup.py's own downloader, and say what happens as jsonl events.
+
+    python -c "... download_files.main(SPEC.json)"
+
+The spec is {"files": [{name, to, bytes, sha256, key, skip}], family, model}. For each file that is not whole yet it calls setup.download() (resumable:
+the finished pieces are kept in <name>.part.chunks, so a stopped download continues) and then setup.verify_sha256() when the file has a pinned hash (its
+"Verifying <name>" progress events come from there). Events on stdout, one JSON line each: {"event": "progress", "label", "done_bytes", "total_bytes"}
+(setup's own), {"event": "file", "name", "state": "downloading" | "done"}, {"event": "error", "message"}. The files' finish marks are kept in Strata's own
+marks/ folder (setup.own_files_in): nothing but the file itself, and its .part pieces while it is coming, is written in the folder the person chose.
+
+Exit codes: 0 every file is whole, 1 a download or a check failed, 2 no source for a file.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+
+def urls_for(setup, spec: dict, f: dict) -> list[str]:
+    """Where one file of a scan comes from, from its key "family|model|role|name" (the sources are the product's own tables, never in the scan's output)."""
+    parts = str(f.get("key") or "").split("|")
+    family, model, role = (parts[0], parts[1], parts[2]) if len(parts) >= 4 else (spec.get("family"), spec.get("model"), f.get("role"))
+    name = f["name"]
+    try:
+        from strata_control import qwen4_family
+        if family == qwen4_family.FAMILY:
+            if model in qwen4_family.GGUF_BUILDS and role in ("shard1", "shard2", "mmproj", "mtp"):
+                return list(setup.qwen4_gguf_urls(role, model))
+            out: list[str] = []
+            for src in qwen4_family.sources():
+                out += qwen4_family.urls_for(name, src)
+            return out
+        own = (getattr(setup, "OWN_PATH_FAMILIES", None) or {}).get(family)
+        if own:
+            base = own["mmproj_hf"] if role == "mmproj" and own.get("mmproj_hf") else own["hf"]
+            return [base + name]
+        for modname in ("ling32_family", "inkling_family", "hy4_family"):
+            mod = __import__(f"strata_control.{modname}", fromlist=["x"])
+            if getattr(mod, "FAMILY", None) == family:
+                out = []
+                for src in mod.sources():
+                    out += mod.urls_for(name, src)
+                return out
+        if family == "hy4-flash":
+            from strata_control import hy4_gguf
+            return [hy4_gguf.url_of(name)]
+    except Exception:                                     # noqa: BLE001 - no source is said as such below
+        return []
+    return []
+
+
+def main(spec_path: str) -> int:
+    from strata_control import model_scan
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    setup = model_scan._load_setup()
+    if setup is None:
+        print(json.dumps({"event": "error", "message": "Strata's downloader could not be loaded."}), flush=True)
+        return 1
+    setup.jsonl_start()                                   # the events go to the real stdout; setup's own text lines go to stderr (the job's log)
+    for f in spec["files"]:
+        dest = Path(f["to"])
+        if f.get("skip") and dest.is_file():
+            setup.event("file", name=f["name"], state="done")
+            continue
+        setup.own_files_in(dest.parent)                   # finish marks in Strata's marks/, not beside the file
+        urls = urls_for(setup, spec, f)
+        if not urls:
+            setup.event("error", message=f"No download source for {f['name']}.", kind="no_source")
+            return 2
+        setup.event("file", name=f["name"], state="downloading")
+        last = None
+        for i, url in enumerate(urls):
+            try:
+                setup.download(url, dest, f["name"])
+                last = None
+                break
+            except SystemExit as exc:                     # fail() ended this source: the next one gets its turn
+                last = exc
+        if last is not None:
+            return 1
+        if f.get("sha256") and f.get("bytes"):
+            try:
+                setup.verify_sha256(dest, int(f["bytes"]), str(f["sha256"]), own=False)
+            except SystemExit:
+                return 1
+        setup.event("file", name=f["name"], state="done")
+    return 0

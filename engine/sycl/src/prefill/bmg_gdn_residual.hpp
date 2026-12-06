@@ -1,8 +1,10 @@
 #pragma once
 #include <sycl/sycl.hpp>
 #include "strata/kprof.hpp"
+#include "strata/core/geometry.hpp"
 namespace strata::prefill::bmg_gdn_residual {
-constexpr int N = 2560, HC = 4;
+constexpr int N = strata::core::kCompiledGeometry.n_embd, HC = strata::core::kCompiledGeometry.hc;
+constexpr int K_STEPS = N / 256;
 inline uint16_t bf(float v) {
     auto u = sycl::bit_cast<uint32_t>(v);
     return (u + 0x7fff + ((u >> 16) & 1)) >> 16;
@@ -20,10 +22,10 @@ inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *i
                              auto sg = it.get_sub_group();
                              float sc = 2.f * (1.f / (1.f + sycl::native::exp(-inj[t * stride + c] / float(HC))));
                              using Vec = sycl::vec<float, F>;
-                             Vec v[10];
+                             Vec v[K_STEPS];
                              Vec ss(0.f);
 #pragma unroll
-                             for (int k = 0; k < 10; ++k) {
+                             for (int k = 0; k < K_STEPS; ++k) {
                                  int d = 256 * k + id * F;
                                  Vec b = *reinterpret_cast<const Vec *>(bo + t * N + d);
                                  auto *dest = reinterpret_cast<Vec *>(r + row * N + d);
@@ -56,7 +58,7 @@ inline void write_norm(sycl::queue &q, float *r, const float *bo, const float *i
                              if (id == 0)
                                  rs[row] = inv;
 #pragma unroll
-                             for (int k = 0; k < 10; ++k) {
+                             for (int k = 0; k < K_STEPS; ++k) {
                                  int d = k * 256 + id * F;
                                  Vec x = v[k] * inv * (*reinterpret_cast<const Vec *>(weight + c * N + d));
                                  sycl::vec<uint16_t, F> upper, lower;

@@ -1,3 +1,4 @@
+import './sandbox-start.mjs';    // before the state folder is chosen below
 import { migrateSetup } from './setup.mjs';
 /** Tiny persisted state for the host: one JSON file under STRATA_HOME. */
 import { accessSync, constants, mkdirSync, readFileSync, writeFileSync, existsSync, realpathSync, readdirSync, rmSync, statSync, statfsSync, symlinkSync, utimesSync } from 'node:fs';
@@ -163,7 +164,7 @@ export function pickModelsDirectory({ saved, home, preferred, fixedByEnv = false
  const fallback = join(home, 'models');
  let legacy = fallback;
  try { legacy = realpathSync(fallback); } catch { /* the folder is made at start; keep the plain path */ }
- function hasWeights(folder,depth=0){try{return readdirSync(folder,{withFileTypes:true}).some(entry=>entry.isFile()&&/\.gguf(?:\.part|\.partial)?$/i.test(entry.name)||entry.isDirectory()&&depth<4&&hasWeights(join(folder,entry.name),depth+1));}catch{return false;}}
+ function hasWeights(folder,depth=0){try{return readdirSync(folder,{withFileTypes:true}).some(entry=>entry.isFile()&&/\.(?:gguf|strata)(?:\.part|\.partial)?$/i.test(entry.name)||entry.isDirectory()&&depth<4&&hasWeights(join(folder,entry.name),depth+1));}catch{return false;}}
  // Keep an existing library in place. A new install uses Documents/Strata/Models.
  if (!fixedByEnv && hasWeights(legacy)) return { directory: legacy, notice: '' };
  try {
