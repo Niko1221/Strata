@@ -1,0 +1,15 @@
+flowchart LR
+  U[upstream/main 209be8e61 v0.2.28] --> M[merge main 89cf9a8c4]
+  M --> K1[iq_kernels.cu: upstream (наши фичи уже там: kCanSub8, NT512)]
+  M --> K2[i8_expert.cuh: hybrid union (20,23 upstream; 12 Q4_OPT форк)]
+  M --> K3[moe_fused_iq.cu: hybrid (IQ4_XS upstream + Q5_K/Q6_K форк)]
+  M --> G1[.gitignore: оба блока]
+  M --> G2[inkling_fit.py: upstream fp8_kv]
+  M --> D1[SETTINGS.md: upstream 483; docs skip]
+  M --> D2[settings-register.json: regenerate 1847]
+  M --> C1[check.yml: удалён форком; CI python-тесты — вопрос хозяина]
+  K1 --> CAND[candidate f0343f3d2]
+  K2 --> CAND
+  K3 --> CAND
+  CAND --> B[build + parity/smoke]
+  B --> E[evidence: fast 32k >=3; full 160k/200k]

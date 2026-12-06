@@ -1,0 +1,6 @@
+209be8e61:engine/src/kernels/cuda/iq_kernels.cu:6357:template<int TD, int NT = 256>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+209be8e61:engine/src/kernels/cuda/iq_kernels.cu:6601:// STRATA_GU_NT512: native_gu_fused_kernel and native_down_lds_kernel with 16 warps a block (512 threads) for the K-quant / Q8_0 experts of an n_embd 2048 model (Qwen4-35B-A3B's Unsloth GGUFs):
+209be8e61:engine/src/kernels/cuda/iq_kernels.cu:6605:    static const int env = [] { const char* v = std::getenv("STRATA_GU_NT512"); return v == nullptr || v[0] == '\0' ? -1 : (v[0] != '0' ? 1 : 0); }();
+209be8e61:engine/src/kernels/cuda/iq_kernels.cu:6619:template<int TG, int NT = 256>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+209be8e61:engine/src/kernels/cuda/iq_kernels.cu:7276:                                                                );   // K-quant / Q8_0 gate-up of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)
+209be8e61:engine/src/kernels/cuda/iq_kernels.cu:7446:                                               )) {   // K-quant / Q8_0 down of Qwen4's width: 16 warps a block (STRATA_GU_NT512=1)

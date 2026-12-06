@@ -1,0 +1,10 @@
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:230:        kv_vram = swa_sconv_gb(parallel, fp8_kv=fp8_kv, backend=backend)
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:233:        kv_vram = round(global_kv_gb(kv_ctx, parallel, fp8_kv=fp8_kv, backend=backend) * grow
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:234:                        + swa_sconv_gb(parallel, fp8_kv=fp8_kv, backend=backend), 3)
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:346:    glob_kv = global_kv_total_gb(ctx, parallel, fp8_kv=fp8_kv) if supports_host_kv else global_kv_gb(ctx, parallel, fp8_kv=fp8_kv, backend=backend_low)
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:354:        ctx, parallel, vision=vision_in_vram, dspark=dspark, fp8_kv=fp8_kv, hybrid=False, host_offload_global_kv=False, backend=backend_low
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:377:        ctx, parallel, vision=vision_in_vram, dspark=dspark, fp8_kv=fp8_kv, hybrid=False, host_offload_global_kv=True, backend=backend_low
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:394:        ctx, parallel, vision=vision_in_vram, dspark=dspark, fp8_kv=fp8_kv, hybrid=True, host_offload_global_kv=use_host_kv, backend=backend_low
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:407:        one = dict(vision=vision_in_vram, dspark=dspark, fp8_kv=fp8_kv, hybrid=True, host_offload_global_kv=True, backend=backend_low)
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:439:        - kv_cache_gb(ctx, parallel, fp8_kv=fp8_kv, backend=backend)
+89cf9a8c417d00d9b876ab783ce307973a0b7675:terminal/strata_control/inkling_fit.py:462:                   extra_vram_gib=extra_vram_gib, backend=backend, desktop=desktop, ram_free_gib=ram_free_gib, fp8_kv=fp8_kv, sm=sm)
