@@ -2733,6 +2733,33 @@ class PrometheusMetrics(unittest.TestCase):
             httpd.server_close()
 
 
+class LiveOccupancy(unittest.TestCase):
+    """The /metrics batch-slot view does not include a lone request on the solo path."""
+
+    def test_solo_prefill_is_reported_outside_idle_batch_slots(self):
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "ok", max_context=262144)
+        engine.batch = 16
+        engine.slots_view = lambda: [{"slot": i, "state": "idle", "held_tokens": 0} for i in range(16)]
+        engine.progress = (51200, 262128)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.live_reqs[1] = ({"busy": True, "first_token": None, "started": time.time(), "prompt_tokens": 262128}, None)
+
+        httpd = serve(svc, port=0)
+        try:
+            base = f"http://127.0.0.1:{httpd.server_address[1]}"
+            with urllib.request.urlopen(base + "/metrics", timeout=10) as response:
+                live = json.load(response)["live"]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+        self.assertEqual(live["state"], "reading")
+        self.assertEqual((live["running"], live["outside_slots"], live["waiting"]), (1, 1, 0))
+        self.assertEqual(live["prompt_read"], 51200)
+        self.assertEqual(len(live["slots"]), 16)
+        self.assertTrue(all(slot["state"] == "idle" for slot in live["slots"]))
+
+
 class PcieShare(unittest.TestCase):
     """#588: the hit rate stays the VRAM share of the lookups; the routed experts the GPU read over PCIe (the DONE
     line's 16th field, engine 0.1.39+) are given as their own share of all routed experts."""

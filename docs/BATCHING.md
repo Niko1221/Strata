@@ -200,6 +200,10 @@ ran 3-4x slower, a request alone included. `--parallel N` is honoured as asked e
   read the conversation (140 of 173).
 - **More requests than slots** wait for a free one (`/metrics` -> `live.slots` shows each slot: idle, reading or
   decoding, its tokens and tok/s; `live.running` the requests in flight).
+- **Monitor in-flight work with `live.running`.** A long solo read can report `live.state: "reading"`,
+  `live.running: 1` and `live.outside_slots: 1` while every batch slot is idle. `live.outside_slots` is the
+  in-flight count minus the number of non-idle batch slots, floored at zero. It includes requests on the
+  solo path and ones waiting for a slot.
 - **Each admission** reads the request's prompt through the usual prompt path (prompt cache and conversation
   checkpoints included) and produces its first token there; the state is then copied into the slot. Admissions
   are taken one at a time, and **the slots decode between the prompt's chunks**: after each chunk (`--prefill`,
