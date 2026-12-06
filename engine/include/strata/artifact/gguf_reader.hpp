@@ -102,6 +102,8 @@ inline const char* gguf_type_name(uint32_t t) {
         return "IQ4_XS";
     case 24:
         return "I8";
+    case 29:
+        return "IQ1_M";                                      // the name appeared in an engine error as "?" for a GSQ-RCO layer whose gate / up is IQ1_M
     case 30:
         return "BF16";
     case 34:
