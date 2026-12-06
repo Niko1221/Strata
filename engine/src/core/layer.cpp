@@ -995,6 +995,11 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         strata::kernels::kv_ring_table(st.page_table, pages, p.slots, nullptr);
     }
     cudaDeviceSynchronize();
+    if (ring_cells == 0) {
+        strata::kernels::q4_photon_register_pool(
+            st.page_table, (int) s.n_head_kv, (int) s.head_dim,
+            st.host.k_pool, st.host.v_pool, s.page_size);
+    }
     return c.used;
 }
 
@@ -1027,6 +1032,7 @@ void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     cudaMemsetAsync(st.idx_tail, 0, (size_t) (s.idx_block - 1) * s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_dead, 0, (size_t) s.idx_dim * 4, cs);
     cudaMemsetAsync(st.idx_pooled, 0, (size_t) st.idx_pooled_rows * s.idx_dim * 4, cs);
+    strata::kernels::q4_photon_invalidate_pool(st.page_table, stream);
 }
 
 strata::kernels::QsaAttnPools qsa_attn_pools(const QsaState& st) {

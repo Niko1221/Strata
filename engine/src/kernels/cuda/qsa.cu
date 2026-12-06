@@ -42,6 +42,7 @@
 //    argument in this file for keeping both.
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/qsa_decode_attn.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -710,7 +711,12 @@ void qsa_step_fill(int32_t* host_step, int64_t pos, const QsaShapes& s) {
     host_step[kStepPos] = (int32_t) pos;
     host_step[kStepNKv] = (int32_t) n_kv;
     host_step[kStepNBid] = (int32_t) (n_kv / s.idx_block);
-    host_step[kStepWidth] = (int32_t) qsa_selection_width(n_kv, s);
+    int64_t w_sel = qsa_selection_width(n_kv, s);
+    if (const int tk = q4_photon_topk_override(); tk > 0) {
+        const int64_t w_ov = (int64_t) tk + s.idx_block - 1;
+        if (w_ov < w_sel) w_sel = w_ov;
+    }
+    host_step[kStepWidth] = (int32_t) w_sel;
 }
 
 void kv_append(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, int64_t pos,
