@@ -65,3 +65,13 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 1. ビルド完了後に exe/UI を上書きインストールし、実 GUI で Qwen4 パネルを確認。
 2. `v0.11.7` タグ＋リリースを公開。
 3. フィード署名鍵を用意できれば現在のコンポーネントを指す新しいフィードを作り直す。
+
+## 追記（同日の最終証跡）
+
+- ビルド: `strata-desktop.exe` ProductVersion/FileVersion **0.11.7**、SHA-256 `C360BED0…`、`Finished release profile in 3m 57s`（`H:\Strata\builds\hakua-0117-shell-build-r2.log`、exit=0）。
+- ゲート再実行: `bump_hakua_product_version.py --check` → `OK product sources match 0.11.7`、`release_manifest.py --check` → `ok (0.11.7, engine 0.11.7)`、`verify-release.mjs` → `Release payload verified: Hakua 0.11.7, engine 0.1.75.0, Control 0.8.0`（exit 0）。
+- docs gate: `tools/check --only docs` → **7/7 pass**（0m22s、`H:\Strata\builds\docs-gate-0117-final.txt`）。
+- 翻訳 README 7 言語（de/es/fr/ja/pl/pt-BR/zh-CN）も 0.11.7 バンプとしてコミット（`24b9706ae`）。`gen/schemas/*.json` は改行のみの差分のため HEAD に復元。
+- フィード署名をリポジトリの `strata_control.signing` で再検証: エンベロープ `{"alg":"ed25519","key_id":"1daf8588d50b1049"}`、**verify with 1daf8588d50b1049: True**。
+- エンジンコンポーネント無変更の証跡: `engine-bundle/0.1.75.0-windows-x86_64-cuda-cuda13/engine-component.json` → `version 0.1.75.0`, `archs [sm_86, sm_120]`, `strata.exe sha256 e4c04552…`。`git diff 602d330d6 HEAD -- engine research/rope-mixed` → 差分なし。
+- 上書きインストールは事前に `app-full-backup-20261206-153436` を作成してから robocopy `/E`（パージなし、ユーザーファイル保持）。
