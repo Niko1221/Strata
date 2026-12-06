@@ -316,6 +316,16 @@ def _plain_relative(path: str) -> str:
     return path.replace("\\", "/")
 
 
+def program_path(exe: Path, program: str) -> Path:
+    """The sibling program of the component's own program, in the same folder, with the platform's suffix (.exe beside a .exe).
+
+    Ported from upstream v0.2.26: the fork's qwen4_family.engine_has_program and shape_engine call this for the
+    one-component-two-programs packaging (`strata` + `strata-q4-lite` in the same folder); missing here, the lookup
+    raised and every caller read the component as unusable."""
+    suffix = ".exe" if (os.name == "nt" or str(exe).lower().endswith(".exe")) else ""
+    return Path(exe).parent / (program + suffix)
+
+
 def read_manifest(folder: Path, component_id: str = COMPONENT_ID) -> EngineComponent:
     """The manifest of the package in `folder`. `component_id` is the component the caller expects: the Strata engine (``strata-engine``) or the engine of
     one model shape (``strata-q4-lite``, strata_control/shape_engine.py). A package of one kind is never read as the other: the id and the ``shape`` member

@@ -4,6 +4,16 @@ Hakua is the **Windows-native CUDA edition** of [Strata](https://github.com/Niko
 
 [Release files](https://github.com/zapabob/Strata/releases/tag/v0.11.8a) — [日本語](README.ja.md) — [中文](README.zh-CN.md) — [Deutsch](README.de.md) — [Francais](README.fr.md) — [Espanol](README.es.md) — [Portugues](README.pt-BR.md) — [Polski](README.pl.md)
 
+## Qwen4-35B-A3B engine: the CUDA 13.5 q4_lite component (0.9.0)
+
+**Qwen4-35B-A3B runs on this PC at 703.7 tok/s prefill and 121.79 tok/s decode.** The dedicated `strata-q4-lite` shape engine was rebuilt with CUDA 13.5 (V13.5.37) for both cards — `sm_86` + `sm_120` fatbin, Blackwell-native paths and cuBLASLt MXFP8 prefill — and overwrite-installed as the shape component `0.9.0-windows-x86_64-cuda-cuda13` (the previous binary is kept as `strata.exe.pre-cuda135.bak`). Measured on the two-GPU layer split (`--layer-split 15 --trim-stage-weights --kv q4_0 --prefill 2048`): all 10,240 experts resident in the 26 GB of combined video memory, zero SSD reads, Qwen4-35B-A3B-Uncensored-Q4_K_M at **PP 703.7 tok/s / DEC 121.79 tok/s** (the mmap baseline on one card was 1.54 / 1.10 tok/s), and the v2-AD-Q4_K_M pack at PP 382.1 / DEC 61.11 tok/s.
+
+**Output-language control lives in the sampling kernel.** The engine gained `--logit-bias-file` / `STRATA_LOGIT_BIAS_FILE` (`engine/include/strata/core/logit_bias.hpp`, `engine/src/program/generate.cpp`): a float vector over the 248,320-token Qwen4 vocabulary is added once per sampling step in the GPU kernel (< 0.01 ms/tok). Three generated tables (`ja_code_friendly` / `ja_balanced` / `ja_strict`, in `H:\Strata\packs\lang-guard\`) suppress the Traditional Chinese and English tokens the model otherwise drifts into; swapping the file switches the strictness. The measured runs above were taken with the guard on — Traditional-Chinese/English leakage zero.
+
+**Two more missing helpers ported.** The one-component-two-programs lookup (`engine_component.program_path`) was absent like `default_port` was, so the app could never confirm the q4-lite component's `strata-q4-lite` program; `qwen4_family.engine_has_program` now answers **True** for the installed component, and the Models panel no longer says "needs a newer engine" for Qwen4's own engine.
+
+Release files for this engine component: [q4lite-0.9.0-windows-x86_64-cuda-cuda13-20261206](https://github.com/zapabob/Strata/releases/tag/q4lite-0.9.0-windows-x86_64-cuda-cuda13-20261206). Full record: `_docs/2026-12-06_Qwen4-35B-A3B_進化的最適化高速化_言語制御_GUI統合_Antigravity.md`.
+
 ## What changed in 0.11.8
 
 **Two defects found in the running installed app are fixed.** Qwen4 had vanished from the Models family menu: this fork's Control catalog ids the family by its engine arch (`qwen4exp_q4_lite`), so the ported upstream grouping folded it into Qwen3.6-35B-A3B. The grouping now bridges the catalog family to upstream's display-group id, while the family id sent to `/api/native/plan` and `/api/native/operations` stays the catalog's own — an intermediate build sent the upstream id and was refused with `Family must be one of: ... (got 'qwen4-35b-a3b')`. Both fixes carry regression tests; the catalog suite passes 44/44. The desktop shell was rebuilt at 0.11.8 and overwrite-installed; the engine (0.1.75.0) and Control (0.8.0) are unchanged.

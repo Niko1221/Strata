@@ -780,6 +780,7 @@ struct Options {
     int top_k = 20;
     float top_p = 0.95f;
     float temperature = 1.0f;
+    std::string logit_bias_file;      // optional default logit bias table (.f32 or id:value text, e.g. language guard)
     std::string dump_logits;          // one line of logits per generated position
     int64_t logits_stride = 1;        // storage selection; all prompt tokens remain conditioned
     /// **THE RESIDUAL, SO THE HEAD CAN BE CHECKED WITHOUT THE LAYERS.**
@@ -1297,6 +1298,7 @@ void usage() {
                  "  --greedy             argmax (the default)\n"
                  "  --seed S             enable sampling with this Philox seed\n"
                  "  --top-k N --top-p F --temperature F\n"
+                 "  --logit-bias-file PATH  default GPU logit bias table (.f32[n_vocab] or id:value text; also STRATA_LOGIT_BIAS_FILE)\n"
                  "  --dump-logits PATH   write one line of raw logits per position\n"
                  "  --logits-stride N    store every Nth row plus final input (default 1); N>1 requires --max-new 1\n"
                  "  --dump-residual PATH write the final R (hc x n_embd, f32) for head bisection\n"
@@ -4008,6 +4010,7 @@ int main(int argc, char** argv) {
         else if (a == "--top-k") o.top_k = std::atoi(next("--top-k"));
         else if (a == "--top-p") o.top_p = (float) std::atof(next("--top-p"));
         else if (a == "--temperature") o.temperature = (float) std::atof(next("--temperature"));
+        else if (a == "--logit-bias-file") o.logit_bias_file = next("--logit-bias-file");
         else if (a == "--dump-logits") o.dump_logits = next("--dump-logits");
         else if (a == "--logits-stride") {
             if (have_logits_stride) { std::fprintf(stderr, "--logits-stride must be supplied only once\n"); return 2; }
@@ -8553,6 +8556,24 @@ int main(int argc, char** argv) {
     const strata::core::WeightRef* wo = wt.find("output.weight");
     if (wo == nullptr) { std::fprintf(stderr, "strata generate: output.weight is missing\n"); return 1; }
     const int64_t n_vocab = wo->ne1;
+    std::vector<float> default_logit_bias;
+    {
+        std::string bias_path = o.logit_bias_file;
+        if (bias_path.empty()) {
+            if (const char* env_bias = std::getenv("STRATA_LOGIT_BIAS_FILE"); env_bias && env_bias[0]) bias_path = env_bias;
+        }
+        if (!bias_path.empty()) {
+            std::string berr;
+            if (!strata::core::load_logit_bias_file(bias_path, (int) n_vocab, default_logit_bias, berr)) {
+                std::fprintf(stderr, "strata generate: --logit-bias-file: %s\n", berr.c_str());
+                return 1;
+            }
+            size_t nz = 0;
+            for (float v : default_logit_bias) if (v != 0.0f) ++nz;
+            std::fprintf(stderr, "strata generate: engine-level logit bias loaded (%zu active entries / %lld vocab) from %s\n",
+                         nz, (long long) n_vocab, bias_path.c_str());
+        }
+    }
     strata::core::NativeHead native_head;
     if (!o.native_head_gguf.empty() && !multi_gpu) {   // a layer split's head is on its last stage
         const auto head_t0 = std::chrono::steady_clock::now();
@@ -19225,7 +19246,8 @@ int main(int argc, char** argv) {
                     }
                     const strata::kernels::SamplerParams rd_sp = request_sampling();
                     ver.set_slot_sampling(b, rd_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(b, req_bias, err)) {   // and its own logit bias
+                    const std::vector<float> eff_bias_b = strata::core::merge_logit_bias(default_logit_bias, req_bias);
+                    if (!ver.set_slot_logit_bias(b, eff_bias_b, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -21125,7 +21147,8 @@ int main(int argc, char** argv) {
             }
             // per-request sampling for the verify window's head (greedy when temperature is absent)
             strata::kernels::SamplerParams req_sp = request_sampling();
-            if (!ver.set_logit_bias(req_bias, err) || (pipe && !ver_b.set_logit_bias(req_bias, err))) {
+            const std::vector<float> eff_bias = strata::core::merge_logit_bias(default_logit_bias, req_bias);
+            if (!ver.set_logit_bias(eff_bias, err) || (pipe && !ver_b.set_logit_bias(eff_bias, err))) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
@@ -23312,7 +23335,8 @@ int main(int argc, char** argv) {
                 const auto tc1 = Clock::now();
                 if (cont) {
                     ver.set_slot_sampling(admit_slot, req_sp);   // the request's own sampling, row by row
-                    if (!ver.set_slot_logit_bias(admit_slot, req_bias, err)) {   // and its own logit bias
+                    const std::vector<float> eff_bias_admit = strata::core::merge_logit_bias(default_logit_bias, req_bias);
+                    if (!ver.set_slot_logit_bias(admit_slot, eff_bias_admit, err)) {   // and its own logit bias
                         std::printf("ERR %s\n", err.c_str());
                         return 1;
                     }
@@ -24242,6 +24266,10 @@ int main(int argc, char** argv) {
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
+        if (!default_logit_bias.empty() && !ver.set_logit_bias(default_logit_bias, err)) {
+            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+            return 1;
+        }
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
         ver.set_split(o.spec_split);
         // auto: the copy kernel for every pack.  DMA (the native packs' default until 0.1.13) has the host call
