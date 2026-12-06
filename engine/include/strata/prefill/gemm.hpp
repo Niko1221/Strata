@@ -75,6 +75,18 @@ public:
     /// after every rebind (the "scratch free" events are re-armed on the compute stream).  CUDA only.
     bool set_dequant_side(uint16_t* scratch2, std::string& err);
 
+    /// Opt-in scope for planar Q8_0 activation quantization reuse (CUDA STRATA_PF_Q8_TC): while active,
+    /// consecutive native() calls sharing the same read-only X pointer, T, and K skip re-quantizing X.
+    void invalidate_q8_x();
+    void set_q8_x_reuse(bool on);
+    struct Q8XReuseGuard {
+        Gemm& g;
+        explicit Q8XReuseGuard(Gemm& gm) : g(gm) { g.set_q8_x_reuse(true); }
+        ~Q8XReuseGuard() { g.set_q8_x_reuse(false); }
+        Q8XReuseGuard(const Q8XReuseGuard&) = delete;
+        Q8XReuseGuard& operator=(const Q8XReuseGuard&) = delete;
+    };
+
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
@@ -113,6 +125,8 @@ private:
     void* hipblaslt_state_ = nullptr;
     void* rocblas_state_ = nullptr;   // HIP: the rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING)
     void* mxfp8_state_ = nullptr;     // CUDA 12.8+ sm_120+: cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill state
+    void* q8_tc_state_ = nullptr;     // CUDA sm_80+: planar Q8_0 INT8 Tensor Core dense prefill state
+    bool q8_x_reuse_ = false;
     size_t ws_bytes_ = 0;
     bool f16_io_ = false;
     /// cuBLAS 12 answers the default FP16 algorithm of a few (N, K) shapes with CUBLAS_STATUS_INTERNAL_ERROR once

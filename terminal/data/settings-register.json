@@ -49879,6 +49879,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_Q8_TC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/dense_q8_tc.cu",
+     "line": 475,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "unreleased",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "planar per-32 Q8_0 INT8 Tensor Core dense prefill GEMM (=0 disables, =1 enables on sm_80+, default on for desktop sm_120)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_S120_MID_ALL",
    "backends": [
     "cuda-hip"

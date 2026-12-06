@@ -17,6 +17,9 @@
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
 #include "strata/prefill/dense_fp4_tc.hpp"
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include "strata/prefill/dense_q8_tc.hpp"
+#endif
 #endif
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
 #include "gemm_mxfp8.cuh"
@@ -763,6 +766,9 @@ Gemm::~Gemm() {
 #if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
     delete static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
 #endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    delete static_cast<strata::prefill::dense_q8_tc::State*>(q8_tc_state_);
+#endif
     if (handle_) cublasDestroy((cublasHandle_t) handle_);
     if (tc_w_) cudaFree(tc_w_);
     if (tc_x_) cudaFree(tc_x_);
@@ -771,6 +777,23 @@ Gemm::~Gemm() {
         if (scratch_) cudaFree(scratch_);
         if (workspace_) cudaFree(workspace_);
     }
+}
+
+void Gemm::invalidate_q8_x() {
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (q8_tc_state_ != nullptr) {
+        static_cast<strata::prefill::dense_q8_tc::State*>(q8_tc_state_)->invalidate();
+    }
+#endif
+}
+
+void Gemm::set_q8_x_reuse(bool on) {
+    q8_x_reuse_ = on;
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (q8_tc_state_ != nullptr) {
+        static_cast<strata::prefill::dense_q8_tc::State*>(q8_tc_state_)->set_reuse(on);
+    }
+#endif
 }
 
 bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
@@ -1582,6 +1605,19 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         }
         if (dctx.used_scratch && dctx.side_free)
             (void) cudaEventRecord((cudaEvent_t) dctx.side_free, (cudaStream_t) stream_);
+    }
+#endif
+#if !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (ggml_type == 8 && (ldx == 0 || ldx == K) && strata::prefill::dense_q8_tc::enabled()) {
+        auto* qs = static_cast<strata::prefill::dense_q8_tc::State*>(q8_tc_state_);
+        if (qs == nullptr) {
+            qs = new strata::prefill::dense_q8_tc::State();
+            qs->reuse_enabled = q8_x_reuse_;
+            q8_tc_state_ = qs;
+        }
+        if (strata::prefill::dense_q8_tc::gemm_f16_q8_0(*qs, X, W_blocks, Y, T, N, K, ldy, beta, stream_)) {
+            return;
+        }
     }
 #endif
 #ifndef STRATA_USE_HIP

@@ -495,7 +495,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
   if(STRATA_ENABLE_CUDA)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
     # Volta-only (cc 7.0) and gated on STRATA_EXPERIMENTAL_SM60; the path itself stays opt-in (STRATA_GDN_CHUNK).
-    target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
+    target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu src/prefill/dense_q8_tc.cu)
   endif()
   if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE STRATA_HIPBLASLT_AVAILABLE=1)
@@ -522,6 +522,13 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(kv_host_dma_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME kv_host_dma_parity COMMAND kv_host_dma_parity)
     set_tests_properties(kv_host_dma_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  if(STRATA_BUILD_TESTS AND STRATA_ENABLE_CUDA)
+    add_executable(dense_q8_tc_test src/prefill/dense_q8_tc_test.cu)
+    target_include_directories(dense_q8_tc_test PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(dense_q8_tc_test PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME dense_q8_tc_test COMMAND dense_q8_tc_test)
+    set_tests_properties(dense_q8_tc_test PROPERTIES SKIP_RETURN_CODE 77)
   endif()
 
   # DFlash2 drafter tools (not built by default: cmake --build <dir> --target dflash2_parity dflash2_gemm_bench dflash2_attn_bench): the drafter against
