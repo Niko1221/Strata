@@ -55,6 +55,16 @@ assertions that fail without the fixes. `py_compile` on `control/setup.py` and
 `control/tools/strata_mcp.py` exits 0; every touched `strata_control` module imports under
 Control's bundled interpreter.
 
+**What the catalog check does and does not prove.** Qwen4's presence was read from the
+installed app's live catalog (`/api/native`: 13 families, `qwen4exp_q4_lite` with its six
+quants, no page errors) — the same catalog the Models list renders from. Picking it in the
+running desktop UI was *not* observed at that point: the installed screen bundle (0.11.5) and
+the desktop binary (0.11.0) were from different releases, and the app's own start-up gate
+(`app/host/src/lib/build-identity.ts`) held the UI back with "The desktop (0.11.0) and screen
+(0.11.5) are from different releases". The desktop was then restored to a matched pair and its
+UI confirmed rendering normally in a browser. Selecting a Qwen4 size in that UI still awaits
+weights on this PC.
+
 **Not verified.** No Qwen4 weights are on this PC, so no Qwen4 inference has been run; the
 model's presence and selectability in the live catalog are confirmed. The Playwright
 end-to-end run (`app/host/tests/browser/inkling-local-import.mjs`) reached the engine and
