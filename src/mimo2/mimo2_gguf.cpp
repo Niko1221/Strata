@@ -183,6 +183,8 @@ std::string read_geometry(const GgufFile& meta, Geometry& g) {
     g.rope_dims = (int64_t) meta.get("mimo2.rope.dimension_count")->u;
     g.rms_eps = meta.get("mimo2.attention.layer_norm_rms_epsilon")->num();
     if (const MetaValue* v = meta.get("mimo2.attention.value_scale")) g.value_scale = v->num();
+    if (const MetaValue* v = meta.get("mimo2.rope.freq_base")) g.rope_freq_base = v->num();
+    if (const MetaValue* v = meta.get("mimo2.rope.freq_base_swa")) g.rope_freq_base_swa = v->num();
 
     if (const MetaValue* v = meta.get("tokenizer.ggml.tokens")) {
         if (v->type != MetaType::ARRAY || v->count == 0) return "tokenizer.ggml.tokens is not a token list";

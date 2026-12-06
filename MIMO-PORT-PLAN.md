@@ -58,3 +58,45 @@
 - M4: server 集成 + opencode connect 双 PASS
 - M5: 多模态 + 调优阶梯 + 验收套件全绿
 - M6: 文档 (EN+CN) + fork 推送 (github.com/zhuxm-ai/Strata)
+
+## 6. 里程碑记录
+
+### M2/W2+W3 图实现 + 微型对拍 (2026-12-06, 绿)
+
+**交付物** (`src/mimo2/`):
+- `mimo2_graph.hpp/.cpp` — 图语义层 + CPU 参考实现: fused qkv 行段拆分 (q 64×192 | k kv×192 | v kv×128,
+  索引数学零拷贝) → GQA → partial RoPE (前 64 维半对旋转, 全注意力 1e7 / SWA 1e4 双基) → SWA-128 窗口
+  (ring 状态, 槽 = pos % window) + sink 列 softmax (SWA 层) → value×0.707 (入缓存前, HF 逐位同序) → o_proj;
+  MoE: sigmoid → noaux_tc 选择 (score+bias 的 top-8, n_group=1) → norm_topk_prob (bare score / (Σ+1e-20))
+  → 专家 silu MLP 加权聚合; 预填按 chunk 分批 (默认 128), 解码单 token, 同一 KV 状态; MTP 块跳过。
+- `mimo2_kernels.cuh/.cu` — 设备核 (sm_70 编译验证, GPU 恢复后由 dev_test 跑): partial rope / GQA 窗口
+  注意力 (含 sink, ring 与全量两种 KV 读法) / sigmoid noaux_tc 路由。专家 GEMM 走 ds4_iq (tg/td 逐角色)。
+- `mimo2_parity.py` — 教师: 微型 MiMo (5 主层 [full+dense, SWA+MoE ×3, full+MoE] + 1 MTP 跳过块,
+  D=64, 8 头, d_k 48/d_v 32, rope 16, window 16, 16 专家 top-8, 全部 mimo 特有解剖按真实比例缩小),
+  写 mimo2 GGUF (F32 与 BF16 两种 lane, 元数据键与张量命名同 93.8GB 源), HF remote-code CPU 前向
+  (transformers 5.3.0 经 PYTHONPATH 遮蔽) 出参考 logits + 逐层 hidden (预填 32 + 逐 token 解码 8 步)。
+- `mimo2_graph_test.cpp` — 对拍闸门 (逐层 + 全 logits + argmax)。
+- `mimo2_load_test.cpp` 增补: 真实文件的 GraphCfg 读入门 (39 SWA sink / 47 MoE / freq 1e7·1e4)。
+
+**对拍结果** (容差纪律: F32 绝对 atol, BF16 以相对规模计 — 见 test 内注释):
+- F32 (纯数学闸门): 逐层 worst |Δ| ≤ 2.9e-6 (atol 1e-2), 预填 32×512 logits worst 1.5e-6,
+  解码 8 步 worst 1.2e-6, argmax 40/40 全合。
+- BF16 (舍入链, `--bf16`): 逐层 worst ≤ 1.6% of scale (bar 2%), 解码 0.7%, argmax 教师选择全落在
+  引擎 top-2 (可判位 32/32; 位置 19 教师自身 top-2 gap=0 平手)。残差已定性: 稀疏 (0.5%→11% 逐层复利)、
+  绝对主导 (GEMM 噪声底 = 输入 ULP × 权重), 是不同累加顺序下的 bf16 边界翻转, 非语义错误 —
+  F32 闸门 3e-6 证明语义全对。
+- chunk 透明性: chunk 7 / 16 / 64 三档同 PASS (分块纯实现细节)。
+
+**编译**: STRATA_BUILD_MIMO2=ON + STRATA_ENABLE_CUDA=ON (sm_70-real, STRATA_EXPERIMENTAL_SM60) 全绿:
+strata_mimo2_impl / mimo2_load_test / mimo2_graph_test / strata_mimo2_cuda / mimo2_dev_test
+(无卡环境 SKIP, 设备验证待 GPU 恢复)。W1 闸门在 93.8GB IQ2_Mix 真实文件复验 PASS (0 失败)。
+
+**W1 增补** (同提交): Geometry 补 `rope_freq_base` / `rope_freq_base_swa` (真实文件键
+`mimo2.rope.freq_base[_swa]`, 源模型 1e7/1e4 分层基 — 引擎此前未见); `expert_gating_func` 键按
+llama.cpp 整数枚举读 (2=sigmoid), 兼容字符串形式。
+
+**未决 (移交 W4 设备路径)**: ① 真实文件的 KV 双精度问题不存在——设备路径 KV 落 BF16/F16 时
+partial-rope 后的 K 与 ×0.707 后的 V 的舍入需与 CPU 参考对拍 (dev_test 扩展); ② 专家 blob 打包
+(ffn_*_exps 三张量 → ds4_iq 的 plan/tr 布局) 在加载侧, 属 W4; ③ MTP 跳过已验证, glm_mtp 式后续
+处理 (draft 路径) 未做; ④ HF 侧 sinks 只在 SWA 层 + MTP 的拓扑已从真实文件证实, 设备核按
+"sinks 张量存在即加列" 通用处理。

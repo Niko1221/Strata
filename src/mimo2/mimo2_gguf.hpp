@@ -80,6 +80,8 @@ struct Geometry {
     int64_t rope_dims = 0;      // 64 of 192 (partial_rotary_factor 0.334)
     double value_scale = 1.0;   // 0.707
     double rms_eps = 0.0;       // 1e-6
+    double rope_freq_base = 1e4;      // mimo2.rope.freq_base (1e7 on the source: the full-attention layers)
+    double rope_freq_base_swa = -1.0; // mimo2.rope.freq_base_swa (1e4 there); < 0: the full layers' base
     std::vector<int32_t> kv_heads;     // per layer (4: full attention, 8: SWA)
     std::vector<int32_t> swa_pattern;  // per layer (1: SWA, 0: full)
     /// The fused qkv row width of layer l: 64*192 + kv*(192 + 128).

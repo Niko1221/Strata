@@ -9,6 +9,8 @@
 // Reads only: the shards are mmapped, and the pages touched are the headers plus a few sample tensors.
 #include "mimo2_gguf.hpp"
 
+#include "mimo2_graph.hpp"
+
 #include "strata/artifact/dequant.hpp"
 
 #include <algorithm>
@@ -309,6 +311,28 @@ int main(int argc, char** argv) {
 
     // ---- the layout plan
     {
+        // the W2 graph's configuration read (the geometry plus the metadata keys the graph consumes: the rope
+        // bases, the gating func; the per-layer sinks/MoE presence from the tensors)
+        std::string cfg_err;
+        const strata::mimo2::GraphCfg gc = strata::mimo2::GraphCfg::from(g, *model, 128, cfg_err);
+        check(cfg_err.empty(), "graph cfg reads: " + (cfg_err.empty() ? std::string("ok") : cfg_err));
+        if (cfg_err.empty()) {
+            check(gc.n_layer == g.n_layer && (int) gc.layers.size() == (int) g.n_layer,
+                  "graph cfg: every trunk layer configured");
+            int64_t swa = 0, sink = 0, moe = 0;
+            for (const auto& lc : gc.layers) {
+                swa += lc.swa;
+                sink += lc.sinks;
+                moe += lc.moe;
+            }
+            std::printf("  graph cfg: %lld SWA layers, %lld with sinks, %lld MoE layers, chunk %d, "
+                        "freq_base %.3g / swa %.3g\n",
+                        (long long) swa, (long long) sink, (long long) moe, gc.chunk, gc.freq_base,
+                        gc.freq_base_swa);
+            check(moe == 47 && sink == 39, "graph cfg: 47 MoE layers, 39 sink layers (the trunk's SWA ones; "
+                                           "the MTP blocks' own sinks are not trunk layers)");
+        }
+
         const strata::mimo2::Plan plan =
             strata::mimo2::plan_layout(*model, g, vram_gb * 1024ULL * 1024ULL * 1024ULL);
         check(plan.error.empty(), "plan: " + (plan.error.empty() ? std::string("every tensor placed") : plan.error));

@@ -1237,19 +1237,33 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
   endif()
 
-  # MiMo-V2.6-Flash (mimo2): the fifth engine path (MIMO-PORT-PLAN.md).  W1 is the weights' side only: the GGUF
-  # read in place (the shards through strata_artifact's GgufModel), the tensors classified into the ds4_gguf lanes,
-  # the device/CPU placement planned by the type_on_device semantics, and the MXFP4 rows' BF16 conversion.  No CUDA
-  # yet (the W2 attention graph and the W3 expert path bring the kernels); OFF by default, like the other paths.
+  # MiMo-V2.6-Flash (mimo2): the fifth engine path (MIMO-PORT-PLAN.md).  W1: the GGUF read in place (the shards
+  # through strata_artifact's GgufModel), the tensors classified into the ds4_gguf lanes, the device/CPU placement
+  # planned by the type_on_device semantics, the MXFP4 rows' BF16 conversion.  W2/W3: the graph semantics layer
+  # (mimo2_graph: the CPU reference the parity gate pins to the HF teacher) and the device kernels the engine's
+  # own attention needs (partial rope, the SWA sink attention, the sigmoid noaux_tc router; the expert GEMMs stay
+  # ds4_iq's).  OFF by default, like the other paths.
   option(STRATA_BUILD_MIMO2 "Build the MiMo-V2.6-Flash path skeleton (strata_mimo2_impl)" OFF)
   if(STRATA_BUILD_MIMO2)
-    add_library(strata_mimo2_impl STATIC src/mimo2/mimo2_gguf.cpp)
+    add_library(strata_mimo2_impl STATIC src/mimo2/mimo2_gguf.cpp src/mimo2/mimo2_graph.cpp)
     target_include_directories(strata_mimo2_impl PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
                                ${CMAKE_CURRENT_SOURCE_DIR}/src/mimo2)
     target_link_libraries(strata_mimo2_impl PUBLIC strata_artifact)
     # the W1 gate: opens a real model's shards, checks the inventory and the layouts, dequant-samples every type
     add_executable(mimo2_load_test EXCLUDE_FROM_ALL src/mimo2/mimo2_load_test.cpp)
     target_link_libraries(mimo2_load_test PRIVATE strata_mimo2_impl)
+    # the W2/W3 gate: the CPU reference graph against the HF teacher's dump (mimo2_parity.py makes both inputs)
+    add_executable(mimo2_graph_test EXCLUDE_FROM_ALL src/mimo2/mimo2_graph_test.cpp)
+    target_link_libraries(mimo2_graph_test PRIVATE strata_mimo2_impl)
+    if(STRATA_ENABLE_CUDA)
+      # the W2/W3 device kernels (partial rope, the SWA sink attention, the router): the expert GEMMs they sit
+      # beside are ds4_iq's.  Compile-validated here while the cards are down; the run gate is mimo2_dev_test.
+      add_library(strata_mimo2_cuda STATIC src/mimo2/mimo2_kernels.cu)
+      target_include_directories(strata_mimo2_cuda PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include
+                                 ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+      add_executable(mimo2_dev_test EXCLUDE_FROM_ALL src/mimo2/mimo2_dev_test.cpp)
+      target_link_libraries(mimo2_dev_test PRIVATE strata_mimo2_cuda CUDA::cudart)
+    endif()
   endif()
 
   if(STRATA_ENABLE_HIP)
