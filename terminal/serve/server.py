@@ -4265,6 +4265,20 @@ def hip_gpu_archs(root: str = "/sys/class/kfd/kfd/topology/nodes") -> dict[int, 
     return out or None
 
 
+def engine_build_backend(cfg: dict) -> str | None:
+    """The backend the engine package was built for (its BUILD.json "backend": "hip", "cuda", ...); None when it cannot be read."""
+    exe = str(cfg.get("exe") or "")
+    if not exe or exe.startswith("component:"):
+        return None
+    if not os.path.isabs(exe):
+        exe = os.path.join(cfg.get("cwd") or ".", exe)
+    try:
+        b = json.loads((Path(exe).parent / "BUILD.json").read_text(encoding="utf-8-sig")).get("backend")
+    except (OSError, ValueError, AttributeError):
+        return None
+    return b if isinstance(b, str) and b else None
+
+
 def gpu_vram_mib(indices: list[int], hip: bool = False) -> dict[int, int] | None:
     """Total VRAM of each card in MiB (NVML / amdgpu sysfs); None when any of them cannot be read."""
     try:
@@ -5656,7 +5670,7 @@ class Service:
                                                     "prefill_tok_s_mean": self._prefill_tok_s_mean()},
                                        gpu_index=int(getattr(self, "gpu_index", 0) or 0),
                                        gpu_indices=getattr(self, "gpu_indices", None),
-                                       amd=getattr(self, "backend", None) == "hip")
+                                       amd=(getattr(self, "backend", None) or getattr(self, "monitor_backend", None)) == "hip")
             if getattr(self, "engine", None) is not None and hasattr(self.engine, "gpu_busy"):
                 # #1317 / #6473: the quick frozen-engine check does not end an engine whose GPU is busy (a long prompt
                 # chunk on a slow card, or one active stage of a multi-GPU split, keeps a GPU at work while the host sleeps)
@@ -10464,6 +10478,9 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
     svc.terminal_configured_split = (layer_split_value(cfg) if a.engine == "strata" and layer_split_of(cfg)
                                      else None)
     svc.backend = cfg.get("backend")                    # "hip": the AMD cards' readings come from sysfs (#301)
+    # the Monitor's backend only: a config without "backend" (start_strata_qwen4.ps1's) still runs a HIP engine, whose BUILD.json says so;
+    # svc.backend, which the VRAM checks read, stays the config's
+    svc.monitor_backend = svc.backend or (engine_build_backend(cfg) if a.engine == "strata" else None)
     if a.config:
         svc.config_path = a.config                      # #564: the web page's Settings view
     if a.config:                                        # the Chat settings shared with other apps, from last time
