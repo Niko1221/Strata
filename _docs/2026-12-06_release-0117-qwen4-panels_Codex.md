@@ -89,3 +89,10 @@ cmd /c run-shell-build.cmd                       # UI + tauri build --no-bundle
 - 最初のブリッジは `sourceFamily` も上流 id に正規化しており、実機検証でユーザー指摘通り **`Family must be one of: … (got 'qwen4-35b-a3b')`** が発生。`/api/native/plan`・`/api/native/operations` は Control の family リスト（`qwen4_35b.py: FAMILY = "qwen4exp_q4_lite"`）で検証するため。
 - 修正: 表示グループの `family` だけ上流 id にし、`sourceFamily` はカタログ本来の id を保持（`values.family = selectedSize?.sourceFamily` がそのままサーバーへ渡るため）。`catalogVersionLabel` の GGUF 判定は `/^qwen4/i` に緩和、`PICTURE_FETCH_FAMILIES` に arch id を追加、`NativeSettings` の Qwen4 判定も arch-id family と `qwen4-35b` サイズ id に対応。
 - 検証: `tsc --noEmit` exit 0、対象 7 テストファイル合計 **44/44 pass**。GUI 検証は安定クラス名（`.native-qwen4-plan` の `.native-choice__label`）で言語非依存に変更（実機 UI は日本語のため英語ラベル照合は常時 false だったのは検証側の欠陥）。`/api/native/plan` への wire チェックスクリプト（plan のみ、ダウンロード無し）も追加。
+
+## 追記4（0.11.8 への semver バンプと未解決ギャップ）
+
+- ユーザー指示で **0.11.8** にバンプ（機能修正 2 件を 0.11.7 としたため）。`bump_hakua_product_version.py --set 0.11.8` → `OK product sources match 0.11.8`、`release_manifest --check` → `ok (0.11.8, engine 0.11.8)`、Control 再ステージ → `strata 0.11.8 (build 0.8.0)`、commit `bfe896e6f` push 済み。
+- bump スクリプトは README の節見出し（`## What changed in 0.11.7`）も 0.11.8 に置換するため、README 構成を手動で再構成（0.11.8=実機発見の修正 2 件、0.11.7=パネル移植、0.11.6=ファミリー選択可能）。
+- **未解決ギャップ（正直に記録）**: ライブカタログの Qwen4 サイズ（MouseWurX GGUF の Q8_0 等、feed family 経由）には上流の `size.qwen4` fit オブジェクトが付かない（フォークの `strata_mcp.py` に上流 v0.2.26 の `qwen4_visible`/`qwen4_fit_row`/`qwen4_program_row` が未 port のため）。その結果 `Qwen4Plan` パネルは実機では描画されない（`selectedSize?.qwen4` が null）。会話コンテキストのメニューは lib フォールバック（`qwen4Contexts`）で機能。次のステップはフォークの Control feed 経路への fit-row 移植。
+- リリースノート/README/HAKUA_RELEASE はパネル未描画を「Still open」として明記。
