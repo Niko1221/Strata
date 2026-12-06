@@ -53,6 +53,45 @@ __global__ void __launch_bounds__(256) k_hc_norm_rot(const float* __restrict__ h
     }
 }
 
+// grid (hc, N), block 256: fused hc_inject (h += y * 2*sigmoid(raw_inj/hc)) + k_hc_norm_rot (h -> hn, rot = FWHT-128(hn))
+__global__ void __launch_bounds__(256) k_hc_inject_norm_rot(float* __restrict__ h, const float* __restrict__ y, const float* __restrict__ raw_inj, const float* __restrict__ w, int hc, int D, float eps, float* __restrict__ hn, float* __restrict__ rot) {
+    __shared__ float sh[32];
+    __shared__ float tile[2048];
+    const size_t t = static_cast<size_t>(blockIdx.y);
+    const int c = blockIdx.x;
+    const size_t base = (t * hc + c) * D;
+    const size_t wb = static_cast<size_t>(c) * D;
+    const float wgt = 2.0f / (1.0f + expf(-raw_inj[t * hc + c] / static_cast<float>(hc)));
+    float ss = 0.0f;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = h[base + d] + y[t * D + d] * wgt;
+        h[base + d] = v;
+        tile[d] = v;
+        ss += v * v;
+    }
+    for (int off = 16; off >= 1; off >>= 1) ss += __shfl_xor_sync(0xFFFFFFFFu, ss, off);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) sh[warp] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    for (int i = 0; i < (blockDim.x >> 5); ++i) tot += sh[i];   // fixed order
+    const float r = rsqrtf(tot / static_cast<float>(D) + eps);
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        const float v = tile[d] * r * (1.0f + w[wb + d]);
+        hn[base + d] = v;
+        tile[d] = v;
+    }
+    __syncthreads();
+    for (int sl = warp; sl < D / 128; sl += (blockDim.x >> 5)) {
+        float v[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) v[i] = tile[sl * 128 + lane * 4 + i];
+        dk::fwht128_warp(v, lane);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) rot[base + sl * 128 + lane * 4 + i] = v[i];
+    }
+}
+
 // one row per block of 4 warps over a packed S8_K matrix with nsb = K / 256 superblocks split over the 4 warps; block b < rows_a reads matrix A, else matrix B; NT tokens share the weight reads
 template <int NT>
 __global__ void __launch_bounds__(128) k_s8_split2(const int8_t* __restrict__ qa, const float* __restrict__ epa, int rows_a, const int8_t* __restrict__ qb, const float* __restrict__ epb, int rows_b, int K,
@@ -511,6 +550,10 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N) { return hc == 4 && D ==
 
 void hc_norm_rot(const float* h, const float* w, int N, int hc, int D, float eps, float* hn, float* rot, cudaStream_t s) {
     k_hc_norm_rot<<<dim3(hc, N), 256, 0, s>>>(h, w, hc, D, eps, hn, rot);
+}
+
+void hc_inject_norm_rot(float* h, const float* y, const float* raw_inj, const float* w, int N, int hc, int D, float eps, float* hn, float* rot, cudaStream_t s) {
+    k_hc_inject_norm_rot<<<dim3(hc, N), 256, 0, s>>>(h, y, raw_inj, w, hc, D, eps, hn, rot);
 }
 
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
