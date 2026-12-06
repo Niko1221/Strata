@@ -700,11 +700,11 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
     static const bool kq = [] { const char* v = std::getenv("STRATA_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
     // BW-4 (0.2.17): on an AVX-512 VNNI CPU the same rows in 512-bit lanes (kq_avx512.cpp): the integer part of a Q4_K block on vpdpbusd / vpdpwssd, the weights decoded once per row
-    // for every token of the group.  Bit-exact against the per-token dot (kq512_ok checks that on first use, per build); STRATA_NO_KQ512=1 never takes them, STRATA_KQ512_MIN=N: from N tokens on (default 8 = the prompt share's jobs; the 2-7 token groups of a decode window ran 1-6% slower on the rows at floors 3 and 4 on a Xeon 8352V, level at 8).
+    // for every token of the group.  Bit-exact against the per-token dot (kq512_ok checks that on first use, per build); STRATA_NO_KQ512=1 never takes them, STRATA_KQ512_MIN=N: from N tokens on (default 8 = the prompt share's jobs; 1 under STRATA_RDNA23=1 on Zen 5 full-width AVX-512 VNNI).
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
     static const bool kq512 = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
-    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 2 : 8);
+    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
     static const bool kq512_gu_ok = kq512 && kq512_ok(12);   // (checked once: the check takes a mutex, and this runs on every pool thread for every row range)
     const bool kq512_rdna_gu_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
         ((f.gu_type == 13 && kq512_ok(13)) || (f.gu_type == 14 && kq512_ok(14)) ||
@@ -856,7 +856,7 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     const bool rdna23_cpu = strata::core::rdna23_cpu_active();
     static const bool kq512 = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
-    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 2 : 8);
+    const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
     static const bool kq512_q51_ok = kq512 && kq512_ok(7), kq512_q80_ok = kq512 && kq512_ok(8);   // (checked once, see native_gu_rows)
     const bool kq512_rdna_d_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
         ((f.d_type == 12 && (int) f.n_ff <= 4096 && kq512_ok(12)) ||

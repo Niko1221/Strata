@@ -4989,11 +4989,18 @@ int main(int argc, char** argv) {
                 setenv(name, val, 0);
 #endif
             };
+            // Give back model file page cache during/after arena fill (page_cache_drop.hpp; Linux only, honors STRATA_NO_ARENA_CACHE_DROP=1).
+            strata::core::arena_cache_drop_flag().store(true, std::memory_order_relaxed);
             // Bitwise-exact decode/prefill/verify defaults for both RX 7900 XT (gfx1100) and RX 6700 XT (gfx1031).
             set_default_env("STRATA_PLE_COMPACT", "1");
             set_default_env("STRATA_PLE_COPY_STREAM", "1");
             set_default_env("STRATA_I8_DEFER", "1");
             set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
+#if !defined(_WIN32)
+            set_default_env("STRATA_ADAPT_OVERLAP", "1");
+#endif
+            set_default_env("STRATA_ADAPT_OVERLAP_RESIDENT", "1");
+            set_default_env("STRATA_PREFILL_ROUTED_STREAM", "1");
             if (card == strata::core::Rdna23Card::Rx6700Xt) {
                 const bool gdn_split_unset = std::getenv("STRATA_GDN_SPLIT") == nullptr;
                 static const char* const kRx6700XtExact[][2] = {
@@ -6669,26 +6676,34 @@ int main(int argc, char** argv) {
             constexpr bool rdna23_ram_guard = false;
 #endif
             if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
-                need + experts_ram + (16ull << 30) > *available) {
-                ple_table.close();
-                pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = false;
-                pio.keepalive_ms = 0;
-                std::string ram_err;
-                if (ple_table.open(o.ple_gguf, ram_err, pio)) {
-                    ple_auto_ram = true;
-                    ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "strata generate: --ple-io mmap (unlocked) chosen for 60 GiB host under STRATA_RDNA23=1 "
-                                         "(table %.1f GiB + experts %.1f GiB + 16.0 GiB headroom > %.1f GiB available; avoids mlock OOM)\n",
+                need + experts_ram + (20ull << 30) > *available) {
+                if (need + experts_ram + (10ull << 30) > *available) {
+                    std::fprintf(stderr, "strata generate: --ple-io direct kept under STRATA_RDNA23=1 "
+                                         "(table %.1f GiB + experts %.1f GiB + 10.0 GiB headroom > %.1f GiB available; "
+                                         "preserves >= 10 GiB MemAvailable)\n",
                                  (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
                                  (double) *available / (1ull << 30));
                 } else {
-                    std::fprintf(stderr, "strata generate: unlocked mmap PLE table failed (%s); keeping direct reads\n",
-                                 ram_err.c_str());
-                    pio = direct_pio;
-                    if (!ple_table.open(o.ple_gguf, err, pio)) {
-                        std::fprintf(stderr, "strata generate: %s\n", err.c_str());
-                        return 1;
+                    ple_table.close();
+                    pio.mode = strata::kernels::PleIo::Mmap;
+                    pio.lock = false;
+                    pio.keepalive_ms = 0;
+                    std::string ram_err;
+                    if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                        ple_auto_ram = true;
+                        ple_lock_by_policy = ple_table.locked();
+                        std::fprintf(stderr, "strata generate: --ple-io mmap (unlocked) chosen for 60 GiB host under STRATA_RDNA23=1 "
+                                             "(table %.1f GiB + experts %.1f GiB <= %.1f GiB available - 10.0 GiB; avoids mlock/swap pressure)\n",
+                                     (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                     (double) *available / (1ull << 30));
+                    } else {
+                        std::fprintf(stderr, "strata generate: unlocked mmap PLE table failed (%s); keeping direct reads\n",
+                                     ram_err.c_str());
+                        pio = direct_pio;
+                        if (!ple_table.open(o.ple_gguf, err, pio)) {
+                            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                            return 1;
+                        }
                     }
                 }
             } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
