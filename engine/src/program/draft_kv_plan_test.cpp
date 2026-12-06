@@ -29,6 +29,19 @@ int main() {
     check(dkv::split_env_on("1"), "1 is on");
     check(dkv::split_env_on("2"), "any other whole number is on");
 
+    check(dkv::split_env_mode(nullptr) == 0, "mode: unset is 0");
+    check(dkv::split_env_mode("0") == 0, "mode: 0 is 0");
+    check(dkv::split_env_mode("off") == 0, "mode: non-numeric is 0");
+    check(dkv::split_env_mode("1") == 1, "mode: 1 is all reads");
+    check(dkv::split_env_mode("2") == 2, "mode: 2 is solo GEN only");
+    check(dkv::split_env_mode("3") == 1, "mode: other nonzero maps to 1");
+    check(!dkv::split_env_allows(0, false) && !dkv::split_env_allows(0, true), "mode 0: allows neither solo nor batch");
+    check(dkv::split_env_allows(1, false) && dkv::split_env_allows(1, true), "mode 1: allows both solo and batch");
+    check(dkv::split_env_allows(2, false) && !dkv::split_env_allows(2, true), "mode 2: allows solo only, skips batch admit");
+    check(!dkv::split_env_blocks_concurrent(0), "mode 0: does not block piped concurrent");
+    check(dkv::split_env_blocks_concurrent(1), "mode 1: blocks piped concurrent");
+    check(!dkv::split_env_blocks_concurrent(2), "mode 2: keeps piped concurrent enabled");
+
     for (const bool env : {false, true})
         for (const bool native : {false, true}) {
             const dkv::Plan p = dkv::plan(true, false, env, native);
