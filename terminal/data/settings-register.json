@@ -45361,6 +45361,30 @@
     "retired_in": ""
    },
    {
+    "name": "STRATA_NVFP4_NTC8_MIN_T",
+    "backends": ["cuda"],
+    "reads": [{"file": "engine/src/kernels/cuda/iq_kernels.cu", "line": 6800, "backend": "cuda", "fn": "getenv"}],
+    "parse": "int",
+    "default_state": null,
+    "code_default": "1",
+    "engine_sets": [],
+    "engine_defaults": [],
+    "launch_files": [],
+    "launch_sets": [],
+    "launch_reads": [],
+    "doc_mentions": [],
+    "first_commit": "",
+    "first_date": "",
+    "since": "",
+    "last_commit": "",
+    "last_date": "",
+    "status": "opt-in",
+    "owner": "kernels/cuda",
+    "note": "Minimum Qwen4 verify width for STRATA_NVFP4_NTC8; unknown caller shapes stay on NTC4 when above 1.",
+    "retire_after": "",
+    "retired_in": ""
+   },
+   {
     "name": "STRATA_NVFP4_PREFETCH",
    "backends": [
     "cpu"

@@ -6853,6 +6853,13 @@ int nvfp4_ntc8_mode() {
     static const int env = [] { const char* v = std::getenv("STRATA_NVFP4_NTC8"); return v ? std::atoi(v) : 0; }();
     return g_nvfp4_ntc8 >= 0 ? g_nvfp4_ntc8 : env;
 }
+bool nvfp4_ntc8_window_ok(int64_t cap_groups, int64_t cap_entries) {
+    static const int min_t = [] { const char* v = std::getenv("STRATA_NVFP4_NTC8_MIN_T"); return v ? std::max(1, std::atoi(v)) : 1; }();
+    if (min_t <= 1) return true;
+    // The serve verifier passes cap = T * Qwen4's eight routed experts as both
+    // capacities. Other callers stay on NTC4 when a threshold was requested.
+    return cap_groups == cap_entries && cap_groups % 8 == 0 && cap_groups / 8 >= min_t && cap_groups / 8 <= 8;
+}
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
@@ -7341,8 +7348,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         bool ntc8_gu = false;
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-        if ((nvfp4_ntc8_mode() == 1 || nvfp4_ntc8_mode() == 2) && L.gu_type == 40 && L.d_type == 40 &&
-            L.n_embd == 2048 && L.n_ff == 512) {
+        if ((nvfp4_ntc8_mode() == 1 || nvfp4_ntc8_mode() == 2) && nvfp4_ntc8_window_ok(cap_groups, cap_entries) &&
+            L.gu_type == 40 && L.d_type == 40 && L.n_embd == 2048 && L.n_ff == 512) {
             static const bool sub16_for_wide = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
             ntc8_gu = sub16_for_wide;
         }
@@ -7532,7 +7539,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         bool ntc8_down = false;
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
         if (em0d == 8 && (nvfp4_ntc8_mode() == 1 || nvfp4_ntc8_mode() == 3) &&
-            L.gu_type == 40 && L.d_type == 40 && L.n_embd == 2048 && L.n_ff == 512) {
+            nvfp4_ntc8_window_ok(cap_groups, cap_entries) && L.gu_type == 40 && L.d_type == 40 &&
+            L.n_embd == 2048 && L.n_ff == 512) {
             static const bool sub8_for_wide = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
             ntc8_down = sub8_for_wide;
         }
