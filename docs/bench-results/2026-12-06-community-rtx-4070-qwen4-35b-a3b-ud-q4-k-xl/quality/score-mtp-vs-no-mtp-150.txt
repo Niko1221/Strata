@@ -1,0 +1,30 @@
+questions answered by every run: 150 / 454
+
+suite                       no-mtp                mtp-k3
+humaneval             50/50  100.0%          50/50  100.0%
+gsm8k                 48/50   96.0%          49/50   98.0%
+mmlupro               44/50   88.0%          44/50   88.0%
+ALL                  142/150  94.7%         143/150  95.3%
+
+MMLU-Pro per category:
+  biology                9/10     9/10
+  business               9/10     9/10
+  chemistry              8/10     8/10
+  computer science       8/10     8/10
+  economics             10/10    10/10
+
+Cost per answer (mean): completion tokens / seconds / tok/s (total tokens / total time) / truncated (finish=length) / errors
+  no-mtp                   409 tok     3.7 s   111.9 tok/s  0 trunc  0 err
+  mtp-k3                   478 tok     3.2 s   147.2 tok/s  0 trunc  0 err
+
+Paired (no-mtp vs mtp-k3):
+  humaneval  only no-mtp:   0  only mtp-k3:   0  McNemar p = 1.000
+             only no-mtp: []
+             only mtp-k3: []
+  gsm8k      only no-mtp:   0  only mtp-k3:   1  McNemar p = 1.000
+             only no-mtp: []
+             only mtp-k3: ['gsm8k/255']
+  mmlupro    only no-mtp:   0  only mtp-k3:   0  McNemar p = 1.000
+             only no-mtp: []
+             only mtp-k3: []
+  ALL        only no-mtp:   0  only mtp-k3:   1  McNemar p = 1.000
