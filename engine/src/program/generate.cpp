@@ -8819,26 +8819,43 @@ int main(int argc, char** argv) {
         return 1;
     }
     bool prefill_head_alias_bound = false;
+    bool prefill_head_alias_df2_bound = false;
     const void* prefill_head_alias_at = nullptr;   // where the head came back the first time (or after the last move, #5188)
     const void* prefill_head_alias_scratch = nullptr;   // and its scratch
     if (o.prefill_head_alias) {
+        const bool df2_alias_ok =
+#if defined(STRATA_HAVE_DFLASH2)
+            use_df2 && !df2_vocab_path().empty();
+#else
+            false;
+#endif
         const char* why = !o.serve ? "it needs --serve"
                         : multi_gpu || !stages.empty() ? "it supports one GPU only"
                         : o.batch > 0 ? "it does not support --batch"
                         : o.pipeline_windows > 0 ? "it does not support --pipeline-windows"
                         : o.short_read > 0 ? "it needs --short-read 0"
                         : o.expert_cache != 1 && o.expert_cache >= 0 ? "it needs --expert-cache 1 or auto"
-                        : o.mtp.empty() ? "it needs --mtp"
+                        : (o.mtp.empty() && !df2_alias_ok) ? "it needs --mtp or --draft dflash2 with --mtp-draft-vocab"
                         : !native_head.loaded() ? "it needs the native output head"
                         : nullptr;
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias is unavailable: %s\n", why);
             return 2;
         }
-        if (!mtp.bind(wt, &native_head, nullptr, err)) {
+        if (!o.mtp.empty() && !mtp.bind(wt, &native_head, nullptr, err)) {
             std::fprintf(stderr, "strata generate: --prefill-head-alias: %s\n", err.c_str());
             return 1;
         }
+#if defined(STRATA_HAVE_DFLASH2)
+        if (df2_alias_ok) {
+            df2_offer_head();
+            if (!df2.bind(wt, &native_head, df2_vocab_path(), err, -1)) {
+                std::fprintf(stderr, "strata generate: --prefill-head-alias (dflash2): %s\n", err.c_str());
+                return 1;
+            }
+            prefill_head_alias_df2_bound = true;
+        }
+#endif
         native_head.unload();
         prefill_head_alias_bound = true;
         std::fprintf(stderr, "strata generate: --prefill-head-alias: the %llu-byte output head is prompt workspace\n",
@@ -13982,7 +13999,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
-        if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
+        if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
             peer.bind_verifier_buffers(0, ver.h_seq(), ver.h_flag(), ver.h_x(), ver.h_ids(), ver.h_ymiss());
@@ -14073,13 +14090,13 @@ int main(int argc, char** argv) {
         if (use_df2) {   // DFlash2 in the serve loop: one card or a layer split (taps gathered onto the drafter's card), one request at a time
             std::string why_not;
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
-            df2_offer_head();
+            if (!prefill_head_alias_df2_bound) df2_offer_head();
             // where the drafter's weights come from: the last stage's card by default (its head rows and embedding path), as the MTP's
             const bool df2_on_last = multi_gpu && last_st != nullptr && !df2_first;
             const bool df2_chain = n_stages > 1;   // the taps come from several verifiers (gather_taps lands them on the drafter's card)
             if (df2.device() != 0 && strata::core::native_embed() != nullptr && strata::core::native_embed()->in_vram()) why_not = "the embedding table sits in CUDA0's VRAM (STRATA_EMBED_VRAM), out of reach of the drafter's card";
             else if (!(df2_chain ? ver.tapping_chain() : ver.tapping())) why_not = "the verifier keeps no taps here";
-            else if (!df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1) ||
+            else if ((!prefill_head_alias_df2_bound && !df2.bind(df2_on_last ? last_st->wt : wt, multi_gpu ? &last_st->head : &native_head, df2_vocab_path(), why_not, df2_first ? last_st->dev : -1)) ||
                      !df2.prepare(df2_chain ? df2.landing() : ver.tap_dev(), why_not) ||
                      !(multi_gpu ? df2_stage_prompt_taps_reserve(why_not) : sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not))) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
