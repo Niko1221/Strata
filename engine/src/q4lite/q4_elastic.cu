@@ -350,7 +350,9 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     cudaMemGetInfo(&freeb, &totalb);
     uint64_t avail = freeb > opt.floor_bytes ? freeb - opt.floor_bytes : 0;
     if (opt.vram_cap_bytes) avail = std::min<uint64_t>(avail, opt.vram_cap_bytes);
-    const int64_t want = std::min<int64_t>(total_chunks_, static_cast<int64_t>(avail / gran_));
+    // (a plain comparison, not std::min<int64_t>: on Windows HIP clang's cuda_wrappers/algorithm min<long long> and MSVC's have the same mangled name)
+    const int64_t fit_chunks = static_cast<int64_t>(avail / gran_);
+    const int64_t want = fit_chunks < total_chunks_ ? fit_chunks : total_chunks_;
     if (want > 0) I.range.map_range(0, want, [] { return 0ull; });
     mapped_ = 0;
     while (mapped_ < total_chunks_ && I.range.mapped(mapped_)) ++mapped_;
