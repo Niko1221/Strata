@@ -106,6 +106,24 @@ and
 | Inkling-2-Mini SQ-20 | 128K / 256K | 23.0 / 23.0 | 0.21 / 0.20 | 31.5 / 31.6 | 7.9 / 7.9 | 1.77 / 1.77 |
 | Hy4-Flash SQ-64 (`0.1.75.2`) | 32K / 128K / 256K | 17.7 / 17.8 / 17.3 | 0.66 / 0.63 / 0.64 | 16.5 / 15.7 / 15.8 | 4.1 / 3.9 / 4.0 | 2.56 / 2.54 / 2.52 |
 
+### Real long-prompt scaling (4K..248K target tokens, `--context 256k`, 1 slot, T=0)
+
+Measured with [`tools/thor/long_prompt_sweep.py`](tools/thor/long_prompt_sweep.py) (unique prefix per repeat,
+`max_tokens=128`, 0 errors across all 21 cells; medians of 2 repeats for Qwen4 / Qwen3.6, 1 repeat with
+`reasoning_effort=no_think` for Hy4). Full records and figure in
+[`docs/bench-results/2026-12-07-community-jetson-thor-sm110-longprompt/`](docs/bench-results/2026-12-07-community-jetson-thor-sm110-longprompt/README.md)
+and [`docs/images/thor-long-prompt-256k.png`](docs/images/thor-long-prompt-256k.png).
+
+| Target | Qwen4-35B-A3B Compact (`n=2`)<br>obs tok · TTFT · Prompt · Decode | Qwen3.6-35B-A3B UD-Q4_K_XL (`n=2`)<br>obs tok · TTFT · Prompt · Decode | Hy4-Flash SQ-64 (`n=1`, `no_think`)<br>obs tok · TTFT · Prompt · Decode |
+| ---: | --- | --- | --- |
+| 4,096 | 3,565 · 4.14 s · 861.2 · 46.41 tok/s | 3,553 · 1.90 s · 1,867.0 · 49.76 tok/s | 3,466 · 11.67 s · 296.9 · 21.86 tok/s |
+| 16,384 | 14,297 · 16.66 s · 858.1 · 46.58 tok/s | 14,285 · 8.61 s · 1,659.2 · 26.25 tok/s | 13,903 · 46.64 s · 298.1 · 20.70 tok/s |
+| 32,768 | 28,532 · 33.89 s · 842.0 · 45.34 tok/s | 28,520 · 18.92 s · 1,507.8 · 13.25 tok/s | 27,748 · 94.75 s · 292.9 · 21.19 tok/s |
+| 65,536 | 57,075 · 69.23 s · 824.4 · 43.78 tok/s | 57,063 · 68.94 s · 827.7 · 7.67 tok/s | 55,509 · 189.86 s · 292.4 · 20.41 tok/s |
+| 131,072 | 114,089 · 140.19 s · 813.9 · 46.76 tok/s | 114,077 · 228.23 s · 499.8 · 4.06 tok/s | 110,960 · 402.26 s · 275.8 · 18.21 tok/s |
+| 200,000 | 174,022 · 217.84 s · 798.9 · 42.79 tok/s | 174,010 · 490.67 s · 354.6 · 2.68 tok/s | 169,251 · 643.81 s · 262.9 · 20.20 tok/s |
+| 248,000 | 215,851 · 275.25 s · 784.2 · 43.37 tok/s | 215,839 · 862.84 s · 250.1 · 2.17 tok/s | 209,934 · 822.80 s · 255.1 · 19.54 tok/s |
+
 The DGX Spark figures are **a different machine running a different engine revision**: upstream's own
 Spark table (`docs/DGX_SPARK_LINUX.md`, Qwen3.8-Flash-Next IQ3_S, engine 0.2.7.1), same suite, same
 protocol. They were not run side by side. The per-cell ratios (Thor ÷ Spark):

@@ -56,8 +56,11 @@ What this fork adds for the Thor: `sm_110` machine code next to `sm_121`, the `5
 actually reports, the CPU-pool and unified-memory fixes the SoC needs, and arm64 builds of the shape engines
 (`strata-hy4`, `strata-q4-lite`, `strata-inkling`). Upstream: issue
 [#4559](https://github.com/Niko1221/Strata/issues/4559), PR [#5592](https://github.com/Niko1221/Strata/pull/5592);
-raw data in [`2026-12-05`](docs/bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md) and
-[`2026-12-06` context sweep](docs/bench-results/2026-12-06-community-jetson-thor-sm110-ctx/README.md),
+raw data in [`2026-12-05`](docs/bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md),
+[`2026-12-06` context sweep](docs/bench-results/2026-12-06-community-jetson-thor-sm110-ctx/README.md), and
+[`2026-12-07` real long-prompt scaling (4K..248K)](docs/bench-results/2026-12-07-community-jetson-thor-sm110-longprompt/README.md)
+([figure](docs/images/thor-long-prompt-256k.png): Qwen4 Compact holds `43.4 tok/s` decode at 216K prompt tokens
+vs `19.5 tok/s` for Hy4-Flash and `2.2 tok/s` for Qwen3.6);
 machine guide in [docs/JETSON_THOR.md](docs/JETSON_THOR.md). Packages on release
 [`v0.2.28-sor`](https://github.com/DobricLilujun/Strata/releases/tag/v0.2.28-sor).
 

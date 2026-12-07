@@ -344,6 +344,26 @@ records (`tools/thor/make_thor_figures.py`), not typed:
   serving suites; passing 900 makes the arm exit with `concurrency must be 1..16, repeat 1..5 and request timeout
   1..600 seconds` and leave no run folder, which is how a whole Hy4 round was once lost.
 
+## Real long-prompt scaling: 4K to 248K target tokens (2026-12-07)
+
+The context sweep above held `standard-v1`'s prompts at 4K / 16K while varying `--context`. To measure real
+prompt filling up to the 256K ceiling, `tools/thor/long_prompt_sweep.py` was run with `--context 256k`,
+1 slot, `T=0`, `max_tokens=128`, and a unique prefix per repeat across 4K / 16K / 32K / 64K / 128K / 200K /
+248K target tokens (observed 3.5K–216K prompt tokens, 0 errors across all 21 cells; `repeats=2` for Qwen4 and
+Qwen3.6, `repeats=1` with `reasoning_effort=no_think` for Hy4). Full tables and raw JSONs:
+[`docs/bench-results/2026-12-07-community-jetson-thor-sm110-longprompt/`](bench-results/2026-12-07-community-jetson-thor-sm110-longprompt/README.md).
+
+![Thor real long-prompt scaling up to 248K target tokens](images/thor-long-prompt-256k.png)
+
+* **Qwen4-35B-A3B Compact** (`.strata`, `0.1.75.2`): prefill stays nearly linear (`861.2 -> 784.2 tok/s`,
+  TTFT `4.14 -> 275.25 s`) and decode stays flat (`42.8–46.8 tok/s`, `43.37 tok/s` at `215,851` prompt tokens).
+* **Qwen3.6-35B-A3B UD-Q4_K_XL** (GGUF, `0.1.75.2`): leads at 4K–32K prefill (`1,867 -> 1,508 tok/s`, TTFT
+  `1.90 -> 18.92 s`), ties Qwen4's TTFT near 57K (`68.94 s` vs `69.23 s`), and slows to `862.84 s` TTFT
+  (`250.1 tok/s`) and `2.17 tok/s` decode at `215,839` tokens.
+* **Hy4-Flash SQ-64** (`.strata`, `0.1.75.2`, `no_think`): slower prefill (`296.9 -> 255.1 tok/s`, TTFT
+  `11.67 -> 822.80 s`), but decode holds steady at `18.2–21.9 tok/s` (`19.54 tok/s` at `209,934` tokens),
+  overtaking Qwen3.6 on both TTFT and decode at 248K target.
+
 ## Limits
 
 One Thor was used. Contexts, memory figures and speeds above are the machine's own, not the Spark's: the Spark's measured settings and
