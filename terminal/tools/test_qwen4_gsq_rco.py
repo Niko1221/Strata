@@ -1,4 +1,4 @@
-"""ISTA-DASLab's GSQ-RCO GGUFs of Qwen4-35B-A3B (IQ2_S, IQ3_XXS) as Control builds (lane ISTA, 0.1.76): the two rows of qwen4_family.GGUF_QUANTS, where their files come from, where they are offered, the draft
+"""ISTA-DASLab's GSQ-RCO GGUFs of Qwen4-35B-A3B (IQ2_S, IQ3_XXS, IQ3_S) as Control builds (lane ISTA, 0.1.76): the three rows of qwen4_family.GGUF_QUANTS, where their files come from, where they are offered, the draft
 layer that is inside the file, the person's own files, the fit numbers, and that nothing the six Unsloth builds do has changed.
 
     python -m pytest tools/test_qwen4_gsq_rco.py
@@ -19,7 +19,7 @@ import setup  # noqa: E402
 from strata_control import model_scan, prepared_files, qwen4_family as F, qwen4_fit  # noqa: E402
 
 UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL")
-GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS")
+GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -56,6 +56,7 @@ class Rows(unittest.TestCase):
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ3_XXS"]["shard1"][1], 15_537_914_144)
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["shard1"][2], "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3")
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ3_XXS"]["shard1"][2], "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d")
+        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ3_S"]["shard1"], ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"))
 
     def test_the_table_is_ISTAs_ngram_q8_0_file_byte_for_byte(self):
         # ISTA's ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf (21,760,487,616 B, sha 537fac73...) is Unsloth's UD-Q6_K_XL shard 2: one pinned file serves both, no new download variant
@@ -73,6 +74,8 @@ class Rows(unittest.TestCase):
         self.assertEqual(F.gguf_trunk_view("UD-Q4_K_XL"), "trunk40.gguf")
         self.assertEqual(F.gguf_trunk_view("GSQ-RCO-IQ2_S"), "trunk40-GSQ-RCO-IQ2_S.gguf")
         self.assertEqual(F.gguf_pack_name("GSQ-RCO-IQ3_XXS"), "pack-GSQ-RCO-IQ3_XXS")
+        self.assertEqual(F.gguf_trunk_view("GSQ-RCO-IQ3_S"), "trunk40-GSQ-RCO-IQ3_S.gguf")
+        self.assertEqual(F.gguf_pack_name("GSQ-RCO-IQ3_S"), "pack-GSQ-RCO-IQ3_S")
         self.assertEqual({F.gguf_mtp_rt_name(b) for b in UD}, {"mtp-rt"})
         self.assertEqual({F.gguf_mtp_rt_name(b) for b in GSQ}, {"mtp-rt-blk40"})
 
@@ -146,6 +149,10 @@ class Fit(unittest.TestCase):
         self.assertEqual(qwen4_fit.gguf_mtp_fetch_bytes("GSQ-RCO-IQ2_S"), 0)                 # nothing to download
         self.assertEqual(qwen4_fit.gguf_vram_min_gib("GSQ-RCO-IQ2_S"), 14.0)
         self.assertEqual(qwen4_fit.gguf_vram_min_gib("GSQ-RCO-IQ3_XXS"), 16.0)
+        self.assertEqual(qwen4_fit.gguf_vram_min_gib("GSQ-RCO-IQ3_S"), 18.0)
+        self.assertEqual(qwen4_fit.gguf_trunk_bytes("GSQ-RCO-IQ3_S"), 16_613_949_728)
+        self.assertEqual(qwen4_fit.gguf_ple_bytes("GSQ-RCO-IQ3_S"), 21_760_487_616)
+        self.assertEqual(qwen4_fit.gguf_mtp_bytes("GSQ-RCO-IQ3_S"), 576 * 2 ** 20)
 
     def test_the_plan_counts_the_576_mib_drafter_not_the_923_mib_one(self):
         with_mtp = qwen4_fit.gguf_plan(24.0, 64.0, ctx=32768, mtp=True, build="GSQ-RCO-IQ2_S")[0]
@@ -301,6 +308,20 @@ class OwnFiles(unittest.TestCase):
             self.assertIsNone(setup.qwen4_gguf_own_file("shard2", folder, "UD-IQ4_XS"))
             (folder / "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf").write_bytes(b"ud")
             self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "UD-IQ4_XS").name, "Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf")
+
+    def test_the_iq3_s_file_is_found_by_its_own_name_and_gets_the_table_of_its_own_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            (folder / "Qwen4-35B-A3B-ngram-Q8_0.gguf").write_bytes(b"q8")
+            self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "GSQ-RCO-IQ3_S").name, "Qwen4-35B-A3B-ngram-Q8_0.gguf")
+            (folder / "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf").write_bytes(b"linked")
+            self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "GSQ-RCO-IQ3_S").name, "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00002-of-00002.gguf")
+            # the IQ3_XXS table link is not the IQ3_S one
+            self.assertEqual(setup.qwen4_gguf_own_file("shard2", folder, "GSQ-RCO-IQ3_XXS").name, "Qwen4-35B-A3B-ngram-Q8_0.gguf")
+        name = F.GGUF_QUANTS["GSQ-RCO-IQ3_S"]["shard1"][0]
+        self.assertEqual(F.build_of_gguf_file(name), "GSQ-RCO-IQ3_S")
+        self.assertEqual(F.build_of_gguf_file("/m/" + F.gguf_trunk_view("GSQ-RCO-IQ3_S")), "GSQ-RCO-IQ3_S")
+        self.assertEqual(F.build_of_gguf_file(F.GGUF_QUANTS["GSQ-RCO-IQ3_XXS"]["shard1"][0]), "GSQ-RCO-IQ3_XXS")
 
     def test_the_scan_knows_both_tables_of_a_gsq_build_and_one_of_an_unsloth_build(self):
         sets = {(s["family"], s["model"]): s for s in model_scan.build_sets(setup)}
