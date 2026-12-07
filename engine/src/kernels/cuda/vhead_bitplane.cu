@@ -909,7 +909,13 @@ int current_cc() {
 #else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) { (void) cudaGetLastError(); return 0; }
-    return strata::cc_of(dev);
+    int mj = 0, mn = 0;
+    if (cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+        cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    return strata::cc_of(mj, mn);
 #endif
 }
 

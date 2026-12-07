@@ -79,13 +79,14 @@ int main() {
                  "STRATA_Q80_ROWS1", "STRATA_EXP_MODE", "STRATA_SIDE_MIXER", "STRATA_DEQUANT_SIDE",
                  "STRATA_QFUSE", "STRATA_LFUSE", "STRATA_PLE_COMPACT", "STRATA_PLE_COPY_STREAM",
                  "STRATA_PF_FUSED_KQ", "STRATA_HC_Q8", "STRATA_PREFILL_CPU_SHARE_NT", "STRATA_PREFILL_NVFP4",
-                 "STRATA_GRAPH_PRIO", "STRATA_LFUSE_PAIR", "STRATA_DF_PLE"}) {
+                 "STRATA_GRAPH_PRIO", "STRATA_LFUSE_PAIR", "STRATA_BATCH_SIDE_MIXER", "STRATA_BATCH_QSA_STREAM_OPT",
+                 "STRATA_BATCH_SLOT_RUNS", "STRATA_DF_PLE"}) {
             unset(k);
         }
     };
 
 #ifdef STRATA_Q4_OPT
-    constexpr size_t kSm120Base = 14;
+    constexpr size_t kSm120Base = 17;
 #else
     constexpr size_t kSm120Base = 12;
 #endif
