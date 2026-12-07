@@ -3297,8 +3297,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 strata::kernels::native_expert_sh9_supported(lay_sh9.fmt[(size_t) l].gu_type, lay_sh9.fmt[(size_t) l].d_type, N, g.n_ff)) {
                 const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
                                 *tsd = v.get("ffn_down_shexp.weight"), *tsgi = v.get("ffn_gate_inp_shexp.weight");
+                // REVIEW-NV S5: the SH9 kernels hard-code the shared expert as 2048 -> 512 -> 2048; check its shape, not only its type
+                // (either axis order: a model whose shared expert has another width must not get the folded route)
+                auto sh9_shape = [](const WeightRef* w) { return (w->ne0 == 2048 && w->ne1 == 512) || (w->ne0 == 512 && w->ne1 == 2048); };
                 if (tsg && tsu && tsd && tsgi && tsg->native_data && tsu->native_data && tsd->native_data &&
-                    tsg->native_type == 8 && tsu->native_type == 8 && tsd->native_type == 8) {
+                    tsg->native_type == 8 && tsu->native_type == 8 && tsd->native_type == 8 &&
+                    sh9_shape(tsg) && sh9_shape(tsu) && sh9_shape(tsd)) {
 #if STRATA_EXPERT_NIBBLE_BUILT
                     sh9_want = !strata::core::nibble::layer(l).on;
 #else
