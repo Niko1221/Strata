@@ -83,15 +83,16 @@ inline bool nv8211_rule(bool hip, int cc, Sm120Sku sku, const char* all_env, con
     return true;
 }
 
-/// The architecture's off switch (nullptr: none of its own; STRATA_NV8211=0 still applies).
-inline const char* nv8211_arch_env_name(int cc) {
+/// The architecture's off switch, read (nullptr: unset, or the architecture has none of its own; STRATA_NV8211=0 still applies).
+/// Each name is a literal getenv so tools/settings_register.py sees it.
+inline const char* nv8211_arch_env(int cc) {
     switch (cc) {
-        case 120: return "STRATA_SM120_PERF";
-        case 121: return "STRATA_SM121_PERF";
-        case 89: return "STRATA_SM89_PERF";
-        case 86: return "STRATA_SM86_PERF";
-        case 70: return "STRATA_SM70_PERF";
-        case 60: case 61: return "STRATA_SM60_PERF";
+        case 120: return std::getenv("STRATA_SM120_PERF");
+        case 121: return std::getenv("STRATA_SM121_PERF");
+        case 89: return std::getenv("STRATA_SM89_PERF");
+        case 86: return std::getenv("STRATA_SM86_PERF");
+        case 70: return std::getenv("STRATA_SM70_PERF");
+        case 60: case 61: return std::getenv("STRATA_SM60_PERF");
         default: return nullptr;
     }
 }
@@ -99,9 +100,8 @@ inline const char* nv8211_arch_env_name(int cc) {
 /// The same rule given the card's properties; reads the environment.
 inline bool nv8211_card(bool hip, int major, int minor, const char* name, int sms, double total_bytes, bool integrated) {
     const int cc = cc_of(major, minor);
-    const char* an = nv8211_arch_env_name(cc);
     return nv8211_rule(hip, cc, sm120_sku(major, minor, name, sms, total_bytes, integrated), std::getenv("STRATA_NV8211"),
-                       an ? std::getenv(an) : nullptr, std::getenv("STRATA_SM120_5070"), std::getenv("STRATA_SM120_UNMEASURED"));
+                       nv8211_arch_env(cc), std::getenv("STRATA_SM120_5070"), std::getenv("STRATA_SM120_UNMEASURED"));
 }
 
 #if defined(STRATA_NV8211_DEVICE_QUERY) || defined(__CUDACC__) || defined(__HIPCC__) || defined(CUDART_VERSION)
