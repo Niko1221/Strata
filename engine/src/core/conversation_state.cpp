@@ -857,7 +857,8 @@ public:
     bool init(SessionReadTarget& target, ConversationStreamStats& stats) {
         stats_ = &stats;
         const char* depth = std::getenv("STRATA_SESSION_READ_QD");
-        target.depth = depth && depth[0] == '2' ? 2 : 4;
+        target.depth = depth && std::strcmp(depth, "2") == 0 ? 2 : 4;
+        if (depth && std::strcmp(depth, "8") == 0) target.depth = 8;
         if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) return false;
         for (size_t i = 0; i < target.depth; ++i) {
             if (cudaMallocHost((void**) &blocks_[i], SessionReadTarget::block_bytes) != cudaSuccess ||

@@ -20,6 +20,17 @@
 #include <string>
 #include <stdexcept>
 #include <system_error>
+#include "session_openzl.hpp"
+#ifdef STRATA_SESSION_OPENZL
+#include "strata/platform/aux_cpus.hpp"
+#include "strata/platform/thread_name.hpp"
+
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <thread>
+
+#endif
 #ifdef STRATA_SESSION_SHA256
 #include <openssl/evp.h>
 #endif
@@ -50,9 +61,13 @@ static_assert(std::numeric_limits<float>::is_iec559 && std::numeric_limits<doubl
 namespace strata::core {
 namespace {
 constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'S', '\x01'};
+constexpr char kOpenZlMagic[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'L', '\x01'};
 constexpr char kEnd[8] = {'S', 'T', 'R', 'S', 'E', 'N', 'D', '\x01'};
 constexpr uint32_t kVersion = 1;
 constexpr size_t kHeader = 64, kTrailer = 16;
+constexpr size_t kFrame = SessionReadTarget::block_bytes;
+constexpr uint64_t frame_count(uint64_t bytes) { return bytes / kFrame + (bytes % kFrame != 0); }
+constexpr uint64_t directory_size(uint64_t payload) { return frame_count(payload) * sizeof(uint32_t) + sizeof(uint64_t); }
 
 // Progress for a transfer: one report after every block that was handed to (or read from) the OS, whatever its size
 // - the last, partial block included - so a small file reports too, and each report follows real movement.
@@ -90,11 +105,11 @@ constexpr size_t kAlign = 4096, kBlock = 16u << 20;
 #ifdef _WIN32
 struct AlignedFree { void operator()(uint8_t* p) const { _aligned_free(p); } };
 using Aligned = std::unique_ptr<uint8_t, AlignedFree>;
-Aligned aligned_block() { return Aligned(static_cast<uint8_t*>(_aligned_malloc(kBlock, kAlign))); }
+Aligned aligned_block(size_t size = kBlock) { return Aligned(static_cast<uint8_t*>(_aligned_malloc(size, kAlign))); }
 #else
 struct AlignedFree { void operator()(uint8_t* p) const { std::free(p); } };
 using Aligned = std::unique_ptr<uint8_t, AlignedFree>;
-Aligned aligned_block() { return Aligned(static_cast<uint8_t*>(std::aligned_alloc(kAlign, kBlock))); }
+Aligned aligned_block(size_t size = kBlock) { return Aligned(static_cast<uint8_t*>(std::aligned_alloc(kAlign, size))); }
 #endif
 
 uint64_t random64() {
@@ -216,6 +231,7 @@ public:
     }
     bool is_open() const { return h_ != INVALID_HANDLE_VALUE; }
     bool direct() const { return false; }
+    bool start_read(bool) { LARGE_INTEGER zero{}; return SetFilePointerEx(h_, zero, nullptr, FILE_BEGIN) != 0; }
     bool write_all(const uint8_t* p, size_t n) {
         while (n) {
             DWORD w = 0;
@@ -392,6 +408,27 @@ public:
     bool is_open() const { return fd_ >= 0; }
     int descriptor() const { return fd_; }
     bool direct() const { return direct_; }
+    bool start_read(bool use_direct) {
+        if (use_direct) try_direct();
+        return true;  // the header and index were read with pread
+    }
+#ifdef STRATA_SESSION_OPENZL
+    bool rewrite_header(const uint8_t* header) {
+        if (direct_ && !leave_direct()) { kind_ = errno_kind(errno); error_ = std::strerror(errno); return false; }
+        size_t done = 0;
+        while (done < kHeader) {
+            const ssize_t n = ::pwrite(fd_, header + done, kHeader - done, (off_t) done);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                kind_ = n < 0 ? errno_kind(errno) : SessionError::io;
+                error_ = n < 0 ? std::strerror(errno) : "short header write";
+                return false;
+            }
+            done += (size_t) n;
+        }
+        return true;
+    }
+#endif
     bool write_all(const uint8_t* p, size_t n) {
         while (n) {
             const ssize_t w = ::write(fd_, p, n);
@@ -560,6 +597,7 @@ public:
     bool finish(bool durable) {
         if (!f_.is_open()) return false;
         check_cancelled();
+        if (!fault_ && used_ && write_fault) fail_with(write_fault);
         if (fault_) { f_.close(); return false; }
         const size_t padded = f_.direct() ? (used_ + kAlign - 1) / kAlign * kAlign : used_;
         std::memset(buf_.get() + used_, 0, padded - used_);
@@ -577,8 +615,14 @@ public:
     std::function<bool()> cancelled;
     uint64_t expected = 0;
     int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
-private:
-    void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
+    uint64_t bytes() const { return total_; }
+#ifdef STRATA_SESSION_OPENZL
+    bool rewrite_header(const uint8_t* header) {
+        if (total_ != used_) return f_.rewrite_header(header);
+        std::memcpy(buf_.get(), header, kHeader);
+        return true;
+    }
+#endif
     bool check_cancelled() {
         if (!cancelled || !cancelled()) return false;
         fault_ = true;
@@ -586,6 +630,8 @@ private:
         fault_msg_ = "cancelled";
         return true;
     }
+private:
+    void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
     bool drain() {
         if (check_cancelled()) return false;
         if (write_fault) { fail_with(write_fault); return false; }
@@ -605,6 +651,7 @@ private:
 
 class FileSource {
 public:
+    using NextBlock = std::function<bool(const uint8_t*&, size_t&, size_t&, SessionError&, std::string&)>;
     FileSource(RawFile& f, uint64_t size, const SessionReadLimits& limits) : f_(f), limits_(limits) {
 #ifdef __linux__
         if (limits.target) async_.emplace(f.descriptor(), size, *limits.target);
@@ -613,7 +660,9 @@ public:
             buf_ = aligned_block();
         expected_ = size;
     }
-    bool ok() const { return asynchronous() || buf_ != nullptr; }
+    FileSource(RawFile& f, const SessionReadLimits& limits, NextBlock next)
+        : f_(f), limits_(limits), next_(std::move(next)) {}
+    bool ok() const { return asynchronous() || buf_ != nullptr || next_; }
     std::string error() const { return error_; }
     SessionError kind() const { return kind_; }
     bool read(void* p, size_t n) {
@@ -653,6 +702,7 @@ private:
             return false;
         }
         at_ = have_ = 0;
+        if (next_) return next_(data_, have_, block_, kind_, error_);
 #ifdef __linux__
         if (async_) {
             if (!async_->next(data_, have_, block_, kind_, error_)) return false;
@@ -684,6 +734,7 @@ private:
     Aligned buf_;
     RawFile& f_;
     const SessionReadLimits& limits_;
+    NextBlock next_;
     const uint8_t* data_ = nullptr;
     size_t at_ = 0, have_ = 0, block_ = 0;
     uint64_t total_ = 0, expected_ = 0;
@@ -694,9 +745,310 @@ private:
 #endif
 };
 
+// The payload is identical in both formats. A OpenZL V1 file stores it as independent
+// 4 MiB blocks, followed by their stored lengths, a directory hash, and the V1 trailer.
+// A length equal to the expected plain length means the block is stored verbatim.
+using session_openzl::Field;
+
+class PayloadSink {
+public:
+    PayloadSink(FileSink& file, bool openzl, uint64_t payload) : file_(file) {
+#ifdef STRATA_SESSION_OPENZL
+        if (openzl) {
+            plain_.resize(kFrame);
+            encoded_.resize(kFrame);
+            lengths_.reserve(static_cast<size_t>(frame_count(payload)));
+            overhead_ = directory_size(payload);
+        }
+#else
+        (void) openzl;
+        (void) payload;
+#endif
+    }
+    uint8_t* span(size_t& room) {
+#ifdef STRATA_SESSION_OPENZL
+        if (!plain_.empty()) {
+            room = kFrame - used_;
+            return plain_.data() + used_;
+        }
+#endif
+        return file_.span(room);
+    }
+    bool commit(size_t n, Field field, size_t offset) {
+#ifdef STRATA_SESSION_OPENZL
+        if (!plain_.empty()) {
+            if (!ranges_.empty() && ranges_.back().field == field &&
+                (field == Field::raw || ranges_.back().field_offset + ranges_.back().bytes == offset))
+                ranges_.back().bytes += n;
+            else
+                ranges_.push_back({field, n, offset});
+            used_ += n;
+            return used_ < kFrame || flush();
+        }
+#endif
+        return file_.commit(n);
+    }
+    bool write(const void* p, size_t n, Field field = Field::raw, size_t offset = 0) {
+#ifdef STRATA_SESSION_OPENZL
+        if (!plain_.empty()) {
+            auto* src = static_cast<const uint8_t*>(p);
+            while (n) {
+                size_t room = 0;
+                auto* dst = span(room);
+                const size_t take = std::min(room, n);
+                std::memcpy(dst, src, take);
+                if (!commit(take, field, offset)) return false;
+                src += take;
+                offset += take;
+                n -= take;
+            }
+            return true;
+        }
+#endif
+        return file_.write(p, n);
+    }
+    bool finish() {
+#ifdef STRATA_SESSION_OPENZL
+        if (!plain_.empty()) {
+            if (used_ && !flush()) return false;
+            if (!compressed_) return true;
+            const size_t bytes = lengths_.size() * sizeof(lengths_[0]);
+            const uint64_t checksum = session_hash64(lengths_.data(), bytes, 0);
+            return file_.write(lengths_.data(), bytes) && file_.write(&checksum, sizeof(checksum));
+        }
+#endif
+        return true;
+    }
+#ifdef STRATA_SESSION_OPENZL
+    bool compressed() const { return compressed_; }
+#endif
+private:
+#ifdef STRATA_SESSION_OPENZL
+    bool flush() {
+        if (file_.check_cancelled()) return false;
+        const size_t n = session_openzl::encode({plain_.data(), used_}, ranges_, {encoded_.data(), used_});
+        ranges_.clear();
+        // Keep V1 until one frame can pay for the directory of the whole file.
+        // Raw frames already written are also valid in the compressed layout.
+        const bool smaller = n && n < used_ && (compressed_ || used_ - n > overhead_);
+        compressed_ |= smaller;
+        const size_t stored = smaller ? n : used_;
+        lengths_.push_back(static_cast<uint32_t>(stored));
+        used_ = 0;
+        return file_.write(smaller ? encoded_.data() : plain_.data(), stored);
+    }
+    std::vector<uint8_t> plain_, encoded_;
+    std::vector<uint32_t> lengths_;
+    std::vector<session_openzl::Range> ranges_;
+    size_t used_ = 0;
+    uint64_t overhead_ = 0;
+    bool compressed_ = false;
+#endif
+    FileSink& file_;
+};
+
+#ifdef STRATA_SESSION_OPENZL
+// The disk reader continues to have I/O in flight while these workers decode
+// earlier blocks. Only the parser reuses a slab, after its DMA fence fires.
+class OpenZlBlockReader {
+public:
+    OpenZlBlockReader(FileSource& disk, const std::vector<uint32_t>& lengths, uint64_t payload,
+                    const SessionReadLimits& limits, uint64_t file_bytes)
+        : disk_(disk), lengths_(lengths), payload_(payload), limits_(limits),
+          target_(limits.target), depth_(target_ ? target_->depth : 1), file_bytes_(file_bytes) {}
+
+    void start() {
+        if (!target_) plain_.resize(kFrame);
+        if (!target_) return;
+        size_t count = 4;
+        if (const char* env = std::getenv("STRATA_SESSION_DECOMPRESS_WORKERS");
+            env && env[0] >= '1' && env[0] <= '8' && !env[1]) count = (size_t) (env[0] - '0');
+        count = std::min(count, depth_);
+        for (; workers_count_ < count; ++workers_count_) {
+            try {
+                workers_[workers_count_] = std::thread([this] { decode(); });
+            } catch (const std::system_error&) {
+                break;  // Any jobs without a worker are decoded inline.
+            }
+        }
+        try {
+            feeder_ = std::thread([this] { feed(); });
+        } catch (const std::system_error&) {
+            // The parser can feed the same bounded queue when no I/O thread is available.
+        }
+        target_->backend += ", openzl " + std::to_string(workers_count_) + " workers";
+    }
+
+    ~OpenZlBlockReader() { stop(); }
+
+    void stop() {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            stopping_ = true;
+        }
+        ready_.notify_all();
+        if (feeder_.joinable()) feeder_.join();
+        for (auto& worker : workers_) if (worker.joinable()) worker.join();
+    }
+
+    bool next(const uint8_t*& data, size_t& bytes, size_t& block, SessionError& kind, std::string& error) {
+        if (consumed_ == lengths_.size()) {
+            kind = SessionError::invalid;
+            error = "truncated OpenZL payload";
+            return false;
+        }
+        if (!consumed_ && !feeder_.joinable()) {
+            for (size_t i = 0; i < depth_; ++i)
+                if (!submit(i, kind, error)) return false;
+        } else if (consumed_ && consumed_ - 1 + depth_ < lengths_.size()) {
+            const size_t previous = (consumed_ - 1) % depth_;
+            if (target_ && target_->recycle && !target_->recycle(previous)) {
+                kind = SessionError::io;
+                error = "staging DMA failed";
+                return false;
+            }
+            if (feeder_.joinable()) {
+                std::lock_guard<std::mutex> lock(mutex_);
+                slots_[previous].done = false;
+                ++released_;
+                ready_.notify_all();
+            } else if (!submit(previous, kind, error)) {
+                return false;
+            }
+        }
+        block = consumed_ % depth_;
+        const auto& slot = slots_[block];
+        if (target_) {
+            std::unique_lock<std::mutex> lock(mutex_);
+            ready_.wait(lock, [&] { return slot.done || feed_failed_; });
+            if (feed_failed_) {
+                if (feed_exception_) std::rethrow_exception(feed_exception_);
+                kind = feed_kind_;
+                error = feed_error_;
+                return false;
+            }
+        }
+        if (!slot.ok) {
+            kind = SessionError::invalid;
+            error = "bad OpenZL block " + std::to_string(consumed_);
+            return false;
+        }
+        data = slot.output;
+        bytes = slot.plain;
+        consumed_bytes_ += slot.stored;
+        ++consumed_;
+        if (limits_.progress) limits_.progress(consumed_bytes_, file_bytes_);
+        return true;
+    }
+
+private:
+    struct Slot {
+        std::vector<uint8_t> input;
+        uint8_t* output = nullptr;
+        size_t stored = 0, plain = 0;
+        bool done = false, ok = false;
+    };
+    static bool unpack(Slot& slot) {
+        return session_openzl::decode({slot.input.data(), slot.stored}, {slot.output, slot.plain});
+    }
+    bool submit(size_t i, SessionError& kind, std::string& error) {
+        if (submitted_ == lengths_.size()) return true;
+        auto& slot = slots_[i];
+        slot.output = target_ ? target_->blocks[i] : plain_.data();
+        slot.plain = (size_t) std::min<uint64_t>(kFrame, payload_ - submitted_ * uint64_t(kFrame));
+        slot.stored = lengths_[submitted_++];
+        const bool compressed = slot.stored < slot.plain;
+        if (compressed && slot.input.empty()) slot.input.resize(kFrame);
+        if (!disk_.read(compressed ? slot.input.data() : slot.output, slot.stored)) {
+            kind = disk_.kind();
+            error = disk_.error();
+            return false;
+        }
+        if (!compressed || !workers_count_) {
+            const bool ok = !compressed || unpack(slot);
+            std::lock_guard<std::mutex> lock(mutex_);
+            slot.ok = ok;
+            slot.done = true;
+            ready_.notify_all();
+        } else {
+            std::lock_guard<std::mutex> lock(mutex_);
+            slot.done = false;
+            queued_ |= 1u << i;
+            ready_.notify_all();
+        }
+        return true;
+    }
+    static void place_helper(const char* name) {
+        strata::platform::name_this_thread(name);
+        // Workers inherit the engine host thread's single CPU at creation.
+        strata::aux_cpus::pin_current_thread();
+        if (!strata::aux_cpus::enabled()) (void) strata::aux_cpus::place_off_host();
+    }
+    void feed() {
+        place_helper("strata-openzl-io");
+        try {
+            while (submitted_ < lengths_.size()) {
+                {
+                    std::unique_lock<std::mutex> lock(mutex_);
+                    ready_.wait(lock, [&] { return stopping_ || submitted_ - released_ < depth_; });
+                    if (stopping_) return;
+                }
+                if (submit(submitted_ % depth_, feed_kind_, feed_error_)) continue;
+                std::lock_guard<std::mutex> lock(mutex_);
+                feed_failed_ = true;
+                ready_.notify_all();
+                return;
+            }
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            feed_exception_ = std::current_exception();
+            feed_failed_ = true;
+            ready_.notify_all();
+        }
+    }
+    void decode() {
+        place_helper("strata-openzl");
+        std::unique_lock<std::mutex> lock(mutex_);
+        for (;;) {
+            ready_.wait(lock, [&] { return stopping_ || queued_; });
+            if (stopping_) return;
+            const size_t i = (size_t) std::countr_zero(queued_);
+            queued_ &= ~(1u << i);
+            auto& slot = slots_[i];
+            lock.unlock();
+            const bool ok = unpack(slot);
+            lock.lock();
+            slot.ok = ok;
+            slot.done = true;
+            ready_.notify_all();
+        }
+    }
+    FileSource& disk_;
+    const std::vector<uint32_t>& lengths_;
+    uint64_t payload_;
+    const SessionReadLimits& limits_;
+    SessionReadTarget* target_;
+    size_t depth_;
+    uint64_t file_bytes_;
+    std::array<Slot, SessionReadTarget::max_blocks> slots_;
+    std::array<std::thread, SessionReadTarget::max_blocks> workers_;
+    std::thread feeder_;
+    std::vector<uint8_t> plain_;
+    std::mutex mutex_;
+    std::condition_variable ready_;
+    unsigned queued_ = 0;
+    size_t workers_count_ = 0, submitted_ = 0, consumed_ = 0, released_ = 0;
+    uint64_t consumed_bytes_ = kHeader;
+    std::exception_ptr feed_exception_;
+    SessionError feed_kind_ = SessionError::io;
+    std::string feed_error_;
+    bool stopping_ = false, feed_failed_ = false;
+};
+#endif
+
 // ---- serialization: the same walk counts (f == nullptr) and writes
 struct Out {
-    FileSink* f = nullptr;
+    PayloadSink* f = nullptr;
     SessionHasher* hash = nullptr;
     uint64_t n = 0;
     bool ok = true, overflow = false;
@@ -704,21 +1056,29 @@ struct Out {
         if (c > UINT64_MAX - n) { overflow = true; ok = false; return; }
         n += c;
     }
-    void raw(const void* p, size_t c) {
+    void raw(const void* p, size_t c, Field field = Field::raw, size_t offset = 0) {
         count(c);
         if (!f || !ok || !c) return;
         if (hash) hash->update(p, c);
-        ok = f->write(p, c);
+        ok = f->write(p, c, field, offset);
     }
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
-    template<class T> void vec(const std::vector<T>& v) { u64(v.size()); raw(v.data(), v.size() * sizeof(T)); }
-    void buffer(const ConversationBuffer& b) {
+    template<class T> void vec(const std::vector<T>& v, Field field) {
+        u64(v.size());
+        raw(v.data(), v.size() * sizeof(T), field);
+    }
+    void buffer(const ConversationBuffer& b, Field field) {
         u64(b.size());
-        b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
+        size_t offset = 0;
+        b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) {
+            raw(p, c, field, offset);
+            offset += c;
+            return ok;
+        });
     }
     // a K/V part pulled from its owner straight into the file block (sizing pass: counted, never read)
-    void source(const SessionKvSource& s, size_t part) {
+    void source(const SessionKvSource& s, size_t part, Field field) {
         const size_t size = s.sizes[part];
         u64(size);
         if (!f) { count(size); return; }
@@ -734,7 +1094,7 @@ struct Out {
             }
             if (hash) hash->update(d, c);
             count(c);
-            ok = ok && f->commit(c);
+            ok = ok && f->commit(c, field, at);
             at += c;
         }
     }
@@ -748,11 +1108,18 @@ void put_kv_header(Out& o, int format, int64_t cells, int64_t heads, int64_t hea
 }
 
 void put_checkpoint(Out& o, const ConversationCheckpoint& c) {
-    o.vec(c.ids);
+    o.vec(c.ids, Field::ids);
     o.u64(c.imgs.size());
     for (const auto& k : c.imgs) { o.i64(k.start); o.u64(k.hash); }
-    o.vec(c.gdn); o.vec(c.ple); o.vec(c.tails); o.vec(c.dead); o.vec(c.block_pos);
+    o.vec(c.gdn, Field::recurrent); o.vec(c.ple, Field::state); o.vec(c.tails, Field::state); o.vec(c.dead, Field::state); o.vec(c.block_pos, Field::ids);
     o.u64(c.used);
+}
+
+Field kv_field(int format, int64_t head_dim, size_t part) {
+    if (part == 4) return Field::state;
+    // STRSESS V1 tags standard and rotated INT8 layouts as 1 and 17.
+    if ((format != 1 && format != 17) || head_dim != 256) return Field::raw;
+    return part < 2 ? Field::kv : Field::scale;
 }
 
 void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKvSource>* sources = nullptr) {
@@ -768,7 +1135,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         o.u64(sources->size());
         for (const auto& k : *sources) {
             put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-            for (size_t part = 0; part < 5; ++part) o.source(k, part);
+            for (size_t part = 0; part < 5; ++part) o.source(k, part, kv_field(k.format, k.head_dim, part));
         }
 #ifdef STRATA_WITH_LOOP
         if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -778,7 +1145,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     o.u64(s.kv.size());
     for (const auto& k : s.kv) {
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-        o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
+        o.buffer(k.k, kv_field(k.format, k.head_dim, 0)); o.buffer(k.v, kv_field(k.format, k.head_dim, 1)); o.buffer(k.k_scale, kv_field(k.format, k.head_dim, 2)); o.buffer(k.v_scale, kv_field(k.format, k.head_dim, 3)); o.buffer(k.pooled, kv_field(k.format, k.head_dim, 4));
     }
 #ifdef STRATA_WITH_LOOP
     if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -932,9 +1299,9 @@ bool has_stage_parts(const SavedConversation& s) {
 // V1 persistent spills use the two reserved words for the rest of the manifest digest.
 // Explicit SAVE and RESTORE keep the original V1 header with zero reserved words.
 // header_hash:u64 (session_hash64 of bytes 0..55, seed 0)
-void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload) {
+void header_bytes(uint8_t* h, const SessionFileIdentity& id, uint64_t payload, bool openzl) {
     std::memset(h, 0, kHeader);
-    std::memcpy(h, kMagic, 8);
+    std::memcpy(h, openzl ? kOpenZlMagic : kMagic, 8);
     const uint32_t version = kVersion, size = kHeader;
     std::memcpy(h + 8, &version, 4);
     std::memcpy(h + 12, &size, 4);
@@ -1362,6 +1729,15 @@ uint64_t session_read_peak_bytes(uint64_t file_bytes) {
     return sat_add(sat_add(sat_add(file_bytes, kBlock), sat_mul(segments, 4096)), uint64_t(1) << 20);
 }
 
+bool session_spill_openzl() {
+#ifdef STRATA_SESSION_OPENZL
+    const char* env = std::getenv("STRATA_SESSION_COMPRESS");
+    return env && std::strcmp(env, "openzl") == 0;
+#else
+    return false;
+#endif
+}
+
 namespace {
 bool write_impl(const std::string& path, const SavedConversation& image, const std::vector<SessionKvSource>* sources,
                 const SessionFileIdentity& id, size_t& bytes, std::string& error, const SessionWriteOptions& opt,
@@ -1378,6 +1754,10 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         return false;
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
+    bool openzl = false;
+#ifdef STRATA_SESSION_OPENZL
+    openzl = opt.openzl;
+#endif
     st.error = SessionError::io;
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
@@ -1404,37 +1784,45 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     f.phase = opt.phase;
     f.cancelled = opt.cancelled;
     f.expected = total;
-    if (f.progress) (*f.progress)(0, total);   // the temporary file exists: the transfer starts
+    if (f.progress) (*f.progress)(0, total);   // compressed writes start with the reservation as their upper bound
     const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
     f.write_fault = injected(fault, "write");
     f.flush_fault = injected(fault, "file_flush");
     uint8_t h[kHeader];
-    header_bytes(h, id, payload);
+    header_bytes(h, id, payload, false);
     bool ok = f.write(h, kHeader);
+    PayloadSink body(f, openzl, payload);
     SessionHasher hash(0);
     Out out;
-    out.f = &f;
+    out.f = &body;
     out.hash = &hash;
     if (ok) put_payload(out, image, sources);
-    ok = ok && out.ok && out.n == payload;
+    ok = ok && out.ok && out.n == payload && body.finish();
     if (ok) {
         const uint64_t ph = hash.digest();
         ok = f.write(&ph, 8) && f.write(kEnd, 8);
     }
-    ok = f.finish(opt.durable) && ok;
+#ifdef STRATA_SESSION_OPENZL
+    if (ok && body.compressed()) {
+        header_bytes(h, id, payload, true);
+        ok = f.rewrite_header(h);
+    }
+#endif
+    f.expected = f.bytes();
+    ok = ok && f.finish(opt.durable);
     std::string why;
     if (!ok) {
         why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
                               : f.error();
         st.error = out.read_failed ? SessionError::io : f.kind();
     } else {
-        if (opt.phase) opt.phase("publish", total);
+        if (opt.phase) opt.phase("publish", f.bytes());
         if (opt.cancelled && opt.cancelled()) {
             why = "cancelled";
             st.error = SessionError::cancelled;
         } else if (pub.publish(why, opt.durable, st, fault)) {
             st.error = SessionError::none;
-            bytes = (size_t) total;
+            bytes = (size_t) f.bytes();
             return true;
         }
     }
@@ -1525,6 +1913,111 @@ bool session_publish_index(const std::string& path, const std::string& data) {
 }
 
 namespace {
+bool parse_session(FileSource& f, uint64_t payload, const uint8_t* trailer, SavedConversation& image,
+                   std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+    SavedConversation parsed;
+    In in{&f, SessionHasher(0), payload, error, limits};
+    if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
+    if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
+    uint8_t t[kTrailer];
+    if (!trailer) {
+        if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }
+        trailer = t;
+    }
+    if (load64(trailer) != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
+    if (std::memcmp(trailer + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
+    if (limits.cancelled && limits.cancelled()) {
+        st.error = SessionError::cancelled;
+        error = "session read cancelled";
+        return false;
+    }
+    image = std::move(parsed);
+    return true;
+}
+
+#ifdef STRATA_SESSION_OPENZL
+bool read_openzl(RawFile& raw, uint64_t size, uint64_t payload, SavedConversation& image, std::string& error,
+               const SessionReadLimits& limits, SessionStatus& st) {
+    const uint64_t count = frame_count(payload);
+    const uint64_t overhead = directory_size(payload);
+    if (!count || size < kHeader + kTrailer + overhead + count || size - kHeader - kTrailer - overhead > payload) {
+        error = "session file: invalid OpenZL block directory size";
+        return false;
+    }
+    SessionReadTarget disk_staging;
+    std::array<Aligned, SessionReadTarget::max_blocks> slabs;
+    SessionReadLimits disk_limits;
+    const uint64_t data_bytes = size - kTrailer - overhead;
+    const uint64_t need = limits.target ? limits.target->depth * 2 * kFrame : 2 * kFrame;
+    if (limits.admit) {
+        const uint64_t parsed = limits.target && limits.target->kv ? 0 : session_read_peak_bytes(payload);
+        std::string why;
+        if (!limits.admit(sat_add(parsed, need + overhead), why)) {
+            st.error = SessionError::memory;
+            error = "session file: " + why;
+            return false;
+        }
+    }
+    std::vector<uint32_t> lengths((size_t) count);
+    uint8_t footer[sizeof(uint64_t) + kTrailer];
+    const size_t directory_bytes = lengths.size() * sizeof(lengths[0]);
+    if (!raw.read_at(data_bytes, reinterpret_cast<uint8_t*>(lengths.data()), directory_bytes) ||
+        !raw.read_at(data_bytes + directory_bytes, footer, sizeof(footer))) {
+        st.error = raw.kind();
+        error = "session file: OpenZL directory read error: " + raw.error();
+        return false;
+    }
+    if (load64(footer) != session_hash64(lengths.data(), directory_bytes, 0)) {
+        error = "session file: OpenZL directory checksum mismatch";
+        return false;
+    }
+    uint64_t stored = 0;
+    for (size_t i = 0; i < lengths.size(); ++i) {
+        if (!lengths[i] || lengths[i] > std::min<uint64_t>(kFrame, payload - i * uint64_t(kFrame))) {
+            error = "session file: invalid OpenZL block length";
+            return false;
+        }
+        stored += lengths[i];  // the sum is bounded by payload
+    }
+    if (data_bytes - kHeader != stored) {
+        error = "session file: OpenZL block lengths do not match the file size";
+        return false;
+    }
+    if (!raw.start_read(!limits.target)) {
+        st.error = SessionError::io;
+        error = "session file: cannot start reading OpenZL payload";
+        return false;
+    }
+    if (limits.target) {
+        disk_staging.depth = limits.target->depth;
+        for (size_t i = 0; i < disk_staging.depth; ++i) {
+            slabs[i] = aligned_block(kFrame);
+            if (!slabs[i]) throw std::bad_alloc();
+            disk_staging.blocks[i] = slabs[i].get();
+        }
+        disk_limits.target = &disk_staging;
+    }
+    FileSource disk(raw, data_bytes, disk_limits);
+    uint8_t header[kHeader];
+    if (!disk.ok() || !disk.read(header, sizeof(header))) {
+        st.error = disk.kind();
+        error = "session file: OpenZL payload read error: " + disk.error();
+        return false;
+    }
+    if (limits.target) limits.target->backend = disk_staging.backend;
+    OpenZlBlockReader reader(disk, lengths, payload, limits, size);
+    reader.start();
+    FileSource f(raw, limits, [&](auto& data, auto& bytes, auto& block, auto& kind, auto& why) {
+        return reader.next(data, bytes, block, kind, why);
+    });
+    const bool ok = parse_session(f, payload, footer + sizeof(uint64_t), image, error, limits, st);
+    reader.stop();
+    if (limits.target) limits.target->wait_us += disk_staging.wait_us;
+    if (ok && limits.progress) limits.progress(size, size);
+    return ok;
+}
+#endif
+
 bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
     error.clear();
@@ -1532,7 +2025,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
     RawFile raw;
     uint64_t size = 0;
-    if (!raw.open_session(path, size, !limits.target)) {
+    if (!raw.open_session(path, size, false)) {
         st.error = raw.refused() ? SessionError::invalid : raw.kind();
         error = "session file: " + path + ": " + raw.error();
         return false;
@@ -1551,16 +2044,15 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
         error = "invalid read staging";
         return false;
     }
-    FileSource f(raw, size, limits);
-    if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     uint8_t h[kHeader];
-    if (!f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
+    if (!raw.read_at(0, h, kHeader)) { st.error = raw.kind(); error = "session file: header read error: " + raw.error(); return false; }
     uint32_t version = 0, hsize = 0;
     uint64_t model = 0, config = 0, payload = 0, hh = 0;
     std::memcpy(&version, h + 8, 4); std::memcpy(&hsize, h + 12, 4);
     std::memcpy(&model, h + 16, 8); std::memcpy(&config, h + 24, 8); std::memcpy(&payload, h + 32, 8);
     std::memcpy(&hh, h + 56, 8);
-    if (std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
+    const bool openzl = std::memcmp(h, kOpenZlMagic, 8) == 0;
+    if (!openzl && std::memcmp(h, kMagic, 8) != 0) { error = "session file: not a Strata session file (magic)"; return false; }
     if (hh != session_hash64(h, 56, 0)) { error = "session file: header checksum mismatch"; return false; }
     if (version != kVersion) { error = "session file: unsupported version " + std::to_string(version); return false; }
     if (hsize != kHeader || std::memcmp(h + 40, id.manifest.data() + 16, 16) != 0) {
@@ -1568,6 +2060,22 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     if (model != id.model) { error = "session file: saved with another model (model fingerprint differs)"; return false; }
     if (config != id.config) { error = "session file: saved with another engine configuration (config fingerprint differs)"; return false; }
+    if (max_size < kHeader + kTrailer || payload > max_size - kHeader - kTrailer) {
+        error = "session file: size " + std::to_string(payload) + " exceeds this engine's limit";
+        return false;
+    }
+    if (openzl) {
+#ifdef STRATA_SESSION_OPENZL
+        if (!read_openzl(raw, size, payload, image, error, limits, st)) return false;
+        bytes = (size_t) size;
+        st.error = SessionError::none;
+        return true;
+#else
+        st.error = SessionError::io;  // A build without OpenZL must leave the persisted entry intact.
+        error = "session file: this build has no OpenZL support";
+        return false;
+#endif
+    }
     if (payload > size || size - kHeader - kTrailer != payload) {
         error = "session file: size " + std::to_string(size) + " does not match the header (" +
                 std::to_string(kHeader + payload + kTrailer) + ")";
@@ -1583,22 +2091,14 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
             return false;
         }
     }
-    SavedConversation parsed;
-    In in{&f, SessionHasher(0), payload, error, limits};
-    if (!get_payload(in, parsed)) { st.error = in.kind; return false; }
-    if (in.left) { error = "session file: payload has " + std::to_string(in.left) + " unparsed bytes"; return false; }
-    uint8_t t[kTrailer];
-    if (!f.read(t, kTrailer)) { st.error = f.kind(); error = "session file: trailer read error: " + f.error(); return false; }
-    uint64_t ph = 0;
-    std::memcpy(&ph, t, 8);
-    if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
-    if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
-    if (limits.cancelled && limits.cancelled()) {
-        st.error = SessionError::cancelled;
-        error = "session read cancelled";
+    if (!raw.start_read(!limits.target)) {
+        st.error = SessionError::io;
+        error = "session file: cannot start reading payload";
         return false;
     }
-    image = std::move(parsed);
+    FileSource f(raw, size, limits);
+    if (!f.ok() || !f.read(h, kHeader)) { st.error = f.kind(); error = "session file: header read error: " + f.error(); return false; }
+    if (!parse_session(f, payload, nullptr, image, error, limits, st)) return false;
     bytes = (size_t) size;
     st.error = SessionError::none;
     return true;

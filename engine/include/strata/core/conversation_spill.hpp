@@ -783,6 +783,7 @@ private:
             need += bytes;
         }
         SessionWriteOptions options;
+        options.openzl = session_spill_openzl();
         options.fault = fault;
         options.cancelled = cancelled;
         {
@@ -890,9 +891,9 @@ private:
         const std::string& b; size_t at = 0; bool bad = false;
         template <class T> T pod() { T v{}; if (bad || at + sizeof v > b.size()) { bad = true; return v; } std::memcpy(&v, b.data() + at, sizeof v); at += sizeof v; return v; }
     };
-    static bool get_ckpt(Rd& r, ConversationCheckpoint& c, uint64_t file_bytes) {
+    static bool get_ckpt(Rd& r, ConversationCheckpoint& c) {
         const uint64_t n = r.pod<uint64_t>();
-        if (r.bad || n > file_bytes || n > (r.b.size() - r.at) / sizeof(int32_t)) return false;
+        if (r.bad || n > (r.b.size() - r.at) / sizeof(int32_t)) return false;
         c.ids.resize((size_t) n);
         std::memcpy(c.ids.data(), r.b.data() + r.at, (size_t) n * sizeof(int32_t));
         r.at += (size_t) n * sizeof(int32_t);
@@ -953,11 +954,11 @@ private:
 #endif
                     f.e.bytes = r.pod<uint64_t>();
                     good = !r.bad && loop_of(f.e) == loop && model == id.model && config == id.config &&
-                           fs::file_size(sess, e2) == f.e.bytes && !e2 && get_ckpt(r, f.e.live, f.e.bytes);
+                           fs::file_size(sess, e2) == f.e.bytes && !e2 && get_ckpt(r, f.e.live);
                     const uint64_t count = good ? r.pod<uint64_t>() : 0;
                     for (uint64_t i = 0; good && i < count; ++i) {
                         ConversationCheckpoint c;
-                        good = get_ckpt(r, c, f.e.bytes);
+                        good = get_ckpt(r, c);
                         if (good) f.e.checkpoints.push_back(std::move(c));
                     }
                     good = good && !r.bad && r.at == b.size();
@@ -977,11 +978,11 @@ private:
                     f.e.used = r.pod<uint64_t>();
                     good = !r.bad && loop_of(f.e) == loop && model == id.model && config == id.config &&
                            manifest == id.manifest && stored_serial == serial &&
-                           fs::file_size(sess, e2) == f.e.bytes && !e2 && get_ckpt(r, f.e.live, f.e.bytes);
+                           fs::file_size(sess, e2) == f.e.bytes && !e2 && get_ckpt(r, f.e.live);
                     const uint64_t count = good ? r.pod<uint64_t>() : 0;
                     for (uint64_t i = 0; good && i < count; ++i) {
                         ConversationCheckpoint c;
-                        good = get_ckpt(r, c, f.e.bytes);
+                        good = get_ckpt(r, c);
                         if (good) f.e.checkpoints.push_back(std::move(c));
                     }
                     const uint64_t keys = good ? r.pod<uint64_t>() : 0;

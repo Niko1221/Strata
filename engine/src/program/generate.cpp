@@ -22249,9 +22249,10 @@ int main(int argc, char** argv) {
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         spill_cost.saw_read(stream_bytes, ms);
                     }
+                    const bool compressed = stats.backend.find("openzl") != std::string::npos;
                     std::fprintf(stderr, "strata serve: conversation cache: streamed %zu SSD tokens, reused %lld, "
-                        "read+verify+H2D %.1f ms (wait %.1f ms, DMA spans %.1f ms, pinned %zu bytes, H2D %zu bytes, %s)\n",
-                        stream_tokens, (long long) resume, ms, stats.wait_ms, stats.dma_ms, stats.pinned_bytes,
+                        "read%s+verify+H2D %.1f ms (wait %.1f ms, DMA spans %.1f ms, pinned %zu bytes, H2D %zu bytes, %s)\n",
+                        stream_tokens, (long long) resume, compressed ? "+decomp" : "", ms, stats.wait_ms, stats.dma_ms, stats.pinned_bytes,
                         stats.h2d_bytes, stats.backend.c_str());
                     if (use_mtp)
                         std::fprintf(stderr, "strata serve: conversation cache: streamed MTP draft K/V %zu bytes\n",

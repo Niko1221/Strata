@@ -472,6 +472,36 @@ int main() {
               error == "snapshot exceeds its SSD quota",
               "the same root exceeds the fractional cap of a 32 GiB tier");
     }
+#ifdef STRATA_SESSION_OPENZL
+    {
+        const auto directory = root / "mixed-codecs";
+        const SessionFileIdentity id{23, 1};
+        ConversationSpill spill;
+        SavedConversation raw, compressed, restored;
+        raw.live.ids = {7, 8, 9};
+        raw.live.gdn.assign(1u << 20, 10);
+        compressed.live.ids.assign(4096, 22);
+        compressed.live.gdn.assign(1u << 20, 50);
+        std::string error;
+        uint64_t raw_serial = 0, compressed_serial = 0;
+        setenv("STRATA_SESSION_COMPRESS", "off", 1);
+        check(spill.open(directory, 10u << 20, error, nullptr, &id) &&
+              spill.put(raw, id, error, &raw_serial), "commit uncompressed V1 to a persistent spill");
+        setenv("STRATA_SESSION_COMPRESS", "openzl", 1);
+        check(spill.put(compressed, id, error, &compressed_serial), "commit OpenZL V1 to the same persistent spill");
+        const auto small = spill.find(compressed_serial);
+        check(small && small->bytes < compressed.live.ids.size(), "spill budget uses compressed bytes");
+        unsetenv("STRATA_SESSION_COMPRESS");
+        spill.close();
+        size_t adopted = 0;
+        check(spill.open(directory, 10u << 20, error, nullptr, &id, &adopted) && adopted == 2,
+              "restart adopts both formats even when the index exceeds compressed size");
+        check(spill.take_serial(raw_serial, id, {}, restored, error) && restored.live.gdn == raw.live.gdn &&
+              spill.take_serial(compressed_serial, id, {}, restored, error) &&
+              restored.live.ids == compressed.live.ids && restored.live.gdn == compressed.live.gdn,
+              "spill reads both formats byte-exact with compression off");
+    }
+#endif
 #ifdef STRATA_SESSION_SHA256
     {
         const auto directory = root / "concurrent-prefix";

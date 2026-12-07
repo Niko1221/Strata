@@ -150,7 +150,29 @@ bool rejects(const fs::path& p, const SessionFileIdentity& id, const char* expec
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#ifdef STRATA_SESSION_OPENZL
+    if (argc == 3) {
+        const SessionFileIdentity identity{11, 22};
+        auto expected = sample();
+        expected.kv.front().format = 1;
+        size_t bytes = 0;
+        std::string error;
+        if (std::strcmp(argv[1], "--write-openzl") == 0) {
+            SessionWriteOptions options;
+            options.openzl = true;
+            check(session_file_write(argv[2], expected, identity, bytes, error, options), "write restart fixture");
+            auto disk = slurp(argv[2]);
+            check(disk.size() >= 80 && std::memcmp(disk.data(), "STRSESL\1", 8) == 0, "fixture uses OpenZL");
+        } else {
+            check(std::strcmp(argv[1], "--read-openzl") == 0, "known test mode");
+            SavedConversation decoded;
+            check(session_file_read(argv[2], identity, decoded, bytes, error) && same(expected, decoded),
+                  "fresh decoder restores every tensor without a profile");
+        }
+        return 0;
+    }
+#endif
     const fs::path dir = fs::temp_directory_path() / ("strata-session-test-" + std::to_string(
         std::chrono::steady_clock::now().time_since_epoch().count()));
     fs::create_directories(dir);
@@ -894,6 +916,109 @@ int main() {
         set_env("STRATA_SESSION_BUFFERED", nullptr);
     }
 #endif
+    {
+        const auto path = dir / "openzl-v1.session";
+        SessionWriteOptions options;
+        options.openzl = true;
+        auto mixed = sample();
+        mixed.kv.front().format = 1;
+        mixed.live.gdn.assign(14u << 20, 12);
+        // Two full blocks of pseudorandom state between compressible blocks.
+        uint32_t rng = 1;
+        for (size_t i = 4u << 20; i < 13u << 20; ++i) {
+            rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+            mixed.live.gdn[i] = static_cast<uint8_t>(rng);
+        }
+        check(session_file_write(path.string(), mixed, id, written, error, options), "write requested OpenZL snapshot");
+        const auto packed = slurp(path);
+        check(written == packed.size(), "write returns physical file size");
+        SavedConversation copy;
+        size_t read = 0;
+        check(session_file_read(path.string(), id, copy, read, error) && read == written && same(mixed, copy),
+              "requested OpenZL writes round trip byte-exact");
+        check(session_file_read(good.string(), id, copy, read, error) && same(original, copy),
+              "same reader still reads the original V1");
+#ifdef STRATA_SESSION_OPENZL
+        check(std::memcmp(packed.data(), "STRSESL\1", 8) == 0 && packed.size() < (11u << 20),
+              "mixed snapshot uses OpenZL framing and saves space");
+        uint64_t payload = 0;
+        std::memcpy(&payload, packed.data() + 32, sizeof(payload));
+        const size_t block = SessionReadTarget::block_bytes;
+        const size_t directory = packed.size() - 24 - 4 * ((payload + block - 1) / block);
+        uint32_t first = 0, second = 0, raw = 0;
+        std::memcpy(&first, packed.data() + directory, 4);
+        std::memcpy(&second, packed.data() + directory + 4, 4);
+        std::memcpy(&raw, packed.data() + directory + 2 * 4, 4);
+        check(first < block && raw == block, "incompressible block is stored verbatim without block expansion");
+        SessionReadLimits too_large;
+        too_large.max_file_bytes = packed.size();
+        check(rejects(path, id, "exceeds this engine's limit", too_large), "check logical size before expanding");
+        auto broken = packed;
+        broken[64] ^= 0xff;
+        const auto damaged = dir / "openzl-damaged.session";
+        spit(damaged, broken);
+        check(rejects(damaged, id, "bad OpenZL block"), "refuse a damaged OpenZL frame");
+        broken = packed;
+        broken[directory] ^= 1;
+        spit(damaged, broken);
+        check(rejects(damaged, id, "directory checksum"), "refuse a damaged OpenZL block directory");
+        broken = packed;
+        broken.resize(broken.size() - block / 2);
+        spit(damaged, broken);
+        check(rejects(damaged, id), "refuse a truncated OpenZL snapshot");
+        broken = packed;
+        broken[64 + first + second + block / 2] ^= 1;
+        spit(damaged, broken);
+        check(rejects(damaged, id, "payload checksum"), "refuse a changed raw block inside a OpenZL snapshot");
+        options.fault = [](const char* step) { return std::strcmp(step, "rename") == 0 ? ENOSPC : 0; };
+        check(!session_file_write(path.string(), original, id, written, error, options) && slurp(path) == packed,
+              "OpenZL publish failure preserves the previous snapshot");
+#ifdef __linux__
+        SessionReadTarget target;
+        target.depth = 4;
+        std::array<std::vector<uint8_t>, SessionReadTarget::max_blocks> staging;
+        for (size_t i = 0; i < target.depth; ++i) {
+            staging[i].resize(block);
+            target.blocks[i] = staging[i].data();
+        }
+        std::vector<uint8_t> gdn(mixed.live.gdn.size()), ple(mixed.live.ple.size());
+        target.restore_live = true;
+        target.live_state = {SessionPart{gdn.data(), gdn.size(), false}, SessionPart{ple.data(), ple.size(), false}};
+        target.transfer = [](const SessionPart& part, size_t offset, const uint8_t* p, size_t n, size_t) {
+            std::memcpy(static_cast<uint8_t*>(part.data) + offset, p, n);
+            return true;
+        };
+        size_t recycles = 0;
+        target.recycle = [&](size_t) { ++recycles; return true; };
+        SessionReadLimits staged;
+        staged.target = &target;
+        set_env("STRATA_SESSION_READ", "pread");
+        set_env("STRATA_SESSION_DECOMPRESS_WORKERS", "4");
+        check(session_file_read(path.string(), id, copy, read, error, staged) &&
+              copy.live.gdn.empty() && gdn == mixed.live.gdn && ple == mixed.live.ple && recycles >= 2 &&
+              target.backend.find("openzl 4 workers") != std::string::npos, "four workers restore mixed blocks into staging");
+        set_env("STRATA_SESSION_DECOMPRESS_WORKERS", "1");
+        check(session_file_read(path.string(), id, copy, read, error, staged) &&
+              target.backend.find("openzl 1 workers") != std::string::npos, "worker count is configurable");
+        broken = packed;
+        broken[64] ^= 0xff;
+        spit(damaged, broken);
+        copy.live.ids = {123};
+        SessionStatus status;
+        check(!session_file_read(damaged.string(), id, copy, read, error, staged, &status) &&
+              status.error == SessionError::invalid && copy.live.ids == std::vector<int32_t>{123},
+              "a bad frame stops the asynchronous workers and preserves the caller's image");
+        target.recycle = [](size_t) { return false; };
+        check(!session_file_read(path.string(), id, copy, read, error, staged, &status) &&
+              status.error == SessionError::io && copy.live.ids == std::vector<int32_t>{123},
+              "a failed DMA fence stops queued decompression before slab reuse");
+        set_env("STRATA_SESSION_DECOMPRESS_WORKERS", nullptr);
+        set_env("STRATA_SESSION_READ", nullptr);
+#endif
+#else
+        check(std::memcmp(packed.data(), "STRSESS\1", 8) == 0, "build without OpenZL writes uncompressed V1");
+#endif
+    }
     fs::remove_all(dir);
     std::printf("conversation_file_test: %d checks passed\n", checks);
     return 0;

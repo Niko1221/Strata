@@ -562,6 +562,17 @@ void full_session(int fmt, int mode, int experts) {
         check(snap_save(checked,view,ss,g,nullptr,err) && checked.live.gdn==no_draft.live.gdn &&
               checked.live.ple==no_draft.live.ple && equal(checked.kv[0],no_draft.kv[0]),
               "pinned restore matches the synchronous live state");
+#ifdef STRATA_SESSION_OPENZL
+        SessionWriteOptions compressed;
+        compressed.openzl = true;
+        check(session_file_write(p1, meta_no_draft, no_draft_sources, id, n1, err, compressed) && n1 < n2,
+              "compress authoritative K/V sources");
+        fill(91);
+        check(streamed_restore(0) == ConversationRestore::restored, "stream OpenZL blocks into CUDA staging");
+        check(snap_save(checked, view, ss, g, nullptr, err) && checked.live.gdn == no_draft.live.gdn &&
+              checked.live.ple == no_draft.live.ple && equal(checked.kv[0], no_draft.kv[0]),
+              "OpenZL staging restores byte-exact CUDA state and K/V");
+#endif
         const auto& boundary = no_draft.checkpoints[0];
         fill(91);
         check(streamed_restore(boundary.ids.size()) == ConversationRestore::restored, "stream an earlier checkpoint");

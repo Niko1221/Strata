@@ -176,7 +176,11 @@ struct SessionWriteOptions {
     std::function<bool()> cancelled;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+    bool openzl = false;               // write OpenZL V1 when built with libopenzl
 };
+
+// The SSD spill's opt-in. Builds without libopenzl always return false.
+bool session_spill_openzl();
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
 // mode 0600 on POSIX), flushes it, renames it over `path` and, on POSIX, flushes the folder (Windows has no folder
@@ -265,7 +269,7 @@ struct SessionPart {
 // before publishing any host metadata. Staging slabs are supplied by the caller.
 struct SessionReadTarget {
     static constexpr size_t block_bytes = 4u << 20;
-    static constexpr size_t max_blocks = 4;
+    static constexpr size_t max_blocks = 8;
     std::array<uint8_t*, max_blocks> blocks{};
     size_t depth = 0;
     std::function<bool(size_t block)> recycle;

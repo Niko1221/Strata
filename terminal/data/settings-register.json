@@ -71622,6 +71622,92 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SESSION_COMPRESS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_file.cpp",
+     "line": 1721,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": "off",
+   "engine_sets": [
+    {
+     "file": "engine/src/core/conversation_spill_test.cpp",
+     "line": 427
+    },
+    {
+     "file": "engine/src/core/conversation_spill_test.cpp",
+     "line": 430
+    },
+    {
+     "file": "engine/src/core/conversation_spill_test.cpp",
+     "line": 434
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:937"
+   ],
+   "status": "opt-in",
+   "owner": "",
+   "note": "Write compressed NVMe snapshots when OpenZL is available. The default writes original V1 files.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SESSION_DECOMPRESS_WORKERS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_file.cpp",
+     "line": 864,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "4",
+   "engine_sets": [
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 996
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 1000
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 1015
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:937"
+   ],
+   "status": "research",
+   "owner": "",
+   "note": "Set the async OpenZL decode worker count from 1 to 8. The default is 4, capped at the read queue depth.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SESSION_GOLDEN_PRINT",
    "backends": [
     "cuda-hip"
@@ -71679,11 +71765,19 @@
    "engine_sets": [
     {
      "file": "engine/src/core/conversation_file_test.cpp",
-     "line": 880
+     "line": 902
     },
     {
      "file": "engine/src/core/conversation_file_test.cpp",
-     "line": 893
+     "line": 915
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 995
+    },
+    {
+     "file": "engine/src/core/conversation_file_test.cpp",
+     "line": 1016
     }
    ],
    "engine_defaults": [],
@@ -71712,20 +71806,21 @@
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
+   "parse": "int",
    "default_state": null,
-   "code_default": null,
+   "code_default": "4",
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/DETAILS.md:935"
+    "docs/DETAILS.md:935",
+    "docs/DETAILS.md:937"
    ],
    "status": "research",
    "owner": "",
-   "note": "Set to 2 to use two 4 MiB pinned slabs instead of four for async snapshot restore.",
+   "note": "Set the async snapshot restore queue to 2, 4, or 8 pinned 4 MiB slabs. The default is 4.",
    "retire_after": "",
    "retired_in": ""
   },
