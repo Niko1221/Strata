@@ -288,28 +288,42 @@ bool iq256_supported(int type) noexcept {
 
 bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
 bool kq512_supported(int type) noexcept { return type == 12 || type == 13 || type == 14 || type == 7 || type == 8; }
+// STRATA_RDNA23's int8 CPU expert (kq_avx512.cpp i8_cpu_avx512_*): those kernels are compiled for AVX-512 F/BW/VL/DQ/VNNI/VBMI, so the CPU must
+// have all of them (cpu_avx512_ok(); VNNI alone, as on a Cascade Lake with STRATA_VNNI_TIER=1, is not enough), and the answer comes from here,
+// not from the wide-ISA file (#795)
+bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept {
+    return cpu_avx512_ok() &&
+           (gu_type == 8 || gu_type == 12 || gu_type == 13 || gu_type == 14) &&
+           (d_type == 8 || d_type == 12 || d_type == 13 || d_type == 14);
+}
 
 namespace {
 // BW-4 (0.2.17): the AVX-512 VNNI rows of UD-Q4_K_XL's Q4_K gate/up and Q5_1 / Q8_0 down (kq_avx512.cpp) are the AVX2 contract's one-token dot bit for bit.  They are
 // checked once per type against this build's dot (the quant layer's, or ggml-cpu's) on synthetic blocks - odd and even block counts, 1 to 13 tokens, the SwiGLU of the gate/up
 // rows included - and a mismatch sends the type back to the per-token dot (slower, never different).  STRATA_NO_KQ512=1 never takes them.
-bool kq512_ok(int type) {
+// `direct` = the STRATA_RDNA23 rows (kq512_gu_rows / kq512_rows with direct): checked separately and only when they are used, so a mismatch
+// there never takes the default rows away; the default rows (direct false) get the check they had before (Q4_K gate/up at 256 / 512 / 2560,
+// Q5_1 / Q8_0 down at 32 / 96 / 640).
+bool kq512_ok(int type, bool direct) {
     static std::mutex mu;
     static std::map<int, bool> memo;
     std::lock_guard<std::mutex> lk(mu);
-    if (const auto it = memo.find(type); it != memo.end()) return it->second;
+    const int key = type * 2 + (direct ? 1 : 0);
+    if (const auto it = memo.find(key); it != memo.end()) return it->second;
     bool ok = false;
     const Tr tr = traits(type);
-    if (cpu_avx512_ok() && kq512_supported(type) && tr.has_dot()) {
+    const bool kquant = type == 12 || type == 13 || type == 14;
+    if (cpu_avx512_ok() && kq512_supported(type) && (direct || type == 12 || type == 7 || type == 8) && tr.has_dot()) {
         const Tr ta = traits(tr.vec_dot_type);
         if (ta.has_from_float()) {
             ok = true;
             const size_t bb = type_size_of(type);
             uint32_t seed = 90210u + (uint32_t) type;
             auto rnd = [&seed] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
-            const std::vector<int> ns = (type == 12 || type == 13 || type == 14)
-                                            ? std::vector<int>{256, 512, 2048, 2560}
-                                            : std::vector<int>{32, 96, 640};
+            const std::vector<int> ns = kquant ? (direct ? std::vector<int>{256, 512, 2048, 2560} : std::vector<int>{256, 512, 2560})
+                                               : std::vector<int>{32, 96, 640};
+            const bool test_gu = direct ? (kquant || type == 8) : type == 12;   // before the merge: Q4_K gate/up, or the down rows
+            const bool test_rows = direct || type != 12;
             for (const int n : ns) {
                 if (!ok) break;
                 constexpr int rows = 16, kT = 13;
@@ -339,8 +353,8 @@ bool kq512_ok(int type) {
                     std::vector<float> got((size_t) nt * rows), want((size_t) nt * rows);
                     float* gp[kT];
                     for (int t = 0; t < nt; ++t) gp[t] = &got[(size_t) t * rows];
-                    if (type == 12 || type == 13 || type == 14 || type == 8) {
-                        kq512_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp, 0, rows);
+                    if (test_gu) {
+                        kq512_gu_rows(type, w.data(), rb, (size_t) rows * rb, n, ap, nt, gp, 0, rows, direct);
                         for (int t = 0; t < nt; ++t)
                             for (int r = 0; r < rows; ++r) {
                                 float g = 0.f, u = 0.f;
@@ -354,7 +368,8 @@ bool kq512_ok(int type) {
                             break;
                         }
                     }
-                    kq512_rows(type, w.data(), rb, n, ap, nt, gp, 0, rows);
+                    if (!test_rows) continue;
+                    kq512_rows(type, w.data(), rb, n, ap, nt, gp, 0, rows, direct);
                     for (int t = 0; t < nt; ++t)
                         for (int r = 0; r < rows; ++r) tr.dot(n, &want[(size_t) t * rows + r], w.data() + (size_t) r * rb, ap[t]);
                     if (std::memcmp(got.data(), want.data(), got.size() * sizeof(float)) != 0) {
@@ -366,7 +381,7 @@ bool kq512_ok(int type) {
             }
         }
     }
-    memo[type] = ok;
+    memo[key] = ok;
     return ok;
 }
 }  // namespace
@@ -705,13 +720,13 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
     static const bool kq512 = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
     const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
-    static const bool kq512_gu_ok = kq512 && kq512_ok(12);   // (checked once: the check takes a mutex, and this runs on every pool thread for every row range)
+    static const bool kq512_gu_ok = kq512 && kq512_ok(12, false);   // (checked once: the check takes a mutex, and this runs on every pool thread for every row range)
     const bool kq512_rdna_gu_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
-        ((f.gu_type == 13 && kq512_ok(13)) || (f.gu_type == 14 && kq512_ok(14)) ||
-         (f.gu_type == 8 && (int) f.n_embd <= 4096 && kq512_ok(8)));
-    if (((kq512_gu_ok && f.gu_type == 12) || kq512_rdna_gu_ok) &&
+        ((f.gu_type == 12 && kq512_ok(12, true)) || (f.gu_type == 13 && kq512_ok(13, true)) || (f.gu_type == 14 && kq512_ok(14, true)) ||
+         (f.gu_type == 8 && (int) f.n_embd <= 4096 && kq512_ok(8, true)));
+    if (((!rdna23_cpu && kq512_gu_ok && f.gu_type == 12) || kq512_rdna_gu_ok) &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
+        kq512_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1, rdna23_cpu);
         return;
     }
     // KQ matches the ggml AVX2/FMA dot; other builds keep their own singleton arithmetic.
@@ -857,13 +872,14 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
     static const bool kq512 = cpu_avx512_ok() && std::getenv("STRATA_NO_KQ512") == nullptr;
     static const char* kq512_min_env = std::getenv("STRATA_KQ512_MIN");
     const int kq512_min = kq512_min_env ? std::atoi(kq512_min_env) : (rdna23_cpu ? 1 : 8);
-    static const bool kq512_q51_ok = kq512 && kq512_ok(7), kq512_q80_ok = kq512 && kq512_ok(8);   // (checked once, see native_gu_rows)
+    static const bool kq512_q51_ok = kq512 && kq512_ok(7, false), kq512_q80_ok = kq512 && kq512_ok(8, false);   // (checked once, see native_gu_rows)
     const bool kq512_rdna_d_ok = rdna23_cpu && kq512 && f.tail_off == 0 &&
-        ((f.d_type == 12 && (int) f.n_ff <= 4096 && kq512_ok(12)) ||
-         (f.d_type == 13 && kq512_ok(13)) || (f.d_type == 14 && kq512_ok(14)));
-    if ((((f.d_type == 7 && kq512_q51_ok) || (f.d_type == 8 && kq512_q80_ok)) || kq512_rdna_d_ok) &&
+        ((f.d_type == 7 && kq512_ok(7, true)) || (f.d_type == 8 && kq512_ok(8, true)) ||
+         (f.d_type == 12 && (int) f.n_ff <= 4096 && kq512_ok(12, true)) ||
+         (f.d_type == 13 && kq512_ok(13, true)) || (f.d_type == 14 && kq512_ok(14, true)));
+    if (((!rdna23_cpu && ((f.d_type == 7 && kq512_q51_ok) || (f.d_type == 8 && kq512_q80_ok))) || kq512_rdna_d_ok) &&
         nt >= kq512_min && (Arithmetic == NativeArithmetic::Default || flavour_avx2())) {
-        kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+        kq512_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1, rdna23_cpu);
         return;
     }
     if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8) &&

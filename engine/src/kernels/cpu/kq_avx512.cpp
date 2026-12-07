@@ -14,10 +14,11 @@
 // five-bit values), not once per token, and the tokens of a tile run on them from the L1: ggml's dot decodes a block for every token.
 //
 // The caller checks cpu_avx512_ok() (F/BW/VL/DQ/VNNI/VBMI); native_expert.cpp checks the first use against the quant layer's dot.
+// #795: this file is compiled for AVX-512, so it holds kernels only: no std:: container or algorithm (their instances are COMDAT, and the linker
+// may keep this file's copy for every caller), no shared inline header code (STRATA_RDNA23's `direct` rows are a parameter, decided by
+// native_expert.cpp), heap scratch from calloc / free.
 #include "strata/kernels/cpu/kq_avx512.hpp"
 #include "strata/kernels/cpu/kq_avx2.hpp"
-#include "strata/kernels/cpu/expert_layout.hpp"
-#include "strata/core/rdna23_opt.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -25,11 +26,9 @@
 
 #include <immintrin.h>
 
-#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
-#include <vector>
 
 namespace strata::kernels::cpu {
 namespace {
@@ -37,6 +36,26 @@ namespace {
 constexpr int kTile = 6;     // tokens a tile of the row walk runs on the decoded row
 constexpr int kMaxNbK = 16;  // Q4_K: blocks of 256 a decoded row may hold (n <= 4096); a longer row goes to the AVX2 kernel
 constexpr int kMaxNb32 = 128;  // Q5_1 / Q8_0: blocks of 32 (n <= 4096)
+
+inline int imin(int a, int b) { return a < b ? a : b; }
+inline int imax(int a, int b) { return a > b ? a : b; }
+// zero-filled, 64-byte aligned heap scratch (as a sized vector of these alignas(64) types was), freed on scope exit
+template <typename T> struct Scratch {
+    T* p = nullptr;
+    Scratch() = default;
+    explicit Scratch(size_t n) { alloc(n); }
+    Scratch(const Scratch&) = delete;
+    Scratch& operator=(const Scratch&) = delete;
+    ~Scratch() { if (p) _mm_free(p); }
+    T* alloc(size_t n) {
+        if (p) _mm_free(p);
+        const size_t bytes = (n > 0 ? n : 1) * sizeof(T);
+        p = (T*) _mm_malloc(bytes, 64);
+        if (p) std::memset((void*) p, 0, bytes);
+        return p;
+    }
+    T* data() const { return p; }
+};
 
 inline float h2f(ggml_half h) {
     uint16_t u;
@@ -685,10 +704,10 @@ inline void q80_prep(const void* const* act, int nt, int nb, float* yd) {
 // (kq512_supported is native_expert.cpp's, next to kq256_supported: an answer that is only a comparison must not come from a wide-ISA file, #795)
 
 void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt,
-                   float* const* ff, int r0, int r1) {
+                   float* const* ff, int r0, int r1, bool direct) {
     if (type == 8) {
         const int nb = n / 32;
-        if (strata::core::rdna23_cpu_active()) {
+        if (direct) {
             float yd_stack[kYStack];
             const size_t need = (size_t) nt * (size_t) nb;
             float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
@@ -730,12 +749,12 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         return;
     }
     const int nb = n / QK_K;
-    if (type == 12 && (nb <= kMaxNbK || strata::core::rdna23_cpu_active())) {
+    if (type == 12 && (nb <= kMaxNbK || direct)) {
         __m128i q8s_stack[kQ8sStack];
         const size_t need = (size_t) nt * (size_t) nb;
         __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
         q8s_prep(act, nt, nb, q8s);
-        if (strata::core::rdna23_cpu_active() && (nt == 1 || nt == 2)) {
+        if (direct && (nt == 1 || nt == 2)) {
             for (int r = r0; r < r1; ++r) {
                 const auto* wg = (const block_q4_K*) (blob + (size_t) r * gu_row);
                 const auto* wu = (const block_q4_K*) (blob + up_off + (size_t) r * gu_row);
@@ -770,12 +789,12 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
     }
     if (type == 13) {
         Q5KExp eg_stack[kMaxNbK], eu_stack[kMaxNbK];
-        std::vector<Q5KExp> eg_heap, eu_heap;
+        Scratch<Q5KExp> eg_heap, eu_heap;
         Q5KExp* eg = eg_stack;
         Q5KExp* eu = eu_stack;
         if (nb > kMaxNbK) {
-            eg_heap.resize((size_t) nb);
-            eu_heap.resize((size_t) nb);
+            eg_heap.alloc((size_t) nb);
+            eu_heap.alloc((size_t) nb);
             eg = eg_heap.data();
             eu = eu_heap.data();
         }
@@ -798,7 +817,7 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
         return;
     }
     if (type == 14) {
-        if (strata::core::rdna23_cpu_active() && (nt == 1 || nt == 2)) {
+        if (direct && (nt == 1 || nt == 2)) {
             for (int r = r0; r < r1; ++r) {
                 const auto* wg = (const block_q6_K*) (blob + (size_t) r * gu_row);
                 const auto* wu = (const block_q6_K*) (blob + up_off + (size_t) r * gu_row);
@@ -810,12 +829,12 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
             return;
         }
         Q6KExp eg_stack[kMaxNbK], eu_stack[kMaxNbK];
-        std::vector<Q6KExp> eg_heap, eu_heap;
+        Scratch<Q6KExp> eg_heap, eu_heap;
         Q6KExp* eg = eg_stack;
         Q6KExp* eu = eu_stack;
         if (nb > kMaxNbK) {
-            eg_heap.resize((size_t) nb);
-            eu_heap.resize((size_t) nb);
+            eg_heap.alloc((size_t) nb);
+            eu_heap.alloc((size_t) nb);
             eg = eg_heap.data();
             eu = eu_heap.data();
         }
@@ -836,10 +855,10 @@ void kq512_gu_rows(int type, const uint8_t* blob, size_t gu_row, size_t up_off, 
 }
 
 void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out,
-                int r0, int r1) {
+                int r0, int r1, bool direct) {
     if (type == 12) {
         const int nb = n / QK_K;
-        if (strata::core::rdna23_cpu_active() && (nt == 1 || nt == 2)) {
+        if (direct && (nt == 1 || nt == 2)) {
             __m128i q8s_stack[kQ8sStack];
             const size_t need = (size_t) nt * (size_t) nb;
             __m128i* q8s = need <= kQ8sStack ? q8s_stack : (__m128i*) std::malloc(need * sizeof(__m128i));
@@ -875,10 +894,10 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     if (type == 13) {
         const int nb = n / QK_K;
         Q5KExp e_stack[kMaxNbK];
-        std::vector<Q5KExp> e_heap;
+        Scratch<Q5KExp> e_heap;
         Q5KExp* e = e_stack;
         if (nb > kMaxNbK) {
-            e_heap.resize((size_t) nb);
+            e_heap.alloc((size_t) nb);
             e = e_heap.data();
         }
         __m128i q8s_stack[kQ8sStack];
@@ -899,7 +918,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
     }
     if (type == 14) {
         const int nb = n / QK_K;
-        if (strata::core::rdna23_cpu_active() && (nt == 1 || nt == 2)) {
+        if (direct && (nt == 1 || nt == 2)) {
             for (int r = r0; r < r1; ++r) {
                 const auto* row = (const block_q6_K*) (w + (size_t) r * row_bytes);
                 float s[2];
@@ -910,10 +929,10 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
             return;
         }
         Q6KExp e_stack[kMaxNbK];
-        std::vector<Q6KExp> e_heap;
+        Scratch<Q6KExp> e_heap;
         Q6KExp* e = e_stack;
         if (nb > kMaxNbK) {
-            e_heap.resize((size_t) nb);
+            e_heap.alloc((size_t) nb);
             e = e_heap.data();
         }
         for (int r = r0; r < r1; ++r) {
@@ -928,7 +947,7 @@ void kq512_rows(int type, const uint8_t* w, size_t row_bytes, int n, const void*
         return;
     }
     const int nb = n / 32;
-    if (type == 8 && strata::core::rdna23_cpu_active() && (nt == 1 || nt == 2)) {
+    if (type == 8 && direct && (nt == 1 || nt == 2)) {
         float yd_stack[kYStack];
         const size_t need = (size_t) nt * (size_t) nb;
         float* yd = need <= kYStack ? yd_stack : (float*) std::malloc(need * sizeof(float));
@@ -1212,7 +1231,7 @@ inline void i8_proj_16rows_wide_impl(const uint8_t* w_base, size_t row_bytes, in
     alignas(64) float wminv[kWideSbTile][16];
 
     for (int sb0 = 0; sb0 < n_sb; sb0 += kWideSbTile) {
-        const int sb1 = std::min(n_sb, sb0 + kWideSbTile);
+        const int sb1 = imin(n_sb, sb0 + kWideSbTile);
         const int sb_cnt = sb1 - sb0;
         for (int s = 0; s < sb_cnt; ++s) {
             i8_unpack_16rows<T>(w_base, row_bytes, r0, count, sb0 + s,
@@ -1221,7 +1240,7 @@ inline void i8_proj_16rows_wide_impl(const uint8_t* w_base, size_t row_bytes, in
         const bool first_sb = (sb0 == 0);
         const bool last_sb = (sb1 == n_sb);
         for (int t0 = 0; t0 < nt; t0 += kI8Tile) {
-            const int k = std::min(kI8Tile, nt - t0);
+            const int k = imin(kI8Tile, nt - t0);
             __m512 acc[kI8Tile];
             if (first_sb) {
                 for (int t = 0; t < k; ++t) acc[t] = _mm512_setzero_ps();
@@ -1319,11 +1338,7 @@ void i8_cpu_avx512_quantize(const float* x, void* dst_q8_1, int K) {
     }
 }
 
-bool i8_cpu_avx512_supported(int gu_type, int d_type) noexcept {
-    return cpu_vnni_ok() &&
-           (gu_type == 8 || gu_type == 12 || gu_type == 13 || gu_type == 14) &&
-           (d_type == 8 || d_type == 12 || d_type == 13 || d_type == 14);
-}
+// (i8_cpu_avx512_supported is native_expert.cpp's: a probe every CPU may run must not come from a wide-ISA file, #795)
 
 void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const uint8_t* blob, size_t gu_row, size_t up_off,
                           size_t down_off, size_t d_row, const void* const* act_q8_1, int nt, float* const* out) {
@@ -1334,8 +1349,8 @@ void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const u
 
     float ax_stack[kI8Tile * kI8MaxStackSb], sb_stack[kI8Tile * kI8MaxStackSb];
     int32_t s0_stack[kI8Tile * kI8MaxStackSb], s1_stack[kI8Tile * kI8MaxStackSb];
-    std::vector<float> ax_heap, sb_heap;
-    std::vector<int32_t> s0_heap, s1_heap;
+    Scratch<float> ax_heap, sb_heap;
+    Scratch<int32_t> s0_heap, s1_heap;
     const int max_sb = n_sb_gu > n_sb_d ? n_sb_gu : n_sb_d;
     float* ax = ax_stack;
     float* sb_sums = sb_stack;
@@ -1343,10 +1358,10 @@ void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const u
     int32_t* sum1_all = s1_stack;
     if (max_sb > kI8MaxStackSb) {
         const size_t need = (size_t) kI8Tile * (size_t) max_sb;
-        ax_heap.resize(need);
-        sb_heap.resize(need);
-        s0_heap.resize(need);
-        s1_heap.resize(need);
+        ax_heap.alloc(need);
+        sb_heap.alloc(need);
+        s0_heap.alloc(need);
+        s1_heap.alloc(need);
         ax = ax_heap.data();
         sb_sums = sb_heap.data();
         sum0_all = s0_heap.data();
@@ -1354,10 +1369,10 @@ void i8_cpu_avx512_expert(int gu_type, int d_type, int n_embd, int n_ff, const u
     }
 
     uint8_t hq_stack[kI8Tile * 2304];   // up to n_ff = 2048 (64 * 36 = 2304 B per token)
-    std::vector<uint8_t> hq_heap;
+    Scratch<uint8_t> hq_heap;
     uint8_t* hq_buf = hq_stack;
     if (hq_bytes > 2304) {
-        hq_heap.resize((size_t) kI8Tile * hq_bytes);
+        hq_heap.alloc((size_t) kI8Tile * hq_bytes);
         hq_buf = hq_heap.data();
     }
 
@@ -1424,33 +1439,33 @@ void i8_cpu_avx512_expert_wide(int gu_type, int d_type, int n_embd, int n_ff, co
     const int max_sb = n_sb_gu > n_sb_d ? n_sb_gu : n_sb_d;
 
     const size_t need_prep = (size_t) nt * (size_t) max_sb;
-    std::vector<float> ax(need_prep), sb_sums(need_prep);
-    std::vector<int32_t> sum0_all(need_prep), sum1_all(need_prep);
+    Scratch<float> ax(need_prep), sb_sums(need_prep);
+    Scratch<int32_t> sum0_all(need_prep), sum1_all(need_prep);
 
     alignas(64) float acc_stack[kWideStackTok * 16];
-    std::vector<float> acc_heap;
+    Scratch<float> acc_heap;
     float* acc_buf = acc_stack;
     if (nt > kWideStackTok) {
-        acc_heap.resize((size_t) nt * 16);
+        acc_heap.alloc((size_t) nt * 16);
         acc_buf = acc_heap.data();
     }
 
     float g0_stack[kWideStackTok * 16], u0_stack[kWideStackTok * 16];
     float g1_stack[kWideStackTok * 16], u1_stack[kWideStackTok * 16];
-    std::vector<float> g0_heap, u0_heap, g1_heap, u1_heap;
+    Scratch<float> g0_heap, u0_heap, g1_heap, u1_heap;
     float* g0_buf = g0_stack;
     float* u0_buf = u0_stack;
     float* g1_buf = g1_stack;
     float* u1_buf = u1_stack;
     if (nt > kWideStackTok) {
         const size_t fg = (size_t) nt * 16;
-        g0_heap.resize(fg); u0_heap.resize(fg); g1_heap.resize(fg); u1_heap.resize(fg);
+        g0_heap.alloc(fg); u0_heap.alloc(fg); g1_heap.alloc(fg); u1_heap.alloc(fg);
         g0_buf = g0_heap.data(); u0_buf = u0_heap.data(); g1_buf = g1_heap.data(); u1_buf = u1_heap.data();
     }
 
-    std::vector<uint8_t> hq_buf((size_t) nt * hq_bytes);
-    std::vector<const uint8_t*> hq_ptrs((size_t) nt);
-    for (int t = 0; t < nt; ++t) hq_ptrs[(size_t) t] = hq_buf.data() + (size_t) t * hq_bytes;
+    Scratch<uint8_t> hq_buf((size_t) nt * hq_bytes);
+    Scratch<const uint8_t*> hq_ptrs((size_t) nt);
+    for (int t = 0; t < nt; ++t) hq_ptrs.p[(size_t) t] = hq_buf.data() + (size_t) t * hq_bytes;
 
     const uint8_t* gate_w = blob;
     const uint8_t* up_w = blob + up_off;
@@ -1459,8 +1474,8 @@ void i8_cpu_avx512_expert_wide(int gu_type, int d_type, int n_embd, int n_ff, co
     i8_prep_act(gu_type, act_ptrs, nt, n_sb_gu, ax.data(), sb_sums.data(), sum0_all.data(), sum1_all.data());
 
     for (int f0 = 0; f0 < n_ff; f0 += 32) {
-        const int c0 = std::min(16, n_ff - f0);
-        const int c1 = std::max(0, std::min(16, n_ff - (f0 + 16)));
+        const int c0 = imin(16, n_ff - f0);
+        const int c1 = imax(0, imin(16, n_ff - (f0 + 16)));
         i8_proj_16rows_wide(gu_type, gate_w, gu_row, f0, c0, n_sb_gu, act_ptrs, nt,
                             ax.data(), sb_sums.data(), sum0_all.data(), sum1_all.data(), acc_buf,
                             [&](int t, const float* vals, int cnt) noexcept {
@@ -1506,7 +1521,7 @@ void i8_cpu_avx512_expert_wide(int gu_type, int d_type, int n_embd, int n_ff, co
 
     i8_prep_act(d_type, hq_ptrs.data(), nt, n_sb_d, ax.data(), sb_sums.data(), sum0_all.data(), sum1_all.data());
     for (int r0 = 0; r0 < n_embd; r0 += 16) {
-        const int cnt = std::min(16, n_embd - r0);
+        const int cnt = imin(16, n_embd - r0);
         i8_proj_16rows_wide(d_type, down_w, d_row, r0, cnt, n_sb_d, hq_ptrs.data(), nt,
                             ax.data(), sb_sums.data(), sum0_all.data(), sum1_all.data(), acc_buf,
                             [&](int t, const float* vals, int nout) noexcept {
