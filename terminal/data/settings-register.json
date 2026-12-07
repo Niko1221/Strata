@@ -51472,6 +51472,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_FUSED_SM75_DN",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fused_iq.cu",
+     "line": 2824,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "9ca38e0388",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "3e7b2b7f80",
+   "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "prefill",
+   "note": "On a Turing card with the Turing prompt-expert set on (STRATA_PF_FUSED=1 STRATA_PF_FUSED_SM75=1) the downs of the Qwen4 UD-IQ3_XXS pack (IQ3_S, IQ4_XS, and Q4_K behind IQ4_XS) and, with STRATA_PF_FUSED_KQ=1, of the UD-Q4_K_XL pack (Q5_K / Q6_K) run on the fused kernels. Not set: on. 0: off, those layers go back to the FP16 / int8 prompt kernels (a rollback for bug reports; users never set it).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_FUSED_SM75_IQ",
    "backends": [
     "cuda-hip"
