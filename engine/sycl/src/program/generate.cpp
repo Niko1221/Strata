@@ -1864,12 +1864,7 @@ int main(int argc, char **argv) try {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-#if defined(_WIN32)
-    if (std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2") == nullptr)
-        _putenv("SYCL_UR_USE_LEVEL_ZERO_V2=1");
-    if (std::getenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS") == nullptr)
-        _putenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1");
-#endif
+    strata::ensure_sycl_env_init();
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched, as the CUDA
     // and HIP engines have answered it. `strata update` runs it as the engine's smoke test, and the Intel package build runs it with
     // an empty environment.
@@ -2566,12 +2561,6 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
-#if defined(_WIN32)
-    if (o.ple_io == "ram") {
-        std::fprintf(stderr, "strata generate: --ple-io ram is not available on Windows (no mlock); use --ple-io mmap\n");
-        return 2;
-    }
-#endif
     if (o.kv == "q4") o.kv = "q4_0";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
@@ -2911,7 +2900,12 @@ int main(int argc, char **argv) try {
     // faulted address in the CPU's mmap range). Without --stream-experts the experts outside the VRAM cache stay in a
     // pageable arena that the PCIe share (--pcie-frac) hands to the GPU. Recommend, never force: the default share
     // becomes 0 (the CPU computes those misses) and an explicit --pcie-frac is kept with a warning.
-    if (strata::intel_gpu_driver() == "xe" && !o.stream_experts) {
+#if defined(_WIN32)
+    const bool pageable_host_faults = (strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Battlemage);
+#else
+    const bool pageable_host_faults = (strata::intel_gpu_driver() == "xe");
+#endif
+    if (pageable_host_faults && !o.stream_experts) {
         if (!pcie_explicit) {
             o.pcie_frac = 0.0;
             std::fprintf(stderr, "strata generate: xe driver without --stream-experts: the GPU faults on pageable host "

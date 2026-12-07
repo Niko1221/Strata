@@ -46,48 +46,61 @@ inline void big_fill_zero(sycl::queue& q, void* p, size_t bytes, size_t chunk = 
 // from zeMemAllocHost with ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED does work there (sycl/probe/doorbell.cpp mode 2,
 // "HANDSHAKE OK"), so those buffers come from it when the Level Zero headers are present (libze-dev), else from
 // sycl::malloc_host. STRATA_HOST_UNCACHED=0 turns it off.
-#if defined(__has_include)
-#if __has_include(<level_zero/ze_api.h>) && __has_include(<sycl/ext/oneapi/backend/level_zero.hpp>)
-#include <level_zero/ze_api.h>
-#include <sycl/ext/oneapi/backend/level_zero.hpp>
-#define STRATA_HAVE_ZE 1
-#endif
-#endif
+#include "strata/ze_abi.hpp"
 #include <cstdlib>
 #include <mutex>
 #include <unordered_set>
 namespace strata {
+// Early Level Zero / Unified Runtime environment defaults (before the first SYCL platform / device call):
+// ensures Level Zero v2 immediate command lists, >4 GiB single allocations, flat device hierarchy, Sysman VRAM
+// queries, and disabled persistent IGC disk cache (avoids stale-cache hangs across driver updates) on both
+// Windows and Linux whenever the caller has not overridden them.
+inline void ensure_sycl_env_init() {
+    auto set_default = [](const char* k, const char* v) {
+        if (std::getenv(k) != nullptr) return;
+#if defined(_WIN32)
+        _putenv_s(k, v);
+#else
+        setenv(k, v, 0);
+#endif
+    };
+    set_default("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_LOADER_USE_LEVEL_ZERO_V2", "1");
+    set_default("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS", "1");
+    set_default("ZE_FLAT_DEVICE_HIERARCHY", "FLAT");
+    set_default("SYCL_CACHE_PERSISTENT", "0");
+    set_default("ZES_ENABLE_SYSMAN", "1");
+}
+
 namespace detail {
 inline std::unordered_set<void*>& uncached_set() { static std::unordered_set<void*> s; return s; }
 inline std::mutex& uncached_mu() { static std::mutex m; return m; }
 }  // namespace detail
 inline void* host_malloc_polled(size_t bytes, sycl::queue& q) {
-#ifdef STRATA_HAVE_ZE
     static const bool on = [] { const char* v = std::getenv("STRATA_HOST_UNCACHED"); return !(v && v[0] == '0'); }();
-    if (on && q.get_backend() == sycl::backend::ext_oneapi_level_zero) {
+    const auto& z = strata::ze::api();
+    if (on && z.loaded && q.get_backend() == sycl::backend::ext_oneapi_level_zero) {
         auto ctx = sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context());
         ze_host_mem_alloc_desc_t d{ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC, nullptr, ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED};
         void* p = nullptr;
-        if (zeMemAllocHost(ctx, &d, bytes, 64, &p) == ZE_RESULT_SUCCESS && p != nullptr) {
+        if (z.memAllocHost(ctx, &d, bytes, 64, &p) == ZE_RESULT_SUCCESS && p != nullptr) {
             std::lock_guard<std::mutex> lk(detail::uncached_mu());
             detail::uncached_set().insert(p);
             return p;
         }
     }
-#endif
     return sycl::malloc_host(bytes, q);
 }
 inline void host_free_polled(void* p, sycl::queue& q) {
     if (p == nullptr) return;
-#ifdef STRATA_HAVE_ZE
-    {
+    const auto& z = strata::ze::api();
+    if (z.loaded) {
         std::lock_guard<std::mutex> lk(detail::uncached_mu());
         if (detail::uncached_set().erase(p)) {
-            zeMemFree(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context()), p);
+            z.memFree(sycl::get_native<sycl::backend::ext_oneapi_level_zero>(q.get_context()), p);
             return;
         }
     }
-#endif
     sycl::free(p, q);
 }
 }  // namespace strata

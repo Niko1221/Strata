@@ -7985,11 +7985,18 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 // 8x8x16 (DG2), 256 GRF.  Per expert i of the group: Y_i = X_i . W_i^T, rows back to back (cnt[i] each).
 // gate/up: up_i != nullptr, virtual row 2r = gate row r, 2r+1 = up row r (iq_dequant_gu_f16's interleave).
 namespace xmxg {
-// Sub-group width = the XMX tile N: 8 (DG2, 8x8x16) or 16 (Xe2, 8x16x16; CMake STRATA_XMX_SG16 for an AOT bmg / lnl build)
-#ifdef STRATA_XMX_SG16
-constexpr int kSgW = 16;
+#if defined(STRATA_NO_DG2_XMX)
+#define STRATA_IQ_HAVE_XMX_SG16 0
+#define STRATA_IQ_HAVE_XMX_SG8 0
+#elif defined(STRATA_XMX_SG16)
+#define STRATA_IQ_HAVE_XMX_SG16 1
+#define STRATA_IQ_HAVE_XMX_SG8 0
+#elif defined(STRATA_XMX_SG8_ONLY)
+#define STRATA_IQ_HAVE_XMX_SG16 0
+#define STRATA_IQ_HAVE_XMX_SG8 1
 #else
-constexpr int kSgW = 8;
+#define STRATA_IQ_HAVE_XMX_SG16 1
+#define STRATA_IQ_HAVE_XMX_SG8 1
 #endif
 namespace jm = sycl::ext::oneapi::experimental::matrix;
 struct Grp {
@@ -7999,23 +8006,23 @@ struct Grp {
     int tstart[kXmxGroupMax + 1];
     int n;
 };
-template <int SGM_, int SGN_, int MT_, int NT_>
+template <int SG_, int SGM_, int SGN_, int MT_, int NT_>
 struct Cfg {
-    static constexpr int SGM = SGM_, SGN = SGN_, MT = MT_, NT = NT_, KS = 32, SG = kSgW;
-    static constexpr int BM = SGM * MT * 8, BN = SGN * NT * kSgW, WG = SGM * SGN * kSgW;
+    static constexpr int SGM = SGM_, SGN = SGN_, MT = MT_, NT = NT_, KS = 32, SG = SG_;
+    static constexpr int BM = SGM * MT * 8, BN = SGN * NT * SG_, WG = SGM * SGN * SG_;
 };
 template <class C, class Name>
 void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, const Grp& gp, int ntiles, int N, int K) {
     constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, SG = C::SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int nb = N / BN;
-#ifndef STRATA_NO_DG2_XMX
-    constexpr int TN = kSgW;
+#if STRATA_IQ_HAVE_XMX_SG16 || STRATA_IQ_HAVE_XMX_SG8
+    constexpr int TN = SG;
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<sycl::half, 1> sa(BM * LDA, h), sb(BN * LDB, h);
         auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) ntiles, (size_t) nb * WG}, {1, (size_t) WG}), props,
-                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSgW)]] {
+                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int t = (int) it.get_group(0);
             int e = 0;
@@ -8145,14 +8152,12 @@ void launch(sycl::queue& q, int ty, bool gu, const sycl::half* X, float* Y, cons
     std::exit(1);
 #endif
 }
-class k_xg_small; class k_xg_big;
-#ifdef STRATA_XMX_SG16
-using Small = Cfg<2, 4, 4, 2>;   // 64 x 128 (8 sub-groups of 16)
-using Big = Cfg<4, 2, 4, 4>;     // 128 x 128
-#else
-using Small = Cfg<2, 8, 4, 2>;   // 64 x 128
-using Big = Cfg<4, 4, 4, 4>;     // 128 x 128
-#endif
+class k_xg_small_16; class k_xg_big_16;
+class k_xg_small_8;  class k_xg_big_8;
+using Small16 = Cfg<16, 2, 4, 4, 2>;   // 64 x 128 (Xe2 SG16)
+using Big16   = Cfg<16, 4, 2, 4, 4>;   // 128 x 128 (Xe2 SG16)
+using Small8  = Cfg<8,  2, 8, 4, 2>;   // 64 x 128 (Alchemist SG8)
+using Big8    = Cfg<8,  4, 4, 4, 4>;   // 128 x 128 (Alchemist SG8)
 template <class C>
 int fill(Grp& gp, const int32_t* cnt, int n) {
     int t = 0, o = 0;
@@ -8176,12 +8181,34 @@ void iq_xmx_grouped(int ty, const uint8_t* const* a, const uint8_t* const* b, co
     sycl::queue& q = *strata::q_of(stream);
     const auto* Xh = reinterpret_cast<const sycl::half*>(X);
     const bool gu = b != nullptr;
-    if (tot / n < 96) {
-        const int nt = xmxg::fill<xmxg::Small>(gp, cnt, n);
-        xmxg::launch<xmxg::Small, xmxg::k_xg_small>(q, ty, gu, Xh, Y, gp, nt, N, K);
+    const bool use_sg16 =
+#if STRATA_IQ_HAVE_XMX_SG16 && STRATA_IQ_HAVE_XMX_SG8
+        (strata::intel_gpu_gen(q.get_device()) == strata::IntelGpuGen::Battlemage);
+#elif STRATA_IQ_HAVE_XMX_SG16
+        true;
+#else
+        false;
+#endif
+    if (use_sg16) {
+#if STRATA_IQ_HAVE_XMX_SG16
+        if (tot / n < 96) {
+            const int nt = xmxg::fill<xmxg::Small16>(gp, cnt, n);
+            xmxg::launch<xmxg::Small16, xmxg::k_xg_small_16>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        } else {
+            const int nt = xmxg::fill<xmxg::Big16>(gp, cnt, n);
+            xmxg::launch<xmxg::Big16, xmxg::k_xg_big_16>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        }
+#endif
     } else {
-        const int nt = xmxg::fill<xmxg::Big>(gp, cnt, n);
-        xmxg::launch<xmxg::Big, xmxg::k_xg_big>(q, ty, gu, Xh, Y, gp, nt, N, K);
+#if STRATA_IQ_HAVE_XMX_SG8
+        if (tot / n < 96) {
+            const int nt = xmxg::fill<xmxg::Small8>(gp, cnt, n);
+            xmxg::launch<xmxg::Small8, xmxg::k_xg_small_8>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        } else {
+            const int nt = xmxg::fill<xmxg::Big8>(gp, cnt, n);
+            xmxg::launch<xmxg::Big8, xmxg::k_xg_big_8>(q, ty, gu, Xh, Y, gp, nt, N, K);
+        }
+#endif
     }
     check("iq_xmx_grouped");
 }

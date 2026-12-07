@@ -71,11 +71,22 @@ if(STRATA_SYCL_SPIN_MAX)
   add_compile_definitions(STRATA_SYCL_SPIN_MAX=${STRATA_SYCL_SPIN_MAX}u)
 endif()
 set(_sycl_flags -fsycl)
-if(STRATA_SYCL_AOT MATCHES "^(bmg|lnl)")
-  add_compile_definitions(STRATA_XMX_SG16=1)   # the grouped XMX kernels on sub-group 16, joint_matrix 8x16x16 (Xe2)
-elseif(STRATA_SYCL_AOT MATCHES "^pvc")
-  add_compile_definitions(STRATA_NO_DG2_XMX=1)   # the grouped XMX kernels (sub-group 8, 8x8x16) do not compile for Xe2 / Xe-HPC
+set(_sycl_aot_devs "${STRATA_SYCL_AOT}")
+set(_sycl_with_spir64 OFF)
+if(_sycl_aot_devs MATCHES "(^|,)spir64(,|$)")
+  set(_sycl_with_spir64 ON)
+  string(REGEX REPLACE "(^|,)spir64" "" _sycl_aot_devs "${_sycl_aot_devs}")
+  string(REGEX REPLACE "^,|,+$" "" _sycl_aot_devs "${_sycl_aot_devs}")
 endif()
+if(_sycl_aot_devs MATCHES "^(bmg|lnl)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(acm|dg2)")
+  add_compile_definitions(STRATA_XMX_SG16=1)   # pure Xe2 AOT: SG16 joint_matrix 8x16x16 + ESIMD DPAS only
+elseif(_sycl_aot_devs MATCHES "^(acm|dg2)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(bmg|lnl)")
+  add_compile_definitions(STRATA_XMX_SG8_ONLY=1)   # pure Alchemist AOT: SG8 joint_matrix 8x8x16 only
+elseif(_sycl_aot_devs MATCHES "^pvc")
+  add_compile_definitions(STRATA_NO_DG2_XMX=1)   # Xe-HPC
+endif()
+# When _sycl_aot_devs is empty (SPIR-V universal build) or includes spir64 (+ AOT), BOTH SG16 (Xe2) and SG8 (Alchemist)
+# per-kernel modules are compiled and dispatched at run time via strata::intel_gpu_gen().
 # The fused int8 DPAS expert kernels (src/prefill/esimd_moe.dp.cpp, ESIMD, s8 8x16x32).  AUTO: built for the JIT build and for an AOT build of
 # Xe2 (bmg, lnl); stubs for an AOT build of any other device.  OFF: stubs everywhere, available() is false and the prompt's experts take the
 # grouped XMX path instead (slower prompts on Battlemage, same answers).  #3219: IGC 2.36.3 (Compute Runtime 26.22.38646.4, in an old
@@ -89,18 +100,25 @@ endif()
 set(_i8_esimd ON)
 if(STRATA_SYCL_I8_ESIMD STREQUAL "OFF")
   set(_i8_esimd OFF)
-elseif(STRATA_SYCL_I8_ESIMD STREQUAL "AUTO" AND STRATA_SYCL_AOT AND NOT STRATA_SYCL_AOT MATCHES "^(bmg|lnl)")
-  set(_i8_esimd OFF)   # 151-b70: DPAS s8 8x16x32 is Xe2-only: no AOT build for Alchemist / Xe-HPC
+elseif(STRATA_SYCL_I8_ESIMD STREQUAL "AUTO" AND _sycl_aot_devs AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(bmg|lnl)")
+  set(_i8_esimd OFF)   # 151-b70: DPAS s8 8x16x32 is Xe2-only: no AOT build for pure Alchemist / Xe-HPC
 endif()
 if(NOT _i8_esimd)
   add_compile_definitions(STRATA_I8_NO_ESIMD=1)
   message(STATUS "Strata SYCL: the fused int8 ESIMD expert kernels are off (STRATA_SYCL_I8_ESIMD=${STRATA_SYCL_I8_ESIMD}): stubs, the XMX path serves the prompt's experts")
 endif()
-if(STRATA_SYCL_AOT)
-  list(APPEND _sycl_flags -fsycl-targets=spir64_gen)
-  # the divide/sqrt rounding option (below) must reach ocloc here: an AOT build has no spir64 backend to take it
-  set(_sycl_link -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen
-      "-device ${STRATA_SYCL_AOT} -options -cl-fp32-correctly-rounded-divide-sqrt")
+if(_sycl_aot_devs)
+  if(_sycl_with_spir64)
+    list(APPEND _sycl_flags -fsycl-targets=spir64_gen,spir64)
+    set(_sycl_link -fsycl -fsycl-targets=spir64_gen,spir64
+        -Xsycl-target-backend=spir64_gen "-device ${_sycl_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt"
+        -Xsycl-target-backend=spir64 "-cl-fp32-correctly-rounded-divide-sqrt -ze-opt-greater-than-4GB-buffer-required")
+  else()
+    list(APPEND _sycl_flags -fsycl-targets=spir64_gen)
+    # the divide/sqrt rounding option (below) must reach ocloc here: an AOT build has no spir64 backend to take it
+    set(_sycl_link -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen
+        "-device ${_sycl_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt")
+  endif()
 else()
   set(_sycl_link -fsycl)
 endif()
@@ -109,7 +127,7 @@ endif()
 # properly; measured: quantize_act_parity goes from 303k mismatches to byte-exact. (Same as
 # SYCL_PROGRAM_COMPILE_OPTIONS=-cl-fp32-correctly-rounded-divide-sqrt at run time.) The AOT build passes it to
 # ocloc above; without that the 303k mismatches came back on 2026-09-30, unnoticed since the AOT switch.
-if(NOT STRATA_SYCL_AOT)
+if(NOT _sycl_aot_devs)
   # The JIT build is the Alchemist (Arc A-series) build. There IGC turns a kernel's pointer arguments into surface
   # accesses with a 32-bit offset from the allocation's base, so a kernel misreads bytes more than 4 GiB into an
   # allocation while copies of the same bytes are right. Measured on an Arc A770 (Coder IQ1_M, 4.46 GiB expert cache):
