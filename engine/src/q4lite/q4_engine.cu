@@ -331,7 +331,7 @@ struct Q4Engine::Impl {
     std::vector<cpu::ExpertSlab> h_cpu_slabs;
     std::vector<uint8_t> h_cpu_mask;
     std::vector<int> h_cpu_missed_pairs;
-    bool pf_stage_tried = false, pf_stage_ready = false;
+    bool rdna_pf_stage_tried = false, pf_stage_ready = false;   // RDNA23 prefill stage (the NVIDIA Stage 7/8 stager has its own pf_stage_tried above)
     uint8_t* d_pf_stage = nullptr;
     size_t pf_stage_bytes = 0;
     const uint8_t** d_stage_slab_ptrs = nullptr;
@@ -681,7 +681,7 @@ void Q4Engine::destroy() {
     if (I.d_stage_slab_ptrs) { cudaFree(I.d_stage_slab_ptrs); I.d_stage_slab_ptrs = nullptr; }
     if (I.h_stage_slab_ptrs) { cudaFreeHost(I.h_stage_slab_ptrs); I.h_stage_slab_ptrs = nullptr; }
     I.cpu_moe_tried = I.cpu_moe_ready = false;
-    I.pf_stage_tried = I.pf_stage_ready = false;
+    I.rdna_pf_stage_tried = I.pf_stage_ready = false;
     I.pf_stage_bytes = 0;
     I.h_stage_slots = 0;
     I.spec_verify = false;
@@ -1034,8 +1034,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     };
     auto ensure_pf_stage = [&]() {
-        if (I.pf_stage_tried) return;
-        I.pf_stage_tried = true;
+        if (I.rdna_pf_stage_tried) return;
+        I.rdna_pf_stage_tried = true;
         if (!gpu::rdna23_pf_stage_on(opt.device) || m_->experts_host <= 0 || m_->stager || !m_->d_vram_slab_ptrs || m_->rdna23_host_slabs.empty()) return;
         size_t free_b = 0, tot_b = 0;
         if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return;
