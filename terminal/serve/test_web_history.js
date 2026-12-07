@@ -197,7 +197,9 @@ function makeIdb(hooks = {}, seed = {}) {
       return req;
     },
   };
+  let closed = false;
   const transaction = () => {
+    if (closed) throw new DOMException("Database connection closed", "InvalidStateError");
     const t = {error: null, oncomplete: null, onerror: null, onabort: null, objectStore: () => store};
     current = t;
     queueMicrotask(() => {
@@ -216,7 +218,7 @@ function makeIdb(hooks = {}, seed = {}) {
       r.result = db; r.onsuccess && r.onsuccess();
     });
     return r;
-  }, records: data, calls};
+  }, records: data, calls, disconnect: () => { closed = true; db.onclose?.(); }};
 }
 const wait = () => new Promise((r) => setTimeout(r, 10));
 const mk = (hooks, seed) => {
@@ -259,6 +261,16 @@ Object.assign(cases, {
   async store_blocked_open_does_not_hang() {
     const a = mk({blocked: true});
     assert.equal(await a.store.start(), false);
+    assert.deepEqual(a.problems, ["memory"]);
+  },
+  async store_survives_a_browser_storage_disconnect() {
+    const a = mk({}, {c0: chat("c0")});
+    assert.equal(await a.store.start(), true);
+    a.idb.disconnect();
+    assert.equal(a.store.usable, false);
+    assert.doesNotThrow(() => a.store.put(chat("c1")));
+    assert.doesNotThrow(() => a.store.remove("c0"));
+    assert.deepEqual(await a.store.all(), []);
     assert.deepEqual(a.problems, ["memory"]);
   },
   async store_full_storage_warns_once_with_its_own_message() {
