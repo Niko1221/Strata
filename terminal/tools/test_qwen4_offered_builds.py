@@ -88,7 +88,8 @@ class OfferedBuilds(unittest.TestCase):
                 if name == "intel":
                     self.assertEqual(models, [g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS], "only what runs: the UD builds, UD-Q4_K_XL first")
                 elif rows:
-                    self.assertEqual(models, list(F.BUILDS) + list(F.GGUF_BUILDS), name)
+                    want = list(F.BUILDS) + [g for g in F.GGUF_BUILDS if name != "mac" or g not in F.GSQ_BUILDS]          # (a Mac never lists ISTA-DASLab's GSQ-RCO builds)
+                    self.assertEqual(models, want, name)
 
 
 if __name__ == "__main__":
