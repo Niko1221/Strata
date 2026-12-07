@@ -103,5 +103,6 @@
  "q444": "{0} (Download {1} GB)",
  "q445": "Das Lesen von Bildern kommt für diese Version später.",
  "q446": "Die Grafikkarte erscheint hier, sobald die Engine dieses Modells heruntergeladen ist. Sie kommt mit dem Modell.",
- "q447": "Erneut vorbereiten & laden"
+ "q447": "Erneut vorbereiten & laden",
+ "q448": "Diese Einstellungen wurden auf einer älteren Engine abgestimmt und werden deshalb noch nicht verwendet. Eine kurze Prüfung (etwa 2 Minuten) macht sie wieder nutzbar."
 }

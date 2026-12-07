@@ -103,5 +103,6 @@
  "q444": "{0} (télécharger {1} Go)",
  "q445": "La lecture d’images pour cette version arrive plus tard.",
  "q446": "La carte graphique s’affichera ici une fois le moteur de ce modèle téléchargé. Il arrive avec le modèle.",
- "q447": "Préparer à nouveau et charger"
+ "q447": "Préparer à nouveau et charger",
+ "q448": "Ces réglages ont été optimisés sur un moteur plus ancien : ils ne sont pas encore utilisés. Une courte vérification (environ 2 minutes) permet de les réutiliser."
 }

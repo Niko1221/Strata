@@ -103,5 +103,6 @@
  "q444": "{0} (descargar {1} GB)",
  "q445": "La lectura de imágenes para esta versión llegará más tarde.",
  "q446": "La tarjeta gráfica aparecerá aquí cuando se descargue el motor de este modelo. Viene con el modelo.",
- "q447": "Preparar de nuevo y cargar"
+ "q447": "Preparar de nuevo y cargar",
+ "q448": "Estos ajustes se optimizaron con un motor anterior, por lo que aún no se usan. Una comprobación breve (unos 2 minutos) permite volver a usarlos."
 }
