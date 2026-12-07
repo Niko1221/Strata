@@ -9,6 +9,7 @@
 #include "q4_elastic.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -28,6 +29,9 @@ public:
     bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
     void release();
     void set_source(ChunkPool* src) { src_ = src; }
+    // called once when the driver has no chunk left for a growth (no source): it may free card memory (the packed S8 copies) and returns true when it did;
+    // the growth is then tried again
+    void set_on_short(std::function<bool()> f) { on_short_ = std::move(f); }
 
     uint8_t* pool(int i) const;
     int64_t cells_mapped() const;                 // cells every pool can hold now (the smallest)
@@ -43,6 +47,7 @@ private:
     struct Impl;
     Impl* p_ = nullptr;
     ChunkPool* src_ = nullptr;
+    std::function<bool()> on_short_;
 };
 
 }  // namespace strata::q4lite

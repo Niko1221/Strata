@@ -54,6 +54,7 @@ public:
     // scratch for up to eo.max_tokens rows, the KV cache of eo.max_ctx positions; uses the target's embedding and lm_head and its stream
     bool init(const GpuModel& target, const EngineOptions& eo, cudaStream_t stream, std::string& err);
     void destroy();
+    void drop_graphs();                  // the captured graphs go; the next calls capture again (after the packed S8 copies were dropped)
     void reset();                       // empty KV cache (the next call starts at position 0)
 
     // n rows of (R, token): d_R [n][hc*D] device (target streams after the last layer, or the previous step's last_stream()); toks[i] = the token at position

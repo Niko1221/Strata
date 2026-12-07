@@ -62,6 +62,7 @@ public:
     // ple: the opened PLE table (PLE-Q4.gguf / PLE-Q8_0.gguf), not owned; may be null only for a test that skips PLE layers (the PLE layer then adds nothing)
     bool init(GpuModel& model, const EngineOptions& opt, strata::kernels::PleTable* ple, std::string& err);
     void destroy();
+    void drop_graphs();                  // every captured graph goes; the next calls capture again (after the packed S8 copies were dropped)
 
     void set_graphs(bool on);            // Q4-ELASTIC: off while the SSD tier is attached (it synchronises the stream at every MoE layer: nothing may be captured)
     void reset();                        // empty context: position 0, zero recurrent state / histories / caches

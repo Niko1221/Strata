@@ -148,6 +148,8 @@ public:
     // when less than keep_free bytes of device memory would remain
     bool build_packed_s8(uint64_t keep_free, std::string& err);
     bool build_bw_vhead(uint64_t keep_free, std::string& err);
+    // frees the packed copies (every kernel falls back to the file form: it checks qp at each launch); the caller drops the captured graphs first.  -> bytes freed
+    uint64_t drop_packed_s8();
     uint64_t packed_bytes = 0;
     gpu::BwVheadBitplane vhead_bp;
     // STRATA_HALO_Q4 fast form: optional Section-2 GPU hot-seed PLE (ple_hot_seed_ids_u32 + ple_hot_seed_q8_0, ~35.65 MB); returns true with ple_seed_rows == 0 if absent
@@ -190,6 +192,7 @@ private:
     uint8_t* ple_seed_buf_ = nullptr;  // STRATA_HALO_Q4: device Q8_0 hot-seed PLE buffer
     int device_ = 0;
     std::vector<void*> packed_bufs_;
+    std::vector<DevMat*> packed_mats_;
     const uint8_t** slab_tab_ = nullptr;
     const uint8_t** vram_slab_tab_ = nullptr;
     friend struct LoaderImpl;

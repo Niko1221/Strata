@@ -712,6 +712,22 @@ int main(int argc, char** argv) {
         if (!o.serve && !df2_runner.init(eng, df2, err)) { std::fprintf(stderr, "DFlash2 runner: %s\n", err.c_str()); return 1; }
         std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
     }
+    // ---- the packed S8 copies give way to the KV.  They are decided before the drafter, the graphs and the workspace are allocated, and on a
+    // 16 GB RX 7600 XT those took more than the reserve planned: near the full context the KV could not grow ("the KV cannot grow to 132096 cells: out of device memory"
+    // at --max-ctx 147456).  The copies are a speed-up only, so when the card has no chunk left for the KV they are freed (every kernel falls back to the file form) and the
+    // captured graphs are dropped (they point at the copies); the growth is tried again.  Decode is then as without the copies until the engine starts again.
+    if (el_mode == 2 && model.packed_bytes > 0) {
+        auto give_way = [&]() -> bool {
+            if (model.packed_bytes == 0) return false;
+            eng.drop_graphs();
+            if (use_mtp) mtp.drop_graphs();
+            const uint64_t freed = model.drop_packed_s8();
+            std::fprintf(stderr, "q4lite: the KV needs the card: the packed S8 copies (%.2f GiB) are dropped, decode is slower until the engine starts again\n", freed / 1073741824.0);
+            return freed > 0;
+        };
+        kv_el.set_on_short(give_way);
+        for (auto& k : kv_els) k->set_on_short(give_way);
+    }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
         if (ids.empty() && !o.prompts.empty()) { std::ifstream pf(o.prompts); std::string line; if (std::getline(pf, line)) ids = parse_ids(line); }
