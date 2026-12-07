@@ -1235,9 +1235,22 @@ void save_file_hashes(const std::string& path, const FileHashes& hashes) {
 } // namespace
 
 SessionDigest session_sha256(const void* data, size_t size) {
+    using DigestContext = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>;
+    // Prefix hashing makes one digest per token. Reuse the thread's context and
+    // selected SHA-256 implementation to avoid fetching the provider for each token.
+    thread_local DigestContext context(nullptr, EVP_MD_CTX_free);
+    const EVP_MD* type = nullptr;
+    if (!context) {
+        context.reset(EVP_MD_CTX_new());
+        type = EVP_sha256();
+    }
     SessionDigest digest;
-    if (EVP_Digest(data, size, digest.data(), nullptr, EVP_sha256(), nullptr) != 1)
+    if (!context || EVP_DigestInit_ex(context.get(), type, nullptr) != 1 ||
+        EVP_DigestUpdate(context.get(), data, size) != 1 ||
+        EVP_DigestFinal_ex(context.get(), digest.data(), nullptr) != 1) {
+        context.reset();
         throw std::runtime_error("SHA-256 unavailable");
+    }
     return digest;
 }
 #endif

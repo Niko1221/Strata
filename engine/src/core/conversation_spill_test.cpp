@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <string>
 
 using namespace strata::core;
@@ -412,7 +413,121 @@ int main() {
         }
         sp.close();
     }
+    {
+        const SessionFileIdentity id{29, 1};
+        ConversationSpill spill;
+        std::string error;
+        const std::vector<SessionKvSource> no_layers;
+        auto image = [](int32_t token) {
+            SavedConversation snapshot;
+            snapshot.live.ids = {token};
+            snapshot.live.gdn.resize(1u << 20, static_cast<uint8_t>(token));
+            return snapshot;
+        };
+        check(spill.open(root / "root-lru", 16u << 20, error, nullptr, &id), "open a small root pool");
+        check(spill.put(image(7), id, error) &&
+              spill.put_stream(image(11), no_layers, id, error, true) &&
+              spill.put_stream(image(13), no_layers, id, error, true),
+              "ordinary entry and two roots fit in the small tier");
+        const auto recent = spill.best(std::vector<int32_t>{11, 0}, {}, true);
+        SavedConversation restored;
+        check(spill.take_serial(recent.serial, id, {}, restored, error), "touch the oldest root");
+        check(spill.put_stream(image(17), no_layers, id, error, true), "a third root makes room in the root pool");
+        check(spill.best(std::vector<int32_t>{7, 0}, {}, true).tokens == 1 &&
+              spill.best(std::vector<int32_t>{11, 0}, {}, true).serial == recent.serial &&
+              spill.best(std::vector<int32_t>{13, 0}, {}, true).tokens == 0 &&
+              spill.best(std::vector<int32_t>{17, 0}, {}, true).tokens == 1,
+              "root quota evicts the least recently used root and keeps the ordinary entry");
+        spill.close();
+        check(spill.open(root / "root-lru", 16u << 20, error, nullptr, &id, nullptr, UINT64_MAX),
+              "reopen with a disk floor that prevents new reservations");
+        check(!spill.put_stream(image(19), no_layers, id, error, true) && error == "no room in the SSD tier" &&
+              spill.best(std::vector<int32_t>{7, 0}, {}, true).tokens == 1,
+              "a root refused by the disk floor leaves the ordinary entry available");
+    }
+    if (sizeof(size_t) >= sizeof(uint64_t)) {
+        const SessionFileIdentity id{30, 1};
+        ConversationSpill spill;
+        std::string error;
+        SavedConversation snapshot;
+        snapshot.live.ids.resize(1u << 20, 1);
+        std::vector<SessionKvSource> layers(1);
+        const uint64_t logical_bytes = 11837 * (GiB / 1024);  // about 11.56 GiB
+        layers.front().sizes[0] = static_cast<size_t>(logical_bytes);
+        bool accepted = false;
+        const auto fail_write = [&](const char* step) {
+            if (std::strcmp(step, "write") != 0) return 0;
+            accepted = spill.budget().reserved >= logical_bytes;
+            return ENOSPC;
+        };
+        check(spill.open(root / "root-1m", 128 * GiB, error) &&
+              !spill.put_stream(snapshot, layers, id, error, true, fail_write) && accepted,
+              "a 1M root reserves its logical size and reaches the writer");
+        check(spill.budget().reserved == 0 && spill.bytes() == 0 && spill.size() == 0,
+              "a failed 1M root write releases its reservation");
+        spill.close();
+        accepted = false;
+        check(spill.open(root / "root-small", 32 * GiB, error) &&
+              !spill.put_stream(snapshot, layers, id, error, true, fail_write) && !accepted &&
+              error == "snapshot exceeds its SSD quota",
+              "the same root exceeds the fractional cap of a 32 GiB tier");
+    }
 #ifdef STRATA_SESSION_SHA256
+    {
+        const auto directory = root / "concurrent-prefix";
+        SessionFileIdentity id{32, 1};
+        id.manifest = session_sha256("concurrent-prefix", 17);
+        ConversationSpill spill;
+        std::string error;
+        SavedConversation initial, unrelated;
+        initial.live.ids.resize(4096, 1);
+        unrelated.live.ids.resize(2048, 2);
+        uint64_t unrelated_serial = 0;
+        check(spill.open(directory, 64u << 20, error, nullptr, &id) &&
+              spill.put(initial, id, error) &&
+              spill.put(unrelated, id, error, &unrelated_serial), "seed two indexed prefixes");
+
+        SavedConversation longer = initial;
+        longer.checkpoints.push_back(initial.live);
+        longer.live.ids.push_back(2);
+        // Pause token conversion during hashing so the writer can change the indexed lengths.
+        struct Token {
+            int32_t value = 0;
+            std::function<void()> on_read;
+            operator int32_t() const {
+                if (on_read) on_read();
+                return value;
+            }
+        };
+        std::vector<Token> prompt;
+        for (int32_t id : longer.live.ids) prompt.push_back({id, {}});
+        prompt.push_back({3, {}});
+        std::promise<void> hashing, resume;
+        auto started = hashing.get_future();
+        auto proceed = resume.get_future();
+        std::once_flag pause_once;
+        prompt.front().on_read = [&] {
+            std::call_once(pause_once, [&] {
+                hashing.set_value();
+                proceed.wait();
+            });
+        };
+        auto lookup = std::async(std::launch::async, [&] { return spill.best(prompt, {}, true); });
+        const auto timeout = std::chrono::seconds(5);
+        const bool paused = started.wait_for(timeout) == std::future_status::ready;
+        uint64_t longer_serial = 0;
+        auto writer = std::async(std::launch::async, [&] {
+            std::string write_error;
+            return spill.drop_serial(unrelated_serial) && spill.put(longer, id, write_error, &longer_serial);
+        });
+        const bool wrote_during_lookup = writer.wait_for(timeout) == std::future_status::ready;
+        resume.set_value();
+        const bool updated = writer.get();
+        check(paused && wrote_during_lookup && updated, "index update completes while a lookup hashes tokens");
+        const auto match = lookup.get();
+        check(match.tokens == static_cast<int64_t>(longer.live.ids.size()) &&
+              match.serial == longer_serial && match.live, "lookup includes a longer prefix added while it was hashing");
+    }
     {
         const auto directory = root / "durable";
         SessionFileIdentity strong{};

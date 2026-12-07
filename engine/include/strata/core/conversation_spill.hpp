@@ -343,7 +343,8 @@ public:
         prefix_lengths_.clear();
         disk_floor_ = floor;
         manifest_ = persist ? persist->manifest : SessionDigest{};
-        roots_ = SpillBudget{std::min<uint64_t>(cap / 8, uint64_t(8) << 30), 0, 0};
+        // Leave at least three quarters of the tier budget available to ordinary sessions.
+        roots_ = SpillBudget{std::min<uint64_t>(cap / 4, uint64_t(32) << 30), 0, 0};
         budget_ = SpillBudget{cap, 0, 0};
         tick_ = 0;
         next_serial_ = 1;
@@ -399,20 +400,43 @@ public:
 #else
     ConversationCache::Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec) const {
 #endif
-        std::lock_guard<std::mutex> lk(mu_);
-        ConversationCache::Match m;
 #ifdef STRATA_SESSION_SHA256
-        if (manifest_ != SessionDigest{}) {
+        const size_t limit = prompt.empty() ? 0 : prompt.size() - 1;
+        std::vector<std::pair<size_t, SessionDigest>> candidates;
+#endif
+        std::unique_lock<std::mutex> lk(mu_);
+#ifdef STRATA_SESSION_SHA256
+        while (manifest_ != SessionDigest{}) {
+            const SessionDigest manifest = manifest_;
+            candidates.clear();
+            for (auto it = prefix_lengths_.begin(); it != prefix_lengths_.end() && it->first <= limit; ++it)
+                candidates.emplace_back(it->first, SessionDigest{});
+            if (candidates.empty()) return {};
 #ifdef STRATA_WITH_LOOP
             const uint64_t loop = loop_key;
 #else
             const uint64_t loop = 0;
 #endif
-            walk_prefix(prompt, images, cvec, loop,
-                        std::min(prompt.empty() ? size_t(0) : prompt.size() - 1,
-                                 prefix_lengths_.empty() ? size_t(0) : prefix_lengths_.rbegin()->first),
+            lk.unlock();
+            auto candidate = candidates.begin();
+            walk_prefix(manifest, prompt, images, cvec, loop, candidates.back().first,
                         [&](size_t length, const SessionDigest& key) {
-                if (!prefix_lengths_.count(length)) return;
+                if (candidate->first == length) {
+                    candidate->second = key;
+                    ++candidate;
+                }
+            });
+            lk.lock();
+            if (manifest_ != manifest) continue;
+
+            // Match against the current index. Removals and inserts at known lengths
+            // can use the computed digests. A new eligible length needs another pass.
+            ConversationCache::Match m;
+            auto indexed = prefix_lengths_.begin();
+            for (const auto& [length, key] : candidates) {
+                if (indexed == prefix_lengths_.end() || indexed->first < length) break;
+                if (indexed->first > length) continue;
+                ++indexed;
                 const auto [first, end] = prefix_index_.equal_range(short_key(key));
                 for (auto it = first; it != end; ++it) {
                     const auto [serial, checkpoint] = it->second;
@@ -427,10 +451,11 @@ public:
                          (e.bytes == entries_[m.index].bytes && serial > m.serial))))
                         m = {i, (int64_t) length, live, serial};
                 }
-            });
-            return m;
+            }
+            if (indexed == prefix_lengths_.end() || indexed->first > limit) return m;
         }
 #endif
+        ConversationCache::Match m;
         for (size_t i = entries_.size(); i-- > 0;) {
             const Entry& e = entries_[i];
             if (e.discard) continue;
@@ -612,10 +637,11 @@ private:
         return key;
     }
     template<class Token, class Record>
-    void walk_prefix(const std::vector<Token>& ids, const std::vector<ConversationImageKey>& images,
-                     bool cvec, uint64_t loop, size_t end, Record record) const {
+    static void walk_prefix(const SessionDigest& manifest, const std::vector<Token>& ids,
+                            const std::vector<ConversationImageKey>& images, bool cvec, uint64_t loop,
+                            size_t end, Record record) {
         std::array<uint8_t, 56> input{};
-        std::memcpy(input.data(), manifest_.data(), manifest_.size());
+        std::memcpy(input.data(), manifest.data(), manifest.size());
         std::memcpy(input.data() + 32, &loop, sizeof(loop));
         input[40] = cvec;
         SessionDigest key = session_sha256(input.data(), 41);
@@ -647,11 +673,11 @@ private:
         for (size_t i = 0; i < e.checkpoints.size(); ++i) {
             const auto& c = e.checkpoints[i];
             if (conversation_covers(e.live, c.ids, c.imgs)) wanted.emplace(c.ids.size(), i + 1);
-            else walk_prefix(c.ids, c.imgs, e.cvec, loop_of(e), c.ids.size(), [&](size_t n, const SessionDigest& d) {
-                if (n == c.ids.size()) keys[i + 1] = d;
-            });
+            else walk_prefix(manifest_, c.ids, c.imgs, e.cvec, loop_of(e), c.ids.size(),
+                             [&](size_t n, const SessionDigest& d) { if (n == c.ids.size()) keys[i + 1] = d; });
         }
-        walk_prefix(e.live.ids, e.live.imgs, e.cvec, loop_of(e), e.live.ids.size(), [&](size_t n, const SessionDigest& d) {
+        walk_prefix(manifest_, e.live.ids, e.live.imgs, e.cvec, loop_of(e), e.live.ids.size(),
+                    [&](size_t n, const SessionDigest& d) {
             while (!wanted.empty() && wanted.begin()->first <= n) {
                 keys[wanted.begin()->second] = d;
                 wanted.erase(wanted.begin());
@@ -781,13 +807,15 @@ private:
                 const bool fits = budget_.used + budget_.reserved <= budget_.cap - need;
                 const bool root_fits = !root || roots_.used + roots_.reserved <= roots_.cap - need;
                 if (fits && disk_ok && root_fits) break;
-                size_t victim = lru_locked(root && !root_fits, preserve);
+                // A root reclaims its own space first. Only borrow room from ordinary
+                // sessions when the total budget is tight and the disk floor is satisfied.
+                size_t victim = lru_locked(root, preserve);
+                if (root && victim == SIZE_MAX && root_fits && disk_ok) victim = lru_locked(false, preserve);
                 if (!root && !preserve) for (size_t i = 0; i < entries_.size(); ++i) {
                     if (entries_[i].readers || !superseded_by(entries_[i], image)) continue;
                     victim = i;
                     break;
                 }
-                if (victim == SIZE_MAX && root) victim = lru_locked(true, preserve);
                 if (victim == SIZE_MAX) { error = "no room in the SSD tier"; return false; }
                 drop_locked(victim);
             }
