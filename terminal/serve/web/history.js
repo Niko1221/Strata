@@ -161,7 +161,7 @@
     return !!m && m[1][0] === open[0] && m[1].length >= open.length;
   };
   function parseChatMarkdown(text, now = Date.now(), rnd = Math.random()) {
-    const lines = String(text || "").split("\n");
+    const lines = String(text || "").split(/\r?\n/);
     // the name on the answers: the heading the file repeats most (a tie keeps the one that comes first)
     const counts = new Map();
     let open = null;
