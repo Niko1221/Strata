@@ -6406,7 +6406,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "core",
-   "note": "Fuse multi-output Q8_0 INT8 TC projections (GDN QKV+Z, QSA Q+K+V) via dense_i8_tc_q8_multi_mmvq for T<=8 when STRATA_SM120_PERF=1 (0-ULP bit-exact; 0 disables, 1 forces on).",
+   "note": "Fuse multi-output Q8_0 INT8 TC projections (GDN QKV+Z, QSA Q+K+V) via dense_i8_tc_q8_multi_mmvq for T<=8 on sm_80+ under nv8211 (STRATA_SM120_PERF=1 / STRATA_SM86_PERF=1 / STRATA_NV8211=1; 0-ULP bit-exact, 0 disables, 1 forces on).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -6418,7 +6418,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
-     "line": 2705,
+     "line": 2703,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -6434,7 +6434,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "512-col double-buffered cp.async.cg Q8_0 INT8 TC decode kernel for T<=8, n_in%512==0 on sm_80+ when STRATA_SM120_PERF=1 (0-ULP bit-exact; 0 disables, 1 forces on).",
+   "note": "512-col double-buffered cp.async.cg Q8_0 INT8 TC decode kernel for T<=8, n_in%512==0 on sm_80+ under nv8211 (STRATA_SM120_PERF=1 / STRATA_SM86_PERF=1 / STRATA_NV8211=1; 0-ULP bit-exact, 0 disables, 1 forces on).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -6481,6 +6481,18 @@
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
      "line": 3854,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2314,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2666,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -52160,8 +52172,14 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 511,
+     "line": 677,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1063,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -52227,7 +52245,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 532,
+     "line": 540,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -59269,13 +59287,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 4749,
+     "line": 4777,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 4878,
+     "line": 4906,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63899,6 +63917,30 @@
    ],
    "reads": [
     {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4611,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2865,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3300,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3331,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/core/mtp.cpp",
      "line": 1450,
      "backend": "cuda-hip",
@@ -63907,24 +63949,6 @@
     {
      "file": "engine/src/core/mtp.cpp",
      "line": 2634,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 2776,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 3208,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 3238,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63988,7 +64012,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
-     "line": 4596,
+     "line": 4615,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64004,7 +64028,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Override maximum split-K partitions for split QSA decode attention (STRATA_QSA_SPLIT_ATTN=1|2; default auto up to 8).",
+   "note": "Override maximum split-K partitions for split QSA decode attention (STRATA_QSA_SPLIT_ATTN=1|2; default auto up to 32).",
    "retire_after": "",
    "retired_in": ""
   },

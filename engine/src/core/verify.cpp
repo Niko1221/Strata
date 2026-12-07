@@ -68,7 +68,7 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/router_top10.hpp"
 #endif
 #include "strata/kernels/native_moe.hpp"
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
 #include "strata/kernels/dense_i8_tc.hpp"
 #endif
 #include "strata/kernels/cpu/expert.hpp"
@@ -2303,13 +2303,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                 static const int dense_fuse_env = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
                     if (e == nullptr || e[0] == '\0') return -1;
                     return e[0] == '0' ? 0 : 1;
                 }();
-                const bool dense_fuse_on = dense_fuse_env == 1 || (dense_fuse_env < 0 && strata::nv8211_sm120_current());
+                const bool dense_fuse_on = dense_fuse_env == 1 || (dense_fuse_env < 0 && strata::nv8211_current());
                 static const int dense_fuse_min_t = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                     return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
@@ -2363,7 +2363,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     df_side_[1]);
                     }
                 }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                 if (gdn_can_fuse_qkvz) {
                     const strata::kernels::DenseI8TcQ8Out outs[2] = {
                         {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
@@ -2655,13 +2655,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 bool qsa_qkv_fused = false;
                 if (qbr) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                     static const int qsa_fuse_env = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
                         if (e == nullptr || e[0] == '\0') return -1;
                         return e[0] == '0' ? 0 : 1;
                     }();
-                    const bool qsa_fuse_on = qsa_fuse_env == 1 || (qsa_fuse_env < 0 && strata::nv8211_sm120_current());
+                    const bool qsa_fuse_on = qsa_fuse_env == 1 || (qsa_fuse_env < 0 && strata::nv8211_current());
                     static const int qsa_fuse_min_t = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
@@ -2678,7 +2678,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                                   IQ * ID, N, IQ * ID, n, df_side_[1]);
                         norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
                         const strata::kernels::DenseI8TcQ8Out outs[3] = {
                             {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
                             {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},

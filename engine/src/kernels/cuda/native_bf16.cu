@@ -602,15 +602,29 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         y != nullptr && w_aux != nullptr && y_aux != nullptr && (reinterpret_cast<uintptr_t>(x) & 7u) == 0) {
         const cudaStream_t st = (cudaStream_t) stream;
         const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
-        switch (mmvf_block_size(n_in)) {
-            case 32:  launch_pdl(bf16_f32_mmvf_aux1_kernel<32>,  dim3((unsigned)(no + 1)), dim3(32),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 64:  launch_pdl(bf16_f32_mmvf_aux1_kernel<64>,  dim3((unsigned)(no + 1)), dim3(64),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 96:  launch_pdl(bf16_f32_mmvf_aux1_kernel<96>,  dim3((unsigned)(no + 1)), dim3(96),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 128: launch_pdl(bf16_f32_mmvf_aux1_kernel<128>, dim3((unsigned)(no + 1)), dim3(128), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 160: launch_pdl(bf16_f32_mmvf_aux1_kernel<160>, dim3((unsigned)(no + 1)), dim3(160), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 192: launch_pdl(bf16_f32_mmvf_aux1_kernel<192>, dim3((unsigned)(no + 1)), dim3(192), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            case 224: launch_pdl(bf16_f32_mmvf_aux1_kernel<224>, dim3((unsigned)(no + 1)), dim3(224), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
-            default:  launch_pdl(bf16_f32_mmvf_aux1_kernel<256>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+        const bool use_pdl = strata::nv8211_sm120_current();
+        if (use_pdl) {
+            switch (mmvf_block_size(n_in)) {
+                case 32:  launch_pdl(bf16_f32_mmvf_aux1_kernel<32>,  dim3((unsigned)(no + 1)), dim3(32),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 64:  launch_pdl(bf16_f32_mmvf_aux1_kernel<64>,  dim3((unsigned)(no + 1)), dim3(64),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 96:  launch_pdl(bf16_f32_mmvf_aux1_kernel<96>,  dim3((unsigned)(no + 1)), dim3(96),  0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 128: launch_pdl(bf16_f32_mmvf_aux1_kernel<128>, dim3((unsigned)(no + 1)), dim3(128), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 160: launch_pdl(bf16_f32_mmvf_aux1_kernel<160>, dim3((unsigned)(no + 1)), dim3(160), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 192: launch_pdl(bf16_f32_mmvf_aux1_kernel<192>, dim3((unsigned)(no + 1)), dim3(192), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 224: launch_pdl(bf16_f32_mmvf_aux1_kernel<224>, dim3((unsigned)(no + 1)), dim3(224), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+                default:  launch_pdl(bf16_f32_mmvf_aux1_kernel<256>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, w, y, w_aux, y_aux, ni, no, f); break;
+            }
+        } else {
+            switch (mmvf_block_size(n_in)) {
+                case 32:  bf16_f32_mmvf_aux1_kernel<32><<<(unsigned)(no + 1), 32, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 64:  bf16_f32_mmvf_aux1_kernel<64><<<(unsigned)(no + 1), 64, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 96:  bf16_f32_mmvf_aux1_kernel<96><<<(unsigned)(no + 1), 96, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 128: bf16_f32_mmvf_aux1_kernel<128><<<(unsigned)(no + 1), 128, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 160: bf16_f32_mmvf_aux1_kernel<160><<<(unsigned)(no + 1), 160, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 192: bf16_f32_mmvf_aux1_kernel<192><<<(unsigned)(no + 1), 192, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                case 224: bf16_f32_mmvf_aux1_kernel<224><<<(unsigned)(no + 1), 224, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+                default:  bf16_f32_mmvf_aux1_kernel<256><<<(unsigned)(no + 1), 256, 0, st>>>(x, w, y, w_aux, y_aux, ni, no, f); break;
+            }
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)
@@ -626,14 +640,27 @@ bool bf16_gemv_fp32_mmvf_multi_aux(const float* x, int64_t ldx, const uint16_t* 
         // the multi kernel's layout with n_out + 1 CTAs: block n_out computes w_aux -> y_aux
         const cudaStream_t st = (cudaStream_t) stream;
         const int ni = (int) n_in, no = (int) n_out, f = mmvf_fast();
-        switch (n_tok) {
-            case 2: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 2>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 3: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 3>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 4: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 4>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 5: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 5>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 6: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 6>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 7: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 7>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
-            case 8: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 8>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+        const bool use_pdl = strata::nv8211_sm120_current();
+        if (use_pdl) {
+            switch (n_tok) {
+                case 2: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 2>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 3: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 3>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 4: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 4>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 5: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 5>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 6: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 6>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 7: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 7>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 8: launch_pdl(bf16_f32_mmvf_multi_aux_cta_kernel<256, 8>, dim3((unsigned)(no + 1)), dim3(256), 0, st, x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            }
+        } else {
+            switch (n_tok) {
+                case 2: bf16_f32_mmvf_multi_aux_cta_kernel<256, 2><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 3: bf16_f32_mmvf_multi_aux_cta_kernel<256, 3><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 4: bf16_f32_mmvf_multi_aux_cta_kernel<256, 4><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 5: bf16_f32_mmvf_multi_aux_cta_kernel<256, 5><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 6: bf16_f32_mmvf_multi_aux_cta_kernel<256, 6><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 7: bf16_f32_mmvf_multi_aux_cta_kernel<256, 7><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+                case 8: bf16_f32_mmvf_multi_aux_cta_kernel<256, 8><<<(unsigned)(no + 1), 256, 0, st>>>(x, ldx, w, y, ldy, w_aux, y_aux, ldy_aux, ni, no, f); break;
+            }
         }
         const cudaError_t result = cudaGetLastError();
         if (result != cudaSuccess)

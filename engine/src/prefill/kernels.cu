@@ -497,25 +497,31 @@ __global__ void __launch_bounds__(256, 4) gr_write_norm_rs_tok_kernel(
 __device__ __forceinline__ uint2 r16_ld_u2_nc256(const uint2* p) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     uint2 r;
-    asm("ld.global.nc.L2::256B.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
+    asm volatile("ld.global.L2::256B.v2.u32 {%0, %1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p) : "memory");
     return r;
 #else
-    return __ldg(p);
+    return *p;
 #endif
 }
 __device__ __forceinline__ void r16_st_u2_wt(uint2* p, uint2 v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    asm("st.global.wt.v2.u32 [%0], {%1, %2};" :: "l"(p), "r"(v.x), "r"(v.y));
+    asm volatile("st.global.wt.v2.u32 [%0], {%1, %2};" :: "l"(p), "r"(v.x), "r"(v.y) : "memory");
 #else
     *p = v;
 #endif
+}
+__device__ __forceinline__ float r16_clamp_f16(float x) {
+    // Saturate finite scaled values into FP16 range [-65504, 65504] so |R| >= 262,080 never becomes Inf -> NaN.
+    if (x > 65504.0f) return 65504.0f;
+    if (x < -65504.0f) return -65504.0f;
+    return x;
 }
 __global__ void gr_f32_to_r16_kernel(const float4* __restrict__ R, uint2* __restrict__ R16, int64_t n4) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
     const float4 v = R[i];
-    const __half2 lo = __floats2half2_rn(v.x * 0.25f, v.y * 0.25f);
-    const __half2 hi = __floats2half2_rn(v.z * 0.25f, v.w * 0.25f);
+    const __half2 lo = __floats2half2_rn(r16_clamp_f16(v.x * 0.25f), r16_clamp_f16(v.y * 0.25f));
+    const __half2 hi = __floats2half2_rn(r16_clamp_f16(v.z * 0.25f), r16_clamp_f16(v.w * 0.25f));
     R16[i] = make_uint2(*reinterpret_cast<const uint32_t*>(&lo), *reinterpret_cast<const uint32_t*>(&hi));
 }
 __global__ void gr_r16_to_f32_kernel(const uint2* __restrict__ R16, float4* __restrict__ R, int64_t n4) {
@@ -585,7 +591,7 @@ __global__ void gr_write_r16_kernel(uint16_t* __restrict__ R16, const float* __r
     const int64_t t = i / D, c = (i % D) / N, d = i % N;
     const float rv = __half2float(*reinterpret_cast<const __half*>(R16 + i)) * 4.0f;
     const float xv = fmaf(bo[t * N + d], 2.0f * sigm(inj[t * inj_ld + c] / (float) HC), rv);
-    const __half hv = __float2half_rn(xv * 0.25f);
+    const __half hv = __float2half_rn(r16_clamp_f16(xv * 0.25f));
     R16[i] = *reinterpret_cast<const uint16_t*>(&hv);
 }
 __device__ __forceinline__ size_t gr_mxfp8_sf_off(int r, int kb, int kb_pad) {
@@ -604,7 +610,7 @@ __device__ __forceinline__ void gr_mxfp8_amax_ue8m0(float amax, uint8_t& ue8m0, 
         const uint32_t u = __float_as_uint(req);
         int e = (int) ((u >> 23) & 0xFFu) - 127;
         if ((u & 0x007FFFFFu) != 0u) ++e;
-        e = max(-126, min(127, e));
+        e = max(-126, min(126, e));
         ue8m0 = (uint8_t) (e + 127);
         inv = __uint_as_float((uint32_t) (127 - e) << 23);
     } else {
@@ -616,7 +622,7 @@ template <bool FUSE_INJ, bool FUSE_COMBINE, bool DM16, bool XN_FP8 = false>
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ < 700)
 __global__ void __launch_bounds__(256) gr_write_norm_rs_r16_tok_kernel(
 #else
-__global__ void __launch_bounds__(256, 3) gr_write_norm_rs_r16_tok_kernel(
+__global__ void __launch_bounds__(256, GRW_PER4 <= 2 ? 3 : 2) gr_write_norm_rs_r16_tok_kernel(
 #endif
     uint16_t* __restrict__ R16,
     const float* __restrict__ bo,
@@ -764,8 +770,8 @@ __global__ void __launch_bounds__(256, 3) gr_write_norm_rs_r16_tok_kernel(
                 const float4 cur = make_float4(fmaf(bo_v[k].x, sc, rlo.x * 4.0f), fmaf(bo_v[k].y, sc, rlo.y * 4.0f),
                                                fmaf(bo_v[k].z, sc, rhi.x * 4.0f), fmaf(bo_v[k].w, sc, rhi.y * 4.0f));
                 xv[k] = cur;
-                const __half2 slo = __floats2half2_rn(cur.x * 0.25f, cur.y * 0.25f);
-                const __half2 shi = __floats2half2_rn(cur.z * 0.25f, cur.w * 0.25f);
+                const __half2 slo = __floats2half2_rn(r16_clamp_f16(cur.x * 0.25f), r16_clamp_f16(cur.y * 0.25f));
+                const __half2 shi = __floats2half2_rn(r16_clamp_f16(cur.z * 0.25f), r16_clamp_f16(cur.w * 0.25f));
                 r16_st_u2_wt(r2 + d4, make_uint2(*reinterpret_cast<const uint32_t*>(&slo),
                                                  *reinterpret_cast<const uint32_t*>(&shi)));
                 ss += cur.x * cur.x + cur.y * cur.y + cur.z * cur.z + cur.w * cur.w;
@@ -2154,7 +2160,8 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return cudaErrorNotSupported; }
         if (bin80_ok[dev] == 0) {
             cudaFuncAttributes fa{};
-            if (cudaFuncGetAttributes(&fa, gdn_tc_scan_8c_kernel<4>) == cudaSuccess && fa.binaryVersion >= 80) bin80_ok[dev] = 1;
+            if (cudaFuncGetAttributes(&fa, gdn_tc_scan_8c_kernel<4>) == cudaSuccess &&
+                fa.binaryVersion >= 80 && fa.ptxVersion >= 80) bin80_ok[dev] = 1;
             else { cudaGetLastError(); bin80_ok[dev] = -1; }
         }
         if (bin80_ok[dev] < 0) return cudaErrorNotSupported;
@@ -4041,7 +4048,7 @@ bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R1
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                           strata::cc_major_of(major) >= 8 &&
                           cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<true>) == cudaSuccess &&
-                          fa.binaryVersion >= 80;
+                          fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
         if (good) {
             cudaFuncSetAttribute(gr_upmix_cuda_kernel<true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -4383,7 +4390,7 @@ static bool gr_xnfp8_dev_ok() {
                           cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
                           strata::cc_of(ma, mi) >= 89 &&
                           cudaFuncGetAttributes(&fa, gr_write_norm_rs_r16_tok_kernel<true, false, false, true>) == cudaSuccess &&
-                          fa.binaryVersion >= 89;
+                          fa.binaryVersion >= 89 && fa.ptxVersion >= 89;
         cudaGetLastError();
         return good;
     });

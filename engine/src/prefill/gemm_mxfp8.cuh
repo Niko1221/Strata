@@ -47,13 +47,23 @@ __device__ __forceinline__ void amax_to_ue8m0(float amax, uint8_t& ue8m0, float&
         const uint32_t u = __float_as_uint(req);
         int e = (int) ((u >> 23) & 0xFFu) - 127;
         if ((u & 0x007FFFFFu) != 0u) ++e;
-        e = max(-126, min(127, e));
+        e = max(-126, min(126, e));
         ue8m0 = (uint8_t) (e + 127);
         inv = __uint_as_float((uint32_t) (127 - e) << 23);
     } else {
         ue8m0 = 1u;
         inv = 0.0f;
     }
+}
+
+__device__ __forceinline__ uint16_t cvt_e4m3x2_f32(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+    uint16_t out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(out) : "f"(a), "f"(b));
+    return out;
+#else
+    return __nv_fp8x2_e4m3(make_float2(a, b)).__x;
+#endif
 }
 
 __device__ __forceinline__ void split_scale_ue8m0(float scale, uint8_t& ue8m0, float& m_d) {
@@ -117,11 +127,10 @@ __global__ void __launch_bounds__(256) quant_16_to_mxfp8_kernel(const uint16_t* 
     float inv = 0.0f;
     amax_to_ue8m0(amax, ue8m0, inv);
 
-    uint16_t p0, p1, p2, p3;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p0) : "f"(v[0] * inv), "f"(v[1] * inv));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p1) : "f"(v[2] * inv), "f"(v[3] * inv));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p2) : "f"(v[4] * inv), "f"(v[5] * inv));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p3) : "f"(v[6] * inv), "f"(v[7] * inv));
+    const uint16_t p0 = cvt_e4m3x2_f32(v[0] * inv, v[1] * inv);
+    const uint16_t p1 = cvt_e4m3x2_f32(v[2] * inv, v[3] * inv);
+    const uint16_t p2 = cvt_e4m3x2_f32(v[4] * inv, v[5] * inv);
+    const uint16_t p3 = cvt_e4m3x2_f32(v[6] * inv, v[7] * inv);
     const uint2 pk = make_uint2((uint32_t) p0 | ((uint32_t) p1 << 16), (uint32_t) p2 | ((uint32_t) p3 << 16));
     *reinterpret_cast<uint2*>(out_fp8 + base) = pk;
     if (sub == 0) out_sf[sf_swizzle_off(r, kb, kb_pad)] = ue8m0;
@@ -156,11 +165,10 @@ __global__ void __launch_bounds__(256) dequant_q8_0_to_mxfp8_kernel(const uint8_
                         ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(qp + 2)) << 16);
     const uint32_t q1 = (uint32_t) __ldg(reinterpret_cast<const uint16_t*>(qp + 4)) |
                         ((uint32_t) __ldg(reinterpret_cast<const uint16_t*>(qp + 6)) << 16);
-    uint16_t p0, p1, p2, p3;
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p0) : "f"(m_d * (float) (int8_t) (q0 & 0xFFu)), "f"(m_d * (float) (int8_t) ((q0 >> 8) & 0xFFu)));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p1) : "f"(m_d * (float) (int8_t) ((q0 >> 16) & 0xFFu)), "f"(m_d * (float) (int8_t) ((q0 >> 24) & 0xFFu)));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p2) : "f"(m_d * (float) (int8_t) (q1 & 0xFFu)), "f"(m_d * (float) (int8_t) ((q1 >> 8) & 0xFFu)));
-    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(p3) : "f"(m_d * (float) (int8_t) ((q1 >> 16) & 0xFFu)), "f"(m_d * (float) (int8_t) ((q1 >> 24) & 0xFFu)));
+    const uint16_t p0 = cvt_e4m3x2_f32(m_d * (float) (int8_t) (q0 & 0xFFu), m_d * (float) (int8_t) ((q0 >> 8) & 0xFFu));
+    const uint16_t p1 = cvt_e4m3x2_f32(m_d * (float) (int8_t) ((q0 >> 16) & 0xFFu), m_d * (float) (int8_t) ((q0 >> 24) & 0xFFu));
+    const uint16_t p2 = cvt_e4m3x2_f32(m_d * (float) (int8_t) (q1 & 0xFFu), m_d * (float) (int8_t) ((q1 >> 8) & 0xFFu));
+    const uint16_t p3 = cvt_e4m3x2_f32(m_d * (float) (int8_t) ((q1 >> 16) & 0xFFu), m_d * (float) (int8_t) ((q1 >> 24) & 0xFFu));
     *reinterpret_cast<uint2*>(out_fp8 + (size_t) r * (size_t) K + (size_t) kb * 32u + (size_t) sub * 8u) =
         make_uint2((uint32_t) p0 | ((uint32_t) p1 << 16), (uint32_t) p2 | ((uint32_t) p3 << 16));
     if (sub == 0) out_sf[sf_swizzle_off(r, kb, kb_pad)] = ue8m0;
@@ -223,9 +231,8 @@ __global__ void __launch_bounds__(256) dequant_q6_k_to_mxfp8_kernel(const uint8_
             const int hi2 = (int) ((h >> (8 * j + hi_sh)) & 3u);
             vv[j] = ds * (float) ((low4 | (hi2 << 4)) - 32);
         }
-        uint16_t lo, hi;
-        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(lo) : "f"(vv[0]), "f"(vv[1]));
-        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;\n" : "=h"(hi) : "f"(vv[2]), "f"(vv[3]));
+        const uint16_t lo = cvt_e4m3x2_f32(vv[0], vv[1]);
+        const uint16_t hi = cvt_e4m3x2_f32(vv[2], vv[3]);
         return (uint32_t) lo | ((uint32_t) hi << 16);
     };
     *reinterpret_cast<uint2*>(out_fp8 + (size_t) r * (size_t) K + (size_t) kb * 32u + (size_t) sub * 8u) =
@@ -373,8 +380,8 @@ struct State {
             }
             if (budget > 0) {
                 size_t fb = 0, tb = 0;
-                // init() runs AFTER prefill chunk buffers are already allocated, so 512 MiB headroom safely covers verify (~69 MiB)
-                const size_t reserve = 512ull << 20;
+                // Keep 2 GiB headroom for verify buffers, CUDA graphs, and 1M/multi-slot KV allocations after prefill init().
+                const size_t reserve = 2ull << 30;
                 if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > reserve + (128ull << 20)) {
                     const size_t want = std::min<size_t>((size_t) budget, fb - reserve);
                     if (cudaMalloc((void**) &slab, want) == cudaSuccess) {
@@ -398,6 +405,7 @@ struct State {
 
     bool quantize_16(const uint16_t* src, bool is_bf16, int rows, int rows_pad_fp8, int K, uint8_t* dst_fp8,
                      uint8_t* dst_sf, cudaStream_t s) {
+        if ((((uintptr_t) src & 15u) != 0) || (((uintptr_t) dst_fp8 & 7u) != 0)) return false;
         const int nb = K >> 5;
         const int kb_pad = (nb + 3) & ~3;
         const int rows_pad = (rows_pad_fp8 + 127) & ~127;
@@ -575,10 +583,8 @@ struct State {
             if (cached) wcache.push_back({w_key, w_type, N, K, p_wfp8, p_wsf});
         }
 
-        if (!matmul_fp8(p_wfp8, p_wsf, x_fp8, x_sf, Y, (int) N, (int) T_al, (int) K, ldc, beta, s)) {
-            return false;
-        }
-        // Handle T_rem (1..15) tail tokens directly on the ALREADY-quantized (p_wfp8, p_wsf) — ZERO second weight dequant!
+        // Compute T_rem (1..15) tail into scratch ty_buf BEFORE mutating Y so any OOM/heuristic failure falls back cleanly even when beta != 0.
+        float* ty_f = nullptr;
         if (T_rem > 0) {
             if (!grow_buf(tx_fp8, tx_fp8_cap, (size_t) 16 * (size_t) K) ||
                 !grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad) ||
@@ -586,8 +592,13 @@ struct State {
                 return false;
             }
             if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) return false;
-            float* ty_f = reinterpret_cast<float*>(ty_buf);
+            ty_f = reinterpret_cast<float*>(ty_buf);
             if (!matmul_fp8(p_wfp8, p_wsf, tx_fp8, tx_sf, ty_f, (int) N, 16, (int) K, (int) N, 0.0f, s)) return false;
+        }
+        if (!matmul_fp8(p_wfp8, p_wsf, x_fp8, x_sf, Y, (int) N, (int) T_al, (int) K, ldc, beta, s)) {
+            return false;
+        }
+        if (T_rem > 0) {
             const dim3 tgrid((unsigned) ((N + 255) / 256), (unsigned) T_rem);
             copy_tail_rows_kernel<<<tgrid, 256, 0, s>>>(ty_f, Y + T_al * (int64_t) ldc, (int) T_rem, (int) N, ldc, beta);
             if (cudaGetLastError() != cudaSuccess) return false;
@@ -631,18 +642,22 @@ struct State {
             if (cached) wcache.push_back({w_key, -2, N, K, p_wfp8, p_wsf});
         }
 
-        if (!matmul_fp8(p_wfp8, p_wsf, X_fp8, X_sf, Y, (int) N, (int) T_al, (int) K, ldc, beta, s)) return false;
+        // Compute T_rem (1..15) tail into scratch ty_buf BEFORE mutating Y so any OOM/heuristic failure falls back cleanly even when beta != 0.
+        float* ty_f = nullptr;
         if (T_rem > 0) {
             if (!grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad) ||
                 !grow_buf(ty_buf, ty_buf_cap, (size_t) 16 * (size_t) N * sizeof(float))) {
                 return false;
             }
             copy_sf_tail_kernel<<<1, 256, 0, s>>>(X_sf, tx_sf, (int) T_al, (int) T_rem, kb_pad);
-            float* ty_f = reinterpret_cast<float*>(ty_buf);
+            ty_f = reinterpret_cast<float*>(ty_buf);
             if (!matmul_fp8(p_wfp8, p_wsf, X_fp8 + (size_t) T_al * (size_t) K, tx_sf, ty_f, (int) N, 16, (int) K,
                             (int) N, 0.0f, s)) {
                 return false;
             }
+        }
+        if (!matmul_fp8(p_wfp8, p_wsf, X_fp8, X_sf, Y, (int) N, (int) T_al, (int) K, ldc, beta, s)) return false;
+        if (T_rem > 0) {
             const dim3 tgrid((unsigned) ((N + 255) / 256), (unsigned) T_rem);
             copy_tail_rows_kernel<<<tgrid, 256, 0, s>>>(ty_f, Y + T_al * (int64_t) ldc, (int) T_rem, (int) N, ldc, beta);
             if (cudaGetLastError() != cudaSuccess) return false;
