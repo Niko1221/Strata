@@ -29,7 +29,8 @@ def function_source(text: str, name: str) -> str:
 def cards_block(text: str) -> str:
     """The lines of renderMonitor that make the Decode and Prefill cards."""
     start = text.index("  // the eight cards")
-    return text[start:text.index('  spark("sp-speed"', start)]
+    last_decode = next((line for line in text.splitlines() if line.startswith("  const lastDecode =")), "")
+    return last_decode + "\n" + text[start:text.index('  spark("sp-speed"', start)]
 
 
 @unittest.skipUnless(NODE, "node is needed to run the page's own code")
@@ -45,7 +46,7 @@ class MonitorTab(unittest.TestCase):
         return {c[0]: (c[1], c[3]) for c in calls}
 
     TOTALS = {"requests": 12, "prompt_tokens": 90000, "reused": 5000, "output_tokens": 40000, "prompt_ms": 120000.0, "decode_ms": 1000000.0}
-    LAST = {"decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
+    LAST = {"output_tokens": 100, "decode_tok_s": 50.5, "prompt_ms": 2000.0, "prompt_tokens": 1000, "reused": 0}
 
     def test_idle_shows_the_run_average_for_both_cards(self):
         cards = self.cards({"state": "idle"}, self.LAST, self.TOTALS)
@@ -56,6 +57,11 @@ class MonitorTab(unittest.TestCase):
         self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["speed"], ("31.5", "Decode now"))
         self.assertEqual(self.cards({"state": "generating", "tok_s": 31.5, "prefill_tok_s_mean": 600}, self.LAST, self.TOTALS)["prefill"], ("600", "Prefill this request"))
         self.assertEqual(self.cards({"state": "reading", "prefill_tok_s_mean": 820}, self.LAST, self.TOTALS)["prefill"], ("820", "Prefill now"))
+
+    def test_single_token_last_request_is_not_a_decode_sample(self):
+        last = {**self.LAST, "output_tokens": 1, "decode_tok_s": 5000}
+        self.assertEqual(self.cards({"state": "idle"}, last, None)["speed"], (None, "Decode"))
+        self.assertEqual(self.cards({"state": "idle"}, last, self.TOTALS)["speed"], ("40.0", "Decode · run average"))
 
     def test_without_totals_it_is_the_last_request_and_never_an_invented_zero(self):
         for totals in (None, {}, {"output_tokens": 0, "decode_ms": 0, "prompt_tokens": 0, "prompt_ms": 0}):
