@@ -332,6 +332,7 @@ from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # no
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
 from serve import runconfig  # noqa: E402
+from serve import savings  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
 from serve import oomd_pacer  # noqa: E402
@@ -4651,6 +4652,9 @@ class Service:
         # so it is off unless the config's "api_monitor" (or --api-monitor) turns it on
         self.api_monitor = False
         self.api_requests = collections.deque(maxlen=100)  # bounded I/O in memory; no headers or API keys
+        # opt-in ("savings": true in the run config): the token-savings ledger, serve/savings.py - what the served
+        # tokens would have cost on the model's own developer API; None: off, nothing is counted or written
+        self.savings: savings.Ledger | None = None
         self.request_trace = threading.local()
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         # since the server started (the Monitor's totals, issue #35)
@@ -5813,11 +5817,14 @@ class Service:
             engine["vision_note"] = self.vision.cpu_note
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         parked = self.conv_log.poll(getattr(self.engine, "log_path", None), getattr(self.engine, "log_start", None))
-        return {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
-                "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
-                "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
-                "hardware_static":
-                tel["static"], "history": tel["history"], "time": now}
+        out = {"engine": engine, "live": live, "requests": hist[::-1][:None if all_requests else 12],
+               "conversation_cache": conversation_cache_view(engine, hist, totals, parked),
+               "requests_kept": len(hist), "totals": totals, "hardware": tel["now"],
+               "hardware_static":
+               tel["static"], "history": tel["history"], "time": now}
+        if self.savings is not None:                 # opt-in: the ledger's summary line (GET /api/savings: the breakdown)
+            out["savings"] = self.savings.summary()
+        return out
 
     def prometheus(self) -> str:
         """GET /metrics/prometheus: the totals and what is running in Prometheus' text format, under llama-server's
@@ -7085,6 +7092,8 @@ class Service:
                                 t["decode_ms"] += last.get("decode_ms") or 0.0
                                 t["drafts_offered"] += last.get("drafts_offered") or 0
                                 t["drafts_accepted"] += last.get("drafts_accepted") or 0
+                                if self.savings is not None:         # opt-in: the token-savings ledger (serve/savings.py)
+                                    self.savings.add(seen, last.get("reused") or 0, n)
                                 ft0 = st.get("first_token")             # this request's own (#465: one per request)
                                 self.latencies.observe(ft0 - started if ft0 else None, n,
                                                        (last.get("decode_ms") or 0.0) / 1000, time.time() - started)
@@ -8197,6 +8206,14 @@ def make_handler(svc: Service):
                                {"error": {"message": "request no longer retained"}} if records is None else
                                records if request_id else {"requests": records, "retention": 100, "persistent": False,
                                                           "loaded": svc.loaded(), "auto_load": hasattr(svc.engine, "restart")})
+                return
+            if path == "/api/savings" and svc.savings is not None:      # opt-in: the token-savings ledger (serve/savings.py)
+                if self._authorized():
+                    self._json(200, svc.savings.report())
+                return
+            if path == "/api/usage" and svc.savings is not None:
+                if self._authorized():
+                    self._json(200, svc.savings.usage(parse_qs(urlsplit(self.path).query).get("period", ["today"])[0]))
                 return
             if path == "/api/expert-heat":                   # #5723: the web page's Experts view (serve/expert_heat.py)
                 if self._authorized():
@@ -10472,6 +10489,13 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         if svc.shared:
             print("[strata] other apps use the Chat settings: " +
                   ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
+    if cfg.get("savings") is True and svc.config_path:      # opt-in: the token-savings ledger (serve/savings.py)
+        ledger = savings.ledger_path(Path(svc.config_path), os.environ)
+        if ledger is None:
+            print('[strata] "savings" is on but STRATA_SAVINGS_PATH is off: no ledger file is kept', flush=True)
+        else:
+            svc.savings = savings.Ledger(ledger, Path(svc.config_path).name, svc.model)
+            print(f"[strata] token savings on: {ledger} (GET /api/savings; prices editable in the file)", flush=True)
     if hub is not None:
         import atexit
         svc.mcp = hub

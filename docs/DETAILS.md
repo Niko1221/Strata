@@ -533,7 +533,7 @@ trained with, not a hard token limit.
 
 All are optional. Setup rewrites the config when run again and keeps keys it does not manage. The About tab's Model settings
 card edits some of them (the sampling defaults, `reasoning_budget_tokens`, `fit_max_tokens`, `anthropic_thinking`,
-`effort_position`, `aliases`, `idle_unload_s`, `lazy_load`, `engine_silence_s`, `api_monitor`, `open_browser` and
+`effort_position`, `aliases`, `idle_unload_s`, `lazy_load`, `engine_silence_s`, `api_monitor`, `savings`, `open_browser` and
 `--vram-reserve-mib`). An empty field removes the key, the earlier file is kept as `strata-<model>.json.bak`, and the change
 applies at the next start. Network, key, MCP and program keys are not editable there.
 
@@ -563,6 +563,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
 | `parallel` | `1` | Up to N requests decoded together in batch slots ([BATCHING.md](BATCHING.md)). |
 | `api_monitor` | off | Records requests for `/api-monitor`. |
+| `savings` | off | Counts what each finished request would have cost on the model's own developer API price, kept across starts in `token-savings.json` beside the config. See [Token savings](#token-savings-opt-in). |
 | `lazy_load` | off | Start without loading the model. |
 | `slot_save_path` | none | Enables session files. |
 | `host`, `api_key`, `api_keys`, `cors_origins`, `trusted_origins`, `allowed_hosts` | local only | See [Network access](#network-access). |
@@ -1020,6 +1021,24 @@ controls, active and queued requests, request bodies, output, separate reasoning
 first-token and decode timings. `GET /api/requests` returns summaries and `GET /api/requests?id=<id>` one request. The
 monitor keeps the newest 100 requests in memory until restart, 262,144 characters per field, with visible truncation flags.
 Headers are not recorded. Treat the history as sensitive when Strata is reachable from a network, and set an API key.
+
+---
+
+### Token savings (opt-in)
+
+`savings: true` in `strata-<model>.json` counts what the served tokens would have cost on each model's own developer
+API: the prompt tokens read new, the ones the conversation cache already held (an API bills those as cached input, far
+cheaper) and the answer, per 1M tokens at the prices the developers publish (`serve/savings.py`'s table, each with its
+source and the date it was read). A model without a published price is counted in tokens only. The count is kept in
+`token-savings.json` beside the config, across starts, and holds no prompt, key or address.
+
+- `GET /api/savings`: every model's tokens and dollars, this start's, and the prices in use. `/metrics` carries the
+  summary (`savings`: the total, this start's, and whether a price is known).
+- `GET /api/usage?period=today|7|30|all`: the same requests by day, per model. Strata records no client identity, so
+  usage is per model, not per client.
+- Prices are editable in the file: `"prices"` (by model name, `input`/`cached`/`output` in dollars per 1M tokens)
+  overrides the table and every total is counted again with it. `STRATA_SAVINGS_PATH` names another file; `off` keeps
+  none (the count lives only until the stop). Deleting the file starts over.
 
 ---
 
