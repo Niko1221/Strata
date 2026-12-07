@@ -204,7 +204,7 @@ class ToSycl(unittest.TestCase):
         self.assertEqual(c["args"][c["args"].index("--ple-io") + 1], "ram")
         self.assertEqual(c["args"][c["args"].index("--vram-reserve-mib") + 1], "300")
         self.assertEqual(c["env"]["STRATA_VERIFY_NO_HOST"], "0")
-        self.assertEqual(c["env"]["STRATA_SYCL_BIN"], "build-sycl/strata")
+        self.assertEqual(c["env"]["STRATA_SYCL_BIN"], "engine/build-sycl/strata")
 
     def test_gyro_memory_warning_reads_the_real_ram(self):
         # setup's RAM rule is fed 1024 GB on the Intel path; Gyro counts VRAM + RAM, so it must see the real RAM
@@ -237,6 +237,44 @@ class ToSycl(unittest.TestCase):
         self.assertTrue(m.split_likely_short(77.0, [32.0, 32.0]))
         self.assertFalse(m.split_likely_short(0, [24.0]))
         self.assertFalse(m.split_likely_short(40.0, []))
+
+    def test_build_sh_output_needs_no_env_at_all(self):
+        m = self.mod()
+        c = m.to_sycl({"args": ["--max-context", "32768"]}, m.REPO / "build-sycl-aot" / "strata", 64.0, {}, 24.0, "xe")
+        self.assertNotIn("STRATA_SYCL_BIN", c.get("env", {}))
+        self.assertNotIn("STRATA_SYCL_ROOT", c.get("env", {}))
+
+    def test_a_jit_build_in_the_checkout_reaches_the_wrapper(self):
+        m = self.mod()
+        c = m.to_sycl({"args": ["--max-context", "32768"]}, m.REPO / "build-sycl" / "strata", 64.0, {}, 24.0, "xe")
+        self.assertEqual(c["env"]["STRATA_SYCL_BIN"], "build-sycl/strata")
+
+    def test_the_sycl_build_folders_of_both_roots_are_searched(self):
+        m = self.mod()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            names = [root / "repo" / "build-sycl-aot" / "strata", root / "repo" / "engine" / "build-sycl" / "strata"]
+            for p in names:
+                p.parent.mkdir(parents=True)
+                p.write_text("x")
+            with mock.patch.object(m, "BIN_CANDIDATES", tuple(names)), mock.patch.object(m.S, "WIN", False):
+                exe, why = m.sycl_engine()
+            self.assertEqual(exe, names[0])
+            self.assertIsNone(why)
+            names[0].unlink()
+            with mock.patch.object(m, "BIN_CANDIDATES", tuple(names)), mock.patch.object(m.S, "WIN", False):
+                exe, why = m.sycl_engine()
+            self.assertEqual(exe, names[1])
+
+    def test_data_folder_next_to_the_checkout_is_mounted_and_sycl_path_is_idempotent(self):
+        m = self.mod()
+        self.assertEqual(str(m.MOUNT), str(m.REPO.parent))
+        self.assertEqual(m.sycl_path(m.REPO.parent / "Strata-data" / "models" / "IQ1_M"),
+                         "/work/Strata-data/models/IQ1_M")
+        self.assertEqual(m.sycl_path(m.REPO / "engine" / "build-sycl-aot" / "strata"),
+                         f"/work/{m.REPO.name}/engine/build-sycl-aot/strata")
+        self.assertEqual(m.sycl_path("/work/Strata-data/models/IQ1_M"),
+                         "/work/Strata-data/models/IQ1_M")
 
     def test_small_card_rule(self):
         m = self.mod()
@@ -315,6 +353,31 @@ class ToSycl(unittest.TestCase):
             m.S.combined_embeddings_path(Path("/tmp/x"), 10)
             m.S.combined_embeddings_path(Path("/tmp/x"), 10)
         self.assertEqual(out.getvalue().count("/dev/shm has no room"), 1)
+
+
+class UseVenv(unittest.TestCase):
+    def test_the_system_python_hands_over_to_the_venv_and_a_venv_stays(self):
+        m = ToSycl.mod()
+        with tempfile.TemporaryDirectory() as d:
+            py = Path(d) / ".venv" / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+            py.parent.mkdir(parents=True)
+            py.write_text("")
+            with mock.patch.object(m, "ROOT", Path(d)), mock.patch.object(m, "REPO", Path(d)), \
+                    mock.patch.object(m.sys, "prefix", "/usr"), mock.patch.object(m.sys, "base_prefix", "/usr"), \
+                    mock.patch.object(m.sys, "argv", ["x", "--check"]), mock.patch.object(m.os, "execv") as ex:
+                m.use_venv()
+                self.assertEqual(ex.call_args[0][0], str(py))
+                self.assertEqual(ex.call_args[0][1][-1], "--check")
+            with mock.patch.object(m.sys, "prefix", "/v"), mock.patch.object(m.sys, "base_prefix", "/usr"), \
+                    mock.patch.object(m.os, "execv") as ex:
+                m.use_venv()
+                ex.assert_not_called()
+            none = Path(d) / "none"
+            with mock.patch.object(m, "ROOT", none), mock.patch.object(m, "REPO", none), \
+                    mock.patch.object(m.sys, "prefix", "/usr"), mock.patch.object(m.sys, "base_prefix", "/usr"), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit):
+                m.use_venv()
+            self.assertIn("./setup.sh --backend sycl", out.getvalue())
 
 
 if __name__ == "__main__":
