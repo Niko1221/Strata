@@ -60,6 +60,14 @@ inline bool rdna23_cpu_active() noexcept {
     return rdna23_enabled() && rdna23_cpu_gate().load(std::memory_order_acquire);
 }
 
+// The runtime reports no model name (an empty or the generic "AMD Radeon" / "AMD Radeon Graphics" name): only then does the PCI device ID stand
+// in for it, as q4lite's guard does (q4_rdna23.cu).  0x73DF is also the RX 6750 XT and the RX 6800M / 6850M XT, 0x744C also the 7900 XTX / GRE:
+// a card that names itself is taken by its name alone.
+inline bool rdna23_generic_name(const char* name) noexcept {
+    if (name == nullptr || name[0] == '\0') return true;
+    return std::strcmp(name, "AMD Radeon") == 0 || std::strcmp(name, "AMD Radeon Graphics") == 0;
+}
+
 inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
     if (p.integrated != 0 || p.warpSize != 32 || p.gcnArchName == nullptr) return Rdna23Card::None;
 
@@ -74,14 +82,14 @@ inline Rdna23Card rdna23_match_props(const Rdna23Props& p) noexcept {
         const bool name_ok = p.name != nullptr &&
                              std::strstr(p.name, "7900 XT") != nullptr &&
                              std::strstr(p.name, "7900 XTX") == nullptr;
-        if (name_ok || p.pci_device_id == 0x744cu) return Rdna23Card::Rx7900Xt;
+        if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x744cu)) return Rdna23Card::Rx7900Xt;
     }
 
     if (arch_eq(p.gcnArchName, "gfx1031") &&
         (p.multiProcessorCount == 20 || p.multiProcessorCount == 40) &&
         p.totalGlobalMem >= (10ull << 30) && p.totalGlobalMem <= (14ull << 30)) {
         const bool name_ok = p.name != nullptr && std::strstr(p.name, "6700 XT") != nullptr;
-        if (name_ok || p.pci_device_id == 0x73dfu) return Rdna23Card::Rx6700Xt;
+        if (name_ok || (rdna23_generic_name(p.name) && p.pci_device_id == 0x73dfu)) return Rdna23Card::Rx6700Xt;
     }
 
     return Rdna23Card::None;
