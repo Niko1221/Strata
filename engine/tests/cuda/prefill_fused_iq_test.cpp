@@ -1192,7 +1192,10 @@ int main(int argc, char** argv) {
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, "IQ down IQ3_XXS"},
             {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, "IQ down IQ3_S"},
             // NVFP4 (ModelOpt packs: gate/up and down NVFP4, the blob's tail = the per-expert scales); STRATA_PF_FUSED=1 as the test sets it; CUDA sm_80+; against the reference alone
-            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"}};
+            {GGML_TYPE_NVFP4, GGML_TYPE_NVFP4, "NVFP4 / NVFP4"},
+            // Qwen4 UD-IQ3_XXS on Turing (STRATA_PF_FUSED_SM75: the IQ3_S / IQ4_XS / Q4_K downs)
+            {GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ3_S, "IQ3_XXS / IQ3_S"}, {GGML_TYPE_IQ3_S, GGML_TYPE_IQ4_XS, "IQ3_S / IQ4_XS"},
+            {GGML_TYPE_IQ4_XS, GGML_TYPE_Q4_K, "IQ4_XS / Q4_K"}};
         const char* only = nullptr;   // --only=NAME: the pairs whose name contains NAME
         for (int i = 1; i < argc; ++i)
             if (std::strncmp(argv[i], "--only=", 7) == 0) only = argv[i] + 7;
