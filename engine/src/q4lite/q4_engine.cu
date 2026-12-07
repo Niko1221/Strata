@@ -1194,7 +1194,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     cudaMemcpyAsync(I.h_cpu_ridx, I.ridx, static_cast<size_t>(P) * sizeof(int), cudaMemcpyDeviceToHost, st);
                     cudaStreamSynchronize(st);
 
-                    int exp_cnt_h[256] = {};
+                    std::vector<int> exp_cnt_h(static_cast<size_t>(std::max(0, c.n_exp)), 0);   // (was int[256]: a model with more experts overflowed it)
                     for (int p = 0; p < P; ++p) {
                         const int eid = I.h_cpu_ridx[p];
                         if (eid >= 0 && eid < c.n_exp) ++exp_cnt_h[eid];
