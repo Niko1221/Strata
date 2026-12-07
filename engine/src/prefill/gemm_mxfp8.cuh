@@ -244,6 +244,19 @@ __global__ void __launch_bounds__(256) copy_tail_rows_kernel(const float* __rest
     *dp = (beta == 0.0f) ? v : fmaf(beta, *dp, v);
 }
 
+// Re-pack T_rem (1..15) rows of swizzled UE8M0 scale factors from row offset r_off into a fresh 128-row tail block
+__global__ void __launch_bounds__(256) copy_sf_tail_kernel(const uint8_t* __restrict__ src_sf,
+                                                           uint8_t* __restrict__ dst_sf,
+                                                           int r_off, int t_rem, int kb_pad) {
+    const int total = 128 * kb_pad;
+    for (int idx = (int) threadIdx.x; idx < total; idx += 256) {
+        const int r = idx / kb_pad;
+        const int kb = idx % kb_pad;
+        const uint8_t v = (r < t_rem) ? src_sf[sf_swizzle_off(r_off + r, kb, kb_pad)] : (uint8_t) 0x7Fu;
+        dst_sf[sf_swizzle_off(r, kb, kb_pad)] = v;
+    }
+}
+
 struct ShapeKey {
     int m, n, k, ldc;
     bool operator==(const ShapeKey& o) const { return m == o.m && n == o.n && k == o.k && ldc == o.ldc; }
@@ -515,10 +528,15 @@ struct State {
             const char* v = std::getenv("STRATA_PF_MXFP8_MIN_T");
             return (v != nullptr && v[0] != '\0') ? (int64_t) std::atoll(v) : (int64_t) 1024;
         }();
+        static const bool hcdown_on = [] {
+            const char* v = std::getenv("STRATA_PF_MXFP8_HCDOWN");
+            return v != nullptr && v[0] == '1';
+        }();
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
         const bool hit = find_cached(w_key, w_type, N, K, p_wfp8, p_wsf);
-        if (failed || T < (hit ? 512 : min_t) || N < min_n || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
+        const bool ok_n = (N >= min_n) || (hcdown_on && N >= 256 && K >= 8192);
+        if (failed || T < (hit ? 512 : min_t) || !ok_n || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
         const int64_t T_al = T & ~15ll;
         const int64_t T_rem = T - T_al;
         if (T_al < 256) return false;
@@ -570,6 +588,61 @@ struct State {
             if (!quantize_16(X + T_al * K, x_is_bf16, (int) T_rem, 16, (int) K, tx_fp8, tx_sf, s)) return false;
             float* ty_f = reinterpret_cast<float*>(ty_buf);
             if (!matmul_fp8(p_wfp8, p_wsf, tx_fp8, tx_sf, ty_f, (int) N, 16, (int) K, (int) N, 0.0f, s)) return false;
+            const dim3 tgrid((unsigned) ((N + 255) / 256), (unsigned) T_rem);
+            copy_tail_rows_kernel<<<tgrid, 256, 0, s>>>(ty_f, Y + T_al * (int64_t) ldc, (int) T_rem, (int) N, ldc, beta);
+            if (cudaGetLastError() != cudaSuccess) return false;
+        }
+        if (!logged) {
+            logged = true;
+            std::fprintf(stderr, "strata prefill: Blackwell cuBLASLt MXFP8 (VEC32_UE8M0) dense GEMM active "
+                                 "(slab %zu MiB, STRATA_PF_MXFP8=0 disables)\n",
+                         slab_cap >> 20);
+        }
+        return true;
+    }
+
+    // Zero-quantization MXFP8 GEMM consuming pre-quantized (X_fp8, X_sf) written directly by a fused producer kernel.
+    bool run_prequant_bf16(const uint8_t* X_fp8, const uint8_t* X_sf, const void* w_key, const uint16_t* w_bf16,
+                           float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, cudaStream_t s) {
+        if (failed || !X_fp8 || !X_sf || !w_bf16 || T < 256 || N < 128 || K < 256 || (N & 15) != 0 || (K & 31) != 0)
+            return false;
+        const int64_t T_al = T & ~15ll;
+        const int64_t T_rem = T - T_al;
+        if (T_al < 256) return false;
+        const int ldc = (int) (ldy > 0 ? ldy : N);
+        if ((ldc & 3) != 0) return false;
+
+        const int nb = (int) (K >> 5);
+        const int kb_pad = (nb + 3) & ~3;
+        const int n_pad = (int) ((N + 127) & ~127);
+
+        uint8_t* p_wfp8 = nullptr;
+        uint8_t* p_wsf = nullptr;
+        if (!find_cached(w_key, -2, N, K, p_wfp8, p_wsf)) {
+            const size_t fp8_bytes = (size_t) N * (size_t) K;
+            const size_t sf_bytes = (size_t) n_pad * (size_t) kb_pad;
+            const bool cached = (w_key != nullptr) && alloc_from_slab(fp8_bytes, sf_bytes, p_wfp8, p_wsf);
+            if (!cached) {
+                if (!grow_buf(w_fp8, w_fp8_cap, fp8_bytes) || !grow_buf(w_sf, w_sf_cap, sf_bytes)) return false;
+                p_wfp8 = w_fp8;
+                p_wsf = w_sf;
+            }
+            if (!quantize_16(w_bf16, true, (int) N, (int) N, (int) K, p_wfp8, p_wsf, s)) return false;
+            if (cached) wcache.push_back({w_key, -2, N, K, p_wfp8, p_wsf});
+        }
+
+        if (!matmul_fp8(p_wfp8, p_wsf, X_fp8, X_sf, Y, (int) N, (int) T_al, (int) K, ldc, beta, s)) return false;
+        if (T_rem > 0) {
+            if (!grow_buf(tx_sf, tx_sf_cap, (size_t) 128 * (size_t) kb_pad) ||
+                !grow_buf(ty_buf, ty_buf_cap, (size_t) 16 * (size_t) N * sizeof(float))) {
+                return false;
+            }
+            copy_sf_tail_kernel<<<1, 256, 0, s>>>(X_sf, tx_sf, (int) T_al, (int) T_rem, kb_pad);
+            float* ty_f = reinterpret_cast<float*>(ty_buf);
+            if (!matmul_fp8(p_wfp8, p_wsf, X_fp8 + (size_t) T_al * (size_t) K, tx_sf, ty_f, (int) N, 16, (int) K,
+                            (int) N, 0.0f, s)) {
+                return false;
+            }
             const dim3 tgrid((unsigned) ((N + 255) / 256), (unsigned) T_rem);
             copy_tail_rows_kernel<<<tgrid, 256, 0, s>>>(ty_f, Y + T_al * (int64_t) ldc, (int) T_rem, (int) N, ldc, beta);
             if (cudaGetLastError() != cudaSuccess) return false;

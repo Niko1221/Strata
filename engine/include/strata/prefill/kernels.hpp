@@ -93,6 +93,20 @@ bool gr_combine_f16_write_norm_rs_r16_inject(uint16_t* R16, const uint16_t* Dm16
                                              const float* shared, const float* sg, const float* inj, int64_t inj_ld,
                                              const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
                                              uint16_t* xn16, float* inj_next_out, int64_t T, void* stream, int64_t ldx = 0);
+// Fused R16 write + norm + inject + direct MXFP8 (E4M3 + swizzled UE8M0) xn quantization (eliminates xn16 write + quant_16_to_mxfp8):
+bool gr_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* bo, const float* inj, int64_t inj_ld,
+                                       const float* w_norm_next, const uint16_t* w_inj_next, float eps, float* rs,
+                                       uint8_t* xn_fp8, uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream);
+bool gr_combine_f16_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const uint16_t* Dm16, const int32_t* slot,
+                                                   const float* w, const float* shared, const float* sg,
+                                                   const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                                   const uint16_t* w_inj_next, float eps, float* rs, uint8_t* xn_fp8,
+                                                   uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream);
+bool gr_combine_f32_write_norm_rs_r16_inject_xnfp8(uint16_t* R16, const float* Dm, const int32_t* slot,
+                                                   const float* w, const float* shared, const float* sg,
+                                                   const float* inj, int64_t inj_ld, const float* w_norm_next,
+                                                   const uint16_t* w_inj_next, float eps, float* rs, uint8_t* xn_fp8,
+                                                   uint8_t* xn_sf, float* inj_next_out, int64_t T, void* stream);
 /// S23 (STRATA_CVEC_FUSE=1): gr_write, then the control vector (v_l = layer l's direction row, *s_l its scale,
 /// *on the request flag, mode 0 project / 1 add; cvec_kernel's arithmetic), then gr_norm_rs with the next half's
 /// norm - one pass over R, the same bits as the three kernels.
