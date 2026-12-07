@@ -2341,9 +2341,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                static const bool fuse_dense_mmvq = [] {
+                    const char* v = std::getenv("STRATA_FUSE_DENSE_MMVQ");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                bool gdn_z_fused = false;
+                if (!gdn_side_proj) {
+                    if (fuse_dense_mmvq && !gdn_br && wqkv->native_type == wg->native_type &&
+                        strata::kernels::native_mmvq_pair_diff(
+                            wqkv->native_type, wqkv->native_data, (int) C, wg->native_data, (int) ZV,
+                            xq_, qkv + (size_t) tb * C, z_ + (size_t) tb * ZV, (int) N, n, cs)) {
+                        gdn_z_fused = true;
+                    } else {
+                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                    }
+                }
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
+                bool gdn_z_fused = false;
                 if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
@@ -2416,10 +2431,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !gdn_z_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP
@@ -2931,8 +2946,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                static const bool fuse_kv_mmvq = [] {
+                    const char* v = std::getenv("STRATA_FUSE_DENSE_MMVQ");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                if (!(fuse_kv_mmvq && wk->native_type == wv->native_type &&
+                      strata::kernels::native_mmvq_pair(wk->native_type, wk->native_data, wv->native_data, xq_,
+                                                        kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD,
+                                                        (int) N, (int) (NKV * HD), n, cs))) {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
