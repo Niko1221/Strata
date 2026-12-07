@@ -482,6 +482,7 @@ bool PeerExperts::launch_window(int par, int64_t lb, int64_t le, int T, int k, u
             d_blocks_finished_arr_ + (step % 256), s, d_flag, want
         );
     }
+    (void) cudaStreamQuery(s);   // #2188: hand the window to the GPU now (WDDM batches a stream's work until a driver call)
     return true;
 }
 
@@ -576,6 +577,8 @@ bool PeerExperts::launch(int64_t layer, const float* x, const int32_t* ids, int6
         launched_direct_ = true;
         if (flag_target != nullptr) {
             signaled_target_flag_ = true;
+            // #2188: finish() does not touch the stream in this case, so hand its work to the GPU now (WDDM batches it)
+            (void) cudaStreamQuery(s);
         }
         return true;
     }
