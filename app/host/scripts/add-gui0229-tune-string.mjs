@@ -8,7 +8,7 @@ const words = {
   en: ['These settings were tuned on an older engine, so they are not used yet. A short check (about 2 minutes) lets them be used again.'],
   de: ['Diese Einstellungen wurden auf einer älteren Engine abgestimmt und werden deshalb noch nicht verwendet. Eine kurze Prüfung (etwa 2 Minuten) macht sie wieder nutzbar.'],
   es: ['Estos ajustes se optimizaron con un motor anterior, por lo que aún no se usan. Una comprobación breve (unos 2 minutos) permite volver a usarlos.'],
-  fr: ['Ces réglages ont été optimisés sur un moteur plus ancien : ils ne sont pas encore utilisés. Une courte vérification (environ 2 minutes) permet de les réutiliser.'],
+  fr: ['Ces réglages ont été optimisés sur un moteur plus ancien : ils ne sont pas encore utilisés. Une courte vérification (environ 2 minutes) permet de les réutiliser.'],
   pt: ['Estas configurações foram ajustadas em um motor mais antigo, por isso ainda não são usadas. Uma verificação rápida (cerca de 2 minutos) permite usá-las novamente.'],
   ru: ['Эти настройки были подобраны на более старом движке, поэтому пока не используются. Короткая проверка (около 2 минут) позволит снова их применять.'],
   zh: ['这些设置是在较旧的引擎上调优的，因此暂不使用。进行一次简短检查（约 2 分钟）后即可再次使用。'],
