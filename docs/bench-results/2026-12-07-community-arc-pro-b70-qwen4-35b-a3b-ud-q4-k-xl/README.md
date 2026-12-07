@@ -2,7 +2,8 @@
 
 Measured on 2026-12-06 and 2026-12-07 by LywwKkA-aD. Speed with `tools/strata_bench.py` and with my own harness up to a
 100K-token prompt, plus correctness with thinking on: 21 hard tasks whose code answers are executed against hidden
-tests, in an empty chat and behind a 109K-token chat history. Main limitation: one machine, one quantization; the
+tests, in an empty chat and behind a 109K-token chat history. A later section adds `--kv int8` at 131,072, 196,608
+and 262,144 context and a re-check with Control 0.1.75.2. Main limitation: one machine, one quantization; the
 task set is my own and is not a standard suite.
 
 ## Hardware and software
@@ -144,11 +145,76 @@ card; nothing followed from it.
 cache. From the first start where the engine reports experts missing from VRAM beyond the prompt loan (163840 to 180224
 on this machine, depending on what the desktop holds), every answer starts plausibly and derails into wrong text, with
 no error; 2 missing experts were enough. The same start with `STRATA_VERIFY_NO_HOST=0` answers correctly, and
-`--kv int8` at 196608 keeps all experts resident and is correct. Reported with logs in [#8581](https://github.com/Niko1221/Strata/issues/8581). The
+`--kv int8` keeps all experts resident up to 262144 and is correct (measured in the last section). Reported with logs in [#8581](https://github.com/Niko1221/Strata/issues/8581). The
 131,072 configuration above keeps all 10,240 experts resident with about 1.2 GiB to spare.
 
 **Limitations.** One machine and one quantization. The task set is small and written by me; the scores say how these
 settings compare on this machine, not how good the model is. Stock and abliterated weights were not run under identical
 seeds in every row. First-token time was measured only by `strata_bench.py`; the "seconds before generation" column is
-the request's wall time minus the engine's generation time. Control is 0.1.74.2, one release behind the current one;
-the SYCL engine 0.1.74 is the current one for Intel Arc.
+the request's wall time minus the engine's generation time. Control is 0.1.74.2 except where the last section says
+0.1.75.2; the SYCL engine 0.1.74 is the current one for Intel Arc. The int8 rows are one or two runs each.
+
+## Added 2026-12-07: `--kv int8` up to 262,144 context, and Control 0.1.75.2
+
+Same machine, same day. Abliterated weights, MTP on, the engine line above with only `--kv` and `--max-context`
+changed. Control 0.1.75.2 was unpacked next to 0.1.74.2 and used with the same engine package (`strata-q4-lite` 0.1.74
+SYCL). All 10,240 experts were resident in every int8 start.
+
+### Speed (own harness, thinking off, single runs after one warm-up)
+
+Prompt tok/s / decode tok/s for a fresh prompt of the given size followed by 256 generated tokens.
+
+| Configuration | 4K | 32K | 100K | 180K | 240K | VRAM peak | Engine RSS peak | Free VRAM after load |
+| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |
+| fp16, 131072, Control 0.1.75.2 | 2,712 / 127.9 | 2,966 / 117.5 | 2,840 / 108.8 | - | - | 29.73 GiB | 7.85 GiB | 1,171 MiB |
+| int8, 131072, Control 0.1.74.2 | 2,956 / 130.9 | 3,346 / 119.7 | 3,227 / 110.5 | - | - | 28.30 GiB | 5.73 GiB | 2,663 MiB |
+| int8, 196608, Control 0.1.74.2 | not measured | not measured | not measured | - | - | not measured | not measured | 1,939 MiB |
+| int8, 262144, Control 0.1.74.2 | 2,958 / 129.7 | 3,368 / 121.7 | 3,226 / 113.7 | 3,090 / 109.3 | 2,969 / 103.1 | 30.05 GiB | 10.07 GiB | 853 MiB |
+
+MTP acceptance 0.72 to 0.79. Actual prompt sizes: 4,072-4,075, 32,665-32,667, 99,859-100,073, 180,045 and 239,559
+tokens. "Free VRAM after load" is the engine's own line, on top of the 2,048 MiB reserve.
+
+### Follow-up latency behind a 237K-token history (int8, 262144, thinking `high`)
+
+Data: [`followup-abliterated-int8-262144-237k-history.json`](followup-abliterated-int8-262144-237k-history.json).
+The history had already been read by the preceding task run, so turn 1 is not a fresh read here.
+
+| Turn | Prompt tokens | Reused | Read fresh | Seconds before generation | Decode tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 237,375 | 229,632 | 7,743 | 3.72 | 91.3 |
+| 2 | 237,715 | 237,371 | 344 | 0.74 | 93.7 |
+| 3 | 237,821 | 237,711 | 110 | 0.64 | 95.7 |
+| 4 | 237,972 | 237,817 | 155 | 0.67 | 95.3 |
+| branch: same history, different last message | 237,374 | 229,632 | 7,742 | 3.72 | 93.8 |
+| back to the long thread | 238,695 | 237,968 | 727 | 1.19 | 94.7 |
+
+### Correctness: the 21 hard tasks, thinking `high`, temperature 0.6, top_p 0.95, top_k 20
+
+The chat history in front of every task was made longer for the larger contexts (the same kind of material, more turns).
+
+| KV | `--max-context` | Control | History tokens | Tasks passed of 21 (seed 1, seed 2) | Seconds per set | Decode tok/s over the set (generated tokens / generation time) |
+| --- | ---: | --- | ---: | --- | --- | --- |
+| fp16 | 131072 | 0.1.74.2 | 108,768 | 15, 18 | 835, 963 | 113.8, 111.0 |
+| fp16 | 131072 | 0.1.75.2 | 108,768 | 15 | 832 | 113.8 |
+| int8 | 131072 | 0.1.74.2 | 108,768 | 17, 19 | 791, 859 | 113.5, 112.5 |
+| int8 | 262144 | 0.1.75.2 | 108,768 | 17 | 800 | 112.2 |
+| int8 | 196608 | 0.1.74.2 | 170,615 | 19 | 1,023 | 106.6 |
+| int8 | 262144 | 0.1.74.2 | 237,188 | 16, 15 | 1,101, 986 | 103.8, 101.6 |
+
+Observations:
+
+- Control 0.1.75.2 did not change the output: with fp16 and seed 1, all 21 answers (and their reasoning) are identical
+  to the 0.1.74.2 run, text for text. Speed is the same within the spread.
+- `--max-context` alone did not change the output either: int8 at 131072 (Control 0.1.74.2) and int8 at 262144
+  (Control 0.1.75.2) gave 21 identical answers for the same history and seed.
+- int8 and fp16 give different text (0 of 21 answers identical at the same seed). The scores are inside the same
+  run-to-run spread (15-18 for fp16 over six runs); int8 was not worse in these five runs. Decode speed is the same;
+  prompt speed was about 12 % higher with int8.
+- Behind the 237K-token history the two runs scored 16 and 15, the low end of the spread. Two runs do not show whether
+  that is the longer history or chance.
+- The wrong-answer start described above reproduces with Control 0.1.75.2: fp16, `--max-context 163840`, 70 experts
+  missing, `STRATA_VERIFY_NO_HOST=1` gives wrong text for 3 of 3 questions and `STRATA_VERIFY_NO_HOST=0` gives correct
+  answers for 3 of 3.
+
+Power and temperature over these 124 minutes: card 198.5 W average, 246 W peak; GPU 67 °C average, 71 °C peak; memory
+74 °C peak; fan 2,012 rpm average, 2,520 rpm peak. No `xe` errors in the kernel log.

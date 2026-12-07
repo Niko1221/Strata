@@ -26,3 +26,10 @@ x-sc117-F-high-t06-b6k-s2,abliterated,109K history,high,0.6,0.95,20,2,reasoning_
 x-sc117-F-high-t06-b3k-s1,abliterated,109K history,high,0.6,0.95,20,1,reasoning_budget_tokens 3000,15,21,5,9,10,12,35757,46485,620,73.4,0
 x-sc117-F-off-t0,abliterated,109K history,off,0,,,42,,8,21,5,9,3,12,0,7674,265,42.9,0
 x-sc117-F-off-t07-s1,abliterated,109K history,off,0.7,0.8,20,1,,7,21,5,9,2,12,0,8783,278,44.2,0
+n75-fp16-131k-F-high-t06-s1,abliterated,109K history,high,0.6,0.95,20,1,Control 0.1.75.2; answers identical to x-sc117-F-high-t06-s1,15,21,5,9,10,12,61151,71908,832,122.1,0
+k-i8-131k-F-high-t06-s1,abliterated,109K history,high,0.6,0.95,20,1,kv int8 max-context 131072,17,21,7,9,10,12,59699,69572,791,131.8,0
+k-i8-131k-F-high-t06-s2,abliterated,109K history,high,0.6,0.95,20,2,kv int8 max-context 131072,19,21,7,9,12,12,67540,76042,859,122.4,0
+n75-i8-262k-F-high-t06-s1,abliterated,109K history,high,0.6,0.95,20,1,kv int8 max-context 262144 Control 0.1.75.2; answers identical to k-i8-131k-F-high-t06-s1,17,21,7,9,10,12,59699,69572,800,134.4,0
+k-i8-196k-F170-high-t06-s1,abliterated,171K history,high,0.6,0.95,20,1,kv int8 max-context 196608,19,21,8,9,11,12,73521,84817,1023,133.8,0
+k-i8-262k-F236-high-t06-s1,abliterated,237K history,high,0.6,0.95,20,1,kv int8 max-context 262144,16,21,6,9,10,12,71061,81439,1101,200.5,0
+k-i8-262k-F236-high-t06-s2,abliterated,237K history,high,0.6,0.95,20,2,kv int8 max-context 262144,15,21,6,9,9,12,59061,68134,986,143.5,0
