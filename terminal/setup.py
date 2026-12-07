@@ -11902,14 +11902,22 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
     as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
     trunk = folder / qwen4_family.gguf_trunk_view(build)
     prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
-    if not prepared_files.current(trunk, shard1, "qwen4_split_gguf"):        # by what the trunk was made from (size and a digest of the shard's ends), not by two file times (#8476)
+    split_args = qwen4_family.gguf_split_args(build)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
+    split = False
+    if not prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args):        # by what the trunk was made from (size and a digest of the shard's ends), not by two file times (#8476)
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
-        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk), *qwen4_family.gguf_split_args(build)])
-        prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1))
+        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk), *split_args])
+        prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))
+        split = True
     prepared_again(pack, "iq_pack")
-    if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
+    # the pack is cut from the trunk (native_experts.txt holds its tensor types and offsets): a trunk split again, or one the pack's stamp says it was not cut from, is cut again
+    pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
+    pack_from = prepared_files.source_state(pack, trunk) if pack_there else "unknown"
+    if not pack_there or split or pack_from == "changed":
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
-        prepared_files.stamp(pack, "iq_pack")
+        prepared_files.stamp(pack, "iq_pack", source=prepared_files.source_identity(trunk))
+    elif pack_from == "unknown":                           # a pack stamped before it named its trunk: it was cut from this one (no split ran here), so it is named now, once
+        prepared_files.stamp(pack, "iq_pack", version=prepared_files.version_of(pack), source=prepared_files.source_identity(trunk))
     return trunk
 
 

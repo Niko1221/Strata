@@ -205,7 +205,7 @@ class Files(unittest.TestCase):
                 if "qwen4_split_gguf.py" in str(cmd[1]):
                     (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"trunk")
                 else:                                                   # iq_pack
-                    (pack / "tokenizer").mkdir(parents=True)
+                    (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
                     (pack / "native_experts.txt").write_text("x")
                     (pack / "tokenizer" / "vocab.json").write_text("{}")
 
@@ -218,6 +218,72 @@ class Files(unittest.TestCase):
             with mock.patch.dict(F.GGUF_QUANTS, {"GSQ-RCO-IQ2_S": row}), mock.patch.object(setup, "run", fake_run):
                 setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
                 self.assertEqual(calls[0][-1], "--iq1s-as-iq1m")                                       # the one-line switch
+
+    def test_switching_the_split_arguments_splits_the_trunk_again(self):
+        """The trunk's stamp holds the split arguments: a trunk that is there but was split with other arguments is split again (no stale trunk), one with the same is reused.  The pack is
+        cut from the trunk, so it is cut again with it."""
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            shard1 = folder / F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["shard1"][0]
+            shard1.write_bytes(b"x")
+            pack = folder / "pack"
+
+            def fake_run(cmd, **kw):
+                calls.append(list(cmd))
+                if "qwen4_split_gguf.py" in str(cmd[1]):
+                    (folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")).write_bytes(b"trunk " + " ".join(cmd[6:]).encode())
+                else:                                                   # iq_pack
+                    (pack / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (pack / "native_experts.txt").write_text("x")
+                    (pack / "tokenizer" / "vocab.json").write_text("{}")
+
+            def splits(split_args):
+                calls.clear()
+                row = dict(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"], split_args=split_args)
+                with mock.patch.dict(F.GGUF_QUANTS, {"GSQ-RCO-IQ2_S": row}), mock.patch.object(setup, "run", fake_run):
+                    setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
+                self.packs = [c for c in calls if "iq_pack.py" in str(c[1])]
+                return [c for c in calls if "qwen4_split_gguf.py" in str(c[1])]
+
+            self.assertEqual(len(splits([])), 1)                                                     # the first split
+            self.assertEqual(len(self.packs), 1)
+            self.assertEqual((splits([]), self.packs), ([], []))                                     # the same arguments: both reused
+            on = splits(["--iq1s-as-iq1m"])                                                          # switched on: split again, and the pack cut again
+            self.assertEqual(len(on), 1)
+            self.assertEqual(on[0][-1], "--iq1s-as-iq1m")
+            self.assertEqual(len(self.packs), 1)
+            self.assertEqual((splits(["--iq1s-as-iq1m"]), self.packs), ([], []))
+            off = splits([])                                                                         # switched off: split again
+            self.assertEqual(len(off), 1)
+            self.assertNotIn("--iq1s-as-iq1m", off[0])
+            self.assertEqual(len(self.packs), 1)
+            self.assertEqual((splits([]), self.packs), ([], []))
+
+    def test_a_pack_cut_from_another_trunk_is_cut_again(self):
+        """A pack whose stamp names another trunk than the one there now (a split that ran but whose pack step did not finish) is cut again; a pack stamped before packs named their
+        trunk is named once and reused."""
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            shard1 = folder / F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["shard1"][0]
+            shard1.write_bytes(b"x")
+            trunk = folder / F.gguf_trunk_view("GSQ-RCO-IQ2_S")
+            trunk.write_bytes(b"trunk A")
+            prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1))
+            pack = folder / "pack"
+            (pack / "tokenizer").mkdir(parents=True)
+            (pack / "native_experts.txt").write_text("x")
+            (pack / "tokenizer" / "vocab.json").write_text("{}")
+            prepared_files.stamp(pack, "iq_pack")                                                   # an earlier Strata: no trunk named
+            with mock.patch.object(setup, "run", side_effect=AssertionError("a current trunk and its pack are reused")):
+                setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
+            self.assertEqual(prepared_files.source_state(pack, trunk), "same")                      # named now
+            trunk.write_bytes(b"trunk B")                                                           # another trunk under the pack
+            prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1))
+            calls = []
+            with mock.patch.object(setup, "run", lambda cmd, **kw: calls.append(list(cmd))):
+                setup.qwen4_gguf_prepare(folder, shard1, pack, "GSQ-RCO-IQ2_S")
+            self.assertEqual([Path(c[1]).name for c in calls], ["iq_pack.py"])
 
 
 class OwnFiles(unittest.TestCase):

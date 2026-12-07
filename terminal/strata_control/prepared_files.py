@@ -41,10 +41,11 @@ def stamp(path: Path, tool: str, *, version: int | None = None, source: dict | N
 IDENTITY_CHUNK = 1 << 20
 
 
-def source_identity(path: Path) -> dict | None:
+def source_identity(path: Path, args=None) -> dict | None:
     """What a prepared file was made from, in a form that does not depend on the clock: the source's size and a SHA-256 of its first and last MiB (and its size).  Not its modification time (#8476:
     a file whose time differs from the prepared file's by a copy, a time zone, a file system with a coarse clock or a network share was taken for changed, and a 25 GB split ran again at every load).
-    None when the file cannot be read."""
+    `args`: the tool's extra arguments for this file (the trunk split's `--iq1s-as-iq1m` of a GSQ-RCO row): part of the digest when there are any, so the same shard prepared with other
+    arguments is another file; with none the digest is the one stamps had before (an existing stamp stays current).  None when the file cannot be read."""
     import hashlib
     try:
         path = Path(path)
@@ -55,14 +56,20 @@ def source_identity(path: Path) -> dict | None:
             if size > 2 * IDENTITY_CHUNK:
                 f.seek(size - IDENTITY_CHUNK)
                 digest.update(f.read(IDENTITY_CHUNK))
-        return {"size": size, "digest": digest.hexdigest()}
+        args = [str(a) for a in (args or [])]
+        if args:
+            digest.update(b"\x00args\x00" + "\x00".join(args).encode("utf-8"))
+        out = {"size": size, "digest": digest.hexdigest()}
+        if args:
+            out["args"] = args
+        return out
     except OSError:
         return None
 
 
-def source_state(path: Path, source: Path) -> str:
-    """"same" when the stamp of `path` says it was made from a file that looks like `source` now, "changed" when it names another one, "unknown" when the stamp has no source (a file made before
-    this, or one that cannot be read)."""
+def source_state(path: Path, source: Path, args=None) -> str:
+    """"same" when the stamp of `path` says it was made from a file that looks like `source` now (with the same extra arguments `args`), "changed" when it names another one, "unknown" when
+    the stamp has no source (a file made before this, or one that cannot be read)."""
     try:
         data = json.loads(stamp_path(path).read_text(encoding="utf-8"))
         have = data.get("source")
@@ -70,23 +77,26 @@ def source_state(path: Path, source: Path) -> str:
         return "unknown"
     if not isinstance(have, dict) or not have.get("digest"):
         return "unknown"
-    now = source_identity(source)
+    now = source_identity(source, args)
     if now is None:
         return "unknown"
     return "same" if (now["size"], now["digest"]) == (have.get("size"), have["digest"]) else "changed"
 
 
-def current(path: Path, source: Path, tool: str) -> bool:
-    """Is the prepared file `path` there, not empty, and made from `source` as it is now?  By the stamp's source identity, never by the order of two modification times.  A file with no source in its
-    stamp (made before this) is current when it is not older than the source (the old test), and is then stamped with the source, so the question is asked once; an older one is made again."""
+def current(path: Path, source: Path, tool: str, args=None) -> bool:
+    """Is the prepared file `path` there, not empty, and made from `source` as it is now, with the extra arguments `args`?  By the stamp's source identity, never by the order of two modification
+    times.  A file with no source in its stamp (made before this) is current when it is not older than the source (the old test) and no extra arguments are asked for (such a file was made
+    without any), and is then stamped with the source, so the question is asked once; an older one, or one that needs arguments it was not made with, is made again."""
     path, source = Path(path), Path(source)
     try:
         if not path.is_file() or path.stat().st_size == 0:
             return False
-        state = source_state(path, source)
+        state = source_state(path, source, args)
         if state == "same":
             return True
         if state == "changed":
+            return False
+        if args:
             return False
         if path.stat().st_mtime < source.stat().st_mtime:
             return False
