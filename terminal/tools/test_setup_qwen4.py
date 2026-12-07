@@ -306,6 +306,15 @@ class Install(unittest.TestCase):
         rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4")                                  # a fresh download: fetched
         self.assertIn(qwen4_family.MTP_FILE, fetched)
 
+    def test_a_gsq_rco_install_from_the_0_2_28_app_is_refused_in_plain_words(self):
+        """Control 0.1.76 under the 0.2.28 app (owner 12-07: GSQ-RCO through the Terminal now): strata_install / setup stop before anything is fetched."""
+        for app in ("0.2.28", "not-a-version"):
+            with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": app}), mock.patch.object(qwen4_family, "installed_engine_version", lambda components=None: None), \
+                    mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                with self.assertRaises(SystemExit):
+                    self.run_install(model="GSQ-RCO-IQ2_S")
+                self.assertEqual(fail.call_args[0], ("GSQ-RCO builds need Strata app 0.2.29 or newer", "choose another build"), app)
+
     @mock.patch.dict(qwen4_family.STRATA_BUILD_FLAG_READY, STRATA_READY)          # the strata-q4-lite engine takes every optional flag: the older behaviour
     def test_the_config_is_what_serve_and_the_launcher_read(self):
         rc, w, says, fetched, root = self.run_install(model="Balanced", ple="q4")

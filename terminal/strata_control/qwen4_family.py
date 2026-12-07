@@ -98,6 +98,8 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
     be = str(backend or "cuda").lower()
     if be not in GGUF_QUANTS[build].get("backends", (be,)):
         return f"{GGUF_QUANTS[build]['title']} is not offered on {_BACKEND_WORDS.get(be, be)}: its engine has no kernels for these files' expert types yet"
+    if app_too_old("gsq_rco"):                               # the 0.2.28 app: Terminal only (APP_FEATURE_MIN)
+        return f"GSQ-RCO builds need Strata app {APP_FEATURE_MIN['gsq_rco']} or newer"
     try:
         version = installed_engine_version(components)
         from strata_control import engine_component as ec
@@ -274,6 +276,27 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: package's: 0.1.74.1 = the released 0.1.74 Metal engine + the hyper-connection kernel fix (UD-Q8_K_XL is NaN without it) + the 40-block streaming / arena plan fix (a UD quant that streams on a Mac stops
 #: with "metal stream: blk.40. has no routed experts" without it).  The version is the component manifest's (engine-component.json), never the binary's --version text, and compares part by part: 0.1.74.1 > 0.1.74, < 0.1.75.
 #: A Mac with the released engine under METAL_STREAM_FREE_GB of RAM beyond a quant's files is not offered that quant (it would stream): see metal_ud_hidden.
+
+
+#: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
+#: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
+#: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29"}
+
+
+def app_too_old(feature: str, environ=None) -> str | None:
+    """The app version Control runs for when that app is older than APP_FEATURE_MIN[feature] (an unreadable value counts as old), else None: no app (the Terminal, which never
+    sets STRATA_APP_VERSION) or a new enough one."""
+    env = os.environ if environ is None else environ
+    given = str(env.get("STRATA_APP_VERSION") or "").strip()
+    if not given:
+        return None
+    parts = given.split(".")
+    if 2 <= len(parts) <= 4 and all(p.isdigit() for p in parts):
+        from strata_control import engine_component as ec
+        if ec._version_key(given) >= ec._version_key(APP_FEATURE_MIN[feature]):
+            return None
+    return given
 
 
 def installed_engine_version(components=None) -> str | None:

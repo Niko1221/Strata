@@ -215,6 +215,8 @@ def build_sets(setup=None) -> list[dict]:
                 {"role": "loop", "pins": [pins(q4.LOOP_FILE, "loop", True)], "optional": True}],
                 "prepared": []})
         for build in q4.GGUF_BUILDS:
+            if q4.gsq_hidden(build):                      # a GSQ-RCO build not offered here (the 0.2.28 app, an old engine): a scan never reports a set the install then refuses
+                continue
             files = q4.gguf_files(build)
             src = f"Hugging Face {q4.gguf_source(build)[0]}"
             def gp(role, opt=False, _f=files, _b=build, _s=src):

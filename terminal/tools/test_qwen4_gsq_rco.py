@@ -5,6 +5,7 @@ layer that is inside the file, the person's own files, the fit numbers, and that
 """
 from __future__ import annotations
 
+import os
 import re
 import sys
 import tempfile
@@ -131,6 +132,29 @@ class Offering(unittest.TestCase):
             self.assertEqual(F.offered_builds("sycl"), UD)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
             self.assertIn("not offered on an Intel Arc card", F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
+
+    def test_the_0_2_28_app_does_not_get_them_the_terminal_and_the_next_app_do(self):
+        """0.1.76 ships to the 0.2.28 app (owner 12-07: GSQ-RCO through the Terminal now, in the app with the next app release); STRATA_APP_VERSION is what the desktop shell passes."""
+        with engine(None):
+            for app in ("0.2.28", "0.2.13.1", "0.2.0-beta", "latest", "0.2", "x.y.z"):
+                with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
+                    for be in ("cuda", "hip", None):
+                        self.assertEqual(F.gsq_hidden("GSQ-RCO-IQ2_S", be), "GSQ-RCO builds need Strata app 0.2.29 or newer", (app, be))
+                        self.assertEqual(F.offered_builds(be), F.BUILDS + UD, (app, be))
+                    self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))          # a Mac keeps its own reason
+                    self.assertTrue(all(F.gsq_hidden(b, "cuda") is None for b in UD))
+            for app in ("0.2.29", "0.2.29.1", "0.3.0", " 0.2.30 ", ""):
+                with mock.patch.dict("os.environ", {"STRATA_APP_VERSION": app}):
+                    self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_S", "cuda"), app)
+                    self.assertEqual(F.offered_builds("hip"), F.BUILDS + F.GGUF_BUILDS, app)
+            with mock.patch.dict("os.environ", {}):
+                os.environ.pop("STRATA_APP_VERSION", None)
+                self.assertIsNone(F.app_too_old("gsq_rco"))
+                self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "cuda"))
+        self.assertEqual(F.app_too_old("gsq_rco", {"STRATA_APP_VERSION": "0.2.28"}), "0.2.28")
+        self.assertIsNone(F.app_too_old("gsq_rco", {"STRATA_APP_VERSION": "0.2.29"}))
+        with engine("0.1.75.2"), mock.patch.dict("os.environ", {"STRATA_APP_VERSION": "0.2.29"}):
+            self.assertIn("needs engine 0.1.76", F.gsq_hidden("GSQ-RCO-IQ2_S", "cuda"))          # the engine rule still holds for the next app
 
     def test_an_unsloth_build_is_never_hidden_by_this_rule(self):
         with engine("0.1.70"):
@@ -333,6 +357,18 @@ class OwnFiles(unittest.TestCase):
         ud = {sl["role"]: sl for sl in sets[(F.FAMILY, "UD-IQ4_XS")]["slots"]}
         self.assertEqual(len(ud["shard2"]["pins"]), 1)
         self.assertEqual({p["source"] for p in ud["shard1"]["pins"]}, {"Hugging Face " + F.GGUF_REPO})
+
+    def test_the_scan_reports_no_gsq_set_where_the_install_would_refuse_it(self):
+        """A folder of ISTA files scanned for the 0.2.28 app (or next to an engine without the kernels) is not reported as a GSQ-RCO set that the install then refuses."""
+        def models(environ, version=None):
+            with engine(version), mock.patch.dict("os.environ", environ):
+                return {s["model"] for s in model_scan.build_sets(setup) if s["family"] == F.FAMILY}
+        self.assertTrue(set(GSQ) <= models({"STRATA_APP_VERSION": "0.2.29"}))
+        self.assertTrue(set(GSQ) <= models({}))
+        for env, version in (({"STRATA_APP_VERSION": "0.2.28"}, None), ({"STRATA_APP_VERSION": "?"}, None), ({}, "0.1.75.2")):
+            got = models(env, version)
+            self.assertFalse(set(GSQ) & got, (env, version))
+            self.assertTrue(set(UD) <= got, (env, version))
 
     def test_the_intake_takes_their_expert_types_on_nvidia_and_amd_only(self):
         import qwen4_intake as I
