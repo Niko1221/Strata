@@ -156,15 +156,17 @@ def main() -> int:
                     help="GemmaRMSNorm weights are stored as w-1: add 1 before writing (the Flash-Next checkpoint's convention)")
     ap.add_argument("--strip-unused-embd", action="store_true",
                     help="Omit unused token_embd.weight and output.weight from dense.bin (saves ~1,037 MiB VRAM/MALL)")
-    ap.add_argument("--experts", choices=("q8_0", "q4_0", "iq4_nl"), default=None,
-                    help="Native expert quantization format for experts.bin (default: q8_0)")
+    ap.add_argument("--experts", choices=("native", "q8_0", "q4_0", "iq4_nl"), default=None,
+                    help="Routed expert quantization format for experts.bin (default: q8_0 / native pass-through)")
     ap.add_argument("--draft-vocab-k", type=int, default=0,
                     help="Emit draft_vocab.bin of K token IDs excluding Qwen4 NUL token 188 (0 = disabled)")
     ap.add_argument("--vocab-freq", type=Path, default=None,
                     help="Optional frequency-sorted token ID file (.bin int32 or whitespace text) for --draft-vocab-k")
     ap.add_argument("--halo-mall", action="store_true",
                     help="Strix Halo MALL preset (--strip-unused-embd --experts iq4_nl --draft-vocab-k 32768)")
-    a = resolve_mall_options(ap.parse_args())
+    parsed = ap.parse_args()
+    experts_explicit = parsed.experts is not None or parsed.halo_mall
+    a = resolve_mall_options(parsed)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     r = gguf.GGUFReader(a.gguf)
@@ -223,13 +225,17 @@ def main() -> int:
     hc_pair("mlp_hyper_connection", "blk.40.hc_ffn_down_inject.weight", "blk.40.hc_ffn_up.weight",
             "blk.40.hc_ffn_norm.weight")
 
+    def add_q8(src: str, dst: str) -> None:
+        t = T[src]
+        raw = raw_bytes(src) if int(t.tensor_type) == int(Q.Q8_0) else q8_0(mat(src))
+        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw)
+
     # ---- attention projections (Q8_0 in, Q8_0 out) and their norms
     for src, dst in (("blk.40.attn_q.weight", "self_attn.q_proj.weight"),
                      ("blk.40.attn_k.weight", "self_attn.k_proj.weight"),
                      ("blk.40.attn_v.weight", "self_attn.v_proj.weight"),
                      ("blk.40.attn_output.weight", "self_attn.o_proj.weight")):
-        t = T[src]
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        add_q8(src, dst)
     for src, dst in (("blk.40.attn_q_norm.weight", "self_attn.q_norm.weight"),
                      ("blk.40.attn_k_norm.weight", "self_attn.k_norm.weight")):
         g = norm_values(src)
@@ -237,11 +243,9 @@ def main() -> int:
 
     # ---- the shared expert, its gate, and the router
     for src, dst in (("blk.40.ffn_gate_shexp.weight", "mlp.shared_expert.gate_proj.weight"),
-                     ("blk.40.ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight")):
-        t = T[src]
-        o.add(dst, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
-    t = T["blk.40.ffn_down_shexp.weight"]
-    o.add("mlp.shared_expert.down_proj.weight", "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes("blk.40.ffn_down_shexp.weight"))
+                     ("blk.40.ffn_up_shexp.weight", "mlp.shared_expert.up_proj.weight"),
+                     ("blk.40.ffn_down_shexp.weight", "mlp.shared_expert.down_proj.weight")):
+        add_q8(src, dst)
     # the runtime reads both of these through bf16(): the router scores and the shared-expert gate are BF16
     rg = mat("blk.40.ffn_gate_inp.weight")
     o.add("mlp.gate.weight", "bf16", rg.shape[0], rg.shape[1], bf16(rg))
@@ -249,11 +253,12 @@ def main() -> int:
     o.add("mlp.shared_expert_gate.weight", "bf16", 1, sg.size, bf16(sg))
 
     # ---- embedding / head (omitted when --strip-unused-embd: core/mtp.cpp reads both from the main model)
-    n_vocab = int(T["output.weight"].shape[1]) if "output.weight" in T else int(T["token_embd.weight"].shape[1])
+    vocab_tensors = [src for src in ("token_embd.weight", "output.weight") if src in T]
+    n_vocab = int(T["output.weight"].shape[1]) if "output.weight" in T else (
+        int(T["token_embd.weight"].shape[1]) if "token_embd.weight" in T else 0)
     if not a.strip_unused_embd:
-        for src in ("token_embd.weight", "output.weight"):
-            t = T[src]
-            o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+        for src in vocab_tensors:
+            add_q8(src, src)
 
     dense_bytes = o.close()
 
@@ -261,22 +266,33 @@ def main() -> int:
         dv = build_draft_vocab(n_vocab, a.draft_vocab_k, a.vocab_freq)
         (out / "draft_vocab.bin").write_bytes(dv.tobytes())
 
-    # ---- routed experts: Q8_0 (pass-through) or Q4_0 / IQ4_NL requantized native [gate | up | down] blobs
+    # ---- routed experts: native pass-through or Q8_0 / Q4_0 / IQ4_NL [gate | up | down] blobs
     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
-    for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
-        if int(t.tensor_type) != int(Q.Q8_0):
-            raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
+    if int(gt.tensor_type) != int(ut.tensor_type):
+        raise SystemExit(f"gate/up expert types differ: {gt.tensor_type} vs {ut.tensor_type}")
+    gu_type = int(gt.tensor_type)
+    d_type = int(dt.tensor_type)
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
-    q8_gu_row = (h // 32) * 34
-    q8_d_row = (ff // 32) * 34
-    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, q8_gu_row)
-    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, q8_gu_row)
-    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, q8_d_row)
-    if a.experts == "q8_0":
-        exp_qtype = int(Q.Q8_0)
-        exp_name = "Q8_0"
-        gu_row, d_row = q8_gu_row, q8_d_row
+    graw = np.ascontiguousarray(gt.data)
+    uraw = np.ascontiguousarray(ut.data)
+    draw = np.ascontiguousarray(dt.data)
+    if graw.nbytes % (ne * ff) != 0 or uraw.nbytes != graw.nbytes or draw.nbytes % (ne * h) != 0:
+        raise SystemExit("routed expert byte size does not divide evenly by tensor shape")
+    src_gu_row = graw.nbytes // (ne * ff)
+    src_d_row = draw.nbytes // (ne * h)
+    gbytes = graw.reshape(ne, ff, src_gu_row)
+    ubytes = uraw.reshape(ne, ff, src_gu_row)
+    dbytes = draw.reshape(ne, h, src_d_row)
+    passthrough = (
+        a.experts == "native"
+        or (not experts_explicit and (gu_type != int(Q.Q8_0) or d_type != int(Q.Q8_0)))
+        or (a.experts == "q8_0" and gu_type == int(Q.Q8_0) and d_type == int(Q.Q8_0))
+    )
+    if passthrough:
+        out_gu_type, out_d_type = gu_type, d_type
+        exp_name = gt.tensor_type.name if gu_type == d_type else f"{gt.tensor_type.name}/{dt.tensor_type.name}"
+        gu_row, d_row = src_gu_row, src_d_row
         blob = 2 * ff * gu_row + h * d_row
         with open(out / "experts.bin", "wb") as f:
             for e in range(ne):
@@ -284,24 +300,24 @@ def main() -> int:
                 f.write(ubytes[e].tobytes())
                 f.write(dbytes[e].tobytes())
     else:
-        qfn = iq4_nl if a.experts == "iq4_nl" else q4_0
-        exp_qtype = int(Q.IQ4_NL) if a.experts == "iq4_nl" else int(Q.Q4_0)
-        exp_name = "IQ4_NL" if a.experts == "iq4_nl" else "Q4_0"
-        gu_row = (h // 32) * 18
-        d_row = (ff // 32) * 18
+        qmap = {"q8_0": (q8_0, int(Q.Q8_0), "Q8_0", 34), "q4_0": (q4_0, int(Q.Q4_0), "Q4_0", 18), "iq4_nl": (iq4_nl, int(Q.IQ4_NL), "IQ4_NL", 18)}
+        qfn, out_qtype, exp_name, block_bytes = qmap[a.experts]
+        out_gu_type = out_d_type = out_qtype
+        gu_row = (h // 32) * block_bytes
+        d_row = (ff // 32) * block_bytes
         blob = 2 * ff * gu_row + h * d_row
         with open(out / "experts.bin", "wb") as f:
             for e in range(ne):
-                gf = gguf.quants.dequantize(gbytes[e].reshape(-1), Q.Q8_0).astype(np.float32)
-                uf = gguf.quants.dequantize(ubytes[e].reshape(-1), Q.Q8_0).astype(np.float32)
-                df = gguf.quants.dequantize(dbytes[e].reshape(-1), Q.Q8_0).astype(np.float32)
+                gf = gguf.quants.dequantize(gbytes[e].reshape(-1), gt.tensor_type).astype(np.float32)
+                uf = gguf.quants.dequantize(ubytes[e].reshape(-1), ut.tensor_type).astype(np.float32)
+                df = gguf.quants.dequantize(dbytes[e].reshape(-1), dt.tensor_type).astype(np.float32)
                 f.write(qfn(gf))
                 f.write(qfn(uf))
                 f.write(qfn(df))
     (out / "experts.txt").write_text(
         "format native\n"
-        f"gu_type {exp_qtype}\n"
-        f"d_type {exp_qtype}\n"
+        f"gu_type {out_gu_type}\n"
+        f"d_type {out_d_type}\n"
         f"n_expert {ne}\n"
         f"n_embd {h}\n"
         f"n_ff {ff}\n"
