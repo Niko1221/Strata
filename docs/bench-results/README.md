@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 165 folders and 3 loose files, 2300 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 169 folders and 3 loose files, 2319 files in all.
 
 
 ## 2026-09
@@ -173,6 +173,8 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-11-23-standard-rx-9070-xt-3900x-0e6041d3](2026-11-23-standard-rx-9070-xt-3900x-0e6041d3/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-1e463ce6](2026-11-23-standard-rx-9070-xt-3900x-1e463ce6/) | Strata standard benchmark: AMD Radeon | 8 |
 | [2026-11-23-standard-rx-9070-xt-3900x-bbb73d60](2026-11-23-standard-rx-9070-xt-3900x-bbb73d60/) | Strata standard benchmark: AMD Radeon | 8 |
+| [2026-11-29-community-rtx-5070-ti-qwen3-8-flash-next-iq2-xs](2026-11-29-community-rtx-5070-ti-qwen3-8-flash-next-iq2-xs/) | Community benchmark on NVIDIA GeForce RTX 5070 Ti | 3 |
+| [2026-11-29-community-rtx-5070-ti-qwen3-8-flash-next-iq2-xs-2](2026-11-29-community-rtx-5070-ti-qwen3-8-flash-next-iq2-xs-2/) | Community benchmark on NVIDIA GeForce RTX 5070 Ti | 2 |
 
 ## 2026-12
 
@@ -191,6 +193,8 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-04-community-rtx-3090-qwen4-35b-a3b](2026-12-04-community-rtx-3090-qwen4-35b-a3b/) | Community benchmark on NVIDIA GeForce RTX 3090 | 2 |
 | [2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl](2026-12-04-community-rtx-3090-qwen4-35b-a3b-ud-q4-k-xl/) | Community benchmark on NVIDIA GeForce RTX 3090 | 2 |
 | [2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs](2026-12-04-community-rtx-4090-qwen4-35b-a3b-iq3-xxs-iq3xxs/) | Community benchmark on NVIDIA GeForce RTX 4090 | 2 |
+| [2026-12-06-community-rtx-5070-ti-qwen4-35b-a3b](2026-12-06-community-rtx-5070-ti-qwen4-35b-a3b/) | Community benchmark: Qwen4-35B-A3B on one RTX 5070 Ti (Windows) | 6 |
+| [2026-12-07-community-rtx-5070-ti-qwen4-kv-resident](2026-12-07-community-rtx-5070-ti-qwen4-kv-resident/) | Community benchmark: --kv-resident 20480 and --prefill auto:32768 on Qwen4-35B-A3B UD-IQ4_XS, RTX 5070 Ti | 8 |
 
 ## Loose files
 

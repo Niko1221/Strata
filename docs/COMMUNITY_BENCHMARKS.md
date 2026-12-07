@@ -89,6 +89,18 @@ and their limits. Report what you actually measured and label estimates separate
   Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
   decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
   Speed only — no correctness checks were run.
+- [2026-12-06: RTX 5070 Ti 16 GiB (+ RTX 4070 12 GiB in the two-card runs), Ryzen 7 9700X, 47.1 GiB RAM](bench-results/2026-12-06-community-rtx-5070-ti-qwen4-35b-a3b/README.md):
+  Strata 0.2.28, engine `strata-q4-lite` 0.1.75.1, Qwen4-35B-A3B at a 32,768-token context in three builds —
+  Strata Compact (`.strata`), Unsloth UD-IQ4_XS and UD-IQ3_XXS (GGUF, MTP on, vision on). One card beat two
+  cards on every metric (Compact 15.3 tok/s chat decode and 0.38 s first token, UD-IQ3_XXS 749.7 tok/s at a 16K
+  prompt); the same configuration repeated later in the session measured up to about 30 % faster, which the
+  report states as its main limitation. Speed only — no correctness checks.
+- [2026-12-07: same machine, `--kv-resident 20480` and `--prefill auto:32768` A/B](bench-results/2026-12-07-community-rtx-5070-ti-qwen4-kv-resident/README.md):
+  UD-IQ4_XS on one RTX 5070 Ti, 32,768-token context, interleaved base/variant runs.
+  `--kv-resident 20480` was never slower than the adjacent base run (4K prompt +6 % and +8 %, 16K +10 % and
+  +34 % in two interleaved pairs); `--prefill auto:32768` measured slower at 4K/16K, and the ~32K prompt its
+  documented benefit applies to does not fit a 32,768-token context. Repeat drift of one configuration was up
+  to ~30 %, so differences under ~10 % are not claimed.
 
 ## Run the standard benchmark
 

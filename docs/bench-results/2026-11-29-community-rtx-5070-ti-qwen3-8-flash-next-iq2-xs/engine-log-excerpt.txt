@@ -1,0 +1,6 @@
+[strata] Drafting: MTP (DFlash2 isn't available in this mode)
+[strata] loading the experts into RAM (about 39 GB) and locking part of them for the GPU.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] filling the GPU's expert cache (6809 experts, 9.12 GiB of VRAM) ...
+[strata] almost ready ...
+ready: http://127.0.0.1:8080/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 32768 tokens, images on)
