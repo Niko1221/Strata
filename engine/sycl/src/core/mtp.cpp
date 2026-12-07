@@ -9,6 +9,7 @@
 #include <dpct/dpct.hpp>
 #include "strata/sycl_queue.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_geometry_error.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
 
@@ -461,7 +462,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
             }
             if (fmt == "native") {
                 if ((f_ne > 0 && f_ne != g.n_expert) || (f_embd > 0 && f_embd != g.n_embd) || (f_ff > 0 && f_ff != g.n_ff)) {
-                    err = "mtp: experts.txt geometry does not match the model";
+                    err = "mtp: experts.txt geometry does not match the model (sidecar " +
+                          mtp_geometry_text(f_ne, f_embd, f_ff) + "; model " +
+                          mtp_geometry_text(g.n_expert, g.n_embd, g.n_ff) + ")";
                     return false;
                 }
                 if (!strata::kernels::native_expert_supported(gu_type, d_type, g.n_embd, g.n_ff)) {
