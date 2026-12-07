@@ -24,6 +24,7 @@
 #include "q4_engine.hpp"
 #include "q4_mtp.hpp"
 #include "q4_vision.hpp"
+#include "strata/kernels/cvec.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -152,6 +153,7 @@ struct GenReq {
     bool has_image = false;
     std::vector<std::string> images;   // image=<path> keys (percent-decoded), in prompt order
     int loop_passes = 0;       // GEN loop_passes=N (0: not given)
+    int cvec = -1;             // GEN cvec=0|1: the loaded control vector for this request (-1: not given = on)
     std::vector<int> ids;
     bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
 };
@@ -212,6 +214,7 @@ inline bool parse_gen(const std::string& line, GenReq& r, std::string& err) {
         else if (key == "penalty_last_n") r.pen_last_n = static_cast<int>(d);
         else if (key == "pen_from") r.pen_from = static_cast<int>(d);
         else if (key == "loop_passes") r.loop_passes = static_cast<int>(d);
+        else if (key == "cvec") r.cvec = d != 0.0 ? 1 : 0;   // an engine without a vector runs the stock model either way
         else if (key == "loop_cd_omega" || key == "loop_cd_thinking") continue;   // the owner's Loop has its own </think> gate: nothing to set per request
         else if (key == "thinking" || key == "pcie_frac" || key == "spec_min_p" || key == "prefill_pipe") continue;   // not ours (the template is Python-side) / tuning keys of other engines
         else {
@@ -430,6 +433,11 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
         int start = 0;
         if (!mm_req && fed > 0 && E.pos() == fed && common >= fed && fed < T0) start = fed;   // the resident state is a prefix of this prompt (never for a picture request)
         if (start > 0 && bypass != res_bypass) start = 0;
+        if (strata::kernels::cvec().loaded()) {   // the control vector changes every state after its first layer: a switch reads the prompt again
+            const bool want = q.cvec != 0;
+            if (start > 0 && want != strata::kernels::cvec_enabled()) start = 0;
+            strata::kernels::cvec_set_enabled(want);
+        }
         if (start == 0) {
             E.reset();
             if (df2_dev) df2_dev->reset(E.stream());
