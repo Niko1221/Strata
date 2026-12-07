@@ -565,15 +565,16 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                 else unsetenv("STRATA_HC_Q8_FAST");
 #endif
             };
-            // Verify STRATA_HC_Q8_FAST=1 and =2 match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
+            // Verify STRATA_HC_Q8_FAST=1 and =2, and STRATA_HC_Q8_UP32 (fm 3, where the card has it), match =0 BIT-FOR-BIT across T=1..8 (both q8_inject=0 and 1)!
             for (int tt = 1; tt <= T; ++tt) {
                 for (int qinj = 0; qinj < 2; ++qinj) {
                     Snapshot s_ref;
                     std::vector<uint8_t> q_ref((size_t) tt * (N / 32) * 36);
-                    for (int fm : {0, 1, 2}) {
+                    for (int fm : {0, 1, 2, 3}) {
                         char fbuf[4];
                         std::snprintf(fbuf, sizeof(fbuf), "%d", fm);
-                        set_fast(fbuf);
+                        set_fast(fm == 3 ? "0" : fbuf);
+                        if (!fused_gr_hc_up32(fm == 3) && fm == 3) continue;
                         std::vector<FusedGrArgs> qa(args.begin(), args.begin() + tt);
                         for (int t = 0; t < tt; ++t) {
                             qa[t].q8_down = d_qd;
@@ -620,6 +621,8 @@ int fused_multi_lds_parity(const float* d_norm, const uint16_t* d_down, const ui
                     }
                 }
             }
+            std::printf("  STRATA_HC_Q8_UP32: %s\n", fused_gr_hc_up32(1) ? "compared" : "SKIPPED (needs an sm_86 card, the q4_lite build and sm_86 code)");
+            fused_gr_hc_up32(-1);
             set_fast(prev_fast ? saved_fast.c_str() : nullptr);
 #if !defined(STRATA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__)
             const bool prev_pdl = strata::kernels::pdl_scope();

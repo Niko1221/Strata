@@ -75,6 +75,8 @@ constexpr int kFusedGrWideT = kWindowMaxT;
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,
                          unsigned long long* stamp_buf = nullptr, int stamp_i0 = 0);
 
+/// The tests only: STRATA_HC_Q8_UP32 off (0) / on (1), -1 = the environment; returns whether the current card takes that read now.
+bool fused_gr_hc_up32(int on);
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = STRATA_GR_FAST.
 void fused_gr_set_fast(int on);
 /// The bench only: the v3 read's weight-prefetch kernels (STRATA_GR_V3_PF, bit 0 down / bit 1 up) for every read; -1 = the environment.
