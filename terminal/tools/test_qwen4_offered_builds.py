@@ -49,24 +49,26 @@ class OfferedBuilds(unittest.TestCase):
                 self.assertIn(F.program_for(build, backend), F.PACKAGE_PROGRAMS[backend], (backend, build))
 
     def test_intel_arc_offers_only_the_gguf_builds_and_opens_on_ud_q4_k_xl(self):
-        self.assertEqual(F.offered_builds("sycl"), tuple(F.GGUF_BUILDS))
+        UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)          # Unsloth's six: the GSQ-RCO builds (ISTA-DASLab) are for NVIDIA and AMD with engine 0.1.76 or newer (test_qwen4_gsq_rco.py)
+        self.assertEqual(F.offered_builds("sycl"), UD)
         self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):          # the released engines
             for backend in ("cuda", "hip"):
-                self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS), backend)
-            self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g not in F.METAL_NEW_ENGINE_QUANTS))   # a Mac without the 0.1.74.1 package: no UD-Q5/Q6/Q8_K_XL
+                self.assertEqual(F.offered_builds(backend), tuple(F.BUILDS) + UD, backend)
+            self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))   # a Mac without the 0.1.74.1 package: no UD-Q5/Q6/Q8_K_XL
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74.1"):
-            self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
+            self.assertEqual(F.offered_builds("metal"), tuple(F.BUILDS) + UD)
         for backend in ("cuda", "hip", "metal"):
             self.assertEqual(F.default_build_for(backend), "Compact", backend)
 
     def test_the_tiers_appear_by_themselves_once_the_package_or_the_installed_engine_holds_the_program(self):
+        UD = tuple(g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS)          # (the GSQ-RCO builds never show on Intel Arc)
         with mock.patch.dict(F.PACKAGE_PROGRAMS, {"sycl": (F.GGUF_PROGRAM, F.STRATA_PROGRAM)}):          # a SYCL strata-q4-lite ships: the table says so
-            self.assertEqual(F.offered_builds("sycl"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
+            self.assertEqual(F.offered_builds("sycl"), tuple(F.BUILDS) + UD)
             self.assertEqual(F.default_build_for("sycl"), "Compact")
         with mock.patch.object(F, "engine_has_program", return_value=True):                              # or the installed engine holds it
-            self.assertEqual(F.offered_builds("sycl"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
-        with mock.patch.object(F, "engine_has_program", return_value=False):                             # an old engine without it on cuda keeps the tiers listed (the page says it needs a newer engine)
+            self.assertEqual(F.offered_builds("sycl"), tuple(F.BUILDS) + UD)
+        with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):          # an old engine without it on cuda keeps the tiers listed (the page says it needs a newer engine)
             self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
 
     def test_the_table_is_what_the_packaging_scripts_build(self):

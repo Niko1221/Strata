@@ -76455,6 +76455,18 @@
    }
   },
   {
+   "name": "--model GSQ-RCO-IQ2_S|GSQ-RCO-IQ3_XXS",
+   "kind": "launcher-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "not chosen unless named",
+   "note": "ISTA-DASLab's GSQ-RCO GGUFs of Qwen4-35B-A3B (2.75 and 3.25 bits per weight; community-supported, the same engine, never recommended by the rule): their own draft layer is the block blk.40 inside the file (no download, 576 MiB on the card), shard 2 is the Q8_0 PLE table; offered on NVIDIA and AMD cards with engine 0.1.76 or newer only, hidden on a Mac and on Intel Arc; the Control's --spec 3 is unchanged (PR #8499 measured 3 best of 2, 3, 4 on one R9700)",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "GSQ_BUILDS",
+    "terminal/strata_control/qwen4_fit.py": "gguf_mtp_bytes"
+   }
+  },
+  {
    "name": "--mtp auto/on/off",
    "kind": "launcher-flag",
    "family": "qwen4-35b-a3b",
