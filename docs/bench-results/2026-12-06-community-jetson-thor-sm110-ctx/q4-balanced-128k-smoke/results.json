@@ -1,0 +1,1671 @@
+{
+  "schema_version": 1,
+  "kind": "strata.serving.benchmark",
+  "run_id": "a693956aa35d485f9541d1a975a8d268",
+  "suite": "serving-smoke",
+  "started_at": "2026-12-06T18:30:16+00:00",
+  "finished_at": "2026-12-06T18:30:25+00:00",
+  "server_root": "http://127.0.0.1:8092",
+  "condition": null,
+  "environment": {
+    "model_context": 131072,
+    "slots_effective": 4,
+    "groups": null,
+    "max_queue": null,
+    "queue_timeout_s": null,
+    "selected_devices": [
+      0
+    ],
+    "stages": [],
+    "devices": [
+      {
+        "index": 0,
+        "name": "NVIDIA Thor",
+        "mem_total": null
+      }
+    ],
+    "source": "server_telemetry; driver, engine binary and model artifact hashes not attested"
+  },
+  "profile_identity": null,
+  "profile_running_match": "unverified",
+  "profile_running_check": null,
+  "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+  "model_id": "qwen4-35b-a3b-balanced",
+  "planned_phases": [
+    "warmup",
+    "serial",
+    "mixed"
+  ],
+  "before": {
+    "at": 1796581825.7644768,
+    "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+    "active": 0,
+    "queued": 0,
+    "waiting": 0,
+    "occupied_slots": 0,
+    "slots_effective": 4,
+    "groups": null,
+    "admission_reserved": 0,
+    "admission_rejected": 0,
+    "admission_limit": null,
+    "max_queue": null,
+    "queue_timeout_s": null,
+    "queue_timeouts": 0,
+    "client_disconnect_cancels": 0,
+    "answer_tok_s": null,
+    "devices": [
+      {
+        "index": 0,
+        "mem_used": null,
+        "mem_total": null,
+        "util": 97
+      }
+    ]
+  },
+  "after": {
+    "at": 1796581825.764482,
+    "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+    "active": 0,
+    "queued": 0,
+    "waiting": 0,
+    "occupied_slots": 0,
+    "slots_effective": 4,
+    "groups": null,
+    "admission_reserved": 0,
+    "admission_rejected": 0,
+    "admission_limit": null,
+    "max_queue": null,
+    "queue_timeout_s": null,
+    "queue_timeouts": 0,
+    "client_disconnect_cancels": 0,
+    "answer_tok_s": null,
+    "devices": [
+      {
+        "index": 0,
+        "mem_used": null,
+        "mem_total": null,
+        "util": 93
+      }
+    ]
+  },
+  "phases": [
+    {
+      "kind": "warmup",
+      "requested": 1,
+      "client_workers": 1,
+      "passed": true,
+      "duration_s": 1.0827,
+      "requests": [
+        {
+          "label": "short",
+          "prompt_sha256": "3d53cc1546ebbf2a43d6fb44e534b0d9a8f6d1b56f8b94ce4764a3ad5ab75e8d",
+          "prompt_characters": 66,
+          "max_tokens": 32,
+          "status": 200,
+          "ok": true,
+          "error_code": null,
+          "latency_s": 1.0812,
+          "ttft_s": 0.4142,
+          "completion_tokens": 32
+        }
+      ],
+      "telemetry_samples": [
+        {
+          "at": 1796581816.1639776,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 0
+            }
+          ]
+        },
+        {
+          "at": 1796581816.2396922,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 0
+            }
+          ]
+        },
+        {
+          "at": 1796581816.4129975,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 0
+            }
+          ]
+        },
+        {
+          "at": 1796581816.591473,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 4.0,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 0
+            }
+          ]
+        },
+        {
+          "at": 1796581816.7776732,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 36.0,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 0
+            }
+          ]
+        },
+        {
+          "at": 1796581816.9686825,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 49.6,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 0
+            }
+          ]
+        },
+        {
+          "at": 1796581817.1659663,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 45.4,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581817.274548,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        }
+      ],
+      "telemetry_sample_errors": 0,
+      "telemetry_samples_omitted": 0,
+      "summary": {
+        "successful": 1,
+        "launch_spread_s": null,
+        "failed": 0,
+        "expected_overload": 0,
+        "admission_full": 0,
+        "queue_wait_timeout": 0,
+        "admission_rejected_delta": 0,
+        "queue_timeouts_delta": 0,
+        "p50_latency_s": 1.0812,
+        "p95_latency_s": 1.0812,
+        "p50_ttft_s": 0.4142,
+        "p95_ttft_s": 0.4142,
+        "output_tokens": 32,
+        "output_tok_s": 29.557,
+        "peak_active": 1,
+        "peak_queued": 0,
+        "peak_waiting": 0,
+        "peak_occupied_slots": 0,
+        "peak_groups": null,
+        "peak_admission_rejected": 0
+      }
+    },
+    {
+      "kind": "serial",
+      "requested": 2,
+      "client_workers": 1,
+      "passed": true,
+      "duration_s": 2.0992,
+      "requests": [
+        {
+          "label": "short",
+          "prompt_sha256": "3d53cc1546ebbf2a43d6fb44e534b0d9a8f6d1b56f8b94ce4764a3ad5ab75e8d",
+          "prompt_characters": 66,
+          "max_tokens": 32,
+          "status": 200,
+          "ok": true,
+          "error_code": null,
+          "latency_s": 1.0705,
+          "ttft_s": 0.4266,
+          "completion_tokens": 32
+        },
+        {
+          "label": "short",
+          "prompt_sha256": "3d53cc1546ebbf2a43d6fb44e534b0d9a8f6d1b56f8b94ce4764a3ad5ab75e8d",
+          "prompt_characters": 66,
+          "max_tokens": 32,
+          "status": 200,
+          "ok": true,
+          "error_code": null,
+          "latency_s": 1.0271,
+          "ttft_s": 0.3875,
+          "completion_tokens": 32
+        }
+      ],
+      "telemetry_samples": [
+        {
+          "at": 1796581817.314007,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581817.4056385,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581817.5789058,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581817.7561457,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 4.0,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581817.9416873,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 36.0,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581818.1339233,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 48.6,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581818.33169,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 48.8,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 96
+            }
+          ]
+        },
+        {
+          "at": 1796581818.5335577,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 96
+            }
+          ]
+        },
+        {
+          "at": 1796581818.737712,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 96
+            }
+          ]
+        },
+        {
+          "at": 1796581818.9416695,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 36.0,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 96
+            }
+          ]
+        },
+        {
+          "at": 1796581819.1457665,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 52.9,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 96
+            }
+          ]
+        },
+        {
+          "at": 1796581819.349436,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 1,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 1,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 49.1,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 98
+            }
+          ]
+        },
+        {
+          "at": 1796581819.4699752,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 98
+            }
+          ]
+        }
+      ],
+      "telemetry_sample_errors": 0,
+      "telemetry_samples_omitted": 0,
+      "summary": {
+        "successful": 2,
+        "launch_spread_s": null,
+        "failed": 0,
+        "expected_overload": 0,
+        "admission_full": 0,
+        "queue_wait_timeout": 0,
+        "admission_rejected_delta": 0,
+        "queue_timeouts_delta": 0,
+        "p50_latency_s": 1.0271,
+        "p95_latency_s": 1.0705,
+        "p50_ttft_s": 0.3875,
+        "p95_ttft_s": 0.4266,
+        "output_tokens": 64,
+        "output_tok_s": 30.488,
+        "peak_active": 1,
+        "peak_queued": 0,
+        "peak_waiting": 0,
+        "peak_occupied_slots": 0,
+        "peak_groups": null,
+        "peak_admission_rejected": 0
+      }
+    },
+    {
+      "kind": "mixed",
+      "requested": 4,
+      "client_workers": 4,
+      "passed": true,
+      "duration_s": 6.1301,
+      "requests": [
+        {
+          "label": "short",
+          "prompt_sha256": "3d53cc1546ebbf2a43d6fb44e534b0d9a8f6d1b56f8b94ce4764a3ad5ab75e8d",
+          "prompt_characters": 66,
+          "max_tokens": 32,
+          "status": 200,
+          "ok": true,
+          "error_code": null,
+          "latency_s": 3.8459,
+          "ttft_s": 1.4251,
+          "completion_tokens": 32
+        },
+        {
+          "label": "short",
+          "prompt_sha256": "3d53cc1546ebbf2a43d6fb44e534b0d9a8f6d1b56f8b94ce4764a3ad5ab75e8d",
+          "prompt_characters": 66,
+          "max_tokens": 32,
+          "status": 200,
+          "ok": true,
+          "error_code": null,
+          "latency_s": 3.937,
+          "ttft_s": 2.2332,
+          "completion_tokens": 32
+        },
+        {
+          "label": "long",
+          "prompt_sha256": "6622abee09204b4f53f219b21d2bc819e9f6d83c91c975024b5fb6f0691d051a",
+          "prompt_characters": 1824,
+          "max_tokens": 96,
+          "status": 200,
+          "ok": true,
+          "error_code": null,
+          "latency_s": 6.0528,
+          "ttft_s": 0.5923,
+          "completion_tokens": 96
+        },
+        {
+          "label": "long",
+          "prompt_sha256": "6622abee09204b4f53f219b21d2bc819e9f6d83c91c975024b5fb6f0691d051a",
+          "prompt_characters": 1824,
+          "max_tokens": 96,
+          "status": 200,
+          "ok": true,
+          "error_code": null,
+          "latency_s": 6.1282,
+          "ttft_s": 1.8546,
+          "completion_tokens": 96
+        }
+      ],
+      "telemetry_samples": [
+        {
+          "at": 1796581819.5230289,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 98
+            }
+          ]
+        },
+        {
+          "at": 1796581819.7323763,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 98
+            }
+          ]
+        },
+        {
+          "at": 1796581819.9169536,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 3,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 98
+            }
+          ]
+        },
+        {
+          "at": 1796581820.0912323,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 3,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 98
+            }
+          ]
+        },
+        {
+          "at": 1796581820.2719529,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 3,
+          "occupied_slots": 1,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581820.4597392,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 3,
+          "occupied_slots": 1,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581820.6529212,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 2,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581820.8564966,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 2,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581821.0605962,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 1,
+          "occupied_slots": 3,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581821.264438,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 1,
+          "occupied_slots": 3,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581821.468146,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581821.6722057,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581821.8787603,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 25.8,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581822.083022,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 38.1,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 97
+            }
+          ]
+        },
+        {
+          "at": 1796581822.289853,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 44.8,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 91
+            }
+          ]
+        },
+        {
+          "at": 1796581822.4937925,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 48.9,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 91
+            }
+          ]
+        },
+        {
+          "at": 1796581822.6983182,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 52.1,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 91
+            }
+          ]
+        },
+        {
+          "at": 1796581822.9027615,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 54.7,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 91
+            }
+          ]
+        },
+        {
+          "at": 1796581823.107502,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 61.4,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 91
+            }
+          ]
+        },
+        {
+          "at": 1796581823.314524,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 4,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 4,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 4,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 62.4,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 94
+            }
+          ]
+        },
+        {
+          "at": 1796581823.5207558,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 36.9,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 94
+            }
+          ]
+        },
+        {
+          "at": 1796581823.7257612,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 39.7,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 94
+            }
+          ]
+        },
+        {
+          "at": 1796581823.9302106,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 43.0,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 94
+            }
+          ]
+        },
+        {
+          "at": 1796581824.134945,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 46.3,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 94
+            }
+          ]
+        },
+        {
+          "at": 1796581824.3401484,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 50.7,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 95
+            }
+          ]
+        },
+        {
+          "at": 1796581824.5448937,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 55.8,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 95
+            }
+          ]
+        },
+        {
+          "at": 1796581824.7507517,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 56.4,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 95
+            }
+          ]
+        },
+        {
+          "at": 1796581824.9576213,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 56.7,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 95
+            }
+          ]
+        },
+        {
+          "at": 1796581825.1626441,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 56.9,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 95
+            }
+          ]
+        },
+        {
+          "at": 1796581825.368067,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 56.9,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581825.576269,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 2,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 2,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 2,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": 57.0,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        },
+        {
+          "at": 1796581825.71176,
+          "instance_id": "80a9e9b387b041f3a4f6714cac2df7a0",
+          "active": 0,
+          "queued": 0,
+          "waiting": 0,
+          "occupied_slots": 0,
+          "slots_effective": 4,
+          "groups": null,
+          "admission_reserved": 0,
+          "admission_rejected": 0,
+          "admission_limit": null,
+          "max_queue": null,
+          "queue_timeout_s": null,
+          "queue_timeouts": 0,
+          "client_disconnect_cancels": 0,
+          "answer_tok_s": null,
+          "devices": [
+            {
+              "index": 0,
+              "mem_used": null,
+              "mem_total": null,
+              "util": 93
+            }
+          ]
+        }
+      ],
+      "telemetry_sample_errors": 0,
+      "telemetry_samples_omitted": 0,
+      "summary": {
+        "successful": 4,
+        "launch_spread_s": null,
+        "failed": 0,
+        "expected_overload": 0,
+        "admission_full": 0,
+        "queue_wait_timeout": 0,
+        "admission_rejected_delta": 0,
+        "queue_timeouts_delta": 0,
+        "p50_latency_s": 3.937,
+        "p95_latency_s": 6.1282,
+        "p50_ttft_s": 1.4251,
+        "p95_ttft_s": 2.2332,
+        "output_tokens": 256,
+        "output_tok_s": 41.761,
+        "peak_active": 4,
+        "peak_queued": 0,
+        "peak_waiting": 3,
+        "peak_occupied_slots": 4,
+        "peak_groups": null,
+        "peak_admission_rejected": 0
+      }
+    }
+  ],
+  "successful": true,
+  "cancelled": false,
+  "limitations": [
+    "client-observed timings; no synchronized backend clock",
+    "missing telemetry samples are not zero",
+    "no engine batch-window or stage mapping measurement",
+    "condition is operator-supplied; monitor attachment is not verified",
+    "environment fields come from server telemetry, not hardware attestation",
+    "selected local profile is not authenticated as the running instance's config",
+    "driver and model artifact hashes not verified by this suite"
+  ]
+}

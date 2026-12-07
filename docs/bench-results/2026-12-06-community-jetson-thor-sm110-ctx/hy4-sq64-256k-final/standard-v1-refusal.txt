@@ -1,0 +1,1 @@
+[strata] 400 invalid request: reasoning_effort error : max, should be no_think/high

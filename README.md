@@ -36,15 +36,15 @@ medians of 4 samples a cell. Spark is upstream's own Spark page numbers (0.2.7.1
 | prompt tok/s (4K / 16K / 32K) | 1,296 / 1,680 / 1,735 | 921 / 1,138 / 1,000 | 0.71 / 0.68 / 0.58 |
 | decode tok/s (4K / 16K / 32K) | 45.5 / 46.5 / 46.5 | 37.6 / 37.5 / 38.0 | 0.83 / 0.81 / 0.82 |
 
-![Jetson AGX Thor versus DGX Spark](docs/images/thor-vs-spark-iq3s.svg)
+![Jetson AGX Thor versus DGX Spark](docs/images/thor-vs-spark.png)
 
 Time to first token on the Thor (context 32768, four slots) - upstream's Spark figures come from a tool that
 records no TTFT, so the Spark side of this row was not measured, not guessed:
 
 | model | TTFT short | TTFT 4K | TTFT 16K |
 | --- | ---: | ---: | ---: |
-| Qwen3.6-35B-A3B UD-Q4_K_XL | 0.41 s | 2.71 s | 12.1 s |
-| Qwen4-35B-A3B `Compact` (`.strata`) | 0.41 s | 4.51 s | 19.2 s |
+| Qwen3.6-35B-A3B UD-Q4_K_XL (`0.1.75.2`) | 0.41 s | 2.52 s | 11.5 s |
+| Qwen4-35B-A3B `Compact` (`.strata`, `0.1.75.2`) | 0.41 s | 4.43 s | 18.8 s |
 | Qwen3.8-Flash-Next IQ3_S | 0.96 s | 5.37 s | 16.4 s |
 | Inkling-2-Mini SQ-20 (`.strata`) | 0.40 s | 4.10 s | 16.4 s¹ |
 | Hy4-Flash SQ-64 (`.strata`, serial) | 0.62 s | - | - |
@@ -56,9 +56,10 @@ What this fork adds for the Thor: `sm_110` machine code next to `sm_121`, the `5
 actually reports, the CPU-pool and unified-memory fixes the SoC needs, and arm64 builds of the shape engines
 (`strata-hy4`, `strata-q4-lite`, `strata-inkling`). Upstream: issue
 [#4559](https://github.com/Niko1221/Strata/issues/4559), PR [#5592](https://github.com/Niko1221/Strata/pull/5592);
-raw data in [`docs/bench-results/`](docs/bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md),
-machine guide in [docs/JETSON_THOR.md](docs/JETSON_THOR.md). Packages on the
-[Thor preview release](https://github.com/DobricLilujun/Strata/releases/tag/v0.2.28-thor-preview).
+raw data in [`2026-12-05`](docs/bench-results/2026-12-05-community-jetson-thor-sm110-0227/README.md) and
+[`2026-12-06` context sweep](docs/bench-results/2026-12-06-community-jetson-thor-sm110-ctx/README.md),
+machine guide in [docs/JETSON_THOR.md](docs/JETSON_THOR.md). Packages on release
+[`v0.2.28-sor`](https://github.com/DobricLilujun/Strata/releases/tag/v0.2.28-sor).
 
 ## Models
 

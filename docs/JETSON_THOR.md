@@ -292,6 +292,58 @@ it on demand costs 10-17 %; **take the long context** - `--max-context 131072` m
 against 17.2), which is what `hy4_fit.py`'s one-pool rule predicts. A cold 62 GB pack takes ~15 min to a healthy
 server, 15-45 s once the page cache holds it.
 
+## Context size: 32768 / 131072 / 262144 (2026-12-06)
+
+The tables are in [`docs/bench-results/2026-12-06-community-jetson-thor-sm110-ctx/`](bench-results/2026-12-06-community-jetson-thor-sm110-ctx/README.md);
+what the sweep established, in the order it matters on this machine. The figure is drawn from those run
+records (`tools/thor/make_thor_figures.py`), not typed:
+
+![Thor models against context size](images/thor-context-sweep.png)
+
+* **Qwen4-35B-A3B: the window is free.** All three `.strata` tiers at 32768, 131072 and 262144 decode at
+  40.1-45.3 tok/s and prompt at 840-922 tok/s, and the first token after a 16K prompt arrives in 18.8-19.5 s in
+  every cell. The differences are smaller than the min-max spread of the three repeats, so the rows cannot be
+  ranked against each other. Four requests at once stay at 41.8-43.7 tok/s in total. What a bigger window
+  costs is memory for the mixers, and the engine says so at load:
+  `q4lite: mixers state arena 2121.6 / 6685.4 / 12770.4 MiB for 4 slot(s)` at 32768 / 131072 / 262144. On a
+  122 GiB pool that is nothing; on a 32 GB card it is most of the card.
+* **Qwen3.6 (GGUF): four 262144-token slots fit on one 122 GiB pool - with the page-cache credit.** Measured on
+  the shipped `0.1.75.2` package: 32768 / 131072 / 262144 all prompt at 1,422-1,641 tok/s and decode at
+  21.3-23.7 tok/s after a 16K prompt, twelve sanity checks passing in all three. The same model and settings on
+  a package built before the credit refuse 131072 outright, and the engine's own load line shows why:
+  `22.23 GiB in all, 6.84 GiB free before them` (0.1.74.2) against `22.23 GiB in all, 82.41 GiB free before them`
+  (0.1.75.2). To tell two packages apart without running them:
+
+  ```sh
+  nm -C <component folder>/engine/*/strata | grep -cE 'credit_reclaimable|q36_mem_info|mem_available_bytes'
+  ```
+
+  0 without the fix, 1 with it.
+* **Hy4-Flash: `standard-v1` cannot be run against this engine at all.** Every request the suite sends is
+  refused - `[strata] 400 invalid request: reasoning_effort error : max, should be no_think/high` - and the bench
+  tool offers no way to change the suite's sampling profile. What was measured instead (`serving-smoke`, plus
+  `tools/thor/hy4_long_prompt_probe.py` for the long-prompt cells) is at the three contexts: ~320 tok/s of
+  prefill, 10.4-10.5 s to the first token after a ~3.3K-token prompt, 41.8 s after a ~13.6K-token one, ~19 tok/s
+  of decode, serial 17.3-17.8 tok/s and 15.7-16.5 tok/s for four at once. Prefill, not decode, is what makes
+  Hy4 slow here - 320 tok/s against 850-920 for Qwen4 and 1,430-1,640 for Qwen3.6 on the same machine.
+* **Inkling-2-Mini: no long-prompt cell could be measured, at any context or slot count.** With four slots or
+  two, at 32768, 131072 and 262144, every measured request of `standard-v1` comes back `truncated` with no token
+  counts, while the twelve sanity checks (short prompts) pass. The engine's own lines:
+  `[InkElastic] off: 2 parallel slots` / `off: 4 parallel slots (a slot's K/V cannot grow alone inside one address
+  range)` and `Elastic global KV grown: 4096 -> 16384 tokens` whatever `--context` asks for - so a slot keeps
+  roughly 4096 tokens (four slots) or 8192 (two), and longer prompts are cut. An earlier note here blamed the
+  slot count; measuring `--parallel 2` showed that reading was wrong. What is not explained: the same build,
+  same settings, measured on the afternoon of the same day did produce a 4K cell (833 tok/s prompt, 24.3 decode)
+  and cut only the 16K one, with 98 GiB free after the load instead of 71. The cause is open; the four-at-once
+  round (short prompts) completes at 31.5-31.6 tok/s in these same arms.
+* **Two build traps on a machine upgraded from an older checkout.** A `build-vision-spark` directory left over from
+  before the 0.2.16 layout move stops `packaging/build_cuda_linux_aarch64.sh` with
+  `CMake Error: The source "terminal/tools/vision/CMakeLists.txt" does not match the source "tools/vision/CMakeLists.txt"`
+  - `engine/spark/build_engine.sh` now detects that cache and starts the directory over. And `strata bench run`
+  refuses `--request-timeout` on `standard-v1` (the protocol fixes the workload) and caps it at 600 s for the
+  serving suites; passing 900 makes the arm exit with `concurrency must be 1..16, repeat 1..5 and request timeout
+  1..600 seconds` and leave no run folder, which is how a whole Hy4 round was once lost.
+
 ## Limits
 
 One Thor was used. Contexts, memory figures and speeds above are the machine's own, not the Spark's: the Spark's measured settings and
