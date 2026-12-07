@@ -334,7 +334,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             return None, problems
         places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
         mmproj = next((p for p in (d / qwen4_family.GGUF_FILES["mmproj"][0] for d in places) if p.is_file()), None)
-        mtp_rt = next((p for p in (d / qwen4_family.GGUF_MTP_RT for d in places) if p.exists()), None)
+        mtp_rt = next((p for p in (d / qwen4_family.gguf_mtp_rt_name(model) for d in places) if p.exists()), None)
         pack = Path(data_dir) / 'packs' / tag
         profile = folder / qwen4_family.GGUF_PROFILE_FILE
         if not profile.is_file():
