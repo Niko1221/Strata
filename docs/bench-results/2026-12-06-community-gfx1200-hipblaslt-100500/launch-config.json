@@ -1,0 +1,10 @@
+{
+  "note": "Arguments and environment of every block; paths replaced by placeholders. The only difference between blocks is STRATA_HIPBLASLT_TUNING (unset, or one of the tables named in runs.jsonl).",
+  "exe": "<checkout>/build-hip/strata",
+  "args": ["--pack", "<pack of the model>", "--native", "<Qwen3.8-Flash-Next-Uncensored-IQ3_M-00001-of-00002.gguf>",
+           "--ple-gguf", "<same gguf>", "--expert-profile", "<expert-profile.bin>", "--expert-cache", "auto", "--prefill", "auto",
+           "--spec", "4", "--spec-min-p", "0.5", "--mtp", "<mtp draft folder>", "--max-context", "131072", "--kv", "int8",
+           "--resident-budget-gib", "46.5", "--kv-resident", "32768", "--vram-reserve-mib", "3072", "--conversation-spill-mib", "0"],
+  "env": {"STRATA_VERIFY_TRACE": "1", "STRATA_ROUTE_TAIL_SKIP": "0", "STRATA_HIPBLASLT_VERBOSE": "1",
+          "STRATA_HIPBLASLT_TUNING": "<table, or unset for the 'no table' blocks>"}
+}

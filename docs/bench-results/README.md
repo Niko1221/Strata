@@ -4,7 +4,7 @@ Raw results and short reports from measurement runs, one folder per run, named b
 the Strata version, hardware and method of its own day, and none is a statement about a later release. Current numbers are in the
 [docs](../README.md) and the [README](../../README.md); how to measure is in [BENCHMARK_PROTOCOL.md](../BENCHMARK_PROTOCOL.md).
 
-This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 183 folders and 3 loose files, 2610 files in all.
+This page is built by `python tools/bench_results_index.py` (`--check` fails when a folder is missing from it). 184 folders and 3 loose files, 2621 files in all.
 
 
 ## 2026-09
@@ -196,6 +196,7 @@ This page is built by `python tools/bench_results_index.py` (`--check` fails whe
 | [2026-12-05-community-rx-9070-xt-linux-hip](2026-12-05-community-rx-9070-xt-linux-hip/) | Community benchmark on AMD Radeon RX 9070 XT (16 GiB, Linux HIP) | 73 |
 | [2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2](2026-12-05-standard-rtx-4070-ti-20261205T231329Z-f17b1dd2/) | Strata standard benchmark: NVIDIA GeForce RTX 4070 Ti | 10 |
 | [2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl](2026-12-06-community-arc-b390-igpu-qwen4-ud-q4-k-xl/) | [Benchmark] LattePanda Sigma 2 (Arc B390 iGPU, Panther Lake, 61 GB shared LPDDR5, Linux) / Qwen4-35B-A3B UD-Q4_K_XL / Community — 262K context on a... | 1 |
+| [2026-12-06-community-gfx1200-hipblaslt-100500](2026-12-06-community-gfx1200-hipblaslt-100500/) | Community benchmark on RX 9060 XT (gfx1200): a hipBLASLt 100500 tuning table for ROCm 10.2 | 11 |
 | [2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs](2026-12-06-community-quadro-p6000-qwen4-35b-a3b-ud-iq4-xs/) | Community benchmark on Quadro P6000 | 2 |
 | [2026-12-06-community-qwen4-trunk40-split-2gpu](2026-12-06-community-qwen4-trunk40-split-2gpu/) | Community benchmark on 2x NVIDIA (RTX 5060 Ti 16 GB sm_120 + RTX 3080 10 GB sm_86) | 3 |
 | [2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco](2026-12-06-community-r9700-qwen4-35b-a3b-ista-gsq-rco/) | Community benchmark on AMD Radeon AI PRO R9700: Qwen4-35B-A3B, ISTA-DASLab GSQ-RCO IQ2_S and IQ3_XXS | 136 |

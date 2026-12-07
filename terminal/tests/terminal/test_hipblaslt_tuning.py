@@ -25,7 +25,7 @@ import stage_tuning  # noqa: E402
 
 #: (platform, variant) -> (archs of the package, hipBLASLt version it bundles, architectures that must carry a table)
 PACKAGES = {
-    ("windows-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100500, {"gfx1201"}),
+    ("windows-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100500, {"gfx1200", "gfx1201"}),
     ("windows-x86_64", "rdna3"): (("gfx1100", "gfx1101", "gfx1102", "gfx1151"), 100500, {"gfx1100", "gfx1151"}),
     ("linux-x86_64", "rx9070"): (("gfx1200", "gfx1201"), 100200, set()),                    # no table for 1.2.0 on RDNA4 (docs/AMD_HIP.md)
     ("linux-x86_64", "rx7900"): (("gfx1100", "gfx1101", "gfx1102"), 100200, {"gfx1100"}),
