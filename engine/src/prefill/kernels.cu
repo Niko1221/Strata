@@ -15,6 +15,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/nv8211.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/device_error_exit.hpp"
 #include "strata/core/halo_q4.hpp"
 
@@ -4639,7 +4640,9 @@ __device__ __forceinline__ void uc_mma(float (&d)[4], const unsigned (&a)[4], un
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 #endif
-template <bool R16 = false>
+// SWZ 0: the kernel of every card.  SWZ 8 (STRATA_UC_SWZ=1, its code is built for sm_86 only): the column tiles in groups of 8, all
+// token tiles of a group before the next one, so the blocks in flight share 8 column tiles of w_up as well; only which tile a block computes changes
+template <int SWZ = 0, bool R16 = false>
 __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* __restrict__ lo16,
                                                               const uint16_t* __restrict__ wu,
                                                               const void* __restrict__ R_raw, const float* __restrict__ rs,
@@ -4648,6 +4651,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
                                                               uint16_t* __restrict__ mixed_h,
                                                               int64_t T) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    if constexpr (SWZ == 0 || __CUDA_ARCH__ == 860) {
     static_assert(HC == 4 && (N % UC_BD) == 0 && (LR % UC_KC) == 0, "gr_upmix_cuda_kernel geometry");
     union UpSmem {
         struct {
@@ -4671,10 +4675,18 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wm = warp >> 1, wn = warp & 1;
     // blocks column-tile fastest: the blocks in flight share a token tile (its lo16 rows stay in L2, the epilogue's R
     // reads run along rows)
-    const int64_t t0 = (int64_t) blockIdx.y * UC_BM;
-    const int d0 = blockIdx.x * UC_BD;
-    // the epilogue's R rows asked into L2 now, so they arrive under the GEMM
-    for (int i = tid; i < UC_BM * HC; i += 256) {
+    int64_t t0 = (int64_t) blockIdx.y * UC_BM;
+    int d0 = blockIdx.x * UC_BD;
+    if constexpr (SWZ > 0) {
+        const int nC = (int) gridDim.x, nT = (int) gridDim.y;
+        const int l = (int) blockIdx.y * nC + (int) blockIdx.x;
+        const int grp = l / (SWZ * nT), q = l - grp * SWZ * nT;
+        const int gc = min(SWZ, nC - grp * SWZ);
+        t0 = (int64_t) (q / gc) * UC_BM;
+        d0 = (grp * SWZ + q % gc) * UC_BD;
+    }
+    // the epilogue's R rows (128 tokens x 4 streams x 128 bytes) asked into L2 now, so they arrive under the GEMM (slower in the grouped order)
+    for (int i = tid; SWZ == 0 && i < UC_BM * HC; i += 256) {
         const int64_t t = t0 + (i >> 2);
         if (t < T) {
             if constexpr (R16) uc_pf_l2(reinterpret_cast<const float*>(reinterpret_cast<const uint16_t*>(R_raw) + t * D + (i & 3) * N + d0));
@@ -4871,6 +4883,7 @@ __global__ void __launch_bounds__(256, 2) gr_upmix_cuda_kernel(const uint16_t* _
             }
         }
     }
+    }
 #endif
 }
 __global__ void __launch_bounds__(256) bf16_dot_rows_kernel(const uint16_t* __restrict__ x16,
@@ -5031,6 +5044,33 @@ bool gr_down_silu(const uint16_t* xn16, int64_t ldx, const uint16_t* wd, uint16_
 #endif
     return false;
 }
+static int g_uc_swz = -1;   // gr_upmix_swz (tests)
+// STRATA_UC_SWZ=1 (opt-in): the grouped block order, on an sm_86 card in the q4_lite build with STRATA_Q4_OPT on
+static bool uc_swz_on(int dev) {
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+    static const bool env = [] { const char* v = std::getenv("STRATA_UC_SWZ"); return v != nullptr && v[0] == '1'; }();
+    static strata::core::PerDeviceFlag<> flag;
+    return (g_uc_swz >= 0 ? g_uc_swz != 0 : env) && strata::core::q4_opt_enabled() && flag.get(dev, [](int d) {
+        int mj = 0, mn = 0;
+        cudaFuncAttributes fa{};
+        const bool yes = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                         cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && mj == 8 && mn == 6 &&
+                         cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<8>) == cudaSuccess &&
+                         fa.ptxVersion == 86;   // (a compute_80 PTX JIT reads binaryVersion 86, with the empty body)
+        if (yes) cudaFuncSetAttribute(gr_upmix_cuda_kernel<8>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        cudaGetLastError();
+        return yes;
+    });
+#else
+    (void) dev;
+    return false;
+#endif
+}
+bool gr_upmix_swz(int on) {
+    int dev = 0;
+    g_uc_swz = on;
+    return cudaGetDevice(&dev) == cudaSuccess && uc_swz_on(dev);
+}
 bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm,
               float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream, bool r16) {
 #if defined(__HIPCC__)
@@ -5082,10 +5122,10 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         cudaFuncAttributes fa{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                           strata::cc_major_of(major) >= 8 &&
-                          cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<false>) == cudaSuccess &&
+                          cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<0>) == cudaSuccess &&
                           fa.binaryVersion >= 80;
         if (good) {
-            cudaFuncSetAttribute(gr_upmix_cuda_kernel<false>,
+            cudaFuncSetAttribute(gr_upmix_cuda_kernel<0>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
         }
@@ -5093,8 +5133,12 @@ bool gr_upmix(const uint16_t* lo16, const uint16_t* w_up, const float* R, const 
         return good;
     });
     if (!ok) return false;
-    gr_upmix_cuda_kernel<false><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
-        lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    const dim3 grid(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM));
+#if defined(STRATA_Q4_OPT)
+    if (uc_swz_on(dev)) gr_upmix_cuda_kernel<8><<<grid, 256, 0, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
+    else
+#endif
+    gr_upmix_cuda_kernel<0><<<grid, 256, 0, (cudaStream_t) stream>>>(lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix");
     return true;
 #endif
@@ -5115,10 +5159,10 @@ bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R1
         cudaFuncAttributes fa{};
         const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                           strata::cc_major_of(major) >= 8 &&
-                          cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<true>) == cudaSuccess &&
+                          cudaFuncGetAttributes(&fa, gr_upmix_cuda_kernel<0, true>) == cudaSuccess &&
                           fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
         if (good) {
-            cudaFuncSetAttribute(gr_upmix_cuda_kernel<true>,
+            cudaFuncSetAttribute(gr_upmix_cuda_kernel<0, true>,
                                  cudaFuncAttributePreferredSharedMemoryCarveout,
                                  cudaSharedmemCarveoutMaxShared);
         }
@@ -5126,7 +5170,7 @@ bool gr_upmix_r16(const uint16_t* lo16, const uint16_t* w_up, const uint16_t* R1
         return good;
     });
     if (!ok) return false;
-    gr_upmix_cuda_kernel<true><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
+    gr_upmix_cuda_kernel<0, true><<<dim3(N / UC_BD, (unsigned) ((T + UC_BM - 1) / UC_BM)), 256, 0, (cudaStream_t) stream>>>(
         lo16, w_up, R16, rs, w_norm, mixed, mixed16, mixed_h, T);
     check("gr_upmix_r16");
     return true;
