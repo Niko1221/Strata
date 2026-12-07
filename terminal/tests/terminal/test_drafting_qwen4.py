@@ -97,6 +97,9 @@ class Qwen4Dflash2PinAndOfferTests(unittest.TestCase):
                 sup_g = drafting.qwen4_hardware_support("cuda", [arch], "qwen4-35b-a3b-ud-q4_k_xl", engine=gguf_new, strata_tier=False)
                 self.assertTrue(sup_s.can_run, arch)
                 self.assertTrue(sup_g.can_run, arch)
+                expected_level = "tested" if arch in ("sm_86", "sm_89", "sm_120") else "untested"
+                self.assertEqual(sup_s.level, expected_level, arch)
+                self.assertEqual(sup_g.level, expected_level, arch)
 
             # Pre-Turing NVIDIA (V100 sm_70) and non-NVIDIA backends are never offered
             for be, arch in (("cuda", "sm_70"), ("cuda", "sm_61"), ("hip", "gfx1100"), ("hip", "gfx1201"), ("hip", "gfx1151"), ("metal", "apple"), ("sycl", "arc_a")):
@@ -274,6 +277,8 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertEqual(argv_s[argv_s.index("--draft-model") + 1], str(pack_df2))
             self.assertEqual(argv_s[argv_s.index("--draft-tap") + 1], "block-input")
             self.assertEqual(argv_s[argv_s.index("--draft-fallback") + 1], "none")
+            self.assertEqual(argv_s[argv_s.index("--spec") + 1], "5")
+            self.assertEqual(argv_s[argv_s.index("--draft-conf") + 1], "0.5")
             self.assertIn("--mtp-draft-vocab", argv_s)
             self.assertNotIn("--parallel", argv_s)
 
@@ -327,6 +332,8 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertEqual(argv_g[argv_g.index("--draft") + 1], "dflash2")
             self.assertEqual(argv_g[argv_g.index("--draft-model") + 1], str(pack_df2))
             self.assertEqual(argv_g[argv_g.index("--draft-tap") + 1], "block-input")
+            self.assertEqual(argv_g[argv_g.index("--spec") + 1], "6")
+            self.assertEqual(argv_g[argv_g.index("--draft-conf") + 1], "0.35")
             self.assertEqual(argv_g[argv_g.index("--batch") + 1], "4")
 
             # Missing pack falls back cleanly to MTP on both engines

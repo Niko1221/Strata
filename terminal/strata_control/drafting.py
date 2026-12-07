@@ -1038,9 +1038,14 @@ def installed_qwen4_engine_exe(model_name: str | None = None, backend: str | Non
     return None
 
 
-#: Per-SM support level for Qwen4 DFlash2 on NVIDIA (updated from measured A/Bs against MTP default).
-QWEN4_TESTED_ARCHS = {"sm_120", "sm_121", "sm_89"}
-QWEN4_SLOWER_ARCHS = {"sm_86"}
+#: Per-SM support level for Qwen4 DFlash2 on NVIDIA (measured 5-pair interleaved A/Bs against MTP default across
+#: sm_120 RTX PRO 6000 / RTX 5090 / RTX 5080, sm_89 RTX 4090, and sm_86 RTX 3060 12 GB).
+QWEN4_TESTED_ARCHS = {"sm_120", "sm_89", "sm_86"}
+QWEN4_SLOWER_ARCHS: set[str] = set()
+QWEN4_GGUF_WINDOW = 6
+QWEN4_GGUF_CONF = 0.35
+QWEN4_STRATA_WINDOW = 5
+QWEN4_STRATA_CONF = 0.5
 
 
 def qwen4_hardware_support(backend: str | None, archs: Any = None, model_name: str | None = None, *,
@@ -1110,36 +1115,16 @@ def qwen4_vram_gb(data_dir: str | Path | None = None, engine: str | os.PathLike[
 
 def qwen4_window_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
                      slots: int | float | None = None, *, strata_tier: bool = False) -> int:
-    """Per-card `--spec` window width for Qwen4 DFlash2:
-    - `.strata` (`strata-q4-lite`): block width 8 on >= 15 GB cards (or unified sm_121), 6 on <= 13 GB cards.
-    - GGUF (`strata`): 8 on Blackwell sm_120 >= 15 GB and DGX Spark sm_121, 6 on Ada/Ampere/Turing."""
-    arch = first_arch(archs)
-    if strata_tier:
-        if vram_mib and vram_mib < 14_000 and arch != "sm_121":
-            return SPEC_WINDOW
-        return WIDE_WINDOW
-    if arch == "sm_121" or (arch == "sm_120" and (not vram_mib or vram_mib * 1048576 >= BLACKWELL_W8_BYTES)):
-        return WIDE_WINDOW
-    return window_for(backend, archs, vram_mib, slots)
+    """Measured `--spec` window width for Qwen4-35B-A3B DFlash2 on NVIDIA (`sm_75+`):
+    - `.strata` (`strata-q4-lite`): 5 (`--spec 5 --draft-conf 0.5` avoids low-acceptance tail expert fan-out, +25..35 tok/s over w=8).
+    - GGUF (`strata`): 6 (`--spec 6 --draft-conf 0.35`, 14..15/15 workload wins across sm_120, sm_89, and 12 GB sm_86)."""
+    return QWEN4_STRATA_WINDOW if strata_tier else QWEN4_GGUF_WINDOW
 
 
 def qwen4_conf_for(backend: str | None, archs: Any = None, vram_mib: float | None = None,
                    slots: int | float | None = None, *, strata_tier: bool = False) -> float:
-    """Per-card `--draft-conf` for Qwen4 DFlash2: 0.35 when experts fit or largely fit in VRAM, stepped up on 12-16 GB streaming cards."""
-    arch = first_arch(archs)
-    if arch == "sm_121":
-        return 0.35
-    if strata_tier:
-        if vram_mib and vram_mib < 14_000:
-            return 0.5
-        return 0.35
-    if vram_mib is not None:
-        if vram_mib < 14_000:
-            return 0.7
-        if vram_mib < 20_000:
-            return 0.5
-        return 0.35
-    return conf_for(backend, slots)
+    """Measured `--draft-conf` for Qwen4-35B-A3B DFlash2 on NVIDIA: 0.5 on `.strata` (`strata-q4-lite`), 0.35 on GGUF (`strata`)."""
+    return QWEN4_STRATA_CONF if strata_tier else QWEN4_GGUF_CONF
 
 
 def default_data_dir() -> Path | None:

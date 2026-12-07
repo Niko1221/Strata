@@ -309,13 +309,14 @@ when DFlash2 is not selected):
 
 - **`strata` (GGUF builds: Unsloth `UD-*` and ISTA-DASLab `GSQ-RCO-*`):** `Dflash2Drafter::load` (`engine/src/core/dflash2.cpp`)
   and the CUDA DFlash2 kernels (`engine/src/kernels/cuda/dflash2.cu`) support the Qwen4 geometry (`NH=16, NKV=2, HD=128,
-  hidden=2048`, 512-wide GEMM tiles, `sm_75+`), including per-slot drafting under `--batch N` and narrower-window retry
-  when a wide verify window runs out of VRAM.
+  hidden=2048`, 512-wide GEMM tiles, `sm_75+`), defaulting to `--spec 6 --draft-conf 0.35` (measured best across `sm_120`,
+  `sm_89`, and 12 GB `sm_86`), including per-slot drafting under `--batch N` and narrower-window retry when a wide verify
+  window runs out of VRAM.
 - **`strata-q4-lite` (`.strata` builds: `Compact`, `Balanced`, `Ultra`):** `Q4Dflash2` (`engine/src/q4lite/q4_dflash2_bw.cu`)
-  reports `dflash2=1` in `strata-q4-lite --features` on CUDA, runs on `sm_75+` without `STRATA_NV_Q4`, streams tokens
-  after every draft/verify round (`--serve`), honours `STOP` per round, drafts both greedy and sampled chat requests,
-  sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or plain decode) with one log line if
-  the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
+  reports `dflash2=1` in `strata-q4-lite --features` on CUDA, runs on `sm_75+` without `STRATA_NV_Q4`, defaults to
+  `--spec 5 --draft-conf 0.5`, streams tokens after every draft/verify round (`--serve`), honours `STOP` per round, drafts
+  both greedy and sampled chat requests, sizes the VRAM reserve before expert placement, and falls back cleanly to MTP (or
+  plain decode) with one log line if the pack is missing/damaged or if `--parallel > 1` is explicitly requested.
 
 AMD (`hip`), Mac (`metal`), Intel (`sycl`), and pre-Turing NVIDIA (`sm_70` V100) are not offered Qwen4 DFlash2 in the
 UI and fall back cleanly to MTP if a config requests it.
