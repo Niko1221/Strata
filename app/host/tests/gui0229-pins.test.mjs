@@ -27,7 +27,7 @@ test('A20: Settings has a Download source choice that talks to the host route; i
 
 test('A9: the Models page offers Reset settings for a prepared model; the dialog reads the plan first and only then starts the reset job', () => {
   const page = source('src/components/NativeModels.tsx'), dialog = source('src/components/NativeReset.tsx'), index = source('server/index.mjs');
-  assert.match(page, /installed\?\.ready && !selectedSize\?\.custom \? <Btn variant="ghost"[^>]*setResetting\(selectedSize!\.id\)/);
+  assert.match(page, /installed\?\.ready && !selectedSize\?\.custom \? <Btn variant="ghost"[\s\S]{0,160}setResetting\(selectedSize!\.id\)/);
   assert.match(page, /<NativeResetDialog id=\{resetting\} installValues=\{downloadValues\}/);
   assert.match(dialog, /api\.post<[^>]*>\('\/api\/native\/reset-plan', \{ model: id \}\)/);
   assert.match(dialog, /kind: 'reset', args: \{ model: id, install: installValues \}/);
@@ -40,7 +40,7 @@ test('A19: a tuning measured on an older engine says so and offers the short che
   const tune = source('src/components/NativeTune.tsx');
   assert.match(tune, /const olderEngine = !!active && status\?\.state === 'hard' && \(status\.reasons \?\? \[\]\)\.some\(r => \/tuned on an older engine\/i\.test\(r\)\)/);
   assert.match(tune, /olderEngine \? tr\("These settings were tuned on an older engine, so they are not used yet\./);
-  assert.match(tune, /\(status\?\.state === 'soft' \|\| olderEngine\) \? <Btn[^>]*start\('recheck'\)/);
+  assert.match(tune, /\(status\?\.state === 'soft' \|\| olderEngine\) \? <Btn[\s\S]{0,120}start\('recheck'\)/);
   // Control's own words are what the test matches against
   const control = readFileSync(new URL('../../../terminal/strata_control/presets.py', import.meta.url), 'utf8');
   assert.match(control, /OLDER_ENGINE_WORDS = "settings were tuned on an older engine /);
