@@ -3756,7 +3756,16 @@ class Runner:
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_ling32() or self.is_qwen4():
+        if self.is_qwen4():
+            # Qwen4's sidecar is optional and Auto does not fetch it for a model already on disk.
+            # The plan does not prepare files or know whether an optional preparation will succeed.
+            choice = self.s.mtp or {"off": "off", "mtp": "on"}.get(self.s.drafting)
+            if choice == "off":
+                return "Drafting: off"
+            if choice == "on":
+                return "Drafting: MTP sidecar requested (available only if the draft layer is prepared)"
+            return "Drafting: MTP sidecar (auto: off if the draft layer is unavailable; --mtp on requests it)"
+        if self.is_ling32():
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:

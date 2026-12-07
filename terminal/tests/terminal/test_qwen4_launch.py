@@ -134,6 +134,25 @@ class Config(unittest.TestCase):
         self.assertEqual(cfg["args"], ["--native", "a.strata"])
 
 
+class Qwen4DraftPlan(unittest.TestCase):
+    def test_auto_and_explicit_choices(self):
+        r = runner_for(FAM, model="UD-Q4_K_XL", model_path="/model", drafting="auto")
+        self.assertIn("off if the draft layer is unavailable", r.drafting_plan_line())
+        self.assertIn("--mtp on", r.drafting_plan_line())
+        r.s.mtp = "off"
+        self.assertEqual(r.drafting_plan_line(), "Drafting: off")
+        r.s.mtp = "on"
+        self.assertIn("requested", r.drafting_plan_line())
+        self.assertIn("only if", r.drafting_plan_line())
+        r.s.mtp = None
+        r.s.drafting = "off"
+        self.assertEqual(r.drafting_plan_line(), "Drafting: off")
+        r.s.drafting = "mtp"
+        self.assertIn("requested", r.drafting_plan_line())
+        r.s.mtp = "auto"
+        self.assertIn("off if the draft layer is unavailable", r.drafting_plan_line())
+
+
 class Sidecars(unittest.TestCase):
     """The MTP sidecar and the Loop file are run config keys (serve makes the engine flags at the start), never kept in the arguments; Loop is off unless asked."""
 
