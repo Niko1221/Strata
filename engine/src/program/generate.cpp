@@ -5488,6 +5488,12 @@ int main(int argc, char** argv) {
     if (o.draft_cap == 0) {
         if (const char* v = std::getenv("STRATA_DRAFT_CAP"); v != nullptr && v[0] != '\0') o.draft_cap = std::atoi(v);
     }
+    // Intentional override of --spec-min-p so serve wrappers that hardcode --spec-min-p can still be tuned via env.
+    if (const char* v = std::getenv("STRATA_SPEC_MIN_P"); v != nullptr && v[0] != '\0') {
+        char* end = nullptr;
+        const double val = std::strtod(v, &end);
+        if (end != v && std::isfinite(val)) o.spec_min_p = std::clamp(val, 0.0, 1.0);
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -23242,6 +23248,15 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+            static const bool df2_coupled_env = [] {
+                const char* v = std::getenv("STRATA_DF2_COUPLED");
+                return v != nullptr && v[0] != '\0' && v[0] != '0';
+            }();
+            const bool df2_coupled = df2_coupled_env && (req_df2 || (batch_df2 && admit_slot >= 0)) && !req_sp.greedy && req_sp.temperature > 0.0f;
+            if (df2_coupled) req_sp.gumbel = true;
+            if (use_df2) df2.set_sampling(req_sp.seed, req_sp.temperature, req_sp.top_p, req_sp.min_p, req_sp.top_k, df2_coupled);
+#endif
             ver.set_sampling(req_sp);
             if (pipe) ver_b.set_sampling(req_sp);   // (reaches the later stage's odd verifier)
             if (use_mtp) mtp.set_draft_sampling(req_sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
@@ -25526,6 +25541,9 @@ int main(int argc, char** argv) {
                     if (batch_df2) {
                         // the slot's first drafts: the last prompt row's taps (still in the verifiers from the admission's window) and the token it produced
                         strata::core::Dflash2Drafter& d = *slot_df2[(size_t) admit_slot];
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+                        d.set_sampling(req_sp.seed, req_sp.temperature, req_sp.top_p, req_sp.min_p, req_sp.top_k, df2_coupled);
+#endif
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
                         if (!ver.gather_taps(d.landing(), d.device(), 0, 1, 0, d.stream(), err) ||
@@ -26522,6 +26540,15 @@ int main(int argc, char** argv) {
         }
         const bool draft_on = use_mtp || use_df2;   // some drafter proposes (--draft-fallback none: DFlash2 alone, use_mtp false)
         mem_mark("the verifier and the drafter's binding");
+#if defined(STRATA_HAVE_DFLASH2) && !defined(STRATA_GPU_METAL) && !defined(STRATA_GPU_SYCL)
+        static const bool df2_coupled_cli = [] {
+            const char* v = std::getenv("STRATA_DF2_COUPLED");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const bool df2_coupled = df2_coupled_cli && use_df2 && !sp.greedy && sp.temperature > 0.0f;
+        if (df2_coupled) sp.gumbel = true;
+        if (use_df2) df2.set_sampling(sp.seed, sp.temperature, sp.top_p, sp.min_p, sp.top_k, df2_coupled);
+#endif
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
         if (use_mtp) mtp.set_draft_sampling(sp);   // STRATA_SPEC_COUPLED=1: sampled drafts (a no-op otherwise)
         ver.set_split(o.spec_split);

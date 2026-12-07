@@ -432,8 +432,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_rows_kernel(const float* q
                                                   part_acc, part_m, part_l, n_chunks, cap, scratch_stride);
 }
 
-#if !defined(__HIPCC__)
-// Turing (INT8 pools): attn_chunk_kernel<1> bit for bit, rearranged for the SM's shared-memory pipe, which the
+#if !defined(STRATA_HIP_GFX906)
+// Turing / Wave32 HIP (INT8 pools): attn_chunk_kernel<1> bit for bit, rearranged for the SM's shared-memory pipe, which the
 // default kernel saturates (its time grew with the queries even with the SMs half empty).  Three changes, none to an
 // operand or the order of an operation:
 //   - the lane's slice of the 12 query heads (8 dimensions each) is read from shared memory once, into registers,
@@ -543,10 +543,17 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
 #pragma unroll
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
+int attn_v3_env() {
+    static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v && *v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    return env;
+}
 bool attn_v3_on() {
     static int on[16] = {};   // by device ordinal: 0 unknown, 1 yes, -1 no
-    static const int env = [] { const char* v = std::getenv("STRATA_ATTN_V3"); return v ? (v[0] == '0' ? 0 : 1) : -1; }();
+    const int env = attn_v3_env();
     if (env >= 0) return env == 1;
+#if defined(__HIPCC__)
+    return false;   // opt-in via STRATA_ATTN_V3=1 on Wave32 HIP
+#else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
     if (on[dev] == 0) {
@@ -557,6 +564,7 @@ bool attn_v3_on() {
         on[dev] = ok && strata::sm75_default(maj, mnr) ? 1 : -1;   // Turing only, with STRATA_SM75_PERF=1
     }
     return on[dev] > 0;
+#endif
 }
 #endif
 
@@ -1151,6 +1159,15 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                      use_query_swizzle, (long long) n_q, (long long) cap, kv_mode, lane_cell);
     }
 #endif
+#if !defined(STRATA_HIP_GFX906)
+    // (the parity harness names its kernel: never the environment)
+    // Explicit STRATA_ATTN_V3=1 overrides STRATA_ATTN_LANECELL=1 (e.g. STRATA_GFX11_DEFAULTS on Wave32 HIP);
+    // implicit CUDA Turing STRATA_SM75_PERF keeps yielding to explicit STRATA_ATTN_LANECELL=1.
+    if (kernel < 0 && kv_mode == 1 && (attn_v3_env() == 1 || (!lane_cell && attn_v3_on())))
+        launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
+                   (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    else
+#endif
 #define STRATA_ATTN_LC(M) launch_pdl(attn_chunk_kernel<M, true>, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride)
     if (lane_cell) {
         if (kv_mode == 3) STRATA_ATTN_LC(3);
@@ -1188,12 +1205,6 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
                        (int) s.n_head_kv, (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
         }
     } else
-#endif
-#if !defined(__HIPCC__)
-    if (kernel < 0 && kv_mode == 1 && attn_v3_on())   // (the parity harness names its kernel: never the environment)
-        launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
-                   (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
-    else
 #endif
     if (kv_mode == 3)
         launch_pdl(STRATA_ATTN_CHUNK_SEL(3, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
@@ -1457,7 +1468,7 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     const float scale = 1.0f / sqrtf((float) HD);
     const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
     cudaStream_t st = (cudaStream_t) stream;
-#if !defined(__HIPCC__)
+#if !defined(STRATA_HIP_GFX906)
     if (kv_mode == 1 && attn_v3_on())
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, step, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, 0, 0);

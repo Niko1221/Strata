@@ -54,6 +54,12 @@ bool df2_bf16_ring_supported();
 void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+/// Same as df2_attention when kring / vring hold FP16 (uint16_t) rows (STRATA_DF2_KV_F16=1, halves KV ring traffic on gfx11 WMMA).
+void df2_attention_f16(const float* q, const uint16_t* kring, const uint16_t* vring, const float* kblk, const float* vblk, const int32_t* anchor_pos,
+                       int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
+                       const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+/// True when native FP16 KV ring storage is supported and enabled (opt-in via STRATA_DF2_KV_F16=1 on gfx11 WMMA).
+bool df2_kv_f16_enabled();
 
 /// The Q8 GEMM the drafter's matrices run on.  A weight matrix is TILED (see the layout note in dflash2.cu; df2_q8_tile makes it from GGUF Q8_0 blocks):
 /// the int8 plane at `w` (n_out * n_in bytes) then the fp16 scale plane.  Activations are planar (df2_quant_rows and the fused quantizers below):
@@ -103,6 +109,9 @@ void df2_kv_ring(const float* kin, const float* vin, const float* gk, const int3
 /// BF16 ring variant of df2_kv_ring (writes round-to-nearest-even bf16 bits matching attn_part_tc_kernel bit-for-bit).
 void df2_kv_ring_bf16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
                       int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+/// FP16 ring variant of df2_kv_ring (STRATA_DF2_KV_F16=1 on HIP gfx11 WMMA).
+void df2_kv_ring_f16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, uint16_t* kring, uint16_t* vring, int slots, int rows,
+                     int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
 
 /// Top-16 per row of logits [rows][n] (value-descending; ties to the lower index).  idx_map (optional) maps a column to a token id.
 /// scratch: rows * kDf2TopBlocks * 16 * 2 words.  Outputs val[rows][16] and tok[rows][16].  n <= 4096 * kDf2TopBlocks.
@@ -113,10 +122,16 @@ void df2_topk(const float* logits, int n, const int32_t* idx_map, int rows, uint
 /// out_tok[i] and out_prob[i] (the softmax probability of the pick among the 16).  `prev0` is read from *anchor_tok on the device.
 /// `cb_q4`: the codebooks are ggml Q4_0 rows in block order (rank / 32 blocks of 18 bytes a row: fp16 d, 16 bytes, value i in the low nibble of byte i,
 /// value i + 16 in the high nibble; NOT tiled like the matrices), dequantized to fp32 ((q - 8) * d) before the same dot; default: bf16 rows.
+/// `sample_meta` (optional, 8 device int32s: seed_lo, seed_hi, temp_bits, top_p_bits, min_p_bits, top_k, coupled_on, pad)
+/// with `anchor_pos` (device int32) enables Gumbel-max coupled sampling (STRATA_DF2_COUPLED=1) matching sampler.cu's
+/// top_k -> top_p -> min_p -> temperature -> Gumbel-max chain.  In coupled mode `out_prob[i]` holds the sampled token's
+/// probability under the tempered, truncated selector distribution (rather than the untempered argmax probability).
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4 = false,
+                const int32_t* anchor_pos = nullptr, const int32_t* sample_meta = nullptr);
 void df2_select(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
-                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch);
+                const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
+                const int32_t* anchor_pos = nullptr, const int32_t* sample_meta = nullptr);
 
 /// The verify window's tap: out[r][d] = mean over the hc streams c of (R[r][c][d] + bo[r][d] * 2 * sigmoid(inject[r][c] / hc)) - the layer output with
 /// its pending FFN write (gr_write) applied, averaged over the streams.  R rows are `R_stride` floats apart, bo rows `bo_stride`, inject rows

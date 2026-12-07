@@ -71,13 +71,7 @@ __device__ __forceinline__ float philox_uniform(uint64_t seed, uint64_t counter)
 // drafter whose candidate set differs from the target's still agrees with it on the tokens they share ("support
 // invariant").  The MTP drafter keys on the draft's token id (via sub_to_id), the target on its row's token id.
 __device__ __forceinline__ double gumbel_exp(uint64_t seed, uint64_t counter, uint32_t token) {
-    uint64_t z = seed ^ (counter * 0x9E3779B97F4A7C15ull) ^ ((uint64_t) token * 0xD1B54A32D192ED03ull);
-    z += 0x9E3779B97F4A7C15ull;
-    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-    z ^= z >> 31;
-    const double u = ((double) (z >> 11) + 0.5) * (1.0 / 9007199254740992.0);   // (0, 1), never 0 or 1
-    return -log(u);
+    return strata::core::gumbel_exp(seed, counter, token);
 }
 
 // `count_in_history` and the penalty application, transcribed from `llama_sampler_penalties_apply`.

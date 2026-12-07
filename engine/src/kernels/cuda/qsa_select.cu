@@ -2095,7 +2095,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         const int w = b < nb ? weight(b) : 0;
         const uint32_t k = w ? order_key(sc[b]) : 0u;
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        if ((unsigned) __ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                               // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -2794,7 +2794,13 @@ bool scores_early_exit() {
     return on;
 }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if (!defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)) || (defined(__HIPCC__) && !defined(STRATA_HIP_GFX906))
+#define STRATA_SELECT_LONG_BUILT 1
+#else
+#define STRATA_SELECT_LONG_BUILT 0
+#endif
+
+#if STRATA_SELECT_LONG_BUILT
 // STRATA_SELECT_LONG (verify.cpp): the long-context decode select, qsa_block_scores_long / qsa_block_topk_long.
 // ---- decode block scores bit for bit block_scores_multi_kernel's, without its shuffles (STRATA_SCORES_DX, default on
 // 6.x, under STRATA_SELECT_LONG).  The multi kernel gives a block to a warp and pays 5 shuffles per head per (block, query) for 4 products per
@@ -3038,11 +3044,11 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_hist_kernel(const float
         const int64_t b = m.row0 + 32 * (j0 + u) + lane;
         const int bin = (b < m.hi && (key[u] & hmask) == prefix) ? (int) ((key[u] >> shift) & 255) : -1;
         // the scores share their top bits: the lanes on the first lane's bin in one atomic (no __match_any_sync on 6.x)
-        const unsigned pend = __ballot_sync(0xffffffffu, bin >= 0);
+        const unsigned pend = (unsigned) __ballot_sync(0xffffffffu, bin >= 0);
         if (pend) {
             const int leader = __ffs(pend) - 1;
             const int lb = __shfl_sync(0xffffffffu, bin, leader);
-            const unsigned same = __ballot_sync(0xffffffffu, bin == lb);
+            const unsigned same = (unsigned) __ballot_sync(0xffffffffu, bin == lb);
             if (lane == leader) atomicAdd(&h[warp][lb], __popc(same) * R);
             else if (bin >= 0 && bin != lb) atomicAdd(&h[warp][bin], R);
         }
@@ -3148,7 +3154,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
         const int w = b < m.hi ? (b == m.n_bid ? m.wtail : R) : 0;
         const uint32_t k = key[u];
         const int my_gt = (w && k > thr) ? w : 0, my_eq = (w && k == thr) ? w : 0;
-        if (__ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
+        if ((unsigned) __ballot_sync(0xffffffffu, (my_gt | my_eq) != 0) == 0u) continue;   // a row without a selected block
         int pe = my_eq;                                  // tied cells up to and with this lane
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
@@ -3171,7 +3177,7 @@ __global__ void __launch_bounds__(MT_T) block_topk_multi_emit_kernel(const float
       }
     }
 }
-#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+#endif  // STRATA_SELECT_LONG_BUILT
 }  // namespace
 
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
@@ -4443,8 +4449,8 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_SCORES_DX: 0 off, 1 on for any CUDA card; unset: on for compute capability 6.x (block_scores_dx_kernel).
+#if STRATA_SELECT_LONG_BUILT
+// STRATA_SCORES_DX: 0 off, 1 on for any CUDA/HIP card; unset: on for compute capability 6.x (off on HIP so SELECT_WMMA stays active).
 // `sms`: the device's multiprocessors (the grid: as many CTAs as fit on each).
 static bool scores_dx_device(int& sms) {
     static const int env = [] {
@@ -4452,6 +4458,19 @@ static bool scores_dx_device(int& sms) {
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
     if (env == 0) return false;
+#if defined(__HIPCC__)
+    if (env <= 0) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    static thread_local int cached_device = -1, cached_sms = 0;
+    if (dev != cached_device) {
+        if (cudaDeviceGetAttribute(&cached_sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess) cached_sms = 0;
+        cudaGetLastError();
+        cached_device = dev;
+    }
+    sms = cached_sms;
+    return sms > 0;
+#else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
     static thread_local int cached_device = -1, cached_sms = 0;
@@ -4467,6 +4486,7 @@ static bool scores_dx_device(int& sms) {
     }
     sms = cached_sms;
     return sms > 0 && (env > 0 || pascal);
+#endif
 }
 
 template <int NQ>
@@ -4509,15 +4529,20 @@ static bool qsa_block_scores_dx(const float* pooled, const float* dead, const fl
 }
 #endif
 
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
-// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA card and capacity; unset: on for compute capability 6.x past the register
-// kernel's reach (GP100: 0.39 -> 0.04 ms per call at 300K cells; see block_topk_multi_hist_kernel)
+#if STRATA_SELECT_LONG_BUILT
+// STRATA_TOPK_MULTI: 0 off, 1 on for any CUDA/HIP card and capacity; unset: on for HIP (under opt-in STRATA_SELECT_LONG=1) and sm_6x.
+// On HIP qsa_block_topk_long is only entered past verify.cpp's STRATA_SELECT_LONG_AT (default 64K, tunable to 16K), so short
+// contexts already stay on the single-CTA graph; mode 1 ensures multi-CTA runs across 16K-135K (below TK_T*TK_PER = 33,792 blocks)
+// where 1 CTA/query severely under-occupies wide RDNA3 GPUs.
 static int topk_multi_mode() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_TOPK_MULTI");
         return v == nullptr || *v == '\0' ? -1 : std::atoi(v);
     }();
     if (env >= 0) return env != 0 ? 1 : 0;
+#if defined(__HIPCC__)
+    return 1;
+#else
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return 0; }
     static thread_local int cached_device = -1;
@@ -4531,6 +4556,7 @@ static int topk_multi_mode() {
         cached_device = dev;
     }
     return mode;
+#endif
 }
 
 static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
@@ -4557,7 +4583,7 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
 // ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  Outside the SM60 build (and on HIP)
 // these are the plain calls; the scratch is never asked for.
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if STRATA_SELECT_LONG_BUILT
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
 #else
     (void) nq;
@@ -4567,7 +4593,7 @@ int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 
 void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                          const QsaShapes& s, int32_t* ids, void* stream, int64_t active_blocks, int32_t* multi_scratch) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if STRATA_SELECT_LONG_BUILT
     // several CTAs per query through the caller's scratch (decode calls: no active count, a few queries)
     static const bool old = std::getenv("STRATA_TOPK_OLD") != nullptr;
     if (nq > 0 && multi_scratch != nullptr && !old && active_blocks <= 0 && nq <= MT_MAXQ && s.idx_block == R &&
@@ -4585,7 +4611,7 @@ void qsa_block_topk_long(const float* scores, const int32_t* steps, int64_t nq, 
 
 void qsa_block_scores_long(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if STRATA_SELECT_LONG_BUILT
     if (nq > 0 && s.idx_dim == IDX_DIM && s.idx_n_head == IDX_HEADS && s.idx_block == R && scores_multi_on() &&
         nq <= MQ && active_blocks <= 0 &&
         qsa_block_scores_dx(pooled, dead, q_idx, steps, nq, max_blocks, scores, stream))

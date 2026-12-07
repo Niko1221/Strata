@@ -167,6 +167,8 @@ public:
     cudaStream_t stream() const { return cs_; }
     /// Diagnostics (STRATA_DF2_DUMP): the final normalized block rows of the last draft(), host copy.
     bool debug_rows(std::vector<float>& rows, std::string& err);
+    /// Configure Gumbel-max coupled sampling for the selector walk (STRATA_DF2_COUPLED=1; zero graph recapture).
+    void set_sampling(uint64_t seed, float temperature, float top_p, float min_p, int top_k, bool coupled_on);
     /// Tests: the whole ring as it is now (layer-major: per layer K then V, each [KV heads][kRing slots][128]) and its slot tags (epoch << 32 | position, -1 none).
     bool debug_ring(std::vector<float>& kv, std::vector<int64_t>& tags, std::string& err);
 
@@ -222,13 +224,20 @@ private:
     bool bound_ = false;
 
     // device buffers
-    int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
+    static constexpr int kMetaInts = 40;
+    int32_t* d_meta_ = nullptr;     ///< [0..7] context pos, [8..15] block pos, [16] anchor tok, [17] anchor pos, [18] epoch, [24..31] block tok, [32..38] coupled sampling meta
     int32_t* h_meta_ = nullptr;     ///< host staging of d_meta_ (mapped; m_meta_ is its device alias)
     int32_t* m_meta_ = nullptr;
     int32_t* h_out_ = nullptr;      ///< pinned: 7 draft tokens then 7 probabilities
     float* hp_out_ = nullptr;
-    void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
+    void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};   ///< float*, uint16_t* (BF16 on CUDA or FP16 on HIP)
     bool ring_bf16_ = false;        ///< CUDA sm_80+ BF16 KV ring (halves KV ring VRAM & bandwidth, bit-exact with TC attention)
+    bool kv_f16_ = false;           ///< HIP gfx11 WMMA FP16 KV ring (STRATA_DF2_KV_F16=1)
+    size_t ring_bytes() const { return (size_t) kRing * (size_t) NKV_ * (size_t) HD_ * ((ring_bf16_ || kv_f16_) ? 2u : 4u); }
+    uint64_t samp_seed_ = 0;
+    float samp_temp_ = 0.0f, samp_top_p_ = 1.0f, samp_min_p_ = 0.0f;
+    int samp_top_k_ = 0;
+    bool samp_coupled_ = false;
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
