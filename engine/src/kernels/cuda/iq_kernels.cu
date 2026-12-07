@@ -10,6 +10,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/rdna23_opt.hpp"
+#include "strata/core/halo_q4.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -6656,7 +6657,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6709,7 +6710,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
                                      (NV16_SUB8 && TD == 40 && n_items == 16));
-    const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 && (n_items == 80 || n_items == 16 || n_items == 48);
+    const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
+                           (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
     for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
         const int cn = min(LDS_NT, e1 - c0);
         __syncthreads();
@@ -7349,9 +7351,10 @@ bool native_expert_i8_supported(const NativeExpertLayout& L) noexcept {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: Q4_K (type 12) as the down type, needs a whole number of 256-value super-blocks like Q5_K / Q6_K, and STRATA_Q4_OPT != 0
 #if defined(__HIPCC__)
     static const bool explicit_q4_opt = std::getenv("STRATA_Q4_OPT") != nullptr;
-    const bool q4_d12_ok = strata::core::q4_opt_enabled() && (!strata::core::rdna23_exact() || explicit_q4_opt);
+    // (q4_opt_lossy: q4_opt_enabled() but not under STRATA_HALO_Q4_EXACT=1 on the Strix Halo)
+    const bool q4_d12_ok = strata::core::q4_opt_lossy() && (!strata::core::rdna23_exact() || explicit_q4_opt);
 #else
-    const bool q4_d12_ok = strata::core::q4_opt_enabled();
+    const bool q4_d12_ok = strata::core::q4_opt_lossy();
 #endif
     return i8_gu_type(L.gu_type) && i8_d_type(L.d_type) && (L.d_type != 12 || q4_d12_ok) && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 && L.n_embd % 256 == 0 &&
            L.n_ff % 128 == 0 && ((L.d_type != 12 && L.d_type != 13 && L.d_type != 14) || L.n_ff % 256 == 0) && L.n_embd % 64 == 0 && L.bytes < ((size_t) 1 << 32) &&   // 32-bit byte offsets inside one expert's blob
@@ -7724,8 +7727,10 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return false;
 #endif
     }();
-    // Qwen3.6-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): the same kernels, the geometry only sizes the grid
-    const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13;
+    // Qwen3.6-35B-A3B / Qwen4-35B-A3B (n_embd 2048, n_ff 512, Q4_K / Q5_K gate+up, Q5_K down): under STRATA_HALO_Q4=1 fast mode,
+    // prefer 2-kernel fused EXP_MODE=8 + sub16 down over 3-kernel v2k unless STRATA_EXPERT_V2K=1 was set explicitly.
+    const bool halo_skip_v2k = strata::core::halo_q4_fast() && std::getenv("STRATA_EXPERT_V2K") == nullptr;
+    const bool q36geo = L.n_embd == 2048 && L.n_ff == 512 && L.d_type == 13 && !halo_skip_v2k;
     if (v2k && L.had_block == 0 && L.tail_off == 0 && (L.gu_type == 12 || L.gu_type == 13) &&
         (((L.d_type == 7 || L.d_type == 8) && L.n_embd == 2560 && L.n_ff == 640) || q36geo)) {
         static const bool ts = [] { const char* v = std::getenv("STRATA_TSUM"); return v && v[0] == '1'; }();
@@ -8005,6 +8010,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
+#define STRATA_DOWN_LDS_PDL_H(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #define STRATA_DOWN_LDS_PDL_512(T) launch_pdl(native_down_lds_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #if defined(STRATA_Q4_OPT) && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
         if (w64_tc_hot_dn) {
@@ -8034,15 +8040,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                 default: break;
             }
-        } else
+        } else {
+        const int halo_sub512 = strata::core::halo_q4_fast() ? 1 : 0;
         switch (L.d_type) {
-            case 8:  STRATA_DOWN_LDS_PDL(8); break;
+            case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
             case 10: STRATA_DOWN_LDS_PDL(10); break;
             case 11: STRATA_DOWN_LDS_PDL(11); break;
-            case 12: STRATA_DOWN_LDS_PDL(12); break;
-            case 13: STRATA_DOWN_LDS_PDL(13); break;
+            case 12: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(12); else STRATA_DOWN_LDS_PDL(12); break;
+            case 13: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(13); else STRATA_DOWN_LDS_PDL(13); break;
 #ifdef STRATA_Q6K_EXPERTS
-            case 14: STRATA_DOWN_LDS_PDL(14); break;
+            case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
 #endif
             case 16: STRATA_DOWN_LDS_PDL(16); break;
             case 17: STRATA_DOWN_LDS_PDL(17); break;
@@ -8063,7 +8070,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             }
             default: STRATA_DOWN_LDS_PDL(42); break;
         }
+        }
 #undef STRATA_DOWN_LDS_PDL_512
+#undef STRATA_DOWN_LDS_PDL_H
 #undef STRATA_DOWN_LDS_PDL
         check("native_expert_grouped/down");
         return;

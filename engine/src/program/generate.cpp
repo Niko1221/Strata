@@ -75,6 +75,7 @@
 #include "strata/core/peer_experts.hpp"
 #include "strata/core/layer.hpp"
 #include "strata/core/q4_opt.hpp"
+#include "strata/core/halo_q4.hpp"
 #include "strata/core/kv_grow_rules.hpp"
 #include "strata/core/layout.hpp"
 #include "strata/core/session.hpp"
@@ -4661,7 +4662,7 @@ int main(int argc, char** argv) {
                 const char* d1w = std::getenv("STRATA_GFX1151_DEFAULTS");
                 if (!(c1w != nullptr && c1w[0] == '0') && !(d1w != nullptr && d1w[0] == '0')) o.prefill_cap_warn_skip = true;
             }
-            if (win_host && all_igpu && o.prefill_auto_bare && o.prefill_auto_cap > 0 && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {
+            if ((win_host || strata::core::halo_q4_active()) && all_igpu && o.prefill_auto_bare && o.prefill_auto_cap > 0 && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {
                 const char* c1 = std::getenv("STRATA_GFX1151_CHUNK");
                 const char* d1 = std::getenv("STRATA_GFX1151_DEFAULTS");
                 if (!(c1 != nullptr && c1[0] == '0') && !(d1 != nullptr && d1[0] == '0')) {
@@ -4681,7 +4682,7 @@ int main(int argc, char** argv) {
             // (24,576 slots) and the prompt reads VRAM only; the buffers' VRAM is reserved up front instead (the cache
             // still fits: 46.84 GiB of experts against a 63.6 GB carve-out).  STRATA_PREFILL_BORROW=1 keeps 0.2.7's
             // lending, STRATA_GFX1151_DEFAULTS=0 turns the whole gfx1151 block off.
-            if (win_host && all_igpu && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {
+            if ((win_host || strata::core::halo_q4_active()) && all_igpu && std::strncmp(ad.gcnArchName, "gfx1151", 7) == 0) {
                 const char* pb = std::getenv("STRATA_PREFILL_BORROW");
                 const char* pd = std::getenv("STRATA_GFX1151_DEFAULTS");
                 if (!(pb != nullptr && pb[0] == '1') && !(pd != nullptr && pd[0] == '0')) {
@@ -6838,8 +6839,24 @@ int main(int argc, char** argv) {
 #endif
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
             const bool rdna23_ram_guard = strata::core::rdna23_active_for(primary_device);
+            // STRATA_HALO_Q4=1: on Strix Halo when all experts fit in the GPU carve-out/UMA without a duplicate host arena,
+            // do not charge `experts_ram` against PLE admission (otherwise PLE falls back to random 4 KiB direct SSD reads).
+            // On tight Windows RAM (< 48 GiB, e.g. 96/32 BIOS split), use unlocked mmap instead of VirtualLocking 11-22 GiB.
+            bool halo_ple_unlocked_mmap = false;
+            if (strata::core::halo_q4_active()) {
+                const uint64_t gpu_free_ple = strata::core::device_free_bytes();
+                const bool experts_in_carveout = o.mmap_experts ||
+                    (!multi_gpu && o.no_prefill_borrow && o.shared_expert_arena.empty() &&
+                     experts_ram > 0 && experts_ram + (16ull << 30) <= gpu_free_ple);
+                if (experts_in_carveout) experts_ram = 0;
+#if defined(_WIN32)
+                const uint64_t host_tot_ple = strata::platform::total_physical_memory();
+                if (host_tot_ple > 0 && host_tot_ple < (48ull << 30)) halo_ple_unlocked_mmap = true;
+#endif
+            }
 #else
             constexpr bool rdna23_ram_guard = false;
+            const bool halo_ple_unlocked_mmap = false;
 #endif
             if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
                 need + experts_ram + (20ull << 30) > *available) {
@@ -6875,15 +6892,16 @@ int main(int argc, char** argv) {
             } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
-                pio.lock = true;
+                pio.lock = !halo_ple_unlocked_mmap;
                 pio.keepalive_ms = 0;
                 std::string ram_err;
                 if (ple_table.open(o.ple_gguf, ram_err, pio)) {
                     ple_auto_ram = true;
                     ple_lock_by_policy = ple_table.locked();
-                    std::fprintf(stderr, "strata generate: --ple-io ram chosen by the residency policy (the table is "
+                    std::fprintf(stderr, "strata generate: --ple-io %s chosen by the residency policy (the table is "
                                          "%.1f GiB, the expert arena still to fill %.1f GiB and %.1f GiB of RAM is available; "
                                          "STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)\n",
+                                 pio.lock ? "ram" : "mmap (unlocked, STRATA_HALO_Q4=1)",
                                  (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
                                  (double) *available / (1ull << 30));
                 } else {
@@ -8589,6 +8607,8 @@ int main(int argc, char** argv) {
     auto slots_in_windows = [&](int n) {
         const int cap = strata::kernels::kVerifyMaxT;
         if (batch_mtp || n <= cap) return n;
+        if (strata::core::halo_q4_active() && stages.empty())
+            return std::min(n, (int) strata::kernels::kBatchMaxSlots);
         const int asked = o.batch;
         for (; n > cap; --n) {
             o.batch = n;
@@ -9316,10 +9336,16 @@ int main(int argc, char** argv) {
             env_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
-    if (!o.mmap_experts && !multi_gpu && !profile.empty() &&
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if ((kWindowsHost || strata::core::halo_q4_requested()) && !o.mmap_experts && !multi_gpu && !profile.empty() &&   // Linux HIP: only for the Strix Halo switch (it was Windows-only)
         (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
         (int64_t) profile.size() >= g.n_layers * g.n_expert) {
+        const uint64_t host_tot = strata::platform::total_physical_memory();
+        const uint64_t gpu_free = strata::core::device_free_bytes();
+        const uint64_t exp_tot = strata::kernels::cpu::expert_layout().total;
+        bool skip_dup_arena = false;
+        const char* skip_tag = "";
+#if defined(_WIN32)
         const char* d1 = std::getenv("STRATA_GFX1151_DEFAULTS");
         cudaDeviceProp cv_prop{};
         int cv_dev = 0;
@@ -9329,14 +9355,29 @@ int main(int argc, char** argv) {
                                    cv_prop.integrated != 0 &&
                                    strata::kernels::gfx_arch_is_gfx1151(cv_prop.gcnArchName);
         if (!win_igpu_1151) (void) cudaGetLastError();
-        const uint64_t host_tot = strata::platform::total_physical_memory();
-        const uint64_t gpu_free = strata::core::device_free_bytes();
-        const uint64_t exp_tot = strata::kernels::cpu::expert_layout().total;
         if (strata::core::uma_carveout_all_vram_default(win_igpu_1151, o.no_prefill_borrow, !o.shared_expert_arena.empty(),
                                                         host_tot, gpu_free, exp_tot)) {
-            std::fprintf(stderr, "strata generate: gfx1151 carve-out mode (%.1f GiB GPU free, %.1f GiB Windows RAM): "
-                                 "%.2f GiB of experts fit in GPU carve-out; skipping duplicate host RAM arena\n",
-                         (double) gpu_free / 1073741824.0, (double) host_tot / 1073741824.0, (double) exp_tot / 1073741824.0);
+            skip_dup_arena = true;
+            skip_tag = "gfx1151 carve-out mode";
+        }
+#endif
+        if (!skip_dup_arena && strata::core::halo_q4_active() && o.no_prefill_borrow && o.shared_expert_arena.empty() &&
+            exp_tot > 0 && exp_tot + (16ull << 30) <= gpu_free) {
+            bool ram_ok = true;
+#if !defined(_WIN32)
+            if (const auto avail = strata::core::available_host_bytes(); avail && exp_tot + (16ull << 30) > *avail)
+                ram_ok = false;
+#endif
+            if (ram_ok) {
+                skip_dup_arena = true;
+                skip_tag = "STRATA_HALO_Q4=1 zero-duplication UMA mode";
+            }
+        }
+        if (skip_dup_arena) {
+            std::fprintf(stderr, "strata generate: %s (%.1f GiB GPU free, %.1f GiB host RAM): "
+                                 "%.2f GiB of experts fit in GPU UMA; skipping duplicate host RAM arena\n",
+                         skip_tag, (double) gpu_free / 1073741824.0, (double) host_tot / 1073741824.0,
+                         (double) exp_tot / 1073741824.0);
             o.mmap_experts = true;
         }
     }
@@ -18327,7 +18368,7 @@ int main(int argc, char** argv) {
                     ++S;
                 }
             }
-            if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
             bool fixed = fixed_graph && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
                          bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
@@ -18802,7 +18843,8 @@ int main(int argc, char** argv) {
                                            (slot_read_ahead ? ", a window ahead through a group that stands idle "
                                                               "(STRATA_SLOT_READ_AHEAD)" : "")).c_str() : "",
                          (long long) slot_read_max);
-        if (GS > strata::kernels::kVerifyMaxT && !batch_mtp) {   // (slots_in_windows keeps it so: a group's window is
+        if (GS > strata::kernels::kVerifyMaxT && !batch_mtp &&
+            !(strata::core::halo_q4_active() && !piped && o.batch <= (int) strata::kernels::kBatchMaxSlots)) {   // (slots_in_windows keeps it so: a group's window is
             // PGroup's rows, and the serial windows reach only the first kVerifyMaxT slots)
             std::fprintf(stderr, "strata generate: --batch %d in %d group%s: more than %d rows per window\n",
                          o.batch, std::max(o.batch_groups, 1), o.batch_groups > 1 ? "s" : "",

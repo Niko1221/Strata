@@ -8,7 +8,9 @@
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_gdn.hpp"
+#include "q4_halo.hpp"
 #include "q4_mixers.hpp"
+#include "q4_radix_arena.hpp"
 #include "q4_router.hpp"
 #include "q4_kv_elastic.hpp"
 #include "q4_verify_bw.hpp"
@@ -44,9 +46,6 @@ public:
         maxn_ = std::max(opt.max_tokens, kGdnVerifyMax);
         max_ctx_ = (opt.max_ctx + 3) / 4 * 4;
         D_ = c.D;
-        if (!attn_set_kv_format(opt.kv_format)) { err = "unknown --kv format"; return false; }
-        if (!attn_global_init(as_, max_ctx_, err)) return false;
-        global_ = true;
         const int nl = c.n_layers;
         // the owner's Loop (opt.loop_passes >= 2): the core layers get T - 1 extra state slots, slot = il + pass * n_layers (set_pass picks the pass)
         T_ = std::max(1, opt.loop_passes);
@@ -56,6 +55,19 @@ public:
         S_ = T_ > 1 ? 1 : std::max(1, std::min(opt.slots, maxn_));
         slot_ = 0;
         base_ = 0;
+        use_halo_ = halo_q4_on(opt.device);
+        use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
+        use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
+        use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
+        int n_g = 0, n_a = 0;
+        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        int kv_fmt = opt.kv_format;
+        if (halo_q4_fast(opt.device) && S_ >= 2 && opt.kv_elastic == nullptr) {
+            kv_fmt = StrixRadixPagedArena::pick_kv_format_for_budget(as_, n_a, S_, max_ctx_, kv_fmt, opt.device);
+        }
+        if (!attn_set_kv_format(kv_fmt)) { err = "unknown --kv format"; return false; }
+        if (!attn_global_init(as_, max_ctx_, err)) return false;
+        global_ = true;
         gdn_.assign(nl * T_ * S_, {});
         attn_.assign(nl * T_ * S_, {});
         pos_.assign(nl * T_ * S_, 0);
@@ -72,25 +84,29 @@ public:
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
         max_ver_n_ = (opt.allow_wide_win && bw::wide_win_on(opt.device) && maxn_ >= kGdnVerifyWideMax) ? kGdnVerifyWideMax : kGdnVerifyMax;
-        size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
+        const size_t gdn_st_b = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
+        size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
         ke_ = opt.kv_elastic;
         device_ = opt.device;
         elastic_ix_ = (ke_ != nullptr) && bw::elastic_on(opt.device);
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
-        size_t per_attn = al(ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_)) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
-        int n_g = 0, n_a = 0;
-        for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
+        const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
+                                            : (ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_));
+        size_t per_attn = al(attn_st_b) + al((size_t) (2 * as_.hd + 2 * as_.ixd) * 4) + al(attn_verify_bytes(as_, max_ver_n_));
         int x_g = 0, x_a = 0;   // the Loop's extra slots
         for (int p = 1; p < T_; ++p)
             for (int il = opt.loop_core_start; il < opt.loop_core_end; ++il) (c.is_full[il] ? x_a : x_g)++;
         // slots 1.. need no verify buffers (MTP runs in slot 0 only)
         const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_, max_ver_n_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_, max_ver_n_));
-        KW_ = S_ > 1 ? std::min(8, S_) : 0;   // worker streams of the batched recurrences, each with its own N = 1 scratch
+        KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
         total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
+        if (use_radix_) {
+            if (!radix_arena_.init(as_, n_a, S_, max_ctx_, kv_fmt, 0, err)) return false;
+        }
         uint8_t* p = (uint8_t*) arena_;
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return (void*) r; };
         pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
@@ -135,12 +151,19 @@ public:
         gdn_l2_base_ = nullptr;
         gdn_l2_bytes_ = 0;
         l2_pin_stream_ = nullptr;
+        auto assign_gdn_s = [&](GdnState& st) {
+            if (use_gdn_bf16_) { st.S = nullptr; st.S_bf16 = (uint16_t*) take(gdn_st_b); }
+            else { st.S = (float*) take(gdn_st_b); st.S_bf16 = nullptr; }
+        };
+        int n_attn_radix0 = 0;
         for (int il = 0; il < nl; ++il) {
             if (!c.is_full[il]) {
                 G& g = gdn_[il];
-                g.st.S = (float*) take(gdn_state_bytes(gs_));
-                if (!gdn_l2_base_) gdn_l2_base_ = g.st.S;
-                gdn_l2_bytes_ = static_cast<size_t>(reinterpret_cast<uint8_t*>(g.st.S) + gdn_state_bytes(gs_) - reinterpret_cast<uint8_t*>(gdn_l2_base_));
+                assign_gdn_s(g.st);
+                if (g.st.S) {   // the Blackwell L2 window covers the f32 state (a BF16 state is the Strix Halo's)
+                    if (!gdn_l2_base_) gdn_l2_base_ = g.st.S;
+                    gdn_l2_bytes_ = static_cast<size_t>(reinterpret_cast<uint8_t*>(g.st.S) + gdn_state_bytes(gs_) - reinterpret_cast<uint8_t*>(gdn_l2_base_));
+                }
                 g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                 float* ssm_a = (float*) take((size_t) gs_.hv * 4);
                 const GdnLayer& L = m.layers[il].gdn;
@@ -149,7 +172,12 @@ public:
                 if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_, max_ver_n_)), g.vb, max_ver_n_)) { err = "gdn verify"; return false; }
             } else {
                 A& a = attn_[il];
-                if (ke_) {
+                if (radix_arena_.active()) {
+                    if (!attn_state_assign_paged(as_, max_ctx_, take(attn_state_bytes_paged_meta(as_, max_ctx_)),
+                                                 radix_arena_.layer_pools(n_attn_radix0), radix_arena_.n_pools_per_layer(),
+                                                 radix_arena_.slot_page_table(0), a.st)) { err = "attn state (paged)"; return false; }
+                    ++n_attn_radix0;
+                } else if (ke_) {
                     uint8_t* pl[5];
                     for (int j = 0; j < np; ++j) pl[j] = ke_->pool(n_attn_seen * np + j);
                     const bool aok = elastic_ix_
@@ -173,7 +201,7 @@ public:
                 const int sl = il + p * nl;
                 if (!c.is_full[il]) {
                     G& g = gdn_[sl];
-                    g.st.S = (float*) take(gdn_state_bytes(gs_));
+                    assign_gdn_s(g.st);
                     g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                     g.w = gdn_[il].w;
                     if (!gdn_verify_assign(gs_, take(gdn_verify_bytes(gs_, max_ver_n_)), g.vb, max_ver_n_)) { err = "gdn verify"; return false; }
@@ -198,12 +226,17 @@ public:
                 const int sl = il + k * nl;
                 if (!c.is_full[il]) {
                     G& g = gdn_[sl];
-                    g.st.S = (float*) take(gdn_state_bytes(gs_));
+                    assign_gdn_s(g.st);
                     g.st.hist = (float*) take(gdn_hist_bytes(gs_));
                     g.w = gdn_[il].w;
                 } else {
                     A& a = attn_[sl];
-                    if (ke_) {
+                    if (radix_arena_.active()) {
+                        if (!attn_state_assign_paged(as_, max_ctx_, take(attn_state_bytes_paged_meta(as_, max_ctx_)),
+                                                     radix_arena_.layer_pools(n_seen), radix_arena_.n_pools_per_layer(),
+                                                     radix_arena_.slot_page_table(k), a.st)) { err = "attn state (slot paged)"; return false; }
+                        ++n_seen;
+                    } else if (ke_) {
                         uint8_t* pl[5];
                         for (int j = 0; j < np; ++j) pl[j] = kes_[k]->pool(n_seen * np + j);
                         const bool aok = elastic_ix_
@@ -250,6 +283,10 @@ public:
                     (void)cudaGetLastError();
                 }
             }
+        }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(0, 64, own_, err)) return false;
+            MX_CK(cudaStreamSynchronize(own_), err);
         }
         // warm-up of the graph-capturable decode kernels (lazy attributes / statics must not first run inside a stream capture)
         {
@@ -327,6 +364,7 @@ public:
         if (d_bslot_) { cudaFree(d_bslot_); d_bslot_ = nullptr; }
         if (d_bpos_) { cudaFree(d_bpos_); d_bpos_ = nullptr; }
         batch_dev_ok_ = false;
+        radix_arena_.destroy();
         if (arena_) { cudaDeviceSynchronize(); cudaFree(arena_); arena_ = nullptr; }
         pool_stop();
         if (own_) { cudaStreamDestroy(own_); own_ = nullptr; }
@@ -339,9 +377,12 @@ public:
     void reset() override {
         if (!m_) return;
         for (size_t il = 0; il < gdn_.size(); ++il) {
-            if (gdn_[il].st.S) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
+            if (gdn_state_present(gdn_[il].st)) { gdn_state_reset(gs_, gdn_[il].st, 0); gdn_[il].pending = false; gdn_[il].vb.n = 0; }
             if (attn_state_present(attn_[il].st)) { attn_state_reset(as_, attn_[il].st, 0); attn_[il].vb.n = 0; }
             pos_[il] = 0;
+        }
+        if (radix_arena_.active()) {
+            for (int k = 0; k < S_; ++k) radix_arena_.release_slot(k, own_);
         }
         cudaDeviceSynchronize();
         verify_mode_ = false;
@@ -355,10 +396,11 @@ public:
         if (!m_ || k < 0 || k >= S_) return;
         const int lo = k * nl_ * T_, hi = lo + nl_ * T_;
         for (int i = lo; i < hi; ++i) {
-            if (gdn_[i].st.S) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
+            if (gdn_state_present(gdn_[i].st)) { gdn_state_reset(gs_, gdn_[i].st, 0); gdn_[i].pending = false; gdn_[i].vb.n = 0; }
             if (attn_state_present(attn_[i].st)) { attn_state_reset(as_, attn_[i].st, 0); attn_[i].vb.n = 0; }
             pos_[i] = 0;
         }
+        if (radix_arena_.active()) radix_arena_.release_slot(k, own_);
         cudaDeviceSynchronize();
         if (k == 0) verify_mode_ = false;
         if (k < static_cast<int>(kes_.size()) && kes_[k]) kes_[k]->shrink_to_initial();
@@ -430,20 +472,35 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, B, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
+        if (!(use_halo_ && B >= 16 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n &&
+              gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, B, pj_z_, c.val_dim(), s)))
+            gemv_dense(W.z, xr, B, pj_z_, c.val_dim(), s);
         if (B <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, B, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, B, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, B, pj_b_, s); }
-        if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+        if (use_batched_ && B > 1) {
+            std::vector<const GdnState*> sts(static_cast<size_t>(B));
+            for (int r = 0; r < B; ++r) {
                 const int sl = il + slots_of[r] * nl_ * T_;
                 G& g = gdn_[sl];
-                if (!g.st.S) { e = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+                if (!gdn_state_present(g.st)) { err = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+                sts[static_cast<size_t>(r)] = &g.st;
+            }
+            if (!gdn_run_batch(gs_, gdn_[il].w, sts.data(), B, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, pj_y_, s, err)) return false;
+            for (int r = 0; r < B; ++r) pos_[il + slots_of[r] * nl_ * T_] = pos_of[r] + 1;
+        } else if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+                const int sl = il + slots_of[r] * nl_ * T_;
+                G& g = gdn_[sl];
+                if (!gdn_state_present(g.st)) { e = "gdn_batch: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
                 if (!gdn_run(gs_, g.w, g.st, k >= 0 ? wg_[k] : gsc_, pj_qkv_ + static_cast<size_t>(r) * c.conv_dim(), pj_z_ + static_cast<size_t>(r) * c.val_dim(), pj_a_ + static_cast<size_t>(r) * gs_.hv,
                              pj_b_ + static_cast<size_t>(r) * gs_.hv, 1, pj_y_ + static_cast<size_t>(r) * c.val_dim(), st, e)) return false;
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
-        L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
-        gemv_dense(W.out, pj_r_, B, y, D_, s);
+        if (!(use_halo_ && B >= 16 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n &&
+              gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, B, y, D_, s))) {
+            L::fwht128(pj_y_, pj_r_, B, c.val_dim(), s);
+            gemv_dense(W.out, pj_r_, B, y, D_, s);
+        }
         return true;
     }
     bool attn_batch(int il, const float* x, const float* xr, int B, const int* slots_of, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
@@ -456,13 +513,33 @@ public:
         namespace L = strata::ling32::gpu;
         (void) x;
         if (B < 1 || B > maxn_) { err = "attn_batch: B out of range"; return false; }
+        if (radix_arena_.active()) {
+            for (int r = 0; r < B; ++r) {
+                if (!radix_arena_.ensure_slot_cells(slots_of[r], pos_of[r] + 1, s, err)) return false;
+            }
+        }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, B, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
-        if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
+        const bool reuse_b = use_halo_ && B >= 16 && gpu::g_dense_tc_min_n > 0 && B >= gpu::g_dense_tc_min_n;
+        if (!(reuse_b && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, B, pj_k_, c.kv_dim(), s)))
+            gemv_dense(W.k, xr, B, pj_k_, c.kv_dim(), s);
+        if (!(reuse_b && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, B, pj_v_, c.kv_dim(), s)))
+            gemv_dense(W.v, xr, B, pj_v_, c.kv_dim(), s);
+        if (!(reuse_b && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, B, pj_ix_, as_.ix_width(), s)))
+            gemv_dense(W.ix_qk, xr, B, pj_ix_, as_.ix_width(), s);
+        if (use_batched_ && B > 1) {
+            std::vector<const AttnState*> sts(static_cast<size_t>(B));
+            for (int r = 0; r < B; ++r) {
+                const int sl = il + slots_of[r] * nl_ * T_;
+                A& a = attn_[sl];
+                if (!attn_state_present(a.st)) { err = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
+                if (pos_of[r] != pos_[sl]) { err = "attn_batch: slot " + std::to_string(slots_of[r]) + " position " + std::to_string(pos_of[r]) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[sl]); return false; }
+                sts[static_cast<size_t>(r)] = &a.st;
+            }
+            if (!attn_decode_batch_slots(as_, attn_[il].w, sts.data(), asc_, pj_q_, pj_k_, pj_v_, pj_ix_, B, pos_of, pj_o_, s, err)) return false;
+            for (int r = 0; r < B; ++r) pos_[il + slots_of[r] * nl_ * T_] = pos_of[r] + 1;
+        } else if (!for_rows(B, s, err, [&](int r, int k, cudaStream_t st, std::string& e) {
                 const int sl = il + slots_of[r] * nl_ * T_;
                 A& a = attn_[sl];
                 if (!attn_state_present(a.st)) { e = "attn_batch: layer " + std::to_string(il) + " is not an attention layer"; return false; }
@@ -482,8 +559,10 @@ public:
                 pos_[sl] = pos_of[r] + 1;
                 return true;
             })) return false;
-        L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, B, y, D_, s);
+        if (!(reuse_b && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, B, y, D_, s))) {
+            L::fwht128(pj_o_, pj_r_, B, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, B, y, D_, s);
+        }
         return true;
     }
 
@@ -493,32 +572,45 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        if (!(reuse_s && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
+            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else { L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s); L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s); }
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             G& g = gdn_[sl];
-            if (!g.st.S) { err = "gdn_seg: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+            if (!gdn_state_present(g.st)) { err = "gdn_seg: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
             if (g.pending) { err = "gdn_seg: a speculative window is open in slot " + std::to_string(slots_of[j]); return false; }
             const size_t r = static_cast<size_t>(row0[j]);
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_ + r * c.conv_dim(), pj_z_ + r * c.val_dim(), pj_a_ + r * gs_.hv, pj_b_ + r * gs_.hv, nn[j], pj_y_ + r * c.val_dim(), s, err)) return false;
             pos_[sl] = pos_of[j] + nn[j];
         }
-        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);
-        gemv_dense(W.out, pj_r_, N, y, D_, s);
+        if (!(reuse_s && gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, N, y, D_, s))) {
+            L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);
+            gemv_dense(W.out, pj_r_, N, y, D_, s);
+        }
         return true;
     }
     bool attn_seg(int il, const float* x, const float* xr, int N, int nseg, const int* slots_of, const int* row0, const int* nn, const int* pos_of, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         (void) x;
         if (N < 1 || N > maxn_) { err = "attn_seg: N out of range"; return false; }
+        if (radix_arena_.active()) {
+            for (int j = 0; j < nseg; ++j) {
+                if (!radix_arena_.ensure_slot_cells(slots_of[j], pos_of[j] + nn[j], s, err)) return false;
+            }
+        }
         const AttnLayer& W = m_->layers[il].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        const bool reuse_s = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        if (!(reuse_s && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, N, pj_k_, c.kv_dim(), s)))
+            gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
+        if (!(reuse_s && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, N, pj_v_, c.kv_dim(), s)))
+            gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
+        if (!(reuse_s && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, N, pj_ix_, as_.ix_width(), s)))
+            gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
         for (int j = 0; j < nseg; ++j) {
             const int sl = il + slots_of[j] * nl_ * T_;
             A& a = attn_[sl];
@@ -529,8 +621,10 @@ public:
             if (!attn_run(as_, a.w, a.st, asc_, pj_q_ + r * 2 * c.q_dim(), pj_k_ + r * c.kv_dim(), pj_v_ + r * c.kv_dim(), pj_ix_ + r * as_.ix_width(), nn[j], pos_of[j], pj_o_ + r * c.q_dim(), s, err, opt_, nullptr)) return false;
             pos_[sl] = pos_of[j] + nn[j];
         }
-        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, N, y, D_, s);
+        if (!(reuse_s && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {
+            L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, N, y, D_, s);
+        }
         return true;
     }
 
@@ -538,7 +632,7 @@ public:
         namespace L = strata::ling32::gpu;
         il += pass_ * nl_ + base_;   // the state slot of the current Loop pass (pass 0: the layer itself) and of the current batch slot
         G& g = gdn_[il];
-        if (!g.st.S) { err = "gdn: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        if (!gdn_state_present(g.st)) { err = "gdn: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         if (g.pending) {   // an earlier window that was not rolled back: all of it was accepted
             if (!gdn_commit(gs_, g.w, g.st, gsc_, g.vb, g.vb.n, s, err)) return false;
             pos_[il] += pending_n_[il];
@@ -549,7 +643,9 @@ public:
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
-        gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
+            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
@@ -561,11 +657,22 @@ public:
             pending_n_[il] = N;
         } else {
             if (verify_mode_) { err = "gdn: a verify window holds at most 16 tokens"; return false; }
+            const uint16_t* y16 = nullptr;
+            const bool out_code_ok = W.out.code == 4 || W.out.code == 5 || W.out.code == 6 || W.out.code == 8;
+            if (reuse_n && gpu::g_pf_i8_dense > 0 && out_code_ok && N >= 64 && (N & 63) == 0 &&
+                gdn_run_prefill_y16(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, y16, s, err)) {
+                pos_[il] = pos0 + N;
+                if (gpu::dense_gemm_fwht_h16(W.out.p, W.out.code, W.out.rows, W.out.cols, y16, N, y, D_, s)) return true;
+                err = "gdn: dense_gemm_fwht_h16 failed after gdn_run_prefill_y16";
+                return false;
+            }
             if (!gdn_run(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
             pos_[il] = pos0 + N;
         }
-        L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
-        gemv_dense(W.out, pj_r_, N, y, D_, s);
+        if (!(reuse_n && gpu::dense_gemm_fwht(W.out.p, W.out.code, W.out.rows, W.out.cols, W.out.qp, W.out.ep, pj_y_, N, y, D_, s))) {
+            L::fwht128(pj_y_, pj_r_, N, c.val_dim(), s);   // out_proj is stored in the FWHT-128 domain on K
+            gemv_dense(W.out, pj_r_, N, y, D_, s);
+        }
         return true;
     }
 
@@ -577,18 +684,27 @@ public:
         if (a.pending) { a.pending = false; pos_[il] += pending_n_[il]; }   // previous window accepted in full
         if (pos0 != pos_[il]) { err = "attn: position " + std::to_string(pos0) + " does not continue layer " + std::to_string(il) + " at " + std::to_string(pos_[il]) + " (after graph decode steps call set_decode_pos for each token)"; return false; }
         if (N < 1 || N > maxn_) { err = "attn: N out of range"; return false; }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, pos0 + N, s, err)) return false;
+        }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
         gemv_dense(W.q, xr, N, pj_q_, 2 * c.q_dim(), s);
-        gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
-        gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
-        gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
+        const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
+        if (!(reuse_n && gpu::dense_gemm_reuse(W.k.p, W.k.code, W.k.rows, W.k.cols, W.k.qp, W.k.ep, xr, N, pj_k_, c.kv_dim(), s)))
+            gemv_dense(W.k, xr, N, pj_k_, c.kv_dim(), s);
+        if (!(reuse_n && gpu::dense_gemm_reuse(W.v.p, W.v.code, W.v.rows, W.v.cols, W.v.qp, W.v.ep, xr, N, pj_v_, c.kv_dim(), s)))
+            gemv_dense(W.v, xr, N, pj_v_, c.kv_dim(), s);
+        if (!(reuse_n && gpu::dense_gemm_reuse(W.ix_qk.p, W.ix_qk.code, W.ix_qk.rows, W.ix_qk.cols, W.ix_qk.qp, W.ix_qk.ep, xr, N, pj_ix_, as_.ix_width(), s)))
+            gemv_dense(W.ix_qk, xr, N, pj_ix_, as_.ix_width(), s);
         const bool vm = verify_mode_ && N <= kAttnVerifyMax;
         if (verify_mode_ && !vm) { err = "attn: a verify window holds at most 16 tokens"; return false; }
         if (!attn_run(as_, a.w, a.st, asc_, pj_q_, pj_k_, pj_v_, pj_ix_, N, pos0, pj_o_, s, err, opt_, vm ? &a.vb : nullptr)) return false;
         if (vm) { a.pending = true; pending_n_[il] = N; } else pos_[il] = pos0 + N;
-        L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
-        gemv_dense(W.o, pj_r_, N, y, D_, s);
+        if (!(reuse_n && gpu::dense_gemm_fwht(W.o.p, W.o.code, W.o.rows, W.o.cols, W.o.qp, W.o.ep, pj_o_, N, y, D_, s))) {
+            L::fwht128(pj_o_, pj_r_, N, c.q_dim(), s);
+            gemv_dense(W.o, pj_r_, N, y, D_, s);
+        }
         return true;
     }
 
@@ -600,6 +716,9 @@ public:
         if (bw::l2_on(device_) && gdn_l2_base_ && gdn_l2_bytes_ > 0 && l2_pin_stream_ != s) {
             bw::configure_blackwell_l2_window(s, gdn_l2_base_, gdn_l2_bytes_, device_);
             l2_pin_stream_ = s;
+        }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, pos + 1, s, err)) return false;
         }
         attn_decode_set_pos(as_, dec_, pos, s);
         for (int il = base_; il < base_ + nl_ * T_; ++il) pos_[il] = pos + 1;
@@ -635,6 +754,9 @@ public:
             bw::configure_blackwell_l2_window(s, gdn_l2_base_, gdn_l2_bytes_, device_);
             l2_pin_stream_ = s;
         }
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, pos + n, s, err)) return false;
+        }
         attn_win_set_pos(as_, win_, pos, n, s);
         return true;
     }
@@ -642,7 +764,7 @@ public:
     bool gdn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
         G& g = gdn_[il];
-        if (!g.st.S) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
+        if (!gdn_state_present(g.st)) { err = "gdn_window: layer " + std::to_string(il) + " is not a GDN layer"; return false; }
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
 #if !defined(STRATA_USE_HIP)
@@ -734,7 +856,7 @@ public:
 
     bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) override {   // slot 0 (and its Loop passes) only: the other slots have no verify buffers
         for (int il = 0; il < nl_ * T_; ++il) {
-            if (gdn_[il].st.S) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
+            if (gdn_state_present(gdn_[il].st)) { if (!gdn_commit_dev(gs_, gdn_[il].w, gdn_[il].st, gsc_, gdn_[il].vb, n, keep_dev, s, err)) return false; }
             else if (attn_state_present(attn_[il].st)) { if (!attn_window_commit_dev(as_, attn_[il].w, attn_[il].st, win_, attn_[il].vb, n, keep_dev, s, err)) return false; }
         }
         return true;
@@ -840,7 +962,7 @@ public:
 
     void sync_gdn_pos(int pos) override {
         for (int il = base_; il < base_ + nl_ * T_; ++il)
-            if (gdn_[il].st.S) { pos_[il] = pos; gdn_[il].pending = false; }
+            if (gdn_state_present(gdn_[il].st)) { pos_[il] = pos; gdn_[il].pending = false; }
     }
 
     void checkpoint() override { verify_mode_ = true; }
@@ -890,8 +1012,14 @@ public:
         return true;
     }
 
-    size_t state_bytes() const override { return arena_bytes_; }
-    bool ensure_ctx(int cells, std::string& err) override { KvElastic* k = slot_ < static_cast<int>(kes_.size()) ? kes_[slot_] : nullptr; return !k || k->ensure(cells, err); }   // the current slot's pools
+    size_t state_bytes() const override { return arena_bytes_ + static_cast<size_t>(radix_arena_.pool_bytes()); }
+    bool ensure_ctx(int cells, std::string& err) override {
+        if (radix_arena_.active()) {
+            if (!radix_arena_.ensure_slot_cells(slot_, cells, own_, err)) return false;
+        }
+        KvElastic* k = slot_ < static_cast<int>(kes_.size()) ? kes_[slot_] : nullptr;
+        return !k || k->ensure(cells, err);
+    }   // the current slot's pools
 
 private:
     struct G { GdnWeights w; GdnState st; GdnVerifyBuf vb; bool pending = false; };
@@ -1025,6 +1153,8 @@ private:
     int32_t* d_bslot_ = nullptr;
     int32_t* d_bpos_ = nullptr;
     bool verify_mode_ = false, global_ = false;
+    bool use_halo_ = false, use_batched_ = false, use_gdn_bf16_ = false, use_radix_ = false;
+    StrixRadixPagedArena radix_arena_;
     cudaStream_t own_ = nullptr;   // the native Flash-Next kernels refuse the legacy default stream: warm-up and rollback use this one
     KvElastic* ke_ = nullptr;
     void* arena_ = nullptr;
