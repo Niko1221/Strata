@@ -182,9 +182,12 @@ __host__ __device__ constexpr int t75_slot(int t) {
     return t == T_IQ2_XXS ? 0 : t == T_IQ2_XS ? 1 : t == T_IQ2_S ? 2 : t == T_IQ3_XXS ? 3 : t == T_IQ3_S ? 4 : t == T_IQ4_XS ? 5 : t == T_IQ4_NL ? 6 : -1;
 }
 __host__ __device__ constexpr unsigned t75_bit(int t, bool gu) { return t75_slot(t) < 0 ? 0u : 1u << (t75_slot(t) + (gu ? 0 : 8)); }
+// Turing's IQ3_S / IQ4_XS downs (Qwen4 UD-IQ3_XXS): 256-value blocks, so only in a geometry whose n_ff is a whole number of them (q4_lite's 512;
+// not Flash-Next's 640, where no pack can hold such a down)
+constexpr bool kT75IqDown = D_ROWS_K % 256 == 0;
 constexpr unsigned kT75Formats = t75_bit(T_IQ3_S, true) | t75_bit(T_IQ4_NL, false) | t75_bit(T_IQ2_S, true) | t75_bit(T_IQ3_XXS, true) | t75_bit(T_IQ4_XS, true) |
                                  t75_bit(T_IQ2_XXS, true) | t75_bit(T_IQ2_XS, true) |
-                                 t75_bit(T_IQ3_S, false) | t75_bit(T_IQ4_XS, false);   // Qwen4 UD-IQ3_XXS's downs (STRATA_PF_FUSED_SM75_DN)
+                                 (kT75IqDown ? t75_bit(T_IQ3_S, false) | t75_bit(T_IQ4_XS, false) : 0u);   // Qwen4 UD-IQ3_XXS's downs (STRATA_PF_FUSED_SM75_DN)
 // the trellis types: 128-value blocks (32 steps of 4 weights), two 32-value sub-blocks a 64-value stage
 __host__ __device__ constexpr bool is_tq(int t) { return t == T_TQ2_T || t == T_TQK6 || t == T_TQK7; }
 __host__ __device__ constexpr int tq_k(int t) { return t == T_TQK6 ? 6 : t == T_TQK7 ? 7 : 8; }
@@ -3455,6 +3458,12 @@ template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup
 template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(occ) && setup_ww<T, GU, 2>(occ); }
 // Turing: one i-quant instance pair.  The 128-row (WW 2) instance must fit and be set up; the 64-row one (WW 4: 256 weight rows, about 6 KB more shared memory) only if it fits 64 KB too.
 // A format not in kT75Formats is left out.  A failed WW 2 set-up leaves occ as it was.
+// STRATA_PF_FUSED_SM75_DN=0: Turing without the downs this set adds (the Qwen4 UD-IQ3_XXS IQ3_S / IQ4_XS / Q4_K downs, UD-Q4_K_XL's Q5_K / Q6_K downs);
+// those layers stay on the FP16 / int8 prompt paths (a diagnostic)
+bool sm75_dn_off() {
+    static const bool off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_DN"); return v != nullptr && v[0] == '0'; }();
+    return off;
+}
 template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
     if ((kT75Formats & t75_bit(T, GU)) == 0) return;
     int o = occ;
@@ -3612,12 +3621,12 @@ const DevInfo& dev_info() {
             t75_setup<T_IQ3_XXS, true>(d, occ); t75_setup<T_IQ3_S, true>(d, occ); t75_setup<T_IQ4_XS, true>(d, occ);
             t75_setup<T_IQ4_NL, false>(d, occ);
             // Qwen4 UD-IQ3_XXS (q4_lite, n_ff 512): its IQ3_S downs (behind IQ3_XXS), IQ4_XS downs (behind IQ3_S) and Q4_K downs (behind IQ4_XS,
-            // the code sums from the i-quant gate/up epilogue) on the same kernels.  STRATA_PF_FUSED_SM75_DN=0 leaves them off (those layers stay on the
-            // FP16 / int8 prompt paths).
-            static const bool dn_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_DN"); return v != nullptr && v[0] == '0'; }();
-            if (!dn_off) {
-                t75_setup<T_IQ3_S, false>(d, occ);
-                t75_setup<T_IQ4_XS, false>(d, occ);
+            // the code sums from the i-quant gate/up epilogue) on the same kernels.  STRATA_PF_FUSED_SM75_DN=0 leaves them off (sm75_dn_off).
+            if (!sm75_dn_off()) {
+                if constexpr (kT75IqDown) {
+                    t75_setup<T_IQ3_S, false>(d, occ);
+                    t75_setup<T_IQ4_XS, false>(d, occ);
+                }
                 if constexpr (kKqDownGeo) {
                     if (int o4d = 1 << 20; setup_ww<T_Q4_K, false, 2>(o4d)) { d.kqd4 = true; d.occ_kqd4 = o4d; }
                 }
@@ -3637,8 +3646,7 @@ const DevInfo& dev_info() {
                 if (int o5 = 1 << 20; setup_ww<T_Q8_0, false, 2>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
                 // Qwen4 UD-Q4_K_XL (kKqDownGeo): its Q5_K / Q6_K downs behind the K-quant gate/up, on the WW 2 instances; STRATA_PF_FUSED_SM75_DN=0 leaves them off
                 if constexpr (kKqDownGeo) {
-                    static const bool kq_dn_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_DN"); return v != nullptr && v[0] == '0'; }();
-                    if (int o5 = 1 << 20, o6 = 1 << 20; !kq_dn_off && setup_ww<T_Q5_K, false, 2>(o5) && setup_ww<T_Q6_K, false, 2>(o6)) {
+                    if (int o5 = 1 << 20, o6 = 1 << 20; !sm75_dn_off() && setup_ww<T_Q5_K, false, 2>(o5) && setup_ww<T_Q6_K, false, 2>(o6)) {
                         d.kqd = true; d.occ_kqd5 = o5; d.occ_kqd6 = o6;
                     }
                 }
