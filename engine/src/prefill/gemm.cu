@@ -1295,6 +1295,25 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     STRATA_ABSORB_HIPBLAS_STICKY("cublasGemmEx");
 }
 
+bool Gemm::bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
+                               int64_t T, int64_t N, int64_t K, int64_t ldy, float beta) {
+#if !defined(__HIPCC__) && defined(STRATA_CUBLASLT_MXFP8)
+    if (T < 256 || N < 128 || K < 256 || (N & 15) != 0 || (K & 31) != 0 || !strata::prefill::mxfp8::enabled())
+        return false;
+    auto* ms = static_cast<strata::prefill::mxfp8::State*>(mxfp8_state_);
+    if (ms == nullptr) {
+        ms = new strata::prefill::mxfp8::State();
+        mxfp8_state_ = ms;
+    }
+    const void* w_key = mxfp8_nocache_ ? nullptr : (const void*) W;
+    return ms->init(workspace_, ws_bytes_) &&
+           ms->run_prequant_bf16(X_fp8, X_sf, w_key, W, Y, T, N, K, ldy, beta, (cudaStream_t) stream_);
+#else
+    (void) X_fp8; (void) X_sf; (void) W; (void) Y; (void) T; (void) N; (void) K; (void) ldy; (void) beta;
+    return false;
+#endif
+}
+
 void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
                float beta) {
     if (T <= 0 || N <= 0) return;
