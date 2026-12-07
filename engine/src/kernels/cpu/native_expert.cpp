@@ -21,7 +21,8 @@
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
 #include "strata/kernels/cpu/pool_quant.hpp"
 
-#if defined(STRATA_HAS_Q6K_HIP_PARITY)
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+#include "q5k_hip.hpp"
 #include "q6k_hip.hpp"
 #endif
 
@@ -570,8 +571,8 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
         x = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
-#if defined(STRATA_HAS_Q6K_HIP_PARITY)
-    if (f.gu_type == 14 && q6k_hip::enabled(f)) {
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+    if ((f.gu_type == 14 && q6k_hip::enabled(f)) || q5k_hip::enabled(f)) {
         q6k_hip::pack(x, dst, f.n_embd);
         return;
     }
@@ -594,7 +595,7 @@ void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
         h = tmp.data();
     }
     if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
-#if defined(STRATA_HAS_Q6K_HIP_PARITY)
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
     if (q6k_hip::enabled(f)) {
         q6k_hip::pack(h, dst, f.n_ff);
         return;
@@ -632,7 +633,11 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
-#if defined(STRATA_HAS_Q6K_HIP_PARITY)
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
+    if (q5k_hip::enabled(f)) {
+        q5k_hip::run_rows(f, blob, act, nt, ff, r0, r1);
+        return;
+    }
     if (f.gu_type == 14 && q6k_hip::enabled(f)) {
         q6k_hip::rows_shared<false>(f, blob, act, nt, ff, r0, r1);
         return;
@@ -877,7 +882,7 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
-#if defined(STRATA_HAS_Q6K_HIP_PARITY)
+#if defined(STRATA_HAS_CPU_HIP_PARITY)
     if (q6k_hip::enabled(f)) {
         q6k_hip::rows_shared<true>(f, blob, hq, nt, out, r0, r1);
         return;

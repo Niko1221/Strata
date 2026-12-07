@@ -83,13 +83,16 @@ struct Compact {
     float scale;
 };
 static_assert(sizeof(Compact) == 36);
+inline bool supports_layout(const NativeFmt& f) {
+    return f.n_embd == 2048 && f.n_ff == 512 && f.d_type == 14 && (f.gu_type == 13 || f.gu_type == 14) &&
+           !f.had_gu && !f.had_d && !f.tail_off;
+}
 inline bool enabled(const NativeFmt& f) {
     static const bool on = [] {
         const char* v = std::getenv("STRATA_Q6K_HIP_PARITY");
         return v && std::strcmp(v, "1") == 0 && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
     }();
-    return on && f.n_embd == 2048 && f.n_ff == 512 && f.d_type == 14 && (f.gu_type == 13 || f.gu_type == 14) &&
-           !f.had_gu && !f.had_d && !f.tail_off;
+    return on && supports_layout(f);
 }
 inline void pack(const float* input, void* output, int width) {
     auto dst = static_cast<uint8_t*>(output);
