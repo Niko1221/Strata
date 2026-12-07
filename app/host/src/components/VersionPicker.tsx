@@ -125,7 +125,7 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
     const hint = plainVersionHint(v);
-    const sizeText = have || v.custom
+    const sizeText = v.custom
       ? gb(v.download_gb)
       : onDisk
         ? ((v.remaining_download_gb ?? 0) > 0 ? tr("{0} download", [gb(v.remaining_download_gb!)]) : tr("On disk"))
