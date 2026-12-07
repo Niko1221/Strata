@@ -18136,6 +18136,10 @@ int main(int argc, char** argv) {
         std::vector<std::unique_ptr<strata::spec::SuffixDrafter>> blk_sfx(bs.size());
         std::vector<size_t> blk_fed(bs.size(), 0);
         std::vector<uint64_t> blk_gen(bs.size(), 0);
+        // a slot whose lookup drafts mostly fail pauses them: score = the recent mean of kept drafts per try, below 1.2 of kBlkK no tries for `pause`
+        // tokens (64, then twice as many each time); a match of 32 tokens is tried all the same
+        struct BlkScore { float score = 2.0f; int64_t until = 0, pause = 64; };
+        std::vector<BlkScore> blk_sc(bs.size());
         size_t blk_next = 0;
         int64_t blk_off = 0, blk_acc = 0, bm_off = 0;   // (bm_off: the MTP proposals the windows without lookup rows checked)
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
@@ -18801,10 +18805,11 @@ int main(int argc, char** argv) {
                         const std::vector<int32_t>& h = d.history();
                         if (h.size() > q.ids.size() || !std::equal(h.begin(), h.end(), q.ids.begin())) { d.reset(); blk_fed[b] = 0; }
                         blk_gen[b] = q.req_gen;
+                        blk_sc[b] = BlkScore{};
                     }
                     if (blk_fed[b] < q.ids.size()) { d.append(q.ids.data() + blk_fed[b], q.ids.size() - blk_fed[b]); blk_fed[b] = q.ids.size(); }
                     const int32_t x = (int32_t) q.x;
-                    if (d.propose_after(&x, 1, kBlkK, q.lk_tok.data()) == kBlkK && d.last_match() >= blk_min) {
+                    if (d.propose_after(&x, 1, kBlkK, q.lk_tok.data()) == kBlkK && d.last_match() >= (q.p < blk_sc[b].until ? std::max(blk_min, 32) : blk_min)) {
                         blk_extra[b] = kBlkK;
                         spare -= kBlkK - mtp_rows(q);
                         blk_any = true;
@@ -19009,7 +19014,17 @@ int main(int argc, char** argv) {
                     bs[(size_t) active[a]].drafts_off += nrow[a] - 1;
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
-                if (blk_any && active[a] < 64 && blk_extra[active[a]] > 0) { blk_off += nrow[a] - 1; blk_acc += keep[active[a]] - 1; }
+                if (blk_any && active[a] < 64 && blk_extra[active[a]] > 0) {
+                    blk_off += nrow[a] - 1;
+                    blk_acc += keep[active[a]] - 1;
+                    BlkScore& c = blk_sc[(size_t) active[a]];
+                    c.score = 0.75f * c.score + 0.25f * (float) (keep[active[a]] - 1);
+                    if (c.score < 1.2f) {
+                        c.until = bs[(size_t) active[a]].p + c.pause;
+                        c.pause = std::min<int64_t>(2 * c.pause, 1024);
+                        c.score = 1.5f;
+                    } else if (c.score > 2.5f) c.pause = 64;
+                }
                 else bm_off += nrow[a] - 1;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
