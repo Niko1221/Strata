@@ -116,6 +116,8 @@ class Recipe(unittest.TestCase):
         for needed in ("collect_libs.py", "libur_adapter_level_zero", "libur_adapter_opencl", "patchelf --set-rpath",
                        "package_engine.py --verify", "binary_deps.py", "env -i", "--version", "--backend sycl", "intel-arc"):
             self.assertIn(needed, text)
+        self.assertLess(text.index("symbols_keep elf"), text.index("patchelf --set-rpath"),
+                        "#7663: symbols_keep (objcopy --strip-debug) must run before patchelf so .dynstr stays mapped in PT_LOAD")
         self.assertNotIn("\r", text, "a shell script with CRLF endings does not run on Linux")
 
     def test_a_sycl_package_needs_an_arch_tag_and_only_linux(self):
