@@ -153,6 +153,7 @@ STRATA_Q5K_AVX inline void dot_pair_rows(const uint8_t* gate, const uint8_t* up,
 
 template <int Tokens>
 void rows(const NativeFmt& f, const uint8_t* blob, const void* const* input, float* const* out, int first, int last) {
+    const auto* exp_table = gfx1201_exp::table();
     std::array<std::array<Activation, hidden / 32>, Tokens> x;
     for (int t = 0; t < Tokens; ++t)
         expand(input[t], x[t].data());
@@ -160,7 +161,7 @@ void rows(const NativeFmt& f, const uint8_t* blob, const void* const* input, flo
         float gate[Tokens], up[Tokens];
         dot_pair_rows<Tokens>(blob + r * f.gu_row, blob + f.up_off + r * f.gu_row, x, gate, up);
         for (int t = 0; t < Tokens; ++t)
-            out[t][r] = (gate[t] / (1.0f + std::exp2(-gate[t] * 1.4426950408889634f))) * up[t];
+            out[t][r] = (gate[t] / (1.0f + gfx1201_exp::exp_neg_gate(gate[t], exp_table))) * up[t];
     }
 }
 

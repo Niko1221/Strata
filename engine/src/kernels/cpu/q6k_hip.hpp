@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gfx1201_exp.hpp"
+
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/quant/fp16.hpp"
 
@@ -129,6 +131,7 @@ __attribute__((target("avx2,fma"))) inline void expand(const void* input, Activa
 template <bool Down>
 inline void rows_single(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt,
                         float* const* output, int r0, int r1) {
+    const auto* exp_table = Down ? nullptr : gfx1201_exp::table();
     constexpr int width = Down ? 512 : 2048;
     std::array<ActivationBlock, width / 32> x;
     for (int t = 0; t < nt; ++t) {
@@ -139,7 +142,7 @@ inline void rows_single(const NativeFmt& f, const uint8_t* blob, const void* con
             else {
                 const float gate = row_dot(blob + i * f.gu_row, x.data(), width);
                 const float up = row_dot(blob + f.up_off + i * f.gu_row, x.data(), width);
-                output[t][i] = (gate / (1.0f + std::exp2(-gate * 1.4426950408889634f))) * up;
+                output[t][i] = (gate / (1.0f + gfx1201_exp::exp_neg_gate(gate, exp_table))) * up;
             }
         }
     }
@@ -200,6 +203,7 @@ dot_shared(const uint8_t* weights, const std::array<std::array<ActivationBlock, 
 template <bool Down, int Tokens>
 void rows_group(const NativeFmt& f, const uint8_t* blob, const void* const* act, float* const* output, int r0,
                 int r1) {
+    const auto* exp_table = Down ? nullptr : gfx1201_exp::table();
     constexpr int width = Down ? 512 : 2048;
     std::array<std::array<ActivationBlock, width / 32>, Tokens> x;
     for (int t = 0; t < Tokens; ++t)
@@ -215,7 +219,7 @@ void rows_group(const NativeFmt& f, const uint8_t* blob, const void* const* act,
             dot_shared<Tokens, width>(blob + i * f.gu_row, x, gate);
             dot_shared<Tokens, width>(blob + f.up_off + i * f.gu_row, x, up);
             for (int t = 0; t < Tokens; ++t)
-                output[t][i] = (gate[t] / (1.0f + std::exp2(-gate[t] * 1.4426950408889634f))) * up[t];
+                output[t][i] = (gate[t] / (1.0f + gfx1201_exp::exp_neg_gate(gate[t], exp_table))) * up[t];
         }
     }
 }
