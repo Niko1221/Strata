@@ -79,9 +79,18 @@ int main() {
         CHECK(q4_mtp_reserve_mib(4096, 131072, 1, 0.0) == q4_mtp_reserve_mib(4096, 131072, 1));
         CHECK(q4_mtp_reserve_mib(4096, 131072, 1, kHaloLazyPerTokenMib) >= q4_mtp_reserve_mib(4096, 131072, 1) + static_cast<uint64_t>(kHaloLazyPerTokenMib * 3840.0) - 1);
         CHECK(q4_mtp_reserve_mib(256, 131072, 1, kHaloLazyPerTokenMib) == q4_mtp_reserve_mib(256, 131072, 1));   // nothing above chunk 256
-        // a 64 GB box with a 32 GiB carve-out and the Ultra tier: the 4096 chunk does not fit with the lazy term, the plan steps down instead of starting a run that dies at the first long prompt
+        // The fit rule counts what must stay on the card besides the experts (trunk, engine buffers, reserve); the experts take the rest of the card, so a 32 GiB carve-out with the 26.8 GiB Ultra tier
+        // keeps 4096 (it passes the "model + 1.5 GiB" rule too).  The lazy term matters on a card where the stock plan just fits the 4096 chunk: the model size is unknown there (0), the plan steps down.
         const Q4MtpPlan u = q4_mtp_plan(32768, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
-        CHECK(u.chunk < 4096 && !u.drop_mtp);
+        CHECK(u.chunk == 4096 && !u.drop_mtp);
+        const uint64_t need0 = q4_mtp_resident_mib(4096, 131072, 1), need1 = q4_mtp_resident_mib(4096, 131072, 1, kHaloLazyPerTokenMib);
+        CHECK(need1 > need0);
+        const uint64_t between = (need0 + need1) / 2;
+        const Q4MtpPlan stock = q4_mtp_plan(between, 0, 4096, false, 131072, 1, 1000);
+        const Q4MtpPlan halo = q4_mtp_plan(between, 0, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
+        CHECK(stock.chunk == 4096 && !stock.drop_mtp);
+        CHECK(halo.chunk < 4096 && halo.chunk >= 256 && !halo.drop_mtp);
+        CHECK(halo.reserve_mib == q4_mtp_reserve_mib(halo.chunk, 131072, 1, kHaloLazyPerTokenMib));
         // a 96 GiB carve-out keeps it, and its reserve is the larger one
         const Q4MtpPlan big = q4_mtp_plan(98304, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
         CHECK(big.chunk == 4096 && big.reserve_mib == q4_mtp_reserve_mib(4096, 131072, 1, kHaloLazyPerTokenMib));
