@@ -202,7 +202,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                         std::fprintf(stderr,
                                      "strata generate: STRATA_PEER_HEAD_SPLIT=1: split output head (%s) across GPU %d (%d rows, %.1f MiB) "
                                      "and peer GPU %d (%d rows, %.1f MiB) over P2P\n",
-                                     strata::ggml_type_name(tensor->type), dev0, rows0, (double) bytes0 / 1048576.0,
+                                     strata::gguf_type_name(tensor->type), dev0, rows0, (double) bytes0 / 1048576.0,
                                      peer_device, rows1, (double) bytes1 / 1048576.0);
                         return true;
                     }
@@ -271,7 +271,7 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
                 bitplane_ = strata::kernels::vhead_bitplane_create(type_, weights_, n_in_, n_out_);
                 if (bitplane_ != nullptr) {
                     std::fprintf(stderr, "strata: exact bit-plane LM head enabled (%s, +%.1f MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n",
-                                 strata::ggml_type_name((uint32_t) type_),
+                                 strata::gguf_type_name((uint32_t) type_),
                                  (double) strata::kernels::vhead_bitplane_bytes(bitplane_) / (1024.0 * 1024.0));
                 }
             } else {
@@ -280,10 +280,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: what the head holds and where
             namespace mf = strata::core::manifest;
-            mf::instance().tensors("head", strata::ggml_type_name((uint32_t) type_), 1, bytes);
+            mf::instance().tensors("head", strata::gguf_type_name((uint32_t) type_), 1, bytes);
             mf::instance().path("head", "output.weight", true,
                                 host_ != nullptr ? "held in mapped pinned host memory (short of VRAM or STRATA_HEAD_HOST)" : "held in VRAM",
-                                std::string("type ") + strata::ggml_type_name((uint32_t) type_) +
+                                std::string("type ") + strata::gguf_type_name((uint32_t) type_) +
                                     (type_ == 14 && strata::kernels::native_q6_k_packed_enabled() ? ", repacked (STRATA_Q6_PACKED)" : "") +
                                     (type_ == 8 && std::getenv("STRATA_Q8_SM60") != nullptr ? ", repacked (STRATA_Q8_SM60)" : ""));
         }

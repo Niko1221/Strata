@@ -4300,6 +4300,32 @@ inline InkTailArgs ink_tail_args_now(float* y_pair, const InkExpertDev* ex = nul
     return ta;
 }
 
+// Routing heat for the elastic expert pool (ink_elastic_sec4.hpp): per expert a decayed count of how often the router picked it, kept on the card
+// (3072 floats). One block per MoE visit after the router: the layer's row decays by `decay` (chosen so that a token, which visits a layer 1 or 3 times,
+// decays it by 0.5^(1/32) in all) and every pick of the visit adds 1. Decode and verify steps only (the caller skips M >= 16, so a prompt does not
+// pollute it). Off (dev == nullptr) unless the runner turned it on for an elastic pool.
+struct InkHeatCfg {
+    float* dev = nullptr;          // [24 * 128]
+    float decay[24] = {};          // per visit of the layer
+};
+inline InkHeatCfg& ink_heat_cfg() { static InkHeatCfg c; return c; }
+
+__global__ void __launch_bounds__(kInkExperts) k_ink_heat_add(const int32_t* __restrict__ topk_idx, int M, int layer, float decay, float* __restrict__ heat) {
+    const int e = threadIdx.x;
+    float c = 0.0f;
+    for (int i = 0; i < M * kInkTopK; ++i) c += (topk_idx[i] == e) ? 1.0f : 0.0f;
+    float* h = heat + (size_t)layer * kInkExperts;
+    h[e] = h[e] * decay + c;
+}
+inline void ink_heat_launch(cudaStream_t st, const int32_t* topk_idx, int M) {
+    const InkHeatCfg& hc = ink_heat_cfg();
+    if (!hc.dev || M >= 16) return;
+    const int tv = ink_tail_cur_visit();
+    if (tv < 0 || tv >= kInkTailVisits) return;
+    const int ip = ink_visit_phys(tv);
+    k_ink_heat_add<<<1, kInkExperts, 0, st>>>(topk_idx, M, ip, hc.decay[ip], hc.dev);
+}
+
 // Calibration: after the dispatch, add the weighted outputs of the candidate slots (y_pair rows) to the layer's sums.
 __global__ void k_ink_tail_calib(const float* __restrict__ y_pair, const int* __restrict__ mask, double* __restrict__ acc, unsigned long long* __restrict__ cnt, int M) {
     const int tok = blockIdx.x;
@@ -4342,6 +4368,7 @@ inline void launch_ink_moe_router(
     }
     const InkTailArgs ta = tail_ok ? ink_tail_args_now(ws.y_pair, tail_ex) : InkTailArgs{};   // on = 0: the kernel runs as before
     k_ink_router_select_topk8<<<M, 32, 0, st>>>(ws.r_logits, gate_b, ws.topk_idx, ws.topk_w, route_scale, M, ta);
+    ink_heat_launch(st, ws.topk_idx, M);
     ink_moe_mark(0);
 }
 

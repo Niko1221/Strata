@@ -165,6 +165,10 @@ macro(strata_cuda_prompt_tests)
         add_test(NAME no_mmq_symbols COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_no_mmq.py --tool-timeout 600
                  --cuobjdump ${CUDAToolkit_BIN_DIR}/cuobjdump${CMAKE_EXECUTABLE_SUFFIX} $<TARGET_FILE:strata> $<TARGET_FILE:strata_pf_own> $<TARGET_FILE:strata_pf_fp4>)
         set_tests_properties(no_mmq_symbols PROPERTIES TIMEOUT 2700)
+        # the same binaries hold no ggml / llama.cpp runtime or API names (tools/check_no_ggml.py: the bytes and nm)
+        add_test(NAME no_ggml_symbols COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/../tools/check_no_ggml.py --tool-timeout 600
+                 $<TARGET_FILE:strata> $<TARGET_FILE:strata_pf_own> $<TARGET_FILE:strata_pf_fp4>)
+        set_tests_properties(no_ggml_symbols PROPERTIES TIMEOUT 900)
       endif()
     endif()
     if(STRATA_BUILD_TESTS)

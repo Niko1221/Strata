@@ -1,8 +1,9 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { tr } from '../lib/i18n';
+import { currentLanguage, tr } from '../lib/i18n';
 import { deliveryFolder, dirOf, fileAction, fileSize, fileTypeLabel, previewOf, rawUrlOf, rootOf, type ActivityGroup, type Deliverable } from '../lib/deliverables';
 import { useChatFolder } from '../lib/chat-folder';
 import type { PreviewArtifact } from '../lib/artifacts';
+import { browserTabId, useBrowserView } from '../lib/browser-view';
 import { draftSize, groupFromDraft } from '../lib/draft-view';
 import type { ToolDraft } from '../lib/types';
 import { pushToast } from '../lib/store';
@@ -31,11 +32,14 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
   const more = useRef<HTMLButtonElement>(null);
   const [menu, setMenu] = useState(false), [busy, setBusy] = useState(false);
   const run = async (fn: () => Promise<unknown>, failed: string) => { setMenu(false); try { await fn(); } catch (e) { problem(failed, e); } };
+  const openInApp = () => { if (busy) return; setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); };
+  const dir = dirOf(file.path);
   return <div className="fcard" data-kind={file.kind}>
     <span className="fcard__type">{fileTypeLabel(file)}</span>
-    <span className="fcard__name"><strong title={file.path}>{file.name}</strong><span>{fileSize(file.size)}</span></span>
+    <span className="fcard__name"><button type="button" className="fcard__link" disabled={busy} title={file.path} aria-label={tr("Open {0}", [file.name])} onClick={openInApp}><strong>{file.name}</strong></button><span>{dir ? <><em className="fcard__dir">{dir}</em> · </> : null}{fileSize(file.size)}{file.lines !== null && (file.added || file.removed) ? <> · <Plusminus added={file.added} removed={file.removed}/></> : null}</span></span>
+    {tr(file.kind !== 'other' ? <button type="button" className="fcard__preview" title={tr("Open in sidebar")} aria-label={tr("Open {0} in sidebar", [file.name])} onClick={() => void showOf(file, sessionId, onPreview, file.kind)}><Icon name="panel" size={14}/><span>{tr("Preview")}</span></button> : null)}
     <span className="fcard__split">
-      <button type="button" className="fcard__open" disabled={busy} onClick={() => { setBusy(true); void fileAction.open(sessionId, file.path, 'app').catch(err => problem('The file was not opened', err)).finally(() => setBusy(false)); }}>{tr("Open")}</button>
+      <button type="button" className="fcard__open" disabled={busy} onClick={openInApp}>{tr("Open")}</button>
       <button ref={more} type="button" className="fcard__more" aria-haspopup="menu" aria-expanded={menu} aria-label={tr("More ways to open {0}", [file.name])} onClick={() => setMenu(v => !v)}><Icon name="chevron" size={14} className="fcard__chev"/></button>
     </span>
     {tr(menu ? <FloatingMenu anchor={more.current} title={tr("File actions")} width={220} onClose={() => setMenu(false)}>
@@ -51,13 +55,13 @@ export function FileCard({ file, sessionId, onPreview }: { file: Deliverable; se
 export function EditedFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const [all, setAll] = useState(false);
   const textual = files.filter(f => f.lines !== null);
-  if (textual.length < 2) return null;
+  if (textual.length < 2 || textual.every(f => f.added === 0 && f.removed === 0)) return null;
   const shown = all ? textual : textual.slice(0, 3);
   const added = textual.reduce((n, f) => n + f.added, 0), removed = textual.reduce((n, f) => n + f.removed, 0);
   return <div className="edited">
     <div className="edited__head"><b>{tr('Edited {0} files', [textual.length])}</b></div>
-    {shown.map(f => <button type="button" className="edited__row" key={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={16}/><span>{f.name}</span><Plusminus added={f.added} removed={f.removed}/></button>)}
-    <button type="button" className="edited__row edited__row--all" disabled={textual.length <= 3 && !all} onClick={() => setAll(v => !v)}><span>{tr(all ? 'Show fewer' : 'See all')}</span><Plusminus added={added} removed={removed}/></button>
+    {shown.map(f => { const dir = dirOf(f.path); return <button type="button" className="edited__row" key={f.path} title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={16}/><span className="edited__fname">{f.name}</span>{dir ? <span className="edited__fdir">{dir}</span> : null}<Plusminus added={f.added} removed={f.removed}/></button>; })}
+    {textual.length > 3 || all ? <button type="button" className="edited__row edited__row--all" onClick={() => setAll(v => !v)}><span>{tr(all ? 'Show fewer' : 'See all')}</span><Plusminus added={added} removed={removed}/></button> : null}
   </div>;
 }
 
@@ -76,7 +80,7 @@ export function FilesSummary({ files, answer, sessionId, onPreview }: { files: D
   if (rootPath) places.push({ key: 'working', label: delivery ? 'Working folder' : 'Delivered to', name: rootName, full: rootPath, open: rootPath });
   return <section className="fsum" aria-label={tr("Files")}>
     {places.length ? <ul className="fsum__places">{places.map(p => <li key={p.key}>
-      <Icon name="folder" size={16}/><span className="fsum__label">{tr(p.label)}</span><span className="fsum__name" title={p.full}>{p.name}</span>
+      <Icon name="folder" size={16}/><span className="fsum__label">{tr(p.label)}</span><button type="button" className="fsum__name fsum__link" title={p.full} aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{p.name}</button>
       <button type="button" className="fsum__open" aria-label={tr("Open {0}", [p.name])} onClick={() => openFolder(p.open)}>{tr("Open")}</button>
     </li>)}</ul> : null}
     <button type="button" className="fsum__toggle" aria-expanded={open} aria-controls={id} onClick={() => setOpen(v => !v)}>
@@ -107,22 +111,93 @@ export function SkillsUsed({ skills }: { skills: { name: string; description: st
   </div>;
 }
 
-/** A run of tool use between two pieces of text, as one quiet line: "Ran 2 commands, read monitor.png", with a thumbnail when it touched a picture. */
+export function polishEnglishActivity(text: string, uniqueFileCount = 0): string {
+  if (currentLanguage() !== 'en' || !text) return text;
+  let out = text
+    .replace(/\bSearched a search\b/g, 'Searched files')
+    .replace(/\bsearched a search\b/g, 'searched files')
+    .replace(/\bSearched (\d+) searches\b/g, 'Ran $1 file searches')
+    .replace(/\bsearched (\d+) searches\b/g, 'ran $1 file searches')
+    .replace(/\bUsed the browser for a browser step\b/g, 'Checked in browser')
+    .replace(/\bused the browser for a browser step\b/g, 'checked in browser')
+    .replace(/\bUsed the browser for (\d+) browser steps\b/g, 'Checked in browser ($1 steps)')
+    .replace(/\bused the browser for (\d+) browser steps\b/g, 'checked in browser ($1 steps)');
+  if (uniqueFileCount === 1) {
+    out = out
+      .replace(/\bEdited (\d+) files\b/g, 'Made $1 edits')
+      .replace(/\bedited (\d+) files\b/g, 'made $1 edits');
+  }
+  return out;
+}
+
+/** Compact live strip of files created or updated while a multi-step turn is still running, so the person can preview immediately. */
+export function WorkingFiles({ files, sessionId, onPreview }: { files: Deliverable[]; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
+  if (!files.length) return null;
+  const recent = [...files].sort((a, b) => (b.order ?? 0) - (a.order ?? 0)).slice(0, 3);
+  return (
+    <div className="working-files" role="region" aria-label={tr("Files")}>
+      {recent.map(f => (
+        <button
+          key={f.path}
+          type="button"
+          className="working-file"
+          title={f.path}
+          onClick={() => void showOf(f, sessionId, onPreview, f.kind)}
+        >
+          <span className="working-file__type">{fileTypeLabel(f)}</span>
+          <strong className="working-file__name">{f.name}</strong>
+          <span className="working-file__size">{fileSize(f.size)}</span>
+          {f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}
+          {f.kind !== 'other' ? <span className="working-file__cta"><Icon name="panel" size={12}/>{tr("Preview")}</span> : null}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/** A run of tool use between two pieces of text, as one quiet line: "Ran 2 commands, read monitor.png", with a thumbnail when it touched a picture or browser. */
 export function ActivityLine({ group, sessionId, onPreview }: { group: ActivityGroup; sessionId: string; onPreview: (a: PreviewArtifact) => void }) {
   const [open, setOpen] = useState(false);
   const picture = group.files.find(f => f.kind === 'image');
+  const isBrowserGroup = /\bbrowser\b/i.test(group.line);
+  const browserView = useBrowserView(isBrowserGroup && sessionId ? sessionId : undefined);
+  const liveBrowserFrame = isBrowserGroup && browserView?.frame ? (browserView.frame.startsWith('data:') ? browserView.frame : `data:image/jpeg;base64,${browserView.frame}`) : null;
+  const pinnedFrameRef = useRef<string | null>(null);
+  if (liveBrowserFrame && (!group.closed || !pinnedFrameRef.current)) {
+    pinnedFrameRef.current = liveBrowserFrame;
+  }
+  const browserFrame = isBrowserGroup ? (group.closed ? (pinnedFrameRef.current ?? liveBrowserFrame) : liveBrowserFrame) : null;
   // The host's sentence may end with the numbers ("… +225 −0"): they are drawn as figures instead.
-  const sentence = groupSentence(group.line.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, ''));
+  const sentence = polishEnglishActivity(groupSentence(group.line.replace(/\s*\+\d+\s*[−-]\s*\d+\s*$/, '')), group.files.length);
   // While the run is open this is the live step: the host's own words for it when it sends them, else the line it already had.
   const live = !group.closed;
-  return <><div className="act" data-open={open || undefined} data-live={live || undefined}>
-    <button type="button" className="act__line" aria-expanded={open} disabled={!group.files.length} onClick={() => setOpen(v => !v)}>
-      <span>{live && group.live?.label ? group.live.label : sentence}</span>{live && group.live?.bytes ? <span className="act__meta">{draftSize(group.live.bytes)}{group.live.lines && group.live.lines > 1 ? <> {"\u00B7"} {tr("{0} lines", [group.live.lines])}</> : null}</span> : null}{group.added || group.removed ? <Plusminus added={group.added} removed={group.removed}/> : null}
-      {group.files.length ? <Icon name="chevron" size={14} className="act__chev"/> : null}
+  const singleFile = group.files.length === 1 ? group.files[0] : null;
+  return <><div className="act" data-open={(open && !singleFile) || undefined} data-live={live || undefined}>
+    <button
+      type="button"
+      className="act__line"
+      aria-expanded={singleFile ? undefined : open}
+      disabled={!group.files.length}
+      onClick={() => {
+        if (singleFile) void showOf(singleFile, sessionId, onPreview, singleFile.kind);
+        else setOpen(v => !v);
+      }}
+    >
+      <span>{live && group.live?.label ? group.live.label : sentence}</span>
+      {singleFile ? (
+        <span className="act__single-file" title={singleFile.path}>
+          <Icon name="file" size={13}/>
+          <span className="act__fname">{singleFile.name}</span>
+        </span>
+      ) : null}
+      {live && group.live?.bytes ? <span className="act__meta">{draftSize(group.live.bytes)}{group.live.lines && group.live.lines > 1 ? <> {"\u00B7"} {tr("{0} lines", [group.live.lines])}</> : null}</span> : null}
+      {group.added || group.removed ? <Plusminus added={group.added} removed={group.removed}/> : null}
+      {group.files.length > 1 ? <Icon name="chevron" size={14} className="act__chev"/> : null}
       {!group.closed ? <span className="act__live" aria-hidden="true"/> : null}
     </button>
     {picture ? <img className="act__thumb" src={rawUrlOf(sessionId, picture.path)} alt="" loading="lazy" onClick={() => void showOf(picture, sessionId, onPreview)}/> : null}
-    {open ? <ul className="act__files">{group.files.map(f => <li key={f.path}><button type="button" onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/>{f.name}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>)}</ul> : null}
+    {!picture && browserFrame ? <img className="act__thumb" src={browserFrame} alt="" loading="lazy" onClick={() => onPreview({ id: browserTabId(sessionId), kind: 'image', title: browserView?.title || tr('Live Browser'), url: browserFrame, at: Date.now() })}/> : null}
+    {open && !singleFile ? <ul className="act__files">{group.files.map(f => { const dir = dirOf(f.path); return <li key={f.path}><button type="button" title={f.path} onClick={() => void showOf(f, sessionId, onPreview, f.kind)}><Icon name="file" size={14}/><span className="act__fname">{f.name}</span>{dir ? <span className="act__fdir">{dir}</span> : null}{f.added || f.removed ? <Plusminus added={f.added} removed={f.removed}/> : null}</button></li>; })}</ul> : null}
   </div>
     {live && group.live?.output ? <p className="act__output" title={group.live.output}>{group.live.output}</p> : null}
     {live && group.live?.tail !== undefined ? <div className="act__tail" aria-hidden="true">{group.live.tail.split('\n').filter(Boolean).map((line, i) => <span key={i}>{line}</span>)}</div> : null}

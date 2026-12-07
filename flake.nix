@@ -12,7 +12,8 @@
     # needs GLIBC_ABI_GNU2_TLS, which glibc 2.42 introduced, and that driver is what gives the Vulkan arm a
     # device at all.  This nixpkgs (glibc 2.44) is pinned to the revision the llama.cpp input uses.  The engine
     # build stays on 24.11, which is the last nixpkgs with the ROCm 5.7 packages.  The Python packages come
-    # from this set too: their versions are the ones terminal/requirements.txt pins.
+    # from this set too: the same ones terminal/requirements.txt pins (with the patch releases that set has:
+    # numpy 2.5.4, regex 2026.9.29 and tqdm 4.70.0 are one step newer than the pins).
     llamacppNixpkgs.url = "github:NixOS/nixpkgs/c555305170f8bdcc9d420912c04cdf3d6d61d08c";
     # The model Strata serves.  One file, pinned by its hash in flake.lock: the same bytes on every machine.
     # Another file: nix build .#strata --override-input model /path/to/other.gguf
@@ -40,7 +41,7 @@
         };
 
       # The newer set (glibc 2.44): the llama.cpp builds (the machine's Vulkan driver needs it) and the
-      # Python packages (the versions terminal/requirements.txt pins).
+      # Python packages (the ones terminal/requirements.txt pins).
       newPkgsFor = system:
         import llamacppNixpkgs {
           inherit system;
@@ -135,6 +136,10 @@
           # The ROCm 5.7 the AMD engine is compiled against (ROCM_PATH: the folder setup.py looks at).  Only
           # the systems with an AMD card have it: the ROCm packages of 24.11 are marked broken elsewhere.
           rocm = nixpkgs.lib.optionalString amd "${rocmRoot pkgs}";
+          # The Python the shell runs: one interpreter with the Terminal's runtime packages and the checks'
+          # packages in it (terminal/requirements.txt and terminal/requirements-dev.txt), so a server the
+          # checks start with the same interpreter finds jinja2 and the rest.
+          python = import ./nix/python.nix { inherit newPkgs; };
           shell = pkgs.mkShell {
             name = "strata-dev";
 
@@ -156,27 +161,13 @@
               # The small tools the docs step uses.
               jq
               curl
-            ]
-            ++ [ newPkgs.nodejs_24 ]        # the app's own tests: Node 24.12 or newer is what app/host wants
-            ++ [ newPkgs.python312 newPkgs.uv ]
+            ];
                # The Python the setup makes its own environment with (terminal/.venv), and the pinned
-               # packages the checks and the benchmark harness run on (no pip, no download).  They come
-               # from the newer nixpkgs together: a package of one set does not load on the interpreter of
-               # the other.
-            ++ (with newPkgs.python312Packages; [
-              # The Terminal's runtime packages, the versions terminal/requirements.txt pins.
-              numpy
-              jinja2
-              pyyaml
-              regex
-              tqdm
-              requests
-              pillow
-              psutil
-              # The checks' own packages (terminal/requirements-dev.txt).
-              pytest
-              textual
-            ]);
+               # packages the checks and the benchmark harness run on (no pip, no download), plus the
+               # Node the app's own checks want.  They come from the newer nixpkgs together: a package of
+               # one set does not load on the interpreter of the other.  They are on the PATH and not in
+               # the shell's own build inputs: their glibc (2.44) would then be on the linker's path and
+               # the engine's CPU build (24.11's compiler, glibc 2.40) would mix the two.
 
             # The ROCm 5.7 the AMD engine is compiled against (ROCM_PATH: the folder setup.py looks at).
             ROCM_PATH = rocm;
@@ -187,8 +178,17 @@
               ${nixpkgs.lib.optionalString amd "export ROCM_PATH=${rocmRoot pkgs}"}
               ${nixpkgs.lib.optionalString amd "export HIP_PATH=${rocmRoot pkgs}"}
               ${nixpkgs.lib.optionalString amd "export PATH=$ROCM_PATH/bin:$PATH"}
-              # The Python the checks and the benchmark harness use (the pinned packages, no venv needed).
-              export STRATA_NIX_PYTHON=${newPkgs.python312}/bin/python
+              # The Python the checks and the benchmark harness use (the pinned packages, no venv needed),
+              # and the Node the app's checks use.
+              export PATH=${python.test}/bin:${newPkgs.nodejs_24}/bin:${newPkgs.uv}/bin:$PATH
+              export STRATA_NIX_PYTHON=${python.test}/bin/python
+              # An inherited LD_LIBRARY_PATH can bring another glibc's compiler runtime into the shell:
+              # the engine's CPU build (this shell's gcc, glibc 2.40) would then load a newer libstdc++
+              # and its tests would stop with "GLIBC_ABI_DT_X86_64_PLT not found".  The compiler runtimes
+              # are dropped from it: every program in the shell finds its own through its RPATH.
+              if [ -n "''${LD_LIBRARY_PATH:-}" ]; then
+                export LD_LIBRARY_PATH=$(printf '%s' "$LD_LIBRARY_PATH" | tr ':' '\n' | grep -v -- '-gcc-[0-9][0-9.]*-lib/lib$' | paste -sd: -)
+              fi
             '';
           };
         in

@@ -8,6 +8,14 @@
 // fixed-size open-addressing table, so memory is bounded (~20 bytes per history token) and appends are O(1).
 // A proposal checks those candidates, extends each match backwards up to `max_match`, and takes the longest
 // (most recent on ties). Matches shorter than `min_match` propose nothing.
+//
+// Two opt-in extensions (lane Q4-C1, 0.2.27; both off unless asked for, so the default proposals are unchanged):
+//   set_consensus(N)  structured output: with two or more earlier occurrences of the suffix only the continuation they
+//                     AGREE on is proposed (the keys, braces and separators of a repeated record, not its values); a single
+//                     occurrence is taken only when its context match is N+ tokens (a real copy).
+//   set_numeric(d0)   a numeric progression drafter (counting, ids, table columns that are polynomials of the row) over
+//                     the digit tokens d0 .. d0+9; wins over the lookup when it proposes at least as many tokens.
+// Environment (read once by the GGUF engine's constructors): STRATA_SUFFIX_CONS=N, STRATA_SUFFIX_DIGIT0=id.
 #pragma once
 
 #include <cstddef>
@@ -15,6 +23,9 @@
 #include <vector>
 
 namespace strata::spec {
+
+// the numeric progression drafter on a token history (digit0 .. digit0 + 9 are the digit tokens): up to max_k continuation tokens, how many is returned
+int numeric_progression_draft(const std::vector<int32_t>& hist, int digit0, int max_k, int32_t* out);
 
 class SuffixDrafter {
 public:
@@ -27,6 +38,12 @@ public:
     void append(const int32_t* tokens, size_t n);
     void append(int32_t token) { append(&token, 1); }
 
+    /// Opt-in extensions (see the top of the file); 0 / -1 = off.
+    void set_consensus(int single_min) { cons_single_ = single_min; }
+    void set_numeric(int digit0) { digit0_ = digit0; }
+    /// set_consensus / set_numeric from STRATA_SUFFIX_CONS / STRATA_SUFFIX_DIGIT0 when they are set (the GGUF engine's drafters)
+    void configure_from_env();
+
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
 
@@ -35,8 +52,10 @@ public:
     /// only part of the suffix being matched and may be read back as part of a periodic continuation.
     int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out);
 
-    /// Length of the match behind the last proposal (0 if none).
+    /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
+    /// 0 = none, 1 = suffix lookup (plain or consensus), 2 = numeric progression: the source of the last proposal
+    int last_source() const { return last_source_; }
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
 
@@ -48,12 +67,17 @@ private:
     };
     Slot* find_slot(uint64_t key, bool insert);
     uint64_t key_at(size_t end) const;
+    int propose_plain(int max_k, int32_t* out);
+    int propose_consensus(int max_k, int32_t* out);
 
     int min_match_, max_match_;
+    int cons_single_ = 0;
+    int digit0_ = -1;
     std::vector<int32_t> hist_;
     std::vector<Slot> table_;
     size_t mask_ = 0;
     int last_match_ = 0;
+    int last_source_ = 0;
 };
 
 }  // namespace strata::spec

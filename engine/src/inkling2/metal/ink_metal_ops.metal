@@ -755,7 +755,7 @@ kernel void ink_kv_norm_store_f16(
     const int m = int(tgp.x), kh = int(tgp.y);
     const int slot = slot_ids[m];
     const int pos = pos_buf[m];
-    const int kpos = is_swa ? (pos & 1023) : pos;
+    const int kpos = is_swa ? (pos % kv_stride) : pos;
 
     device const float* kp = k_in + ((size_t)m * INK_NKV + kh) * INK_HD;
     const float kv = kp[tid];
@@ -789,7 +789,7 @@ kernel void ink_kv_norm_store_fp8(
     const int m = int(tgp.x), kh = int(tgp.y);
     const int slot = slot_ids[m];
     const int pos = pos_buf[m];
-    const int kpos = is_swa ? (pos & 1023) : pos;
+    const int kpos = is_swa ? (pos % kv_stride) : pos;
 
     device const float* kp = k_in + ((size_t)m * INK_NKV + kh) * INK_HD;
     const float kv = kp[tid];
@@ -858,7 +858,7 @@ kernel void ink_kv_commit_pf_swa(
     const int ti = int(tgp.x), kh = int(tgp.y);
     const int m = (M - tail) + ti;
     const int pos = pos0 + m;
-    const int kpos = pos & 1023;
+    const int kpos = pos % kv_stride;
     const size_t src_off = ((size_t)m * INK_NKV + kh) * INK_HD + tid;
     const size_t dst_off = (((size_t)slot * kv_stride + kpos) * INK_NKV + kh) * INK_HD + tid;
     if (kv_fp8 != 0) {
@@ -942,9 +942,11 @@ kernel void ink_relpos_sink_gqa(
     float4 o_acc = float4(0.0f);
 
     const size_t slot_kv_base = (size_t)slot * A.kv_stride;
+    const int kv_stride = A.kv_stride;
+    const int k_init = k_start + int(sg);
+    int kidx = (A.is_swa && k_init < k_end) ? (k_init % kv_stride) : k_init;
 
-    for (int k = k_start + int(sg); k < k_end; k += 4) {
-        const int kidx = A.is_swa ? (k & 1023) : k;
+    for (int k = k_init; k < k_end; k += 4) {
         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
         const float4 kv = ops_load_kv4(k_cache, kv_off, lane, A.kv_fp8);
         float sc = simd_sum(dot(qv, kv));
@@ -962,6 +964,9 @@ kernel void ink_relpos_sink_gqa(
         m_max = mn;
         const float4 vv = ops_load_kv4(v_cache, kv_off, lane, A.kv_fp8);
         o_acc = o_acc * corr + p * vv;
+
+        kidx += 4;
+        if (A.is_swa && kidx >= kv_stride) kidx -= kv_stride;
     }
 
     // Merge 4 SGs via threadgroup memory (1 barrier total!)
@@ -1040,8 +1045,10 @@ kernel void ink_relpos_gqa_splitk(
     float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f);
 
     const size_t slot_kv_base = (size_t)slot * A.kv_stride;
-    for (int k = p_start + int(sg); k < p_end; k += 4) {
-        const int kidx = A.is_swa ? (k & 1023) : k;
+    const int kv_stride = A.kv_stride;
+    const int k_init = p_start + int(sg);
+    int kidx = (A.is_swa && k_init < p_end) ? (k_init % kv_stride) : k_init;
+    for (int k = k_init; k < p_end; k += 4) {
         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
         const float4 kv = ops_load_kv4(k_cache, kv_off, lane, A.kv_fp8);
         const float4 vv = ops_load_kv4(v_cache, kv_off, lane, A.kv_fp8);
@@ -1069,6 +1076,9 @@ kernel void ink_relpos_gqa_splitk(
             const float p = exp(sc - mn);
             l2 = l2 * corr + p; m2 = mn; o2 = o2 * corr + p * vv;
         }
+
+        kidx += 4;
+        if (A.is_swa && kidx >= kv_stride) kidx -= kv_stride;
     }
 
     if (lane == 0) {
@@ -1465,7 +1475,7 @@ kernel void ink_kv_tree_commit_f16(
     const int i = int(tgp.x), kh = int(tgp.y);
     const int node = path_ids[i];
     const int pos = anchor_pos + i;
-    const int kpos = is_swa ? (pos & 1023) : pos;
+    const int kpos = is_swa ? (pos % kv_stride) : pos;
     const size_t src_off = ((size_t)node * INK_NKV + kh) * INK_HD + tid;
     const size_t dst_off = (((size_t)slot * kv_stride + kpos) * INK_NKV + kh) * INK_HD + tid;
     k_cache[dst_off] = tree_k[src_off];
@@ -1489,7 +1499,7 @@ kernel void ink_kv_tree_commit_fp8(
     const int i = int(tgp.x), kh = int(tgp.y);
     const int node = path_ids[i];
     const int pos = anchor_pos + i;
-    const int kpos = is_swa ? (pos & 1023) : pos;
+    const int kpos = is_swa ? (pos % kv_stride) : pos;
     const size_t src_off = ((size_t)node * INK_NKV + kh) * INK_HD + tid;
     const size_t dst_off = (((size_t)slot * kv_stride + kpos) * INK_NKV + kh) * INK_HD + tid;
     k_cache[dst_off] = ops_f32_to_fp8_e4m3(float(tree_k[src_off]));
@@ -1558,8 +1568,10 @@ kernel void ink_relpos_tree_gqa_splitk(
     float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f);
 
     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
-    for (int k = p_start + int(sg); k < p_end; k += 4) {
-        const int kidx = A.is_swa ? (k & 1023) : k;
+    const int kv_stride = A.kv_stride;
+    const int k_init = p_start + int(sg);
+    int kidx = (A.is_swa && k_init < p_end) ? (k_init % kv_stride) : k_init;
+    for (int k = k_init; k < p_end; k += 4) {
         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
         const float4 kv = ops_load_kv4(k_cache, kv_off, lane, A.kv_fp8);
         const float4 vv = ops_load_kv4(v_cache, kv_off, lane, A.kv_fp8);
@@ -1580,6 +1592,9 @@ kernel void ink_relpos_tree_gqa_splitk(
             const float mn = max(m2, sc); const float corr = exp(m2 - mn); const float p = exp(sc - mn);
             l2 = l2 * corr + p; m2 = mn; o2 = o2 * corr + p * vv;
         }
+
+        kidx += 4;
+        if (A.is_swa && kidx >= kv_stride) kidx -= kv_stride;
     }
 
     // Split 0 also scores the <= 8 tree ancestor keys (exact path from root to node m!)

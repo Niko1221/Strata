@@ -189,6 +189,18 @@ class Selection(unittest.TestCase):
         only13 = [entry(variant="cuda13")]
         self.assertEqual(self.pick(only13, installed_variant="cuda12")[0].variant, "cuda13")   # the feed has no 12: the best fit
 
+    def test_the_kept_cuda_12_build_moves_to_13_once_every_card_has_code_in_it(self):
+        # the first install got CUDA 12 (an old driver); the driver is new now and CUDA 13 holds code for every card of this PC: the update gives it
+        both = [entry(variant="cuda12", driver="575.51", archs=("sm_60", "sm_61", "sm_86", "compute_89")), entry(variant="cuda13")]
+        one_card = {"cuda_archs": ["sm_86"], "nvidia_driver": "615.71"}
+        picked, _reasons = self.pick(both, installed_variant="cuda12", **one_card)
+        self.assertEqual(picked.variant, "cuda13")
+        picked, reasons = self.pick(both, installed_variant="cuda12", cuda_archs=["sm_61", "sm_86"], nvidia_driver="615.71")
+        self.assertEqual(picked.variant, "cuda12", "a card CUDA 13 has no code for keeps the build that runs there (#3835)")
+        self.assertTrue(any("is kept" in r for r in reasons))
+        picked, _reasons = self.pick(both, installed_variant="cuda12", cuda_archs=[], nvidia_driver="615.71")
+        self.assertEqual(picked.variant, "cuda12", "no card list: nothing is judged, the installed build is kept")
+
     def test_the_newest_version_wins_and_the_card_must_be_covered(self):
         newer = [entry("0.1.45"), entry("0.1.46")]
         self.assertEqual(self.pick(newer)[0].version, "0.1.46")

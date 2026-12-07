@@ -4,19 +4,20 @@
 , rocmClang
 , rocmBitcode
 , archs ? [ ]
-, version ? "0.1.70"
+, version ? "0.1.75.2"
 }:
 
 let
   hip = archs != [ ];
   archList = lib.concatStringsSep ";" archs;
 
-  # The engine's sources: engine/ of this checkout, without the build trees a local build leaves there.
+  # The engine's sources: engine/ of this checkout, without the build trees a local build leaves there
+  # (one per backend and per model shape: build, build-hip, build-hy4, build-inkling2, build-ling32).
   engineTree = lib.cleanSourceWith {
     src = ../engine;
     filter = path: type:
       let name = builtins.baseNameOf (toString path);
-      in name != "build" && name != "build-hip" && name != "__pycache__"
+      in !(type == "directory" && (lib.hasPrefix "build" name || name == "__pycache__"))
          && !(type == "directory" && (name == ".git" || name == ".cache"));
   };
 

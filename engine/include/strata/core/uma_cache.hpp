@@ -61,4 +61,19 @@ inline uint64_t uma_pinned_complement_budget_bytes(uint64_t kv_pinned_bytes) {
     return cap > 0 ? cap : 1;
 }
 
+/// STRIX HALO 96/32 BIOS SPLIT (Windows HIP, integrated gfx1151): when the BIOS carve-out holds >= 60 GiB (`gpu_free_bytes >= 60 GiB`)
+/// while Windows sees < 40 GiB of system RAM (`host_total_bytes < 40 GiB`), and the entire expert pack (`expert_bytes`) plus 16 GiB of
+/// headroom for prefill/KV/MTP fits inside `gpu_free_bytes` with `no_prefill_borrow` active (no cache slots lent to prefill), every
+/// expert lives permanently in the GPU carve-out (`xcache`).  Skipping the duplicate host RAM arena (`o.mmap_experts = true` for the
+/// one-shot startup fill into `xcache`) keeps ~20 GiB of scarce Windows RAM free for KV, MTP, PLE row cache and the OS instead of
+/// hitting the 8 GiB Windows RAM floor or printing a false RAM-shortage fallback notice.
+constexpr bool uma_carveout_all_vram_default(bool win_igpu_gfx1151, bool no_prefill_borrow, bool shared_arena_requested,
+                                             uint64_t host_total_bytes, uint64_t gpu_free_bytes, uint64_t expert_bytes) {
+    constexpr uint64_t GiB = 1ull << 30;
+    if (!win_igpu_gfx1151 || !no_prefill_borrow || shared_arena_requested || expert_bytes == 0) return false;
+    if (host_total_bytes == 0 || host_total_bytes >= 40 * GiB) return false;
+    if (gpu_free_bytes < 60 * GiB) return false;
+    return expert_bytes + 16 * GiB <= gpu_free_bytes;
+}
+
 }  // namespace strata::core

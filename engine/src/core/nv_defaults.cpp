@@ -3,6 +3,7 @@
 
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/emulate.hpp"
+#include "strata/core/q4_opt.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/prefill/fused_tile_rule.hpp"
 
@@ -70,6 +71,17 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"STRATA_EXP_MODE", "8"},
             {"STRATA_PREFILL_CPU_SHARE_NT", "32"},
         };
+#ifdef STRATA_Q4_OPT
+        // Qwen4-35B-A3B (the q4_lite build only; alesha-pro/Strata qwen4-opt 0d42d69f1a, RTX 3090: decode 165.6 -> 181.4 tok/s, pp8192 1638 -> 3006).  These stay opt-in
+        // on the other shapes: STRATA_QFUSE (#6583: it disabled the one-token self-commit, which the q4_lite build now keeps - verify.cpp g_qfuse_no_self_commit).
+        // The fork's STRATA_Q8_INPLACE(_MIN_OUT) / STRATA_Q8_SM60_BPS defaults are NOT taken: on a 3090 with UD-IQ4_XS (Q4-OPT, 36-probe golden, K=256) they changed
+        // decode by -0.4% / +0.5% (plain 180.2 vs 180.9, MTP 263.7 vs 265.1), prefill by +2%, and raised the KL against BF16 from 0.0207 to 0.0217 (+5%): the dense Q8_0 GEMVs
+        // round in another order (NVIDIA_V100.md).  They stay opt-in.  STRATA_Q4_OPT=0 leaves the two defaults below out.
+        if (strata::core::q4_opt_enabled()) {
+            t.push_back({"STRATA_QFUSE", "1"});
+            t.push_back({"STRATA_SMALL_UNR", "3"});
+        }
+#endif
         if (!defaults026 && adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
     } else if (mj == 8 && mn == 9) {
@@ -133,7 +145,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         // (the engine turns it off, with a line, for a layer split, helper cards, --batch and the other cases of the DETAILS.md row).  STRATA_ADAPT_FETCH=0 is the way back.
         if (adapt_fetch_default_card(major, minor, main_vram_bytes)) t.push_back({"STRATA_ADAPT_FETCH", "2"});
         else if (main_vram_bytes > kAdaptFetchMaxVramBytes) t.push_back({"STRATA_VERIFY_DEVICE_HITS", "1"});
-    } else if (mj == 7 && mn == 0) {
+    } else if (mj == 7 && (mn == 0 || mn == 2)) {
         // Volta (Tesla V100 / Titan V / Quadro GV100, sm_70): 21 validated bit-exact switches measured on locked-clock
         // dual V100-SXM2-16GB (200 W / 1020 MHz and 300 W / 1530 MHz SM / 877 MHz MEM; identical sha and needle checks).
         // STRATA_SM70_PERF=0 and STRATA_DEFAULTS=026 leave the table out.
@@ -244,7 +256,7 @@ std::vector<std::string> apply_nv_defaults(int major, int minor, uint64_t main_v
         // sm_86 / sm_89 / sm_70 / sm_60: bit-exact switches.  sm_121: the fused prompt path and the FP4-activation NVFP4 prompt round differently from the
         // paths they replace (24 of 24 greedy answers were identical on the Spark; no KL run), so the line does not say "exact".
         const bool sm120 = mj == 12 && mn == 0;
-        const bool sm70 = mj == 7 && mn == 0;
+        const bool sm70 = mj == 7 && (mn == 0 || mn == 2);
         // ADAPT_FETCH (a card of 16 GiB or less) is not bit-exact either: the line then says so and names its own way back
         std::fprintf(stderr, "strata: %s: %zu %sspeed switches on by default (%s=0 turns them off%s; a switch you set is kept%s): ",
                      sm86 ? "sm_86 (Ampere)" : sm89 ? "sm_89 (Ada)" : sm121 ? "sm_121 (GB10)" : sm120 ? "sm_120 (Blackwell)" : sm70 ? "sm_70 (Volta)" : "sm_60 (Pascal)", set.size(), sm121 || fetch_set ? "" : "exact ",

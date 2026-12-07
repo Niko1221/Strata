@@ -8,7 +8,7 @@
 , vision
 , visionName
 , rocmLib
-, version ? "0.2.23"
+, version ? "0.2.28"
 }:
 
 # The packaged Strata: the Terminal (the Python code and its pinned packages), the engine compiled for the

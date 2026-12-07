@@ -84,13 +84,12 @@ test('12: with no subagents the dropdown is one row, "No subagents recorded" and
   assert.match(read('src/styles/app.css'), /\.telepop__head:last-child \{ align-items: center; padding-bottom: 0; margin-bottom: 0; border-bottom: 0; \}/, 'no empty body under the title');
 });
 
-test('14: the Board and Schedule help lines sit in the Tasks header after the title, smaller, and wrap rather than being cut', () => {
-  const tasks = read('src/screens/Tasks.tsx'), board = read('src/components/TaskBoard.tsx'), css = read('src/styles/annotation-fixes.css');
-  assert.match(tasks, /titleDetail=\{currentTask \? undefined : view === 'board' \? <span className="tasks-note"><Icon name="info" size=\{14\}\/>\{tr\('Cards move on their own as things happen\./);
-  assert.match(tasks, /<span className="tasks-note"><Icon name="clock" size=\{14\}\/>[\s\S]*Runs while Strata\u2019s host is open\. Runs saved instructions using the loaded model\./);
+test('14: the Board and Schedule help lines sit in the Tasks header info popovers after the title, not inline in the body', () => {
+  const tasks = read('src/screens/Tasks.tsx'), board = read('src/components/TaskBoard.tsx');
+  assert.match(tasks, /titleDetail=\{currentTask \? undefined : view === 'board' \? <TasksInfoPopover label=\{tr\("How the board works"\)\} text=\{tr\('Cards move on their own as things happen\./);
+  assert.match(tasks, /Runs while Strata\u2019s host is open\. Runs saved instructions using the loaded model\./);
+  assert.match(tasks, /<TasksInfoPopover label=\{tr\("How scheduled tasks work"\)\} text=\{scheduleInfoText\}\/>/);
   assert.ok(!/board-note|task-runtime/.test(tasks + board + read('src/styles/board.css') + read('src/styles/app.css')), 'not repeated in the body');
-  assert.match(css, /\.main__title-detail:has\(\.tasks-note\) \{ white-space: normal; overflow: visible;/, 'wraps instead of being cut at narrow widths');
-  assert.match(css, /\.main__head:has\(\.tasks-note\) \{ height: auto; \}/, 'the header grows to hold it');
 });
 
 test('13: Load model has no pop-up: the size and the warnings are in the page, a disk that is too small stops it there', () => {
@@ -105,7 +104,7 @@ test('13: Load model has no pop-up: the size and the warnings are in the page, a
   assert.match(models, /active && drafterGb \? <p className="small muted native-spill-note"><Icon name="info" size=\{16\}\/>\{tr\(nowDrafter === 'mtp' \? \(splitCards && drafting === 'auto' \? "Auto uses the all-cards split engine with the MTP draft layer: about \{0\} GB to download, once\." : "Choosing MTP downloads its drafter: about \{0\} GB, once\."\) : "Choosing DFlash2 downloads its drafter/, 'the extra download is said in the page while it runs');
   assert.match(models, /className="native-download-size small muted">\{tr\("\{0\} download", \[sizeGb\(selectedSize\.download_gb\)\]\)\}/, 'the download size sits beside the button');
   // The warnings for a version that does not fit stay inline (item 5): may run slower under the version list.
-  assert.match(models, /fitState === 'ssd' \? <p className="small muted native-spill-note"><Icon name="disk" size=\{16\}\/>/);
+  assert.match(models, /fitState === 'ssd' && !isQ4Selected && !isLingSelected \? <p className="small muted native-spill-note"><Icon name="disk" size=\{16\}\/>/);
   assert.ok(!/fitState === 'no'|Doesn't fit/.test(models), "no Doesn't fit under the version list any more");
 });
 
@@ -189,7 +188,7 @@ test('the tune dialog also runs without pictures and saves nothing when the engi
   assert.match(models, /vision=\{selectedSize\.images \? vision : 'no'\} visionUnavailable=\{noReader\}/);
   assert.match(read('src/components/NativeTune.tsx'), /\.\.\.\(visionUnavailable \? \{ visionUnavailable: true \} : \{\}\)/);
   const host = read('server/native-control.mjs');
-  assert.match(host, /vision:\(isHy4\(current\.config\)\|\|isInkling\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no',\.\.\.\(args\.visionUnavailable===true\?\{visionUnavailable:true\}:\{\}\)/);
+  assert.match(host, /vision:\(isNativeStrata\(current\.config\)\|\|current\.config\.vision\)\?args\.vision:'no',\.\.\.\(args\.visionUnavailable===true\?\{visionUnavailable:true\}:\{\}\)/);
   assert.match(host, /args\.contextChosen===true\|\|JSON\.stringify\(cfg\[USER_KEY\]/, 'a load that carries the context marker writes it to the saved settings');
 });
 

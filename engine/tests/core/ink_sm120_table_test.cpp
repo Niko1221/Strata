@@ -299,6 +299,22 @@ int main() {
         CHECK(u.mode == Sm120Decision::Off && u.refused && !u.note.empty());
     }
 
+    {   // PLAN-0225 item 17: the 16 GB COMPACT set that falls back to COMPACT_HYBRID when the experts do not all fit
+        const uint32_t fb = ink_sm120_hybrid_fallback_parts(kSm120SmallFast | P_COMPACT_XCODE | P_COMPACT_KV, 0);
+        CHECK((fb & P_COMPACT) && (fb & P_COMPACT_HYBRID) && (fb & P_COMPACT_XCODE) && (fb & P_TC_SMALLM) && (fb & P_L2PF));
+        CHECK(!(fb & (P_PACK | P_PREFILL | P_PLD | P_CORE_GRAPH | P_C64_SPEC | P_COMPACT_KV)));
+        // the same parts as the 12 GB row's set (kSm120HybridFast): the measured configuration
+        CHECK(fb == (kSm120HybridFast & ~P_COMPACT_KV) || fb == kSm120HybridFast);
+        // a part named by the person stays (PACK=1, COMPACT_KV=1); a set without COMPACT is not touched
+        const uint32_t named = ink_sm120_hybrid_fallback_parts(kSm120SmallFast | P_COMPACT_KV, P_PACK | P_COMPACT_KV);
+        CHECK((named & P_PACK) && (named & P_COMPACT_KV) && (named & P_COMPACT_HYBRID) && !(named & P_PLD));
+        CHECK(ink_sm120_hybrid_fallback_parts(kSm120BigFast, 0) == kSm120BigFast && ink_sm120_hybrid_fallback_parts(0, 0) == 0);
+        // the decision reports what the person switched off (the engine does not fall back to a hybrid it was told not to run)
+        const Sm120Dev r5060 = dev("NVIDIA GeForce RTX 5060 Ti", 12, 0, 36, 16);
+        const Sm120Decision off = decide(r5060, {{"STRATA_INK_SM120_COMPACT_HYBRID", "0"}});
+        CHECK((off.forced_off & P_COMPACT_HYBRID) != 0 && (decide(r5060, {}).forced_off == 0));
+    }
+
     if (failed) { std::fprintf(stderr, "ink_sm120_table_test: %d failure(s)\n", failed); return 1; }
     std::printf("ink_sm120_table_test: ok\n");
     return 0;

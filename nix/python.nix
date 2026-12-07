@@ -12,6 +12,8 @@ let
     requests
     pillow
     psutil
+    zstandard
+    truststore
   ]);
 
   # The same, plus the packages the checks need (terminal/requirements-dev.txt).
@@ -24,6 +26,8 @@ let
     requests
     pillow
     psutil
+    zstandard
+    truststore
     pytest
     textual
   ]);

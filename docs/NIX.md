@@ -59,6 +59,13 @@ nix develop
 
 It has: the ROCm 5.7 the AMD engine is compiled against (`ROCM_PATH`), cmake and ninja, the Python packages the
 Terminal needs and the ones the checks need (pytest, textual), Node 24 for the app's checks, and the Vulkan tools.
+The Python and the Node are on the PATH, so the checks and the app's own tests find them as they are. The Python
+carries its packages with it (they are in the interpreter's own environment, not in `PYTHONPATH`), so a program that
+starts Python in isolated mode still finds them.
+
+A compiler runtime in an inherited `LD_LIBRARY_PATH` is dropped from the shell. The engine's CPU build (this
+shell's compiler) would then load a newer libstdc++ than it was built with, and its tests would stop with a glibc
+error. Every program in the shell finds its own runtime through its RPATH.
 
 ## The commands
 
@@ -103,7 +110,7 @@ starts fresh and reads the whole prompt.
 
 - nixpkgs 24.11: the ROCm 5.7 packages the AMD engine is compiled against. It is the last nixpkgs with them.
 - A newer nixpkgs: the llama.cpp builds (the machine's own Vulkan driver needs a newer glibc) and the Python
-  packages (the versions `terminal/requirements.txt` pins).
+  packages (the ones `terminal/requirements.txt` pins).
 - llama.cpp b12939: the comparison's other two engines.
 - The model: the `model` input (the Inkling-2-Mini GSQ-RCO IQ3_S GGUF at a pinned Hugging Face commit).
 - The Vision shard: the `vision` input.

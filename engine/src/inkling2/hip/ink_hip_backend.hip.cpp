@@ -17,16 +17,22 @@
 #include "ink_vision.h"
 #include "ink_hip_ops.hip.h"
 #include "ink_hip_tree.hip.h"
+#include "ink_hip_moe_topup.hip.h"
 #include "ink_hip_blaslt.hpp"
 #include "ink_hip_hybrid.hpp"
 #include "ink_hip_r9700_state.hpp"
 #include "ink_hip_strixhalo_megakernel.hip.h"
 #include "ink_hip_df2.hip.h"
+#include "strata/core/ink_kv_rule.hpp"
 #include "strata/hip_uma_guard.hpp"
 #include "strata/inkling2/inkling2_loop.hpp"
 #include "strata/platform/cgroup_mem.hpp"
 #include "strata/platform/commit.hpp"
 #include "strata/quant/sk_codecs.hpp"
+#include "strata/core/vmm.hpp"
+#include "../ink_elastic_sec4.hpp"
+#include "strata/platform/vram_guard.hpp"
+#include "strata/platform/vram_guard_driver.hpp"
 #if defined(__linux__)
 #include "strata/platform/numa_balancing.hpp"
 #endif
@@ -225,6 +231,21 @@ static bool hip_ok(hipError_t e, const char* ctx, std::string& err) {
     return false;
 }
 
+// Where an elastic (virtual-memory) K/V pool gets its 2 MiB chunks (the backend: chunks other programs left free above a floor, chunks the expert pool
+// donated). reserve_chunks makes `n` chunks available (it may take them from the coldest experts) or says no; take_chunk then hands them out.
+struct KvChunkSource {
+    virtual ~KvChunkSource() = default;
+    virtual bool reserve_chunks(int64_t n, hipStream_t st, size_t min_free_headroom) = 0;
+    virtual strata::core::VmmChunk take_chunk() = 0;
+};
+
+// A VmmRange that can sit in a std::vector: the pools are resized (moved) before init() reserves anything, so moving only ever sees an empty range.
+struct VmmRangeBox : strata::core::VmmRange {
+    VmmRangeBox() = default;
+    VmmRangeBox(VmmRangeBox&&) noexcept {}
+    VmmRangeBox& operator=(VmmRangeBox&&) noexcept { return *this; }
+};
+
 // Growable on-demand GPU Paged KV Pool for ONE visit (SWA or Global) across all max_slots!
 struct VisitKvPool {
     bool is_swa = true;
@@ -248,19 +269,41 @@ struct VisitKvPool {
     GpuBuffer k_scales;
     GpuBuffer v_scales;
 
-    void release() {
-        free_gpu_buffer(d_pt);
+    // Elastic K/V (STRATA_INK_KV_VMM, global pools of a discrete card): the whole address range is reserved once, 2 MiB chunks are mapped as pages are
+    // needed. The base never moves (no copy, no new graph), the pool grows without the 3x peak of realloc + copy, and the chunks can come from the experts.
+    bool vmm = false;
+    int vmm_max_pages = 0;
+    KvChunkSource* src = nullptr;
+    VmmRangeBox r_k, r_v, r_ks, r_vs;
+
+    size_t page_bytes() const noexcept { return static_cast<size_t>(kKvPageTokens) * kv_dim * (is_fp8 ? 1u : 2u); }
+    size_t scale_page_bytes() const noexcept { return static_cast<size_t>(kKvPageTokens) * sizeof(float); }
+
+    void drop_pool_buffers() {
+        if (vmm) {
+            k_pool = GpuBuffer{}; v_pool = GpuBuffer{}; k_scales = GpuBuffer{}; v_scales = GpuBuffer{};
+            r_k.release(); r_v.release(); r_ks.release(); r_vs.release();
+            vmm = false;
+            return;
+        }
         free_gpu_buffer(k_pool);
         free_gpu_buffer(v_pool);
         free_gpu_buffer(k_scales);
         free_gpu_buffer(v_scales);
+    }
+
+    void release() {
+        free_gpu_buffer(d_pt);
+        drop_pool_buffers();
         free_pages.clear();
         h_pt.clear();
         cap_pages = used_pages = 0;
         host_offload = false;
+        src = nullptr;
+        vmm_max_pages = 0;
     }
 
-    bool init(bool swa, bool fp8, bool uma, int n_slots, int max_pages, int kvd, std::string& err) {
+    bool init(bool swa, bool fp8, bool uma, int n_slots, int max_pages, int kvd, std::string& err, KvChunkSource* chunk_src = nullptr) {
         release();
         is_swa = swa;
         is_fp8 = fp8;
@@ -271,7 +314,116 @@ struct VisitKvPool {
         kv_dim = kvd;
         h_pt.assign(static_cast<size_t>(max_slots) * max_pages_per_slot, -1);
         pt_dirty = true;
+        if (chunk_src != nullptr && !swa && !uma && strata::core::vmm_available()) {
+            const uint64_t tot_pages = static_cast<uint64_t>(max_slots) * static_cast<uint64_t>(max_pages_per_slot);
+            if (r_k.reserve(tot_pages * page_bytes()) && r_v.reserve(tot_pages * page_bytes()) &&
+                (!fp8 || (r_ks.reserve(tot_pages * scale_page_bytes()) && r_vs.reserve(tot_pages * scale_page_bytes())))) {
+                vmm = true;
+                vmm_max_pages = static_cast<int>(std::min<uint64_t>(tot_pages, 0x7fffffffu));
+                src = chunk_src;
+                k_pool.dev_ptr = r_k.base();
+                v_pool.dev_ptr = r_v.base();
+                if (fp8) { k_scales.dev_ptr = r_ks.base(); v_scales.dev_ptr = r_vs.base(); }
+            } else {
+                r_k.release(); r_v.release(); r_ks.release(); r_vs.release();
+            }
+        }
         return hip_ok(alloc_gpu_buffer(d_pt, h_pt.size() * sizeof(int32_t), is_uma), "kv d_pt alloc", err);
+    }
+
+    // Maps chunks so that `pages` pages fit in every range; false when the chunks are not there (what was mapped stays mapped).
+    bool map_pages_vmm(int pages, hipStream_t st, size_t headroom) {
+        const uint64_t gran = strata::core::vmm_granularity();
+        const int64_t n_k = static_cast<int64_t>((static_cast<uint64_t>(pages) * page_bytes() + gran - 1) / gran);
+        const int64_t n_s = is_fp8 ? static_cast<int64_t>((static_cast<uint64_t>(pages) * scale_page_bytes() + gran - 1) / gran) : 0;
+        const int64_t add = 2 * std::max<int64_t>(0, n_k - r_k.mapped_count()) + 2 * std::max<int64_t>(0, n_s - r_ks.mapped_count());
+        if (add > 0) {
+            if (!src->reserve_chunks(add, st, headroom)) return false;
+            auto take = [this] { return src->take_chunk(); };
+            if (!r_k.map_range(0, n_k, take) || !r_v.map_range(0, n_k, take)) return false;
+            if (is_fp8 && (!r_ks.map_range(0, n_s, take) || !r_vs.map_range(0, n_s, take))) return false;
+        }
+        return true;
+    }
+
+    void refresh_vmm_view() {
+        const uint64_t gran = strata::core::vmm_granularity();
+        // pages that fit in every range, counted from the start (chunks are mapped front to back)
+        auto front = [&](const strata::core::VmmRange& r) { int64_t n = 0; while (r.mapped(n)) ++n; return static_cast<uint64_t>(n) * gran; };
+        const uint64_t kb = std::min(front(r_k), front(r_v));
+        uint64_t cap = kb / page_bytes();
+        k_pool.bytes = v_pool.bytes = static_cast<size_t>(kb);
+        if (is_fp8) {
+            const uint64_t sb = std::min(front(r_ks), front(r_vs));
+            cap = std::min<uint64_t>(cap, sb / scale_page_bytes());
+            k_scales.bytes = v_scales.bytes = static_cast<size_t>(sb);
+        }
+        cap_pages = static_cast<int>(std::min<uint64_t>(cap, static_cast<uint64_t>(vmm_max_pages)));
+    }
+
+    // Unmaps the chunks behind the first `keep_pages` pages and hands them to `give` (nothing is copied; the caller knows no slot holds a page above that).
+    template <class Give>
+    int64_t trim_vmm(int keep_pages, Give give) {
+        if (!vmm) return 0;
+        const uint64_t gran = strata::core::vmm_granularity();
+        auto keep = [&](uint64_t per_page) { return static_cast<int64_t>((static_cast<uint64_t>(keep_pages) * per_page + gran - 1) / gran); };
+        int64_t freed = 0;
+        auto cut = [&](strata::core::VmmRange& r, int64_t from) {
+            for (int64_t c = r.chunks() - 1; c >= from; --c) {
+                const strata::core::VmmChunk h = r.unmap(c);
+                if (h != 0) { give(h); ++freed; }
+            }
+        };
+        cut(r_k, keep(page_bytes())); cut(r_v, keep(page_bytes()));
+        if (is_fp8) { cut(r_ks, keep(scale_page_bytes())); cut(r_vs, keep(scale_page_bytes())); }
+        refresh_vmm_view();
+        return freed;
+    }
+
+    bool grow_vmm(int min_pages, hipStream_t st, size_t headroom) {
+        const int step = std::max(128, min_pages / 8);
+        const int want = std::min(vmm_max_pages, std::max(min_pages, cap_pages + step));
+        bool ok = map_pages_vmm(want, st, headroom);
+        if (!ok && want > min_pages) ok = map_pages_vmm(min_pages, st, headroom);
+        refresh_vmm_view();
+        return cap_pages >= min_pages;
+    }
+
+    // The chunks are not there: the same last resort as before (this pool moves to host-mapped pinned memory), keeping what it holds.
+    bool spill_vmm(int min_pages, hipStream_t st, std::string& err) {
+        const int new_cap = std::min(std::max(min_pages, cap_pages + 32), std::max(min_pages, vmm_max_pages));
+        GpuBuffer nk, nv, nks, nvs;
+        int cap = new_cap;
+        if (!try_alloc_pool_buffers(cap, true, nk, nv, nks, nvs)) {
+            (void)hipGetLastError();
+            cap = min_pages;
+            if (!try_alloc_pool_buffers(cap, true, nk, nv, nks, nvs)) {
+                err = "[ink-hip] kv grow failed in both VRAM and host-mapped pinned memory";
+                return false;
+            }
+        }
+        if (cap_pages > 0) {
+            const size_t old_b = static_cast<size_t>(cap_pages) * page_bytes();
+            bool ok = hipMemcpyAsync(nk.dev_ptr, k_pool.dev_ptr, old_b, hipMemcpyDefault, st) == hipSuccess &&
+                      hipMemcpyAsync(nv.dev_ptr, v_pool.dev_ptr, old_b, hipMemcpyDefault, st) == hipSuccess;
+            if (ok && is_fp8) {
+                const size_t old_sc = static_cast<size_t>(cap_pages) * scale_page_bytes();
+                ok = hipMemcpyAsync(nks.dev_ptr, k_scales.dev_ptr, old_sc, hipMemcpyDefault, st) == hipSuccess &&
+                     hipMemcpyAsync(nvs.dev_ptr, v_scales.dev_ptr, old_sc, hipMemcpyDefault, st) == hipSuccess;
+            }
+            if (!ok || hipStreamSynchronize(st) != hipSuccess) {
+                free_gpu_buffer(nk); free_gpu_buffer(nv); free_gpu_buffer(nks); free_gpu_buffer(nvs);
+                err = "[ink-hip] kv spill copy failed";
+                return false;
+            }
+        }
+        drop_pool_buffers();
+        k_pool = nk; v_pool = nv; k_scales = nks; v_scales = nvs;
+        cap_pages = cap;
+        host_offload = true;
+        ++pool_gen;
+        std::fprintf(stderr, "[ink-hip] Global KV pool: the card has no chunks left for it (experts at their floor) -> spilled to host-mapped pinned KV (cap=%d pages)\n", cap);
+        return true;
     }
 
     void free_slot_pages(int slot) {
@@ -309,6 +461,10 @@ struct VisitKvPool {
     }
 
     bool grow_pool(int min_pages, hipStream_t st, std::string& err, size_t min_vram_headroom = 0) {
+        if (vmm) {
+            if (grow_vmm(min_pages, st, min_vram_headroom)) return true;
+            return spill_vmm(min_pages, st, err);
+        }
         const int max_total_pages = std::max(min_pages, max_slots * max_pages_per_slot);
         const size_t elem_b = is_fp8 ? 1u : 2u;
         const size_t page_b = static_cast<size_t>(kKvPageTokens) * kv_dim * elem_b;
@@ -524,6 +680,51 @@ struct GpuVisionState {
     }
 };
 
+// ---- elastic experts: the exact lane of a decode visit (B == 1) ----
+// An expert that left the card lives in a pinned host arena the card can read. A layer that lost experts keeps its table (body == nullptr for them);
+// before the MoE kernels of a visit the router's picks are looked up: every pick that is not on the card is copied into one of a few staging slots and a copy
+// of the layer's table (the step table) points at the slot. The MoE kernels then run exactly as for a resident expert (same kernels, same bytes, same bits),
+// graph capture included (no host decision is made, the picks are read on the card).
+struct ElasticColdEnt {
+    const uint8_t* src;   // device-visible address of the host copy, nullptr = the expert is on the card
+    uint32_t bytes;
+    uint32_t pad;
+};
+
+__global__ void __launch_bounds__(128) k_elastic_stage_plan(const GpuExpertDesc* tbl, const ElasticColdEnt* cold, const int32_t* tk_i, int n_pick,
+                                                            GpuExpertDesc* step, int32_t* plan, uint8_t* stage, size_t slot_bytes, int n_slots, int n_experts) {
+    const int t = threadIdx.x;
+    if (t < n_experts) step[t] = tbl[t];
+    if (t < n_slots) plan[t] = -1;
+    __syncthreads();
+    if (t == 0) {
+        int cnt = 0;
+        for (int k = 0; k < n_pick; ++k) {
+            const int e = tk_i[k];
+            if (e < 0 || e >= n_experts) continue;
+            if (step[e].body != nullptr || cold[e].src == nullptr) continue;   // on the card, or already given a slot by an earlier pick
+            if (cnt < n_slots) {
+                plan[cnt] = e;
+                step[e].body = stage + static_cast<size_t>(cnt) * slot_bytes;
+                ++cnt;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_elastic_stage_copy(const ElasticColdEnt* cold, const int32_t* plan, uint8_t* stage, size_t slot_bytes) {
+    const int e = plan[blockIdx.y];
+    if (e < 0) return;
+    const uint8_t* src = cold[e].src;
+    const uint32_t n = cold[e].bytes;
+    uint8_t* dst = stage + static_cast<size_t>(blockIdx.y) * slot_bytes;
+    const uint32_t n16 = n >> 4;
+    const uint4* s4 = reinterpret_cast<const uint4*>(src);
+    uint4* d4 = reinterpret_cast<uint4*>(dst);
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n16; i += gridDim.x * blockDim.x) d4[i] = s4[i];
+    if (blockIdx.x == 0 && threadIdx.x < (n & 15u)) dst[(n16 << 4) + threadIdx.x] = src[(n16 << 4) + threadIdx.x];
+}
+
 class HipBackend final : public InkBackend {
 public:
     ~HipBackend() override { cleanup(); }
@@ -562,8 +763,14 @@ public:
 
     // The one batched multi-slot speculative hook of the shared serve loop (ink_backend.h); the R9700 and the Strix Halo each implement it.
     bool supports_batched_dspark() const noexcept override {
-        if (r9700_ != nullptr) return r9700_->cfg.spec_opt && max_slots_ > 1;
+        // The default set runs the 0.2.23 batched multi-slot drafter step (copied from base 8db8753d5; it needs the candidate rows); p620: without it the DFlash 2 default is 17% slower in steady C64 decode than base. EXACT does not.
+        if (r9700_ != nullptr) return !r9700_->cfg.exact && r9700_->cfg.spec_opt && max_slots_ > 1 && (r9700_v2() || r9700_->cfg.cand_rows);
         return halo_ && halo_->cfg.c64_spec && !halo_->cfg.exact_mode && has_dspark_;
+    }
+
+    int max_macro_prefill_tokens() const noexcept override {
+        if (r9700_v2() && r9700_->cfg.prefill_chunk > 0) return r9700_->cfg.prefill_chunk;
+        return 0;
     }
 
     bool prefers_async_prompt_ckpt() const noexcept override {
@@ -572,7 +779,11 @@ public:
     }
 
     int preferred_prefill_cap_with_decoders() const noexcept override {
-        return (r9700_ != nullptr && r9700_->cfg.async_ckpt) ? 256 : 0;
+        if (r9700_ != nullptr) {
+            if (r9700_v2() && max_slots_ >= 16 && r9700_->cfg.prefill_chunk > 0) return r9700_->cfg.prefill_chunk;
+            if (r9700_->cfg.async_ckpt) return 256;
+        }
+        return 0;
     }
 
     bool supports_bco_prewarm() const noexcept override {
@@ -820,6 +1031,13 @@ public:
                                         false
 #endif
         );
+        // HIP reports WGPs, not CUs, on RDNA (an R9700's 64 CUs read as 32), so a big discrete card lands in the <= 36 class (2048).
+        // STRATA_INK_MAX_PREFILL_CHUNK=N sets the cap by hand.
+        if (const char* ev = std::getenv("STRATA_INK_MAX_PREFILL_CHUNK"); ev && std::atoi(ev) >= 64) {
+            guard_.max_prefill_chunk = std::atoi(ev);
+        }
+        std::fprintf(stderr, "[ink-hip] dispatch guard: max_prefill_chunk %d (cu_count %d as HIP reports it)\n",
+                     guard_.max_prefill_chunk, mem_info_.cu_count);
 
         // Opt-in AMD Radeon AI PRO R9700 32GB (gfx1201) fast/exact path (STRICTLY OFF by default!)
         if (r9700::master_requested()) {
@@ -827,21 +1045,63 @@ public:
             if (rcfg.enabled) {
                 r9700_ = std::make_unique<r9700::R9700State>();
                 r9700_->cfg = rcfg;
-                if (opts.parallel >= 16) {
-                    // Conserve VRAM for C16..C64 KV pools so maximum Global/SWA FP8 KV stays in GDDR6!
-                    r9700_->cfg.prefill_chunk = std::min(r9700_->cfg.prefill_chunk, 512);
-                    guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
+                // The DEFAULT set (the 0.2.23 set: not EXACT, no fast kernel set) has a memory-safe chunk rule (owner 2026-11-30, measured on p620 at 32K prompts):
+                //  - STRATA_INK_R9700_CHUNK written out: honored (up to 16384), no rule, no guard.
+                //  - 16 and more slots: 512 per step, as 0.2.23 and base 8db8753d5 (the big chunk gave no speed at P=16: 1277 s against 1275 s, and cost VRAM).
+                //  - 2..15 slots: 2048 per step, as 0.2.23 and base.
+                //  - one slot: 8192 (0.2.23 ran 8192 as well; prompts read 1.74x faster than 0.2.23 through the chunk attention, same tokens), unless the VRAM guard below (after the load, one slot only)
+                //    says the card is too full.
+                const bool r9700_default_set = !r9700_->cfg.exact && !r9700_->cfg.v2;
+                const bool r9700_chunk_explicit = r9700::detail::env_set("STRATA_INK_R9700_CHUNK");
+                // Candidate rows (the on-GPU top-128 rows): the same slot split as the chunk rule (owner 2026-11-30, p620). Off at 1..4 slots, where they cost 1.6% of DFlash 2 decode against base
+                // with identical tokens; on above 4 slots, where they are worth 7 to 9% at C64 (the fast kernel set and EXACT keep them on). STRATA_INK_R9700_CAND written out always wins.
+                if (!r9700_->cfg.exact && !r9700_->cfg.fast_kernels) {
+                    if (r9700::detail::env_set("STRATA_INK_R9700_CAND")) r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + " (STRATA_INK_R9700_CAND written out)";
+                    else {
+                        r9700_->cfg.cand_rows = r9700_->cfg.v2 || opts.parallel > 1;   // v2: a fast switch set by hand keeps them on, as before
+                        r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + (opts.parallel > 1 ? " (2 or more slots: the batched drafter step needs them)" : " (one slot)");
+                    }
+                } else {
+                    r9700_cand_note_ = std::string("candidate rows ") + (r9700_->cfg.cand_rows ? "on" : "off") + (r9700_->cfg.exact ? " (EXACT)" : " (fast kernel set)");
+                }
+                if (r9700_default_set && rcfg.prefill_chunk > 0) {
+                    if (r9700_chunk_explicit) {
+                        r9700_->cfg.prefill_chunk = rcfg.prefill_chunk;
+                        guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, rcfg.prefill_chunk);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step: STRATA_INK_R9700_CHUNK written out wins over the default rule; %s\n", rcfg.prefill_chunk, r9700_cand_note_.c_str());
+                    } else if (opts.parallel >= 16) {
+                        r9700_->cfg.prefill_chunk = std::min(rcfg.prefill_chunk, 512);
+                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (default rule: 16 or more parallel slots, as 0.2.23; STRATA_INK_R9700_CHUNK=N written out or --fast-kernels changes it); %s\n", r9700_cand_note_.c_str());
+                    } else {
+                        const int big = (opts.parallel > 1) ? std::min(rcfg.prefill_chunk, 2048) : rcfg.prefill_chunk;
+                        r9700_->cfg.prefill_chunk = big;
+                        guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, big);
+                        if (opts.parallel == 1 && big > 512) r9700_chunk_pending_ = big;   // the VRAM guard decides after the load, where the free VRAM is known; it logs the mode
+                        else std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, as 0.2.23); %s\n", big, opts.parallel, opts.parallel == 1 ? "" : "s", r9700_cand_note_.c_str());
+                    }
+                } else if (opts.parallel >= 16) {
+                    if (r9700_->cfg.exact || !r9700_->cfg.v2) {   // EXACT: 512 per step at 16+ users, as in 0.2.23
+                        r9700_->cfg.prefill_chunk = std::min(r9700_->cfg.prefill_chunk, 512);
+                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
+                    } else {
+                        // One step's scratch is about 0.45 MiB per token (7.5 GiB at 16384 tokens, allocated after the experts took the card): the default is 2048 tokens
+                        // (about 1 GiB), as for 2..15 users. STRATA_INK_R9700_CHUNK set explicitly (up to 16384) is honored, and a failed scratch allocation
+                        // retries in smaller pieces (shrink_cuts_after_oom).
+                        const int cap_c = std::min(rcfg.prefill_chunk, r9700::detail::env_set("STRATA_INK_R9700_CHUNK") ? 16384 : 2048);
+                        r9700_->cfg.prefill_chunk = cap_c;
+                        guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
+                    }
                 } else if (rcfg.prefill_chunk > 0) {
                     const int cap_c = (opts.parallel > 1) ? std::min(rcfg.prefill_chunk, 2048) : rcfg.prefill_chunk;
                     r9700_->cfg.prefill_chunk = cap_c;
                     guard_.max_prefill_chunk = std::max(guard_.max_prefill_chunk, cap_c);
                 }
                 std::fprintf(stderr,
-                             "[ink-hip] R9700 opt-in active (mode=%s, fp8_trunk=%d, fp8_moe=%d, tree_fp8=%d, fused_attn=%d, fixed_swa=%d, nt_mall=%d, spec=%d, async_ckpt=%d, cand=%d, chunk=%d)\n",
-                             r9700_->cfg.exact ? "EXACT" : "FAST",
-                             (int)r9700_->cfg.fp8_trunk, (int)r9700_->cfg.fp8_moe, (int)r9700_->cfg.tree_fp8_moe,
-                             (int)r9700_->cfg.fused_rel_attn, (int)r9700_->cfg.fixed_swa_ring, (int)r9700_->cfg.nt_mall,
-                             (int)r9700_->cfg.spec_opt, (int)r9700_->cfg.async_ckpt, (int)r9700_->cfg.cand_rows,
+                             "[ink-hip] R9700 opt-in active (mode=%s, q8_trunk=%d, gqa4=%d, kcoal=%d, q4_scr=%d, df2_fast=%d, fp8_moe=%d, chunk=%d)\n",
+                             r9700_->cfg.exact ? "EXACT" : (r9700_->cfg.v2 ? "FAST" : "DEFAULT (0.2.23 set)"),
+                             (int)r9700_->cfg.q8_trunk, (int)r9700_->cfg.gqa4_attn, (int)r9700_->cfg.kcoal_moe,
+                             (int)r9700_->cfg.q4_screen, (int)r9700_->cfg.df2_fast, (int)r9700_->cfg.fp8_moe,
                              r9700_->cfg.prefill_chunk);
             }
         }
@@ -871,17 +1131,33 @@ public:
                          (int)halo_->npu_probe.directml_present, (int)halo_->npu_probe.xrt_present);
         }
 
-        // Auto-select FP8_E4M3 KV when high concurrency (>= 16) on <= 32 GiB GPU. The K/V stays FP16 on the 8 / 10 / 12 GB cards (it was FP8 there before 0.2.23: the teacher-forced
-        // KL of the CUDA 8 / 12 GB rows shows the FP8 K/V is the costly part of a small-card setup); the post-load check below still picks FP8 when the FP16 K/V does not fit.
-        // STRATA_HIP_KV_FP8_SMALL=1 brings the old default back.
+        // The K/V type for `--kv auto`: the 0.2.23 rule, unchanged (owner, 2026-12-01: FP16 on AMD, because FP8 costs the R9700 7% decode at 4K and 17% at 32K): FP16, and FP8 from 16 slots
+        // on a card of 36 GiB or less (strata/core/ink_kv_rule.hpp states it). The 0.2.23 extras stay: STRATA_HIP_KV_FP8_SMALL=1 gives the 13 GiB and smaller discrete cards the FP8 K/V,
+        // the Strix Halo FP8_KV_C64 set takes it from 16 slots, and the post-load check below still picks FP8 when the FP16 K/V does not fit. An explicit --kv wins.
         default_kv_dtype_ = opts.kv_dtype;
-        const bool kv_fp8_small = std::getenv("STRATA_HIP_KV_FP8_SMALL") && std::getenv("STRATA_HIP_KV_FP8_SMALL")[0] == '1';
-        if (opts.kv_dtype_auto &&
-            ((opts.parallel >= 16 && mem_info_.effective_total_bytes <= 36ULL * 1073741824ULL) ||
-             (kv_fp8_small && !mem_info_.is_uma && mem_info_.effective_total_bytes <= 13ULL * 1073741824ULL) ||
-             (halo_ && halo_->cfg.fp8_kv_c64 && opts.parallel >= 16))) {
-            default_kv_dtype_ = KvDtype::FP8_E4M3;
+        std::string kv_why = "--kv given";
+        if (opts.kv_dtype_auto) {
+            strata::core::InkKvAutoIn ai;
+            ai.parallel = opts.parallel;
+            ai.vram_bytes = static_cast<unsigned long long>(mem_info_.effective_total_bytes);
+            ai.fp8_by_default = false;
+            ai.fp8_from_slots = strata::core::kKvManySlots;
+            ai.fp8_slots_card_cap = strata::core::kKvManySlotsCardBytes;
+            ai.fp16_why = "AMD default: FP16 (FP8 from 16 slots on a card of 36 GiB or less; --kv fp8 asks for it)";
+            const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(ai);
+            default_kv_dtype_ = ao.kind == strata::core::InkKvKind::FP8 ? KvDtype::FP8_E4M3 : KvDtype::FP16;
+            kv_why = ao.why;
+            const bool kv_fp8_small = std::getenv("STRATA_HIP_KV_FP8_SMALL") && std::getenv("STRATA_HIP_KV_FP8_SMALL")[0] == '1';
+            if (default_kv_dtype_ == KvDtype::FP16 && kv_fp8_small && !mem_info_.is_uma && mem_info_.effective_total_bytes <= 13ULL * 1073741824ULL) {
+                default_kv_dtype_ = KvDtype::FP8_E4M3;
+                kv_why = "STRATA_HIP_KV_FP8_SMALL=1 on a card of 13 GiB or less";
+            } else if (default_kv_dtype_ == KvDtype::FP16 && halo_ && halo_->cfg.fp8_kv_c64 && opts.parallel >= 16) {
+                default_kv_dtype_ = KvDtype::FP8_E4M3;
+                kv_why = "Strix Halo FP8_KV_C64 set, --parallel " + std::to_string(opts.parallel) + " >= 16";
+            }
         }
+        std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("hip", default_kv_dtype_ == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16,
+                                                                      !opts.kv_dtype_auto, kv_why).c_str());
         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
         max_ctx_ = std::max(256, opts.max_ctx);
         // SWA KV ring. forward_batch_chunk stores K/V of all B batch tokens before attention reads the ring, so a
@@ -1021,6 +1297,14 @@ public:
         }
 
         // Pre-normalize static ShortConv weights to [C, 4] (lag 3..0) -> upload to GPU
+        // Prefill chunks of 64 <= B <= STRATA_INK_TOPUP_MAXB rows: int8 grouped-MoE kernels with 8 waves across the
+        // columns (bit-identical to the BM=128 int8 kernels). STRATA_INK_TOPUP_MOE=1 enables (default off).
+        topup_moe_ = false;
+        if (const char* ev = std::getenv("STRATA_INK_TOPUP_MOE")) topup_moe_ = (std::atoi(ev) != 0);
+        topup_maxb_ = 256;
+        if (const char* ev = std::getenv("STRATA_INK_TOPUP_MAXB")) topup_maxb_ = std::max(64, std::atoi(ev));
+        if (topup_moe_)
+            std::fprintf(stderr, "[ink-hip] STRATA_INK_TOPUP_MOE: prefill chunks of 64..%d rows use the 8-wave int8 grouped MoE kernels\n", topup_maxb_);
         for (int il = 0; il < c_.n_phys; ++il) {
             const std::string p = "model.llm.layers." + std::to_string(il);
             auto upload_sc = [&](const std::string& key, const std::vector<float>& vec) -> bool {
@@ -1083,6 +1367,414 @@ public:
                     trunk_qkvrg_[il] = cat;
                 }
             }
+        }
+
+        // R9700 FAST v2: Outlier-Protected Q8_g32 + Exact Col-2027 Dense Trunk (saves 586-704 MiB VRAM BEFORE DFlash 2 & expert arena!)
+        // + Full-200K Q4_g32 Unembed Screen (259 MiB, shared by target decode, C64 CandRows, tree verify, and DFlash 2 head!)
+        if (r9700_v2() && c_.hidden == 2304 &&
+            ((c_.n_head * c_.head_dim) & 63) == 0 && (c_.n_head * c_.head_dim) <= 4096) {
+            const int D_tr = c_.hidden;
+            const int q_d = c_.n_head * c_.head_dim;
+            const int r_d = c_.n_head * c_.d_rel;
+            const int kv_d = c_.n_kv * c_.head_dim;
+            const int tot_qkvrg = 2 * q_d + r_d + 2 * kv_d;
+            if (r9700_->cfg.q8_trunk) {
+                r9700_->q8_qkvrg.resize(c_.n_phys);
+                r9700_->q8_wo.resize(c_.n_phys);
+                bool all_q8_ok = true;
+                auto build_q8_pin = [&](const uint16_t* bf_p, int N, int K, int pin_col, r9700::Q8PinMatrix& out) -> bool {
+                    if (!bf_p || (K & 31) != 0) return false;
+                    if (alloc_gpu_buffer(out.d_q8, static_cast<size_t>(N) * K, false) != hipSuccess ||
+                        alloc_gpu_buffer(out.d_sc, static_cast<size_t>(N) * (K >> 5) * sizeof(half_t), false) != hipSuccess ||
+                        alloc_gpu_buffer(out.d_pin, static_cast<size_t>(N) * sizeof(float), false) != hipSuccess) {
+                        (void)hipGetLastError();
+                        out.release();
+                        return false;
+                    }
+                    r9700::k_r9700_quant_bf16_to_q8_pin<<<N, 256, 0, stream_>>>(
+                        bf_p, reinterpret_cast<int8_t*>(out.d_q8.dev_ptr),
+                        reinterpret_cast<half_t*>(out.d_sc.dev_ptr),
+                        reinterpret_cast<float*>(out.d_pin.dev_ptr), N, K, pin_col);
+                    out.N = N; out.K = K; out.pin_col = pin_col; out.ready = true;
+                    return true;
+                };
+                for (int il = 0; il < c_.n_phys && all_q8_ok; ++il) {
+                    const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
+                    auto it_wo = trunk_bf16_.find(wo_k);
+                    if (!trunk_qkvrg_[il].dev_ptr || it_wo == trunk_bf16_.end() || !it_wo->second.dev_ptr) {
+                        all_q8_ok = false;
+                        break;
+                    }
+                    if (!build_q8_pin(reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr), tot_qkvrg, D_tr, 2027, r9700_->q8_qkvrg[il]) ||
+                        !build_q8_pin(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr), D_tr, q_d, -1, r9700_->q8_wo[il])) {
+                        all_q8_ok = false;
+                        break;
+                    }
+                }
+                (void)hipStreamSynchronize(stream_);
+                if (all_q8_ok) {
+                    r9700_->q8_trunk_ready = true;
+                    if (r9700_->cfg.sf4_trunk) {
+                        r9700_->sf4_qkvrg.resize(c_.n_phys);
+                        r9700_->sf4_wo.resize(c_.n_phys);
+                        bool all_sf4_ok = true;
+                        auto build_sf4_pin = [&](const uint16_t* bf_p, int N, int K, int pin_col, r9700::Sf4PinMatrix& out) -> bool {
+                            if (!bf_p || (K & 31) != 0) return false;
+                            if (alloc_gpu_buffer(out.d_p, static_cast<size_t>(N) * (K >> 1), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_s, static_cast<size_t>(N) * (K >> 4), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_outer, static_cast<size_t>(N) * sizeof(float), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_pin, static_cast<size_t>(N) * sizeof(float), false) != hipSuccess) {
+                                (void)hipGetLastError();
+                                out.release();
+                                return false;
+                            }
+                            r9700::k_r9700_quant_bf16_to_sf4_pin<<<N, 256, 0, stream_>>>(
+                                bf_p, out.d_p.dev_ptr, out.d_s.dev_ptr,
+                                reinterpret_cast<float*>(out.d_outer.dev_ptr),
+                                reinterpret_cast<float*>(out.d_pin.dev_ptr), N, K, pin_col);
+                            out.N = N; out.K = K; out.pin_col = pin_col; out.ready = true;
+                            return true;
+                        };
+                        for (int il = 0; il < c_.n_phys && all_sf4_ok; ++il) {
+                            // Keep drafter-tapped physical layers (5, 11, 17, 23) in Q8_g32 so DFlash 2 acceptance stays 100%!
+                            if (il == 5 || il == 11 || il == 17 || il == 23) continue;
+                            const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
+                            auto it_wo = trunk_bf16_.find(wo_k);
+                            if (!trunk_qkvrg_[il].dev_ptr || it_wo == trunk_bf16_.end() || !it_wo->second.dev_ptr ||
+                                !build_sf4_pin(reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr), tot_qkvrg, D_tr, 2027, r9700_->sf4_qkvrg[il]) ||
+                                !build_sf4_pin(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr), D_tr, q_d, -1, r9700_->sf4_wo[il])) {
+                                all_sf4_ok = false;
+                                break;
+                            }
+                        }
+                        (void)hipStreamSynchronize(stream_);
+                        if (all_sf4_ok) {
+                            r9700_->sf4_trunk_ready = true;
+                        } else {
+                            for (auto& sm : r9700_->sf4_qkvrg) sm.release();
+                            for (auto& sm : r9700_->sf4_wo) sm.release();
+                            r9700_->sf4_qkvrg.clear();
+                            r9700_->sf4_wo.clear();
+                        }
+                    }
+                    if (!r9700_->sf4_trunk_ready && r9700_->cfg.q4_gvwo && max_slots_ <= 16) {
+                        r9700_->q4_gv.resize(c_.n_phys);
+                        r9700_->q4_wo.resize(c_.n_phys);
+                        bool all_q4_ok = true;
+                        auto build_q4_wo = [&](const uint16_t* bf_p, int N, int K, int pin_col, r9700::Q4PinMatrix& out) -> bool {
+                            if (!bf_p || (K & 31) != 0) return false;
+                            if (alloc_gpu_buffer(out.d_q4, static_cast<size_t>(N) * (K >> 1), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_sc, static_cast<size_t>(N) * (K >> 5) * sizeof(half_t), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_pin, static_cast<size_t>(N) * sizeof(float), false) != hipSuccess) {
+                                (void)hipGetLastError();
+                                out.release();
+                                return false;
+                            }
+                            r9700::k_r9700_quant_bf16_to_q4_pin<<<N, 256, 0, stream_>>>(
+                                bf_p, out.d_q4.dev_ptr, reinterpret_cast<half_t*>(out.d_sc.dev_ptr),
+                                reinterpret_cast<float*>(out.d_pin.dev_ptr), N, K, pin_col);
+                            out.N = N; out.K = K; out.pin_col = pin_col; out.ready = true;
+                            return true;
+                        };
+                        auto build_q4_gv = [&](const uint16_t* bf_cat, r9700::Q4PinMatrix& out) -> bool {
+                            if (!bf_cat || (D_tr & 31) != 0) return false;
+                            const int N_gv = q_d + kv_d;
+                            if (alloc_gpu_buffer(out.d_q4, static_cast<size_t>(N_gv) * (D_tr >> 1), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_sc, static_cast<size_t>(N_gv) * (D_tr >> 5) * sizeof(half_t), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_pin, static_cast<size_t>(N_gv) * sizeof(float), false) != hipSuccess) {
+                                (void)hipGetLastError();
+                                out.release();
+                                return false;
+                            }
+                            // Rows [0, q_d): gate_attn (starts at q_d + r_d in trunk_qkvrg_)
+                            r9700::k_r9700_quant_bf16_to_q4_pin<<<q_d, 256, 0, stream_>>>(
+                                bf_cat + static_cast<size_t>(q_d + r_d) * D_tr,
+                                out.d_q4.dev_ptr,
+                                reinterpret_cast<half_t*>(out.d_sc.dev_ptr),
+                                reinterpret_cast<float*>(out.d_pin.dev_ptr),
+                                q_d, D_tr, 2027);
+                            // Rows [q_d, q_d + kv_d): wv_dv (starts at 2*q_d + r_d + kv_d in trunk_qkvrg_)
+                            r9700::k_r9700_quant_bf16_to_q4_pin<<<kv_d, 256, 0, stream_>>>(
+                                bf_cat + static_cast<size_t>(2 * q_d + r_d + kv_d) * D_tr,
+                                out.d_q4.dev_ptr + static_cast<size_t>(q_d) * (D_tr >> 1),
+                                reinterpret_cast<half_t*>(out.d_sc.dev_ptr) + static_cast<size_t>(q_d) * (D_tr >> 5),
+                                reinterpret_cast<float*>(out.d_pin.dev_ptr) + q_d,
+                                kv_d, D_tr, 2027);
+                            out.N = N_gv; out.K = D_tr; out.pin_col = 2027; out.ready = true;
+                            return true;
+                        };
+                        for (int il = 0; il < c_.n_phys && all_q4_ok; ++il) {
+                            // Keep drafter-tapped physical layers (5, 11, 17, 23) 100% in Q8_g32!
+                            if (il == 5 || il == 11 || il == 17 || il == 23) continue;
+                            const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
+                            auto it_wo = trunk_bf16_.find(wo_k);
+                            if (!trunk_qkvrg_[il].dev_ptr || it_wo == trunk_bf16_.end() || !it_wo->second.dev_ptr ||
+                                !build_q4_gv(reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr), r9700_->q4_gv[il]) ||
+                                !build_q4_wo(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr), D_tr, q_d, -1, r9700_->q4_wo[il])) {
+                                all_q4_ok = false;
+                                break;
+                            }
+                        }
+                        (void)hipStreamSynchronize(stream_);
+                        if (all_q4_ok) {
+                            r9700_->q4_gvwo_ready = true;
+                        } else {
+                            for (auto& fm : r9700_->q4_gv) fm.release();
+                            for (auto& fm : r9700_->q4_wo) fm.release();
+                            r9700_->q4_gv.clear();
+                            r9700_->q4_wo.clear();
+                        }
+                    }
+                    if (!r9700_->sf4_trunk_ready && !r9700_->q4_gvwo_ready && r9700_->cfg.q4_gatea && max_slots_ <= 16) {
+                        r9700_->q4_gatea.resize(c_.n_phys);
+                        bool all_q4ga_ok = true;
+                        if (r9700_->cfg.q6_trunk && max_slots_ <= 8) all_q4ga_ok = false;
+                        for (int il = 0; il < c_.n_phys && all_q4ga_ok; ++il) {
+                            if (il == 5 || il == 11 || il == 17 || il == 23) continue;
+                            if (!trunk_qkvrg_[il].dev_ptr) { all_q4ga_ok = false; break; }
+                            auto& out = r9700_->q4_gatea[il];
+                            if (alloc_gpu_buffer(out.d_q4, static_cast<size_t>(q_d) * (D_tr >> 1), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_sc, static_cast<size_t>(q_d) * (D_tr >> 5) * sizeof(half_t), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_pin, static_cast<size_t>(q_d) * sizeof(float), false) != hipSuccess) {
+                                (void)hipGetLastError();
+                                out.release();
+                                all_q4ga_ok = false;
+                                break;
+                            }
+                            const uint16_t* bf_ga = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr) + static_cast<size_t>(q_d + r_d) * D_tr;
+                            r9700::k_r9700_quant_bf16_to_q4_pin<<<q_d, 256, 0, stream_>>>(
+                                bf_ga, out.d_q4.dev_ptr, reinterpret_cast<half_t*>(out.d_sc.dev_ptr),
+                                reinterpret_cast<float*>(out.d_pin.dev_ptr), q_d, D_tr, 2027);
+                            out.N = q_d; out.K = D_tr; out.pin_col = 2027; out.ready = true;
+                        }
+                        (void)hipStreamSynchronize(stream_);
+                        if (all_q4ga_ok) {
+                            r9700_->q4_gatea_ready = true;
+                        } else {
+                            for (auto& fm : r9700_->q4_gatea) fm.release();
+                            r9700_->q4_gatea.clear();
+                        }
+                    }
+                    if (!r9700_->sf4_trunk_ready && !r9700_->q4_gvwo_ready && !r9700_->q4_gatea_ready &&
+                        r9700_->cfg.q6_trunk && max_slots_ <= 8) {
+                        const bool want_q5    = r9700_->cfg.q5_trunk;
+                        const bool want_q5_wo = r9700_->cfg.q5_wo;
+                        if (want_q5)    r9700_->q5_qkvrg.resize(c_.n_phys);
+                        else            r9700_->q6_qkvrg.resize(c_.n_phys);
+                        if (want_q5_wo) r9700_->q5_wo.resize(c_.n_phys);
+                        else            r9700_->q6_wo.resize(c_.n_phys);
+                        bool all_q6_ok = true;
+                        auto build_q5_pin = [&](const uint16_t* bf_p, int N, int K, int pin_col, r9700::Q5PinMatrix& out) -> bool {
+                            if (!bf_p || (K & 31) != 0) return false;
+                            const int n_rblk  = (N + 7) / 8;
+                            const int n_kstep = ((K >> 5) + 7) / 8;
+                            const size_t n_cells = static_cast<size_t>(n_rblk) * static_cast<size_t>(n_kstep) * 64u;
+                            if (alloc_gpu_buffer(out.d_lo, n_cells * 16u, false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_hi, n_cells * 4u, false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_sc, n_cells * sizeof(half_t), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_pin, static_cast<size_t>(n_rblk * 8) * sizeof(float), false) != hipSuccess) {
+                                (void)hipGetLastError();
+                                out.release();
+                                return false;
+                            }
+                            (void)hipMemsetAsync(out.d_lo.dev_ptr, 0, out.d_lo.bytes, stream_);
+                            (void)hipMemsetAsync(out.d_hi.dev_ptr, 0, out.d_hi.bytes, stream_);
+                            (void)hipMemsetAsync(out.d_sc.dev_ptr, 0, out.d_sc.bytes, stream_);
+                            (void)hipMemsetAsync(out.d_pin.dev_ptr, 0, out.d_pin.bytes, stream_);
+                            r9700::k_r9700_quant_bf16_to_q5_pin_tiled<8, 8><<<N, 256, 0, stream_>>>(
+                                bf_p, out.d_lo.dev_ptr, out.d_hi.dev_ptr,
+                                reinterpret_cast<half_t*>(out.d_sc.dev_ptr),
+                                reinterpret_cast<float*>(out.d_pin.dev_ptr), N, K, pin_col);
+                            out.N = N; out.K = K; out.pin_col = pin_col; out.ready = true;
+                            return true;
+                        };
+                        auto build_q6_pin = [&](const uint16_t* bf_p, int N, int K, int pin_col,
+                                                int r_cta, int k_lanes, int q4_r0, int q4_r1,
+                                                r9700::Q6PinMatrix& out) -> bool {
+                            if (!bf_p || (K & 31) != 0) return false;
+                            const int n_rblk   = (N + r_cta - 1) / r_cta;
+                            const int n_kstep  = ((K >> 5) + k_lanes - 1) / k_lanes;
+                            const int q4_rblks = (q4_r1 > q4_r0) ? ((q4_r1 - q4_r0) / r_cta) : 0;
+                            const int n_hi_rb  = std::max(1, n_rblk - q4_rblks);
+                            const size_t n_cells    = static_cast<size_t>(n_rblk) * static_cast<size_t>(n_kstep) * 64u;
+                            const size_t n_hi_cells = static_cast<size_t>(n_hi_rb) * static_cast<size_t>(n_kstep) * 64u;
+                            if (alloc_gpu_buffer(out.d_lo, n_cells * 16u, false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_hi, n_hi_cells * 8u, false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_sc, n_cells * sizeof(half_t), false) != hipSuccess ||
+                                alloc_gpu_buffer(out.d_pin, static_cast<size_t>(n_rblk * r_cta) * sizeof(float), false) != hipSuccess) {
+                                (void)hipGetLastError();
+                                out.release();
+                                return false;
+                            }
+                            (void)hipMemsetAsync(out.d_lo.dev_ptr, 0, out.d_lo.bytes, stream_);
+                            (void)hipMemsetAsync(out.d_hi.dev_ptr, 0, out.d_hi.bytes, stream_);
+                            (void)hipMemsetAsync(out.d_sc.dev_ptr, 0, out.d_sc.bytes, stream_);
+                            (void)hipMemsetAsync(out.d_pin.dev_ptr, 0, out.d_pin.bytes, stream_);
+                            if (r_cta == 4 && k_lanes == 16) {
+                                r9700::k_r9700_quant_bf16_to_q6_pin_tiled<4, 16><<<N, 256, 0, stream_>>>(
+                                    bf_p, out.d_lo.dev_ptr, out.d_hi.dev_ptr,
+                                    reinterpret_cast<half_t*>(out.d_sc.dev_ptr),
+                                    reinterpret_cast<float*>(out.d_pin.dev_ptr), N, K, pin_col, q4_r0, q4_r1);
+                            } else {
+                                r9700::k_r9700_quant_bf16_to_q6_pin_tiled<8, 8><<<N, 256, 0, stream_>>>(
+                                    bf_p, out.d_lo.dev_ptr, out.d_hi.dev_ptr,
+                                    reinterpret_cast<half_t*>(out.d_sc.dev_ptr),
+                                    reinterpret_cast<float*>(out.d_pin.dev_ptr), N, K, pin_col, q4_r0, q4_r1);
+                            }
+                            out.N = N; out.K = K; out.pin_col = pin_col; out.ready = true;
+                            return true;
+                        };
+                        const bool q6_taps = r9700::detail::parse_env_truthy("STRATA_INK_R9700_Q6_TAPS", false);
+                        for (int il = 0; il < c_.n_phys && all_q6_ok; ++il) {
+                            const bool is_tap_il = (il == 5 || il == 11 || il == 17 || il == 23);
+                            if (il == 23 || (!q6_taps && is_tap_il)) continue;
+                            const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
+                            auto it_wo = trunk_bf16_.find(wo_k);
+                            if (!trunk_qkvrg_[il].dev_ptr || it_wo == trunk_bf16_.end() || !it_wo->second.dev_ptr) {
+                                all_q6_ok = false;
+                                break;
+                            }
+                            const bool ga_q4_il = (!want_q5 && r9700_->cfg.q4_gatea && !is_tap_il && ((q_d & 7) == 0) && ((r_d & 7) == 0));
+                            const bool qkv_ok = want_q5
+                                ? build_q5_pin(reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr), tot_qkvrg, D_tr, 2027, r9700_->q5_qkvrg[il])
+                                : build_q6_pin(reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr), tot_qkvrg, D_tr, 2027,
+                                               8, 8, ga_q4_il ? (q_d + r_d) : -1, ga_q4_il ? (2 * q_d + r_d) : -1, r9700_->q6_qkvrg[il]);
+                            const bool wo_ok = want_q5_wo
+                                ? build_q5_pin(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr), D_tr, q_d, -1, r9700_->q5_wo[il])
+                                : build_q6_pin(reinterpret_cast<const uint16_t*>(it_wo->second.dev_ptr), D_tr, q_d, -1,
+                                               4, 16, -1, -1, r9700_->q6_wo[il]);
+                            if (!qkv_ok || !wo_ok) {
+                                all_q6_ok = false;
+                                break;
+                            }
+                        }
+                        (void)hipStreamSynchronize(stream_);
+                        if (all_q6_ok) {
+                            r9700_->q6_trunk_ready = true;
+                            r9700_->q5_trunk_ready = want_q5;
+                            r9700_->q5_wo_ready    = want_q5_wo;
+                            if (!want_q5 && r9700_->cfg.q4_gatea && ((q_d & 7) == 0) && ((r_d & 7) == 0)) {
+                                r9700_->q4_gatea_ready = true;
+                            }
+                        } else {
+                            for (auto& q5 : r9700_->q5_qkvrg) q5.release();
+                            for (auto& q5 : r9700_->q5_wo) q5.release();
+                            for (auto& q6 : r9700_->q6_qkvrg) q6.release();
+                            for (auto& q6 : r9700_->q6_wo) q6.release();
+                            r9700_->q5_qkvrg.clear();
+                            r9700_->q5_wo.clear();
+                            r9700_->q6_qkvrg.clear();
+                            r9700_->q6_wo.clear();
+                        }
+                    }
+                    // Build Q8_g32 + exact Col-2027 Router [128, 2304] & Q8_g32 Loop Controllers [64, 4608] / [2304, 128]
+                    if (D_tr == 2304 && c_.n_experts == 128) {
+                        r9700_->q8_router.resize(c_.n_phys);
+                        bool router_ok = true;
+                        for (int il = 0; il < c_.n_phys && router_ok; ++il) {
+                            const std::string gk = "model.llm.layers." + std::to_string(il) + ".mlp.gate.weight";
+                            auto it_g = trunk_bf16_.find(gk);
+                            if (it_g == trunk_bf16_.end() || !it_g->second.dev_ptr ||
+                                !build_q8_pin(reinterpret_cast<const uint16_t*>(it_g->second.dev_ptr), c_.n_experts, D_tr, 2027, r9700_->q8_router[il])) {
+                                router_ok = false;
+                            }
+                        }
+                        (void)hipStreamSynchronize(stream_);
+                        if (router_ok) {
+                            r9700_->q8_router_ready = true;
+                        } else {
+                            for (auto& qr : r9700_->q8_router) qr.release();
+                            r9700_->q8_router.clear();
+                        }
+                    }
+                    if (D_tr == 2304 && c_.gate_rank == 64 && c_.core_end > c_.core_start) {
+                        r9700_->q8_ctrl_down.resize(4 * c_.n_phys);
+                        r9700_->q8_ctrl_gf.resize(4 * c_.n_phys);
+                        bool ctrl_ok = true;
+                        const char* cnames[4] = {"attn", "k", "v", "mlp"};
+                        for (int il = c_.core_start; il < c_.core_end && ctrl_ok; ++il) {
+                            for (int ch = 0; ch < 4 && ctrl_ok; ++ch) {
+                                const std::string cp = "model.llm.layers." + std::to_string(il) + ".controllers." + cnames[ch];
+                                auto it_d = trunk_bf16_.find(cp + ".down_weight");
+                                auto it_g = trunk_bf16_.find(cp + ".gain_weight");
+                                auto it_f = trunk_bf16_.find(cp + ".forget_weight");
+                                if (it_d == trunk_bf16_.end() || it_g == trunk_bf16_.end() || it_f == trunk_bf16_.end()) {
+                                    ctrl_ok = false;
+                                    break;
+                                }
+                                if (!build_q8_pin(reinterpret_cast<const uint16_t*>(it_d->second.dev_ptr), 64, 2 * D_tr, -1, r9700_->q8_ctrl_down[4 * il + ch])) {
+                                    ctrl_ok = false;
+                                    break;
+                                }
+                                auto& gf = r9700_->q8_ctrl_gf[4 * il + ch];
+                                if (alloc_gpu_buffer(gf.d_q8, static_cast<size_t>(D_tr) * 128u, false) != hipSuccess ||
+                                    alloc_gpu_buffer(gf.d_sc, static_cast<size_t>(D_tr) * sizeof(float4), false) != hipSuccess) {
+                                    (void)hipGetLastError();
+                                    gf.release();
+                                    ctrl_ok = false;
+                                    break;
+                                }
+                                r9700::k_r9700_quant_ctrl_gf_q8<<<D_tr, 64, 0, stream_>>>(
+                                    reinterpret_cast<const uint16_t*>(it_g->second.dev_ptr),
+                                    reinterpret_cast<const uint16_t*>(it_f->second.dev_ptr),
+                                    reinterpret_cast<int8_t*>(gf.d_q8.dev_ptr),
+                                    reinterpret_cast<float4*>(gf.d_sc.dev_ptr), D_tr);
+                                gf.D = D_tr; gf.rank = 64; gf.ready = true;
+                            }
+                        }
+                        (void)hipStreamSynchronize(stream_);
+                        if (ctrl_ok) {
+                            r9700_->q8_ctrl_ready = true;
+                        } else {
+                            for (auto& cd : r9700_->q8_ctrl_down) cd.release();
+                            for (auto& cg : r9700_->q8_ctrl_gf) cg.release();
+                            r9700_->q8_ctrl_down.clear();
+                            r9700_->q8_ctrl_gf.clear();
+                        }
+                    }
+                    for (int il = 0; il < c_.n_phys; ++il) {
+                        free_gpu_buffer(trunk_qkvrg_[il]);
+                        const std::string wo_k = "model.llm.layers." + std::to_string(il) + ".attn.wo_ud.weight";
+                        auto it_wo = trunk_bf16_.find(wo_k);
+                        if (it_wo != trunk_bf16_.end()) {
+                            free_gpu_buffer(it_wo->second);
+                            trunk_bf16_.erase(it_wo);
+                        }
+                    }
+                } else {
+                    for (auto& qm : r9700_->q8_qkvrg) qm.release();
+                    for (auto& qm : r9700_->q8_wo) qm.release();
+                    r9700_->q8_qkvrg.clear();
+                    r9700_->q8_wo.clear();
+                }
+            }
+            if (r9700_->cfg.q4_screen && packed_trunk_.count("model.llm.unembed.weight") > 0) {
+                const int V_u = c_.vocab_unpadded;
+                const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
+                if (alloc_gpu_buffer(r9700_->d_screen_q4_full, static_cast<size_t>(V_u) * (D_tr >> 1), false) == hipSuccess &&
+                    alloc_gpu_buffer(r9700_->d_screen_sc32_full, static_cast<size_t>(V_u) * (D_tr >> 5) * sizeof(half_t), false) == hipSuccess) {
+                    r9700::k_r9700_build_unembed_q4_g32<<<(V_u + 7) / 8, 256, 0, stream_>>>(
+                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                        r9700_->d_screen_q4_full.dev_ptr,
+                        reinterpret_cast<half_t*>(r9700_->d_screen_sc32_full.dev_ptr),
+                        V_u, D_tr);
+                    (void)hipStreamSynchronize(stream_);
+                    r9700_->screen_q4_full_vocab = V_u;
+                    (void)r9700_->ensure_q8_act(64);
+                    (void)r9700_->ensure_scr_cand(64);
+                } else {
+                    (void)hipGetLastError();
+                    free_gpu_buffer(r9700_->d_screen_q4_full);
+                    free_gpu_buffer(r9700_->d_screen_sc32_full);
+                    r9700_->screen_q4_full_vocab = 0;
+                }
+            }
+            std::fprintf(stderr, "[ink-hip] R9700 FAST v15 init: q8_trunk=%d q6_trunk=%d q4_gatea=%d q5_trunk=%d q5_wo=%d w2_1exp=%d q8_router=%d q8_ctrl=%d coda_sf4=%d (q_dim=%d, inter=%d, gqa=%d) q4_screen_vocab=%d\n",
+                         r9700_->q8_trunk_ready ? 1 : 0, r9700_->q6_trunk_ready ? 1 : 0, r9700_->q4_gatea_ready ? 1 : 0, r9700_->q5_trunk_ready ? 1 : 0,
+                         r9700_->q5_wo_ready ? 1 : 0, r9700_->cfg.w2_1exp ? 1 : 0,
+                         r9700_->q8_router_ready ? 1 : 0, r9700_->q8_ctrl_ready ? 1 : 0,
+                         r9700_->cfg.coda_sf4 ? 1 : 0,
+                         q_d, c_.inter, (c_.n_kv > 0 ? c_.n_head / c_.n_kv : 0), r9700_->screen_q4_full_vocab);
         }
 
         // 2. Load embedded DSpark tensors to GPU if present & enabled
@@ -1221,9 +1913,10 @@ public:
             // at a quarter of the card: 32 clients need 32 slots; a plan without them ended with "scratch alloc: out of memory" at the first batch).
             // (#6878: a slot's SWA pools grow past position swa_win up to the ring, which the slot estimate does not count.)
             const bool est_dspark_kv = has_dspark_ && !(r9700_ && max_slots_ >= 16);
+            const int est_ctx_cap = (r9700_v2() && max_slots_ >= 16 && default_kv_dtype_ == KvDtype::FP8_E4M3) ? 1536 : 4096;
             const size_t kv_est =
-                (estimate_slot_bytes(std::min(max_ctx_, 4096), default_kv_dtype_, est_dspark_kv).total_bytes() +
-                 static_cast<size_t>(c_.n_swa_visits) * static_cast<size_t>(std::max(0, std::min(swa_ring_, std::min(max_ctx_, 4096)) - c_.swa_win)) *
+                (estimate_slot_bytes(std::min(max_ctx_, est_ctx_cap), default_kv_dtype_, est_dspark_kv).total_bytes() +
+                 static_cast<size_t>(c_.n_swa_visits) * static_cast<size_t>(std::max(0, std::min(swa_ring_, std::min(max_ctx_, est_ctx_cap)) - c_.swa_win)) *
                      2u * static_cast<size_t>(c_.n_kv * c_.head_dim) * (default_kv_dtype_ == KvDtype::FP8_E4M3 ? 1u : 2u)) *
                 static_cast<size_t>(max_slots_);
             ink2::BatchGeom bg;
@@ -1249,6 +1942,8 @@ public:
             if (hipMemGetInfo(&fr_now, &tot_now) == hipSuccess) {
                 uint64_t eff_fr = fr_now, eff_tot = tot_now;
                 effective_uma_memory(mem_info_.is_uma, fr_now, tot_now, eff_fr, eff_tot);
+                // The OS / desktop reserve stays in (it was 0 for R9700 FAST at --parallel >= 16): on a card that other programs share, the arena must leave it free. The KV estimate
+                // of 1536 tokens per slot (FP8 KV, >= 16 slots) is kept: it is what lets all experts stay in the card, and a KV pool that outgrows it ends the run with the pool's own error.
                 const size_t keep = mem_info_.reserve_bytes + kv_est + scratch_est + (768ULL << 20);
                 const size_t by_free = eff_fr > keep ? static_cast<size_t>(eff_fr - keep) : 0u;
                 if (by_free < vram_budget) {
@@ -1493,8 +2188,41 @@ public:
         } else if (arena_bytes > 0) {
             // #6711: one contiguous arena can still fail on a discrete card whose free VRAM is fragmented or capped by the driver (Windows WDDM). Give up the
             // coldest GPU-planned experts in 5% steps (they go to the RAM tier, or the SSD tier when RAM is short) and try again, instead of failing the start.
-            hipError_t arena_err = alloc_gpu_buffer(expert_gpu_arena_, arena_bytes, mem_info_.is_uma);
-            while (arena_err == hipErrorOutOfMemory && !mem_info_.is_uma && !gpu_plan.empty() && arena_bytes > (1ULL << 30)) {
+            // Elastic expert pool (STRATA_INK_ELASTIC_EXPERTS, ink_elastic_sec4.hpp): when every expert is in the card the arena is one virtual-memory range
+            // (same bytes, same offsets, packed in load order), so its tail can be given to the K/V chunk by chunk when the K/V needs the room. Anything else
+            // (hybrid, dual GPU, UMA, the in-place coda transcode) keeps the plain allocation below.
+            bool arena_in_pool = false;
+            if (gpu_plan.size() == n_dir && ram_plan.empty() && !ep2_active_ && !mem_info_.is_uma && !(r9700_ && r9700_->cfg.coda_sf4) &&
+                strata::ink::InkElasticSec4Pool::env_enabled() && strata::core::vmm_available()) {
+                std::vector<strata::ink::InkElasticSlot> slots;
+                slots.reserve(gpu_plan.size());
+                for (uint16_t idx : gpu_plan) {
+                    strata::ink::InkElasticSlot s;
+                    s.key = static_cast<int>(idx);
+                    s.body_off = expert_gpu_offset_[idx];
+                    s.body_bytes = static_cast<uint32_t>(dir[idx].body_bytes);
+                    s.gu_code = dir[idx].gu_code_id;
+                    s.dn_code = dir[idx].dn_code_id;
+                    slots.push_back(s);
+                }
+                if (elastic_.init_vmm(arena_bytes, arena_bytes, slots)) {
+                    elastic_.heat().init(c_.n_phys, c_.n_experts, c_.core_start, c_.core_end, model.vram_load_order);
+                    expert_gpu_arena_ = GpuBuffer{};
+                    expert_gpu_arena_.dev_ptr = elastic_.base();
+                    expert_gpu_arena_.bytes = arena_bytes;
+                    arena_in_pool = true;
+                    elastic_max_body_ = max_exp_bytes;
+                    std::fprintf(stderr, "[ink-hip] elastic expert pool: %zu experts, %.2f GiB in %lld chunks of %.0f MiB (virtual memory; the K/V may take chunks from the coldest experts)\n",
+                                 gpu_plan.size(), static_cast<double>(arena_bytes) / 1073741824.0, static_cast<long long>(elastic_.mapped_chunks()),
+                                 static_cast<double>(elastic_.granularity()) / 1048576.0);
+                } else {
+                    elastic_.release();
+                    (void)hipGetLastError();
+                }
+            }
+            hipError_t arena_err = hipSuccess;
+            if (!arena_in_pool) arena_err = alloc_gpu_buffer(expert_gpu_arena_, arena_bytes, mem_info_.is_uma);
+            while (!arena_in_pool && arena_err == hipErrorOutOfMemory && !mem_info_.is_uma && !gpu_plan.empty() && arena_bytes > (1ULL << 30)) {
                 (void)hipGetLastError();
                 const size_t target = arena_bytes - std::max<size_t>(arena_bytes / 20, 256ULL << 20);
                 size_t dropped = 0;
@@ -1737,12 +2465,77 @@ public:
                 if (!hip_ok(hipSetDevice(gpu0_id_), "hipSetDevice restore0 tbl", err)) return false;
             }
         }
+        {   // which expert codecs the layers have (the FP8 prompt-row MoE and the K-coalesced decode MoE run on the SF4 / MX8 layers only): one line, nothing else changes
+            int cg[4] = {0, 0, 0, 0}, cd[4] = {0, 0, 0, 0};
+            for (int il = 0; il < c_.n_phys; ++il) { ++cg[layer_gu_class_[il] & 3]; ++cd[layer_dn_class_[il] & 3]; }
+            std::fprintf(stderr, "[ink-hip] expert codec classes over %d layers: gate_up S_K %d / SF4 %d / MX8 %d / other (GGUF or mixed) %d; down S_K %d / SF4 %d / MX8 %d / other %d\n",
+                         (int)c_.n_phys, cg[0], cg[1], cg[2], cg[3], cd[0], cd[1], cd[2], cd[3]);
+        }
         if (ep2_active_) {
             std::fprintf(stderr,
                          "[ink-hip] Dual-GPU EP2 active: GPU%d (%s, %zu exp, %.2f GiB) + GPU%d (%s, %zu exp, %.2f GiB), RAM=%zu | split=%.2f p2p=%s\n",
                          gpu0_id_, mem_info_.device_name, gpu_plan.size(), arena_bytes / 1073741824.0,
                          gpu1_id_, peer_mem_info_.device_name, peer_gpu_plan.size(), peer_arena_bytes / 1073741824.0,
                          ram_plan.size(), ep_split_, ep2_p2p_ ? "on" : "pinned");
+        }
+
+        // Opt-in R9700 load-time MX8 -> CODE_SF4 in-place transcode on non-tapped Coda layers (L20..22, preserves L23 in MX8!)
+        if (r9700_v2() && r9700_->cfg.coda_sf4 && !ep2_active_ &&
+            (c_.hidden & 31) == 0 && (c_.inter & 31) == 0) {
+            const int D_e = c_.hidden;
+            const int I_e = c_.inter;
+            const int N13 = 2 * I_e;
+            const size_t sf4_gu_b = static_cast<size_t>(N13) * (D_e >> 1) + static_cast<size_t>(N13) * (D_e >> 4);
+            const size_t sf4_dn_off = 16u + sf4_gu_b;
+            const size_t sf4_dn_b = static_cast<size_t>(D_e) * (I_e >> 1) + static_cast<size_t>(D_e) * (I_e >> 4);
+            const size_t sf4_tot_b = sf4_dn_off + sf4_dn_b;
+            const size_t mx8_tot_b = static_cast<size_t>(N13) * D_e + static_cast<size_t>(N13) * (D_e >> 5) +
+                                     static_cast<size_t>(D_e) * I_e + static_cast<size_t>(D_e) * (I_e >> 5);
+            GpuBuffer d_tmp_sf4, d_max_bits;
+            if (sf4_tot_b <= mx8_tot_b &&
+                alloc_gpu_buffer(d_tmp_sf4, sf4_tot_b, false) == hipSuccess &&
+                alloc_gpu_buffer(d_max_bits, 2 * sizeof(uint32_t), false) == hipSuccess) {
+                int n_transcoded = 0;
+                for (int il = 0; il < c_.n_phys; ++il) {
+                    if (il == 5 || il == 11 || il == 17 || il == 23) continue;
+                    if (!layer_all_gpu_[il] || layer_gu_class_[il] != 2 || layer_dn_class_[il] != 2) continue;
+                    for (int e = 0; e < c_.n_experts; ++e) {
+                        auto& gd = h_layer_exps_[il][e];
+                        const uint8_t* w13_m = gd.body;
+                        const uint8_t* s13_m = w13_m + static_cast<size_t>(N13) * D_e;
+                        const uint8_t* w2_m  = gd.body + gd.dn_offset;
+                        const uint8_t* s2_m  = w2_m + static_cast<size_t>(D_e) * I_e;
+                        uint32_t* mb = reinterpret_cast<uint32_t*>(d_max_bits.dev_ptr);
+                        float* hdr_p = reinterpret_cast<float*>(d_tmp_sf4.dev_ptr);
+                        uint8_t* p13 = d_tmp_sf4.dev_ptr + 16;
+                        uint8_t* c13 = p13 + static_cast<size_t>(N13) * (D_e >> 1);
+                        uint8_t* p2  = d_tmp_sf4.dev_ptr + sf4_dn_off;
+                        uint8_t* c2  = p2 + static_cast<size_t>(D_e) * (I_e >> 1);
+                        (void)hipMemsetAsync(mb, 0, 2 * sizeof(uint32_t), stream_);
+                        r9700::k_r9700_mx8_find_max<<<N13, 256, 0, stream_>>>(w13_m, s13_m, mb + 0, N13, D_e);
+                        r9700::k_r9700_mx8_find_max<<<D_e, 256, 0, stream_>>>(w2_m, s2_m, mb + 1, D_e, I_e);
+                        r9700::k_r9700_mx8_to_sf4<<<N13, 256, 0, stream_>>>(w13_m, s13_m, mb + 0, hdr_p + 0, p13, c13, N13, D_e);
+                        r9700::k_r9700_mx8_to_sf4<<<D_e, 256, 0, stream_>>>(w2_m, s2_m, mb + 1, hdr_p + 2, p2, c2, D_e, I_e);
+                        (void)hipMemcpyAsync(const_cast<uint8_t*>(gd.body), d_tmp_sf4.dev_ptr, sf4_tot_b, hipMemcpyDeviceToDevice, stream_);
+                        gd.dn_offset = static_cast<uint32_t>(sf4_dn_off);
+                        gd.gu_code = CODE_SF4;
+                        gd.dn_code = CODE_SF4;
+                    }
+                    (void)hipMemcpyAsync(d_layer_exps_[il].dev_ptr, h_layer_exps_[il].data(),
+                                         h_layer_exps_[il].size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_);
+                    layer_gu_class_[il] = 1;
+                    layer_dn_class_[il] = 1;
+                    ++n_transcoded;
+                }
+                (void)hipStreamSynchronize(stream_);
+                if (n_transcoded > 0) {
+                    std::fprintf(stderr, "[ink-hip] R9700 coda_sf4 transcoded %d non-tapped Coda layers in-place (0 extra VRAM)\n", n_transcoded);
+                }
+            } else {
+                (void)hipGetLastError();
+            }
+            free_gpu_buffer(d_tmp_sf4);
+            free_gpu_buffer(d_max_bits);
         }
 
         // 4. Initialize GPU Paged KV pools & 48-Visit ShortConv BF16 pools
@@ -1773,6 +2566,7 @@ public:
                     std::fprintf(stderr,
                                  "[ink-hip] Auto-selected FP8_E4M3 KV cache (post-load free=%.0f MiB, FP16 KV need=%.0f MiB for ctx=%d x slots=%d)\n",
                                  post_free / 1048576.0, fp16_kv_need / 1048576.0, max_ctx_, max_slots_);
+                    std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("hip", strata::core::InkKvKind::FP8, false, "the FP16 K/V does not fit next to the experts").c_str());
                 }
                 const bool tight_vram = (post_free < (2560ULL << 20))
 #if defined(_WIN32)
@@ -1788,7 +2582,29 @@ public:
                                      tight_chunk, post_free / 1048576.0);
                     }
                 }
+                // R9700 default-set VRAM guard: the big prefill chunk needs more scratch than the 512 one (measured 5.66 GiB at chunk 8192, one slot, 32K prompt: peak 26.21 against 20.55 GiB;
+                // about 0.9 GiB at chunk 2048 and 4 slots). Keep it only when the free VRAM after start-up covers that extra scratch (5.7 GiB scaled by the extra tokens) plus 2 GiB.
+                if (r9700_ && r9700_chunk_pending_ > 0) {
+                    const int big = r9700_chunk_pending_;
+                    r9700_chunk_pending_ = 0;
+                    const double free_gib = static_cast<double>(post_free) / 1073741824.0;
+                    const double need_gib = 5.7 * static_cast<double>(big - 512) / (8192.0 - 512.0) + 2.0;
+                    if (free_gib < need_gib) {
+                        r9700_->cfg.prefill_chunk = 512;
+                        guard_.max_prefill_chunk = std::min(guard_.max_prefill_chunk, 512);
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk 512 per step (VRAM guard: %.2f GiB free after start-up, the chunk of %d needs %.2f GiB; STRATA_INK_R9700_CHUNK=N written out overrides); %s\n",
+                                     free_gib, big, need_gib, r9700_cand_note_.c_str());
+                    } else {
+                        std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, %.2f GiB free after start-up, needs %.2f GiB); %s\n",
+                                     big, opts.parallel, opts.parallel == 1 ? "" : "s", free_gib, need_gib, r9700_cand_note_.c_str());
+                    }
+                }
             }
+        }
+        if (r9700_ && r9700_chunk_pending_ > 0) {   // free VRAM could not be read: keep the big chunk, say so
+            std::fprintf(stderr, "[ink-hip] R9700 prefill chunk %d per step (default rule: %d parallel slot%s, free VRAM not readable); %s\n",
+                         r9700_chunk_pending_, opts.parallel, opts.parallel == 1 ? "" : "s", r9700_cand_note_.c_str());
+            r9700_chunk_pending_ = 0;
         }
         const bool is_fp8 = (default_kv_dtype_ == KvDtype::FP8_E4M3);
 
@@ -1797,8 +2613,28 @@ public:
             if (!swa_pools_[i].init(true, is_fp8, mem_info_.is_uma, max_slots_, max_swa_pages, kv_dim, err)) return false;
         }
         glob_pools_.resize(c_.n_global_visits);
+        {
+            const char* kv_vmm_env = std::getenv("STRATA_INK_KV_VMM");
+            kv_vmm_on_ = !(kv_vmm_env && kv_vmm_env[0] == '0') && !mem_info_.is_uma && !ep2_active_ && strata::core::vmm_available();
+        }
         for (int i = 0; i < c_.n_global_visits; ++i) {
-            if (!glob_pools_[i].init(false, is_fp8, mem_info_.is_uma, max_slots_, max_glob_pages, kv_dim, err)) return false;
+            if (!glob_pools_[i].init(false, is_fp8, mem_info_.is_uma, max_slots_, max_glob_pages, kv_dim, err, kv_vmm_on_ ? &kv_src_ : nullptr)) return false;
+        }
+        if (kv_vmm_on_ && !glob_pools_.empty() && glob_pools_[0].vmm) {
+            std::fprintf(stderr, "[ink-hip] elastic K/V: the %d global pools reserve %.2f GiB of address space and map %.0f MiB chunks as the context grows (free floor %.0f MiB%s)\n",
+                         c_.n_global_visits,
+                         static_cast<double>(c_.n_global_visits) * 2.0 * static_cast<double>(glob_pools_[0].vmm_max_pages) * static_cast<double>(glob_pools_[0].page_bytes()) / 1073741824.0,
+                         static_cast<double>(strata::core::vmm_granularity()) / 1048576.0, static_cast<double>(kv_free_floor_bytes()) / 1048576.0,
+                         elastic_.active() ? ", the coldest experts give chunks when the card is full" : "");
+        } else {
+            kv_vmm_on_ = false;
+            const char* off_env = std::getenv("STRATA_INK_KV_VMM");
+            const char* off_env2 = std::getenv("STRATA_INK_ELASTIC_EXPERTS");
+            if (!(off_env && off_env[0] == '0') && !(off_env2 && off_env2[0] == '0')) {
+                std::fprintf(stderr, "[ink-hip] elastic K/V and expert pool: off (%s); the K/V and the experts are allocated as before\n",
+                             mem_info_.is_uma ? "this GPU shares system memory with the CPU: there is no card memory to give back"
+                                              : (ep2_active_ ? "two GPUs (EP2)" : "virtual memory is not available here (ROCm older than 6, gfx906, or STRATA_HIP_VMM=0)"));
+            }
         }
 
         const size_t kv_all_b = static_cast<size_t>(c_.n_visits) * max_slots_ * 3 * kv_dim * sizeof(uint16_t);
@@ -1857,10 +2693,10 @@ public:
                 }
             }
 
-            // 2. Native FP8_E4M3FN dense trunk (FAST mode only; ~110 MiB total, skipped if VRAM very tight)
+            // 2. Native FP8_E4M3FN dense trunk (legacy fallback only when Q8_g32 trunk is disabled)
             size_t free_now = 0, tot_now = 0;
             (void)hipMemGetInfo(&free_now, &tot_now);
-            if (r9700_->cfg.fp8_trunk && free_now >= (1536ULL << 20)) {
+            if (!r9700_->q8_trunk_ready && r9700_->cfg.fp8_trunk && free_now >= (1536ULL << 20)) {
                 if (r9700_->fp8_blaslt.init(stream_)) {
                     std::fprintf(stderr, "[ink-hip] R9700 FP8 hipBLASLt Tensile GEMM active (233 TFLOP/s gfx1201)\n");
                 }
@@ -1894,7 +2730,7 @@ public:
                 };
                 for (int il = 0; il < c_.n_phys; ++il) {
                     const bool tapped_il = r9700_tap_layer(il);
-                    if (tapped_il && max_slots_ <= 16 && !r9700_taps_fp8_env()) continue;   // the layers whose output the drafter taps keep their shipped format (acceptance)
+                    if (tapped_il && max_slots_ <= 16 && !r9700_taps_fp8_env()) continue;
                     if (trunk_qkvrg_[il].dev_ptr) {
                         quant_add(reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr), tot_qkvrg, D, true);
                         if (tapped_il && !r9700_taps_fp8_env()) { const uint16_t* wq = reinterpret_cast<const uint16_t*>(trunk_qkvrg_[il].dev_ptr); r9700_tap_ws_.insert(wq); r9700_tap_ws_.insert(wq + static_cast<size_t>(qrg_n) * D); r9700_tap_ws_.insert(wq + static_cast<size_t>(qrg_n + kv_dim) * D); }
@@ -1908,26 +2744,48 @@ public:
                 }
             }
 
-            // 2b. High-concurrency (C16..C64) bounded VRAM reserve: let KV pools grow cleanly on demand while
-            // keeping >= 768 MiB free so amdgpu TTM never silently migrates VRAM to GTT/system RAM!
-            // (Avoid over-preallocating 4096-tok Global KV pools up front for short-prompt C64 requests.)
-
-            // 3. Persistent BM=16/64/128 active-tile MoE queue buffers (16 KB!)
-            if (r9700_->cfg.fp8_moe || r9700_->cfg.spec_opt) {
+            // 3. Persistent BM=16/64/128 active-tile & K-coalesced MoE queue buffers + self-resetting CTA sync counters
+            if (r9700_->cfg.fp8_moe || r9700_->cfg.kcoal_moe || r9700_->cfg.spec_opt) {
                 (void)alloc_gpu_buffer(r9700_->d_moe_tiles, 4096u * sizeof(r9700::MoeTile16), false);
-                (void)alloc_gpu_buffer(r9700_->d_moe_meta, 4u * sizeof(int32_t), false);
+                (void)alloc_gpu_buffer(r9700_->d_moe_small_eids, 128u * sizeof(int32_t), false);
+                (void)alloc_gpu_buffer(r9700_->d_moe_meta, 8u * sizeof(int32_t), false);
+            }
+            if (r9700_v2()) {
+                if (alloc_gpu_buffer(r9700_->d_sync_cnt, 256u * sizeof(uint32_t), false) == hipSuccess) {
+                    (void)hipMemsetAsync(r9700_->d_sync_cnt.dev_ptr, 0, r9700_->d_sync_cnt.bytes, stream_);
+                }
+                if (alloc_gpu_buffer(r9700_->d_ctrl_ss, 64u * sizeof(float), false) == hipSuccess) {
+                    (void)hipMemsetAsync(r9700_->d_ctrl_ss.dev_ptr, 0, r9700_->d_ctrl_ss.bytes, stream_);
+                }
+                const int core_len = c_.core_end - c_.core_start;
+                if (r9700_->q8_ctrl_ready && core_len == 12 && c_.hidden == 2304) {
+                    const size_t mq_one = 4u * static_cast<size_t>(c_.hidden) * sizeof(float);
+                    if (alloc_gpu_buffer(r9700_->d_core_msg_q, 12u * mq_one, false) == hipSuccess) {
+                        for (int i = 0; i < 12; ++i) {
+                            (void)hipMemcpyAsync(r9700_->d_core_msg_q.dev_ptr + static_cast<size_t>(i) * mq_one,
+                                                 d_msg_queries_[c_.core_start + i].dev_ptr, mq_one,
+                                                 hipMemcpyDeviceToDevice, stream_);
+                        }
+                    } else {
+                        (void)hipGetLastError();
+                    }
+                    (void)hipMemGetInfo(&free_now, &tot_now);
+                    if (max_slots_ <= 16 && free_now >= (128ULL << 20)) {
+                        (void)r9700_->ensure_pass_msgs(16);
+                    } else if (max_slots_ > 16 && free_now >= (512ULL << 20)) {
+                        (void)r9700_->ensure_pass_msgs(64);
+                    }
+                }
             }
 
-            // 4. WinPath16 buffers (+ optional Top-32K INT4 DSpark Screen Head via STRATA_INK_R9700_INT4_SCREEN=1;
-            //    kept OFF by default because Inkling-2-Mini's 200K vocab places multi-char JSON/code tokens above 32K
-            //    and SQ-20's S6_K unembed is already 6.18-bit compact!)
-            if (r9700_->cfg.spec_opt && has_dspark_) {
+            // 4. WinPath16 buffers (used by both DSpark AND DFlash 2 on-GPU tree verify!)
+            if (r9700_->cfg.spec_opt && (has_dspark_ || has_df2_)) {
                 (void)hipMemGetInfo(&free_now, &tot_now);
                 const int V = c_.vocab_unpadded;
                 const int D = c_.hidden;
                 const char* scr_env = std::getenv("STRATA_INK_R9700_INT4_SCREEN");
                 const bool want_int4_screen = scr_env && (std::atoi(scr_env) != 0);
-                if (want_int4_screen && !r9700_->cfg.exact && max_slots_ <= 8 && free_now >= (1024ULL << 20) && (D & 63) == 0) {
+                if (has_dspark_ && want_int4_screen && !r9700_->cfg.exact && max_slots_ <= 8 && free_now >= (1024ULL << 20) && (D & 63) == 0) {
                     const int V_scr = std::min(V, 32768);
                     const size_t q4_b = static_cast<size_t>(V_scr) * (D >> 1);
                     const size_t sc_b = static_cast<size_t>(V_scr) * (D >> 6) * sizeof(half_t);
@@ -1953,6 +2811,22 @@ public:
                 (void)alloc_gpu_buffer(r9700_->d_winpath, sizeof(r9700::WinPath16), false);
                 for (int k = 0; k < 4; ++k) {
                     (void)alloc_gpu_buffer(r9700_->d_tree16_taps_win[k], 16u * static_cast<size_t>(D) * sizeof(float), false);
+                }
+            }
+            // 5. Pre-grow SWA & Global KV pools at init on single/low-concurrency R9700 so grow_pool NEVER stalls mid-prefill or mid-decode!
+            if (r9700_v2() && max_slots_ <= 4 && !mem_info_.is_uma) {
+                (void)hipMemGetInfo(&free_now, &tot_now);
+                const size_t elem_b = is_fp8 ? 1u : 2u;
+                const size_t sc_b   = is_fp8 ? (static_cast<size_t>(kKvPageTokens) * sizeof(float) * 2u) : 0u;
+                const size_t page_tot_b = static_cast<size_t>(kKvPageTokens) * kv_dim * elem_b * 2u + sc_b;
+                const size_t tot_pages =
+                    static_cast<size_t>(c_.n_swa_visits) * max_slots_ * max_swa_pages +
+                    static_cast<size_t>(c_.n_global_visits) * max_slots_ * max_glob_pages;
+                const size_t full_kv_b = tot_pages * page_tot_b;
+                if (free_now >= full_kv_b + (2560ULL << 20)) {
+                    std::string gerr;
+                    for (auto& p : swa_pools_)  (void)p.grow_pool(max_slots_ * max_swa_pages, stream_, gerr, 0);
+                    for (auto& p : glob_pools_) (void)p.grow_pool(max_slots_ * max_glob_pages, stream_, gerr, 0);
                 }
             }
             (void)hipStreamSynchronize(stream_);
@@ -2252,6 +3126,35 @@ public:
         sl.max_ctx = max_ctx;
         sl.seq_len = 0;
         clear_slot_sconv(slot);
+        if (r9700_v2() && max_slots_ == 1 && slot == 0 && !swa_pools_.empty()) {
+            if (static_cast<int>(ckpts_.size()) < max_slots_) ckpts_.resize(max_slots_);
+            PromptCkpt& ck = ckpts_[0];
+            const int n_pools = static_cast<int>(swa_pools_.size());
+            const int mpp = swa_pools_[0].max_pages_per_slot;
+            const bool fp8 = swa_pools_[0].is_fp8;
+            const size_t page_b = static_cast<size_t>(kKvPageTokens) * swa_pools_[0].kv_dim * (fp8 ? 1u : 2u);
+            const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+            const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
+            const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
+            if (!(!mem_info_.is_uma && !swa_pools_[0].host_offload && ck.alloc_dev(need_kvb, need_scb))) {
+                (void)ck.alloc_host(need_kvb, need_scb);
+            }
+            if (!ck.sc_k.dev_ptr) {
+                const int kvd = c_.n_kv * c_.head_dim;
+                const size_t kv_one = 3u * kvd * sizeof(uint16_t);
+                const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
+                if (alloc_gpu_buffer(ck.sc_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma) != hipSuccess ||
+                    alloc_gpu_buffer(ck.sc_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma) != hipSuccess ||
+                    alloc_gpu_buffer(ck.sc_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma) != hipSuccess ||
+                    alloc_gpu_buffer(ck.sc_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma) != hipSuccess) {
+                    (void)hipGetLastError();
+                    ck.release();
+                }
+            }
+            if (max_ctx >= 1024 && !r9700_->graphs_prewarmed) {
+                prewarm_r9700_slot0_graphs(max_ctx);
+            }
+        }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
         return true;
@@ -2270,6 +3173,7 @@ public:
         }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
+        elastic_trim_kv_and_regrow();
     }
 
     void reset_slot(int slot) override {
@@ -2294,6 +3198,11 @@ public:
         }
         if (halo_ && halo_->cfg.pld && slot < static_cast<int>(halo_->pld.size())) halo_->pld[slot].clear();
         if (halo_ && slot < static_cast<int>(halo_->slot_ewma_acc.size())) halo_->slot_ewma_acc[slot] = 2.0f;
+        if (elastic_have_evicted()) {
+            // experts are off the card for this conversation's K/V: it starts again, so the K/V goes back to its start size and the experts come back
+            for (auto& p : glob_pools_) if (p.vmm) p.free_slot_pages(slot);
+            elastic_trim_kv_and_regrow(slot);
+        }
     }
 
     void snapshot_slot(int slot) override {
@@ -2432,8 +3341,10 @@ public:
         for (const VisitKvPool& kvp : swa_pools_) {
             if (kvp.max_pages_per_slot != mpp || kvp.is_fp8 != fp8 || kvp.kv_dim != swa_pools_[0].kv_dim) return false;
         }
-        if (!ck.alloc_host(static_cast<size_t>(n_pools) * mpp * page_b,
-                           fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0)) return false;
+        const size_t need_kvb = static_cast<size_t>(n_pools) * mpp * page_b;
+        const size_t need_scb = fp8 ? static_cast<size_t>(n_pools) * mpp * sc_page_b : 0;
+        const bool try_vram_ckpt = (r9700_v2() && max_slots_ == 1 && !mem_info_.is_uma && !swa_pools_[0].host_offload);
+        if (!(try_vram_ckpt && ck.alloc_dev(need_kvb, need_scb)) && !ck.alloc_host(need_kvb, need_scb)) return false;
         const int kv_dim = c_.n_kv * c_.head_dim;
         const size_t kv_one = 3u * kv_dim * sizeof(uint16_t);
         const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
@@ -2452,8 +3363,13 @@ public:
             copy_st = r9700_->dma_stream;
             (void)hipStreamWaitEvent(copy_st, r9700_->ev_ckpt_ready, 0);
         }
-        // hipMemcpyDefault: the pools can be host-mapped (UMA, or the VRAM-tight fallback in grow_pool).
+        // Device-to-device fast path when ck.on_dev (0.45 ms vs 38 ms PCIe!), else hipMemcpyDefault.
         bool ok = true;
+        uint8_t* dst_k  = ck.on_dev ? ck.d_k.dev_ptr  : ck.h_k;
+        uint8_t* dst_v  = ck.on_dev ? ck.d_v.dev_ptr  : ck.h_v;
+        uint8_t* dst_ks = ck.on_dev ? ck.d_ks.dev_ptr : ck.h_ks;
+        uint8_t* dst_vs = ck.on_dev ? ck.d_vs.dev_ptr : ck.h_vs;
+        const hipMemcpyKind mk_save = ck.on_dev ? hipMemcpyDeviceToDevice : hipMemcpyDefault;
         ck.phys.assign(static_cast<size_t>(n_pools) * mpp, -1);
         for (int i = 0; i < n_pools && ok; ++i) {
             const VisitKvPool& kvp = swa_pools_[i];
@@ -2465,15 +3381,15 @@ public:
                 while (lp + n < mpp && row[lp + n] == ph + n) ++n;
                 for (int k = 0; k < n; ++k) ck.phys[static_cast<size_t>(i) * mpp + lp + k] = ph + k;
                 const size_t hp = static_cast<size_t>(i) * mpp + lp;
-                ok = ok && hipMemcpyAsync(ck.h_k + hp * page_b, static_cast<const uint8_t*>(kvp.k_pool.dev_ptr) + ph * page_b,
-                                          n * page_b, hipMemcpyDefault, copy_st) == hipSuccess;
-                ok = ok && hipMemcpyAsync(ck.h_v + hp * page_b, static_cast<const uint8_t*>(kvp.v_pool.dev_ptr) + ph * page_b,
-                                          n * page_b, hipMemcpyDefault, copy_st) == hipSuccess;
+                ok = ok && hipMemcpyAsync(dst_k + hp * page_b, static_cast<const uint8_t*>(kvp.k_pool.dev_ptr) + ph * page_b,
+                                          n * page_b, mk_save, copy_st) == hipSuccess;
+                ok = ok && hipMemcpyAsync(dst_v + hp * page_b, static_cast<const uint8_t*>(kvp.v_pool.dev_ptr) + ph * page_b,
+                                          n * page_b, mk_save, copy_st) == hipSuccess;
                 if (fp8) {
-                    ok = ok && hipMemcpyAsync(ck.h_ks + hp * sc_page_b, static_cast<const uint8_t*>(kvp.k_scales.dev_ptr) + ph * sc_page_b,
-                                              n * sc_page_b, hipMemcpyDefault, copy_st) == hipSuccess;
-                    ok = ok && hipMemcpyAsync(ck.h_vs + hp * sc_page_b, static_cast<const uint8_t*>(kvp.v_scales.dev_ptr) + ph * sc_page_b,
-                                              n * sc_page_b, hipMemcpyDefault, copy_st) == hipSuccess;
+                    ok = ok && hipMemcpyAsync(dst_ks + hp * sc_page_b, static_cast<const uint8_t*>(kvp.k_scales.dev_ptr) + ph * sc_page_b,
+                                              n * sc_page_b, mk_save, copy_st) == hipSuccess;
+                    ok = ok && hipMemcpyAsync(dst_vs + hp * sc_page_b, static_cast<const uint8_t*>(kvp.v_scales.dev_ptr) + ph * sc_page_b,
+                                              n * sc_page_b, mk_save, copy_st) == hipSuccess;
                 }
                 lp += n;
             }
@@ -2532,6 +3448,11 @@ public:
         const bool fp8 = swa_pools_[0].is_fp8;
         const size_t page_b = static_cast<size_t>(kKvPageTokens) * swa_pools_[0].kv_dim * (fp8 ? 1u : 2u);
         const size_t sc_page_b = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+        const uint8_t* src_k  = ck.on_dev ? ck.d_k.dev_ptr  : ck.h_k;
+        const uint8_t* src_v  = ck.on_dev ? ck.d_v.dev_ptr  : ck.h_v;
+        const uint8_t* src_ks = ck.on_dev ? ck.d_ks.dev_ptr : ck.h_ks;
+        const uint8_t* src_vs = ck.on_dev ? ck.d_vs.dev_ptr : ck.h_vs;
+        const hipMemcpyKind mk_rest = ck.on_dev ? hipMemcpyDeviceToDevice : hipMemcpyDefault;
         bool ok = true;
         for (int i = 0; i < n_pools && ok; ++i) {
             const VisitKvPool& kvp = swa_pools_[i];
@@ -2541,15 +3462,15 @@ public:
                 int n = 1;
                 while (lp + n < mpp && ck.phys[static_cast<size_t>(i) * mpp + lp + n] == ph + n) ++n;
                 const size_t hp = static_cast<size_t>(i) * mpp + lp;
-                ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.k_pool.dev_ptr) + ph * page_b, ck.h_k + hp * page_b,
-                                          n * page_b, hipMemcpyDefault, stream_) == hipSuccess;
-                ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.v_pool.dev_ptr) + ph * page_b, ck.h_v + hp * page_b,
-                                          n * page_b, hipMemcpyDefault, stream_) == hipSuccess;
+                ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.k_pool.dev_ptr) + ph * page_b, src_k + hp * page_b,
+                                          n * page_b, mk_rest, stream_) == hipSuccess;
+                ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.v_pool.dev_ptr) + ph * page_b, src_v + hp * page_b,
+                                          n * page_b, mk_rest, stream_) == hipSuccess;
                 if (fp8) {
-                    ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.k_scales.dev_ptr) + ph * sc_page_b, ck.h_ks + hp * sc_page_b,
-                                              n * sc_page_b, hipMemcpyDefault, stream_) == hipSuccess;
-                    ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.v_scales.dev_ptr) + ph * sc_page_b, ck.h_vs + hp * sc_page_b,
-                                              n * sc_page_b, hipMemcpyDefault, stream_) == hipSuccess;
+                    ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.k_scales.dev_ptr) + ph * sc_page_b, src_ks + hp * sc_page_b,
+                                              n * sc_page_b, mk_rest, stream_) == hipSuccess;
+                    ok = ok && hipMemcpyAsync(static_cast<uint8_t*>(kvp.v_scales.dev_ptr) + ph * sc_page_b, src_vs + hp * sc_page_b,
+                                              n * sc_page_b, mk_rest, stream_) == hipSuccess;
                 }
                 lp += n;
             }
@@ -2587,13 +3508,19 @@ public:
         return true;
     }
 
+    // R9700: the new fast kernel paths (--fast-kernels / STRATA_INK_FAST_KERNELS=1 / STRATA_INK_R9700=1, or one of their switches set by hand) may run. False in EXACT and in the 0.2.23 default.
+    bool r9700_v2() const noexcept { return r9700_ != nullptr && !r9700_->cfg.exact && r9700_->cfg.v2; }
+    bool fast_kernel_set_active() const noexcept override { return r9700_v2(); }
+
     // Largest batch forward_batch_chunk takes in one go: the TDR / VRAM guard cap, and the SWA ring margin when the
     // batch could overwrite in-window keys: some slot reaches position swa_ring_ (the ring wraps) and its positions in
     // this batch span more than swa_span_cap_. Split sub-batches then hold <= swa_span_cap_ tokens, so each slot's
     // span stays within the margin (a slot's positions are consecutive in batch order).
     int batch_token_cap(const StepBatch& batch) const {
-        const int cap = std::max(1, guard_.max_prefill_chunk);
-        if (halo_ && halo_->cfg.swa_fused && batch.n_tokens >= 64) {
+        const int cap = std::max(1, scratch_cap_limit_ > 0 ? std::min(guard_.max_prefill_chunk, scratch_cap_limit_) : guard_.max_prefill_chunk);
+        const bool chunk_swa_safe = (halo_ && halo_->cfg.swa_fused) ||
+            (r9700_ && !r9700_->cfg.exact && (r9700_->cfg.fixed_swa_ring || r9700_->cfg.fused_rel_attn || r9700_->cfg.gqa4_attn));
+        if (chunk_swa_safe && batch.n_tokens >= 64) {
             bool single_contig = true;
             const int s0 = batch.slot_ids[0];
             const int p0 = batch.pos[0];
@@ -2603,7 +3530,17 @@ public:
                     break;
                 }
             }
-            if (single_contig) return cap;
+            if (single_contig) {
+                // The full cap is only safe when forward_batch_chunk then runs the intra-chunk attention (use_r9700_chunk_attn), which needs the chunk scratch: it reads the chunk's own K/V
+                // from the contiguous buffers and writes the ring after attention. Without that scratch the ordinary path stores all B keys into a ring of window + chunk positions
+                // first (the overwrite class of FIXED_SWA), so a failed allocation falls through to the span split below.
+                if (!r9700_) return cap;   // Strix Halo: its own fused SWA path, unchanged
+                const int B_try = std::min(batch.n_tokens, cap);
+                if (c_.head_dim == 128 && c_.d_rel <= 16 && B_try >= 64 &&
+                    r9700_->ensure_attn_chunk(B_try, c_.n_head, c_.n_kv * c_.head_dim)) {
+                    return cap;
+                }
+            }
         }
         if (swa_span_cap_ <= 0 || batch.n_tokens <= swa_span_cap_) return cap;
         int lo[kMaxParallelSlots], hi[kMaxParallelSlots];
@@ -2635,14 +3572,14 @@ public:
 
         // Enforce <= 1.0s TDR / MES chunk cap automatically on iGPUs & Windows WDDM, and the SWA ring margin
         const int chunk_cap = batch_token_cap(batch);
-        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0) {
+        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0 || (r9700_ && B_tot > 256)) {   // a big R9700 step goes through the cuts too: a failed scratch allocation then retries it in pieces
             const int V = c_.vocab_unpadded;
             const int D = c_.hidden;
             if (taps_out) {
                 for (int k = 0; k < 4; ++k) taps_out->taps[k].resize(static_cast<size_t>(B_tot) * D);
             }
             size_t logit_cursor = 0;
-            const std::vector<int> cuts = batch_cuts(batch, chunk_cap);
+            std::vector<int> cuts = batch_cuts(batch, chunk_cap);
             for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
                 const int off = cuts[ci];
                 const int sub_n = cuts[ci + 1] - off;
@@ -2658,7 +3595,11 @@ public:
                 const int sub_want = sub.count_logits();
                 float* sub_logits = (logits_out && sub_want > 0) ? (logits_out + logit_cursor * V) : nullptr;
                 TapCapture sub_taps;
-                if (!forward_batch_chunk(sub, sub_logits, taps_out ? &sub_taps : nullptr, err)) return false;
+                scratch_oom_ = false;
+                if (!forward_batch_chunk(sub, sub_logits, taps_out ? &sub_taps : nullptr, err)) {
+                    if (shrink_cuts_after_oom(batch, sub, off, cuts, ci)) { err.clear(); --ci; continue; }   // ci is a size_t: the loop's ++ci brings it back to this piece
+                    return false;
+                }
                 if (taps_out) {
                     for (int k = 0; k < 4; ++k) {
                         std::memcpy(taps_out->taps[k].data() + static_cast<size_t>(off) * D,
@@ -2695,8 +3636,8 @@ public:
             }
         }
         const int chunk_cap = batch_token_cap(batch);
-        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0) {
-            const std::vector<int> cuts = batch_cuts(batch, chunk_cap);
+        if (B_tot > chunk_cap || r9700_fp8_split(batch) > 0 || (r9700_ && B_tot > 256)) {   // a big R9700 step goes through the cuts too: a failed scratch allocation then retries it in pieces
+            std::vector<int> cuts = batch_cuts(batch, chunk_cap);
             for (size_t ci = 0; ci + 1 < cuts.size(); ++ci) {
                 const int off = cuts[ci];
                 const int sub_n = cuts[ci + 1] - off;
@@ -2709,8 +3650,13 @@ public:
                 sub.want_logits.assign(batch.want_logits.begin() + off, batch.want_logits.begin() + off + sub_n);
                 sub.img_embeds = batch.img_embeds;
                 sub.capture_taps = batch.capture_taps;
+                sub.sampled_rows = batch.sampled_rows;
                 CandRows sub_out;
-                if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) return false;
+                scratch_oom_ = false;
+                if (!forward_batch_chunk(sub, nullptr, nullptr, err, &sub_out)) {
+                    if (shrink_cuts_after_oom(batch, sub, off, cuts, ci)) { err.clear(); --ci; continue; }
+                    return false;
+                }
                 if (sub_out.rows > 0) {
                     out.rows += sub_out.rows;
                     out.val.insert(out.val.end(), sub_out.val.begin(), sub_out.val.end());
@@ -2764,6 +3710,14 @@ public:
         d->h.vocab = c_.vocab_unpadded;
         d->h.softcap = c_.logit_softcap;
         d->h.small_vram = !mem_info_.is_uma && mem_info_.effective_total_bytes < (24ull << 30);
+        d->h.r9700_fast = (r9700_ != nullptr && !r9700_->cfg.exact && r9700_->cfg.df2_fast);
+        d->h.compact_rings = (d->h.r9700_fast && max_slots_ >= 16);
+        if (d->h.r9700_fast && r9700_->screen_q4_full_vocab > 0) {
+            d->h.head_top16 = [this](const float* d_hd_rows, const int8_t* d_aq_rows, const float* d_as_rows, int n_rows, int32_t* d_cand_out, float* d_tail_out) {
+                launch_r9700_q4_head(d_hd_rows, nullptr, n_rows, /*mode=*/2, nullptr, nullptr, nullptr, nullptr, d_cand_out, d_tail_out,
+                                     (d_aq_rows != nullptr && d_as_rows != nullptr), d_aq_rows, d_as_rows);
+            };
+        }
         if (const char* e = std::getenv("STRATA_INK_DFLASH2_RATIO"); e && *e && std::atof(e) > 0.0) { df2_ratio_ = std::atof(e); df2_ratio_set_ = true; }
         else if (opts.spec_cost > 0.0) { df2_ratio_ = opts.spec_cost; df2_ratio_set_ = true; }
         if (opts.spec_plain > 0.0) df2_plain_ = opts.spec_plain;
@@ -2805,11 +3759,10 @@ public:
 
     void hint_prompt_len(int slot, int prompt_len) override {
         if (has_df2_) df2_->hint_prompt(slot, prompt_len);
-        // R9700 FP8 rows and the DFlash 2 drafter: FP8 prompt rows change the taps the drafter reads (acceptance fell 5 to 15 points on p620), so while the drafter runs
-        // (up to 16 slots) the FP8 trunk / MoE only read the prompt rows the drafter never looks at (older than its window before the prompt's end). STRATA_INK_R9700_FP8_TAIL=n
-        // sets the length of the exact tail (default 2304, 0 = FP8 for every prompt row).
         if (r9700_ && has_df2_ && max_slots_ <= 16 && slot >= 0 && slot < max_slots_) {
-            static const int tail = [] { const char* e = std::getenv("STRATA_INK_R9700_FP8_TAIL"); return (e && *e) ? std::max(0, std::atoi(e)) : 2304; }();
+            const int def_tail = (!r9700_->cfg.exact && r9700_->q8_trunk_ready && r9700_->cfg.kcoal_moe) ? 0 : 2304;
+            const char* e = std::getenv("STRATA_INK_R9700_FP8_TAIL");
+            const int tail = (e && *e) ? std::max(0, std::atoi(e)) : def_tail;
             if (r9700_fp8_until_.size() < static_cast<size_t>(max_slots_)) r9700_fp8_until_.assign(max_slots_, INT32_MAX);
             r9700_fp8_until_[slot] = (tail > 0) ? std::max(0, prompt_len - tail) : INT32_MAX;
         }
@@ -2825,17 +3778,34 @@ public:
         return (k > 0 && k < batch.n_tokens) ? k : 0;
     }
     // Start offsets of the sub-batches (plus the end): steps of chunk_cap, with a cut at the FP8 limit.
-    std::vector<int> batch_cuts(const StepBatch& batch, int chunk_cap) const {
+    std::vector<int> batch_cuts(const StepBatch& batch, int chunk_cap, int from = 0) const {
         const int B_tot = batch.n_tokens;
         const int k = r9700_fp8_split(batch);
         std::vector<int> cuts;
-        for (int off = 0; off < B_tot; off += chunk_cap) {
+        for (int off = from; off < B_tot; off += chunk_cap) {
             if (k > 0 && off < k && off + chunk_cap > k) { cuts.push_back(off); cuts.push_back(k); }
             else cuts.push_back(off);
         }
         cuts.push_back(B_tot);
         return cuts;
     }
+
+    // A piece [off, off + sub_n) of a batch failed on a scratch allocation (nothing of its step ran): the cuts from there on become pieces of half the size (never under 256
+    // tokens, never over what the SWA ring allows), and later batches are cut that small from the start. False when the piece is already small or carries image rows.
+    bool shrink_cuts_after_oom(const StepBatch& batch, const StepBatch& sub, int off, std::vector<int>& cuts, size_t ci) {
+        const int sub_n = sub.n_tokens;
+        if (!scratch_oom_ || sub_n <= 256 || batch.img_embeds != nullptr || ci >= cuts.size()) return false;
+        const int cap2 = std::min(std::max(256, sub_n / 2), batch_token_cap(sub));
+        if (cap2 >= sub_n) return false;
+        scratch_cap_limit_ = cap2;
+        std::fprintf(stderr, "[ink-hip] scratch allocation for a step of %d tokens failed (card full): reading in pieces of %d tokens\n", sub_n, cap2);
+        const std::vector<int> tail = batch_cuts(batch, cap2, off);
+        cuts.resize(ci);
+        cuts.insert(cuts.end(), tail.begin(), tail.end());
+        scratch_oom_ = false;
+        return true;
+    }
+    int scratch_cap_limit_ = 0;   // 0: none; else the biggest step a scratch allocation has been shown to allow
 
     // R9700: may this batch use the FP8 trunk / FP8 MoE rows (see hint_prompt_len)? Every row must lie before its slot's FP8 limit (INT32_MAX without a hint).
     bool r9700_fp8_rows_ok(const StepBatch& batch) const {
@@ -3132,6 +4102,1307 @@ public:
         return n_draft;
     }
 
+    // =================================================================================================
+    // R9700 FAST v2 Launch Helpers: Outlier-Protected Q8_g32 Trunk, Q4_g32 Screen+Rescore Head,
+    // and Zero-Logits-D2H On-GPU DFlash 2 Tree/Chain Speculative Step!
+    // =================================================================================================
+    static uint64_t r9700_attn_tier(int max_pos) noexcept {
+        if (max_pos < 2048) return 0ULL;
+        if (max_pos < 8192) return 1ULL;
+        if (max_pos < 16384) return 2ULL;
+        return 3ULL;
+    }
+
+    uint64_t r9700_scratch_gen_mix() const noexcept {
+        return r9700_ ? (r9700_->scratch_gen * 0x9e3779b97f4a7c15ULL) : 0ULL;
+    }
+
+    static int r9700_pick_gqa_splits(int B, int max_pos, bool is_swa, int swa_win) noexcept {
+        if (B > 256) return 1;
+        const int eff_keys = is_swa ? std::min(max_pos + 1, swa_win) : (max_pos + 1);
+        if (B >= 64 && eff_keys <= 1024) return 1;
+        if (B > 16) return (eff_keys <= 2048) ? 2 : 4;
+        if (is_swa || max_pos < 2048) return (B <= 2) ? 8 : ((B <= 8) ? 4 : 2);
+        if (max_pos < 8192) return (B <= 4) ? 16 : 8;
+        if (max_pos < 16384) return (B <= 8) ? 16 : 8;
+        return (B <= 8) ? 32 : 16;
+    }
+
+    void prewarm_r9700_slot0_graphs(int max_ctx) {
+        if (!r9700_v2() || max_slots_ != 1 || r9700_->graphs_prewarmed) return;
+        r9700_->graphs_prewarmed = true;
+        if (!r9700::detail::parse_env_truthy("STRATA_INK_R9700_PREWARM", true)) return;
+        const int hp = std::getenv("STRATA_HIP_PROF") ? std::atoi(std::getenv("STRATA_HIP_PROF")) : 0;
+        const int tp = std::getenv("STRATA_HIP_TREE_PROF") ? std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) : 0;
+        const int dp = std::getenv("STRATA_INK_DFLASH2_PROF") ? std::atoi(std::getenv("STRATA_INK_DFLASH2_PROF")) : 0;
+        if (hp >= 2 || tp >= 2 || dp >= 2) return;
+        for (bool ok_l : layer_all_gpu_) if (!ok_l) return;
+
+        std::string werr;
+        const int pre_B = std::min(max_ctx, std::max(512, guard_.max_prefill_chunk));
+        if (!ensure_batch_scratch(pre_B, werr)) return;
+        (void)r9700_->ensure_q8_act(std::min(max_ctx, 16384));
+        if (r9700_->cfg.gqa4_attn || r9700_->cfg.fused_rel_attn) (void)r9700_->ensure_r_clip(pre_B, c_.n_head);
+        if (r9700_->cfg.gqa4_attn) (void)r9700_->ensure_gqa_part(256, c_.n_head);
+        (void)r9700_->ensure_scr_cand(64);
+        (void)r9700_->ensure_cand_cap(64);
+
+        const size_t kv_headroom = (768ULL << 20);
+        for (auto& p : swa_pools_)  if (!p.ensure_page(0, 0, stream_, werr, kv_headroom)) return;
+        for (auto& p : glob_pools_) if (!p.ensure_page(0, 0, stream_, werr, kv_headroom)) return;
+        for (auto& p : swa_pools_)  if (!p.sync_pt(stream_, werr)) return;
+        for (auto& p : glob_pools_) if (!p.sync_pt(stream_, werr)) return;
+
+        // 1. Pre-warm B=1 plain decode graph (exact CandRows path used by run_serve_loop!)
+        StepBatch wb;
+        wb.n_tokens = 1;
+        wb.slot_ids = {0};
+        wb.token_ids = {1};
+        wb.pos = {0};
+        wb.img_embed_idx = {-1};
+        wb.want_logits = {1};
+        CandRows wc;
+        for (int pass = 0; pass < 2; ++pass) {
+            slots_[0].seq_len = 0;
+            if (!forward_batch_chunk(wb, nullptr, nullptr, werr, &wc, nullptr)) break;
+        }
+
+        // 2. Pre-warm DFlash 2 g_draft + M=2..8 greedy tree-verify graphs before READY!
+        if (has_df2_ && df2_ && r9700_->cfg.spec_opt && ensure_tree_scratch(werr)) {
+            if (df2_->ensure_slot(0)) {
+                df2_->reset_slot(0, 1);
+                int32_t dids[7]{};
+                float dconf[7]{};
+                for (int pass = 0; pass < 2; ++pass) {
+                    (void)df2_->draft(0, 1, 1, dids, dconf, werr);
+                }
+                df2_->n_drafts_run = 0;
+                df2_->prof_draft_ms = 0.0;
+                for (double& v : df2_->pst) v = 0.0;
+            }
+            auto& sl = slots_[0];
+            if (!sl.sconv_snap_k.dev_ptr) {
+                const int trunk_kvd = c_.n_kv * c_.head_dim;
+                const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
+                const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
+                const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
+                const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
+                (void)alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma);
+                (void)alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma);
+                (void)alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma);
+                (void)alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma);
+                (void)alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma);
+                (void)alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma);
+                (void)alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma);
+                (void)alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma);
+            }
+            sl.seq_len = 1;
+            uint64_t kv_gen_sum = ((1ULL + dspark_ptr_gen_) ^ (r9700_attn_tier(1) << 58)) ^ r9700_scratch_gen_mix();
+            for (const auto& p : swa_pools_)  kv_gen_sum += p.pool_gen;
+            for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
+            std::vector<KvVisitDesc> h_descs(c_.n_visits);
+            for (int v = 0; v < c_.n_visits; ++v) {
+                const int ip = (v < c_.core_start) ? v
+                    : ((v < c_.core_start + c_.num_passes * (c_.core_end - c_.core_start))
+                        ? (c_.core_start + (v - c_.core_start) % (c_.core_end - c_.core_start))
+                        : (c_.core_end + (v - c_.core_start - c_.num_passes * (c_.core_end - c_.core_start))));
+                const bool is_swa = c_.is_swa[ip] != 0;
+                const VisitKvPool& kvp = is_swa ? swa_pools_[c_.visit_kv_slot[v]] : glob_pools_[c_.visit_kv_slot[v]];
+                h_descs[v] = {
+                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                    reinterpret_cast<float*>(kvp.k_scales.dev_ptr),
+                    reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
+                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr),
+                    kvp.max_pages_per_slot,
+                    is_swa ? swa_ring_ : 0
+                };
+            }
+            (void)hipMemcpyAsync(d_tree_kv_descs_.dev_ptr, h_descs.data(),
+                                 h_descs.size() * sizeof(KvVisitDesc), hipMemcpyHostToDevice, stream_);
+            tree_kv_desc_gen_ = kv_gen_sum;
+
+            TreeMetaDev h_tm{};
+            h_tm.base_pos = 1;
+            h_tm.slot = 0;
+            int32_t h_sids[kTreeMaxM]{}, h_pos[kTreeMaxM]{}, h_tok[kTreeMaxM]{}, h_img[kTreeMaxM]{};
+            for (int m = 0; m < 8; ++m) {
+                h_tm.anc1[m] = m - 1;
+                h_tm.anc2[m] = m - 2;
+                h_tm.anc3[m] = m - 3;
+                h_tm.mask[m] = (2u << m) - 1u;
+                h_sids[m] = 0;
+                h_pos[m] = 1 + m;
+                h_tok[m] = 1;
+                h_img[m] = -1;
+            }
+            (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tm, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, 8 * 4, hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, 8 * 4, hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, h_tok, 8 * 4, hipMemcpyHostToDevice, stream_);
+            (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, 8 * 4, hipMemcpyHostToDevice, stream_);
+            for (int M = 2; M <= 8; ++M) {
+                r9700_->tgraph_seen_gen[0][M] = kv_gen_sum;
+                r9700_->tgraph_seen_slot[0][M] = 0;
+                r9700_->tgraph_seen_cnt[0][M] = 999;
+                if (!forward_tree_verify(M, 0, kv_gen_sum, werr, false)) break;
+            }
+        }
+
+        // 3. Scrub page 0 and reset slot 0 to 100% clean initial state before READY!
+        auto zero_page0 = [&](VisitKvPool& p) {
+            if (p.h_pt.empty() || p.h_pt[0] < 0) return;
+            const int32_t ph = p.h_pt[0];
+            const size_t pb = static_cast<size_t>(kKvPageTokens) * p.kv_dim * (p.is_fp8 ? 1u : 2u);
+            (void)hipMemsetAsync(static_cast<uint8_t*>(p.k_pool.dev_ptr) + ph * pb, 0, pb, stream_);
+            (void)hipMemsetAsync(static_cast<uint8_t*>(p.v_pool.dev_ptr) + ph * pb, 0, pb, stream_);
+            if (p.is_fp8) {
+                const size_t sb = static_cast<size_t>(kKvPageTokens) * sizeof(float);
+                (void)hipMemsetAsync(static_cast<uint8_t*>(p.k_scales.dev_ptr) + ph * sb, 0, sb, stream_);
+                (void)hipMemsetAsync(static_cast<uint8_t*>(p.v_scales.dev_ptr) + ph * sb, 0, sb, stream_);
+            }
+        };
+        for (auto& p : swa_pools_)  zero_page0(p);
+        for (auto& p : glob_pools_) zero_page0(p);
+        reset_slot(0);
+        (void)hipStreamSynchronize(stream_);
+    }
+
+    bool r9700_prepare_fast_scratch(int B_act, int n_scr_rows, bool need_gqa_part, bool need_cand_cap, std::string& err) {
+        const bool ok = r9700_prepare_fast_scratch_impl(B_act, n_scr_rows, need_gqa_part, need_cand_cap, err);
+        if (!ok) scratch_oom_ = true;
+        return ok;
+    }
+
+    bool r9700_prepare_fast_scratch_impl(int B_act, int n_scr_rows, bool need_gqa_part, bool need_cand_cap, std::string& err) {
+        if (!r9700_v2()) return true;
+        const bool need_q8 = (r9700_->q8_trunk_ready || r9700_->cfg.kcoal_moe || r9700_->screen_q4_full_vocab > 0);
+        const size_t need_rclip = static_cast<size_t>(B_act) * c_.n_head * 16u * sizeof(half_t);
+        if (need_q8 && B_act > r9700_->q8_act_cap) invalidate_graph();
+        if (need_gqa_part && ((B_act <= 256 && B_act > r9700_->gqa_part_cap) || r9700_->d_r_clip_f16.bytes < need_rclip)) invalidate_graph();
+        if (n_scr_rows > r9700_->scr_cand_cap) invalidate_graph();
+        if (need_cand_cap && n_scr_rows > r9700_->cand_cap) invalidate_graph();
+        if (need_q8 && !r9700_->ensure_q8_act(B_act)) { err = "[ink-hip] r9700 q8_act alloc failed"; return false; }
+        if (need_gqa_part) {
+            if (B_act <= 256) {
+                if (!r9700_->ensure_gqa_part(B_act, c_.n_head)) { err = "[ink-hip] r9700 gqa_part alloc failed"; return false; }
+            } else {
+                if (!r9700_->ensure_r_clip(B_act, c_.n_head)) { err = "[ink-hip] r9700 r_clip alloc failed"; return false; }
+            }
+        }
+        if (n_scr_rows > 0 && r9700_->screen_q4_full_vocab > 0 && !r9700_->ensure_scr_cand(n_scr_rows)) {
+            err = "[ink-hip] r9700 scr_cand alloc failed"; return false;
+        }
+        if (need_cand_cap && !r9700_->ensure_cand_cap(n_scr_rows)) { err = "[ink-hip] r9700 cand_cap alloc failed"; return false; }
+        return true;
+    }
+
+    void launch_r9700_q8_qkvrg(
+        int ip, const std::string& p, int B, bool three_in, bool is_swa,
+        const float* q_in, const float* k_in, const float* v_in,
+        float* q, float* r_raw, float* gatea, float* k_raw, float* v_raw,
+        float* sinks, float* k_dyn, float* v_dyn,
+        bool& sink_done, bool& kvdyn_done, bool already_quant = false) {
+        const auto& qm = r9700_->q8_qkvrg[ip];
+        const int D = c_.hidden;
+        const int q_dim = c_.n_head * c_.head_dim;
+        const int r_dim = c_.n_head * c_.d_rel;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const int qrg_n = 2 * q_dim + r_dim;
+        const int tot_n = qrg_n + 2 * kv_dim;
+        int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+        float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+        float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+        const int8_t* wq8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
+        const half_t* wsc = reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr);
+        const float*  wpin = reinterpret_cast<const float*>(qm.d_pin.dev_ptr);
+
+        if (!already_quant) {
+            r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, three_in ? 3 : 1), 256, 0, stream_>>>(
+                q_in, three_in ? k_in : nullptr, three_in ? v_in : nullptr, xq, xs, xp, B, D, qm.pin_col);
+        }
+
+        if (B <= 16) {
+            const bool sink_f32 = (trunk_bf16_.count(p + ".attn.attn_sink_proj.weight") == 0);
+            const bool kvdyn_f32 = (!is_swa &&
+                                    trunk_bf16_.count(p + ".attn.k_sconv.weight_proj") == 0 &&
+                                    trunk_bf16_.count(p + ".attn.v_sconv.weight_proj") == 0);
+            const int ns = sink_f32 ? c_.n_head : 0;
+            const int ndyn = kvdyn_f32 ? (c_.n_kv * 4) : 0;
+            const float* w_sink = sink_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
+            const float* w_kd   = kvdyn_f32 ? f32_ptr(p + ".attn.k_sconv.weight_proj") : nullptr;
+            const float* w_vd   = kvdyn_f32 ? f32_ptr(p + ".attn.v_sconv.weight_proj") : nullptr;
+            const int aux_blks  = (ns + 2 * ndyn + 7) / 8;
+            const bool use_sf4  = (r9700_->sf4_trunk_ready && ip < static_cast<int>(r9700_->sf4_qkvrg.size()) && r9700_->sf4_qkvrg[ip].ready);
+            const bool use_q4gv = (!use_sf4 && r9700_->q4_gvwo_ready && ip < static_cast<int>(r9700_->q4_gv.size()) && r9700_->q4_gv[ip].ready);
+            const bool use_q4ga = (!use_sf4 && !use_q4gv && !r9700_->q6_trunk_ready && r9700_->q4_gatea_ready && ip < static_cast<int>(r9700_->q4_gatea.size()) && r9700_->q4_gatea[ip].ready);
+            const bool use_q5   = (!use_sf4 && !use_q4gv && !use_q4ga && B <= 4 && r9700_->q5_trunk_ready && ip < static_cast<int>(r9700_->q5_qkvrg.size()) && r9700_->q5_qkvrg[ip].ready);
+            const bool use_q6   = (!use_sf4 && !use_q4gv && !use_q4ga && !use_q5 && B <= 6 && r9700_->q6_trunk_ready && ip < static_cast<int>(r9700_->q6_qkvrg.size()) && r9700_->q6_qkvrg[ip].ready);
+            const bool use_wm16 = (!use_sf4 && !use_q4gv && !use_q4ga && !use_q5 && !use_q6 && B >= 5 && ((D & 63) == 0) && (!three_in || (((qrg_n & 31) == 0) && ((kv_dim & 31) == 0))));
+            const bool nt_tr    = (r9700_->cfg.mall_pin && B <= 4);
+            if (use_wm16) {
+                const int gx16 = ((tot_n + 31) / 32) + ((ns + 2 * ndyn + 1) / 2);
+                const int gy16 = (B + 15) / 16;
+                if (three_in) {
+                    r9700::k_r9700_q8pin_wmma_16x32<true, true, false><<<dim3(gx16, gy16), 64, 0, stream_>>>(
+                        wq8, wsc, wpin, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                        nullptr, q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, B, tot_n, D, q_dim, r_dim, kv_dim, ns, ndyn);
+                } else {
+                    r9700::k_r9700_q8pin_wmma_16x32<true, false, false><<<dim3(gx16, gy16), 64, 0, stream_>>>(
+                        wq8, wsc, wpin, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                        nullptr, q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, B, tot_n, D, q_dim, r_dim, kv_dim, ns, ndyn);
+                }
+            } else if (use_sf4) {
+                const auto& sm = r9700_->sf4_qkvrg[ip];
+                const uint8_t* wp  = sm.d_p.dev_ptr;
+                const uint8_t* ws  = sm.d_s.dev_ptr;
+                const float*   wo5 = reinterpret_cast<const float*>(sm.d_outer.dev_ptr);
+                const float*   spn = reinterpret_cast<const float*>(sm.d_pin.dev_ptr);
+                const int gx = ((tot_n + 31) / 32) + aux_blks;
+                if (three_in) {
+                    if (B == 1) {
+                        r9700::k_r9700_sf4pin_gemv_qkvrg<1, true><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wp, ws, wo5, spn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_sf4pin_gemv_qkvrg<4, true><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wp, ws, wo5, spn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_sf4pin_gemv_qkvrg<8, true><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                            wp, ws, wo5, spn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                } else {
+                    if (B == 1) {
+                        r9700::k_r9700_sf4pin_gemv_qkvrg<1, false><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wp, ws, wo5, spn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_sf4pin_gemv_qkvrg<4, false><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wp, ws, wo5, spn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_sf4pin_gemv_qkvrg<8, false><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                            wp, ws, wo5, spn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                }
+            } else if (use_q4gv) {
+                const auto& fm = r9700_->q4_gv[ip];
+                const uint8_t* wq4  = fm.d_q4.dev_ptr;
+                const half_t*  wfsc = reinterpret_cast<const half_t*>(fm.d_sc.dev_ptr);
+                const float*   wfpn = reinterpret_cast<const float*>(fm.d_pin.dev_ptr);
+                const int gx = ((q_dim + r_dim + 15) / 16) + ((kv_dim + 15) / 16) +
+                               ((q_dim + 31) / 32) + ((kv_dim + 31) / 32) + aux_blks;
+                if (three_in) {
+                    if (B == 1) {
+                        r9700::k_r9700_q8q4pin_gemv_qkvrg<1, true><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_q8q4pin_gemv_qkvrg<4, true><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_q8q4pin_gemv_qkvrg<8, true><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                } else {
+                    if (B == 1) {
+                        r9700::k_r9700_q8q4pin_gemv_qkvrg<1, false><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_q8q4pin_gemv_qkvrg<4, false><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_q8q4pin_gemv_qkvrg<8, false><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                }
+            } else if (use_q4ga) {
+                const auto& fm = r9700_->q4_gatea[ip];
+                const uint8_t* wq4  = fm.d_q4.dev_ptr;
+                const half_t*  wfsc = reinterpret_cast<const half_t*>(fm.d_sc.dev_ptr);
+                const float*   wfpn = reinterpret_cast<const float*>(fm.d_pin.dev_ptr);
+                const int gx = ((q_dim + r_dim + 15) / 16) + 2 * ((kv_dim + 15) / 16) + ((q_dim + 31) / 32) + aux_blks;
+                if (three_in) {
+                    if (B == 1) {
+                        r9700::k_r9700_q8q4g_gemv_qkvrg<1, true><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_q8q4g_gemv_qkvrg<4, true><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_q8q4g_gemv_qkvrg<8, true><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, k_in, v_in, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                } else {
+                    if (B == 1) {
+                        r9700::k_r9700_q8q4g_gemv_qkvrg<1, false><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_q8q4g_gemv_qkvrg<4, false><<<dim3(gx, 1), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_q8q4g_gemv_qkvrg<8, false><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                            wq8, wsc, wpin, wq4, wfsc, wfpn, xq, xs, xp, q_in, nullptr, nullptr, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                }
+            } else if (use_q5) {
+                const auto& q5 = r9700_->q5_qkvrg[ip];
+                const uint8_t* wlo = q5.d_lo.dev_ptr;
+                const uint8_t* whi = q5.d_hi.dev_ptr;
+                const half_t*  w5s = reinterpret_cast<const half_t*>(q5.d_sc.dev_ptr);
+                const float*   w5p = reinterpret_cast<const float*>(q5.d_pin.dev_ptr);
+                const int gx5 = ((tot_n + 7) / 8) + ((ns + 2 * ndyn + 1) / 2);
+                auto run_q5 = [&](auto ti_tag, auto nt_tag) {
+                    constexpr bool TI = decltype(ti_tag)::value;
+                    constexpr bool NT = decltype(nt_tag)::value;
+                    const float* ki = TI ? k_in : nullptr;
+                    const float* vi = TI ? v_in : nullptr;
+                    if (B == 1) {
+                        r9700::k_r9700_q5pin_gemv_qkvrg<1, TI, NT><<<dim3(gx5, 1), 64, 0, stream_>>>(
+                            wlo, whi, w5s, w5p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B == 2) {
+                        r9700::k_r9700_q5pin_gemv_qkvrg<2, TI, NT><<<dim3(gx5, 1), 64, 0, stream_>>>(
+                            wlo, whi, w5s, w5p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_q5pin_gemv_qkvrg<4, TI, NT><<<dim3(gx5, 1), 64, 0, stream_>>>(
+                            wlo, whi, w5s, w5p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                };
+                if (three_in) {
+                    if (nt_tr) run_q5(std::true_type{}, std::true_type{});
+                    else       run_q5(std::true_type{}, std::false_type{});
+                } else {
+                    if (nt_tr) run_q5(std::false_type{}, std::true_type{});
+                    else       run_q5(std::false_type{}, std::false_type{});
+                }
+            } else if (use_q6) {
+                const auto& q6 = r9700_->q6_qkvrg[ip];
+                const uint8_t* wlo = q6.d_lo.dev_ptr;
+                const uint8_t* whi = q6.d_hi.dev_ptr;
+                const half_t*  w6s = reinterpret_cast<const half_t*>(q6.d_sc.dev_ptr);
+                const float*   w6p = reinterpret_cast<const float*>(q6.d_pin.dev_ptr);
+                const int gx6 = ((tot_n + 7) / 8) + ((ns + 2 * ndyn + 1) / 2);
+                const bool ga_q4_il = (r9700_->q4_gatea_ready && ip != 5 && ip != 11 && ip != 17 && ip != 23);
+                auto run_q6 = [&](auto ti_tag, auto nt_tag, auto ga_tag) {
+                    constexpr bool TI = decltype(ti_tag)::value;
+                    constexpr bool NT = decltype(nt_tag)::value;
+                    constexpr bool GA = decltype(ga_tag)::value;
+                    const float* ki = TI ? k_in : nullptr;
+                    const float* vi = TI ? v_in : nullptr;
+                    if (B == 1) {
+                        r9700::k_r9700_q6pin_gemv_qkvrg<1, TI, NT, GA><<<dim3(gx6, 1), 64, 0, stream_>>>(
+                            wlo, whi, w6s, w6p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B == 2) {
+                        r9700::k_r9700_q6pin_gemv_qkvrg<2, TI, NT, GA><<<dim3(gx6, 1), 64, 0, stream_>>>(
+                            wlo, whi, w6s, w6p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B == 3) {
+                        r9700::k_r9700_q6pin_gemv_qkvrg<3, TI, NT, GA><<<dim3(gx6, 1), 64, 0, stream_>>>(
+                            wlo, whi, w6s, w6p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_q6pin_gemv_qkvrg<4, TI, NT, GA><<<dim3(gx6, 1), 64, 0, stream_>>>(
+                            wlo, whi, w6s, w6p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 6) {
+                        r9700::k_r9700_q6pin_gemv_qkvrg<6, TI, false, GA><<<dim3(gx6, 1), 64, 0, stream_>>>(
+                            wlo, whi, w6s, w6p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_q6pin_gemv_qkvrg<8, TI, false, GA><<<dim3(gx6, (B + 7) / 8), 64, 0, stream_>>>(
+                            wlo, whi, w6s, w6p, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                };
+                auto disp_ga = [&](auto ti_tag, auto nt_tag) {
+                    if (ga_q4_il) run_q6(ti_tag, nt_tag, std::true_type{});
+                    else          run_q6(ti_tag, nt_tag, std::false_type{});
+                };
+                if (three_in) {
+                    if (nt_tr) disp_ga(std::true_type{}, std::true_type{});
+                    else       disp_ga(std::true_type{}, std::false_type{});
+                } else {
+                    if (nt_tr) disp_ga(std::false_type{}, std::true_type{});
+                    else       disp_ga(std::false_type{}, std::false_type{});
+                }
+            } else {
+                const int gx = ((tot_n + 7) / 8) + ((ns + 2 * ndyn + 3) / 4);
+                auto run_q8 = [&](auto ti_tag, auto nt_tag) {
+                    constexpr bool TI = decltype(ti_tag)::value;
+                    constexpr bool NT = decltype(nt_tag)::value;
+                    const float* ki = TI ? k_in : nullptr;
+                    const float* vi = TI ? v_in : nullptr;
+                    if (B == 1) {
+                        r9700::k_r9700_q8pin_gemv_qkvrg<1, TI, NT><<<dim3(gx, 1), 128, 0, stream_>>>(
+                            wq8, wsc, wpin, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B == 2) {
+                        r9700::k_r9700_q8pin_gemv_qkvrg<2, TI, NT><<<dim3(gx, 1), 128, 0, stream_>>>(
+                            wq8, wsc, wpin, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B == 3) {
+                        r9700::k_r9700_q8pin_gemv_qkvrg<3, TI, NT><<<dim3(gx, 1), 128, 0, stream_>>>(
+                            wq8, wsc, wpin, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else if (B <= 4) {
+                        r9700::k_r9700_q8pin_gemv_qkvrg<4, TI, NT><<<dim3(gx, 1), 128, 0, stream_>>>(
+                            wq8, wsc, wpin, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    } else {
+                        r9700::k_r9700_q8pin_gemv_qkvrg<8, TI, false><<<dim3(gx, (B + 7) / 8), 128, 0, stream_>>>(
+                            wq8, wsc, wpin, xq, xs, xp, q_in, ki, vi, w_sink, w_kd, w_vd,
+                            q, r_raw, gatea, k_raw, v_raw, sink_f32 ? sinks : nullptr, kvdyn_f32 ? k_dyn : nullptr, kvdyn_f32 ? v_dyn : nullptr,
+                            B, q_dim, r_dim, kv_dim, ns, ndyn, D);
+                    }
+                };
+                if (three_in) {
+                    if (nt_tr) run_q8(std::true_type{}, std::true_type{});
+                    else       run_q8(std::true_type{}, std::false_type{});
+                } else {
+                    if (nt_tr) run_q8(std::false_type{}, std::true_type{});
+                    else       run_q8(std::false_type{}, std::false_type{});
+                }
+            }
+            sink_done = sink_f32;
+            kvdyn_done = kvdyn_f32;
+        } else {
+            const int n_mb = (B + 63) / 64;
+            if (!three_in) {
+                r9700::k_r9700_q8pin_wmma_64x128<true><<<n_mb * ((tot_n + 127) / 128), 256, 0, stream_>>>(
+                    wq8, wsc, wpin, xq, xs, xp, nullptr, q, r_raw, gatea, k_raw, v_raw, B, tot_n, D, q_dim, r_dim, kv_dim);
+            } else {
+                const int nb32 = D >> 5;
+                r9700::k_r9700_q8pin_wmma_64x128<true><<<n_mb * ((qrg_n + 127) / 128), 256, 0, stream_>>>(
+                    wq8, wsc, wpin, xq, xs, xp, nullptr, q, r_raw, gatea, nullptr, nullptr, B, qrg_n, D, q_dim, r_dim, kv_dim);
+                r9700::k_r9700_q8pin_wmma_64x128<false><<<n_mb * ((kv_dim + 127) / 128), 256, 0, stream_>>>(
+                    wq8 + static_cast<size_t>(qrg_n) * D, wsc + static_cast<size_t>(qrg_n) * nb32, wpin + qrg_n,
+                    xq + static_cast<size_t>(B) * D, xs + static_cast<size_t>(B) * nb32, xp + B,
+                    k_raw, nullptr, nullptr, nullptr, nullptr, nullptr, B, kv_dim, D, 0, 0, 0);
+                r9700::k_r9700_q8pin_wmma_64x128<false><<<n_mb * ((kv_dim + 127) / 128), 256, 0, stream_>>>(
+                    wq8 + static_cast<size_t>(qrg_n + kv_dim) * D, wsc + static_cast<size_t>(qrg_n + kv_dim) * nb32, wpin + qrg_n + kv_dim,
+                    xq + static_cast<size_t>(2 * B) * D, xs + static_cast<size_t>(2 * B) * nb32, xp + 2 * B,
+                    v_raw, nullptr, nullptr, nullptr, nullptr, nullptr, B, kv_dim, D, 0, 0, 0);
+            }
+        }
+    }
+
+    void launch_r9700_q8_wo(
+        int ip, int B, const float* aout, float* oproj,
+        bool fuse_post, const float* sconv_w, const int32_t* slot_ids_dev,
+        uint16_t* hist_visit, float* cur, float* bsave, bool already_quant = false) {
+        const auto& qm = r9700_->q8_wo[ip];
+        const int D = c_.hidden;
+        const int q_dim = c_.n_head * c_.head_dim;
+        int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+        float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+        float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+        const int8_t* wq8 = reinterpret_cast<const int8_t*>(qm.d_q8.dev_ptr);
+        const half_t* wsc = reinterpret_cast<const half_t*>(qm.d_sc.dev_ptr);
+        const float*  wpin = reinterpret_cast<const float*>(qm.d_pin.dev_ptr);
+
+        if (!already_quant) {
+            r9700::k_r9700_quant_act_q8_pin<<<dim3(((q_dim >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
+                aout, nullptr, nullptr, xq, xs, xp, B, q_dim, -1);
+        }
+
+        if (B <= 16) {
+            const bool use_sf4  = (r9700_->sf4_trunk_ready && ip < static_cast<int>(r9700_->sf4_wo.size()) && r9700_->sf4_wo[ip].ready);
+            const bool use_q4wo = (!use_sf4 && r9700_->q4_gvwo_ready && ip < static_cast<int>(r9700_->q4_wo.size()) && r9700_->q4_wo[ip].ready);
+            const bool use_q5wo = (!use_sf4 && !use_q4wo && B <= 4 && r9700_->q5_wo_ready && ip < static_cast<int>(r9700_->q5_wo.size()) && r9700_->q5_wo[ip].ready);
+            const bool use_q6wo = (!use_sf4 && !use_q4wo && !use_q5wo && B <= 6 && r9700_->q6_trunk_ready && ip < static_cast<int>(r9700_->q6_wo.size()) && r9700_->q6_wo[ip].ready);
+            const bool nt_tr    = (r9700_->cfg.mall_pin && B <= 4 && (ip < c_.core_start || ip >= c_.core_end));
+            if (!use_sf4 && !use_q4wo && !use_q5wo && !use_q6wo && B >= 7 && (q_dim & 63) == 0) {
+                const dim3 g16((D + 31) / 32, (B + 15) / 16);
+                if (fuse_post) {
+                    r9700::k_r9700_q8pin_wmma_16x32<false, false, true><<<g16, 64, 0, stream_>>>(
+                        wq8, wsc, wpin, xq, xs, xp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim, 0, 0, 0, 0, 0);
+                } else {
+                    r9700::k_r9700_q8pin_wmma_16x32<false, false, false><<<g16, 64, 0, stream_>>>(
+                        wq8, wsc, wpin, xq, xs, xp, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        oproj, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                        nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim, 0, 0, 0, 0, 0);
+                }
+                return;
+            }
+            auto launch_gemv = [&](auto maxk_tag) {
+                constexpr int MK = decltype(maxk_tag)::value;
+                if (use_sf4) {
+                    const auto& sm = r9700_->sf4_wo[ip];
+                    const uint8_t* wp  = sm.d_p.dev_ptr;
+                    const uint8_t* ws  = sm.d_s.dev_ptr;
+                    const float*   wo5 = reinterpret_cast<const float*>(sm.d_outer.dev_ptr);
+                    const float*   spn = reinterpret_cast<const float*>(sm.d_pin.dev_ptr);
+                    const int gx = (D + 31) / 32;
+                    if (fuse_post) {
+                        if (B == 1) {
+                            r9700::k_r9700_sf4pin_gemv_wo<1, true, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wp, ws, wo5, spn, xq, xs, xp, nullptr, sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim);
+                        } else if (B <= 4) {
+                            r9700::k_r9700_sf4pin_gemv_wo<4, true, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wp, ws, wo5, spn, xq, xs, xp, nullptr, sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_sf4pin_gemv_wo<8, true, MK><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                                wp, ws, wo5, spn, xq, xs, xp, nullptr, sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim);
+                        }
+                    } else {
+                        if (B == 1) {
+                            r9700::k_r9700_sf4pin_gemv_wo<1, false, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wp, ws, wo5, spn, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim);
+                        } else if (B <= 4) {
+                            r9700::k_r9700_sf4pin_gemv_wo<4, false, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wp, ws, wo5, spn, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_sf4pin_gemv_wo<8, false, MK><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                                wp, ws, wo5, spn, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim);
+                        }
+                    }
+                } else if (use_q4wo) {
+                    const auto& fm = r9700_->q4_wo[ip];
+                    const uint8_t* wq4  = fm.d_q4.dev_ptr;
+                    const half_t*  wfsc = reinterpret_cast<const half_t*>(fm.d_sc.dev_ptr);
+                    const float*   wfpn = reinterpret_cast<const float*>(fm.d_pin.dev_ptr);
+                    const int gx = (D + 31) / 32;
+                    if (fuse_post) {
+                        if (B == 1) {
+                            r9700::k_r9700_q4pin_gemv_wo<1, true, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wq4, wfsc, wfpn, xq, xs, xp, nullptr, sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim);
+                        } else if (B <= 4) {
+                            r9700::k_r9700_q4pin_gemv_wo<4, true, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wq4, wfsc, wfpn, xq, xs, xp, nullptr, sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_q4pin_gemv_wo<8, true, MK><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                                wq4, wfsc, wfpn, xq, xs, xp, nullptr, sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim);
+                        }
+                    } else {
+                        if (B == 1) {
+                            r9700::k_r9700_q4pin_gemv_wo<1, false, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wq4, wfsc, wfpn, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim);
+                        } else if (B <= 4) {
+                            r9700::k_r9700_q4pin_gemv_wo<4, false, MK><<<dim3(gx, 1), 256, 0, stream_>>>(
+                                wq4, wfsc, wfpn, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_q4pin_gemv_wo<8, false, MK><<<dim3(gx, (B + 7) / 8), 256, 0, stream_>>>(
+                                wq4, wfsc, wfpn, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim);
+                        }
+                    }
+                } else if (use_q5wo) {
+                    const auto& q5 = r9700_->q5_wo[ip];
+                    const uint8_t* wlo = q5.d_lo.dev_ptr;
+                    const uint8_t* whi = q5.d_hi.dev_ptr;
+                    const half_t*  w5s = reinterpret_cast<const half_t*>(q5.d_sc.dev_ptr);
+                    const float*   w5p = reinterpret_cast<const float*>(q5.d_pin.dev_ptr);
+                    const int gx8 = (D + 7) / 8;
+                    auto run_q5w = [&](auto fp_tag, auto nt_tag) {
+                        constexpr bool FP = decltype(fp_tag)::value;
+                        constexpr bool NT = decltype(nt_tag)::value;
+                        if (B == 1) {
+                            r9700::k_r9700_q5pin_gemv_wo_8x8<1, FP, MK, NT><<<dim3(gx8, 1), 64, 0, stream_>>>(
+                                wlo, whi, w5s, w5p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B == 2) {
+                            r9700::k_r9700_q5pin_gemv_wo_8x8<2, FP, MK, NT><<<dim3(gx8, 1), 64, 0, stream_>>>(
+                                wlo, whi, w5s, w5p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_q5pin_gemv_wo_8x8<4, FP, MK, NT><<<dim3(gx8, 1), 64, 0, stream_>>>(
+                                wlo, whi, w5s, w5p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        }
+                    };
+                    if (fuse_post) {
+                        if (nt_tr) run_q5w(std::true_type{}, std::true_type{});
+                        else       run_q5w(std::true_type{}, std::false_type{});
+                    } else {
+                        if (nt_tr) run_q5w(std::false_type{}, std::true_type{});
+                        else       run_q5w(std::false_type{}, std::false_type{});
+                    }
+                } else if (use_q6wo) {
+                    const auto& q6 = r9700_->q6_wo[ip];
+                    const uint8_t* wlo = q6.d_lo.dev_ptr;
+                    const uint8_t* whi = q6.d_hi.dev_ptr;
+                    const half_t*  w6s = reinterpret_cast<const half_t*>(q6.d_sc.dev_ptr);
+                    const float*   w6p = reinterpret_cast<const float*>(q6.d_pin.dev_ptr);
+                    const int gx4 = (D + 3) / 4;
+                    auto run_q6 = [&](auto fp_tag, auto nt_tag) {
+                        constexpr bool FP = decltype(fp_tag)::value;
+                        constexpr bool NT = decltype(nt_tag)::value;
+                        if (B == 1) {
+                            r9700::k_r9700_q6pin_gemv_wo_4x16<1, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wlo, whi, w6s, w6p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B == 2) {
+                            r9700::k_r9700_q6pin_gemv_wo_4x16<2, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wlo, whi, w6s, w6p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B == 3) {
+                            r9700::k_r9700_q6pin_gemv_wo_4x16<3, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wlo, whi, w6s, w6p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B <= 4) {
+                            r9700::k_r9700_q6pin_gemv_wo_4x16<4, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wlo, whi, w6s, w6p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B <= 6) {
+                            r9700::k_r9700_q6pin_gemv_wo_4x16<6, FP, MK, false><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wlo, whi, w6s, w6p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_q6pin_gemv_wo_4x16<8, FP, MK, false><<<dim3(gx4, (B + 7) / 8), 64, 0, stream_>>>(
+                                wlo, whi, w6s, w6p, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        }
+                    };
+                    if (fuse_post) {
+                        if (nt_tr) run_q6(std::true_type{}, std::true_type{});
+                        else       run_q6(std::true_type{}, std::false_type{});
+                    } else {
+                        if (nt_tr) run_q6(std::false_type{}, std::true_type{});
+                        else       run_q6(std::false_type{}, std::false_type{});
+                    }
+                } else if (D == 2304 && q_dim == 3072 && !nt_tr && B <= 4) {
+                    auto run_q8_256 = [&](auto fp_tag) {
+                        constexpr bool FP = decltype(fp_tag)::value;
+                        if (B == 1) {
+                            r9700::k_r9700_q8pin_gemv_wo_256cta<1, FP><<<dim3(256, 1), 128, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B == 2) {
+                            r9700::k_r9700_q8pin_gemv_wo_256cta<2, FP><<<dim3(256, 1), 128, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B == 3) {
+                            r9700::k_r9700_q8pin_gemv_wo_256cta<3, FP><<<dim3(256, 1), 128, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_q8pin_gemv_wo_256cta<4, FP><<<dim3(256, 1), 128, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        }
+                    };
+                    if (fuse_post) run_q8_256(std::true_type{});
+                    else           run_q8_256(std::false_type{});
+                } else {
+                    const int gx4 = (D + 3) / 4;
+                    auto run_q8 = [&](auto fp_tag, auto nt_tag) {
+                        constexpr bool FP = decltype(fp_tag)::value;
+                        constexpr bool NT = decltype(nt_tag)::value;
+                        if (B == 1) {
+                            r9700::k_r9700_q8pin_gemv_wo<1, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B == 2) {
+                            r9700::k_r9700_q8pin_gemv_wo<2, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B == 3) {
+                            r9700::k_r9700_q8pin_gemv_wo<3, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B <= 4) {
+                            r9700::k_r9700_q8pin_gemv_wo<4, FP, MK, NT><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else if (B <= 6) {
+                            r9700::k_r9700_q8pin_gemv_wo<6, FP, MK, false><<<dim3(gx4, 1), 64, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        } else {
+                            r9700::k_r9700_q8pin_gemv_wo<8, FP, MK, false><<<dim3(gx4, (B + 7) / 8), 64, 0, stream_>>>(
+                                wq8, wsc, wpin, xq, xs, xp, FP ? nullptr : oproj, FP ? sconv_w : nullptr,
+                                FP ? slot_ids_dev : nullptr, FP ? hist_visit : nullptr, FP ? cur : nullptr, FP ? bsave : nullptr, B, D, q_dim);
+                        }
+                    };
+                    if (fuse_post) {
+                        if (nt_tr) run_q8(std::true_type{}, std::true_type{});
+                        else       run_q8(std::true_type{}, std::false_type{});
+                    } else {
+                        if (nt_tr) run_q8(std::false_type{}, std::true_type{});
+                        else       run_q8(std::false_type{}, std::false_type{});
+                    }
+                }
+            };
+            if (q_dim <= 3072) launch_gemv(std::integral_constant<int, 3072>{});
+            else               launch_gemv(std::integral_constant<int, 4096>{});
+        } else if (B < 256 && (q_dim & 63) == 0) {
+            const int n_tiles = ((B + 31) / 32) * ((D + 63) / 64);
+            if (fuse_post) {
+                r9700::k_r9700_q8pin_wmma_32x64_wo<true><<<n_tiles, 128, 0, stream_>>>(
+                    wq8, wsc, wpin, xq, xs, xp, nullptr, sconv_w, slot_ids_dev, hist_visit, cur, bsave, B, D, q_dim);
+            } else {
+                r9700::k_r9700_q8pin_wmma_32x64_wo<false><<<n_tiles, 128, 0, stream_>>>(
+                    wq8, wsc, wpin, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim);
+            }
+        } else {
+            r9700::k_r9700_q8pin_wmma_64x128<false><<<((B + 63) / 64) * ((D + 127) / 128), 256, 0, stream_>>>(
+                wq8, wsc, wpin, xq, xs, xp, oproj, nullptr, nullptr, nullptr, nullptr, nullptr, B, D, q_dim, 0, 0, 0);
+        }
+    }
+
+    // mode 0 = CandRows top-128; mode 1 = greedy argmax; mode 2 = DFlash 2 top-16 + tail LSE!
+    void launch_r9700_q4_head(
+        const float* h_src, const int32_t* want_idx_dev, int M, int B_src, int mode,
+        float* out_val128, int32_t* out_idx128, uint8_t* out_fin,
+        int32_t* out_argmax, int32_t* out_df2_cand, float* out_df2_tail,
+        bool already_quant = false,
+        const int8_t* ext_xq = nullptr, const float* ext_xs = nullptr) {
+        const int D = c_.hidden;
+        const int V = c_.vocab_unpadded;
+        if (M <= 0) return;
+        const bool use_ext_q8 = (already_quant && ext_xq != nullptr && ext_xs != nullptr);
+        if (!use_ext_q8) (void)r9700_->ensure_q8_act(B_src);
+        (void)r9700_->ensure_scr_cand(M);
+        int8_t* xq = use_ext_q8 ? const_cast<int8_t*>(ext_xq) : reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+        float*  xs = use_ext_q8 ? const_cast<float*>(ext_xs)  : reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+        float*  xp = use_ext_q8 ? nullptr                     : reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+        int32_t* cand512 = reinterpret_cast<int32_t*>(r9700_->d_scr_cand512.dev_ptr);
+        float2*  lse256  = reinterpret_cast<float2*>(r9700_->d_scr_lse256.dev_ptr);
+        const uint8_t* wq4 = r9700_->d_screen_q4_full.dev_ptr;
+        const half_t*  wsc = reinterpret_cast<const half_t*>(r9700_->d_screen_sc32_full.dev_ptr);
+
+        if (!already_quant) {
+            r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B_src, 1), 256, 0, stream_>>>(
+                h_src, nullptr, nullptr, xq, xs, xp, B_src, D, -1);
+        }
+
+        const bool nt_scr = (r9700_->cfg.mall_pin && M <= 3);
+        const bool df2_fast_merge = (mode == 2 && M >= 4 && M <= 16);
+        if (mode == 2) {
+            if (M == 1) {
+                if (nt_scr) r9700::k_r9700_screen_q4_top2<1, true, true><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, lse256, M, V, D, c_.logit_softcap);
+                else        r9700::k_r9700_screen_q4_top2<1, true, false><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, lse256, M, V, D, c_.logit_softcap);
+            } else if (M <= 3) {
+                if (nt_scr) r9700::k_r9700_screen_q4_top2<4, true, true><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, lse256, M, V, D, c_.logit_softcap);
+                else        r9700::k_r9700_screen_q4_top2<4, true, false><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, lse256, M, V, D, c_.logit_softcap);
+            } else if (M <= 16) {
+                r9700::k_r9700_screen_q4_wmma_16<true, 2><<<dim3(256, (M + 15) / 16), 128, 0, stream_>>>(
+                    wq4, wsc, xq, xs, want_idx_dev, cand512, M, V, D, lse256, c_.logit_softcap);
+            } else {
+                r9700::k_r9700_screen_q4_wmma_64<true><<<dim3(256, (M + 63) / 64), 256, 0, stream_>>>(
+                    wq4, wsc, xq, xs, want_idx_dev, cand512, M, V, D, lse256, c_.logit_softcap);
+            }
+        } else if (M <= 16) {
+            if (M == 1) {
+                if (nt_scr) r9700::k_r9700_screen_q4_top2<1, false, true><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, nullptr, M, V, D, c_.logit_softcap);
+                else        r9700::k_r9700_screen_q4_top2<1, false, false><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, nullptr, M, V, D, c_.logit_softcap);
+            } else if (M <= 3) {
+                if (nt_scr) r9700::k_r9700_screen_q4_top2<4, false, true><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, nullptr, M, V, D, c_.logit_softcap);
+                else        r9700::k_r9700_screen_q4_top2<4, false, false><<<dim3(256, 1), 256, 0, stream_>>>(wq4, wsc, xq, xs, want_idx_dev, cand512, nullptr, M, V, D, c_.logit_softcap);
+            } else {
+                r9700::k_r9700_screen_q4_wmma_16<false, 2><<<dim3(256, (M + 15) / 16), 128, 0, stream_>>>(
+                    wq4, wsc, xq, xs, want_idx_dev, cand512, M, V, D);
+            }
+        } else {
+            r9700::k_r9700_screen_q4_wmma_64<false><<<dim3(256, (M + 63) / 64), 256, 0, stream_>>>(
+                wq4, wsc, xq, xs, want_idx_dev, cand512, M, V, D);
+        }
+
+        const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
+        float* scores512 = reinterpret_cast<float*>(r9700_->d_scr_scores512.dev_ptr);
+        if (df2_fast_merge) {
+            r9700::k_r9700_rescore_s6k_part<512, true><<<dim3(64, M), 256, 0, stream_>>>(
+                unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                h_src, want_idx_dev, cand512, scores512, M, V, D);
+            r9700::k_r9700_rescore_df2_top16_512<<<M, 256, 0, stream_>>>(
+                cand512, scores512, lse256, out_df2_cand, out_df2_tail, M, V, c_.logit_softcap);
+            return;
+        }
+        r9700::k_r9700_rescore_s6k_part<512, false><<<dim3(64, M), 256, 0, stream_>>>(
+            unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+            h_src, want_idx_dev, cand512, scores512, M, V, D);
+        if (mode == 0) {
+            r9700::k_r9700_rescore_merge<0><<<M, 512, 0, stream_>>>(
+                cand512, scores512, nullptr, out_val128, out_idx128, out_fin, nullptr, nullptr, nullptr,
+                M, V, c_.logit_softcap);
+        } else if (mode == 1) {
+            r9700::k_r9700_rescore_argmax_512<<<M, 256, 0, stream_>>>(
+                cand512, scores512, out_argmax, M, V);
+        } else {
+            r9700::k_r9700_rescore_merge<2><<<M, 512, 0, stream_>>>(
+                cand512, scores512, lse256, nullptr, nullptr, nullptr, nullptr, out_df2_cand, out_df2_tail,
+                M, V, c_.logit_softcap);
+        }
+    }
+
+    void launch_r9700_q4_head(
+        const float* h_src, const int32_t* want_idx_dev, int M, int mode,
+        float* out_val128, int32_t* out_idx128, uint8_t* out_fin,
+        int32_t* out_argmax, int32_t* out_df2_cand, float* out_df2_tail,
+        bool already_quant = false,
+        const int8_t* ext_xq = nullptr, const float* ext_xs = nullptr) {
+        launch_r9700_q4_head(h_src, want_idx_dev, M, M, mode, out_val128, out_idx128, out_fin, out_argmax, out_df2_cand, out_df2_tail, already_quant, ext_xq, ext_xs);
+    }
+
+    int df2_spec_step_greedy_r9700(
+        int slot, int32_t anchor_tok, int anchor_pos, int max_emit,
+        int32_t* out_emitted, int* out_drafted, std::string& err) {
+        if (!r9700_v2() || !r9700_->cfg.spec_opt || !has_df2_ || !df2_ || max_emit <= 1 || out_emitted == nullptr) return 0;
+        if (slot < 0 || slot >= max_slots_ || !slots_[slot].allocated) return 0;
+        auto& sl = slots_[slot];
+        if (anchor_pos < 1 || df2_->hi[slot] < anchor_pos || anchor_pos + kTreeMaxM >= sl.max_ctx) return 0;
+        if (c_.head_dim > 128 || c_.d_rel > 16 || (c_.rel_extent & 3) != 0) return 0;
+        for (bool ok_l : layer_all_gpu_) if (!ok_l) return 0;
+        if (static_cast<size_t>(slot) < df2_skip_.size() && df2_skip_[slot] > 0 && !df2_noskip_) {
+            --df2_skip_[slot];
+            return 0;
+        }
+
+        const int max_draft = std::min(7, max_emit - 1);
+        if (max_draft <= 0) return 0;
+        int32_t ids[7] = {};
+        float conf[7] = {};
+        if (!df2_->draft(slot, anchor_tok, anchor_pos, ids, conf, err)) return 0;
+
+        static const double kGreedyPow = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_DF2_GPOW");
+            return (e && *e) ? std::atof(e) : 0.46;
+        }();
+        static const double kLowPow = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_DF2_LPOW");
+            return (e && *e) ? std::atof(e) : 0.85;
+        }();
+        const double eff_pow = kGreedyPow * df2_->conf_pow;
+        const double low_pow = kLowPow * df2_->conf_pow;
+        const auto cal_conf = [&](double raw_c) -> double {
+            const double rc = std::max(0.0, std::min(1.0, raw_c));
+            if (rc >= 0.45) return std::pow(rc, eff_pow);
+            return std::pow(0.45, eff_pow) * std::pow(rc / 0.45, low_pow);
+        };
+        double pref_p[9];
+        pref_p[0] = 1.0;
+        double cum = 1.0;
+        for (int i = 0; i < 7; ++i) {
+            cum *= cal_conf(static_cast<double>(conf[i]));
+            pref_p[i + 1] = pref_p[i] + cum;
+        }
+        const int ctx_m_cap = (anchor_pos >= 12288) ? 5 : 8;
+        const int want = std::min(ctx_m_cap, max_draft + 1);
+        int best_m = std::min(2, want);
+        double best_rate = -1.0;
+        static constexpr double kVerifyMs[9] = {0.0, 8.4, 12.0, 13.0, 14.1, 15.6, 17.0, 18.6, 20.3};
+        if (df2_ratio_set_) {
+            for (int mb = 1; mb <= want; ++mb) {
+                if (mb < 2 && df2_plain_ <= 0.0) continue;
+                const double exp_frac = 1.0 - std::pow(15.0 / 16.0, static_cast<double>(mb));
+                double rate = pref_p[mb - 1] / (1.0 + df2_ratio_ * exp_frac);
+                if (mb < 2) rate *= df2_plain_;
+                if (rate > best_rate) { best_rate = rate; best_m = mb; }
+            }
+        } else {
+            // Calibrated R9700 v18 hardware millisecond cost model (measured B=1..8 GDDR6 expert slope + 1.80ms HIP-graph DFlash 2):
+            static const double kDraftMs = [] {
+                const char* e = std::getenv("STRATA_INK_R9700_DF2_DMS");
+                return (e && *e) ? std::atof(e) : 1.80;
+            }();
+            static const double kSlopeMul = [] {
+                const char* e = std::getenv("STRATA_INK_R9700_DF2_SLOPE");
+                return (e && *e) ? std::atof(e) : 1.0;
+            }();
+            static const int allow_plain = [] {
+                const char* e = std::getenv("STRATA_INK_R9700_DF2_PLAIN");
+                return (e && *e) ? std::atoi(e) : 0;
+            }();
+            const double kv_span = static_cast<double>(std::max(0, anchor_pos - 1024));
+            if (allow_plain > 0) {
+                const double kv_b1 = 0.00010 * kv_span;
+                const double r1 = 1.0 / (0.35 * kDraftMs + kVerifyMs[1] + kv_b1);
+                if (r1 > best_rate) { best_rate = r1; best_m = 1; }
+            }
+            for (int mb = 2; mb <= want; ++mb) {
+                const double kv_ms = ((mb <= 5) ? 0.00010 : 0.00014) * kv_span;
+                const double vms = kVerifyMs[2] + kv_ms + kSlopeMul * (kVerifyMs[mb] - kVerifyMs[2]);
+                const double rate = pref_p[mb - 1] / (kDraftMs + vms);
+                if (rate > best_rate) { best_rate = rate; best_m = mb; }
+            }
+        }
+        int nd = best_m - 1;
+        static const int fixed_nd = std::getenv("STRATA_INK_DFLASH2_FIXED") ? std::atoi(std::getenv("STRATA_INK_DFLASH2_FIXED")) : 0;
+        if (fixed_nd > 0) nd = std::min(fixed_nd, max_draft);
+
+        if (nd <= 0) {
+            if (static_cast<size_t>(slot) < df2_skip_.size()) {
+                df2_plain_run_[slot] = std::min(df2_plain_run_[slot] + 1, 2);
+                df2_skip_[slot] = df2_plain_run_[slot];
+            }
+            return 0;
+        }
+        if (static_cast<size_t>(slot) < df2_skip_.size()) {
+            df2_plain_run_[slot] = 0;
+            df2_skip_[slot] = 0;
+        }
+
+        int32_t t_tok[kTreeMaxM];
+        int32_t t_par[kTreeMaxM];
+        int32_t t_dep[kTreeMaxM];
+        t_tok[0] = anchor_tok;
+        t_par[0] = -1;
+        t_dep[0] = 0;
+        int M = 1;
+        for (int i = 0; i < nd && M < kTreeMaxM; ++i) {
+            t_tok[M] = ids[i];
+            t_par[M] = M - 1;
+            t_dep[M] = i + 1;
+            ++M;
+        }
+
+        // Graft runner-up sibling ONLY when marginal EV strictly beats marginal verify ms (ev_sib > best_rate * delta_ms)!
+        static const int df2_tree_on = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_DF2_TREE");
+            return (e && *e) ? std::atoi(e) : 1;
+        }();
+        static const int df2_pld_on = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_DF2_PLD");
+            return (e && *e) ? std::atoi(e) : 0;
+        }();
+        const int tree_cap = std::min(ctx_m_cap, max_emit);
+        if (df2_tree_on > 0 && df2_->h_ids2 != nullptr && df2_->h_conf2 != nullptr && M < tree_cap) {
+            int added = 0;
+            double p_reach = 1.0;
+            for (int i = 0; i < nd && M < tree_cap && added < 2; ++i) {
+                const int32_t id2 = df2_->h_ids2[i];
+                const double rc2 = std::max(0.0, std::min(1.0, static_cast<double>(df2_->h_conf2[i])));
+                const double ev_sib = p_reach * std::pow(rc2, 0.72);
+                const double delta_ms = (M + 1 <= 8) ? (kVerifyMs[M + 1] - kVerifyMs[M]) : 1.6;
+                const double min_ev = (!df2_ratio_set_ && best_rate > 0.0) ? std::max(0.21, 0.85 * best_rate * delta_ms) : 0.25;
+                if (id2 >= 0 && id2 != ids[i] && ev_sib >= min_ev) {
+                    t_tok[M] = id2;
+                    t_par[M] = i;
+                    t_dep[M] = i + 1;
+                    ++M;
+                    ++added;
+                }
+                const double rc1 = std::max(0.0, std::min(1.0, static_cast<double>(conf[i])));
+                p_reach *= std::pow(rc1, 0.72);
+            }
+        }
+
+        // Optional 5-gram+ PLD continuation graft (opt-in via STRATA_INK_R9700_DF2_PLD=1; off by default so JSON schema keys never pollute DFlash 2!)
+        if (df2_pld_on > 0 && slot < static_cast<int>(r9700_->pld.size()) && max_emit > M && M < 8) {
+            int32_t pld_cont[16];
+            int pld_ng = 0;
+            const int max_pld_d = std::min(7, max_emit - 1);
+            const int n_pld = r9700_->pld[slot].find_continuation(anchor_pos, anchor_tok, max_pld_d, pld_cont, &pld_ng);
+            if (pld_ng >= 5 && n_pld >= 2) {
+                const int m_cap = std::min(8, max_emit);
+                int cur_p = 0;
+                for (int k = 0; k < n_pld && M < m_cap; ++k) {
+                    int match_node = -1;
+                    for (int j = 1; j < M; ++j) {
+                        if (t_par[j] == cur_p && t_tok[j] == pld_cont[k]) { match_node = j; break; }
+                    }
+                    if (match_node >= 0) {
+                        cur_p = match_node;
+                    } else {
+                        t_tok[M] = pld_cont[k];
+                        t_par[M] = cur_p;
+                        t_dep[M] = k + 1;
+                        cur_p = M;
+                        ++M;
+                    }
+                }
+            }
+        }
+
+        if (!ensure_batch_scratch(kTreeMaxM, err)) return 0;
+        if (!ensure_tree_scratch(err)) return 0;
+        if (!sl.sconv_snap_k.dev_ptr) {
+            const int trunk_kvd = c_.n_kv * c_.head_dim;
+            const size_t kv_one = 3u * trunk_kvd * sizeof(uint16_t);
+            const size_t h_one  = 3u * c_.hidden * sizeof(uint16_t);
+            const size_t kv_rec = 8u * trunk_kvd * sizeof(uint16_t);
+            const size_t h_rec  = 8u * c_.hidden * sizeof(uint16_t);
+            if (!hip_ok(alloc_gpu_buffer(sl.sconv_snap_k, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2 snap k", err) ||
+                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_v, static_cast<size_t>(c_.n_visits) * kv_one, mem_info_.is_uma), "df2 snap v", err) ||
+                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_attn, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2 snap a", err) ||
+                !hip_ok(alloc_gpu_buffer(sl.sconv_snap_mlp, static_cast<size_t>(c_.n_visits) * h_one, mem_info_.is_uma), "df2 snap m", err) ||
+                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_k, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2 rec k", err) ||
+                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_v, static_cast<size_t>(c_.n_visits) * kv_rec, mem_info_.is_uma), "df2 rec v", err) ||
+                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_attn, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2 rec a", err) ||
+                !hip_ok(alloc_gpu_buffer(sl.sconv_rec_mlp, static_cast<size_t>(c_.n_visits) * h_rec, mem_info_.is_uma), "df2 rec m", err)) {
+                return 0;
+            }
+        }
+
+        TreeMetaDev h_tmeta{};
+        h_tmeta.base_pos = anchor_pos;
+        h_tmeta.slot = slot;
+        int max_dep = 0;
+        int32_t h_sids[kTreeMaxM], h_pos[kTreeMaxM], h_img[kTreeMaxM];
+        for (int m = 0; m < M; ++m) {
+            const int a1 = t_par[m];
+            const int a2 = (a1 >= 0) ? t_par[a1] : (a1 - 1);
+            const int a3 = (a2 >= 0) ? t_par[a2] : (a2 - 1);
+            h_tmeta.anc1[m] = a1;
+            h_tmeta.anc2[m] = a2;
+            h_tmeta.anc3[m] = a3;
+            uint32_t msk = (1u << m);
+            int p = a1;
+            while (p >= 0) { msk |= (1u << p); p = t_par[p]; }
+            h_tmeta.mask[m] = msk;
+            h_sids[m] = slot;
+            h_pos[m] = anchor_pos + t_dep[m];
+            h_img[m] = -1;
+            max_dep = std::max(max_dep, t_dep[m]);
+        }
+
+        const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
+        for (int d = 0; d <= max_dep; ++d) {
+            const int p = anchor_pos + d;
+            const int swa_lp = (p % swa_ring_) >> 6;
+            const int glb_lp = p >> 6;
+            for (int i = 0; i < c_.n_swa_visits; ++i) {
+                if (!swa_pools_[i].ensure_page(slot, swa_lp, stream_, err, kv_headroom)) return 0;
+            }
+            for (int i = 0; i < c_.n_global_visits; ++i) {
+                if (!glob_pools_[i].ensure_page(slot, glb_lp, stream_, err, kv_headroom)) return 0;
+            }
+        }
+        for (auto& p : swa_pools_) if (!p.sync_pt(stream_, err)) return 0;
+        for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return 0;
+
+        uint64_t kv_gen_sum = ((1ULL + dspark_ptr_gen_) ^ (r9700_attn_tier(sl.seq_len) << 58)) ^ r9700_scratch_gen_mix();
+        for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
+        for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
+        if (kv_gen_sum != tree_kv_desc_gen_) {
+            std::vector<KvVisitDesc> h_descs(c_.n_visits);
+            for (int v = 0; v < c_.n_visits; ++v) {
+                const int ip = (v < c_.core_start) ? v
+                    : ((v < c_.core_start + c_.num_passes * (c_.core_end - c_.core_start))
+                        ? (c_.core_start + (v - c_.core_start) % (c_.core_end - c_.core_start))
+                        : (c_.core_end + (v - c_.core_start - c_.num_passes * (c_.core_end - c_.core_start))));
+                const bool is_swa = c_.is_swa[ip] != 0;
+                const VisitKvPool& kvp = is_swa ? swa_pools_[c_.visit_kv_slot[v]] : glob_pools_[c_.visit_kv_slot[v]];
+                h_descs[v] = {
+                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                    reinterpret_cast<float*>(kvp.k_scales.dev_ptr),
+                    reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
+                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr),
+                    kvp.max_pages_per_slot,
+                    is_swa ? swa_ring_ : 0
+                };
+            }
+            if (!hip_ok(hipMemcpyAsync(d_tree_kv_descs_.dev_ptr, h_descs.data(),
+                                       h_descs.size() * sizeof(KvVisitDesc), hipMemcpyHostToDevice, stream_),
+                        "df2 tree kv descs H2D", err)) return 0;
+            tree_kv_desc_gen_ = kv_gen_sum;
+        }
+
+        (void)hipMemcpyAsync(d_tree_meta_.dev_ptr, &h_tmeta, sizeof(TreeMetaDev), hipMemcpyHostToDevice, stream_);
+        (void)hipMemcpyAsync(sc_slot_ids_.dev_ptr, h_sids, M * 4, hipMemcpyHostToDevice, stream_);
+        (void)hipMemcpyAsync(sc_pos_.dev_ptr, h_pos, M * 4, hipMemcpyHostToDevice, stream_);
+        (void)hipMemcpyAsync(sc_tok_ids_.dev_ptr, t_tok, M * 4, hipMemcpyHostToDevice, stream_);
+        (void)hipMemcpyAsync(sc_img_idx_.dev_ptr, h_img, M * 4, hipMemcpyHostToDevice, stream_);
+
+        if (!forward_tree_verify(M, slot, kv_gen_sum, err)) return 0;
+
+        int32_t h_argmax[kTreeMaxM];
+        if (!hip_ok(hipMemcpyAsync(h_argmax, d_tree_arg_out_.dev_ptr, M * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "df2 tree argmax D2H", err) ||
+            !hip_ok(hipStreamSynchronize(stream_), "df2 tree verify sync", err)) {
+            return 0;
+        }
+
+        r9700::WinPath16 wp16{};
+        WinPath8 wp{};
+        wp.n_acc = 0;
+        wp16.n_acc = 0;
+        int cur_node = 0;
+        const int acc_cap = std::min(max_emit, 16);
+        while (wp16.n_acc < acc_cap) {
+            const int32_t pred = h_argmax[cur_node];
+            out_emitted[wp16.n_acc] = pred;
+            wp16.idx[wp16.n_acc] = cur_node;
+            wp16.emitted[wp16.n_acc] = pred;
+            if (wp16.n_acc < 8) { wp.idx[wp16.n_acc] = cur_node; wp.n_acc = wp16.n_acc + 1; }
+            ++wp16.n_acc;
+            if (wp16.n_acc >= acc_cap) break;
+            int next_child = -1;
+            for (int j = cur_node + 1; j < M; ++j) {
+                if (t_par[j] == cur_node && t_tok[j] == pred) { next_child = j; break; }
+            }
+            if (next_child < 0) break;
+            cur_node = next_child;
+        }
+
+        const int n_acc = wp16.n_acc;
+        const int trunk_kvd = c_.n_kv * c_.head_dim;
+        const bool is_fp8 = (default_kv_dtype_ == KvDtype::FP8_E4M3);
+
+        if (n_acc > 8) {
+            auto& r16 = r9700_->slot_rec16[slot];
+            if (r16.cap < 16) {
+                const size_t kv_r16 = 16u * static_cast<size_t>(trunk_kvd) * sizeof(uint16_t);
+                const size_t h_r16  = 16u * static_cast<size_t>(c_.hidden) * sizeof(uint16_t);
+                (void)alloc_gpu_buffer(r16.k, static_cast<size_t>(c_.n_visits) * kv_r16, false);
+                (void)alloc_gpu_buffer(r16.v, static_cast<size_t>(c_.n_visits) * kv_r16, false);
+                (void)alloc_gpu_buffer(r16.attn, static_cast<size_t>(c_.n_visits) * h_r16, false);
+                (void)alloc_gpu_buffer(r16.mlp, static_cast<size_t>(c_.n_visits) * h_r16, false);
+                r16.cap = 16;
+            }
+            r9700::k_r9700_sconv_commit_tree16_pair<<<dim3((trunk_kvd + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+                reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_k.dev_ptr),
+                reinterpret_cast<uint16_t*>(r16.k.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_k_.dev_ptr),
+                reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_v.dev_ptr),
+                reinterpret_cast<uint16_t*>(r16.v.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_v_.dev_ptr),
+                wp16, slot, max_slots_, c_.n_visits, 16, trunk_kvd);
+            r9700::k_r9700_sconv_commit_tree16_pair<<<dim3((c_.hidden + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+                reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_attn.dev_ptr),
+                reinterpret_cast<uint16_t*>(r16.attn.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_attn_.dev_ptr),
+                reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_mlp.dev_ptr),
+                reinterpret_cast<uint16_t*>(r16.mlp.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_mlp_.dev_ptr),
+                wp16, slot, max_slots_, c_.n_visits, 16, c_.hidden);
+            if (is_fp8) {
+                r9700::k_r9700_kv_commit_tree16_all<true><<<dim3(n_acc, c_.n_visits), 256, 0, stream_>>>(
+                    reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
+                    wp16, slot, anchor_pos, c_.n_visits, trunk_kvd);
+            } else {
+                r9700::k_r9700_kv_commit_tree16_all<false><<<dim3(n_acc, c_.n_visits), 256, 0, stream_>>>(
+                    reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
+                    wp16, slot, anchor_pos, c_.n_visits, trunk_kvd);
+            }
+        } else {
+            k_sconv_commit_tree_pair<<<dim3((trunk_kvd + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+                reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_k.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_rec_k.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_k_.dev_ptr),
+                reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_v.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_rec_v.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_v_.dev_ptr),
+                wp, slot, max_slots_, c_.n_visits, trunk_kvd);
+            k_sconv_commit_tree_pair<<<dim3((c_.hidden + 255) / 256, c_.n_visits), 256, 0, stream_>>>(
+                reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_attn.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_rec_attn.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_attn_.dev_ptr),
+                reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_snap_mlp.dev_ptr),
+                reinterpret_cast<uint16_t*>(sl.sconv_rec_mlp.dev_ptr),
+                reinterpret_cast<const uint16_t*>(d_tree_rec_mlp_.dev_ptr),
+                wp, slot, max_slots_, c_.n_visits, c_.hidden);
+            if (is_fp8) {
+                k3_kv_commit_tree_all<true><<<dim3(n_acc, c_.n_visits), 256, 0, stream_>>>(
+                    reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
+                    wp, slot, anchor_pos, c_.n_visits, trunk_kvd);
+            } else {
+                k3_kv_commit_tree_all<false><<<dim3(n_acc, c_.n_visits), 256, 0, stream_>>>(
+                    reinterpret_cast<const KvVisitDesc*>(d_tree_kv_descs_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_k_.dev_ptr),
+                    reinterpret_cast<const half_t*>(d_tree_v_.dev_ptr),
+                    wp, slot, anchor_pos, c_.n_visits, trunk_kvd);
+            }
+        }
+
+        // Gather & ingest ONLY the n_acc accepted taps into DFlash 2 context ring (zero rejected-token ingest or rollback!)
+        r9700::k_r9700_gather_tree16_taps4<<<dim3((c_.hidden + 255) / 256, n_acc), 256, 0, stream_>>>(
+            reinterpret_cast<const float*>(sc_taps_[0].dev_ptr),
+            reinterpret_cast<const float*>(sc_taps_[1].dev_ptr),
+            reinterpret_cast<const float*>(sc_taps_[2].dev_ptr),
+            reinterpret_cast<const float*>(sc_taps_[3].dev_ptr),
+            reinterpret_cast<float*>(r9700_->d_tree16_taps_win[0].dev_ptr),
+            reinterpret_cast<float*>(r9700_->d_tree16_taps_win[1].dev_ptr),
+            reinterpret_cast<float*>(r9700_->d_tree16_taps_win[2].dev_ptr),
+            reinterpret_cast<float*>(r9700_->d_tree16_taps_win[3].dev_ptr),
+            wp16, c_.hidden);
+        k_fill_win_slot_pos<<<1, 32, 0, stream_>>>(
+            reinterpret_cast<int32_t*>(sc_slot_ids_.dev_ptr),
+            reinterpret_cast<int32_t*>(sc_pos_.dev_ptr),
+            slot, anchor_pos, n_acc);
+        if (df2_->ensure_slot(slot)) {
+            int32_t h_win_sids[16], h_win_pos[16];
+            for (int i = 0; i < n_acc; ++i) { h_win_sids[i] = slot; h_win_pos[i] = anchor_pos + i; }
+            df2_->note_ingest(h_win_sids, h_win_pos, n_acc);
+            static const bool no_ingest = std::getenv("STRATA_INK_DFLASH2_NOINGEST") != nullptr;
+            if (!no_ingest) {
+                df2_->ingest_dev(
+                    reinterpret_cast<const float*>(r9700_->d_tree16_taps_win[0].dev_ptr),
+                    reinterpret_cast<const float*>(r9700_->d_tree16_taps_win[1].dev_ptr),
+                    reinterpret_cast<const float*>(r9700_->d_tree16_taps_win[2].dev_ptr),
+                    reinterpret_cast<const float*>(r9700_->d_tree16_taps_win[3].dev_ptr),
+                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                    reinterpret_cast<const int32_t*>(sc_pos_.dev_ptr),
+                    n_acc);
+            }
+        }
+
+        if (slot < static_cast<int>(r9700_->pld.size())) {
+            r9700_->pld[slot].record(anchor_pos, anchor_tok);
+            for (int k = 0; k < n_acc; ++k) r9700_->pld[slot].record(anchor_pos + 1 + k, out_emitted[k]);
+        }
+        sl.seq_len = anchor_pos + n_acc;
+        sl.has_snap = true;
+        sl.snap_seq_len = anchor_pos;
+        sl.sconv_rec_n = n_acc;
+        if (out_drafted) *out_drafted = M - 1;
+        return n_acc;
+    }
+
     // Wave-7 Full On-GPU W=4 Multi-Branch Adaptive Beam Tree DSpark Speculative Step (greedy, no penalties)!
     // Matches InkBackend::dspark_spec_step_greedy exact ABI (#398) with zero file overlaps outside hip/.
 #ifdef __clang__
@@ -3149,6 +5420,9 @@ public:
 #ifdef __clang__
 #pragma clang diagnostic pop
 #endif
+        if (r9700_v2() && r9700_->cfg.spec_opt && has_df2_) {
+            return df2_spec_step_greedy_r9700(slot, anchor_tok, anchor_pos, max_emit, out_emitted, out_drafted, err);
+        }
         if (!has_dspark_ || max_emit <= 0 || out_emitted == nullptr) return 0;
         if (halo_ && halo_->cfg.tree16) {
             return dspark_spec_step_halo(slot, anchor_tok, anchor_pos, max_emit,
@@ -3547,7 +5821,7 @@ public:
         for (auto& p : swa_pools_) if (!p.sync_pt(stream_, err)) return 0;
         for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return 0;
 
-        uint64_t kv_gen_sum = dspark_ptr_gen_;
+        uint64_t kv_gen_sum = (dspark_ptr_gen_ ^ (r9700_ ? (r9700_attn_tier(sl.seq_len) << 58) : 0ULL)) ^ r9700_scratch_gen_mix();
         for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
         if (kv_gen_sum != tree_kv_desc_gen_) {
@@ -4305,7 +6579,7 @@ public:
         }
         for (auto& p : swa_pools_) if (!p.sync_pt(stream_, err)) return 0;
         for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return 0;
-        uint64_t kv_gen_sum = dspark_ptr_gen_;
+        uint64_t kv_gen_sum = (dspark_ptr_gen_ ^ (r9700_ ? (r9700_attn_tier(sl.seq_len) << 58) : 0ULL)) ^ r9700_scratch_gen_mix();
         for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
         if (kv_gen_sum != tree_kv_desc_gen_) {
@@ -4422,8 +6696,10 @@ public:
         return n_acc;
     }
 
-    // Opt-in R9700 Multi-Slot Batched Speculative Step (C2..C64: PLD K=1..2 lookahead + 1-pass batched verify & rollback!)
-    int dspark_spec_step_batched_r9700(
+    // Opt-in R9700 Multi-Slot Batched Speculative Step (C2..C64: DFlash 2 batch draft / PLD lookahead + 1-pass batched verify & rollback!)
+    // The 0.2.23 batched multi-slot drafter step, copied unchanged from base 8db8753d5: PLD drafts, one batched verify through forward_batch_cand, ShortConv snapshot and rollback.
+    // The default set (no fast kernel set) runs this one, as 0.2.23 did; the fast kernel set runs dspark_spec_step_batched_r9700 below. It needs the candidate rows (CAND).
+    int dspark_spec_step_batched_r9700_023(
         const int* slots, const int32_t* anchor_toks, const int* anchor_pos, const int* max_emit,
         int n_slots, int32_t* out_emitted, int* out_n_emit, int* out_drafted,
         int max_stride, std::string& err) {
@@ -4506,6 +6782,165 @@ public:
             const int s = slots[p];
             slots_[s].seq_len = anchor_pos[p] + acc;
             slots_[s].dspark_len = std::min(slots_[s].dspark_len, anchor_pos[p] + acc);
+            if (s < static_cast<int>(r9700_->pld.size())) {
+                r9700_->pld[s].record(anchor_pos[p], anchor_toks[p]);
+                for (int k = 0; k < acc; ++k) {
+                    r9700_->pld[s].record(anchor_pos[p] + 1 + k, out_emitted[static_cast<size_t>(p) * max_stride + k]);
+                }
+            }
+        }
+        (void)hipMemcpyAsync(r9700_->d_bspec_keeps.dev_ptr, h_keeps.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
+        r9700::k_r9700_bspec_sconv_rollback_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_k.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_k.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr),
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_v.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_v.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), reinterpret_cast<const int32_t*>(r9700_->d_bspec_keeps.dev_ptr),
+            n_slots, max_slots_, c_.n_visits, kv_dim);
+        r9700::k_r9700_bspec_sconv_rollback_pair<<<dim3((D + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_attn.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_attn.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr),
+            reinterpret_cast<const uint16_t*>(r9700_->d_bspec_snap_mlp.dev_ptr), reinterpret_cast<const uint16_t*>(r9700_->d_bspec_rec_mlp.dev_ptr),
+            reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), reinterpret_cast<const int32_t*>(r9700_->d_bspec_keeps.dev_ptr),
+            n_slots, max_slots_, c_.n_visits, D);
+        const float avg_acc = static_cast<float>(total_emitted) / static_cast<float>(n_slots);
+        r9700_->bspec_ema_acc = 0.70f * r9700_->bspec_ema_acc + 0.30f * avg_acc;
+        if (r9700_->bspec_ema_acc < 1.45f) {
+            r9700_->bspec_cool_rem = 16;
+            r9700_->bspec_ema_acc = 1.65f;
+        }
+        return total_emitted;
+    }
+
+    int dspark_spec_step_batched_r9700(
+        const int* slots, const int32_t* anchor_toks, const int* anchor_pos, const int* max_emit,
+        int n_slots, int32_t* out_emitted, int* out_n_emit, int* out_drafted,
+        int max_stride, std::string& err) {
+        if (r9700_->cfg.exact || !r9700_->cfg.spec_opt || n_slots < 2 || max_stride < 2) return 0;
+        if (!r9700_v2()) {   // the default set: the 0.2.23 step
+            if (!r9700_->cfg.cand_rows) return 0;
+            return dspark_spec_step_batched_r9700_023(slots, anchor_toks, anchor_pos, max_emit, n_slots, out_emitted, out_n_emit, out_drafted, max_stride, err);
+        }
+        if (r9700_->bspec_cool_rem > 0) {
+            --r9700_->bspec_cool_rem;
+            return 0;
+        }
+        int min_emit = max_stride;
+        for (int p = 0; p < n_slots; ++p) {
+            const int s = slots[p];
+            if (s < 0 || s >= max_slots_ || !slots_[s].allocated) return 0;
+            min_emit = std::min(min_emit, max_emit[p]);
+        }
+        int K = std::min(r9700_->cfg.bspec_k, std::min(std::min(max_stride - 1, min_emit - 1), 2));
+        if (K < 1) return 0;
+        for (int p = 0; p < n_slots; ++p) {
+            const int s = slots[p];
+            if (anchor_pos[p] + 1 + K >= slots_[s].max_ctx) return 0;
+        }
+        std::vector<int32_t> drafts(static_cast<size_t>(n_slots) * K, 0);
+        static const int bspec_df2_max = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_BSPEC_DF2_MAX");
+            return (e && *e) ? std::max(0, std::atoi(e)) : 64;
+        }();
+        static const float bspec_c0_min = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_BSPEC_C0_MIN");
+            return (e && *e) ? static_cast<float>(std::atof(e)) : 0.36f;
+        }();
+        static const float bspec_k2_thr = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_BSPEC_K2_THR");
+            return (e && *e) ? static_cast<float>(std::atof(e)) : 0.44f;
+        }();
+        bool have_drafts = false;
+        if (has_df2_ && df2_ && r9700_->cfg.df2_fast && n_slots <= bspec_df2_max) {
+            std::vector<float> confs(static_cast<size_t>(n_slots) * K, 0.0f);
+            std::string derr;
+            if (df2_->draft_batch(n_slots, slots, anchor_toks, anchor_pos, K, drafts.data(), confs.data(), derr)) {
+                float mean_c0 = 0.0f, mean_c01 = 0.0f;
+                for (int p = 0; p < n_slots; ++p) {
+                    const float c0 = confs[static_cast<size_t>(p) * K];
+                    mean_c0 += c0;
+                    if (K >= 2) mean_c01 += c0 * confs[static_cast<size_t>(p) * K + 1];
+                }
+                mean_c0 /= static_cast<float>(n_slots);
+                mean_c01 /= static_cast<float>(n_slots);
+                if (mean_c0 >= bspec_c0_min) {
+                    if (K >= 2 && mean_c01 < bspec_k2_thr) {
+                        for (int p = 1; p < n_slots; ++p) drafts[p] = drafts[static_cast<size_t>(p) * K];
+                        K = 1;
+                    }
+                    have_drafts = true;
+                }
+            }
+        }
+        if (!have_drafts) {
+            int hits = 0;
+            for (int p = 0; p < n_slots; ++p) {
+                const int s = slots[p];
+                int32_t tmp[4]{};
+                const int got = (s < static_cast<int>(r9700_->pld.size()))
+                    ? r9700_->pld[s].find_continuation(anchor_pos[p], anchor_toks[p], K, tmp) : 0;
+                if (got >= 1) ++hits;
+                for (int k = 0; k < K; ++k) drafts[static_cast<size_t>(p) * K + k] = (k < got) ? tmp[k] : anchor_toks[p];
+            }
+            if (hits * 2 < n_slots) return 0;  // fall back cleanly to M=1 graphed C64 decode when no PLD matches!
+        }
+
+        const int L = 1 + K;
+        const int kv_dim = c_.n_kv * c_.head_dim;
+        const int D = c_.hidden;
+        if (!r9700_->ensure_bspec_cap(n_slots, c_.n_visits, kv_dim, D)) return 0;
+
+        // 1. Snapshot all P slots' ShortConv state in 2 launches!
+        std::vector<int32_t> h_slots(slots, slots + n_slots);
+        (void)hipMemcpyAsync(r9700_->d_bspec_slots.dev_ptr, h_slots.data(), n_slots * sizeof(int32_t), hipMemcpyHostToDevice, stream_);
+        r9700::k_r9700_bspec_sconv_snapshot_pair<<<dim3((kv_dim + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr), reinterpret_cast<const uint16_t*>(d_sconv_v_all_.dev_ptr),
+            reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_k.dev_ptr), reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_v.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), n_slots, max_slots_, c_.n_visits, kv_dim);
+        r9700::k_r9700_bspec_sconv_snapshot_pair<<<dim3((D + 255) / 256, c_.n_visits, n_slots), 256, 0, stream_>>>(
+            reinterpret_cast<const uint16_t*>(d_sconv_attn_all_.dev_ptr), reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr),
+            reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_attn.dev_ptr), reinterpret_cast<uint16_t*>(r9700_->d_bspec_snap_mlp.dev_ptr),
+            reinterpret_cast<const int32_t*>(r9700_->d_bspec_slots.dev_ptr), n_slots, max_slots_, c_.n_visits, D);
+
+        // 2. Pack P * L contiguous slot-major StepBatch and run ONE batched verify via mode=1 greedy argmax!
+        StepBatch batch;
+        batch.capture_taps = has_dspark_ || has_df2_;
+        for (int p = 0; p < n_slots; ++p) {
+            batch.push(slots[p], anchor_pos[p], anchor_toks[p], true);
+            for (int k = 0; k < K; ++k) {
+                batch.push(slots[p], anchor_pos[p] + 1 + k, drafts[static_cast<size_t>(p) * K + k], true);
+            }
+        }
+        if (batch_token_cap(batch) < n_slots * L) return 0;
+        r9700_->bspec_rec_active = true;
+        r9700_->bspec_rec_P = n_slots;
+        r9700_->bspec_rec_L = L;
+        std::vector<int32_t> h_vargmax(static_cast<size_t>(n_slots) * L, 0);
+        const bool ok = forward_batch_chunk(batch, nullptr, nullptr, err, nullptr, h_vargmax.data());
+        r9700_->bspec_rec_active = false;
+        if (!ok) return -1;
+
+        // 3. Exact greedy verification per slot & 2-launch multi-slot ShortConv + DFlash 2 rollback!
+        std::vector<int32_t> h_keeps(n_slots, 1);
+        int total_emitted = 0;
+        for (int p = 0; p < n_slots; ++p) {
+            int acc = 0;
+            for (int k = 0; k < L; ++k) {
+                const int row = p * L + k;
+                const int32_t pred = h_vargmax[row];
+                out_emitted[static_cast<size_t>(p) * max_stride + acc] = pred;
+                ++acc;
+                if (k < K && pred != drafts[static_cast<size_t>(p) * K + k]) break;
+            }
+            out_n_emit[p] = acc;
+            if (out_drafted) out_drafted[p] = K;
+            h_keeps[p] = acc;
+            total_emitted += acc;
+            const int s = slots[p];
+            slots_[s].seq_len = anchor_pos[p] + acc;
+            slots_[s].dspark_len = std::min(slots_[s].dspark_len, anchor_pos[p] + acc);
+            if (has_df2_ && df2_ && acc < L) df2_->rollback(s, anchor_pos[p] + acc);
             if (s < static_cast<int>(r9700_->pld.size())) {
                 r9700_->pld[s].record(anchor_pos[p], anchor_toks[p]);
                 for (int k = 0; k < acc; ++k) {
@@ -4677,9 +7112,15 @@ public:
             k_vit_rope_2d<<<dim3(H, S), hd / 2, 0, stream_>>>(
                 reinterpret_cast<float*>(d_q.dev_ptr), reinterpret_cast<float*>(d_k.dev_ptr),
                 reinterpret_cast<const float*>(d_rc.dev_ptr), reinterpret_cast<const float*>(d_rs.dev_ptr), S, H, hd);
-            k_vit_full_attn<<<dim3(H, S), 64, 0, stream_>>>(
-                reinterpret_cast<const float*>(d_q.dev_ptr), reinterpret_cast<const float*>(d_k.dev_ptr),
-                reinterpret_cast<const float*>(d_v.dev_ptr), reinterpret_cast<float*>(d_ao.dev_ptr), S, H, hd);
+            if (hd == kVitTileHd) {
+                k_vit_full_attn_tiled<<<dim3(H, (S + kVitTileQ - 1) / kVitTileQ), 256, 0, stream_>>>(
+                    reinterpret_cast<const float*>(d_q.dev_ptr), reinterpret_cast<const float*>(d_k.dev_ptr),
+                    reinterpret_cast<const float*>(d_v.dev_ptr), reinterpret_cast<float*>(d_ao.dev_ptr), S, H);
+            } else {
+                k_vit_full_attn<<<dim3(H, S), 64, 0, stream_>>>(
+                    reinterpret_cast<const float*>(d_q.dev_ptr), reinterpret_cast<const float*>(d_k.dev_ptr),
+                    reinterpret_cast<const float*>(d_v.dev_ptr), reinterpret_cast<float*>(d_ao.dev_ptr), S, H, hd);
+            }
             launch_bf16_opt(vit_bf16(p + ".self_attn.out_proj.weight"), reinterpret_cast<const float*>(d_ao.dev_ptr),
                             vit_f32(p + ".self_attn.out_proj.bias"), reinterpret_cast<float*>(d_proj.dev_ptr), S, D, D);
             k_vit_layerscale_res<<<(S * D + 255) / 256, 256, 0, stream_>>>(cur, reinterpret_cast<const float*>(d_proj.dev_ptr),
@@ -5222,8 +7663,25 @@ private:
         return true;
     }
 
+    // A scratch allocation that fails leaves part of the buffers freed: scratch_B_ goes back to 0 (the next call allocates again, at whatever size it asks) and the
+    // step reports scratch_oom_, so forward_batch / forward_batch_cand can cut the batch in smaller pieces and go on instead of ending the run (R9700 FAST at --parallel >= 16
+    // reads long prompts in big chunks).
     bool ensure_batch_scratch(int B, std::string& err) {
+        const bool ok = ensure_batch_scratch_impl(B, err);
+        if (!ok) {
+            scratch_oom_ = true;
+            scratch_B_ = 0;
+            invalidate_graph();
+        }
+        return ok;
+    }
+    bool scratch_oom_ = false;   // the last forward_batch_chunk failed on a scratch allocation (nothing of its step ran)
+
+    bool ensure_batch_scratch_impl(int B, std::string& err) {
         if (B <= scratch_B_) return true;
+        if (r9700_v2()) {
+            B = std::max(B, std::min(max_ctx_, 512));
+        }
         const int D = c_.hidden;
         const int q_dim = c_.n_head * c_.head_dim;
         const int kv_dim = c_.n_kv * c_.head_dim;
@@ -5239,20 +7697,26 @@ private:
             free_gpu_buffer(b);
             return hip_ok(alloc_gpu_buffer(b, bytes, mem_info_.is_uma), "scratch alloc", err);
         };
+        const bool r97_slim = (r9700_v2());
+        const int b_qkvrg = (r97_slim && r9700_->q8_trunk_ready) ? std::min(B, 64) : B;
+        const int b_ctrl  = (r97_slim && c_.gate_rank == 64 && (D & 63) == 0) ? std::min(B, 64) : B;
+        const int b_rbias = ((r97_slim && (r9700_->cfg.gqa4_attn || (r9700_->cfg.fused_rel_attn && max_slots_ == 1))) ||
+                             (halo_ && halo_->cfg.swa_fused && max_slots_ == 1)) ? std::min(B, 64) : B;
+        const int b_bx16  = (r97_slim && !ep2_active_ && vram_experts_loaded_ == adj_dir_.size()) ? std::min(B, 64) : B;
         if (!re(sc_slot_ids_, B * 4) || !re(sc_pos_, B * 4) || !re(sc_tok_ids_, B * 4) || !re(sc_img_idx_, B * 4) ||
             !re(sc_want_idx_, B * 4) || !re(sc_grp_slot_, B * 4) || !re(sc_grp_off_, (B + 1) * 4) || !re(sc_grp_tok_, B * 4) ||
-            !re(sc_x_bf16_, static_cast<size_t>(std::max(B, 1025)) * x_bf16_k * sizeof(uint16_t)) ||
-            !re(sc_qkvrg_out_, static_cast<size_t>(B) * qkvrg_dim * 4) ||
+            !re(sc_x_bf16_, static_cast<size_t>(std::max(r97_slim ? b_qkvrg : B, 1025)) * x_bf16_k * sizeof(uint16_t)) ||
+            !re(sc_qkvrg_out_, static_cast<size_t>(b_qkvrg) * qkvrg_dim * 4) ||
             !re(sc_cur_, static_cast<size_t>(B) * D * 4) || !re(sc_res_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_in0_, static_cast<size_t>(B) * D * 4) || !re(sc_in1_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_in2_, static_cast<size_t>(B) * D * 4) || !re(sc_mx3_, static_cast<size_t>(B) * 3 * D * 4) ||
             !re(sc_msgs_, static_cast<size_t>(B) * 4 * D * 4) || !re(sc_ctrl_tmp_, static_cast<size_t>(B) * D * 4) ||
-            !re(sc_ctrl_in_, static_cast<size_t>(B) * 2 * D * 4) || !re(sc_ctrl_gain_, static_cast<size_t>(B) * D * 4) ||
-            !re(sc_ctrl_forget_, static_cast<size_t>(B) * D * 4) ||
+            !re(sc_ctrl_in_, static_cast<size_t>(b_ctrl) * 2 * D * 4) || !re(sc_ctrl_gain_, static_cast<size_t>(b_ctrl) * D * 4) ||
+            !re(sc_ctrl_forget_, static_cast<size_t>(b_ctrl) * D * 4) ||
             !re(sc_q_, static_cast<size_t>(B) * q_dim * 4) || !re(sc_k_raw_, static_cast<size_t>(B) * kv_dim * 4) ||
             !re(sc_v_raw_, static_cast<size_t>(B) * kv_dim * 4) || !re(sc_k_conv_, static_cast<size_t>(B) * kv_dim * 4) ||
             !re(sc_v_conv_, static_cast<size_t>(B) * kv_dim * 4) || !re(sc_r_raw_, static_cast<size_t>(B) * r_dim * 4) ||
-            !re(sc_rel_bias_, static_cast<size_t>((((r9700_ && r9700_->cfg.fused_rel_attn) || (halo_ && halo_->cfg.swa_fused)) && max_slots_ == 1) ? std::min(B, 64) : B) * c_.n_head * c_.rel_extent * 4) ||
+            !re(sc_rel_bias_, static_cast<size_t>(b_rbias) * c_.n_head * c_.rel_extent * 4) ||
             !re(sc_sinks_, static_cast<size_t>(B) * c_.n_head * 4) || !re(sc_gate_a_, static_cast<size_t>(B) * q_dim * 4) ||
             !re(sc_k_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) || !re(sc_v_dyn_, static_cast<size_t>(B) * c_.n_kv * 4 * 4) ||
             !re(sc_attn_out_, static_cast<size_t>(B) * q_dim * 4) ||
@@ -5273,7 +7737,7 @@ private:
             !re(sc_act_d_, static_cast<size_t>(B) * c_.top_k * (inter >> 4) * 4) ||
             !re(sc_bucket_tok_, static_cast<size_t>(B) * c_.top_k * 4) ||
             !re(sc_slotk_bidx_, static_cast<size_t>(B) * c_.top_k * 4) ||
-            !re(sc_bucket_x_f16_, static_cast<size_t>(B) * c_.top_k * D * sizeof(half_t)) ||
+            !re(sc_bucket_x_f16_, static_cast<size_t>(b_bx16) * c_.top_k * D * sizeof(half_t)) ||
             !re(sc_bucket_y_, static_cast<size_t>(B) * c_.top_k * D * 4) ||
             !re(sc_moe_out_, static_cast<size_t>(B) * D * 4) || !re(sc_m_sconv_, static_cast<size_t>(B) * D * 4) ||
             !re(sc_exp_tok_idx_, static_cast<size_t>(moe_gu_cap) * 4) || !re(sc_exp_tok_w_, static_cast<size_t>(moe_gu_cap) * 4) ||
@@ -5448,6 +7912,16 @@ private:
         // Pre-ensure KV pages exist for all tokens in batch across all 40 SWA & 8 Global pools
         // Keep >= 768 MiB free headroom on R9700 so amdgpu TTM never crosses the 31.8 GiB eviction cliff!
         const size_t kv_headroom = r9700_ ? (768ULL << 20) : 0u;
+        if (elastic_.active() && max_slots_ == 1) elastic_guard_poll();   // other programs' memory: shed or take back experts (one clock read between samples)
+        if (elastic_test_evict_mib_ > 0 && B == 1 && elastic_.active()) {
+            // test hook (STRATA_INK_ELASTIC_TEST_EVICT_MIB=N): the first decode step gives N MiB of the coldest experts away, so decode runs on a layer table with cold experts
+            // while the prompt was read with every expert on the card (isolates the exact lane of decode from the prompt's path)
+            const int64_t n = static_cast<int64_t>((static_cast<uint64_t>(elastic_test_evict_mib_) << 20) / strata::core::vmm_granularity());
+            elastic_test_evict_mib_ = 0;
+            const int64_t got = shed_experts_for_chunks(n, stream_);
+            kv_collect_donated();
+            std::fprintf(stderr, "[ink-hip] test hook: %lld chunks of experts given away at the first decode step\n", static_cast<long long>(got));
+        }
         for (int b = 0; b < B; ++b) {
             const int s = batch.slot_ids[b];
             const int p = batch.pos[b];
@@ -5539,12 +8013,56 @@ private:
                 }
             }
         }
-        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0);
+        // 0.2.23 default: the verify batches of the drafter (rec_slot >= 0) run with exact rows; only the fast kernel set drops that
+        const ExactRowsScope exact_scope(exact_rows_, exact_verify_enabled_ && rec_slot >= 0 && !r9700_v2());
 
         bool is_contiguous_single_slot = (!all_distinct_slots && n_groups == 1 && B >= 16);
         for (int b = 1; b < B && is_contiguous_single_slot; ++b) {
             if (batch.slot_ids[b] != batch.slot_ids[0] || batch.pos[b] != batch.pos[0] + b) {
                 is_contiguous_single_slot = false;
+            }
+        }
+
+        // Prebuild Multi-Slot Grouped WMMA FlashAttention tiles for multi-slot prefill (C64 B=11,551) & C64 bspec (B=192)!
+        bool use_r9700_ms_wmma = false;
+        bool r9700_ms_swa_safe = false;
+        int  r9700_ms_n_tiles = 0;
+        if (r9700_v2() && r9700_->cfg.gqa4_attn && !all_distinct_slots &&
+            !is_contiguous_single_slot && rec_slot < 0 && B >= 64 &&
+            c_.head_dim == 128 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8 && c_.d_rel <= 16) {
+            std::vector<r9700::MultiSlotAttnTile> ms_tiles;
+            ms_tiles.reserve((B + 63) / 64 + max_slots_);
+            std::vector<uint8_t> seen_run(max_slots_, 0);
+            bool runs_ok = true;
+            int max_run = 0;
+            int max_end = 0;
+            int r0 = 0;
+            while (r0 < B) {
+                const int s = batch.slot_ids[r0];
+                if (s < 0 || s >= max_slots_ || seen_run[s]) { runs_ok = false; break; }
+                seen_run[s] = 1;
+                const int bp0 = batch.pos[r0];
+                int r1 = r0 + 1;
+                while (r1 < B && batch.slot_ids[r1] == s) {
+                    if (batch.pos[r1] != bp0 + (r1 - r0)) { runs_ok = false; break; }
+                    ++r1;
+                }
+                if (!runs_ok) break;
+                const int n_r = r1 - r0;
+                max_run = std::max(max_run, n_r);
+                max_end = std::max(max_end, bp0 + n_r);
+                const int nbq = (n_r + 63) / 64;
+                for (int qb = 0; qb < nbq; ++qb) {
+                    ms_tiles.push_back({r0, n_r, bp0, static_cast<int16_t>(s), static_cast<int16_t>(qb)});
+                }
+                r0 = r1;
+            }
+            if (runs_ok && max_run >= 16 && !ms_tiles.empty() && r9700_->ensure_ms_attn_tiles(static_cast<int>(ms_tiles.size()))) {
+                (void)hipMemcpyAsync(r9700_->d_ms_attn_tiles.dev_ptr, ms_tiles.data(),
+                                     ms_tiles.size() * sizeof(r9700::MultiSlotAttnTile), hipMemcpyHostToDevice, stream_);
+                use_r9700_ms_wmma = true;
+                r9700_ms_n_tiles = static_cast<int>(ms_tiles.size());
+                r9700_ms_swa_safe = (max_run <= swa_ring_ - c_.swa_win + 1) || (max_end <= swa_ring_);
             }
         }
 
@@ -5631,7 +8149,11 @@ private:
             if (nq == 3) {
                 k1_attn_res_mix_multi<3><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
             } else if (nq == 4) {
-                k1_attn_res_mix_multi<4><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                if (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304) {
+                    r9700::k_r9700_attnres_mix4<<<dim3(4, B), 576, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                } else {
+                    k1_attn_res_mix_multi<4><<<B, 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, D);
+                }
             } else {
                 k1_attn_res_mix<<<dim3(nq, B), 256, 0, stream_>>>(bp, nb, cur_p, q_p, out_p, B, nq, D);
             }
@@ -5660,38 +8182,72 @@ private:
 
         // Check eligibility for HIP Graph Capture (all distinct slots, all GPU-resident layers, no images/host-taps, want all logits)
         bool all_gpu_layers = true;
-        for (bool ok_l : layer_all_gpu_) if (!ok_l) { all_gpu_layers = false; break; }
+        for (int il_c = 0; il_c < static_cast<int>(layer_all_gpu_.size()); ++il_c) {
+            if (!layer_all_gpu_[il_c] && !elastic_stageable(il_c, B)) { all_gpu_layers = false; break; }
+        }
         bool all_want_logits = (logits_out != nullptr || cand_out != nullptr);
         for (int b = 0; b < B && all_want_logits; ++b) if (!batch.want_logits[b]) all_want_logits = false;
         const bool need_taps = (taps_out != nullptr) || ((has_dspark_ || has_df2_) && batch.capture_taps);
 
-        uint64_t kv_gen_sum = dspark_ptr_gen_;
+        int max_batch_pos = 0;
+        for (int b = 0; b < B; ++b) max_batch_pos = std::max(max_batch_pos, batch.pos[b]);
+        uint64_t kv_gen_sum = (dspark_ptr_gen_ ^ (r9700_v2() ? (r9700_attn_tier(max_batch_pos) << 58) : 0ULL)) ^ r9700_scratch_gen_mix();
         for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
 
-        const int prof_mode = (std::getenv("STRATA_HIP_PROF") ? std::atoi(std::getenv("STRATA_HIP_PROF")) : 0);
-        const bool use_graph = (prof_mode < 2) && all_gpu_layers && all_want_logits && max_img_row < 0 && taps_out == nullptr &&
-                               !(r9700_ && r9700_->bspec_rec_active) &&
-                               ((all_distinct_slots && rec_slot < 0 && B <= 64) ||
-                                (!all_distinct_slots && rec_slot >= 0 && n_groups == 1 && B >= 2 && B <= 8));
-        const bool is_verify_graph = use_graph && !all_distinct_slots;
+        // Pre-prepare R9700 FAST scratch BEFORE HIP Graph capture so zero hipMalloc happens inside stream capture!
+        if (r9700_v2()) {
+            const int n_want_est = (cand_out != nullptr || argmax_out_host != nullptr) ? batch.count_logits() : 0;
+            if (!r9700_prepare_fast_scratch(B, n_want_est, r9700_->cfg.gqa4_attn, cand_out != nullptr, err)) {
+                return false;
+            }
+        }
 
-        auto finish_cand_extract = [&](int n_want) -> bool {
+        const int prof_mode = (std::getenv("STRATA_HIP_PROF") ? std::atoi(std::getenv("STRATA_HIP_PROF")) : 0);
+        bool use_graph = (prof_mode < 2) && all_gpu_layers && all_want_logits && max_img_row < 0 && taps_out == nullptr &&
+                         !(r9700_ && r9700_->bspec_rec_active) &&
+                         ((all_distinct_slots && rec_slot < 0 && B <= 64) ||
+                          (!all_distinct_slots && rec_slot >= 0 && n_groups == 1 && B >= 2 && B <= 8));
+        // Skip 38 ms HIP Graph capture+instantiate on short / transient (kv_gen_sum, B) steps (e.g. 64-tok post-doc decode!):
+        if (use_graph && r9700_v2() && all_distinct_slots) {
+            static const int g_warm_env = r9700::detail::parse_env_int("STRATA_INK_R9700_GRAPH_WARM", -1);
+            const int warm_need = (g_warm_env >= 0) ? g_warm_env : 1;
+            if (r9700_->graph_seen_gen != kv_gen_sum || r9700_->graph_seen_B != B) {
+                r9700_->graph_seen_gen = kv_gen_sum;
+                r9700_->graph_seen_B = B;
+                r9700_->graph_seen_cnt = 1;
+            } else {
+                ++r9700_->graph_seen_cnt;
+            }
+            if (r9700_->graph_seen_cnt <= warm_need &&
+                !(graph_exec_ != nullptr && graph_B_ == B && graph_need_taps_ == need_taps &&
+                  graph_kv_gen_ == kv_gen_sum && graph_scratch_B_ == scratch_B_)) {
+                use_graph = false;
+            }
+        }
+        const bool is_verify_graph = use_graph && !all_distinct_slots;
+        const bool want_cand_graph = (cand_out != nullptr && r9700_ != nullptr);
+        // The Q4 screen head only serves rows that are greedy (or drafted); a batch with a sampling row takes the exact unembed + top-128 (batch.sampled_rows, set by the serve loop).
+        const bool r9700_q4_cand_graph = (want_cand_graph && r9700_v2() && r9700_->screen_q4_full_vocab > 0 && !batch.sampled_rows);
+
+        auto finish_cand_extract = [&](int n_want, bool already_extracted = false) -> bool {
             if (!cand_out || !r9700_) return true;
             const int V = c_.vocab_unpadded;
             const int K = std::min(kInkCandidates, V);
             cand_out->rows = n_want;
             cand_out->k = K;
             if (n_want <= 0) return true;
-            if (!r9700_->ensure_cand_cap(n_want)) {
-                err = "[ink-hip] r9700 cand_rows scratch alloc failed";
-                return false;
+            if (!already_extracted) {
+                if (!r9700_->ensure_cand_cap(n_want)) {
+                    err = "[ink-hip] r9700 cand_rows scratch alloc failed";
+                    return false;
+                }
+                r9700::k_r9700_logits_topk128<<<n_want, 256, 0, stream_>>>(
+                    reinterpret_cast<const float*>(sc_logits_.dev_ptr),
+                    reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
+                    reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
+                    r9700_->d_cand_fin.dev_ptr, n_want, V);
             }
-            r9700::k_r9700_logits_topk128<<<n_want, 256, 0, stream_>>>(
-                reinterpret_cast<const float*>(sc_logits_.dev_ptr),
-                reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
-                reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
-                r9700_->d_cand_fin.dev_ptr, n_want, V);
             const size_t vb = static_cast<size_t>(n_want) * kInkCandidates * sizeof(float);
             const size_t ib = static_cast<size_t>(n_want) * kInkCandidates * sizeof(int32_t);
             if (!hip_ok(hipMemcpyAsync(r9700_->h_cand_val, r9700_->d_cand_val.dev_ptr, vb, hipMemcpyDeviceToHost, stream_), "cand val D2H", err) ||
@@ -5709,7 +8265,11 @@ private:
         if (use_graph) {
             const int V = c_.vocab_unpadded;
             const size_t lbytes = static_cast<size_t>(B) * V * sizeof(float);
-            if (sc_logits_.bytes < lbytes) {
+            if (want_cand_graph && !r9700_->ensure_cand_cap(B)) {
+                err = "[ink-hip] r9700 cand_rows graph alloc failed";
+                return false;
+            }
+            if (!r9700_q4_cand_graph && sc_logits_.bytes < lbytes) {
                 invalidate_graph();
                 free_gpu_buffer(sc_logits_);
                 hipError_t le = alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma);
@@ -5724,11 +8284,12 @@ private:
             (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_seq.data(), B * 4, hipMemcpyHostToDevice, stream_);
 
             hipGraphExec_t& g_exec = is_verify_graph ? graph_verify_exec_[B] : graph_exec_;
-            const bool g_hit = is_verify_graph
+            const bool r9700_cand_ok = (!r9700_ || (r9700_->cand_in_graph == want_cand_graph && (!want_cand_graph || r9700_->cand_graph_q4 == r9700_q4_cand_graph)));
+            const bool g_hit = r9700_cand_ok && (is_verify_graph
                 ? (g_exec != nullptr && vgraph_slot_[B] == rec_slot &&
                    vgraph_need_taps_[B] == need_taps && vgraph_kv_gen_[B] == kv_gen_sum && vgraph_scratch_B_[B] == scratch_B_)
                 : (g_exec != nullptr && graph_B_ == B && graph_need_taps_ == need_taps &&
-                   graph_kv_gen_ == kv_gen_sum && graph_scratch_B_ == scratch_B_);
+                   graph_kv_gen_ == kv_gen_sum && graph_scratch_B_ == scratch_B_));
 
             if (g_hit) {
                 if (!hip_ok(hipGraphLaunch(g_exec, stream_), "hipGraphLaunch", err)) return false;
@@ -5737,7 +8298,7 @@ private:
                     sl.seq_len = std::max(sl.seq_len, batch.pos[b] + 1);
                     if (do_dspark_ctx) sl.dspark_len = std::max(sl.dspark_len, batch.pos[b] + 1);
                 }
-                if (cand_out != nullptr) return finish_cand_extract(B);
+                if (cand_out != nullptr) return finish_cand_extract(B, /*already_extracted=*/true);
                 if (!hip_ok(hipMemcpyAsync(logits_out, sc_logits_.dev_ptr, lbytes, hipMemcpyDeviceToHost, stream_),
                             "logits D2H", err)) return false;
                 return hip_ok(hipStreamSynchronize(stream_), "graph sync", err);
@@ -5768,7 +8329,11 @@ private:
             if (!need_taps || notap) return;
             for (int k = 0; k < 4 && k < static_cast<int>(dspark_cfg_.target_visits.size()); ++k) {
                 if (dspark_cfg_.target_visits[k] == visit_id) {
-                    (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    if (r9700_v2() && !exact_rows_) {
+                        r9700::launch_r9700_copy_f32(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D, stream_);
+                    } else {
+                        (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    }
                 }
             }
         };
@@ -5826,8 +8391,16 @@ private:
             }
         };
 
+        const bool use_pass_msgs_all12 =
+            (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
+             r9700_->d_core_msg_q.dev_ptr != nullptr && B <= r9700_->pass_msg_cap &&
+             D == 2304 && (c_.core_end - c_.core_start) == 12);
+        const int8_t* pass_mq8_ip = nullptr;
+        const float*  pass_msc_ip = nullptr;
+
         int visit = 0;
         auto run_visit = [&](int ip, bool has_msgs) -> bool {
+            const bool lgpu = layer_all_gpu_[ip] || elastic_stageable(ip, B) || (!exact_rows_ && elastic_multipass_ok(ip, B));   // "all experts readable by the fast path in this visit" (cold ones staged)
             pmark(0);
             maybe_tap(visit, cur);
             const std::string p = "model.llm.layers." + std::to_string(ip);
@@ -5839,10 +8412,94 @@ private:
             float* k_in = in1;
             float* v_in = in2;
             bool attn_norm_done = false;
+            bool r9700_qkv_already_quant = false;
+            const bool r9700_qkv_nq =
+                (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304 &&
+                 r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
             const bool batch3_ctrl = (has_msgs && B <= 12 && (D & 3) == 0);
-            if (ip > 0) {
+            const bool r9700_wmma3_ctrl = (has_msgs && r9700_v2() && !exact_rows_ &&
+                                           B >= 13 && c_.gate_rank == 64 && (D & 63) == 0);
+            bool r9700_ctrl_rms_done = false;
+            bool r9700_ctrl_q8_packed = false;
+            const bool r9700_use_ctrl_q8 = (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
+                                            B <= 256 && D == 2304 && ip >= c_.core_start && ip < c_.core_end);
+            if (r9700_qkv_nq && !has_msgs) {
+                int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                const int pin_col = r9700_->q8_qkvrg[ip].pin_col;
+                if (ip > 0) {
+                    const float* q_res = f32_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    if (is_swa) {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, FPtr3{{f32_ptr(p + ".attn_norm.weight"), nullptr, nullptr}},
+                            MutFPtr3{{in0, nullptr, nullptr}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                        k_in = in0;
+                        v_in = in0;
+                    } else {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<3, 0><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res,
+                            FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}},
+                            MutFPtr3{{in0, in1, in2}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                    }
+                } else {
+                    if (is_swa) {
+                        r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
+                            FPtr3{{cur, nullptr, nullptr}}, FPtr3{{f32_ptr(p + ".attn_norm.weight"), nullptr, nullptr}},
+                            MutFPtr3{{in0, nullptr, nullptr}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                        k_in = in0;
+                        v_in = in0;
+                    } else {
+                        r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                            FPtr3{{cur, cur, cur}},
+                            FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}},
+                            MutFPtr3{{in0, in1, in2}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                    }
+                }
+                attn_norm_done = true;
+                r9700_qkv_already_quant = true;
+            } else if (ip > 0) {
                 const float* q_res = f32_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
-                if (is_swa) {
+                if (has_msgs && r9700_use_ctrl_q8 && r9700_qkv_nq) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    int8_t* cq8 = reinterpret_cast<int8_t*>(r9700_->d_ctrl_cin_q8.dev_ptr);
+                    float*  csc = reinterpret_cast<float*>(r9700_->d_ctrl_cin_sc.dev_ptr);
+                    if (use_pass_msgs_all12 && pass_mq8_ip != nullptr) {
+                        if (is_swa) {
+                            r9700::k_r9700_attnres_c_q8<1><<<dim3(1, B), 576, 0, stream_>>>(
+                                bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, cq8, csc, B, D);
+                        } else {
+                            r9700::k_r9700_attnres_c_q8<3><<<dim3(3, B), 576, 0, stream_>>>(
+                                bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, cq8, csc, B, D);
+                        }
+                    } else if (is_swa) {
+                        r9700::k_r9700_attnres_and_ctrl_q8<3, true><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, msgs, 0, cq8, csc, B, D);
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_q8<3, false><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, cq8, csc, B, D);
+                    }
+                    r9700_ctrl_q8_packed = true;
+                } else if (has_msgs && batch3_ctrl && r9700_v2() && !exact_rows_ && D == 2304) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    float* ic3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                    float* im3 = ic3 + 3 * B;
+                    if (is_swa) {
+                        r9700::k_r9700_attnres_and_ctrl_rms<3, true><<<dim3(3, B), 256, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, msgs, 0, ic3, im3, B, D);
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_rms<3, false><<<dim3(3, B), 256, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, ic3, im3, B, D);
+                    }
+                    r9700_ctrl_rms_done = true;
+                } else if (is_swa) {
                     if (!has_msgs) {
                         run_attnres_norm(blk_ptrs, cur, q_res, f32_ptr(p + ".attn_norm.weight"), in0);
                         k_in = in0;
@@ -5850,7 +8507,7 @@ private:
                         attn_norm_done = true;
                     } else {
                         run_attnres(blk_ptrs, cur, q_res, 1, in0);
-                        if (!batch3_ctrl) {
+                        if (!batch3_ctrl && !r9700_wmma3_ctrl) {
                             (void)hipMemcpyAsync(in1, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                             (void)hipMemcpyAsync(in2, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                         }
@@ -5872,8 +8529,10 @@ private:
             float* ctrl_inv_m = ctrl_inv_c + B;
             float* ctrl_gate  = ctrl_inv_m + B;
 
-            auto run_loop_ctrl = [&](float* target_in, int msg_ch, const std::string& cp) {
-                k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
+            auto run_loop_ctrl = [&](float* target_in, int msg_ch, const std::string& cp, bool skip_rms = false) {
+                if (!skip_rms) {
+                    k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
+                }
                 const bool is_bf = trunk_bf16_.count(cp + ".down_weight") > 0;
                 if (B >= 32) {
                     float* cin = reinterpret_cast<float*>(sc_ctrl_in_.dev_ptr);
@@ -5923,8 +8582,17 @@ private:
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                        FPtr3 sp1{{target_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        Ptr3 wg1{{bf16_ptr(cp + ".gain_weight"), nullptr, nullptr}};
+                        Ptr3 wf1{{bf16_ptr(cp + ".forget_weight"), nullptr, nullptr}};
+                        r9700::k_r9700_loop_ctrl_up_fast<true, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
+                            sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
+                    } else {
+                        k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                            target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    }
                 } else {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
                         k1_loop_ctrl_down_hiocc<false><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
@@ -5933,8 +8601,17 @@ private:
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
+                        FPtr3 sp1{{target_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        Ptr3 wg1{{f32_ptr(cp + ".gain_weight"), nullptr, nullptr}};
+                        Ptr3 wf1{{f32_ptr(cp + ".forget_weight"), nullptr, nullptr}};
+                        r9700::k_r9700_loop_ctrl_up_fast<false, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
+                            sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
+                    } else {
+                        k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                            target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    }
                 }
             };
 
@@ -5971,6 +8648,60 @@ private:
                             src_p, msgs, 0, wd, wg, wf, nw_p, dst_p, B, D, c_.gate_rank, c_.rms_eps);
                     }
                     attn_norm_done = true;
+                } else if (r9700_ctrl_q8_packed) {
+                    if (is_swa) q_in = mx3;
+                    FPtr3 src_p = is_swa ? FPtr3{{in0, in0, in0}} : FPtr3{{in0, in1, in2}};
+                    MutFPtr3 dst_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    float* gt3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                    const int b4 = 4 * ip;
+                    Ptr3 wdq{{r9700_->q8_ctrl_down[b4 + 0].d_q8.dev_ptr, r9700_->q8_ctrl_down[b4 + 1].d_q8.dev_ptr, r9700_->q8_ctrl_down[b4 + 2].d_q8.dev_ptr}};
+                    Ptr3 wds{{r9700_->q8_ctrl_down[b4 + 0].d_sc.dev_ptr, r9700_->q8_ctrl_down[b4 + 1].d_sc.dev_ptr, r9700_->q8_ctrl_down[b4 + 2].d_sc.dev_ptr}};
+                    Ptr3 wgq{{r9700_->q8_ctrl_gf[b4 + 0].d_q8.dev_ptr, r9700_->q8_ctrl_gf[b4 + 1].d_q8.dev_ptr, r9700_->q8_ctrl_gf[b4 + 2].d_q8.dev_ptr}};
+                    Ptr3 wgs{{r9700_->q8_ctrl_gf[b4 + 0].d_sc.dev_ptr, r9700_->q8_ctrl_gf[b4 + 1].d_sc.dev_ptr, r9700_->q8_ctrl_gf[b4 + 2].d_sc.dev_ptr}};
+                    const int8_t* cq8_in = reinterpret_cast<const int8_t*>(r9700_->d_ctrl_cin_q8.dev_ptr);
+                    const float*  csc_in = reinterpret_cast<const float*>(r9700_->d_ctrl_cin_sc.dev_ptr);
+                    if (use_pass_msgs_all12 && pass_mq8_ip != nullptr) {
+                        if (is_swa) {
+                            if (B == 1) {
+                                r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, true, 1><<<dim3(64, 1, 3), 128, 0, stream_>>>(
+                                    cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                            } else {
+                                r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, true, 4><<<dim3(64, (B + 3) / 4, 3), 128, 0, stream_>>>(
+                                    cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                            }
+                        } else if (B == 1) {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, false, 1><<<dim3(64, 1, 3), 128, 0, stream_>>>(
+                                cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                        } else {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, false, 4><<<dim3(64, (B + 3) / 4, 3), 128, 0, stream_>>>(
+                                cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                        }
+                    } else {
+                        r9700::k_r9700_loop_ctrl_down_q8<3><<<dim3(32, B, 3), 64, 0, stream_>>>(
+                            cq8_in, csc_in, wdq, wds, gt3, B);
+                    }
+                    if (B <= 16) {
+                        r9700::k_r9700_loop_ctrl_up_q8_noatomic<3><<<dim3(36, B, 3), 256, 0, stream_>>>(
+                            src_p, msgs, 0, gt3, wgq, wgs, dst_p, B, D);
+                        r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                            FPtr3{{q_in, in1, in2}}, nw_p, dst_p,
+                            reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr),
+                            nullptr, B, D, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                    } else {
+                        r9700::k_r9700_loop_ctrl_up_norm_quant_q8<3, 0><<<dim3(3, B), 576, 0, stream_>>>(
+                            src_p, msgs, 0, gt3, wgq, wgs, dst_p, nw_p,
+                            reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr),
+                            nullptr, B, D, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                    }
+                    attn_norm_done = true;
+                    r9700_qkv_already_quant = true;
                 } else if (batch3_ctrl && (all_bf || all_f32)) {
                     // On SWA visits all three controllers read in0. k1_loop_ctrl_up3 runs the channels as
                     // unordered blocks of one launch, so channel 0 must not update in0 in place while the
@@ -5981,26 +8712,51 @@ private:
                     float* ic3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
                     float* im3 = ic3 + 3 * B;
                     float* gt3 = im3 + 3 * B;
-                    k1_loop_ctrl_rms3<<<dim3(3, B), 256, 0, stream_>>>(src_p, msgs, ic3, im3, B, D);
+                    if (!r9700_ctrl_rms_done) {
+                        k1_loop_ctrl_rms3<<<dim3(3, B), 256, 0, stream_>>>(src_p, msgs, ic3, im3, B, D);
+                    }
                     if (all_bf) {
                         Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                            r9700::k_r9700_loop_ctrl_up_fast<true, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
+                                src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        } else {
+                            k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
+                                src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        }
                     } else {
                         Ptr3 wd{{f32_ptr(c0 + ".down_weight"), f32_ptr(c1 + ".down_weight"), f32_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{f32_ptr(c0 + ".gain_weight"), f32_ptr(c1 + ".gain_weight"), f32_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
+                            r9700::k_r9700_loop_ctrl_up_fast<false, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
+                                src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        } else {
+                            k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
+                                src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        }
                     }
+                } else if (r9700_wmma3_ctrl && all_bf) {
+                    if (is_swa) q_in = mx3;
+                    FPtr3 src_p = is_swa ? FPtr3{{in0, in0, in0}} : FPtr3{{in0, in1, in2}};
+                    MutFPtr3 dst_p{{q_in, in1, in2}};
+                    float* ic3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                    float* im3 = ic3 + 3 * B;
+                    float* gt3 = im3 + 3 * B;
+                    Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
+                    Ptr3 wg{{bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c2 + ".gain_weight")}};
+                    Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
+                    k1_loop_ctrl_rms3<<<dim3(3, B), 256, 0, stream_>>>(src_p, msgs, ic3, im3, B, D);
+                    r9700::k_r9700_loop_ctrl_down3_wmma<<<dim3(1, (B + 63) / 64, 3), 128, 0, stream_>>>(src_p, msgs, ic3, im3, wd, gt3, B, D);
+                    r9700::k_r9700_loop_ctrl_up3_wmma<<<dim3((D + 63) / 64, (B + 63) / 64, 3), 128, 0, stream_>>>(src_p, msgs, gt3, wg, wf, dst_p, B, D);
                 } else {
-                    if (batch3_ctrl && is_swa) {
+                    if ((batch3_ctrl || r9700_wmma3_ctrl) && is_swa) {
                         (void)hipMemcpyAsync(in1, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                         (void)hipMemcpyAsync(in2, in0, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                     }
@@ -6012,7 +8768,18 @@ private:
             }
 
             if (!attn_norm_done) {
-                if (has_msgs && (D & 3) == 0) {
+                if (has_msgs && r9700_qkv_nq) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                        FPtr3{{q_in, in1, in2}}, nw_p, MutFPtr3{{q_in, in1, in2}},
+                        xq, xs, xp, nullptr, B, D, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                    r9700_qkv_already_quant = true;
+                } else if (has_msgs && (D & 3) == 0) {
                     MutFPtr3 io_p{{q_in, in1, in2}};
                     FPtr3 nw_p = is_swa
                         ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
@@ -6046,12 +8813,19 @@ private:
             pmark(1);
             const int r_dim = c_.n_head * c_.d_rel;
             bool sink_done = false;
+            bool kvdyn_done = false;
             const bool sink_is_f32 = (trunk_bf16_.count(p + ".attn.attn_sink_proj.weight") == 0);
-            const bool use_halo_sf4_qkv = (halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
+            const bool use_r9700_q8_qkv = (r9700_ && r9700_->q8_trunk_ready &&
+                                           ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
+            const bool use_halo_sf4_qkv = (!use_r9700_q8_qkv && halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
-            const bool use_halo_q8_qkv = (!use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
+            const bool use_halo_q8_qkv = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
-            if (use_halo_sf4_qkv) {
+            if (use_r9700_q8_qkv) {
+                launch_r9700_q8_qkvrg(ip, p, B, has_msgs || !is_swa, is_swa,
+                                      q_in, k_in, v_in, q, r_raw, gatea, k_raw, v_raw,
+                                      sinks, k_dyn, v_dyn, sink_done, kvdyn_done, r9700_qkv_already_quant);
+            } else if (use_halo_sf4_qkv) {
                 const bool three_in = (has_msgs || !is_swa);
                 const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
                 launch_halo_sf4_qkvrg_split(
@@ -6149,7 +8923,7 @@ private:
                     launch_trunk_linear(p + ".attn.attn_sink_proj.weight", q_in, sinks, B, c_.n_head, D);
                 }
             }
-            if (!is_swa) {
+            if (!is_swa && !kvdyn_done) {
                 launch_trunk_linear(p + ".attn.k_sconv.weight_proj", k_in, k_dyn, B, c_.n_kv * 4, D);
                 launch_trunk_linear(p + ".attn.v_sconv.weight_proj", v_in, v_dyn, B, c_.n_kv * 4, D);
             }
@@ -6157,19 +8931,6 @@ private:
             // k2 + k3 prep: ShortConv K & V + super-fused Q/R/K/V Norm+Clip + FP16 Paged KV Store + RelPos Bias Proj!
             pmark(2);
             GpuSlotMeta* rsl = (rec_slot >= 0) ? &slots_[rec_slot] : nullptr;
-            if (all_distinct_slots && rec_slot < 0) {
-                const size_t kv_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(kv_dim) * sizeof(uint16_t);
-                k2_shortconv4_kv_pair<<<dim3((kv_dim + 255) / 256, 2 * B), 256, 0, stream_>>>(
-                    k_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
-                    is_swa ? nullptr : k_dyn, reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride), k_cv,
-                    v_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
-                    is_swa ? nullptr : v_dyn, reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride), v_cv,
-                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), B, kv_dim, c_.n_kv);
-            } else {
-                run_sconv(k_raw, p + ".k_sconv", is_swa ? nullptr : k_dyn, d_sconv_k_all_, k_cv, kv_dim, c_.n_kv, rsl ? &rsl->sconv_rec_k : nullptr, visit, 0);
-                run_sconv(v_raw, p + ".v_sconv", is_swa ? nullptr : v_dyn, d_sconv_v_all_, v_cv, kv_dim, c_.n_kv, rsl ? &rsl->sconv_rec_v : nullptr, visit, 1);
-            }
-
             const int32_t* pos_dev = reinterpret_cast<const int32_t*>(sc_pos_.dev_ptr);
             const std::string q_sc_k = p + ".attn.q_l2_clip.scale";
             const std::string r_sc_k = p + ".attn.rel_l2_clip.scale";
@@ -6178,17 +8939,56 @@ private:
             VisitKvPool& kvp = is_swa ? swa_pools_[kv_slot] : glob_pools_[kv_slot];
             const int swa_w = is_swa ? c_.swa_win : 0;
             const int swa_r = is_swa ? swa_ring_ : 0;
+            if (r9700_ && is_contiguous_single_slot && B >= 64 && c_.head_dim == 128 && c_.d_rel <= 16 &&
+                (!r9700_->cfg.exact || B > 512) &&
+                (r9700_->cfg.fixed_swa_ring || r9700_->cfg.fused_rel_attn || r9700_->cfg.gqa4_attn)) {
+                const size_t need_rclip = static_cast<size_t>(B) * c_.n_head * 16u * sizeof(half_t);
+                if (B > r9700_->attn_chunk_cap || r9700_->d_r_clip_f16.bytes < need_rclip || !r9700_->d_k_chunk_f16.dev_ptr) {
+                    invalidate_graph();
+                }
+            }
             const bool use_r9700_chunk_attn =
                 (r9700_ && is_contiguous_single_slot && B >= 64 && c_.head_dim == 128 && c_.d_rel <= 16 &&
                  (!r9700_->cfg.exact || B > 512) &&
-                 (r9700_->cfg.fixed_swa_ring || r9700_->cfg.fused_rel_attn) &&
+                 (r9700_->cfg.fixed_swa_ring || r9700_->cfg.fused_rel_attn || r9700_->cfg.gqa4_attn) &&
                  r9700_->ensure_attn_chunk(B, c_.n_head, kv_dim));
+            const bool use_r9700_gqa4_dec =
+                (!use_r9700_chunk_attn && r9700_v2() && r9700_->cfg.gqa4_attn && !exact_rows_ &&
+                 c_.head_dim == 128 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8 && c_.d_rel <= 16 &&
+                 ip < static_cast<int>(r9700_->rel_proj_t_f16.size()) && r9700_->rel_proj_t_f16[ip].dev_ptr != nullptr &&
+                 r9700_->d_r_clip_f16.dev_ptr != nullptr &&
+                 (B > 256 || r9700_->d_gqa_part.dev_ptr != nullptr));
+            // The multi-slot WMMA kernel (several slots' prompt rows in one step, 64 <= B) writes the float attention output only: the Q8 quantized copy that the fused
+            // QUANT_AOUT variants make for the O-projection does not exist after it, so the projection would read the previous layer's stale quantized rows (garbage
+            // answers at B 64..256 with two or more prompts in a step, e.g. --parallel 2 with two ~100-token prompts, and the first steps of a --parallel 64 burst).
+            const bool r9700_ms_attn_now = (use_r9700_ms_wmma && (!is_swa || r9700_ms_swa_safe));
+            const bool r9700_quant_aout =
+                (use_r9700_gqa4_dec && B <= 256 && !r9700_ms_attn_now && r9700_->q8_trunk_ready &&
+                 ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready);
+            bool r9700_pf_quant_aout = false;
+            const bool fuse_r9700_kv_sconv = (use_r9700_gqa4_dec && all_distinct_slots && rec_slot < 0);
+
+            if (!fuse_r9700_kv_sconv) {
+                if (all_distinct_slots && rec_slot < 0) {
+                    const size_t kv_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(kv_dim) * sizeof(uint16_t);
+                    k2_shortconv4_kv_pair<<<dim3((kv_dim + 255) / 256, 2 * B), 256, 0, stream_>>>(
+                        k_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                        is_swa ? nullptr : k_dyn, reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride), k_cv,
+                        v_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                        is_swa ? nullptr : v_dyn, reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride), v_cv,
+                        reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr), B, kv_dim, c_.n_kv);
+                } else {
+                    run_sconv(k_raw, p + ".k_sconv", is_swa ? nullptr : k_dyn, d_sconv_k_all_, k_cv, kv_dim, c_.n_kv, rsl ? &rsl->sconv_rec_k : nullptr, visit, 0);
+                    run_sconv(v_raw, p + ".v_sconv", is_swa ? nullptr : v_dyn, d_sconv_v_all_, v_cv, kv_dim, c_.n_kv, rsl ? &rsl->sconv_rec_v : nullptr, visit, 1);
+                }
+            }
+
             const bool use_halo_fused_attn = (halo_ && halo_->cfg.swa_fused && is_contiguous_single_slot && B >= 64 &&
                                               c_.head_dim == 128 && c_.d_rel <= 16 &&
                                               ip < static_cast<int>(halo_->rel_proj_f16.size()) &&
                                               halo_->rel_proj_f16[ip].dev_ptr != nullptr &&
                                               mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown);
-            if (!use_r9700_chunk_attn && !use_halo_fused_attn) {
+            if (!use_r9700_chunk_attn && !use_r9700_gqa4_dec && !use_halo_fused_attn) {
                 const size_t rb_need = static_cast<size_t>(B) * c_.n_head * c_.rel_extent * sizeof(float);
                 if (sc_rel_bias_.bytes < rb_need) {
                     if (r9700_ || halo_) invalidate_graph();
@@ -6218,7 +9018,6 @@ private:
                         if (!hip_ok(alloc_gpu_buffer(sc_rel_bias_, rb_need, mem_info_.is_uma), "rel_bias grow", err)) return false;
                         rbias = reinterpret_cast<float*>(sc_rel_bias_.dev_ptr);
                     }
-                    // EXACT mode with fixed_swa_ring: normalize r_raw in-place & project exact FP32 rel_bias
                     k2_head_l2_clip<<<dim3(c_.n_head, B), 128, 0, stream_>>>(
                         r_raw, f32_ptr(r_sc_k), r_sc_stride, is_swa ? nullptr : pos_dev, c_.rel_l2_clip, B, c_.n_head, c_.d_rel);
                     k_relpos_bias_proj<<<dim3(c_.n_head, B), 256, 0, stream_>>>(
@@ -6227,7 +9026,77 @@ private:
                 pmark(3);
                 const dim3 fgrid(c_.n_head, (B + 63) / 64);
                 const half_t* rpt = use_fused_rel ? reinterpret_cast<const half_t*>(r9700_->rel_proj_t_f16[ip].dev_ptr) : nullptr;
-                if (is_fp8) {
+                const bool use_gqa4_pf = (use_fused_rel && r9700_v2() && r9700_->cfg.gqa4_attn &&
+                                          (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8);
+                if (use_gqa4_pf) {
+                    const dim3 g4grid(c_.n_kv, (B + 63) / 64);
+                    r9700_pf_quant_aout = (r9700_v2() && !exact_rows_ && r9700_->q8_trunk_ready &&
+                                           ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready);
+                    static const bool keep_pf_aout_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                    float* pf_aout_dst = (!r9700_pf_quant_aout || (visit == 0 && keep_pf_aout_dbg)) ? aout : nullptr;
+                    int8_t* xq_pf = r9700_pf_quant_aout ? reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr) : nullptr;
+                    float*  xs_pf = r9700_pf_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr) : nullptr;
+                    float*  xp_pf = r9700_pf_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr) : nullptr;
+                    if (c_.n_head == 24) {
+                        if (is_fp8) {
+                            if (r9700_pf_quant_aout) {
+                                r9700::k_r9700_flash_gqa4_prefill_fused<true, 3, true><<<g4grid, 384, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    k_chk, v_chk, pf_aout_dst, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, xq_pf, xs_pf, xp_pf);
+                            } else {
+                                r9700::k_r9700_flash_gqa4_prefill_fused<true, 3, false><<<g4grid, 384, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    k_chk, v_chk, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (r9700_pf_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_prefill_fused<false, 3, true><<<g4grid, 384, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                k_chk, v_chk, pf_aout_dst, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, xq_pf, xs_pf, xp_pf);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_prefill_fused<false, 3, false><<<g4grid, 384, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                k_chk, v_chk, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else if (is_fp8) {
+                        if (r9700_pf_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_prefill_fused<true, 4, true><<<g4grid, 512, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                k_chk, v_chk, pf_aout_dst, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, xq_pf, xs_pf, xp_pf);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_prefill_fused<true, 4, false><<<g4grid, 512, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                k_chk, v_chk, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else if (r9700_pf_quant_aout) {
+                        r9700::k_r9700_flash_gqa4_prefill_fused<false, 4, true><<<g4grid, 512, 0, stream_>>>(
+                            q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            k_chk, v_chk, pf_aout_dst, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent, xq_pf, xs_pf, xp_pf);
+                    } else {
+                        r9700::k_r9700_flash_gqa4_prefill_fused<false, 4, false><<<g4grid, 512, 0, stream_>>>(
+                            q, gatea, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            k_chk, v_chk, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    }
+                } else if (is_fp8) {
                     if (use_fused_rel) {
                         r9700::k_r9700_flash_swa_gqa_prefill_fused<true, true><<<fgrid, 128, 0, stream_>>>(
                             q, gatea, nullptr, r_clip, rpt, sinks, batch.slot_ids[0], batch.pos[0],
@@ -6358,6 +9227,429 @@ private:
                             aout, B, c_.n_head, c_.n_kv, 0, 0, c_.d_rel, c_.rel_extent);
                     }
                 }
+            } else if (use_r9700_gqa4_dec) {
+                half_t* r_clip = reinterpret_cast<half_t*>(r9700_->d_r_clip_f16.dev_ptr);
+                const half_t* rpt = reinterpret_cast<const half_t*>(r9700_->rel_proj_t_f16[ip].dev_ptr);
+                const size_t kv_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(kv_dim) * sizeof(uint16_t);
+                const int32_t* sids_d = reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr);
+                const dim3 ngrid(2 * c_.n_head + 2 * c_.n_kv, B);
+                const int n_splits = r9700_pick_gqa_splits(B, max_batch_pos, is_swa, c_.swa_win);
+                static const bool keep_aout_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                static const bool use_1split_super = r9700::detail::parse_env_truthy("STRATA_INK_R9700_FUSED_1SPLIT", false);
+                const bool is_bspec_path = (r9700_->bspec_rec_active && r9700_->bspec_rec_L >= 2 && r9700_->bspec_rec_L <= 4 &&
+                                            B == r9700_->bspec_rec_P * r9700_->bspec_rec_L && B <= 256);
+                const bool run_super_1split = (use_1split_super && B == 1 && max_batch_pos < 384 && !is_fp8 && fuse_r9700_kv_sconv && n_splits == 1 &&
+                                               !(use_r9700_ms_wmma && (!is_swa || r9700_ms_swa_safe)) &&
+                                               !is_bspec_path && !(visit == 0 && keep_aout_dbg));
+                float* aout_dst = (!r9700_quant_aout || (visit == 0 && keep_aout_dbg)) ? aout : nullptr;
+                int8_t* xq_ao = r9700_quant_aout ? reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr) : nullptr;
+                float*  xs_ao = r9700_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr) : nullptr;
+                float*  xp_ao = r9700_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr) : nullptr;
+                if (run_super_1split) {
+                    pmark(3);
+                    if (c_.n_head == 24) {
+                        if (r9700_quant_aout) {
+                            r9700::k_r9700_fused_sconv_kv_gqa_1split<3, true><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, gatea, rpt, sinks,
+                                k_raw, v_raw,
+                                reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                                reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                                is_swa ? nullptr : k_dyn, is_swa ? nullptr : v_dyn,
+                                reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                                reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                                sids_d, pos_dev, reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                reinterpret_cast<half_t*>(kvp.k_pool.dev_ptr), reinterpret_cast<half_t*>(kvp.v_pool.dev_ptr),
+                                aout_dst, xq_ao, xs_ao, xp_ao, !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                                B, c_.n_head, c_.n_kv, c_.d_rel, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_fused_sconv_kv_gqa_1split<3, false><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, gatea, rpt, sinks,
+                                k_raw, v_raw,
+                                reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                                reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                                is_swa ? nullptr : k_dyn, is_swa ? nullptr : v_dyn,
+                                reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                                reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                                sids_d, pos_dev, reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                reinterpret_cast<half_t*>(kvp.k_pool.dev_ptr), reinterpret_cast<half_t*>(kvp.v_pool.dev_ptr),
+                                aout, nullptr, nullptr, nullptr, !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                                B, c_.n_head, c_.n_kv, c_.d_rel, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else if (r9700_quant_aout) {
+                        r9700::k_r9700_fused_sconv_kv_gqa_1split<4, true><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, gatea, rpt, sinks,
+                            k_raw, v_raw,
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                            is_swa ? nullptr : k_dyn, is_swa ? nullptr : v_dyn,
+                            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                            sids_d, pos_dev, reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            reinterpret_cast<half_t*>(kvp.k_pool.dev_ptr), reinterpret_cast<half_t*>(kvp.v_pool.dev_ptr),
+                            aout_dst, xq_ao, xs_ao, xp_ao, !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.d_rel, swa_w, swa_r, c_.rel_extent);
+                    } else {
+                        r9700::k_r9700_fused_sconv_kv_gqa_1split<4, false><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, gatea, rpt, sinks,
+                            k_raw, v_raw,
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                            is_swa ? nullptr : k_dyn, is_swa ? nullptr : v_dyn,
+                            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                            sids_d, pos_dev, reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            reinterpret_cast<half_t*>(kvp.k_pool.dev_ptr), reinterpret_cast<half_t*>(kvp.v_pool.dev_ptr),
+                            aout, nullptr, nullptr, nullptr, !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.d_rel, swa_w, swa_r, c_.rel_extent);
+                    }
+                } else {
+                if (fuse_r9700_kv_sconv) {
+                    if (!is_fp8) {
+                        r9700::k_r9700_sconv_qrkv_kvstore_fused<true, true><<<ngrid, 128, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, r_clip,
+                            k_raw, v_raw,
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                            is_swa ? nullptr : k_dyn, is_swa ? nullptr : v_dyn,
+                            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                            nullptr, nullptr, sids_d, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            reinterpret_cast<half_t*>(kvp.k_pool.dev_ptr), reinterpret_cast<half_t*>(kvp.v_pool.dev_ptr),
+                            !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                    } else {
+                        r9700::k_r9700_sconv_qrkv_kvstore_fused<true, false><<<ngrid, 128, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, r_clip,
+                            k_raw, v_raw,
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                            reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                            is_swa ? nullptr : k_dyn, is_swa ? nullptr : v_dyn,
+                            reinterpret_cast<uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                            reinterpret_cast<uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                            k_cv, v_cv, sids_d, pos_dev, nullptr, 0, nullptr, nullptr,
+                            !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                        k3_kv_paged_store<true><<<B, 256, 0, stream_>>>(
+                            k_cv, v_cv, sids_d, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<float*>(kvp.k_scales.dev_ptr), reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
+                            B, c_.n_kv, c_.head_dim, swa_r);
+                    }
+                } else {
+                    if (!is_fp8) {
+                        r9700::k_r9700_sconv_qrkv_kvstore_fused<false, true><<<ngrid, 128, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, r_clip,
+                            k_cv, v_cv, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, nullptr, sids_d, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            reinterpret_cast<half_t*>(kvp.k_pool.dev_ptr), reinterpret_cast<half_t*>(kvp.v_pool.dev_ptr),
+                            !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                    } else {
+                        r9700::k_r9700_sconv_qrkv_kvstore_fused<false, false><<<ngrid, 128, 0, stream_>>>(
+                            q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, r_clip,
+                            k_cv, v_cv, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            k_cv, v_cv, sids_d, pos_dev, nullptr, 0, nullptr, nullptr,
+                            !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                            B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, swa_r);
+                        k3_kv_paged_store<true><<<B, 256, 0, stream_>>>(
+                            k_cv, v_cv, sids_d, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<float*>(kvp.k_scales.dev_ptr), reinterpret_cast<float*>(kvp.v_scales.dev_ptr),
+                            B, c_.n_kv, c_.head_dim, swa_r);
+                    }
+                }
+                pmark(3);
+                if (use_r9700_ms_wmma && (!is_swa || r9700_ms_swa_safe)) {
+                    const auto* tiles_d = reinterpret_cast<const r9700::MultiSlotAttnTile*>(r9700_->d_ms_attn_tiles.dev_ptr);
+                    const dim3 msgrid(c_.n_kv, r9700_ms_n_tiles);
+                    if (c_.n_head == 24) {
+                        if (is_fp8) {
+                            r9700::k_r9700_flash_gqa4_multislot_wmma<true, 3><<<msgrid, 384, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, tiles_d,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                aout, r9700_ms_n_tiles, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_multislot_wmma<false, 3><<<msgrid, 384, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, tiles_d,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout, r9700_ms_n_tiles, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else {
+                        if (is_fp8) {
+                            r9700::k_r9700_flash_gqa4_multislot_wmma<true, 4><<<msgrid, 512, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, tiles_d,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                aout, r9700_ms_n_tiles, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_multislot_wmma<false, 4><<<msgrid, 512, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, tiles_d,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout, r9700_ms_n_tiles, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    }
+                } else if (is_bspec_path) {
+                    const int P_bs = r9700_->bspec_rec_P;
+                    const int L_bs = r9700_->bspec_rec_L;
+                    const int bs_eff = is_swa ? std::min(max_batch_pos + 1, c_.swa_win) : (max_batch_pos + 1);
+                    const int bs_1sp_cap = (P_bs >= 32) ? 1024 : 512;
+                    const int bs_splits = (bs_eff <= bs_1sp_cap) ? 1 : (is_swa ? 2 : ((max_batch_pos >= 2048) ? 8 : 4));
+                    auto launch_bspec_1sp = [&](auto fp8_tag, auto gqa_tag, auto maxl_tag, auto qa_tag) {
+                        constexpr bool FK = decltype(fp8_tag)::value;
+                        constexpr int GQ = decltype(gqa_tag)::value;
+                        constexpr int ML = decltype(maxl_tag)::value;
+                        constexpr bool QA = decltype(qa_tag)::value;
+                        r9700::k_r9700_flash_gqa4_bspec_lds_1split<FK, GQ, ML, QA><<<dim3(c_.n_kv, P_bs), 32 * ML * GQ, 0, stream_>>>(
+                            q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            FK ? reinterpret_cast<const float*>(kvp.k_scales.dev_ptr) : nullptr,
+                            FK ? reinterpret_cast<const float*>(kvp.v_scales.dev_ptr) : nullptr,
+                            QA ? aout_dst : aout, QA ? xq_ao : nullptr, QA ? xs_ao : nullptr, QA ? xp_ao : nullptr,
+                            P_bs, L_bs, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    };
+                    auto launch_bspec_part = [&](auto fp8_tag, auto gqa_tag, auto maxl_tag) {
+                        constexpr bool FK = decltype(fp8_tag)::value;
+                        constexpr int GQ = decltype(gqa_tag)::value;
+                        constexpr int ML = decltype(maxl_tag)::value;
+                        float* gqa_part = reinterpret_cast<float*>(r9700_->d_gqa_part.dev_ptr);
+                        r9700::k_r9700_flash_gqa4_bspec_lds_part<FK, GQ, ML><<<dim3(c_.n_kv, P_bs, bs_splits), 32 * ML * GQ, 0, stream_>>>(
+                            q, r_clip, rpt, sinks, sids_d, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            FK ? reinterpret_cast<const float*>(kvp.k_scales.dev_ptr) : nullptr,
+                            FK ? reinterpret_cast<const float*>(kvp.v_scales.dev_ptr) : nullptr,
+                            gqa_part, P_bs, L_bs, c_.n_head, c_.n_kv, bs_splits, swa_w, swa_r, c_.rel_extent);
+                        if (r9700_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_splitkv_reduce<GQ, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                gqa_part, gatea, aout_dst, B, c_.n_head, c_.n_kv, bs_splits, xq_ao, xs_ao, xp_ao);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_splitkv_reduce<GQ, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                gqa_part, gatea, aout, B, c_.n_head, c_.n_kv, bs_splits);
+                        }
+                    };
+                    auto disp_bspec = [&](auto fp8_tag, auto gqa_tag, auto maxl_tag) {
+                        if (bs_splits == 1) {
+                            if (r9700_quant_aout) launch_bspec_1sp(fp8_tag, gqa_tag, maxl_tag, std::true_type{});
+                            else                  launch_bspec_1sp(fp8_tag, gqa_tag, maxl_tag, std::false_type{});
+                        } else {
+                            launch_bspec_part(fp8_tag, gqa_tag, maxl_tag);
+                        }
+                    };
+                    if (c_.n_head == 24) {
+                        if (L_bs <= 3) {
+                            if (is_fp8) disp_bspec(std::true_type{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
+                            else        disp_bspec(std::false_type{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 3>{});
+                        } else {
+                            if (is_fp8) disp_bspec(std::true_type{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{});
+                            else        disp_bspec(std::false_type{}, std::integral_constant<int, 3>{}, std::integral_constant<int, 4>{});
+                        }
+                    } else {
+                        if (L_bs <= 3) {
+                            if (is_fp8) disp_bspec(std::true_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{});
+                            else        disp_bspec(std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 3>{});
+                        } else {
+                            if (is_fp8) disp_bspec(std::true_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+                            else        disp_bspec(std::false_type{}, std::integral_constant<int, 4>{}, std::integral_constant<int, 4>{});
+                        }
+                    }
+                } else if (n_splits == 1 && B <= 2) {
+                    if (c_.n_head == 24) {
+                        if (is_fp8) {
+                            if (r9700_quant_aout) {
+                                r9700::k_r9700_flash_gqa4_1split_fast<true, 3, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                r9700::k_r9700_flash_gqa4_1split_fast<true, 3, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (r9700_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_1split_fast<false, 3, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_1split_fast<false, 3, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else {
+                        if (is_fp8) {
+                            if (r9700_quant_aout) {
+                                r9700::k_r9700_flash_gqa4_1split_fast<true, 4, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                r9700::k_r9700_flash_gqa4_1split_fast<true, 4, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (r9700_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_1split_fast<false, 4, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_1split_fast<false, 4, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    }
+                } else if (n_splits == 1) {
+                    if (c_.n_head == 24) {
+                        if (is_fp8) {
+                            if (r9700_quant_aout) {
+                                r9700::k_r9700_flash_gqa4_1split<true, 3, true><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                r9700::k_r9700_flash_gqa4_1split<true, 3, false><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (r9700_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_1split<false, 3, true><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_1split<false, 3, false><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else {
+                        if (is_fp8) {
+                            if (r9700_quant_aout) {
+                                r9700::k_r9700_flash_gqa4_1split<true, 4, true><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                r9700::k_r9700_flash_gqa4_1split<true, 4, false><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                    q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (r9700_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_1split<false, 4, true><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout_dst, xq_ao, xs_ao, xp_ao, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_1split<false, 4, false><<<dim3(c_.n_kv, B), 256, 0, stream_>>>(
+                                q, gatea, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                aout, nullptr, nullptr, nullptr, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                        }
+                    }
+                } else {
+                    float* gqa_part = reinterpret_cast<float*>(r9700_->d_gqa_part.dev_ptr);
+                    if (c_.n_head == 24) {
+                        if (B == 1 && !is_swa && max_batch_pos >= 16384) {
+                            if (is_fp8) {
+                                r9700::k_r9700_flash_gqa4_wmma16_part<true, false, 3, 1><<<dim3(c_.n_kv, 1, n_splits), 128, 0, stream_>>>(
+                                    q, r_clip, rpt, sinks, nullptr, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                    nullptr, nullptr, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                            } else {
+                                r9700::k_r9700_flash_gqa4_wmma16_part<false, false, 3, 1><<<dim3(c_.n_kv, 1, n_splits), 128, 0, stream_>>>(
+                                    q, r_clip, rpt, sinks, nullptr, sids_d, pos_dev,
+                                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                    nullptr, nullptr, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                            }
+                        } else if (is_fp8) {
+                            r9700::k_r9700_flash_gqa4_splitkv_part<true, 3><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_splitkv_part<false, 3><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        }
+                        if (r9700_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_splitkv_reduce<3, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                gqa_part, gatea, aout_dst, B, c_.n_head, c_.n_kv, n_splits, xq_ao, xs_ao, xp_ao);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_splitkv_reduce<3, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                gqa_part, gatea, aout, B, c_.n_head, c_.n_kv, n_splits);
+                        }
+                    } else {
+                        if (is_fp8) {
+                            r9700::k_r9700_flash_gqa4_splitkv_part<true, 4><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_splitkv_part<false, 4><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, sids_d, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        }
+                        if (r9700_quant_aout) {
+                            r9700::k_r9700_flash_gqa4_splitkv_reduce<4, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                gqa_part, gatea, aout_dst, B, c_.n_head, c_.n_kv, n_splits, xq_ao, xs_ao, xp_ao);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_splitkv_reduce<4, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                                gqa_part, gatea, aout, B, c_.n_head, c_.n_kv, n_splits);
+                        }
+                    }
+                }
+                }
             } else {
             if (!is_fp8 && c_.head_dim <= 128 && c_.d_rel <= 16 && (c_.rel_extent & 3) == 0) {
                 k2_qrkv_kvstore_relpos_fused<<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
@@ -6476,11 +9768,27 @@ private:
             if (visit == 0) { dbg_hash(196, aout, B, q_dim); dbg_hash(193, q, B, q_dim); dbg_hash(194, k_cv, B, kv_dim); dbg_hash(195, v_cv, B, kv_dim); dbg_hash(197, k_raw, B, kv_dim); dbg_hash(198, sinks, B, c_.n_head); dbg_hash(199, gatea, B, q_dim); dbg_hash(200, rbias, B, c_.n_head * c_.rel_extent); dbg_hash(201, r_raw, B, c_.n_head * c_.d_rel); }
             pmark(4);
             const std::string wo_key = p + ".attn.wo_ud.weight";
-            const bool use_halo_sf4_wo = (halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
+            const bool use_r9700_q8_wo = (r9700_ && r9700_->q8_trunk_ready &&
+                                          ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready);
+            const bool use_halo_sf4_wo = (!use_r9700_q8_wo && halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->sf4_wo.size()) && halo_->sf4_wo[ip].ready);
-            const bool use_halo_q8_wo = (!use_halo_sf4_wo && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
+            const bool use_halo_q8_wo = (!use_r9700_q8_wo && !use_halo_sf4_wo && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                          ip < static_cast<int>(halo_->q8_wo.size()) && halo_->q8_wo[ip].ready);
-            if (!use_halo_sf4_wo && !use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
+            const bool r9700_any_quant_aout = (r9700_quant_aout || r9700_pf_quant_aout);
+            if (use_r9700_q8_wo && B < 256 && all_distinct_slots && rec_slot < 0) {
+                const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                float* bsave = nullptr;
+                if (ip % c_.block_size == 0) {
+                    bsave = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
+                    blk_ptrs.push_back(bsave);
+                    ++n_blocks;
+                }
+                launch_r9700_q8_wo(ip, B, aout, nullptr, /*fuse_post=*/true,
+                                   reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                                   reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                   reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
+                                   cur, bsave, r9700_any_quant_aout);
+            } else if (!use_r9700_q8_wo && !use_halo_sf4_wo && !use_halo_q8_wo && B == 1 && all_distinct_slots && rec_slot < 0 && q_dim <= 4096 && (q_dim & 7) == 0 && trunk_bf16_.count(wo_key) > 0) {
                 const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                 float* bsave = nullptr;
                 if (ip % c_.block_size == 0) {
@@ -6495,7 +9803,9 @@ private:
                     reinterpret_cast<uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * vstride),
                     cur, bsave, D, q_dim);
             } else {
-                if (use_halo_sf4_wo) {
+                if (use_r9700_q8_wo) {
+                    launch_r9700_q8_wo(ip, B, aout, oproj, /*fuse_post=*/false, nullptr, nullptr, nullptr, nullptr, nullptr, r9700_any_quant_aout);
+                } else if (use_halo_sf4_wo) {
                     launch_halo_sf4_wo(halo_->sf4_wo[ip], aout, oproj, B, D, q_dim);
                 } else if (use_halo_q8_wo) {
                     const auto& qm = halo_->q8_wo[ip];
@@ -6507,10 +9817,17 @@ private:
                 }
                 if (ip % c_.block_size == 0) {
                     run_sconv(oproj, p + ".attn_sconv", nullptr, d_sconv_attn_all_, asc, D, 0, rsl ? &rsl->sconv_rec_attn : nullptr, visit, 2);
-                    (void)hipMemcpyAsync(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                    blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
-                    ++n_blocks;
-                    (void)hipMemcpyAsync(cur, asc, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    if (r9700_v2() && !exact_rows_) {
+                        r9700::launch_r9700_copy_f32(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
+                        blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
+                        ++n_blocks;
+                        r9700::launch_r9700_copy_f32(cur, asc, static_cast<size_t>(B) * D, stream_);
+                    } else {
+                        (void)hipMemcpyAsync(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
+                        ++n_blocks;
+                        (void)hipMemcpyAsync(cur, asc, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    }
                 } else if (all_distinct_slots && rec_slot < 0) {
                     const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
                     k2_sconv_add_inplace<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
@@ -6524,8 +9841,123 @@ private:
                 }
             }
 
-            // MoE sublayer: fused AttnRes+mlp_norm when !has_msgs (deletes 24 launches/tok!)
-            if (!has_msgs) {
+            // MoE sublayer: fused single-read 576-thread AttnRes+mlp_norm + Q8 LoopCtrl + Q8 Router (0 ACQ_REL flushes!)
+            const bool use_r9700_fast_rq =
+                (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ && !ep2_active_ &&
+                 lgpu && B <= 256 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
+                 c_.inter <= 1536 && (c_.inter & 31) == 0 &&
+                 (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
+                 (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                 layer_dn_class_[ip] == layer_gu_class_[ip]);
+            const bool r9700_direct_b = use_r9700_fast_rq ? (B == 1) : (B <= 4);
+            bool fused_router_f16 = false;
+            bool r9700_mlpin_q8_done = false;
+            if (use_r9700_fast_rq) {
+                int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                const float* mnw = f32_ptr(p + ".mlp_norm.weight");
+                if (!has_msgs) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    const float* mq = f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip));
+                    if (layer_gu_class_[ip] == 1) {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, mq, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                    } else {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<1, 2><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, mq, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                        fused_router_f16 = true;
+                    }
+                } else if (r9700_use_ctrl_q8) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    int8_t* cq8 = reinterpret_cast<int8_t*>(r9700_->d_ctrl_cin_q8.dev_ptr);
+                    float*  csc = reinterpret_cast<float*>(r9700_->d_ctrl_cin_sc.dev_ptr);
+                    const int b4 = 4 * ip + 3;
+                    Ptr3 wdq{{r9700_->q8_ctrl_down[b4].d_q8.dev_ptr, nullptr, nullptr}};
+                    Ptr3 wds{{r9700_->q8_ctrl_down[b4].d_sc.dev_ptr, nullptr, nullptr}};
+                    Ptr3 wgq{{r9700_->q8_ctrl_gf[b4].d_q8.dev_ptr, nullptr, nullptr}};
+                    Ptr3 wgs{{r9700_->q8_ctrl_gf[b4].d_sc.dev_ptr, nullptr, nullptr}};
+                    if (use_pass_msgs_all12 && pass_mq8_ip != nullptr) {
+                        r9700::k_r9700_attnres_c_q8<1><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, cq8, csc, B, D);
+                        if (B == 1) {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<1, true, 1><<<dim3(64, 1, 1), 128, 0, stream_>>>(
+                                cq8, csc, pass_mq8_ip, pass_msc_ip, 3, wdq, wds, ctrl_gate, B);
+                        } else {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<1, true, 4><<<dim3(64, (B + 3) / 4, 1), 128, 0, stream_>>>(
+                                cq8, csc, pass_mq8_ip, pass_msc_ip, 3, wdq, wds, ctrl_gate, B);
+                        }
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_q8<1, true><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, cq8, csc, B, D);
+                        r9700::k_r9700_loop_ctrl_down_q8<1><<<dim3(32, B, 1), 64, 0, stream_>>>(
+                            cq8, csc, wdq, wds, ctrl_gate, B);
+                    }
+                    if (B <= 16) {
+                        r9700::k_r9700_loop_ctrl_up_q8_noatomic<1><<<dim3(36, B, 1), 256, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, B, D);
+                        if (layer_gu_class_[ip] == 1) {
+                            r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
+                                FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                                MutFPtr3{{mlpin, nullptr, nullptr}},
+                                xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                            r9700_mlpin_q8_done = true;
+                        } else {
+                            r9700::k_r9700_rms_norm_quant_q8pin<1, 2><<<dim3(1, B), 256, 0, stream_>>>(
+                                FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                                MutFPtr3{{mlpin, nullptr, nullptr}},
+                                xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                            r9700_mlpin_q8_done = true;
+                            fused_router_f16 = true;
+                        }
+                    } else if (layer_gu_class_[ip] == 1) {
+                        r9700::k_r9700_loop_ctrl_up_norm_quant_q8<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                            xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                    } else {
+                        r9700::k_r9700_loop_ctrl_up_norm_quant_q8<1, 2><<<dim3(1, B), 576, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                            xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                        fused_router_f16 = true;
+                    }
+                } else {
+                    const std::string mcp = p + ".controllers.mlp";
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    r9700::k_r9700_attnres_and_ctrl_rms<1, true><<<dim3(1, B), 256, 0, stream_>>>(
+                        bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                        MutFPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_inv_c, ctrl_inv_m, B, D);
+                    run_loop_ctrl(mlpin, 3, mcp, /*skip_rms=*/true);
+                    if (layer_gu_class_[ip] == 1) {
+                        r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                    } else {
+                        r9700::k_r9700_rms_norm_quant_q8pin<1, 2><<<dim3(1, B), 256, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                        fused_router_f16 = true;
+                    }
+                }
+            } else if (!has_msgs) {
                 run_attnres_norm(blk_ptrs, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
                                  f32_ptr(p + ".mlp_norm.weight"), mlpin);
             } else {
@@ -6534,24 +9966,64 @@ private:
                 k_rms_norm_rows<<<B, 256, 0, stream_>>>(mlpin, f32_ptr(p + ".mlp_norm.weight"), mlpin, B, D, c_.rms_eps);
             }
 
-            // k4: Top-8/128 Sigmoid Router (fused with f32->f16 mlpin conversion for B<=4!)
+            // k4: Top-8/128 Sigmoid Router (Q8_g32 + exact Col-2027 GEMV reading X_q8 -> ZERO ACQ_REL cache flushes!)
             dbg_hash(visit * 4 + 0, cur, B, D);
             dbg_hash(visit * 4 + 1, mlpin, B, D);
             pmark(5);
-            if (B >= 8 && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
-                mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
-                launch_bf16_opt(bf16_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D);
+            const HipTailArgs tail_a = hip_tail_args(visit, lgpu && (r9700_direct_b || exact_rows_) && !ep2_active_);
+            bool r9700_defer_topk_dir = false;
+            bool r9700_defer_topk_hyb = false;
+            if (use_r9700_fast_rq) {
+                const float* gb = f32_ptr(p + ".mlp.gate.bias");
+                if (r9700_->q8_router_ready && r9700_mlpin_q8_done) {
+                    const auto& qr = r9700_->q8_router[ip];
+                    const int8_t* rwq = reinterpret_cast<const int8_t*>(qr.d_q8.dev_ptr);
+                    const half_t* rws = reinterpret_cast<const half_t*>(qr.d_sc.dev_ptr);
+                    const float*  rwp = reinterpret_cast<const float*>(qr.d_pin.dev_ptr);
+                    const int8_t* xq  = reinterpret_cast<const int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    const float*  xs  = reinterpret_cast<const float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    const float*  xp  = reinterpret_cast<const float*>(r9700_->d_x_pin_v.dev_ptr);
+                    if (B == 1) {
+                        r9700::k_r9700_router_q8pin<1><<<dim3(128, 1), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    } else if (B == 2) {
+                        r9700::k_r9700_router_q8pin<2><<<dim3(128, 1), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    } else if (B <= 8) {
+                        r9700::k_r9700_router_q8pin<4><<<dim3(128, (B + 3) / 4), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    } else {
+                        r9700::k_r9700_router_q8pin<8><<<dim3(128, (B + 7) / 8), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    }
+                } else {
+                    const uint16_t* gw = bf16_ptr(p + ".mlp.gate.weight");
+                    if (B == 1) {
+                        r9700::k_r9700_router_bf16_64cu<1><<<dim3(64, 1), 256, 0, stream_>>>(gw, mlpin, rlog, B, D);
+                    } else if (B <= 8) {
+                        r9700::k_r9700_router_bf16_64cu<4><<<dim3(64, (B + 3) / 4), 256, 0, stream_>>>(gw, mlpin, rlog, B, D);
+                    } else {
+                        launch_bf16_opt(gw, mlpin, nullptr, rlog, B, c_.n_experts, D);
+                    }
+                }
+                dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
+                r9700_defer_topk_dir = false;
+                r9700_defer_topk_hyb = (!tail_a.on && B >= 2 && B <= 15 && !ep2_active_ && lgpu &&
+                                        c_.top_k == 8 && c_.n_experts == 128 && r9700_->d_moe_small_eids.dev_ptr != nullptr);
+                if (!r9700_defer_topk_dir && !r9700_defer_topk_hyb) {
+                    r9700::k_r9700_router_topk8_w32<<<B, 32, 0, stream_>>>(rlog, gb, tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
+                }
             } else {
-                launch_f32_linear(f32_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D, stream_, mem_info_.gen);
-            }
-            dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
-            const bool fused_router_f16 = (layer_all_gpu_[ip] && (B <= 4 || exact_rows_) && (D & 3) == 0);
-            const HipTailArgs tail_a = hip_tail_args(visit, layer_all_gpu_[ip] && (B <= 4 || exact_rows_) && !ep2_active_);
-            if (fused_router_f16) {
-                k4_moe_router_topk_f16<<<B, 128, 0, stream_>>>(
-                    rlog, f32_ptr(p + ".mlp.gate.bias"), mlpin, mlpf16, tk_i, tk_w, B, D, c_.top_k, c_.route_scale, tail_a);
-            } else {
-                k4_moe_router_topk<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
+                if ((B >= 8 || (r9700_v2())) && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
+                    mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                    launch_bf16_opt(bf16_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D);
+                } else {
+                    launch_f32_linear(f32_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D, stream_, mem_info_.gen);
+                }
+                dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
+                fused_router_f16 = (lgpu && (r9700_direct_b || exact_rows_) && (D & 3) == 0);
+                if (fused_router_f16) {
+                    k4_moe_router_topk_f16<<<B, 128, 0, stream_>>>(
+                        rlog, f32_ptr(p + ".mlp.gate.bias"), mlpin, mlpf16, tk_i, tk_w, B, D, c_.top_k, c_.route_scale, tail_a);
+                } else {
+                    k4_moe_router_topk<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
+                }
             }
 
             // MoE Expert Execution:
@@ -6624,47 +10096,226 @@ private:
             }
             if (ep2_active_ && layer_all_ep2_[ip]) {
                 // Already completed on GPU 0 || GPU 1 above!
-            } else if (layer_all_gpu_[ip] && (B <= 4 || exact_rows_)) {
-                if (!fused_router_f16) {
+            } else if (lgpu && (r9700_direct_b || exact_rows_)) {
+                // (a layer that lost experts, B == 1: the router's cold picks are staged into the step table first, see moe_exps_table)
+                const GpuExpertDesc* d_exps = moe_exps_table(ip, tk_i, B, stream_);
+                const bool use_r9700_q8_dir = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                                               D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
+                                               (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                                               layer_dn_class_[ip] == layer_gu_class_[ip]);
+                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
                     k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                 }
-                const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
-                const bool use_nt = (r9700_ && r9700_->cfg.nt_mall && B == 1 &&
+                const bool use_nt = (!use_r9700_q8_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
                                      (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                      (layer_dn_class_[ip] == 1 || layer_dn_class_[ip] == 2));
-                pmark(6);
-                if (use_nt) {
-                    r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                } else {
-                    k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                }
-                pmark(7);
                 float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
-                if (use_nt) {
-                    r9700::k_r9700_moe_direct_w2_par_nt<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        y_part, B, c_.top_k, D, c_.inter);
+                bool r9700_w2_fused_done = false;
+                if (use_r9700_q8_dir) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    if (layer_gu_class_[ip] == 1 && !r9700_mlpin_q8_done) {
+                        r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
+                            mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
+                    }
+                    pmark(6);
+                    const float* f_rlog = r9700_defer_topk_dir ? rlog : nullptr;
+                    const float* f_gb   = r9700_defer_topk_dir ? f32_ptr(p + ".mlp.gate.bias") : nullptr;
+                    if (r9700_->cfg.mall_pin) {
+                        r9700::k_r9700_moe_direct_w13_q8<true><<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, xq, xs, xp, mlpf16,
+                            reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                            reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                            reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb,
+                            f_rlog, f_gb, tk_i, tk_w, c_.route_scale);
+                    } else {
+                        r9700::k_r9700_moe_direct_w13_q8<false><<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, xq, xs, xp, mlpf16,
+                            reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                            reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                            reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb,
+                            f_rlog, f_gb, tk_i, tk_w, c_.route_scale);
+                    }
+                    pmark(7);
+                    static const bool keep_ypart_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                    static const bool w2_128_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_128CTA", false);
+                    static const bool w2_256_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_256CTA", true);
+                    if (c_.top_k == 8 && !(visit == 0 && keep_ypart_dbg)) {
+                        const bool use_w2_1exp = (r9700_->cfg.w2_1exp && B <= 2 && D == 2304 && c_.inter == 1152);
+                        const bool use_256cta_w2 = (!use_w2_1exp && w2_256_on && !r9700_->cfg.mall_pin && B <= 2 && D == 2304 && c_.inter == 1152);
+                        const bool use_128cta_w2 = (!use_w2_1exp && !use_256cta_w2 && w2_128_on && B <= 2 && D == 2304 && c_.inter == 1152);
+                        if (use_w2_1exp) {
+                            if (r9700_->cfg.mall_pin) {
+                                r9700::k_r9700_moe_direct_w2_1exp<true><<<dim3((D + 47) / 48, B * 8), 64, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    y_part, B, D, c_.inter);
+                            } else {
+                                r9700::k_r9700_moe_direct_w2_1exp<false><<<dim3((D + 47) / 48, B * 8), 64, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    y_part, B, D, c_.inter);
+                            }
+                            if (all_distinct_slots && rec_slot < 0) {
+                                const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                                r9700::k_r9700_moe_reduce8_sconv_add<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                                    y_part, nullptr, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                    reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                    cur, B, D);
+                                fused_moe_post = true;
+                            } else {
+                                r9700::k_r9700_moe_reduce8_sconv_add<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                                    y_part, moeout, nullptr, nullptr, nullptr, nullptr, B, D);
+                            }
+                            r9700_w2_fused_done = true;
+                        } else if (all_distinct_slots && rec_slot < 0) {
+                            const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                            if (use_256cta_w2) {
+                                r9700::k_r9700_moe_direct_w2_fused_256cta<true><<<dim3(256, B), 256, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    nullptr, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                    reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                    cur, B, D, c_.inter);
+                            } else if (use_128cta_w2) {
+                                if (r9700_->cfg.mall_pin) {
+                                    r9700::k_r9700_moe_direct_w2_fused_128cta<true, true><<<dim3(128, B), 256, 0, stream_>>>(
+                                        d_exps, tk_i, tk_w,
+                                        reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                        reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                        reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                        nullptr, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                        reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                        reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                        cur, B, D, c_.inter);
+                                } else {
+                                    r9700::k_r9700_moe_direct_w2_fused_128cta<true, false><<<dim3(128, B), 256, 0, stream_>>>(
+                                        d_exps, tk_i, tk_w,
+                                        reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                        reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                        reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                        nullptr, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                        reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                        reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                        cur, B, D, c_.inter);
+                                }
+                            } else if (r9700_->cfg.mall_pin) {
+                                r9700::k_r9700_moe_direct_w2_fused<true, true><<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    nullptr, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                    reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                    cur, B, D, c_.inter);
+                            } else {
+                                r9700::k_r9700_moe_direct_w2_fused<true, false><<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    nullptr, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                    reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                    reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                    cur, B, D, c_.inter);
+                            }
+                            fused_moe_post = true;
+                        } else if (use_128cta_w2) {
+                            if (r9700_->cfg.mall_pin) {
+                                r9700::k_r9700_moe_direct_w2_fused_128cta<false, true><<<dim3(128, B), 256, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                            } else {
+                                r9700::k_r9700_moe_direct_w2_fused_128cta<false, false><<<dim3(128, B), 256, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                            }
+                        } else if (r9700_->cfg.mall_pin) {
+                            r9700::k_r9700_moe_direct_w2_fused<false, true><<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
+                                d_exps, tk_i, tk_w,
+                                reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_direct_w2_fused<false, false><<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
+                                d_exps, tk_i, tk_w,
+                                reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                        }
+                        r9700_w2_fused_done = true;
+                    } else {
+                        r9700::k_r9700_moe_direct_w2_q8<<<dim3((D + 95) / 96, B * c_.top_k), 384, 0, stream_>>>(
+                            d_exps, tk_i,
+                            reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                            reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                            reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
                 } else {
-                    k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        y_part, B, c_.top_k, D, c_.inter);
+                    pmark(6);
+                    if (use_nt) {
+                        r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    } else {
+                        k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    }
+                    pmark(7);
+                    if (use_nt) {
+                        r9700::k_r9700_moe_direct_w2_par_nt<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    } else {
+                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
                 }
-                if (visit == 0) dbg_hash(202, y_part, B, c_.top_k * D);
-                if (all_distinct_slots && rec_slot < 0) {
-                    const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
-                    k_moe_reduce_sconv_add<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                        y_part, tk_w, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
-                        reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
-                        reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
-                        cur, B, c_.top_k, D);
-                    fused_moe_post = true;
-                } else {
-                    k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                        y_part, tk_w, moeout, B, c_.top_k, D);
+                if (!r9700_w2_fused_done) {
+                    if (visit == 0) dbg_hash(202, y_part, B, c_.top_k * D);
+                    if (all_distinct_slots && rec_slot < 0) {
+                        const size_t vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
+                        if (r9700_v2() && !exact_rows_) {
+                            r9700::k_r9700_moe_reduce_sconv_add<<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                                y_part, tk_w, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                cur, B, c_.top_k, D);
+                        } else {
+                            k_moe_reduce_sconv_add<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                                y_part, tk_w, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                                reinterpret_cast<const int32_t*>(sc_slot_ids_.dev_ptr),
+                                reinterpret_cast<uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * vstride),
+                                cur, B, c_.top_k, D);
+                        }
+                        fused_moe_post = true;
+                    } else {
+                        k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                            y_part, tk_w, moeout, B, c_.top_k, D);
+                    }
                 }
             } else if (layer_all_gpu_[ip] && B >= blaslt_moe_min_b_ && blaslt_.ready() &&
                        d_exp_w13_f16_.dev_ptr != nullptr && d_exp_w2_f16_.dev_ptr != nullptr && !use_graph) {
@@ -6712,8 +10363,8 @@ private:
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
-            } else if (layer_all_gpu_[ip]) {
-                const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+            } else if (lgpu) {
+                const GpuExpertDesc* d_exps0 = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_cur = reinterpret_cast<int32_t*>(sc_exp_cur_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
@@ -6727,13 +10378,139 @@ private:
                     k_moe_count_buckets<<<cblks, 256, 0, stream_>>>(tk_i, d_off, tot_pairs);
                     k_moe_prefix_buckets<<<1, 128, 0, stream_>>>(d_off, d_off, d_cur);
                     k_moe_scatter_buckets<<<(tot_pairs + 255) / 256, 256, 0, stream_>>>(tk_i, d_cur, d_btk, d_s2b, tot_pairs, c_.top_k);
-                } else {
+                } else if (!r9700_defer_topk_hyb) {
                     k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
                 }
-                if (r9700_ && r9700_->cfg.fp8_moe && r9700_fp8_now_ && (B > 16 || r9700_->cfg.fp8_decode) && !r9700_fp8_keeps_layer(ip) && !exact_rows_ &&
+                // A layer that lost experts (elastic pool), prompt-sized batch: the kernels below run once over the experts on the card (the table has body == nullptr for the others, which
+                // every MoE kernel skips) and then once more per group of <= elastic_slots_ cold experts the batch routes to, each group copied into the staging slots first. Every expert is
+                // computed by the same kernel from the same bytes as on the card, so the rows are the same bits; the reduce below runs once over all rows.
+                std::vector<int> ecold_used;
+                if (!layer_all_gpu_[ip] && elastic_cold_layer_[ip] && elastic_multipass_ok(ip, B)) {
+                    int32_t h_off_c[129];
+                    if (!hip_ok(hipMemcpyAsync(h_off_c, d_off, 129 * sizeof(int32_t), hipMemcpyDeviceToHost, stream_), "elastic moe off D2H", err) ||
+                        !hip_ok(hipStreamSynchronize(stream_), "elastic moe off sync", err)) {
+                        return false;
+                    }
+                    for (int e = 0; e < c_.n_experts; ++e) {
+                        if (h_off_c[e + 1] - h_off_c[e] > 0 && elastic_cold_ent_h_[ip][e].src != nullptr) ecold_used.push_back(e);
+                    }
+                }
+                const int ecold_passes = static_cast<int>((ecold_used.size() + elastic_slots_ - 1) / elastic_slots_);
+                for (int epass = 0; epass <= ecold_passes; ++epass) {
+                const GpuExpertDesc* d_exps = d_exps0;
+                if (epass > 0) {
+                    std::vector<GpuExpertDesc> step(c_.n_experts);
+                    for (auto& s_e : step) s_e = GpuExpertDesc{nullptr, 0u, 0, 0, 0};
+                    const size_t g0 = static_cast<size_t>(epass - 1) * elastic_slots_;
+                    for (int s = 0; s < elastic_slots_ && g0 + s < ecold_used.size(); ++s) {
+                        const int e = ecold_used[g0 + s];
+                        const ElasticColdEnt& ce = elastic_cold_ent_h_[ip][e];
+                        uint8_t* slot_p = d_elastic_stage_.dev_ptr + static_cast<size_t>(s) * elastic_slot_bytes_;
+                        if (!hip_ok(hipMemcpyAsync(slot_p, ce.src, ce.bytes, hipMemcpyHostToDevice, stream_), "elastic expert H2D", err)) return false;
+                        step[e] = h_layer_exps_[ip][e];
+                        step[e].body = slot_p;
+                    }
+                    if (!hip_ok(hipMemcpyAsync(d_elastic_step_.dev_ptr, step.data(), step.size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_), "elastic step table H2D", err)) return false;
+                    d_exps = reinterpret_cast<const GpuExpertDesc*>(d_elastic_step_.dev_ptr);
+                }
+                const bool use_r9700_kcoal_moe = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                                                  B <= 256 && D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
+                                                  r9700_->d_moe_small_eids.dev_ptr != nullptr &&
+                                                  (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                                                  layer_dn_class_[ip] == layer_gu_class_[ip]);
+                if (use_r9700_kcoal_moe) {
+                    int32_t* small_eids = reinterpret_cast<int32_t*>(r9700_->d_moe_small_eids.dev_ptr);
+                    r9700::MoeTile16* tiles = reinterpret_cast<r9700::MoeTile16*>(r9700_->d_moe_tiles.dev_ptr);
+                    int32_t* meta = reinterpret_cast<int32_t*>(r9700_->d_moe_meta.dev_ptr);
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                    float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const bool is_sf4 = (layer_gu_class_[ip] == 1);
+                    if (is_sf4) {
+                        if (!r9700_mlpin_q8_done) {
+                            r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
+                                mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
+                        }
+                    } else if (!fused_router_f16) {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                    }
+                    const int max_small = std::min(c_.n_experts, B * c_.top_k);
+                    const dim3 g_k13((c_.inter + 15) / 16, max_small);
+                    const dim3 g_k2((D + 63) / 64, max_small);
+                    uint8_t* xf = reinterpret_cast<uint8_t*>(sc_x_q8_.dev_ptr);
+                    float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                    if (B <= 4) {
+                        if (r9700_defer_topk_hyb) {
+                            r9700::k_r9700_router_topk8_buckets_hybrid<4><<<1, 256, 0, stream_>>>(
+                                rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, d_off, d_btk, d_s2b, small_eids, tiles, meta, B, c_.route_scale, 4096);
+                        } else {
+                            r9700::k_r9700_moe_build_hybrid_queues<4><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
+                        }
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w13_kcoal<1, 4><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_active_w13_kcoal<2, 4><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w2_kcoal<1, 4><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_active_w2_kcoal<2, 4><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, nullptr, nullptr, d_act, d_by, D, c_.inter);
+                        }
+                    } else {
+                        if (r9700_defer_topk_hyb) {
+                            r9700::k_r9700_router_topk8_buckets_hybrid<8><<<1, 256, 0, stream_>>>(
+                                rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, d_off, d_btk, d_s2b, small_eids, tiles, meta, B, c_.route_scale, 4096);
+                        } else {
+                            r9700::k_r9700_moe_build_hybrid_queues<8><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
+                        }
+                        if (B > 8) {
+                            r9700::k_r9700_quant_f32_to_fp8_32<<<(B * (D >> 5) + 31) / 32, 256, 0, stream_>>>(mlpin, xf, xd, B * (D >> 5));
+                        }
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w13_kcoal<1, 8><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w13_situ_fp8_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, tiles, meta, xf, xd, reinterpret_cast<uint8_t*>(aq), ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
+                        } else {
+                            r9700::k_r9700_moe_active_w13_kcoal<2, 8><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w13_situ_fp8_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, tiles, meta, xf, xd, reinterpret_cast<uint8_t*>(aq), ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w2_kcoal<1, 8><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w2_fp8_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, tiles, meta, reinterpret_cast<const uint8_t*>(aq), ad, d_by, D, c_.inter);
+                            }
+                        } else {
+                            r9700::k_r9700_moe_active_w2_kcoal<2, 8><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, nullptr, nullptr, d_act, d_by, D, c_.inter);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w2_fp8_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, tiles, meta, reinterpret_cast<const uint8_t*>(aq), ad, d_by, D, c_.inter);
+                            }
+                        }
+                    }
+                } else if (r9700_ && !r9700_v2() && r9700_->cfg.fp8_moe && r9700_fp8_now_ && (B > 16 || r9700_->cfg.fp8_decode) && !r9700_fp8_keeps_layer(ip) && !exact_rows_ &&
                     (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                     layer_dn_class_[ip] == layer_gu_class_[ip]) {
-                    // R9700 Native Zero-Spill Persistent FP8 WMMA MoE (BM=64 prefill, BM=16 decode/C64)
+                    // The 0.2.23 default (no fast kernel set): the FP8 MoE with the activation scaled once per row, byte for byte as 0.2.23 ran it
                     uint8_t* xf = reinterpret_cast<uint8_t*>(sc_x_q8_.dev_ptr);
                     float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
                     uint8_t* af = reinterpret_cast<uint8_t*>(sc_act_q8_.dev_ptr);
@@ -6743,6 +10520,92 @@ private:
                     r9700::MoeTile16* tiles = reinterpret_cast<r9700::MoeTile16*>(r9700_->d_moe_tiles.dev_ptr);
                     int32_t* meta = reinterpret_cast<int32_t*>(r9700_->d_moe_meta.dev_ptr);
                     if (B >= 1024) {
+                        r9700::k_r9700_moe_build_tiles<128><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<1, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<2, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_fp8_persist<1, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_fp8_persist<2, 128><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        }
+                    } else if (B >= 128) {
+                        r9700::k_r9700_moe_build_tiles<64><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<1, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_fp8_persist_row<2, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_fp8_persist<1, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_fp8_persist<2, 64><<<128, 256, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        }
+                    } else if (B <= 16 && !r9700_->cfg.tree_fp8_moe) {
+                        k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                        r9700::k_r9700_moe_build_tiles<16><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_f16_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_f16_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, mlpf16, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_f16_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, d_act, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_f16_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, d_act, d_by, D, c_.inter);
+                        }
+                    } else {
+                        r9700::k_r9700_moe_build_tiles<16><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
+                        pmark(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w13_situ_fp8_bm16_persist_row<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_w13_situ_fp8_bm16_persist_row<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, d_btk, tiles, meta, xf, xd, af, ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                        }
+                        pmark(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_w2_fp8_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_w2_fp8_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
+                        }
+                    }
+                } else if (r9700_v2() && r9700_->cfg.fp8_moe && r9700_fp8_now_ && (B > 16 || r9700_->cfg.fp8_decode) && !r9700_fp8_keeps_layer(ip) && !exact_rows_ &&
+                    (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                    layer_dn_class_[ip] == layer_gu_class_[ip]) {
+                    // R9700 Native Zero-Spill Persistent FP8 WMMA MoE (per-32 X_d32 scale -> zero outlier crush!)
+                    uint8_t* xf = reinterpret_cast<uint8_t*>(sc_x_q8_.dev_ptr);
+                    float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                    uint8_t* af = reinterpret_cast<uint8_t*>(sc_act_q8_.dev_ptr);
+                    float*   ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const bool is_sf4 = (layer_gu_class_[ip] == 1);
+                    r9700::k_r9700_quant_f32_to_fp8_32<<<(B * (D >> 5) + 31) / 32, 256, 0, stream_>>>(mlpin, xf, xd, B * (D >> 5));
+                    r9700::MoeTile16* tiles = reinterpret_cast<r9700::MoeTile16*>(r9700_->d_moe_tiles.dev_ptr);
+                    int32_t* meta = reinterpret_cast<int32_t*>(r9700_->d_moe_meta.dev_ptr);
+                    if (B >= 2048) {
                         r9700::k_r9700_moe_build_tiles<128><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
                         pmark(6);
                         if (is_sf4) {
@@ -6760,7 +10623,7 @@ private:
                             r9700::k_r9700_moe_w2_fp8_persist<2, 128><<<128, 256, 0, stream_>>>(
                                 d_exps, d_off, tiles, meta, af, ad, d_by, D, c_.inter);
                         }
-                    } else if (B >= 128) {
+                    } else if (B >= 512) {
                         r9700::k_r9700_moe_build_tiles<64><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
                         pmark(6);
                         if (is_sf4) {
@@ -6880,8 +10743,14 @@ private:
                         } else if (use_i8_moe_wmma_ && layer_gu_class_[ip] == 1) {
                             const int nb16 = B * (D >> 4);
                             k_quant_f32_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(mlpin, xq, xd, nb16);
+                            if (topup_moe_on(B)) {   // same arithmetic, 8 waves across the columns
+                                const dim3 g13t((2 * c_.inter + 127) / 128, c_.n_experts, moe_topup_ztiles(B));
+                                k_moe_grouped_w13_situ_wmma_sf4_i8_n8<<<g13t, 256, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            } else {
                             k_moe_grouped_w13_situ_wmma_sf4_i8_128<<<g13, 256, 0, stream_>>>(
                                 d_exps, d_off, d_btk, xq, xd, d_act, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
                         } else {
                             k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
                             if (layer_gu_class_[ip] == 0) {
@@ -6907,8 +10776,14 @@ private:
                         } else if (use_i8_moe_wmma_ && layer_dn_class_[ip] == 1) {
                             const int nb16 = tot_pairs * (c_.inter >> 4);
                             k_quant_f16_to_q8_16<<<(nb16 + 63) / 64, 256, 0, stream_>>>(d_act, aq, ad, nb16);
+                            if (topup_moe_on(B)) {
+                                const dim3 g2t((D + 127) / 128, c_.n_experts, moe_topup_ztiles(B));
+                                k_moe_grouped_w2_wmma_sf4_i8_n8<<<g2t, 256, 0, stream_>>>(
+                                    d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            } else {
                             k_moe_grouped_w2_wmma_sf4_i8_128<<<g2, 256, 0, stream_>>>(
                                 d_exps, d_off, aq, ad, d_by, D, c_.inter);
+                            }
                         } else {
                             if (layer_dn_class_[ip] == 0) {
                                 k_moe_grouped_w2_wmma_128_spec<0><<<g2, 256, 0, stream_>>>(
@@ -6958,6 +10833,7 @@ private:
                     launch_moe_w13_rdna2(d_exps, d_off, d_btk, mlpf16, d_act, B, D, c_.inter, c_.n_experts, c_.situ_beta, c_.situ_lb, stream_);
                     launch_moe_w2_rdna2(d_exps, d_off, d_act, d_by, B, D, c_.inter, c_.n_experts, stream_);
                 }
+                }   // for (epass)
 
                 k_moe_reduce_buckets<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
                     d_by, d_s2b, tk_w, moeout, B, c_.top_k, D);
@@ -7204,8 +11080,8 @@ private:
                         gpu_exps.push_back({eid, dir_idx, beg, m_e, dev_p, nullptr});
                     } else {
                         const uint8_t* hp = nullptr;
-                        if (!expert_ram_bodies_[dir_idx].empty()) {
-                            hp = expert_ram_bodies_[dir_idx].data();
+                        if (const uint8_t* hb = host_body_of(dir_idx)) {
+                            hp = hb;   // RAM tier, or the pinned copy of an expert that left the card
                         } else if (cold_store_.is_open()) {
                             int cslot = -1;
                             const uint8_t* cp = cold_store_.demand_wait(dir_idx, ip, cold_gen_, cslot);
@@ -7232,7 +11108,7 @@ private:
                     const auto& ent = dir[ae.dir_idx];
                     float sf4_w13 = expert_sf4_outer_[ae.dir_idx].first;
                     float sf4_w2  = expert_sf4_outer_[ae.dir_idx].second;
-                    if (ae.host_ptr && expert_ram_bodies_[ae.dir_idx].empty() &&
+                    if (ae.host_ptr && host_body_of(ae.dir_idx) == nullptr &&
                         (ent.gu_code_id == CODE_SF4 || ent.dn_code_id == CODE_SF4)) {
                         float hdr[4];
                         std::memcpy(hdr, ae.host_ptr, 16);
@@ -7346,39 +11222,95 @@ private:
         for (int ip = 0; ip < c_.core_start; ++ip) {
             if (!run_visit(ip, false)) return false;
         }
-        (void)hipMemcpyAsync(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+        if (r9700_v2() && !exact_rows_) {
+            r9700::launch_r9700_copy_f32(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
+        } else {
+            (void)hipMemcpyAsync(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+        }
         n_prelude_blocks = n_blocks;
 
         for (int p_idx = 0; p_idx < c_.num_passes; ++p_idx) {
             if (p_idx > 0) {
-                bank_ptrs.clear();
-                n_bank = 0;
-                for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
-                    (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                    bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
-                    ++n_bank;
+                if (use_pass_msgs_all12) {
+                    BlockPtrs12 bp_bank{};
+                    int nb_bank = 0;
+                    for (int k = n_prelude_blocks + 1; k < n_blocks && nb_bank < 12; ++k) {
+                        bp_bank.p[nb_bank++] = reinterpret_cast<const float*>(sc_blocks_[k].dev_ptr);
+                    }
+                    r9700::k_r9700_pass_msgs_all12<<<dim3(48, B), 576, 0, stream_>>>(
+                        bp_bank, nb_bank, cur,
+                        reinterpret_cast<const float*>(r9700_->d_core_msg_q.dev_ptr),
+                        reinterpret_cast<float*>(r9700_->d_pass_msgs.dev_ptr),
+                        reinterpret_cast<int8_t*>(r9700_->d_pass_mq8.dev_ptr),
+                        reinterpret_cast<float*>(r9700_->d_pass_msc.dev_ptr),
+                        B, D);
+                    r9700::launch_r9700_copy_f32(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D, stream_);
+                } else {
+                    bank_ptrs.clear();
+                    n_bank = 0;
+                    for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
+                        if (r9700_v2() && !exact_rows_) {
+                            r9700::launch_r9700_copy_f32(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D, stream_);
+                        } else {
+                            (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        }
+                        bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
+                        ++n_bank;
+                    }
+                    if (r9700_v2() && !exact_rows_) {
+                        r9700::launch_r9700_copy_f32(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
+                        r9700::launch_r9700_copy_f32(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D, stream_);
+                    } else {
+                        (void)hipMemcpyAsync(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        (void)hipMemcpyAsync(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    }
                 }
-                (void)hipMemcpyAsync(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                (void)hipMemcpyAsync(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                 n_blocks = n_prelude_blocks;
                 blk_ptrs.resize(n_prelude_blocks);
             }
             for (int ip = c_.core_start; ip < c_.core_end; ++ip) {
                 if (p_idx > 0) {
-                    run_attnres(bank_ptrs, reinterpret_cast<const float*>(sc_bank_out_.dev_ptr),
-                                reinterpret_cast<const float*>(d_msg_queries_[ip].dev_ptr), 4, msgs);
+                    if (use_pass_msgs_all12) {
+                        const size_t ip_rel = static_cast<size_t>(ip - c_.core_start);
+                        const size_t slot_base = ip_rel * static_cast<size_t>(B) * 4u;
+                        msgs = reinterpret_cast<float*>(r9700_->d_pass_msgs.dev_ptr) + slot_base * 2304u;
+                        pass_mq8_ip = reinterpret_cast<const int8_t*>(r9700_->d_pass_mq8.dev_ptr) + slot_base * 2304u;
+                        pass_msc_ip = reinterpret_cast<const float*>(r9700_->d_pass_msc.dev_ptr) + slot_base * 72u;
+                    } else {
+                        run_attnres(bank_ptrs, reinterpret_cast<const float*>(sc_bank_out_.dev_ptr),
+                                    reinterpret_cast<const float*>(d_msg_queries_[ip].dev_ptr), 4, msgs);
+                    }
                 }
                 if (!run_visit(ip, p_idx > 0)) return false;
             }
         }
+        msgs = reinterpret_cast<float*>(sc_msgs_.dev_ptr);
+        pass_mq8_ip = nullptr;
+        pass_msc_ip = nullptr;
         for (int ip = c_.core_end; ip < c_.n_phys; ++ip) {
             if (!run_visit(ip, false)) return false;
         }
 
-        // 3. Final output depth mix + output_norm (fused!)
+        // 3. Final output depth mix + output_norm (fused + optional Q8_pin quant for Q4 screen head!)
         float* h_norm = reinterpret_cast<float*>(sc_h_norm_.dev_ptr);
-        run_attnres_norm(blk_ptrs, cur, f32_ptr("model.llm.attn_res.output_query"),
-                         f32_ptr("model.llm.norm.weight"), h_norm);
+        const bool fuse_out_q8 = (r9700_v2() && !exact_rows_ && B <= 256 && D == 2304 &&
+                                  r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && r9700_->q8_act_cap >= B);
+        if (fuse_out_q8) {
+            BlockPtrs12 bp{};
+            const int nb = static_cast<int>(blk_ptrs.size());
+            for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+            r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                bp, nb, cur, f32_ptr("model.llm.attn_res.output_query"),
+                FPtr3{{f32_ptr("model.llm.norm.weight"), nullptr, nullptr}},
+                MutFPtr3{{h_norm, nullptr, nullptr}},
+                reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr),
+                reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr),
+                reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr),
+                nullptr, B, D, -1, c_.rms_eps);
+        } else {
+            run_attnres_norm(blk_ptrs, cur, f32_ptr("model.llm.attn_res.output_query"),
+                             f32_ptr("model.llm.norm.weight"), h_norm);
+        }
         maybe_tap(c_.n_visits, h_norm);
         dbg_hash(192, h_norm, B, D);
 
@@ -7389,7 +11321,22 @@ private:
             if (do_df2_ctx) df2_ingest(B);
             const int V = c_.vocab_unpadded;
             const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
-            if (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && !exact_rows_ &&
+            if (r9700_q4_cand_graph) {
+                launch_r9700_q4_head(h_norm, nullptr, B, /*mode=*/0,
+                                     reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
+                                     reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
+                                     r9700_->d_cand_fin.dev_ptr, nullptr, nullptr, nullptr, fuse_out_q8);
+            } else if (want_cand_graph) {
+                k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                    h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
+                    reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
+                r9700::k_r9700_logits_topk128<<<B, 256, 0, stream_>>>(
+                    reinterpret_cast<const float*>(sc_logits_.dev_ptr),
+                    reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
+                    reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
+                    r9700_->d_cand_fin.dev_ptr, B, V);
+            } else if (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && !exact_rows_ &&
                 B >= 16 && (D & 31) == 0 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
                 k_halo_unembed_wmma_softcap<<<dim3((V + 63) / 64, (B + 63) / 64), 256, 0, stream_>>>(
                     unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
@@ -7408,6 +11355,7 @@ private:
             hipError_t ie = hipGraphInstantiate(&g_exec, g, nullptr, nullptr, 0);
             (void)hipGraphDestroy(g);
             if (!hip_ok(ie, "hipGraphInstantiate", err)) return false;
+            if (r9700_) { r9700_->cand_in_graph = want_cand_graph; r9700_->cand_graph_q4 = r9700_q4_cand_graph; }
             if (is_verify_graph) {
                 vgraph_slot_[B] = rec_slot;
                 vgraph_need_taps_[B] = need_taps;
@@ -7426,7 +11374,7 @@ private:
                 sl.seq_len = std::max(sl.seq_len, batch.pos[b] + 1);
                 if (do_dspark_ctx) sl.dspark_len = std::max(sl.dspark_len, batch.pos[b] + 1);
             }
-            if (cand_out != nullptr) return finish_cand_extract(B);
+            if (cand_out != nullptr) return finish_cand_extract(B, /*already_extracted=*/true);
             const size_t lbytes = static_cast<size_t>(B) * V * sizeof(float);
             if (!hip_ok(hipMemcpyAsync(logits_out, sc_logits_.dev_ptr, lbytes, hipMemcpyDeviceToHost, stream_),
                         "logits D2H", err)) return false;
@@ -7466,8 +11414,10 @@ private:
             const int n_want = static_cast<int>(want_idx.size());
             if (n_want > 0) {
                 const int V = c_.vocab_unpadded;
+                const bool use_r9700_q4_head = (r9700_v2() && !exact_rows_ &&
+                                                r9700_->screen_q4_full_vocab > 0 && logits_out == nullptr && !batch.sampled_rows);
                 const size_t lbytes = static_cast<size_t>(n_want) * V * sizeof(float);
-                if (sc_logits_.bytes < lbytes) {
+                if (!use_r9700_q4_head && sc_logits_.bytes < lbytes) {
                     if (r9700_ || halo_) invalidate_graph();
                     free_gpu_buffer(sc_logits_);
                     hipError_t le = alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma);
@@ -7477,39 +11427,81 @@ private:
                     }
                     if (!hip_ok(le, "logits buf", err)) return false;
                 }
-                (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4, hipMemcpyHostToDevice, stream_);
-                const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
-                if (prof_on) (void)hipEventRecord(pev[9], stream_);
-                if (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && !exact_rows_ &&
-                    n_want >= 16 && (D & 31) == 0 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
-                    k_halo_unembed_wmma_softcap<<<dim3((V + 63) / 64, (n_want + 63) / 64), 256, 0, stream_>>>(
-                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                        h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
-                        reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D,
-                        argmax_out_host ? 0.0f : c_.logit_softcap);
+                if (use_r9700_q4_head) {
+                    if (prof_on) (void)hipEventRecord(pev[9], stream_);
+                    const float* h_src = (n_want == 1) ? (h_norm + static_cast<size_t>(want_idx[0]) * D) : h_norm;
+                    const int32_t* w_dev = (n_want == 1 || n_want == B) ? nullptr : reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr);
+                    const int b_src = (n_want == 1) ? 1 : B;
+                    if (w_dev != nullptr) {
+                        (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4, hipMemcpyHostToDevice, stream_);
+                    }
+                    const bool head_already_q8 = (fuse_out_q8 && w_dev == nullptr && h_src == h_norm && b_src == B);
+                    if (cand_out != nullptr) {
+                        if (!r9700_->ensure_cand_cap(n_want)) { err = "[ink-hip] r9700 cand_cap alloc failed"; return false; }
+                        launch_r9700_q4_head(h_src, w_dev, n_want, b_src, /*mode=*/0,
+                                             reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
+                                             reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
+                                             r9700_->d_cand_fin.dev_ptr, nullptr, nullptr, nullptr, head_already_q8);
+                        if (prof_on) (void)hipEventRecord(pev[10], stream_);
+                        const bool cok = finish_cand_extract(n_want, /*already_extracted=*/true);
+                        if (prof_on) {
+                            double sum = 0.0;
+                            for (int i = 0; i < 8; ++i) sum += p_acc[i];
+                            float unemb_ms = 0.0f;
+                            (void)hipEventElapsedTime(&unemb_ms, pev[9], pev[10]);
+                            std::fprintf(stderr,
+                                "[HIP-PROF] B=%d sum=%.2fms unemb=%.2fms tot=%.2fms (%.1f tok/s) | res_ctrl=%.2f qkvrg=%.2f sconv_kv=%.2f attn=%.2f wo_post=%.2f moe_prep=%.2f moe_w13=%.2f moe_w2_post=%.2f\n",
+                                B, sum, unemb_ms, sum + unemb_ms, (sum + unemb_ms > 0.0 ? B * 1000.0 / (sum + unemb_ms) : 0.0),
+                                p_acc[0], p_acc[1], p_acc[2], p_acc[3], p_acc[4], p_acc[5], p_acc[6], p_acc[7]);
+                            for (int i = 0; i < 11; ++i) (void)hipEventDestroy(pev[i]);
+                        }
+                        free_gpu_buffer(d_img_emb);
+                        return cok;
+                    } else if (argmax_out_host != nullptr) {
+                        launch_r9700_q4_head(h_src, w_dev, n_want, b_src, /*mode=*/1,
+                                             nullptr, nullptr, nullptr,
+                                             reinterpret_cast<int32_t*>(sc_want_idx_.dev_ptr), nullptr, nullptr, head_already_q8);
+                        if (prof_on) (void)hipEventRecord(pev[10], stream_);
+                        if (!hip_ok(hipMemcpyAsync(argmax_out_host, sc_want_idx_.dev_ptr,
+                                                   static_cast<size_t>(n_want) * sizeof(int32_t),
+                                                   hipMemcpyDeviceToHost, stream_),
+                                    "argmax D2H", err)) return false;
+                    }
                 } else {
-                    k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
-                        unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                        h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
-                        reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D, c_.logit_softcap);
-                }
-                if (prof_on) (void)hipEventRecord(pev[10], stream_);
-                if (cand_out != nullptr) {
-                    const bool cok = finish_cand_extract(n_want);
-                    free_gpu_buffer(d_img_emb);
-                    return cok;
-                }
-                if (argmax_out_host != nullptr) {
-                    k_logits_argmax_rows_halo<<<n_want, 256, 0, stream_>>>(
-                        reinterpret_cast<const float*>(sc_logits_.dev_ptr),
-                        reinterpret_cast<int32_t*>(sc_want_idx_.dev_ptr), n_want, V);
-                    if (!hip_ok(hipMemcpyAsync(argmax_out_host, sc_want_idx_.dev_ptr,
-                                               static_cast<size_t>(n_want) * sizeof(int32_t),
-                                               hipMemcpyDeviceToHost, stream_),
-                                "argmax D2H", err)) return false;
-                } else {
-                    if (!hip_ok(hipMemcpyAsync(logits_out, sc_logits_.dev_ptr, lbytes, hipMemcpyDeviceToHost, stream_),
-                                "logits D2H", err)) return false;
+                    (void)hipMemcpyAsync(sc_want_idx_.dev_ptr, want_idx.data(), n_want * 4, hipMemcpyHostToDevice, stream_);
+                    const auto& unemb_pk = packed_trunk_.at("model.llm.unembed.weight");
+                    if (prof_on) (void)hipEventRecord(pev[9], stream_);
+                    if (halo_ && halo_->cfg.c64_opt && !halo_->cfg.exact_mode && !exact_rows_ &&
+                        n_want >= 16 && (D & 31) == 0 && mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                        k_halo_unembed_wmma_softcap<<<dim3((V + 63) / 64, (n_want + 63) / 64), 256, 0, stream_>>>(
+                            unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                            h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
+                            reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D,
+                            argmax_out_host ? 0.0f : c_.logit_softcap);
+                    } else {
+                        k_unembed_softcap<<<dim3((V + 7) / 8, (n_want + 15) / 16), 256, 0, stream_>>>(
+                            unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                            h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
+                            reinterpret_cast<float*>(sc_logits_.dev_ptr), n_want, V, D, c_.logit_softcap);
+                    }
+                    if (prof_on) (void)hipEventRecord(pev[10], stream_);
+                    if (cand_out != nullptr) {
+                        const bool cok = finish_cand_extract(n_want);
+                        free_gpu_buffer(d_img_emb);
+                        return cok;
+                    }
+                    if (argmax_out_host != nullptr) {
+                        k_logits_argmax_rows_halo<<<n_want, 256, 0, stream_>>>(
+                            reinterpret_cast<const float*>(sc_logits_.dev_ptr),
+                            reinterpret_cast<int32_t*>(sc_want_idx_.dev_ptr), n_want, V);
+                        if (!hip_ok(hipMemcpyAsync(argmax_out_host, sc_want_idx_.dev_ptr,
+                                                   static_cast<size_t>(n_want) * sizeof(int32_t),
+                                                   hipMemcpyDeviceToHost, stream_),
+                                    "argmax D2H", err)) return false;
+                    } else {
+                        if (!hip_ok(hipMemcpyAsync(logits_out, sc_logits_.dev_ptr, lbytes, hipMemcpyDeviceToHost, stream_),
+                                    "logits D2H", err)) return false;
+                    }
                 }
             } else if (cand_out != nullptr) {
                 cand_out->rows = 0;
@@ -7614,7 +11606,7 @@ private:
         if (d_tree_meta_.dev_ptr) return true;
         const int D = c_.hidden;
         const int kv_dim = c_.n_kv * c_.head_dim;
-        const int rank = dspark_cfg_.markov_rank;
+        const int rank = std::max(1, dspark_cfg_.markov_rank);
         const size_t nv = static_cast<size_t>(c_.n_visits);
         auto al = [&](GpuBuffer& b, size_t bytes) -> bool {
             return hip_ok(alloc_gpu_buffer(b, bytes, mem_info_.is_uma), "tree scratch", err);
@@ -7655,16 +11647,21 @@ private:
         if (B < 1 || B > max_b) return false;
         const bool want_exact = exact_verify_enabled_ && !(r9700_ && !r9700_->cfg.exact);
         const ExactRowsScope exact_scope(exact_rows_, want_exact);
+        if (r9700_v2()) {
+            if (!r9700_prepare_fast_scratch(B, B, r9700_->cfg.gqa4_attn, sampled_mode, err)) return false;
+        }
         const int tprof_lvl = (std::getenv("STRATA_HIP_TREE_PROF") ? std::atoi(std::getenv("STRATA_HIP_TREE_PROF")) : 0);
         const bool tprof_detail = (tprof_lvl >= 2);
         const bool use_r9700_tgraph = (r9700_ && (B > 12 || sampled_mode));
         if (sampled_mode) {
             if (!r9700_ || !r9700_->ensure_cand_cap(B)) return false;
-            const size_t lbytes = static_cast<size_t>(B) * c_.vocab_unpadded * sizeof(float);
-            if (sc_logits_.bytes < lbytes) {
-                invalidate_graph();
-                free_gpu_buffer(sc_logits_);
-                if (!hip_ok(alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma), "tree sampled logits", err)) return false;
+            {   // a sampling request takes the exact full-vocabulary rows in every mode (the Q4 screen only serves greedy rows and drafting)
+                const size_t lbytes = static_cast<size_t>(B) * c_.vocab_unpadded * sizeof(float);
+                if (sc_logits_.bytes < lbytes) {
+                    invalidate_graph();
+                    free_gpu_buffer(sc_logits_);
+                    if (!hip_ok(alloc_gpu_buffer(sc_logits_, lbytes, mem_info_.is_uma), "tree sampled logits", err)) return false;
+                }
             }
             std::vector<int32_t> want_seq(B);
             for (int b = 0; b < B; ++b) want_seq[b] = b;
@@ -7682,12 +11679,30 @@ private:
         int& tg_scB = use_r9700_tgraph
             ? (sampled_mode ? r9700_->t16_s_scB[B] : r9700_->t16_g_scB[B])
             : tgraph_scratch_B_[B];
+        bool do_tgraph_capture = !tprof_detail;
         if (!tprof_detail) {
             if (g_exec != nullptr && tg_slot == slot && tg_gen == kv_gen_sum && tg_scB == scratch_B_) {
                 return hip_ok(hipGraphLaunch(g_exec, stream_), "tree graph launch", err);
             }
-            if (g_exec != nullptr) { (void)hipGraphExecDestroy(g_exec); g_exec = nullptr; }
-            if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "tree capture begin", err)) return false;
+            if (r9700_v2() && B <= 16) {
+                static const int tg_warm_env = r9700::detail::parse_env_int("STRATA_INK_R9700_TGRAPH_WARM", -1);
+                const int warm_need = (tg_warm_env >= 0) ? tg_warm_env : 1;
+                const int sm = sampled_mode ? 1 : 0;
+                if (r9700_->tgraph_seen_gen[sm][B] != kv_gen_sum || r9700_->tgraph_seen_slot[sm][B] != slot) {
+                    r9700_->tgraph_seen_gen[sm][B] = kv_gen_sum;
+                    r9700_->tgraph_seen_slot[sm][B] = slot;
+                    r9700_->tgraph_seen_cnt[sm][B] = 1;
+                } else {
+                    ++r9700_->tgraph_seen_cnt[sm][B];
+                }
+                if (r9700_->tgraph_seen_cnt[sm][B] <= warm_need) {
+                    do_tgraph_capture = false;
+                }
+            }
+            if (do_tgraph_capture) {
+                if (g_exec != nullptr) { (void)hipGraphExecDestroy(g_exec); g_exec = nullptr; }
+                if (!hip_ok(hipStreamBeginCapture(stream_, hipStreamCaptureModeThreadLocal), "tree capture begin", err)) return false;
+            }
         }
         hipEvent_t pev[11]{};
         double p_acc[8] = {};
@@ -7717,7 +11732,11 @@ private:
         auto maybe_tap = [&](int visit_id, const float* vec) {
             for (int k = 0; k < 4 && k < static_cast<int>(dspark_cfg_.target_visits.size()); ++k) {
                 if (dspark_cfg_.target_visits[k] == visit_id) {
-                    (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    if (r9700_v2() && !exact_rows_) {
+                        r9700::launch_r9700_copy_f32(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D, stream_);
+                    } else {
+                        (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    }
                 }
             }
         };
@@ -7774,6 +11793,13 @@ private:
         float* moeout = reinterpret_cast<float*>(sc_moe_out_.dev_ptr);
         float* msc   = reinterpret_cast<float*>(sc_m_sconv_.dev_ptr);
 
+        const bool use_pass_msgs_all12 =
+            (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
+             r9700_->d_core_msg_q.dev_ptr != nullptr && B <= r9700_->pass_msg_cap &&
+             D == 2304 && (c_.core_end - c_.core_start) == 12);
+        const int8_t* pass_mq8_ip = nullptr;
+        const float*  pass_msc_ip = nullptr;
+
         int visit = 0;
         auto run_tree_visit = [&](int ip, bool has_msgs) {
             pm(0);
@@ -7786,10 +11812,90 @@ private:
             float* k_in = in1;
             float* v_in = in2;
             bool attn_norm_done = false;
-            const bool batch3_ctrl = (has_msgs && B <= 12 && (D & 3) == 0);
-            if (ip > 0) {
+            bool r9700_qkv_already_quant = false;
+            const bool r9700_qkv_nq =
+                (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304 &&
+                 r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
+            const bool batch3_ctrl = (has_msgs && B <= (r9700_v2() ? 16 : 12) && (D & 3) == 0);   // 0.2.23: 12
+            bool r9700_ctrl_rms_done = false;
+            bool r9700_ctrl_q8_packed = false;
+            const bool r9700_use_ctrl_q8 = (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
+                                            B <= 16 && D == 2304 && ip >= c_.core_start && ip < c_.core_end);
+            if (r9700_qkv_nq && !has_msgs) {
+                int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                const int pin_col = r9700_->q8_qkvrg[ip].pin_col;
+                if (ip > 0) {
+                    const float* q_res = f32_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    if (is_swa) {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, FPtr3{{f32_ptr(p + ".attn_norm.weight"), nullptr, nullptr}},
+                            MutFPtr3{{in0, nullptr, nullptr}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                        k_in = in0; v_in = in0;
+                    } else {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<3, 0><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res,
+                            FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}},
+                            MutFPtr3{{in0, in1, in2}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                    }
+                } else {
+                    if (is_swa) {
+                        r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
+                            FPtr3{{cur, nullptr, nullptr}}, FPtr3{{f32_ptr(p + ".attn_norm.weight"), nullptr, nullptr}},
+                            MutFPtr3{{in0, nullptr, nullptr}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                        k_in = in0; v_in = in0;
+                    } else {
+                        r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                            FPtr3{{cur, cur, cur}},
+                            FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}},
+                            MutFPtr3{{in0, in1, in2}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                    }
+                }
+                attn_norm_done = true;
+                r9700_qkv_already_quant = true;
+            } else if (ip > 0) {
                 const float* q_res = f32_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
-                if (is_swa) {
+                if (has_msgs && r9700_use_ctrl_q8 && r9700_qkv_nq) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    int8_t* cq8 = reinterpret_cast<int8_t*>(r9700_->d_ctrl_cin_q8.dev_ptr);
+                    float*  csc = reinterpret_cast<float*>(r9700_->d_ctrl_cin_sc.dev_ptr);
+                    if (use_pass_msgs_all12 && pass_mq8_ip != nullptr) {
+                        if (is_swa) {
+                            r9700::k_r9700_attnres_c_q8<1><<<dim3(1, B), 576, 0, stream_>>>(
+                                bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, cq8, csc, B, D);
+                        } else {
+                            r9700::k_r9700_attnres_c_q8<3><<<dim3(3, B), 576, 0, stream_>>>(
+                                bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, cq8, csc, B, D);
+                        }
+                    } else if (is_swa) {
+                        r9700::k_r9700_attnres_and_ctrl_q8<3, true><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, msgs, 0, cq8, csc, B, D);
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_q8<3, false><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, cq8, csc, B, D);
+                    }
+                    r9700_ctrl_q8_packed = true;
+                } else if (has_msgs && batch3_ctrl && r9700_v2() && !exact_rows_ && D == 2304) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    float* ic3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                    float* im3 = ic3 + 3 * B;
+                    if (is_swa) {
+                        r9700::k_r9700_attnres_and_ctrl_rms<3, true><<<dim3(3, B), 256, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, msgs, 0, ic3, im3, B, D);
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_rms<3, false><<<dim3(3, B), 256, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, ic3, im3, B, D);
+                    }
+                    r9700_ctrl_rms_done = true;
+                } else if (is_swa) {
                     if (!has_msgs) {
                         run_attnres_norm(blk_ptrs, cur, q_res, f32_ptr(p + ".attn_norm.weight"), in0);
                         k_in = in0; v_in = in0; attn_norm_done = true;
@@ -7816,8 +11922,10 @@ private:
             float* ctrl_inv_c = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
             float* ctrl_inv_m = ctrl_inv_c + B;
             float* ctrl_gate  = ctrl_inv_m + B;
-            auto run_loop_ctrl_one = [&](float* target_in, int msg_ch, const std::string& cp) {
-                k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
+            auto run_loop_ctrl_one = [&](float* target_in, int msg_ch, const std::string& cp, bool skip_rms = false) {
+                if (!skip_rms) {
+                    k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
+                }
                 const bool is_bf = trunk_bf16_.count(cp + ".down_weight") > 0;
                 if (is_bf) {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
@@ -7827,8 +11935,17 @@ private:
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                        FPtr3 sp1{{target_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        Ptr3 wg1{{bf16_ptr(cp + ".gain_weight"), nullptr, nullptr}};
+                        Ptr3 wf1{{bf16_ptr(cp + ".forget_weight"), nullptr, nullptr}};
+                        r9700::k_r9700_loop_ctrl_up_fast<true, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
+                            sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
+                    } else {
+                        k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                            target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    }
                 } else {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
                         k1_loop_ctrl_down_hiocc<false><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
@@ -7837,8 +11954,17 @@ private:
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
+                        FPtr3 sp1{{target_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        Ptr3 wg1{{f32_ptr(cp + ".gain_weight"), nullptr, nullptr}};
+                        Ptr3 wf1{{f32_ptr(cp + ".forget_weight"), nullptr, nullptr}};
+                        r9700::k_r9700_loop_ctrl_up_fast<false, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
+                            sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
+                    } else {
+                        k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                            target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    }
                 }
             };
 
@@ -7875,6 +12001,60 @@ private:
                             src_p, msgs, 0, wd, wg, wf, nw_p, dst_p, B, D, c_.gate_rank, c_.rms_eps);
                     }
                     attn_norm_done = true;
+                } else if (r9700_ctrl_q8_packed) {
+                    if (is_swa) q_in = mx3;
+                    FPtr3 src_p = is_swa ? FPtr3{{in0, in0, in0}} : FPtr3{{in0, in1, in2}};
+                    MutFPtr3 dst_p{{q_in, in1, in2}};
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    float* gt3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                    const int b4 = 4 * ip;
+                    Ptr3 wdq{{r9700_->q8_ctrl_down[b4 + 0].d_q8.dev_ptr, r9700_->q8_ctrl_down[b4 + 1].d_q8.dev_ptr, r9700_->q8_ctrl_down[b4 + 2].d_q8.dev_ptr}};
+                    Ptr3 wds{{r9700_->q8_ctrl_down[b4 + 0].d_sc.dev_ptr, r9700_->q8_ctrl_down[b4 + 1].d_sc.dev_ptr, r9700_->q8_ctrl_down[b4 + 2].d_sc.dev_ptr}};
+                    Ptr3 wgq{{r9700_->q8_ctrl_gf[b4 + 0].d_q8.dev_ptr, r9700_->q8_ctrl_gf[b4 + 1].d_q8.dev_ptr, r9700_->q8_ctrl_gf[b4 + 2].d_q8.dev_ptr}};
+                    Ptr3 wgs{{r9700_->q8_ctrl_gf[b4 + 0].d_sc.dev_ptr, r9700_->q8_ctrl_gf[b4 + 1].d_sc.dev_ptr, r9700_->q8_ctrl_gf[b4 + 2].d_sc.dev_ptr}};
+                    const int8_t* cq8_in = reinterpret_cast<const int8_t*>(r9700_->d_ctrl_cin_q8.dev_ptr);
+                    const float*  csc_in = reinterpret_cast<const float*>(r9700_->d_ctrl_cin_sc.dev_ptr);
+                    if (use_pass_msgs_all12 && pass_mq8_ip != nullptr) {
+                        if (is_swa) {
+                            if (B == 1) {
+                                r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, true, 1><<<dim3(64, 1, 3), 128, 0, stream_>>>(
+                                    cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                            } else {
+                                r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, true, 4><<<dim3(64, (B + 3) / 4, 3), 128, 0, stream_>>>(
+                                    cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                            }
+                        } else if (B == 1) {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, false, 1><<<dim3(64, 1, 3), 128, 0, stream_>>>(
+                                cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                        } else {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<3, false, 4><<<dim3(64, (B + 3) / 4, 3), 128, 0, stream_>>>(
+                                cq8_in, csc_in, pass_mq8_ip, pass_msc_ip, 0, wdq, wds, gt3, B);
+                        }
+                    } else {
+                        r9700::k_r9700_loop_ctrl_down_q8<3><<<dim3(32, B, 3), 64, 0, stream_>>>(
+                            cq8_in, csc_in, wdq, wds, gt3, B);
+                    }
+                    if (B <= 16) {
+                        r9700::k_r9700_loop_ctrl_up_q8_noatomic<3><<<dim3(36, B, 3), 256, 0, stream_>>>(
+                            src_p, msgs, 0, gt3, wgq, wgs, dst_p, B, D);
+                        r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                            FPtr3{{q_in, in1, in2}}, nw_p, dst_p,
+                            reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr),
+                            nullptr, B, D, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                    } else {
+                        r9700::k_r9700_loop_ctrl_up_norm_quant_q8<3, 0><<<dim3(3, B), 576, 0, stream_>>>(
+                            src_p, msgs, 0, gt3, wgq, wgs, dst_p, nw_p,
+                            reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr),
+                            reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr),
+                            nullptr, B, D, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                    }
+                    attn_norm_done = true;
+                    r9700_qkv_already_quant = true;
                 } else if (batch3_ctrl && (all_bf || all_f32)) {
                     // On SWA visits all three controllers read in0. k1_loop_ctrl_up3 runs the channels as
                     // unordered blocks of one launch, so channel 0 must not update in0 in place while the
@@ -7885,23 +12065,35 @@ private:
                     float* ic3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
                     float* im3 = ic3 + 3 * B;
                     float* gt3 = im3 + 3 * B;
-                    k1_loop_ctrl_rms3<<<dim3(3, B), 256, 0, stream_>>>(src_p, msgs, ic3, im3, B, D);
+                    if (!r9700_ctrl_rms_done) {
+                        k1_loop_ctrl_rms3<<<dim3(3, B), 256, 0, stream_>>>(src_p, msgs, ic3, im3, B, D);
+                    }
                     if (all_bf) {
                         Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                            r9700::k_r9700_loop_ctrl_up_fast<true, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
+                                src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        } else {
+                            k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
+                                src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        }
                     } else {
                         Ptr3 wd{{f32_ptr(c0 + ".down_weight"), f32_ptr(c1 + ".down_weight"), f32_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{f32_ptr(c0 + ".gain_weight"), f32_ptr(c1 + ".gain_weight"), f32_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
+                            r9700::k_r9700_loop_ctrl_up_fast<false, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
+                                src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        } else {
+                            k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
+                                src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        }
                     }
                 } else {
                     if (batch3_ctrl && is_swa) {
@@ -7914,7 +12106,18 @@ private:
             }
 
             if (!attn_norm_done) {
-                if (has_msgs && (D & 3) == 0) {
+                if (has_msgs && r9700_qkv_nq) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                        FPtr3{{q_in, in1, in2}}, nw_p, MutFPtr3{{q_in, in1, in2}},
+                        xq, xs, xp, nullptr, B, D, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                    r9700_qkv_already_quant = true;
+                } else if (has_msgs && (D & 3) == 0) {
                     MutFPtr3 io_p{{q_in, in1, in2}};
                     FPtr3 nw_p = is_swa
                         ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
@@ -7935,12 +12138,19 @@ private:
             pm(1);
             const int r_dim = c_.n_head * c_.d_rel;
             bool sink_done = false;
+            bool kvdyn_done = false;
             const bool sink_is_f32 = (trunk_bf16_.count(p + ".attn.attn_sink_proj.weight") == 0);
-            const bool use_halo_sf4_qkv = (halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
+            const bool use_r9700_q8_qkv = (r9700_ && r9700_->q8_trunk_ready &&
+                                           ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
+            const bool use_halo_sf4_qkv = (!use_r9700_q8_qkv && halo_ && halo_->sf4_trunk_ready && !exact_rows_ && B <= 16 &&
                                            ip < static_cast<int>(halo_->sf4_qkvrg.size()) && halo_->sf4_qkvrg[ip].ready);
-            const bool use_halo_q8_qkv = (!use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
+            const bool use_halo_q8_qkv = (!use_r9700_q8_qkv && !use_halo_sf4_qkv && halo_ && halo_->cfg.trunk_q8 && !exact_rows_ && B <= 16 &&
                                           ip < static_cast<int>(halo_->q8_qkvrg.size()) && halo_->q8_qkvrg[ip].ready);
-            if (use_halo_sf4_qkv) {
+            if (use_r9700_q8_qkv) {
+                launch_r9700_q8_qkvrg(ip, p, B, has_msgs || !is_swa, is_swa,
+                                      q_in, k_in, v_in, q, r_raw, gatea, k_raw, v_raw,
+                                      sinks, k_dyn, v_dyn, sink_done, kvdyn_done, r9700_qkv_already_quant);
+            } else if (use_halo_sf4_qkv) {
                 const bool three_in = (has_msgs || !is_swa);
                 const float* w_sink = sink_is_f32 ? f32_ptr(p + ".attn.attn_sink_proj.weight") : nullptr;
                 launch_halo_sf4_qkvrg_split(
@@ -8038,29 +12248,15 @@ private:
                     launch_trunk_linear(p + ".attn.attn_sink_proj.weight", q_in, sinks, B, c_.n_head, D);
                 }
             }
-            if (!is_swa) {
+            if (!is_swa && !kvdyn_done) {
                 launch_trunk_linear(p + ".attn.k_sconv.weight_proj", k_in, k_dyn, B, c_.n_kv * 4, D);
                 launch_trunk_linear(p + ".attn.v_sconv.weight_proj", v_in, v_dyn, B, c_.n_kv * 4, D);
             }
 
-            // Tree ShortConv K & V (records BF16 input into d_tree_rec_k/v WITHOUT mutating hist_pool!)
+            // Tree ShortConv K & V + Super-fused Q/R/K/V Norm+Clip + Direct Tree Scratch KV Store
             pm(2);
             const size_t kv_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(kv_dim) * sizeof(uint16_t);
             const size_t kv_trec_st = static_cast<size_t>(kTreeMaxM) * static_cast<size_t>(kv_dim);
-            k2_shortconv4_tree<<<dim3((kv_dim + 255) / 256, B), 256, 0, stream_>>>(
-                k_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
-                is_swa ? nullptr : k_dyn, d_tm,
-                reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
-                reinterpret_cast<uint16_t*>(d_tree_rec_k_.dev_ptr) + visit * kv_trec_st,
-                k_cv, B, kv_dim, c_.n_kv);
-            k2_shortconv4_tree<<<dim3((kv_dim + 255) / 256, B), 256, 0, stream_>>>(
-                v_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
-                is_swa ? nullptr : v_dyn, d_tm,
-                reinterpret_cast<const uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
-                reinterpret_cast<uint16_t*>(d_tree_rec_v_.dev_ptr) + visit * kv_trec_st,
-                v_cv, B, kv_dim, c_.n_kv);
-
-            // Super-fused Q/R/K/V Norm+Clip + Direct Tree Scratch KV Store + RelPos Bias Proj
             const int32_t* pos_dev = reinterpret_cast<const int32_t*>(sc_pos_.dev_ptr);
             const std::string q_sc_k = p + ".attn.q_l2_clip.scale";
             const std::string r_sc_k = p + ".attn.rel_l2_clip.scale";
@@ -8068,66 +12264,340 @@ private:
             const int r_sc_stride = (trunk_f32_.at(r_sc_k).bytes >= static_cast<size_t>(c_.n_head) * c_.d_rel * 4) ? c_.d_rel : 0;
             half_t* tk_v = reinterpret_cast<half_t*>(d_tree_k_.dev_ptr) + visit * kv_trec_st;
             half_t* tv_v = reinterpret_cast<half_t*>(d_tree_v_.dev_ptr) + visit * kv_trec_st;
-            k2_qrkv_treestore_relpos_fused<<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
-                q, f32_ptr(q_sc_k), q_sc_stride,
-                r_raw, f32_ptr(r_sc_k), r_sc_stride,
-                f32_ptr(p + ".attn.rel_logits_proj.proj"), rbias,
-                k_cv, v_cv, pos_dev, tk_v, tv_v,
-                !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
-                B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, c_.rel_extent);
-
-            // Tree Flash-SWA / Flash-GQA Attention (committed prefix + bitmask tree ancestors!)
-            pm(3);
             VisitKvPool& kvp = is_swa ? swa_pools_[kv_slot] : glob_pools_[kv_slot];
             const int swa_w = is_swa ? c_.swa_win : 0;
             const int swa_r = is_swa ? swa_ring_ : 0;
-            if (exact_rows_ && !is_fp8) {
-                // #6671: the arithmetic of the one-token step (split-KV, four chunks), so tree row m = step at that position
-                float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
-                k3_flash_tree_splitkv_part<<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
-                    q, rbias, sinks, d_tm, pos_dev,
-                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
-                    sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
-                k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
-            } else if (is_fp8) {
-                k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
-                    q, gatea, rbias, sinks, d_tm, pos_dev,
-                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
-                    reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
-                    tk_v, tv_v, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+            const bool use_r9700_gqa4_tree =
+                (r9700_v2() && r9700_->cfg.gqa4_attn && !exact_rows_ &&
+                 c_.head_dim == 128 && (c_.n_head == 24 || c_.n_head == 32) && c_.n_kv == 8 && c_.d_rel <= 16 &&
+                 ip < static_cast<int>(r9700_->rel_proj_t_f16.size()) && r9700_->rel_proj_t_f16[ip].dev_ptr != nullptr &&
+                 r9700_->d_gqa_part.dev_ptr != nullptr);
+            const bool r9700_tree_quant_aout =
+                (use_r9700_gqa4_tree && r9700_->q8_trunk_ready &&
+                 ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready);
+            static const bool keep_tree_aout_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+            const bool fuse_tree_sconv_kv = (use_r9700_gqa4_tree && !(visit == 0 && keep_tree_aout_dbg));
+            if (!fuse_tree_sconv_kv) {
+                k2_shortconv4_tree<<<dim3((kv_dim + 255) / 256, B), 256, 0, stream_>>>(
+                    k_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                    is_swa ? nullptr : k_dyn, d_tm,
+                    reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                    reinterpret_cast<uint16_t*>(d_tree_rec_k_.dev_ptr) + visit * kv_trec_st,
+                    k_cv, B, kv_dim, c_.n_kv);
+                k2_shortconv4_tree<<<dim3((kv_dim + 255) / 256, B), 256, 0, stream_>>>(
+                    v_raw, reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                    is_swa ? nullptr : v_dyn, d_tm,
+                    reinterpret_cast<const uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                    reinterpret_cast<uint16_t*>(d_tree_rec_v_.dev_ptr) + visit * kv_trec_st,
+                    v_cv, B, kv_dim, c_.n_kv);
+            }
+            if (use_r9700_gqa4_tree) {
+                half_t* r_clip = reinterpret_cast<half_t*>(r9700_->d_r_clip_f16.dev_ptr);
+                const half_t* rpt = reinterpret_cast<const half_t*>(r9700_->rel_proj_t_f16[ip].dev_ptr);
+                float* gqa_part = reinterpret_cast<float*>(r9700_->d_gqa_part.dev_ptr);
+                if (fuse_tree_sconv_kv) {
+                    r9700::k_r9700_sconv_qrkv_treestore_rclip<<<dim3(c_.n_head + 2 * c_.n_kv, (B + 1) / 2), 128, 0, stream_>>>(
+                        q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, r_clip,
+                        k_raw, v_raw,
+                        reinterpret_cast<const float*>(static_sconv_.at(p + ".k_sconv").dev_ptr),
+                        reinterpret_cast<const float*>(static_sconv_.at(p + ".v_sconv").dev_ptr),
+                        is_swa ? nullptr : k_dyn, is_swa ? nullptr : v_dyn, d_tm,
+                        reinterpret_cast<const uint16_t*>(d_sconv_k_all_.dev_ptr + visit * kv_vstride),
+                        reinterpret_cast<const uint16_t*>(d_sconv_v_all_.dev_ptr + visit * kv_vstride),
+                        reinterpret_cast<uint16_t*>(d_tree_rec_k_.dev_ptr) + visit * kv_trec_st,
+                        reinterpret_cast<uint16_t*>(d_tree_rec_v_.dev_ptr) + visit * kv_trec_st,
+                        pos_dev, tk_v, tv_v,
+                        !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                        B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel);
+                } else {
+                    r9700::k_r9700_qrkv_treestore_rclip<<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                        q, f32_ptr(q_sc_k), q_sc_stride, r_raw, f32_ptr(r_sc_k), r_sc_stride, r_clip,
+                        k_cv, v_cv, pos_dev, tk_v, tv_v,
+                        !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                        B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel);
+                }
+                pm(3);
+                const int tree_pos = (slot >= 0 && slot < max_slots_) ? slots_[slot].seq_len : 4096;
+                const bool use_shared_tree = (!is_swa && B >= 2 && tree_pos >= 2048);
+                const int base_splits = std::max(2, std::min(32, r9700_pick_gqa_splits(B, tree_pos, is_swa, c_.swa_win)));
+                const int n_splits = use_shared_tree ? std::max(8, base_splits) : base_splits;
+                float* aout_dst = (!r9700_tree_quant_aout || (visit == 0 && keep_tree_aout_dbg)) ? aout : nullptr;
+                int8_t* xq_ao = r9700_tree_quant_aout ? reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr) : nullptr;
+                float*  xs_ao = r9700_tree_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr) : nullptr;
+                float*  xp_ao = r9700_tree_quant_aout ? reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr) : nullptr;
+                if (c_.n_head == 24) {
+                    if (use_shared_tree) {
+                        const dim3 lg(c_.n_kv, (B + 4) / 5, n_splits);
+                        if (is_fp8) {
+                            r9700::k_r9700_flash_gqa4_wmma16_part<true, true, 3, 5><<<lg, 128, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_wmma16_part<false, true, 3, 5><<<lg, 128, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else if (is_fp8) {
+                        r9700::k_r9700_flash_gqa4_tree_part<true, 3><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                            q, r_clip, rpt, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                    } else {
+                        r9700::k_r9700_flash_gqa4_tree_part<false, 3><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                            q, r_clip, rpt, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                    }
+                    if (r9700_tree_quant_aout) {
+                        r9700::k_r9700_flash_gqa4_splitkv_reduce<3, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                            gqa_part, gatea, aout_dst, B, c_.n_head, c_.n_kv, n_splits, xq_ao, xs_ao, xp_ao);
+                    } else {
+                        r9700::k_r9700_flash_gqa4_splitkv_reduce<3, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                            gqa_part, gatea, aout, B, c_.n_head, c_.n_kv, n_splits);
+                    }
+                } else {
+                    if (use_shared_tree) {
+                        const dim3 lg(c_.n_kv, (B + 3) / 4, n_splits);
+                        if (is_fp8) {
+                            r9700::k_r9700_flash_gqa4_wmma16_part<true, true, 4, 4><<<lg, 128, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                                reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                                tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        } else {
+                            r9700::k_r9700_flash_gqa4_wmma16_part<false, true, 4, 4><<<lg, 128, 0, stream_>>>(
+                                q, r_clip, rpt, sinks, d_tm, nullptr, pos_dev,
+                                reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                                kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                                tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                        }
+                    } else if (is_fp8) {
+                        r9700::k_r9700_flash_gqa4_tree_part<true, 4><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                            q, r_clip, rpt, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                            reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                            tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                    } else {
+                        r9700::k_r9700_flash_gqa4_tree_part<false, 4><<<dim3(c_.n_kv, B, n_splits), 256, 0, stream_>>>(
+                            q, r_clip, rpt, sinks, d_tm, pos_dev,
+                            reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                            kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                            tk_v, tv_v, gqa_part, B, c_.n_head, c_.n_kv, n_splits, swa_w, swa_r, c_.rel_extent);
+                    }
+                    if (r9700_tree_quant_aout) {
+                        r9700::k_r9700_flash_gqa4_splitkv_reduce<4, true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                            gqa_part, gatea, aout_dst, B, c_.n_head, c_.n_kv, n_splits, xq_ao, xs_ao, xp_ao);
+                    } else {
+                        r9700::k_r9700_flash_gqa4_splitkv_reduce<4, false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                            gqa_part, gatea, aout, B, c_.n_head, c_.n_kv, n_splits);
+                    }
+                }
             } else {
-                k3_flash_swa_gqa_tree<false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
-                    q, gatea, rbias, sinks, d_tm, pos_dev,
-                    reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
-                    kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
-                    tk_v, tv_v, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                k2_qrkv_treestore_relpos_fused<<<dim3(2 * c_.n_head + 2 * c_.n_kv, B), 128, 0, stream_>>>(
+                    q, f32_ptr(q_sc_k), q_sc_stride,
+                    r_raw, f32_ptr(r_sc_k), r_sc_stride,
+                    f32_ptr(p + ".attn.rel_logits_proj.proj"), rbias,
+                    k_cv, v_cv, pos_dev, tk_v, tv_v,
+                    !is_swa, c_.qk_l2_clip, c_.rel_l2_clip, c_.rms_eps,
+                    B, c_.n_head, c_.n_kv, c_.head_dim, c_.d_rel, c_.rel_extent);
+
+                pm(3);
+                if (exact_rows_ && !is_fp8) {
+                    float* sp_part = reinterpret_cast<float*>(sc_splitkv_part_.dev_ptr);
+                    k3_flash_tree_splitkv_part<<<dim3(c_.n_head, B, 4), 256, 0, stream_>>>(
+                        q, rbias, sinks, d_tm, pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, tk_v, tv_v,
+                        sp_part, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                    k3_flash_splitkv_reduce<4><<<dim3(c_.n_head, B), 32, 0, stream_>>>(sp_part, gatea, aout, B, c_.n_head);
+                } else if (is_fp8) {
+                    k3_flash_swa_gqa_tree<true><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                        q, gatea, rbias, sinks, d_tm, pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr,
+                        reinterpret_cast<const float*>(kvp.k_scales.dev_ptr), reinterpret_cast<const float*>(kvp.v_scales.dev_ptr),
+                        tk_v, tv_v, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                } else {
+                    k3_flash_swa_gqa_tree<false><<<dim3(c_.n_head, B), 128, 0, stream_>>>(
+                        q, gatea, rbias, sinks, d_tm, pos_dev,
+                        reinterpret_cast<const int32_t*>(kvp.d_pt.dev_ptr), kvp.max_pages_per_slot,
+                        kvp.k_pool.dev_ptr, kvp.v_pool.dev_ptr, nullptr, nullptr,
+                        tk_v, tv_v, aout, B, c_.n_head, c_.n_kv, swa_w, swa_r, c_.rel_extent);
+                }
             }
 
             // O-proj + Tree post-attn ShortConv + AttnRes block boundary
             if (visit == 0) { dbg_hash(196, aout, B, q_dim); dbg_hash(193, q, B, q_dim); dbg_hash(194, k_cv, B, kv_dim); dbg_hash(195, v_cv, B, kv_dim); dbg_hash(197, k_raw, B, kv_dim); dbg_hash(198, sinks, B, c_.n_head); dbg_hash(199, gatea, B, q_dim); dbg_hash(200, rbias, B, c_.n_head * c_.rel_extent); dbg_hash(201, r_raw, B, c_.n_head * c_.d_rel); }
             pm(4);
-            launch_trunk_linear(p + ".attn.wo_ud.weight", aout, oproj, B, D, q_dim);
+            if (r9700_ && r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_wo.size()) && r9700_->q8_wo[ip].ready) {
+                launch_r9700_q8_wo(ip, B, aout, oproj, /*fuse_post=*/false, nullptr, nullptr, nullptr, nullptr, nullptr, r9700_tree_quant_aout);
+            } else {
+                launch_trunk_linear(p + ".attn.wo_ud.weight", aout, oproj, B, D, q_dim);
+            }
             const size_t h_vstride = static_cast<size_t>(max_slots_) * 3u * static_cast<size_t>(D) * sizeof(uint16_t);
             const size_t h_trec_st = static_cast<size_t>(kTreeMaxM) * static_cast<size_t>(D);
-            k2_shortconv4_tree<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                oproj, reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
-                nullptr, d_tm,
-                reinterpret_cast<const uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * h_vstride),
-                reinterpret_cast<uint16_t*>(d_tree_rec_attn_.dev_ptr) + visit * h_trec_st,
-                asc, B, D, 0);
-            if (ip % c_.block_size == 0) {
-                (void)hipMemcpyAsync(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
-                ++n_blocks;
-                (void)hipMemcpyAsync(cur, asc, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+            if (r9700_v2() && !exact_rows_) {
+                float* bsave_p = nullptr;
+                if (ip % c_.block_size == 0) {
+                    bsave_p = reinterpret_cast<float*>(sc_blocks_[n_blocks].dev_ptr);
+                    blk_ptrs.push_back(bsave_p);
+                    ++n_blocks;
+                }
+                r9700::k_r9700_shortconv4_tree_post<<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                    oproj, reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                    d_tm,
+                    reinterpret_cast<const uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * h_vstride),
+                    reinterpret_cast<uint16_t*>(d_tree_rec_attn_.dev_ptr) + visit * h_trec_st,
+                    cur, bsave_p, B, D);
             } else {
-                k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, asc, cur, B * D);
+                k2_shortconv4_tree<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                    oproj, reinterpret_cast<const float*>(static_sconv_.at(p + ".attn_sconv").dev_ptr),
+                    nullptr, d_tm,
+                    reinterpret_cast<const uint16_t*>(d_sconv_attn_all_.dev_ptr + visit * h_vstride),
+                    reinterpret_cast<uint16_t*>(d_tree_rec_attn_.dev_ptr) + visit * h_trec_st,
+                    asc, B, D, 0);
+                if (ip % c_.block_size == 0) {
+                    (void)hipMemcpyAsync(sc_blocks_[n_blocks].dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    blk_ptrs.push_back(reinterpret_cast<const float*>(sc_blocks_[n_blocks].dev_ptr));
+                    ++n_blocks;
+                    (void)hipMemcpyAsync(cur, asc, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                } else {
+                    k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, asc, cur, B * D);
+                }
             }
 
-            // MoE sublayer
-            if (!has_msgs) {
+            // MoE sublayer (fused AttnRes + mlp_norm + Q8_pin/FP16 quant on R9700 FAST!)
+            const bool r9700_tree_compact_f16 = (r9700_v2() && !exact_rows_ && B >= 3 &&
+                                                 r9700_->d_moe_tiles.dev_ptr != nullptr &&
+                                                 (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                                                 layer_dn_class_[ip] == layer_gu_class_[ip]);
+            const bool use_direct_moe = !r9700_tree_compact_f16 && (B <= 6 || exact_rows_);
+            const HipTailArgs tail_a = hip_tail_args(visit, use_direct_moe);
+            const bool use_r9700_fast_rq =
+                (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                 B <= 16 && D == 2304 && c_.n_experts == 128 && c_.top_k == 8 &&
+                 c_.inter <= 1536 && (c_.inter & 31) == 0 &&
+                 (r9700_->q8_router_ready || trunk_bf16_.count(p + ".mlp.gate.weight") > 0) &&
+                 (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                 layer_dn_class_[ip] == layer_gu_class_[ip]);
+            bool fused_router_f16 = false;
+            bool r9700_mlpin_q8_done = false;
+            if (use_r9700_fast_rq) {
+                int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                const float* mnw = f32_ptr(p + ".mlp_norm.weight");
+                if (!has_msgs) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    const float* mq = f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip));
+                    if (layer_gu_class_[ip] == 1) {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, mq, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                    } else {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<1, 2><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, mq, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                        fused_router_f16 = true;
+                    }
+                } else if (r9700_use_ctrl_q8) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    int8_t* cq8 = reinterpret_cast<int8_t*>(r9700_->d_ctrl_cin_q8.dev_ptr);
+                    float*  csc = reinterpret_cast<float*>(r9700_->d_ctrl_cin_sc.dev_ptr);
+                    const int b4 = 4 * ip + 3;
+                    Ptr3 wdq{{r9700_->q8_ctrl_down[b4].d_q8.dev_ptr, nullptr, nullptr}};
+                    Ptr3 wds{{r9700_->q8_ctrl_down[b4].d_sc.dev_ptr, nullptr, nullptr}};
+                    Ptr3 wgq{{r9700_->q8_ctrl_gf[b4].d_q8.dev_ptr, nullptr, nullptr}};
+                    Ptr3 wgs{{r9700_->q8_ctrl_gf[b4].d_sc.dev_ptr, nullptr, nullptr}};
+                    if (use_pass_msgs_all12 && pass_mq8_ip != nullptr) {
+                        r9700::k_r9700_attnres_c_q8<1><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, cq8, csc, B, D);
+                        if (B == 1) {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<1, true, 1><<<dim3(64, 1, 1), 128, 0, stream_>>>(
+                                cq8, csc, pass_mq8_ip, pass_msc_ip, 3, wdq, wds, ctrl_gate, B);
+                        } else {
+                            r9700::k_r9700_loop_ctrl_down_q8_splitcm<1, true, 4><<<dim3(64, (B + 3) / 4, 1), 128, 0, stream_>>>(
+                                cq8, csc, pass_mq8_ip, pass_msc_ip, 3, wdq, wds, ctrl_gate, B);
+                        }
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_q8<1, true><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, cq8, csc, B, D);
+                        r9700::k_r9700_loop_ctrl_down_q8<1><<<dim3(32, B, 1), 64, 0, stream_>>>(
+                            cq8, csc, wdq, wds, ctrl_gate, B);
+                    }
+                    if (B <= 16) {
+                        r9700::k_r9700_loop_ctrl_up_q8_noatomic<1><<<dim3(36, B, 1), 256, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, B, D);
+                        if (layer_gu_class_[ip] == 1) {
+                            r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
+                                FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                                MutFPtr3{{mlpin, nullptr, nullptr}},
+                                xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                            r9700_mlpin_q8_done = true;
+                        } else {
+                            r9700::k_r9700_rms_norm_quant_q8pin<1, 2><<<dim3(1, B), 256, 0, stream_>>>(
+                                FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                                MutFPtr3{{mlpin, nullptr, nullptr}},
+                                xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                            r9700_mlpin_q8_done = true;
+                            fused_router_f16 = true;
+                        }
+                    } else if (layer_gu_class_[ip] == 1) {
+                        r9700::k_r9700_loop_ctrl_up_norm_quant_q8<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                            xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                    } else {
+                        r9700::k_r9700_loop_ctrl_up_norm_quant_q8<1, 2><<<dim3(1, B), 576, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_gate, wgq, wgs,
+                            MutFPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}},
+                            xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                        fused_router_f16 = true;
+                    }
+                } else {
+                    const std::string mcp = p + ".controllers.mlp";
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    r9700::k_r9700_attnres_and_ctrl_rms<1, true><<<dim3(1, B), 256, 0, stream_>>>(
+                        bp, nb, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                        MutFPtr3{{mlpin, nullptr, nullptr}}, msgs, 3, ctrl_inv_c, ctrl_inv_m, B, D);
+                    run_loop_ctrl_one(mlpin, 3, mcp, /*skip_rms=*/true);
+                    if (layer_gu_class_[ip] == 1) {
+                        r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, nullptr, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                    } else {
+                        r9700::k_r9700_rms_norm_quant_q8pin<1, 2><<<dim3(1, B), 256, 0, stream_>>>(
+                            FPtr3{{mlpin, nullptr, nullptr}}, FPtr3{{mnw, nullptr, nullptr}}, MutFPtr3{{mlpin, nullptr, nullptr}},
+                            xq, xs, xp, mlpf16, B, D, 2027, c_.rms_eps);
+                        r9700_mlpin_q8_done = true;
+                        fused_router_f16 = true;
+                    }
+                }
+            } else if (!has_msgs) {
                 run_attnres_norm(blk_ptrs, cur, f32_ptr("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
                                  f32_ptr(p + ".mlp_norm.weight"), mlpin);
             } else {
@@ -8139,68 +12609,310 @@ private:
             dbg_hash(visit * 4 + 0, cur, B, D);
             dbg_hash(visit * 4 + 1, mlpin, B, D);
             pm(5);
-            if (B >= 8 && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
-                mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
-                launch_bf16_opt(bf16_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D);
+            bool r9700_tree_defer_topk_dir = false;
+            bool r9700_tree_defer_topk_hyb = false;
+            if (use_r9700_fast_rq) {
+                const float* gb = f32_ptr(p + ".mlp.gate.bias");
+                if (r9700_->q8_router_ready && r9700_mlpin_q8_done) {
+                    const auto& qr = r9700_->q8_router[ip];
+                    const int8_t* rwq = reinterpret_cast<const int8_t*>(qr.d_q8.dev_ptr);
+                    const half_t* rws = reinterpret_cast<const half_t*>(qr.d_sc.dev_ptr);
+                    const float*  rwp = reinterpret_cast<const float*>(qr.d_pin.dev_ptr);
+                    const int8_t* xq  = reinterpret_cast<const int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    const float*  xs  = reinterpret_cast<const float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    const float*  xp  = reinterpret_cast<const float*>(r9700_->d_x_pin_v.dev_ptr);
+                    if (B == 1) {
+                        r9700::k_r9700_router_q8pin<1><<<dim3(128, 1), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    } else if (B == 2) {
+                        r9700::k_r9700_router_q8pin<2><<<dim3(128, 1), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    } else if (B <= 8) {
+                        r9700::k_r9700_router_q8pin<4><<<dim3(128, (B + 3) / 4), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    } else {
+                        r9700::k_r9700_router_q8pin<8><<<dim3(128, (B + 7) / 8), 64, 0, stream_>>>(rwq, rws, rwp, xq, xs, xp, rlog, B, D);
+                    }
+                } else {
+                    const uint16_t* gw = bf16_ptr(p + ".mlp.gate.weight");
+                    if (B == 1) {
+                        r9700::k_r9700_router_bf16_64cu<1><<<dim3(64, 1), 256, 0, stream_>>>(gw, mlpin, rlog, B, D);
+                    } else if (B == 2) {
+                        r9700::k_r9700_router_bf16_64cu<2><<<dim3(64, 1), 256, 0, stream_>>>(gw, mlpin, rlog, B, D);
+                    } else if (B <= 8) {
+                        r9700::k_r9700_router_bf16_64cu<4><<<dim3(64, (B + 3) / 4), 256, 0, stream_>>>(gw, mlpin, rlog, B, D);
+                    } else {
+                        launch_bf16_opt(gw, mlpin, nullptr, rlog, B, c_.n_experts, D);
+                    }
+                }
+                dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
+                r9700_tree_defer_topk_dir = false;
+                r9700_tree_defer_topk_hyb = (!use_direct_moe && r9700_tree_compact_f16 && r9700_->cfg.kcoal_moe && !tail_a.on && B <= 16 &&
+                                             c_.top_k == 8 && c_.n_experts == 128 && r9700_->d_moe_small_eids.dev_ptr != nullptr);
+                if (!r9700_tree_defer_topk_dir && !r9700_tree_defer_topk_hyb) {
+                    r9700::k_r9700_router_topk8_w32<<<B, 32, 0, stream_>>>(rlog, gb, tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
+                }
             } else {
-                launch_f32_linear(f32_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D, stream_, mem_info_.gen);
-            }
-            dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
-            const bool r9700_tree_compact_f16 = (r9700_ && !r9700_->cfg.exact && !exact_rows_ && B >= 2 &&
-                                                 r9700_->d_moe_tiles.dev_ptr != nullptr &&
-                                                 (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
-                                                 layer_dn_class_[ip] == layer_gu_class_[ip]);
-            const bool use_direct_moe = !r9700_tree_compact_f16 && (B <= 6 || exact_rows_);
-            const bool fused_router_f16 = ((D & 3) == 0);
-            const HipTailArgs tail_a = hip_tail_args(visit, use_direct_moe);
-            if (fused_router_f16) {
-                k4_moe_router_topk_f16<<<B, 128, 0, stream_>>>(
-                    rlog, f32_ptr(p + ".mlp.gate.bias"), mlpin, mlpf16, tk_i, tk_w, B, D, c_.top_k, c_.route_scale, tail_a);
-            } else {
-                k4_moe_router_topk<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
+                if ((B >= 8 || (r9700_v2())) && !exact_rows_ && trunk_bf16_.count(p + ".mlp.gate.weight") > 0 &&
+                    mem_info_.gen != AmdGen::Rdna2 && mem_info_.gen != AmdGen::Unknown) {
+                    launch_bf16_opt(bf16_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D);
+                } else {
+                    launch_f32_linear(f32_ptr(p + ".mlp.gate.weight"), mlpin, nullptr, rlog, B, c_.n_experts, D, stream_, mem_info_.gen);
+                }
+                dbg_hash(visit * 4 + 3, rlog, B, c_.n_experts);
+                fused_router_f16 = ((D & 3) == 0);
+                if (fused_router_f16) {
+                    k4_moe_router_topk_f16<<<B, 128, 0, stream_>>>(
+                        rlog, f32_ptr(p + ".mlp.gate.bias"), mlpin, mlpf16, tk_i, tk_w, B, D, c_.top_k, c_.route_scale, tail_a);
+                } else {
+                    k4_moe_router_topk<<<B, 128, 0, stream_>>>(rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, B, c_.top_k, c_.route_scale, tail_a);
+                }
             }
 
             const GpuExpertDesc* d_exps = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
             if (use_direct_moe) {
-                if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
-                const bool use_nt = (r9700_ && r9700_->cfg.nt_mall && B == 1 &&
+                const bool use_r9700_q8_dir = (r9700_v2() && r9700_->cfg.kcoal_moe && !exact_rows_ &&
+                                               D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
+                                               (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
+                                               layer_dn_class_[ip] == layer_gu_class_[ip]);
+                if (!fused_router_f16 && !(use_r9700_q8_dir && layer_gu_class_[ip] == 1)) {
+                    k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                }
+                const bool use_nt = (!use_r9700_q8_dir && r9700_ && r9700_->cfg.nt_mall && B == 1 &&
                                      (layer_gu_class_[ip] == 1 || layer_gu_class_[ip] == 2) &&
                                      (layer_dn_class_[ip] == 1 || layer_dn_class_[ip] == 2));
-                pm(6);
-                if (use_nt) {
-                    r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                } else {
-                    k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
-                        B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
-                }
-                pm(7);
                 float* y_part = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
-                if (use_nt) {
-                    r9700::k_r9700_moe_direct_w2_par_nt<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        y_part, B, c_.top_k, D, c_.inter);
+                bool r9700_tree_w2_fused = false;
+                if (use_r9700_q8_dir) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    if (layer_gu_class_[ip] == 1 && !r9700_mlpin_q8_done) {
+                        r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
+                            mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
+                    }
+                    const bool nt_tm = (r9700_->cfg.mall_pin && B <= 4);
+                    const float* f_trlog = r9700_tree_defer_topk_dir ? rlog : nullptr;
+                    const float* f_tgb   = r9700_tree_defer_topk_dir ? f32_ptr(p + ".mlp.gate.bias") : nullptr;
+                    pm(6);
+                    if (nt_tm) {
+                        r9700::k_r9700_moe_direct_w13_q8<true><<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, xq, xs, xp, mlpf16,
+                            reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                            reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                            reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb,
+                            f_trlog, f_tgb, tk_i, tk_w, c_.route_scale);
+                    } else {
+                        r9700::k_r9700_moe_direct_w13_q8<false><<<dim3((c_.inter + 15) / 16, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, xq, xs, xp, mlpf16,
+                            reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr),
+                            reinterpret_cast<float*>(sc_act_d_.dev_ptr),
+                            reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb,
+                            f_trlog, f_tgb, tk_i, tk_w, c_.route_scale);
+                    }
+                    pm(7);
+                    static const bool keep_tree_ypart_dbg = (std::getenv("STRATA_HIP_DBG_HASH") != nullptr);
+                    static const bool tree_w2_256_on = r9700::detail::parse_env_truthy("STRATA_INK_R9700_W2_256CTA", true);
+                    if (c_.top_k == 8 && !(visit == 0 && keep_tree_ypart_dbg)) {
+                        if (r9700_->cfg.w2_1exp && B <= 2 && D == 2304 && c_.inter == 1152) {
+                            if (nt_tm) {
+                                r9700::k_r9700_moe_direct_w2_1exp<true><<<dim3((D + 47) / 48, B * 8), 64, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    y_part, B, D, c_.inter);
+                            } else {
+                                r9700::k_r9700_moe_direct_w2_1exp<false><<<dim3((D + 47) / 48, B * 8), 64, 0, stream_>>>(
+                                    d_exps, tk_i, tk_w,
+                                    reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                    reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                    reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                    y_part, B, D, c_.inter);
+                            }
+                            r9700::k_r9700_moe_reduce8_sconv_add<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                                y_part, moeout, nullptr, nullptr, nullptr, nullptr, B, D);
+                        } else if (!nt_tm && tree_w2_256_on && B <= 2 && D == 2304 && c_.inter == 1152) {
+                            r9700::k_r9700_moe_direct_w2_fused_256cta<false><<<dim3(256, B), 256, 0, stream_>>>(
+                                d_exps, tk_i, tk_w,
+                                reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                        } else if (nt_tm) {
+                            r9700::k_r9700_moe_direct_w2_fused<false, true><<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
+                                d_exps, tk_i, tk_w,
+                                reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_direct_w2_fused<false, false><<<dim3((D + 7) / 8, B), 256, 0, stream_>>>(
+                                d_exps, tk_i, tk_w,
+                                reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                                reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                                reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                                moeout, nullptr, nullptr, nullptr, nullptr, B, D, c_.inter);
+                        }
+                        r9700_tree_w2_fused = true;
+                    } else {
+                        r9700::k_r9700_moe_direct_w2_q8<<<dim3((D + 95) / 96, B * c_.top_k), 384, 0, stream_>>>(
+                            d_exps, tk_i,
+                            reinterpret_cast<const int8_t*>(sc_act_q8_.dev_ptr),
+                            reinterpret_cast<const float*>(sc_act_d_.dev_ptr),
+                            reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
                 } else {
-                    k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
-                        d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
-                        y_part, B, c_.top_k, D, c_.inter);
+                    pm(6);
+                    if (use_nt) {
+                        r9700::k_r9700_moe_direct_w13_situ_nt<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    } else {
+                        k_moe_direct_w13_situ<<<dim3((c_.inter + 3) / 4, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, mlpf16, reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr),
+                            B, c_.top_k, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                    }
+                    pm(7);
+                    if (use_nt) {
+                        r9700::k_r9700_moe_direct_w2_par_nt<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    } else {
+                        k_moe_direct_w2_par<<<dim3((D + 7) / 8, B * c_.top_k), 256, 0, stream_>>>(
+                            d_exps, tk_i, reinterpret_cast<const half_t*>(sc_moe_act_.dev_ptr),
+                            y_part, B, c_.top_k, D, c_.inter);
+                    }
                 }
-                if (visit == 0) dbg_hash(202, y_part, B, c_.top_k * D);
-                k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                    y_part, tk_w, moeout, B, c_.top_k, D);
+                if (!r9700_tree_w2_fused) {
+                    if (visit == 0) dbg_hash(202, y_part, B, c_.top_k * D);
+                    k_moe_direct_reduce<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                        y_part, tk_w, moeout, B, c_.top_k, D);
+                }
             } else {
-                // Grouped MoE for B=2..16 tree verify:
-                // R9700 FAST uses compact active-tile BM=16 exact FP16 WMMA (dedups shared experts, 0 empty WGs, 0 idle waves!)
                 int32_t* d_off = reinterpret_cast<int32_t*>(sc_exp_off_.dev_ptr);
                 int32_t* d_btk = reinterpret_cast<int32_t*>(sc_bucket_tok_.dev_ptr);
                 int32_t* d_s2b = reinterpret_cast<int32_t*>(sc_slotk_bidx_.dev_ptr);
                 half_t*  d_act = reinterpret_cast<half_t*>(sc_moe_act_.dev_ptr);
                 float*   d_by  = reinterpret_cast<float*>(sc_bucket_y_.dev_ptr);
-                k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
-                if (!fused_router_f16) k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
-                if (r9700_tree_compact_f16) {
+                if (!r9700_tree_defer_topk_hyb) {
+                    k_moe_build_buckets<<<1, 128, 0, stream_>>>(tk_i, d_off, d_btk, d_s2b, B, c_.top_k);
+                }
+                const bool use_tree_kcoal = (r9700_tree_compact_f16 && r9700_->cfg.kcoal_moe &&
+                                             D == 2304 && c_.inter <= 1536 && (c_.inter & 31) == 0 &&
+                                             r9700_->d_moe_small_eids.dev_ptr != nullptr);
+                if (!fused_router_f16 && !(use_tree_kcoal && layer_gu_class_[ip] == 1)) {
+                    k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(mlpin, mlpf16, B * D);
+                }
+                if (use_tree_kcoal) {
+                    int32_t* small_eids = reinterpret_cast<int32_t*>(r9700_->d_moe_small_eids.dev_ptr);
+                    r9700::MoeTile16* tiles = reinterpret_cast<r9700::MoeTile16*>(r9700_->d_moe_tiles.dev_ptr);
+                    int32_t* meta = reinterpret_cast<int32_t*>(r9700_->d_moe_meta.dev_ptr);
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    int8_t* aq = reinterpret_cast<int8_t*>(sc_act_q8_.dev_ptr);
+                    float*  ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
+                    const bool is_sf4 = (layer_gu_class_[ip] == 1);
+                    if (is_sf4 && !r9700_mlpin_q8_done) {
+                        r9700::k_r9700_quant_act_q8_pin<<<dim3(((D >> 5) + 7) / 8, B, 1), 256, 0, stream_>>>(
+                            mlpin, nullptr, nullptr, xq, xs, xp, B, D, 2027);
+                    }
+                    const int max_small = std::min(c_.n_experts, B * c_.top_k);
+                    const dim3 g_k13((c_.inter + 15) / 16, max_small);
+                    const dim3 g_k2((D + 63) / 64, max_small);
+                    if (B <= 2) {
+                        if (r9700_tree_defer_topk_hyb) {
+                            r9700::k_r9700_router_topk8_buckets_hybrid<2><<<1, 256, 0, stream_>>>(
+                                rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, d_off, d_btk, d_s2b, small_eids, tiles, meta, B, c_.route_scale, 4096);
+                        } else {
+                            r9700::k_r9700_moe_build_hybrid_queues<2><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
+                        }
+                        pm(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w13_kcoal<1, 2><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_active_w13_kcoal<2, 2><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
+                        }
+                        pm(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w2_kcoal<1, 2><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_active_w2_kcoal<2, 2><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, nullptr, nullptr, d_act, d_by, D, c_.inter);
+                        }
+                    } else if (B <= 4) {
+                        if (r9700_tree_defer_topk_hyb) {
+                            r9700::k_r9700_router_topk8_buckets_hybrid<4><<<1, 256, 0, stream_>>>(
+                                rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, d_off, d_btk, d_s2b, small_eids, tiles, meta, B, c_.route_scale, 4096);
+                        } else {
+                            r9700::k_r9700_moe_build_hybrid_queues<4><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
+                        }
+                        pm(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w13_kcoal<1, 4><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                        } else {
+                            r9700::k_r9700_moe_active_w13_kcoal<2, 4><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
+                        }
+                        pm(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w2_kcoal<1, 4><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
+                        } else {
+                            r9700::k_r9700_moe_active_w2_kcoal<2, 4><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, nullptr, nullptr, d_act, d_by, D, c_.inter);
+                        }
+                    } else {
+                        if (r9700_tree_defer_topk_hyb) {
+                            r9700::k_r9700_router_topk8_buckets_hybrid<8><<<1, 256, 0, stream_>>>(
+                                rlog, f32_ptr(p + ".mlp.gate.bias"), tk_i, tk_w, d_off, d_btk, d_s2b, small_eids, tiles, meta, B, c_.route_scale, 4096);
+                        } else {
+                            r9700::k_r9700_moe_build_hybrid_queues<8><<<1, 128, 0, stream_>>>(d_off, small_eids, tiles, meta, 4096);
+                        }
+                        uint8_t* xf = reinterpret_cast<uint8_t*>(sc_x_q8_.dev_ptr);
+                        float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
+                        if (B > 8) {
+                            r9700::k_r9700_quant_f32_to_fp8_32<<<(B * (D >> 5) + 31) / 32, 256, 0, stream_>>>(mlpin, xf, xd, B * (D >> 5));
+                        }
+                        pm(6);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w13_kcoal<1, 8><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, xq, xs, xp, nullptr, aq, ad, nullptr, D, c_.inter, 2027, c_.situ_beta, c_.situ_lb);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w13_situ_fp8_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, tiles, meta, xf, xd, reinterpret_cast<uint8_t*>(aq), ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
+                        } else {
+                            r9700::k_r9700_moe_active_w13_kcoal<2, 8><<<g_k13, 256, 0, stream_>>>(
+                                d_exps, d_off, d_btk, small_eids, meta, nullptr, nullptr, nullptr, mlpf16, nullptr, nullptr, d_act, D, c_.inter, -1, c_.situ_beta, c_.situ_lb);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w13_situ_fp8_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, d_btk, tiles, meta, xf, xd, reinterpret_cast<uint8_t*>(aq), ad, D, c_.inter, c_.situ_beta, c_.situ_lb);
+                            }
+                        }
+                        pm(7);
+                        if (is_sf4) {
+                            r9700::k_r9700_moe_active_w2_kcoal<1, 8><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, aq, ad, nullptr, d_by, D, c_.inter);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w2_fp8_bm16_persist<1><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, tiles, meta, reinterpret_cast<const uint8_t*>(aq), ad, d_by, D, c_.inter);
+                            }
+                        } else {
+                            r9700::k_r9700_moe_active_w2_kcoal<2, 8><<<g_k2, 256, 0, stream_>>>(
+                                d_exps, d_off, small_eids, meta, nullptr, nullptr, d_act, d_by, D, c_.inter);
+                            if (B > 8) {
+                                r9700::k_r9700_moe_w2_fp8_bm16_persist<2><<<192, 128, 0, stream_>>>(
+                                    d_exps, d_off, tiles, meta, reinterpret_cast<const uint8_t*>(aq), ad, d_by, D, c_.inter);
+                            }
+                        }
+                    }
+                } else if (r9700_tree_compact_f16) {
                     r9700::MoeTile16* tiles = reinterpret_cast<r9700::MoeTile16*>(r9700_->d_moe_tiles.dev_ptr);
                     int32_t* meta = reinterpret_cast<int32_t*>(r9700_->d_moe_meta.dev_ptr);
                     r9700::k_r9700_moe_build_tiles<16><<<1, 128, 0, stream_>>>(d_off, tiles, meta, 4096);
@@ -8210,7 +12922,7 @@ private:
                         float*   xd = reinterpret_cast<float*>(sc_x_d_.dev_ptr);
                         uint8_t* af = reinterpret_cast<uint8_t*>(sc_act_q8_.dev_ptr);
                         float*   ad = reinterpret_cast<float*>(sc_act_d_.dev_ptr);
-                        r9700::k_r9700_quant_f32_to_fp8_row<<<B, 256, 0, stream_>>>(mlpin, xf, xd, B, D);
+                        r9700::k_r9700_quant_f32_to_fp8_32<<<(B * (D >> 5) + 31) / 32, 256, 0, stream_>>>(mlpin, xf, xd, B * (D >> 5));
                         pm(6);
                         if (is_sf4) {
                             r9700::k_r9700_moe_w13_situ_fp8_bm16_persist<1><<<192, 128, 0, stream_>>>(
@@ -8266,13 +12978,22 @@ private:
             }
 
             // Tree post-MLP ShortConv + residual add
-            k2_shortconv4_tree<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
-                moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
-                nullptr, d_tm,
-                reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
-                reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
-                msc, B, D, 0);
-            k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, msc, cur, B * D);
+            if (r9700_v2() && !exact_rows_) {
+                r9700::k_r9700_shortconv4_tree_post<<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                    moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                    d_tm,
+                    reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
+                    reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
+                    cur, nullptr, B, D);
+            } else {
+                k2_shortconv4_tree<<<dim3((D + 255) / 256, B), 256, 0, stream_>>>(
+                    moeout, reinterpret_cast<const float*>(static_sconv_.at(p + ".mlp_sconv").dev_ptr),
+                    nullptr, d_tm,
+                    reinterpret_cast<const uint16_t*>(d_sconv_mlp_all_.dev_ptr + visit * h_vstride),
+                    reinterpret_cast<uint16_t*>(d_tree_rec_mlp_.dev_ptr) + visit * h_trec_st,
+                    msc, B, D, 0);
+                k_vec_add<<<(B * D + 255) / 256, 256, 0, stream_>>>(cur, msc, cur, B * D);
+            }
             dbg_hash(visit * 4 + 2, cur, B, D);
             pm(8);
             pf();
@@ -8280,36 +13001,99 @@ private:
         };
 
         for (int ip = 0; ip < c_.core_start; ++ip) run_tree_visit(ip, false);
-        (void)hipMemcpyAsync(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+        if (r9700_v2() && !exact_rows_) {
+            r9700::launch_r9700_copy_f32(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
+        } else {
+            (void)hipMemcpyAsync(sc_prelude_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+        }
         n_prelude_blocks = n_blocks;
         for (int p_idx = 0; p_idx < c_.num_passes; ++p_idx) {
             if (p_idx > 0) {
-                bank_ptrs.clear();
-                n_bank = 0;
-                for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
-                    (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                    bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
-                    ++n_bank;
+                if (use_pass_msgs_all12) {
+                    BlockPtrs12 bp_bank{};
+                    int nb_bank = 0;
+                    for (int k = n_prelude_blocks + 1; k < n_blocks && nb_bank < 12; ++k) {
+                        bp_bank.p[nb_bank++] = reinterpret_cast<const float*>(sc_blocks_[k].dev_ptr);
+                    }
+                    r9700::k_r9700_pass_msgs_all12<<<dim3(48, B), 576, 0, stream_>>>(
+                        bp_bank, nb_bank, cur,
+                        reinterpret_cast<const float*>(r9700_->d_core_msg_q.dev_ptr),
+                        reinterpret_cast<float*>(r9700_->d_pass_msgs.dev_ptr),
+                        reinterpret_cast<int8_t*>(r9700_->d_pass_mq8.dev_ptr),
+                        reinterpret_cast<float*>(r9700_->d_pass_msc.dev_ptr),
+                        B, D);
+                    r9700::launch_r9700_copy_f32(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D, stream_);
+                } else {
+                    bank_ptrs.clear();
+                    n_bank = 0;
+                    for (int k = n_prelude_blocks + 1; k < n_blocks; ++k) {
+                        if (r9700_v2() && !exact_rows_) {
+                            r9700::launch_r9700_copy_f32(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D, stream_);
+                        } else {
+                            (void)hipMemcpyAsync(sc_bank_[n_bank].dev_ptr, sc_blocks_[k].dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        }
+                        bank_ptrs.push_back(reinterpret_cast<const float*>(sc_bank_[n_bank].dev_ptr));
+                        ++n_bank;
+                    }
+                    if (r9700_v2() && !exact_rows_) {
+                        r9700::launch_r9700_copy_f32(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D, stream_);
+                        r9700::launch_r9700_copy_f32(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D, stream_);
+                    } else {
+                        (void)hipMemcpyAsync(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                        (void)hipMemcpyAsync(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    }
                 }
-                (void)hipMemcpyAsync(sc_bank_out_.dev_ptr, cur, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
-                (void)hipMemcpyAsync(cur, sc_prelude_.dev_ptr, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
                 n_blocks = n_prelude_blocks;
                 blk_ptrs.resize(n_prelude_blocks);
             }
             for (int ip = c_.core_start; ip < c_.core_end; ++ip) {
                 if (p_idx > 0) {
-                    run_attnres(bank_ptrs, reinterpret_cast<const float*>(sc_bank_out_.dev_ptr),
-                                reinterpret_cast<const float*>(d_msg_queries_[ip].dev_ptr), 4, msgs);
+                    if (use_pass_msgs_all12) {
+                        const size_t ip_rel = static_cast<size_t>(ip - c_.core_start);
+                        const size_t slot_base = ip_rel * static_cast<size_t>(B) * 4u;
+                        msgs = reinterpret_cast<float*>(r9700_->d_pass_msgs.dev_ptr) + slot_base * 2304u;
+                        pass_mq8_ip = reinterpret_cast<const int8_t*>(r9700_->d_pass_mq8.dev_ptr) + slot_base * 2304u;
+                        pass_msc_ip = reinterpret_cast<const float*>(r9700_->d_pass_msc.dev_ptr) + slot_base * 72u;
+                    } else if (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304) {
+                        BlockPtrs12 bp{};
+                        const int nb = static_cast<int>(bank_ptrs.size());
+                        for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = bank_ptrs[i];
+                        r9700::k_r9700_attnres_mix4<<<dim3(4, B), 576, 0, stream_>>>(
+                            bp, nb, reinterpret_cast<const float*>(sc_bank_out_.dev_ptr),
+                            reinterpret_cast<const float*>(d_msg_queries_[ip].dev_ptr), msgs, B, D);
+                    } else {
+                        run_attnres(bank_ptrs, reinterpret_cast<const float*>(sc_bank_out_.dev_ptr),
+                                    reinterpret_cast<const float*>(d_msg_queries_[ip].dev_ptr), 4, msgs);
+                    }
                 }
                 run_tree_visit(ip, p_idx > 0);
             }
         }
+        msgs = reinterpret_cast<float*>(sc_msgs_.dev_ptr);
+        pass_mq8_ip = nullptr;
+        pass_msc_ip = nullptr;
         for (int ip = c_.core_end; ip < c_.n_phys; ++ip) run_tree_visit(ip, false);
 
         // Final output norm + tap + Zero-Logits-D2H Batched Unembed Argmax!
         float* h_norm = reinterpret_cast<float*>(sc_h_norm_.dev_ptr);
-        run_attnres_norm(blk_ptrs, cur, f32_ptr("model.llm.attn_res.output_query"),
-                         f32_ptr("model.llm.norm.weight"), h_norm);
+        const bool fuse_tree_out_q8 = (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304 &&
+                                       r9700_->screen_q4_full_vocab > 0 && r9700_->q8_act_cap >= B);
+        if (fuse_tree_out_q8) {
+            BlockPtrs12 bp{};
+            const int nb = static_cast<int>(blk_ptrs.size());
+            for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+            r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                bp, nb, cur, f32_ptr("model.llm.attn_res.output_query"),
+                FPtr3{{f32_ptr("model.llm.norm.weight"), nullptr, nullptr}},
+                MutFPtr3{{h_norm, nullptr, nullptr}},
+                reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr),
+                reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr),
+                reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr),
+                nullptr, B, D, -1, c_.rms_eps);
+        } else {
+            run_attnres_norm(blk_ptrs, cur, f32_ptr("model.llm.attn_res.output_query"),
+                             f32_ptr("model.llm.norm.weight"), h_norm);
+        }
         maybe_tap(c_.n_visits, h_norm);
         dbg_hash(192, h_norm, B, D);
 
@@ -8318,16 +13102,23 @@ private:
         constexpr int kArgBlks = 256;
         half_t* h_f16 = reinterpret_cast<half_t*>(d_tree_h_f16_.dev_ptr);
         pm(9);
+        const bool tree_head_already_q8 = fuse_tree_out_q8;
         if (sampled_mode && r9700_) {
-            k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
-                unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
-                h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
-                reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
-            r9700::k_r9700_logits_topk128<<<B, 256, 0, stream_>>>(
-                reinterpret_cast<const float*>(sc_logits_.dev_ptr),
-                reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
-                reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
-                r9700_->d_cand_fin.dev_ptr, B, V);
+            {
+                k_unembed_softcap<<<dim3((V + 7) / 8, (B + 15) / 16), 256, 0, stream_>>>(
+                    unemb_pk.buf.dev_ptr, unemb_pk.info.fmt, static_cast<int>(unemb_pk.info.rows()),
+                    h_norm, reinterpret_cast<const int32_t*>(sc_want_idx_.dev_ptr),
+                    reinterpret_cast<float*>(sc_logits_.dev_ptr), B, V, D, c_.logit_softcap);
+                r9700::k_r9700_logits_topk128<<<B, 256, 0, stream_>>>(
+                    reinterpret_cast<const float*>(sc_logits_.dev_ptr),
+                    reinterpret_cast<float*>(r9700_->d_cand_val.dev_ptr),
+                    reinterpret_cast<int32_t*>(r9700_->d_cand_idx.dev_ptr),
+                    r9700_->d_cand_fin.dev_ptr, B, V);
+            }
+        } else if (r9700_v2() && !exact_rows_ && r9700_->screen_q4_full_vocab > 0) {
+            launch_r9700_q4_head(h_norm, nullptr, B, /*mode=*/1,
+                                 nullptr, nullptr, nullptr,
+                                 reinterpret_cast<int32_t*>(d_tree_arg_out_.dev_ptr), nullptr, nullptr, tree_head_already_q8);
         } else {
             k_f32_to_f16<<<(B * D + 255) / 256, 256, 0, stream_>>>(h_norm, h_f16, B * D);
             if (B <= 4) {
@@ -8388,6 +13179,9 @@ private:
             return true;
         }
 
+        if (!do_tgraph_capture) {
+            return true;
+        }
         hipGraph_t g = nullptr;
         if (!hip_ok(hipStreamEndCapture(stream_, &g), "tree capture end", err)) return false;
         hipError_t ie = hipGraphInstantiate(&g_exec, g, nullptr, nullptr, 0);
@@ -8891,7 +13685,7 @@ private:
         for (auto& p : swa_pools_) if (!p.sync_pt(stream_, err)) return 0;
         for (auto& p : glob_pools_) if (!p.sync_pt(stream_, err)) return 0;
 
-        uint64_t kv_gen_sum = dspark_ptr_gen_;
+        uint64_t kv_gen_sum = (dspark_ptr_gen_ ^ (r9700_ ? (r9700_attn_tier(sl.seq_len) << 58) : 0ULL)) ^ r9700_scratch_gen_mix();
         for (const auto& p : swa_pools_) kv_gen_sum += p.pool_gen;
         for (const auto& p : glob_pools_) kv_gen_sum += p.pool_gen;
         if (kv_gen_sum != tree_kv_desc_gen_) {
@@ -9065,7 +13859,11 @@ private:
         auto maybe_tap = [&](int visit_id, const float* vec) {
             for (int k = 0; k < 4 && k < static_cast<int>(dspark_cfg_.target_visits.size()); ++k) {
                 if (dspark_cfg_.target_visits[k] == visit_id) {
-                    (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    if (r9700_v2() && !exact_rows_) {
+                        r9700::launch_r9700_copy_f32(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D, stream_);
+                    } else {
+                        (void)hipMemcpyAsync(sc_taps_[k].dev_ptr, vec, static_cast<size_t>(B) * D * 4, hipMemcpyDeviceToDevice, stream_);
+                    }
                 }
             }
         };
@@ -9128,10 +13926,82 @@ private:
             float* k_in = in1;
             float* v_in = in2;
             bool attn_norm_done = false;
+            bool r9700_qkv_already_quant = false;
+            const bool r9700_qkv_nq =
+                (r9700_v2() && !exact_rows_ && B <= 16 && D == 2304 &&
+                 r9700_->q8_trunk_ready && ip < static_cast<int>(r9700_->q8_qkvrg.size()) && r9700_->q8_qkvrg[ip].ready);
             const bool batch3_ctrl = (has_msgs && B <= 16 && (D & 3) == 0);
-            if (ip > 0) {
+            bool r9700_ctrl_rms_done = false;
+            bool r9700_ctrl_q8_packed = false;
+            const bool r9700_use_ctrl_q8 = (r9700_v2() && !exact_rows_ && r9700_->q8_ctrl_ready &&
+                                            B <= 16 && D == 2304 && ip >= c_.core_start && ip < c_.core_end);
+            if (r9700_qkv_nq && !has_msgs) {
+                int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                const int pin_col = r9700_->q8_qkvrg[ip].pin_col;
+                if (ip > 0) {
+                    const float* q_res = f32_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    if (is_swa) {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<1, 0><<<dim3(1, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, FPtr3{{f32_ptr(p + ".attn_norm.weight"), nullptr, nullptr}},
+                            MutFPtr3{{in0, nullptr, nullptr}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                        k_in = in0; v_in = in0;
+                    } else {
+                        r9700::k_r9700_attnres_norm_quant_q8pin<3, 0><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res,
+                            FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}},
+                            MutFPtr3{{in0, in1, in2}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                    }
+                } else {
+                    if (is_swa) {
+                        r9700::k_r9700_rms_norm_quant_q8pin<1, 0><<<dim3(1, B), 256, 0, stream_>>>(
+                            FPtr3{{cur, nullptr, nullptr}}, FPtr3{{f32_ptr(p + ".attn_norm.weight"), nullptr, nullptr}},
+                            MutFPtr3{{in0, nullptr, nullptr}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                        k_in = in0; v_in = in0;
+                    } else {
+                        r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                            FPtr3{{cur, cur, cur}},
+                            FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}},
+                            MutFPtr3{{in0, in1, in2}}, xq, xs, xp, nullptr, B, D, pin_col, c_.rms_eps);
+                    }
+                }
+                attn_norm_done = true;
+                r9700_qkv_already_quant = true;
+            } else if (ip > 0) {
                 const float* q_res = f32_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
-                if (is_swa) {
+                if (has_msgs && r9700_use_ctrl_q8 && r9700_qkv_nq) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    int8_t* cq8 = reinterpret_cast<int8_t*>(r9700_->d_ctrl_cin_q8.dev_ptr);
+                    float*  csc = reinterpret_cast<float*>(r9700_->d_ctrl_cin_sc.dev_ptr);
+                    if (is_swa) {
+                        r9700::k_r9700_attnres_and_ctrl_q8<3, true><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, msgs, 0, cq8, csc, B, D);
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_q8<3, false><<<dim3(3, B), 576, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, cq8, csc, B, D);
+                    }
+                    r9700_ctrl_q8_packed = true;
+                } else if (has_msgs && batch3_ctrl && r9700_v2() && !exact_rows_ && D == 2304) {
+                    BlockPtrs12 bp{};
+                    const int nb = static_cast<int>(blk_ptrs.size());
+                    for (int i = 0; i < nb && i < 12; ++i) bp.p[i] = blk_ptrs[i];
+                    float* ic3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
+                    float* im3 = ic3 + 3 * B;
+                    if (is_swa) {
+                        r9700::k_r9700_attnres_and_ctrl_rms<3, true><<<dim3(3, B), 256, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, nullptr, nullptr}}, msgs, 0, ic3, im3, B, D);
+                    } else {
+                        r9700::k_r9700_attnres_and_ctrl_rms<3, false><<<dim3(3, B), 256, 0, stream_>>>(
+                            bp, nb, cur, q_res, MutFPtr3{{in0, in1, in2}}, msgs, 0, ic3, im3, B, D);
+                    }
+                    r9700_ctrl_rms_done = true;
+                } else if (is_swa) {
                     if (!has_msgs) {
                         run_attnres_norm(blk_ptrs, cur, q_res, f32_ptr(p + ".attn_norm.weight"), in0);
                         k_in = in0; v_in = in0; attn_norm_done = true;
@@ -9158,8 +14028,10 @@ private:
             float* ctrl_inv_c = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
             float* ctrl_inv_m = ctrl_inv_c + B;
             float* ctrl_gate  = ctrl_inv_m + B;
-            auto run_loop_ctrl_one = [&](float* target_in, int msg_ch, const std::string& cp) {
-                k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
+            auto run_loop_ctrl_one = [&](float* target_in, int msg_ch, const std::string& cp, bool skip_rms = false) {
+                if (!skip_rms) {
+                    k1_loop_ctrl_rms<<<B, 256, 0, stream_>>>(target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, B, D);
+                }
                 const bool is_bf = trunk_bf16_.count(cp + ".down_weight") > 0;
                 if (is_bf) {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
@@ -9169,8 +14041,17 @@ private:
                         k1_loop_ctrl_down<true><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, bf16_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                        FPtr3 sp1{{target_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        Ptr3 wg1{{bf16_ptr(cp + ".gain_weight"), nullptr, nullptr}};
+                        Ptr3 wf1{{bf16_ptr(cp + ".forget_weight"), nullptr, nullptr}};
+                        r9700::k_r9700_loop_ctrl_up_fast<true, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
+                            sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
+                    } else {
+                        k1_loop_ctrl_up<true><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                            target_in, msgs, 4, msg_ch, ctrl_gate, bf16_ptr(cp + ".gain_weight"), bf16_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    }
                 } else {
                     if ((B <= 4 || exact_rows_) && (D & 3) == 0) {
                         k1_loop_ctrl_down_hiocc<false><<<dim3(c_.gate_rank, B), 256, 0, stream_>>>(
@@ -9179,8 +14060,17 @@ private:
                         k1_loop_ctrl_down<false><<<dim3((c_.gate_rank + 7) / 8, B), 256, 0, stream_>>>(
                             target_in, msgs, 4, msg_ch, ctrl_inv_c, ctrl_inv_m, f32_ptr(cp + ".down_weight"), ctrl_gate, B, D, c_.gate_rank);
                     }
-                    k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
-                        target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
+                        FPtr3 sp1{{target_in, nullptr, nullptr}};
+                        MutFPtr3 dp1{{target_in, nullptr, nullptr}};
+                        Ptr3 wg1{{f32_ptr(cp + ".gain_weight"), nullptr, nullptr}};
+                        Ptr3 wf1{{f32_ptr(cp + ".forget_weight"), nullptr, nullptr}};
+                        r9700::k_r9700_loop_ctrl_up_fast<false, 1><<<dim3((D + 63) / 64, B, 1), 256, 0, stream_>>>(
+                            sp1, msgs, msg_ch, ctrl_gate, wg1, wf1, dp1, B, D, c_.gate_rank);
+                    } else {
+                        k1_loop_ctrl_up<false><<<dim3((D + 63) / 64, B), 64, 0, stream_>>>(
+                            target_in, msgs, 4, msg_ch, ctrl_gate, f32_ptr(cp + ".gain_weight"), f32_ptr(cp + ".forget_weight"), target_in, B, D, c_.gate_rank);
+                    }
                 }
             };
 
@@ -9224,23 +14114,51 @@ private:
                     float* ic3 = reinterpret_cast<float*>(sc_ctrl_tmp_.dev_ptr);
                     float* im3 = ic3 + 3 * B;
                     float* gt3 = im3 + 3 * B;
-                    k1_loop_ctrl_rms3<<<dim3(3, B), 256, 0, stream_>>>(src_p, msgs, ic3, im3, B, D);
+                    if (!r9700_ctrl_rms_done) {
+                        k1_loop_ctrl_rms3<<<dim3(3, B), 256, 0, stream_>>>(src_p, msgs, ic3, im3, B, D);
+                    }
                     if (all_bf) {
                         Ptr3 wd{{bf16_ptr(c0 + ".down_weight"), bf16_ptr(c1 + ".down_weight"), bf16_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{bf16_ptr(c0 + ".gain_weight"), bf16_ptr(c1 + ".gain_weight"), bf16_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{bf16_ptr(c0 + ".forget_weight"), bf16_ptr(c1 + ".forget_weight"), bf16_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<true><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64 && (c_.gate_rank & 7) == 0) {
+                            if (r9700_qkv_nq && D == 2304 && r9700_->d_sync_cnt.dev_ptr && r9700_->d_ctrl_ss.dev_ptr) {
+                                FPtr3 nw_p = is_swa
+                                    ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                                    : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                                r9700::k_r9700_loop_ctrl_up_norm_quant<true, 3, 0><<<dim3(36, B, 3), 256, 0, stream_>>>(
+                                    src_p, msgs, 0, gt3, wg, wf, dst_p, nw_p,
+                                    reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr),
+                                    reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr),
+                                    reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr),
+                                    nullptr, reinterpret_cast<float*>(r9700_->d_ctrl_ss.dev_ptr),
+                                    reinterpret_cast<uint32_t*>(r9700_->d_sync_cnt.dev_ptr),
+                                    B, D, c_.gate_rank, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                                attn_norm_done = true;
+                                r9700_qkv_already_quant = true;
+                            } else {
+                                r9700::k_r9700_loop_ctrl_up_fast<true, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
+                                    src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                            }
+                        } else {
+                            k1_loop_ctrl_up3<true><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
+                                src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        }
                     } else {
                         Ptr3 wd{{f32_ptr(c0 + ".down_weight"), f32_ptr(c1 + ".down_weight"), f32_ptr(c2 + ".down_weight")}};
                         Ptr3 wg{{f32_ptr(c0 + ".gain_weight"), f32_ptr(c1 + ".gain_weight"), f32_ptr(c2 + ".gain_weight")}};
                         Ptr3 wf{{f32_ptr(c0 + ".forget_weight"), f32_ptr(c1 + ".forget_weight"), f32_ptr(c2 + ".forget_weight")}};
                         k1_loop_ctrl_down_hiocc3<false><<<dim3(c_.gate_rank, B, 3), 256, 0, stream_>>>(
                             src_p, msgs, ic3, im3, wd, gt3, B, D, c_.gate_rank);
-                        k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
-                            src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        if (r9700_v2() && !exact_rows_ && c_.gate_rank <= 64) {
+                            r9700::k_r9700_loop_ctrl_up_fast<false, 3><<<dim3((D + 63) / 64, B, 3), 256, 0, stream_>>>(
+                                src_p, msgs, 0, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        } else {
+                            k1_loop_ctrl_up3<false><<<dim3((D + 63) / 64, B, 3), 64, 0, stream_>>>(
+                                src_p, msgs, gt3, wg, wf, dst_p, B, D, c_.gate_rank);
+                        }
                     }
                 } else {
                     if (batch3_ctrl && is_swa) {
@@ -9253,7 +14171,18 @@ private:
             }
 
             if (!attn_norm_done) {
-                if (has_msgs && (D & 3) == 0) {
+                if (has_msgs && r9700_qkv_nq) {
+                    int8_t* xq = reinterpret_cast<int8_t*>(r9700_->d_x_q8_pin.dev_ptr);
+                    float*  xs = reinterpret_cast<float*>(r9700_->d_x_sc_pin.dev_ptr);
+                    float*  xp = reinterpret_cast<float*>(r9700_->d_x_pin_v.dev_ptr);
+                    FPtr3 nw_p = is_swa
+                        ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
+                        : FPtr3{{f32_ptr(p + ".q_input_norm.weight"), f32_ptr(p + ".k_input_norm.weight"), f32_ptr(p + ".v_input_norm.weight")}};
+                    r9700::k_r9700_rms_norm_quant_q8pin<3, 0><<<dim3(3, B), 256, 0, stream_>>>(
+                        FPtr3{{q_in, in1, in2}}, nw_p, MutFPtr3{{q_in, in1, in2}},
+                        xq, xs, xp, nullptr, B, D, r9700_->q8_qkvrg[ip].pin_col, c_.rms_eps);
+                    r9700_qkv_already_quant = true;
+                } else if (has_msgs && (D & 3) == 0) {
                     MutFPtr3 io_p{{q_in, in1, in2}};
                     FPtr3 nw_p = is_swa
                         ? FPtr3{{f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight"), f32_ptr(p + ".attn_norm.weight")}}
@@ -9269,6 +14198,7 @@ private:
                     k_rms_norm_rows3<<<dim3(3, B), 256, 0, stream_>>>(io_p, nw_p, B, D, c_.rms_eps);
                 }
             }
+            (void)r9700_qkv_already_quant;
 
             const int r_dim = c_.n_head * c_.d_rel;
             bool sink_done = false;
@@ -9778,9 +14708,15 @@ private:
         static const bool v = [] { const char* e = std::getenv("STRATA_INK_R9700_FP8_TAPS"); return e && e[0] == '1'; }();
         return v;
     }
-    // may the step's tapped layers run in FP8? (rows > 16 from at least two slots, or the explicit switch)
+    // may the step's tapped layers run in FP8? (rows > 16 from at least two slots, or Q8+per32-FP8 v2 path, or explicit switch)
     bool r9700_taps_fp8_rows_ok(const StepBatch& batch) const {
-        if (r9700_taps_fp8_env()) return true;
+        static const int env_override = [] {
+            const char* e = std::getenv("STRATA_INK_R9700_FP8_TAPS");
+            return (e && *e) ? std::atoi(e) : -1;
+        }();
+        if (env_override == 1) return true;
+        if (env_override == 0) return false;
+        if (r9700_v2() && r9700_->q8_trunk_ready && r9700_->cfg.kcoal_moe) return true;
         if (max_slots_ <= 16 || batch.n_tokens <= 16) return false;
         for (int b = 1; b < batch.n_tokens; ++b) if (batch.slot_ids[b] != batch.slot_ids[0]) return true;
         return false;
@@ -9788,6 +14724,374 @@ private:
     bool r9700_fp8_keeps_layer(int il) const { return r9700_tap_layer(il) && !r9700_taps_fp8_now_; }
     std::unordered_set<const void*> r9700_tap_ws_;   // bf16 weight pointers of the tapped layers that were also converted to FP8 (only with more than 16 slots)
     bool r9700_taps_fp8_now_ = false;
+
+    // ---- elastic K/V: where the chunks come from ----
+    static size_t kv_free_floor_bytes() {
+        size_t floor_b = 256ULL << 20;   // the card keeps this much free for the driver, the desktop and the next allocations
+        if (const char* e = std::getenv("STRATA_INK_KV_FLOOR_MIB")) {
+            const long v = std::strtol(e, nullptr, 10);
+            if (v >= 0 && v <= 8192) floor_b = static_cast<size_t>(v) << 20;
+        }
+        return floor_b;
+    }
+
+    strata::core::VmmChunk kv_take_chunk() {
+        if (kv_spare_.empty()) return 0;
+        const strata::core::VmmChunk h = kv_spare_.back();
+        kv_spare_.pop_back();
+        return h;
+    }
+
+    // Moves the chunks the pool gave up (donated by reclaim_chunks) to the K/V's list.
+    void kv_collect_donated() {
+        for (;;) {
+            const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+            if (h == 0) break;
+            kv_spare_.push_back(h);
+        }
+    }
+
+    // `n` chunks ready for the K/V: those already ready, then chunks of free memory above the floor, then the coldest experts. All or nothing is up to the
+    // caller (a short count is left ready for the next try).
+    bool kv_reserve_chunks(int64_t n, hipStream_t st, size_t headroom) {
+        if (static_cast<int64_t>(kv_spare_.size()) >= n) return true;
+        const uint64_t gran = strata::core::vmm_granularity();
+        if (gran == 0) return false;
+        int64_t need = n - static_cast<int64_t>(kv_spare_.size());
+        const size_t floor_b = std::max(kv_free_floor_bytes(), headroom);
+        size_t fr = 0, tot = 0;
+        if (hipMemGetInfo(&fr, &tot) == hipSuccess && fr > floor_b) {
+            int64_t spare = static_cast<int64_t>((fr - floor_b) / gran);
+            if (elastic_.active()) {
+                // the guard sees what the driver's number does not (other programs' memory on WDDM) and keeps its own low watermark
+                if (!elastic_guard_started_) { elastic_guard_started_ = true; elastic_guard_init(); }
+                if (vram_guard_.enabled()) spare = std::min<int64_t>(spare, static_cast<int64_t>(vram_guard_.spare_for_growth() / gran));
+            }
+            while (need > 0 && spare > 0) {
+                const strata::core::VmmChunk h = strata::core::vmm_chunk_new();
+                if (h == 0) break;
+                kv_spare_.push_back(h);
+                --need; --spare;
+            }
+        }
+        if (need > 0 && elastic_.active()) {
+            const int64_t got = shed_experts_for_chunks(need, st);
+            (void)got;
+            kv_collect_donated();
+            need = n - static_cast<int64_t>(kv_spare_.size());
+        }
+        return need <= 0;
+    }
+
+    // ---- elastic experts: leaving and returning ----
+    static uint64_t host_mem_available_bytes() {
+        uint64_t avail = 0;
+#ifdef __linux__
+        if (FILE* fp = std::fopen("/proc/meminfo", "r")) {
+            char key[64];
+            unsigned long long kb = 0;
+            char unit[32];
+            while (std::fscanf(fp, "%63[^:]: %llu %31s\n", key, &kb, unit) == 3) {
+                if (std::strcmp(key, "MemAvailable") == 0) { avail = kb * 1024ull; break; }
+            }
+            std::fclose(fp);
+        }
+#elif defined(_WIN32)
+        MEMORYSTATUSEX ms{};
+        ms.dwLength = sizeof(ms);
+        if (GlobalMemoryStatusEx(&ms)) avail = static_cast<uint64_t>(ms.ullAvailPhys);
+#endif
+        return avail;
+    }
+
+    bool elastic_have_evicted() const noexcept { return elastic_n_evicted_ > 0; }
+
+    // The host copy of the experts that leave: one pinned arena, sized from what the K/V can still ask for (and what the host can spare). A slot stays with its expert.
+    bool elastic_prepare_arena() {
+        if (h_elastic_arena_ != nullptr) return true;
+        if (elastic_arena_failed_) return false;
+        uint64_t kv_full = 0, kv_have = 0;
+        for (const auto& p : glob_pools_) {
+            if (!p.vmm) continue;
+            const uint64_t per_page = 2ull * p.page_bytes() + (p.is_fp8 ? 2ull * p.scale_page_bytes() : 0ull);
+            kv_full += static_cast<uint64_t>(p.vmm_max_pages) * per_page;
+            kv_have += static_cast<uint64_t>(p.cap_pages) * per_page;
+        }
+        size_t fr = 0, tot = 0;
+        (void)hipMemGetInfo(&fr, &tot);
+        const uint64_t floor_b = kv_free_floor_bytes();
+        const uint64_t free_above = fr > floor_b ? fr - floor_b : 0;
+        const uint64_t deficit = kv_full > kv_have + free_above ? kv_full - kv_have - free_above : 0;
+        uint64_t plan = std::min<uint64_t>(elastic_.reclaimable_bytes(), deficit + (1ull << 30));
+        plan = std::max<uint64_t>(plan, 1ull << 30);
+        if (const char* e = std::getenv("STRATA_INK_ELASTIC_HOST_GIB")) {
+            const long g = std::strtol(e, nullptr, 10);
+            if (g >= 1 && g <= 64) plan = static_cast<uint64_t>(g) << 30;
+        }
+        const uint64_t host_avail = host_mem_available_bytes();
+        if (host_avail > 0) plan = std::min<uint64_t>(plan, host_avail / 3);   // never take more than a third of the free RAM
+        plan = std::min<uint64_t>(plan, 24ull << 30);
+        plan = (plan + 255ull) & ~255ull;
+        void* p = nullptr;
+        while (plan >= (512ull << 20)) {
+            if (hipHostMalloc(&p, static_cast<size_t>(plan), hipHostMallocMapped) == hipSuccess && p != nullptr) break;
+            (void)hipGetLastError();
+            p = nullptr;
+            plan = (plan / 2 + 255ull) & ~255ull;
+        }
+        if (p == nullptr) {
+            elastic_arena_failed_ = true;
+            std::fprintf(stderr, "[ink-hip] elastic experts: no pinned host memory for the experts that would leave the card; the K/V spills to host as before\n");
+            return false;
+        }
+        void* dp = nullptr;
+        if (hipHostGetDevicePointer(&dp, p, 0) != hipSuccess || dp == nullptr) dp = p;   // unified addressing: the same address
+        h_elastic_arena_ = static_cast<uint8_t*>(p);
+        d_elastic_arena_ = static_cast<const uint8_t*>(dp);
+        elastic_arena_bytes_ = plan;
+        elastic_arena_used_ = 0;
+        elastic_arena_off_.assign(adj_dir_.size(), -1);
+        elastic_evicted_.assign(adj_dir_.size(), 0);
+        std::fprintf(stderr, "[ink-hip] elastic experts: pinned host copy %.2f GiB for the experts that leave the card\n", static_cast<double>(plan) / 1073741824.0);
+        return true;
+    }
+
+    // What leaving needs on the card (the swap buffer, the table of the step, the plan); the staging slots follow after the first chunks are freed.
+    bool elastic_prepare_device_small() {
+        if (elastic_small_ready_) return true;
+        elastic_slot_bytes_ = (elastic_max_body_ + 255ull) & ~255ull;
+        elastic_cold_ent_h_.assign(c_.n_phys, std::vector<ElasticColdEnt>(c_.n_experts, ElasticColdEnt{nullptr, 0u, 0u}));
+        elastic_cold_ent_d_.assign(c_.n_phys, GpuBuffer{});
+        elastic_cold_layer_.assign(c_.n_phys, 0);
+        elastic_layer_cold_n_.assign(c_.n_phys, 0);
+        if (d_exp_stage_.dev_ptr == nullptr && !hip_ok_log(alloc_gpu_buffer(d_exp_stage_, elastic_max_body_, false), "elastic swap buffer")) return false;
+        for (int il = 0; il < c_.n_phys; ++il) {
+            if (!hip_ok_log(alloc_gpu_buffer(elastic_cold_ent_d_[il], c_.n_experts * sizeof(ElasticColdEnt), false), "elastic cold table")) return false;
+            (void)hipMemsetAsync(elastic_cold_ent_d_[il].dev_ptr, 0, elastic_cold_ent_d_[il].bytes, stream_);
+        }
+        if (!hip_ok_log(alloc_gpu_buffer(d_elastic_step_, c_.n_experts * sizeof(GpuExpertDesc), false), "elastic step table") ||
+            !hip_ok_log(alloc_gpu_buffer(d_elastic_plan_, 64u * sizeof(int32_t), false), "elastic plan")) return false;
+        elastic_small_ready_ = true;
+        return true;
+    }
+
+    bool elastic_prepare_stage_slots() {
+        if (elastic_stage_ready_) return true;
+        if (!hip_ok_log(alloc_gpu_buffer(d_elastic_stage_, static_cast<size_t>(elastic_slots_) * elastic_slot_bytes_, false), "elastic staging slots")) return false;
+        (void)hipStreamSynchronize(stream_);
+        elastic_stage_ready_ = true;
+        return true;
+    }
+
+    static bool hip_ok_log(hipError_t e, const char* what) {
+        if (e == hipSuccess) return true;
+        (void)hipGetLastError();
+        std::fprintf(stderr, "[ink-hip] elastic experts: %s allocation failed: %s\n", what, hipGetErrorString(e));
+        return false;
+    }
+
+    void elastic_upload_layer(int il) {
+        (void)hipMemcpyAsync(d_layer_exps_[il].dev_ptr, h_layer_exps_[il].data(), h_layer_exps_[il].size() * sizeof(GpuExpertDesc), hipMemcpyHostToDevice, stream_);
+        (void)hipMemcpyAsync(elastic_cold_ent_d_[il].dev_ptr, elastic_cold_ent_h_[il].data(), elastic_cold_ent_h_[il].size() * sizeof(ElasticColdEnt), hipMemcpyHostToDevice, stream_);
+    }
+
+    // The experts of the arena that sit in the chunks to be given up: the hot ones move down (swap), the rest is copied to the host and turned off in the tables.
+    // Returns the number of chunks that went to the donor list of the pool.
+    int64_t elastic_reclaim(int64_t want_chunks) {
+        if (!elastic_.active() || want_chunks <= 0) return 0;
+        const auto& dir = adj_dir_;
+        uint8_t* arena = const_cast<uint8_t*>(expert_gpu_arena_.dev_ptr);
+        auto sync_fn = [&]() { (void)hipStreamSynchronize(stream_); };
+        auto swap_fn = [&](uint64_t off_a, uint64_t off_b, uint32_t bytes) -> bool {
+            if (d_exp_stage_.dev_ptr == nullptr || bytes > d_exp_stage_.bytes) return false;
+            if (hipMemcpyAsync(d_exp_stage_.dev_ptr, arena + off_a, bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
+            if (hipMemcpyAsync(arena + off_a, arena + off_b, bytes, hipMemcpyDeviceToDevice, stream_) != hipSuccess) return false;
+            return hipMemcpyAsync(arena + off_b, d_exp_stage_.dev_ptr, bytes, hipMemcpyDeviceToDevice, stream_) == hipSuccess;
+        };
+        auto publish_fn = [&](const std::vector<int>& evicted, const std::vector<std::pair<int, uint64_t>>& moved) {
+            std::vector<char> touched(c_.n_phys, 0);
+            for (const auto& mk : moved) {
+                const int key = mk.first;
+                const int il = key / c_.n_experts;
+                const int eid = dir[key].expert_id;
+                expert_gpu_offset_[key] = static_cast<size_t>(mk.second);
+                h_layer_exps_[il][eid].body = arena + mk.second;
+                touched[il] = 1;
+            }
+            for (const int key : evicted) {
+                const int il = key / c_.n_experts;
+                const int eid = dir[key].expert_id;
+                const size_t bytes = dir[key].body_bytes;
+                int64_t ao = elastic_arena_off_[key];
+                if (ao < 0) {
+                    ao = static_cast<int64_t>(elastic_arena_used_);
+                    elastic_arena_used_ += (bytes + 255ull) & ~255ull;
+                    elastic_arena_off_[key] = ao;
+                }
+                (void)hipMemcpyAsync(h_elastic_arena_ + ao, arena + expert_gpu_offset_[key], bytes, hipMemcpyDeviceToHost, stream_);
+                expert_gpu_offset_[key] = static_cast<size_t>(-1);
+                elastic_evicted_[key] = 1;
+                h_layer_exps_[il][eid].body = nullptr;   // dn_offset and the codes stay: the staged copy has the same layout
+                elastic_cold_ent_h_[il][eid] = ElasticColdEnt{d_elastic_arena_ + ao, static_cast<uint32_t>(bytes), 0u};
+                ++elastic_n_evicted_;
+                ++elastic_evicted_total_;
+                ++elastic_layer_cold_n_[il];
+                elastic_cold_layer_[il] = 1;
+                layer_all_gpu_[il] = false;
+                touched[il] = 1;
+            }
+            for (int il = 0; il < c_.n_phys; ++il) if (touched[il]) elastic_upload_layer(il);
+        };
+        return elastic_.reclaim_chunks(want_chunks, /*release_to_os=*/false, sync_fn, swap_fn, publish_fn);
+    }
+
+    // The K/V asks for `need` chunks: take them from the coldest experts. The first time, a little more is taken and handed to the OS, and what leaving
+    // needs on the card (the staging slots) is allocated out of it: nothing is set aside in advance. Returns the chunks now donated for the K/V.
+    int64_t shed_experts_for_chunks(int64_t need, hipStream_t /*st*/) {
+        if (!elastic_.active() || elastic_off_ || need <= 0) return 0;
+        const uint64_t gran = strata::core::vmm_granularity();
+        if (!elastic_prepare_arena() || !elastic_prepare_device_small()) { elastic_off_ = true; return 0; }
+        int64_t extra = 0;
+        if (!elastic_stage_ready_) extra = static_cast<int64_t>((static_cast<uint64_t>(elastic_slots_) * elastic_slot_bytes_ + gran - 1) / gran) + 3;
+        int64_t want = need + extra;
+        // the host copy must have room for what could leave (new experts only; a returning expert keeps its slot)
+        const uint64_t room = elastic_arena_bytes_ > elastic_arena_used_ ? elastic_arena_bytes_ - elastic_arena_used_ : 0;
+        const int64_t fit = room > 2ull * elastic_slot_bytes_ ? static_cast<int64_t>((room - 2ull * elastic_slot_bytes_) / gran) : 0;
+        if (fit < want) {
+            if (fit < need) return 0;
+            want = fit;
+            extra = std::min<int64_t>(extra, want - need);
+        }
+        const int64_t got = elastic_reclaim(want);
+        if (got <= 0) return 0;
+        invalidate_graph();   // the layers that lost experts take other branches; a graph captured before holds the old ones
+        int64_t kept = got;
+        if (extra > 0) {
+            // hand `extra` chunks to the OS and allocate the staging slots; more chunks are freed when the driver still says no
+            int64_t freed = 0;
+            for (int tries = 0; tries < 8 && !elastic_stage_ready_; ++tries) {
+                for (; freed < extra + tries * 2 && kept > 0; ++freed) {
+                    const strata::core::VmmChunk h = elastic_.take_donated_chunk();
+                    if (h == 0) break;
+                    strata::core::vmm_chunk_free(h);
+                    --kept;
+                }
+                if (elastic_prepare_stage_slots()) break;
+            }
+            if (!elastic_stage_ready_) std::fprintf(stderr, "[ink-hip] elastic experts: no room for the staging slots; decode runs the host-copy path (not bit-identical) for the layers that lost experts\n");
+        }
+        std::fprintf(stderr, "[ink-hip] elastic experts: %lld chunks (%.0f MiB) of the coldest experts go to the K/V; %zu experts are off the card now\n",
+                     static_cast<long long>(kept), static_cast<double>(kept) * static_cast<double>(gran) / 1048576.0, elastic_n_evicted_);
+        return kept;
+    }
+
+    // Chunks the K/V gives back (the conversation ended): the experts come back into them, read from the host copy.
+    int64_t elastic_regrow(int64_t add_chunks, bool allow_os = false) {
+        if (!elastic_.active() || elastic_n_evicted_ == 0 || add_chunks <= 0) return 0;
+        const auto& dir = adj_dir_;
+        uint8_t* arena = const_cast<uint8_t*>(expert_gpu_arena_.dev_ptr);
+        auto reload = [&](int key, uint64_t off, uint32_t bytes) -> bool {
+            if (key < 0 || static_cast<size_t>(key) >= elastic_arena_off_.size() || elastic_arena_off_[key] < 0) return false;
+            return hipMemcpyAsync(arena + off, h_elastic_arena_ + elastic_arena_off_[key], bytes, hipMemcpyHostToDevice, stream_) == hipSuccess;
+        };
+        auto sync_fn = [&]() { (void)hipStreamSynchronize(stream_); };
+        auto publish_fn = [&](const std::vector<std::pair<int, uint64_t>>& restored) {
+            std::vector<char> touched(c_.n_phys, 0);
+            for (const auto& rk : restored) {
+                const int key = rk.first;
+                const int il = key / c_.n_experts;
+                const int eid = dir[key].expert_id;
+                expert_gpu_offset_[key] = static_cast<size_t>(rk.second);
+                elastic_evicted_[key] = 0;
+                h_layer_exps_[il][eid].body = arena + rk.second;
+                elastic_cold_ent_h_[il][eid] = ElasticColdEnt{nullptr, 0u, 0u};
+                if (elastic_n_evicted_ > 0) --elastic_n_evicted_;
+                if (elastic_layer_cold_n_[il] > 0) --elastic_layer_cold_n_[il];
+                touched[il] = 1;
+            }
+            for (int il = 0; il < c_.n_phys; ++il) {
+                if (!touched[il]) continue;
+                if (elastic_layer_cold_n_[il] == 0) { elastic_cold_layer_[il] = 0; layer_all_gpu_[il] = true; }
+                elastic_upload_layer(il);
+            }
+        };
+        const int64_t got = elastic_.regrow_chunks(add_chunks, /*allow_os_alloc=*/allow_os, reload, sync_fn, publish_fn);
+        if (got > 0) invalidate_graph();
+        if (got > 0) std::fprintf(stderr, "[ink-hip] elastic experts: %lld chunks back to the experts; %zu experts are off the card\n", static_cast<long long>(got), elastic_n_evicted_);
+        return got;
+    }
+
+    // ---- live VRAM pressure (strata/platform/vram_guard.hpp): another program took memory, or gave it back ----
+    // Shed: idle chunks first, then the coldest experts (copied to the host first); the chunks go back to the OS. MayReclaim (only for what was shed): the experts come
+    // back into chunks taken from the OS again. Polled once per batch (one clock read between samples).
+    void elastic_guard_init() {
+        if (!elastic_.active()) return;
+        strata::platform::VramGuardConfig c = strata::platform::make_hip_config(gpu0_id_ >= 0 ? gpu0_id_ : 0);
+        c.chunk_bytes = strata::core::vmm_granularity();
+        if (vram_guard_.init(c)) {
+            std::fprintf(stderr, "[ink-hip] VRAM guard on: %s (low %llu MiB, target %llu MiB, high %llu MiB)\n", vram_guard_.status(),
+                         static_cast<unsigned long long>(vram_guard_.low_bytes() >> 20), static_cast<unsigned long long>(vram_guard_.target_bytes() >> 20),
+                         static_cast<unsigned long long>(vram_guard_.high_bytes() >> 20));
+        }
+    }
+
+    void elastic_guard_poll() {
+        if (!elastic_guard_started_) { elastic_guard_started_ = true; elastic_guard_init(); }
+        if (!vram_guard_.enabled() || !elastic_.active() || elastic_off_) return;
+        const uint64_t g = strata::core::vmm_granularity();
+        if (g == 0) return;
+        const strata::platform::VramAdvice adv = vram_guard_.poll(elastic_shed_bytes_);
+        static const bool guard_dbg = [] { const char* e = std::getenv("STRATA_INK_GUARD_DEBUG"); return e && e[0] == '1'; }();
+        if (guard_dbg && adv.snap.source != 0) {
+            std::fprintf(stderr, "[ink-hip] guard sample: headroom %.0f MiB (driver free %.0f MiB) advice %d bytes %llu shed_total %.0f MiB\n",
+                         static_cast<double>(adv.snap.headroom_bytes) / 1048576.0, static_cast<double>(adv.snap.driver_free) / 1048576.0, adv.kind,
+                         static_cast<unsigned long long>(adv.bytes), static_cast<double>(elastic_shed_bytes_) / 1048576.0);
+        }
+        if (adv.kind == strata::platform::VramAdvice::Shed) {
+            const int64_t want = static_cast<int64_t>(adv.bytes / g);
+            int64_t done = 0;
+            while (done < want && !kv_spare_.empty()) { strata::core::vmm_chunk_free(kv_take_chunk()); ++done; }   // idle chunks first
+            if (done < want) {
+                const int64_t got = shed_experts_for_chunks(want - done, stream_);
+                kv_collect_donated();
+                for (int64_t i = 0; i < got && !kv_spare_.empty(); ++i) strata::core::vmm_chunk_free(kv_take_chunk());
+                done += got;
+            }
+            elastic_shed_bytes_ += static_cast<uint64_t>(done) * g;
+            vram_guard_.report_applied(static_cast<uint64_t>(done) * g, 0);
+            std::fprintf(stderr, "[ink-hip] VRAM pressure (headroom %.0f MiB): %.0f MiB of experts / idle chunks went back to the OS (%.0f MiB shed in all)\n",
+                         static_cast<double>(adv.snap.headroom_bytes) / 1048576.0, static_cast<double>(done * static_cast<int64_t>(g)) / 1048576.0,
+                         static_cast<double>(elastic_shed_bytes_) / 1048576.0);
+        } else if (adv.kind == strata::platform::VramAdvice::MayReclaim && elastic_shed_bytes_ > 0) {
+            const int64_t want = static_cast<int64_t>(std::min<uint64_t>(adv.bytes, elastic_shed_bytes_) / g);
+            const int64_t got = elastic_regrow(want, /*allow_os=*/true);
+            elastic_shed_bytes_ -= std::min<uint64_t>(elastic_shed_bytes_, static_cast<uint64_t>(got) * g);
+            vram_guard_.report_applied(0, static_cast<uint64_t>(got) * g);
+            if (got > 0) std::fprintf(stderr, "[ink-hip] memory is free again (headroom %.0f MiB): %.0f MiB of experts are back on the card (%.0f MiB still shed)\n",
+                                      static_cast<double>(adv.snap.headroom_bytes) / 1048576.0, static_cast<double>(got * static_cast<int64_t>(g)) / 1048576.0,
+                                      static_cast<double>(elastic_shed_bytes_) / 1048576.0);
+        }
+    }
+
+    // A conversation ended and no slot holds a K/V page any more: the global K/V returns to its start size and the freed chunks go back to the experts.
+    void elastic_trim_kv_and_regrow(int resetting_slot = -1) {
+        if (!elastic_.active() || elastic_n_evicted_ == 0 || !kv_vmm_on_) return;
+        for (int s = 0; s < max_slots_; ++s) if (s != resetting_slot && slots_[s].allocated) return;
+        const int keep_pages = std::max(1, 8192 / kKvPageTokens);
+        int64_t freed = 0;
+        for (auto& p : glob_pools_) {
+            if (!p.vmm || p.host_offload) continue;
+            p.used_pages = 0;
+            p.free_pages.clear();
+            freed += p.trim_vmm(keep_pages, [&](strata::core::VmmChunk h) { kv_spare_.push_back(h); });
+        }
+        if (freed <= 0) return;
+        int64_t n = 0;
+        for (const strata::core::VmmChunk h : kv_spare_) { elastic_.donate_chunk(h); ++n; }
+        kv_spare_.clear();
+        elastic_regrow(n);
+        kv_collect_donated();   // chunks the experts did not need stay ready for the K/V
+    }
 
     void cleanup() {
         invalidate_graph();
@@ -9859,7 +15163,15 @@ private:
         static_sconv_.clear(); d_msg_queries_.clear(); dspark_bf16_.clear(); dspark_f32_.clear();
         d_layer_exps_.clear(); h_layer_exps_.clear();
         adj_dir_.clear();
-        free_gpu_buffer(expert_gpu_arena_); free_gpu_buffer(d_exp_stage_);
+        if (elastic_.active()) { expert_gpu_arena_ = GpuBuffer{}; elastic_.release(); } else { free_gpu_buffer(expert_gpu_arena_); }
+        for (strata::core::VmmChunk h : kv_spare_) strata::core::vmm_chunk_free(h);
+        kv_spare_.clear();
+        for (auto& b : elastic_cold_ent_d_) free_gpu_buffer(b);
+        elastic_cold_ent_d_.clear(); elastic_cold_ent_h_.clear();
+        free_gpu_buffer(d_elastic_stage_); free_gpu_buffer(d_elastic_step_); free_gpu_buffer(d_elastic_plan_);
+        if (h_elastic_arena_) { (void)hipHostFree(h_elastic_arena_); h_elastic_arena_ = nullptr; d_elastic_arena_ = nullptr; }
+        elastic_n_evicted_ = 0; elastic_small_ready_ = elastic_stage_ready_ = false;
+        free_gpu_buffer(d_exp_stage_);
         free_gpu_buffer(d_exp_w13_f16_); free_gpu_buffer(d_exp_w2_f16_);
         free_gpu_buffer(d_dspark_state_); free_gpu_buffer(d_dspark_state2_); free_gpu_buffer(d_dspark_latent_);
         free_gpu_buffer(d_dspark_corr_); free_gpu_buffer(d_dspark_toks_);
@@ -9975,6 +15287,10 @@ private:
         ~ExactRowsScope() { f = old; }
     };
     int blaslt_moe_min_b_ = 999999;
+    // STRATA_INK_TOPUP_MOE / STRATA_INK_TOPUP_MAXB: 8-wave int8 grouped MoE for prefill chunks 64 <= B <= topup_maxb_
+    bool topup_moe_ = false;
+    int topup_maxb_ = 256;
+    bool topup_moe_on(int B) const { return topup_moe_ && B >= 64 && B <= topup_maxb_; }
     bool use_i8_moe_wmma_ = true;
     KvDtype default_kv_dtype_ = KvDtype::FP16;
     bool has_dspark_ = false;
@@ -10028,6 +15344,75 @@ private:
     size_t vram_experts_loaded_ = 0;
     size_t ram_experts_loaded_ = 0;
 
+    // Elastic memory (ink_elastic_sec4.hpp): the expert arena as a virtual-memory pool and the global K/V that grows through chunks.
+    strata::ink::InkElasticSec4Pool elastic_;
+    bool kv_vmm_on_ = false;
+    std::vector<strata::core::VmmChunk> kv_spare_;   // chunks made ready for the K/V (donated by the pool, or created above the free floor), not mapped yet
+    struct KvSrcImpl final : KvChunkSource {
+        HipBackend* b;
+        explicit KvSrcImpl(HipBackend* p) : b(p) {}
+        bool reserve_chunks(int64_t n, hipStream_t st, size_t headroom) override { return b->kv_reserve_chunks(n, st, headroom); }
+        strata::core::VmmChunk take_chunk() override { return b->kv_take_chunk(); }
+    };
+    KvSrcImpl kv_src_{this};
+    // Experts that left the card (see shed_experts_for_chunks). A layer that lost experts has layer_all_gpu_ false; a decode visit (B == 1) stages the router's cold picks
+    // inside the fast path (k_elastic_stage_*), any other visit takes the host-copy path of the hybrid layers (batched, exact GPU compute after a copy-in).
+    size_t elastic_max_body_ = 0;
+    bool elastic_off_ = false;
+    bool elastic_arena_failed_ = false;
+    bool elastic_small_ready_ = false;
+    bool elastic_stage_ready_ = false;
+    int elastic_slots_ = 8;              // top_k: one decode visit picks at most 8 experts
+    size_t elastic_slot_bytes_ = 0;
+    size_t elastic_n_evicted_ = 0;       // experts off the card now
+    uint64_t elastic_evicted_total_ = 0;
+    uint8_t* h_elastic_arena_ = nullptr;
+    const uint8_t* d_elastic_arena_ = nullptr;
+    uint64_t elastic_arena_bytes_ = 0;
+    uint64_t elastic_arena_used_ = 0;
+    std::vector<int64_t> elastic_arena_off_;    // per directory index: its slot in the host copy (-1 none yet)
+    std::vector<uint8_t> elastic_evicted_;      // per directory index: off the card now
+    std::vector<std::vector<ElasticColdEnt>> elastic_cold_ent_h_;
+    std::vector<GpuBuffer> elastic_cold_ent_d_;
+    std::vector<uint8_t> elastic_cold_layer_;   // per layer: some expert is off the card
+    std::vector<int> elastic_layer_cold_n_;
+    GpuBuffer d_elastic_stage_, d_elastic_step_, d_elastic_plan_;
+    strata::platform::VramGuard vram_guard_;
+    uint64_t elastic_shed_bytes_ = 0;    // bytes of experts / chunks given back to the OS because other programs needed the memory
+    bool elastic_guard_started_ = false;
+    int elastic_test_evict_mib_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_TEST_EVICT_MIB"); return e ? std::atoi(e) : 0; }();
+    bool elastic_multi_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_MULTI"); return e && e[0] == '0'; }();   // test: cold layers of prompt batches take the host-copy path
+    bool elastic_stage_off_ = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_STAGE"); return e && e[0] == '0'; }();   // test: no staging in the fast path (cold layers take the host-copy path)
+
+    // The host copy of an expert that is not on the card (RAM bodies of the hybrid tier, or the pinned copy of an expert that left); nullptr when none.
+    const uint8_t* host_body_of(int dir_idx) const {
+        if (dir_idx < 0) return nullptr;
+        if (static_cast<size_t>(dir_idx) < expert_ram_bodies_.size() && !expert_ram_bodies_[dir_idx].empty()) return expert_ram_bodies_[dir_idx].data();
+        if (static_cast<size_t>(dir_idx) < elastic_evicted_.size() && elastic_evicted_[dir_idx]) return h_elastic_arena_ + elastic_arena_off_[dir_idx];
+        return nullptr;
+    }
+
+    // Can this decode visit run the layer's fast path although it lost experts (the cold picks are staged inside the visit)?
+    // Prompt-sized batch (the routed rows fill the experts): the cold experts of the layer are computed in extra passes of the batched MoE kernels (see the epass loop).
+    bool elastic_multipass_ok(int il, int B) const {
+        return B >= 16 && elastic_stage_ready_ && !elastic_stage_off_ && !elastic_multi_off_ && il >= 0 && static_cast<size_t>(il) < elastic_cold_layer_.size() && elastic_cold_layer_[il] != 0;
+    }
+    bool elastic_stageable(int il, int B) const {
+        return B == 1 && elastic_stage_ready_ && !elastic_stage_off_ && il >= 0 && static_cast<size_t>(il) < elastic_cold_layer_.size() && elastic_cold_layer_[il] != 0;
+    }
+
+    // The table the MoE kernels of layer `ip` read in this visit: the layer's own, or (B == 1, experts off the card) the step table with the router's cold picks staged.
+    const GpuExpertDesc* moe_exps_table(int ip, const int32_t* tk_i, int B, hipStream_t s) {
+        const GpuExpertDesc* base = reinterpret_cast<const GpuExpertDesc*>(d_layer_exps_[ip].dev_ptr);
+        if (!elastic_stageable(ip, B)) return base;
+        k_elastic_stage_plan<<<1, 128, 0, s>>>(base, reinterpret_cast<const ElasticColdEnt*>(elastic_cold_ent_d_[ip].dev_ptr), tk_i, c_.top_k,
+                                               reinterpret_cast<GpuExpertDesc*>(d_elastic_step_.dev_ptr), reinterpret_cast<int32_t*>(d_elastic_plan_.dev_ptr),
+                                               d_elastic_stage_.dev_ptr, elastic_slot_bytes_, elastic_slots_, c_.n_experts);
+        k_elastic_stage_copy<<<dim3(16, elastic_slots_), 256, 0, s>>>(reinterpret_cast<const ElasticColdEnt*>(elastic_cold_ent_d_[ip].dev_ptr),
+                                                                       reinterpret_cast<const int32_t*>(d_elastic_plan_.dev_ptr), d_elastic_stage_.dev_ptr, elastic_slot_bytes_);
+        return reinterpret_cast<const GpuExpertDesc*>(d_elastic_step_.dev_ptr);
+    }
+
     std::vector<VisitKvPool> swa_pools_;
     std::vector<VisitKvPool> glob_pools_;
     GpuBuffer d_sconv_k_all_, d_sconv_v_all_, d_sconv_attn_all_, d_sconv_mlp_all_;
@@ -10044,13 +15429,38 @@ private:
         uint8_t* h_v = nullptr;
         uint8_t* h_ks = nullptr;    // FP8 KV: per-token scales of the same pages
         uint8_t* h_vs = nullptr;
+        GpuBuffer d_k, d_v, d_ks, d_vs;  // optional VRAM checkpoint on single-slot R9700 (0.45 ms D2D vs 38 ms PCIe!)
+        bool on_dev = false;
         size_t kv_bytes = 0;
         size_t sc_bytes = 0;
         GpuBuffer sc_k, sc_v, sc_attn, sc_mlp;  // ShortConv state [n_visits, 3, C]
 
         static void host_free(uint8_t*& p) noexcept { if (p) { (void)hipHostFree(p); p = nullptr; } }
+        bool alloc_dev(size_t kvb, size_t scb) noexcept {
+            if (on_dev && kvb == kv_bytes && scb == sc_bytes && d_k.dev_ptr && d_v.dev_ptr) return true;
+            size_t vfree = 0, vtot = 0;
+            if (hipMemGetInfo(&vfree, &vtot) != hipSuccess || vfree < kvb * 2u + scb * 2u + (1536ULL << 20)) return false;
+            host_free(h_k); host_free(h_v); host_free(h_ks); host_free(h_vs);
+            free_gpu_buffer(d_k); free_gpu_buffer(d_v); free_gpu_buffer(d_ks); free_gpu_buffer(d_vs);
+            on_dev = false;
+            kv_bytes = sc_bytes = 0;
+            if (alloc_gpu_buffer(d_k, kvb, false) != hipSuccess ||
+                alloc_gpu_buffer(d_v, kvb, false) != hipSuccess ||
+                (scb && alloc_gpu_buffer(d_ks, scb, false) != hipSuccess) ||
+                (scb && alloc_gpu_buffer(d_vs, scb, false) != hipSuccess)) {
+                (void)hipGetLastError();
+                free_gpu_buffer(d_k); free_gpu_buffer(d_v); free_gpu_buffer(d_ks); free_gpu_buffer(d_vs);
+                return false;
+            }
+            on_dev = true;
+            kv_bytes = kvb;
+            sc_bytes = scb;
+            return true;
+        }
         bool alloc_host(size_t kvb, size_t scb) noexcept {
-            if (kvb == kv_bytes && scb == sc_bytes && h_k) return true;
+            if (!on_dev && kvb == kv_bytes && scb == sc_bytes && h_k) return true;
+            free_gpu_buffer(d_k); free_gpu_buffer(d_v); free_gpu_buffer(d_ks); free_gpu_buffer(d_vs);
+            on_dev = false;
             host_free(h_k); host_free(h_v); host_free(h_ks); host_free(h_vs);
             kv_bytes = sc_bytes = 0;
             if (hipHostMalloc(reinterpret_cast<void**>(&h_k), kvb, hipHostMallocDefault) != hipSuccess ||
@@ -10067,6 +15477,8 @@ private:
         }
         void release() noexcept {
             host_free(h_k); host_free(h_v); host_free(h_ks); host_free(h_vs);
+            free_gpu_buffer(d_k); free_gpu_buffer(d_v); free_gpu_buffer(d_ks); free_gpu_buffer(d_vs);
+            on_dev = false;
             kv_bytes = sc_bytes = 0;
             free_gpu_buffer(sc_k); free_gpu_buffer(sc_v); free_gpu_buffer(sc_attn); free_gpu_buffer(sc_mlp);
             phys.clear();
@@ -10124,6 +15536,8 @@ private:
     uint64_t tctx_graph_gen_[9]{};
     int tctx_graph_B_[9]{};
     std::unique_ptr<r9700::R9700State> r9700_;
+    std::string r9700_cand_note_;   // the start-up note on the candidate rows, printed with the chunk line
+    int r9700_chunk_pending_ = 0;   // default-set big prefill chunk waiting for the VRAM guard after the load (0: decided)
     std::unique_ptr<StrixHaloState> halo_;
 };
 
@@ -10134,3 +15548,10 @@ std::unique_ptr<InkBackend> make_hip_backend() {
 }
 
 }  // namespace ink2
+
+// The ROCm 6+ virtual memory ranges (hipMemAddressReserve / hipMemCreate / hipMemMap) of the elastic K/V and expert pool: core/vmm.cpp is compiled
+// into this object, so the HIP package needs no extra object and no change to the packaging scripts. Its HIP branch is selected by STRATA_USE_HIP
+// (set for this include only); it reports "not available" on ROCm older than 6, on gfx906 and when STRATA_HIP_VMM=0.
+#define STRATA_USE_HIP 1
+#include "../../core/vmm.cpp"
+#undef STRATA_USE_HIP

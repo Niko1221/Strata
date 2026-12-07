@@ -32,8 +32,8 @@ export function createHttpTransport(fetchImpl: typeof fetch = (...args) => fetch
         return { rev: Number(data.rev) || 0, session: data.session };
       } catch (e) { if (isTransportError(e) && (e as TransportError).status === 404) return null; throw e; }
     },
-    async put(id, text, baseRev) {
-      const res = await call('PUT', `/api/chats/${encodeURIComponent(id)}`, { body: text, headers: { 'content-type': 'application/json', ...(baseRev !== null ? { 'x-strata-base-rev': String(baseRev) } : {}) } });
+    async put(id, text, baseRev, opts) {
+      const res = await call('PUT', `/api/chats/${encodeURIComponent(id)}`, { body: text, headers: { 'content-type': 'application/json', ...(baseRev !== null ? { 'x-strata-base-rev': String(baseRev) } : {}), ...(opts?.durable === false ? { 'x-strata-save-mode': 'checkpoint' } : {}) } });
       const data = await res.json() as { rev: number; conflict?: boolean };
       return { rev: Number(data.rev) || 0, conflict: data.conflict === true };
     },

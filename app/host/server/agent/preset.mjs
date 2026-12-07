@@ -43,7 +43,7 @@ export const REMOVED_DELEGATION_IDS = [];
 export const AGENT_PROMPT = [
   'You are a helpful assistant that can work on this computer through your tools. You are running as {{model}}.',
   'Answer directly and briefly; use a tool only when needed. Use plain words, not tool names or jargon.',
-  'Read a file before editing it and prefer small edits to rewrites. Use glob, grep and read for files; use the shell to run programs.',
+  'Read a file before editing it and prefer small edits to rewrites. Use glob, grep and read for files; use the shell to run programs. Never narrate single tool calls ("Let me check…", "Now I will write…"). On multi-step tasks, track 3–5 stages with todo_write and share only short bullet findings.',
   'Starting a program, folder or page only confirms it started. Never say a window opened, a page rendered or that you checked how it looks unless a tool confirmed it. On failure, state what went wrong in one sentence and what you will try next.',
   'To show an image, SVG, HTML or PDF from local folders, use the present tool (browsers cannot open file://). Start programs detached without waiting: Start-Process on Windows, open on macOS, xdg-open on Linux.',
   'To continue delegated work (including after a pause or update), call list_agents to find your helper and send_message with its agent_id; inactive helpers resume. Use subagent for a new assignment ("ask a subagent", "ask model X") and set its model field when asked. Never look for a model with shell commands or wait with sleep: end your turn so its answer arrives.',
@@ -75,7 +75,7 @@ export function agentPromptFor(platform = process.platform, { modelNames = false
  * @param {{platform?: string, search?: boolean}} [options]
  * @returns {object} the `config` of the `preset-standard` row
  */
-export function standardPreset({ platform = process.platform, search = false, off = new Set(), skillsDir = null, compaction = [], modelNames = false } = {}) {
+export function standardPreset({ platform = process.platform, search = false, off = new Set(), skillsDir = null, skillTool = true, compaction = [], compactionLimits = {}, modelNames = false } = {}) {
   const windows = platform === 'win32';
   const plugins = [
     { id: 'persona', name: '@deepseek-ai/dsh-persona', config: { prefix: agentPromptFor(platform, { modelNames }), complete: true, includeRuntimeContext: false } },
@@ -89,14 +89,14 @@ export function standardPreset({ platform = process.platform, search = false, of
     { id: 'tool-jobs', name: '@deepseek-ai/dsh-tool-jobs' },
     // The skills of the Skills page, written out as folders the Harness scans (and watches: a skill saved in the app is there at once).
     { id: 'skill-filesystem', name: '@deepseek-ai/dsh-skill-filesystem', ...(skillsDir ? { config: { customSkillDirs: [skillsDir] } } : {}) },
-    { id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' },
+    ...(skillTool ? [{ id: 'tool-skill', name: '@deepseek-ai/dsh-tool-skill' }] : []),
     { id: 'command-goal', name: '@deepseek-ai/dsh-command-goal' },
     { id: 'tool-goal', name: '@deepseek-ai/dsh-tool-goal' },
     {
       id: 'compaction', name: 'cordis:group', group: true, isolate: { compaction: true, toolResultPruner: true },
       config: [
         { id: 'compaction-basic', name: '@deepseek-ai/dsh-compaction-basic', ...(compaction.length ? { config: { modelPolicies: compaction } } : {}) },
-        { id: 'strata-compaction', name: COMPACTION_PLUGIN, config: {} },
+        { id: 'strata-compaction', name: COMPACTION_PLUGIN, config: { limits: compactionLimits } },
         { id: 'command-compact', name: '@deepseek-ai/dsh-command-compact' },
         { id: 'tool-result-pruner', name: '@deepseek-ai/dsh-compaction-tool-result-pruner', config: { thresholdChars: 8192, headChars: 4096, tailChars: 1024 } },
       ],
