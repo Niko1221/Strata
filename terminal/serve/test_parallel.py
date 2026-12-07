@@ -1297,6 +1297,32 @@ class SlotRead(FakeEngineCase):
 
 
 
+class Q4TextBatch(FakeEngineCase):
+    def tokens(self, ids):
+        return [t for t in self.engine.generate_batched(list(ids), 64, {}, threading.Event()) if t is not None]
+
+    def test_opt_out_keeps_the_solo_path(self):
+        self.start(2)
+        self.engine.q4s_engine = True
+        with mock.patch.dict(os.environ, {"STRATA_Q4_TEXT_BATCH": "0"}):
+            self.tokens(b"first chat")
+        self.assertEqual(self.log.read_text().split()[0], "GEN")
+
+    def test_serial_alternation_keeps_two_slots_without_slot_read(self):
+        self.start(2)
+        self.engine.q4s_engine = True
+        a, b = list(b"a" * 600), list(b"b" * 600)
+        with mock.patch.dict(os.environ, {"STRATA_Q4_TEXT_BATCH": "1"}):
+            ra, rb = self.tokens(a), self.tokens(b)
+            self.tokens(a + ra + list(b" another question?"))
+            self.tokens(b + rb + list(b" another question?"))
+        commands = [line.split() for line in self.log.read_text().splitlines()]
+        self.assertEqual([cmd[0] for cmd in commands], ["BGEN"] * 4)
+        self.assertEqual([cmd[1] for cmd in commands[:2]], [cmd[1] for cmd in commands[2:]])
+        self.assertNotEqual(commands[0][1], commands[1][1])
+        self.assertTrue(all(cmd[3:] == ["0"] for cmd in commands))  # no overlap or slot_read
+
+
 class BatchDraftCounters(FakeEngineCase):
     """#5890: with --batch-mtp the engine's BDONE line carries the slot's own draft counters (drafts=<checked>:<kept>), and the response's
     draft_n / draft_n_accepted read them; an engine that does not say it leaves them as before."""
