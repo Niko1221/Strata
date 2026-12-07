@@ -1,0 +1,28 @@
+run,weights,chat,reasoning_effort,temperature,top_p,top_k,seed,note,tasks_passed,tasks,code_passed,code_tasks,analysis_passed,analysis_tasks,reasoning_tokens,output_tokens,wall_s_total,wall_s_max,finish_length
+u-off-t0,stock,empty,off,0,,,42,,10,21,6,9,4,12,0,6035,50,6.5,0
+u-high-t0,stock,empty,high,0,,,42,,18,21,7,9,11,12,65880,73312,602,108.1,0
+u-high-t06-s1,stock,empty,high,0.6,0.95,20,1,,19,21,7,9,12,12,72234,81912,703,118.6,0
+u-high-t06-s2,stock,empty,high,0.6,0.95,20,2,,17,21,7,9,10,12,60019,69135,580,112.4,0
+u-high-t07-s1,stock,empty,high,0.7,0.95,20,1,,16,21,5,9,11,12,76758,86535,734,115.8,0
+u-high-t07-s2,stock,empty,high,0.7,0.95,20,2,,19,21,8,9,11,12,77348,86488,734,114.3,0
+u-high-t10-s1,stock,empty,high,1.0,0.95,20,1,,18,21,7,9,11,12,69587,78909,689,121.3,0
+u-high-t10-s2,stock,empty,high,1.0,0.95,20,2,,18,21,7,9,11,12,82924,91643,816,120.9,0
+u-xhigh-t0,stock,empty,xhigh,0,,,42,,15,21,4,9,11,12,90765,99620,798,110.6,0
+u-F-high-t06-s1,stock,109K history,high,0.6,0.95,20,1,,17,21,7,9,10,12,50888,60002,742,129.0,0
+u-F-high-t06-s2,stock,109K history,high,0.6,0.95,20,2,,15,21,5,9,10,12,64851,75262,868,137.9,0
+x-sc117-S-high-t06-s1,abliterated,empty,high,0.6,0.95,20,1,,17,21,7,9,10,12,57428,66012,554,114.5,0
+x-sc117-S-high-t06-s2,abliterated,empty,high,0.6,0.95,20,2,,17,21,6,9,11,12,77681,86682,735,116.0,0
+x-sc117-S-high-t06-m2-s1,abliterated,empty,high,0.6,0.95,20,1,max_tokens 32000,18,21,8,9,10,12,69428,77752,658,218.6,0
+x-sc117-F-high-t06-s1,abliterated,109K history,high,0.6,0.95,20,1,,15,21,5,9,10,12,61151,71908,835,122.3,0
+x-sc117-F-high-t06-s2,abliterated,109K history,high,0.6,0.95,20,2,,18,21,7,9,11,12,75684,84128,963,129.1,0
+x-sc117-F-high-t06-s3,abliterated,109K history,high,0.6,0.95,20,3,,18,21,7,9,11,12,53766,65150,789,100.9,0
+x-sc117-F-high-t06-s4,abliterated,109K history,high,0.6,0.95,20,4,,18,21,7,9,11,12,59074,68626,825,132.0,0
+x-sc117-F-high-t0,abliterated,109K history,high,0,,,42,,17,21,7,9,10,12,77390,87621,939,119.1,0
+x-sc117-F-high-t0-rep,abliterated,109K history,high,0,,,42,repeat of the previous run,17,21,7,9,10,12,77390,87621,939,119.0,0
+x-sc117-F-high-t10-s1,abliterated,109K history,high,1.0,0.95,20,1,,17,21,6,9,11,12,57540,69632,859,140.4,0
+x-sc117-F-xhigh-t06-s1,abliterated,109K history,xhigh,0.6,0.95,20,1,,18,21,7,9,11,12,58534,68036,817,128.8,0
+x-sc117-F-high-t06-b6k-s1,abliterated,109K history,high,0.6,0.95,20,1,reasoning_budget_tokens 6000,15,21,5,9,10,12,48775,59636,732,81.0,0
+x-sc117-F-high-t06-b6k-s2,abliterated,109K history,high,0.6,0.95,20,2,reasoning_budget_tokens 6000,16,21,5,9,11,12,58948,67227,810,87.9,0
+x-sc117-F-high-t06-b3k-s1,abliterated,109K history,high,0.6,0.95,20,1,reasoning_budget_tokens 3000,15,21,5,9,10,12,35757,46485,620,73.4,0
+x-sc117-F-off-t0,abliterated,109K history,off,0,,,42,,8,21,5,9,3,12,0,7674,265,42.9,0
+x-sc117-F-off-t07-s1,abliterated,109K history,off,0.7,0.8,20,1,,7,21,5,9,2,12,0,8783,278,44.2,0
