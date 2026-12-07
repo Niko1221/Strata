@@ -248,6 +248,230 @@ __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slot
         table[i] = (int32_t) (i % n_slots);
 }
 
+// ================================ --kv-pool shared resident VRAM kernels ================================
+
+struct SharedResolveArgs {
+    SharedKvStreamMap map;
+    int owner[kKvResolveMaxGroups];
+    int first[kKvResolveMaxGroups];
+    int ntok[kKvResolveMaxGroups];
+    int ng;
+};
+static_assert(sizeof(SharedResolveArgs) <= 2048, "sm_86 4KB kernel param limit");
+
+struct SharedCopyArgs {
+    int32_t* ctl;
+    const int32_t* miss_owner;
+    const int32_t* miss_block;
+    const int32_t* miss_slot;
+    KvHostSlab* owner_slabs[kKvSharedMaxOwners];
+    uint8_t* dst[4];
+    int len[4];
+    int n_runs;
+    int slab_shift;
+    int slab_mask;
+};
+static_assert(sizeof(SharedCopyArgs) <= 2048, "sm_86 4KB kernel param limit");
+
+__global__ void __launch_bounds__(RT) resolve_shared_kernel(SharedResolveArgs a, const int32_t* __restrict__ ids,
+                                                            const int32_t* __restrict__ steps, int cap,
+                                                            int page_size) {
+    __shared__ int s_nmiss, s_overflow, s_lookups, s_cut;
+    __shared__ unsigned int s_overflow_mask;
+    __shared__ int warp_sums[32];
+    const SharedKvStreamMap m = a.map;
+    const int epoch = m.ctl[0] + 1;
+    if (threadIdx.x == 0) { s_nmiss = 0; s_overflow = 0; s_overflow_mask = 0u; s_lookups = 0; }
+    __syncthreads();
+
+    // 1. Walk all query rows across all active owner groups: stamp hits with this epoch, claim misses once (-1 -> -2).
+    int lookups = 0;
+    const int n_slots_i = (int) m.n_slots;
+    for (int g = 0; g < a.ng; ++g) {
+        const int ow = a.owner[g];
+        int32_t* pt = m.page_tables[ow];
+        const int q0 = a.first[g], q1 = q0 + a.ntok[g];
+        for (int q = q0; q < q1; ++q) {
+            const int width = steps[q * kStepCount + kStepWidth];
+            const int32_t* qi = ids + (long long) q * cap;
+            for (int i = threadIdx.x; i < width; i += RT) {
+                const int b = qi[i] / page_size;
+                if (i > 0 && qi[i - 1] / page_size == b) continue;
+                ++lookups;
+                const int sl = pt[b];
+                if (sl >= 0) {
+                    m.slot_stamp[sl] = epoch;
+                    m.slot_ref[sl] = 1;
+                } else if (sl == -1 && atomicCAS(&pt[b], -1, -2) == -1) {
+                    const int idx = atomicAdd(&s_nmiss, 1);
+                    if (idx < n_slots_i) {
+                        m.miss_owner[idx] = ow;
+                        m.miss_block[idx] = b;
+                    } else {
+                        // Overflow guard: never write past miss_owner/miss_block[n_slots]; restore page_table entry.
+                        pt[b] = -1;
+                        atomicAdd(&s_overflow, 1);
+                        atomicOr(&s_overflow_mask, 1u << ow);
+                    }
+                }
+            }
+        }
+    }
+    if (lookups > 0) atomicAdd(&s_lookups, lookups);
+    __syncthreads();
+
+    // 2. Shared CLOCK sweep over n_slots: never evict any slot stamped with this epoch (pinned by any owner in this window).
+    const int need = s_nmiss < n_slots_i ? s_nmiss : n_slots_i;
+    const int n = n_slots_i;
+    int hand = m.ctl[1], got = 0;
+    for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
+        const int j = (int) (((long long) hand + threadIdx.x) % n);
+        const bool mine = m.slot_stamp[j] == epoch;
+        const bool cand = !mine && (m.slot_owner[j] < 0 || m.slot_ref[j] == 0);
+        int total = 0;
+        const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
+        const int want = need - got;
+        if (threadIdx.x == 0) s_cut = RT;
+        __syncthreads();
+        if (cand && rank == want - 1) s_cut = threadIdx.x + 1;
+        __syncthreads();
+        const int cut = s_cut;
+        if (cand && rank < want) {
+            m.miss_slot[got + rank] = j;
+            m.slot_stamp[j] = epoch;
+        } else if (threadIdx.x < cut && !mine) {
+            m.slot_ref[j] = 0;
+        }
+        got += total < want ? total : want;
+        hand = (int) (((long long) hand + cut) % n);
+        __syncthreads();
+    }
+
+    // 3. Evict old (owner, block) and install new (owner, block) into shared slots.
+    const int placed = got < need ? got : need;
+    for (int k = threadIdx.x; k < need; k += RT) {
+        const int ow = m.miss_owner[k];
+        const int b = m.miss_block[k];
+        if (k >= placed) {
+            m.page_tables[ow][b] = -1;
+            atomicOr(&s_overflow_mask, 1u << ow);
+            continue;
+        }
+        const int sl = m.miss_slot[k];
+        const int old_o = m.slot_owner[sl];
+        const int old_b = m.slot_block[sl];
+        if (old_o >= 0 && old_b >= 0) m.page_tables[old_o][old_b] = -1;
+        m.slot_owner[sl] = ow;
+        m.slot_block[sl] = b;
+        m.slot_stamp[sl] = epoch;
+        m.slot_ref[sl] = 1;
+        m.page_tables[ow][b] = sl;
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        m.ctl[0] = epoch;
+        m.ctl[1] = hand;
+        m.ctl[2] = placed;
+        if (placed < need || s_overflow > 0) {
+            m.ctl[3] += 1;
+            if (m.host_overflow != nullptr) {
+                unsigned int mask = s_overflow_mask;
+                if (mask == 0u) {
+                    for (int g = 0; g < a.ng; ++g) mask |= (1u << a.owner[g]);
+                }
+                for (int ow = 0; ow < m.n_owners; ++ow) {
+                    if (mask & (1u << ow)) m.host_overflow[ow] = 1;
+                }
+                __threadfence_system();
+            }
+        }
+        unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+        c[0] += (unsigned long long) placed;
+        c[1] += (unsigned long long) s_lookups;
+        c[2] += 1ull;
+    }
+}
+
+__global__ void copy_shared_kernel(SharedCopyArgs c) {
+    const int need = c.ctl[2];
+    if (need <= 0) return;
+    for (int k = blockIdx.x; k < need; k += gridDim.x) {
+        const int ow = c.miss_owner[k];
+        const long long b = c.miss_block[k], sl = c.miss_slot[k];
+        const KvHostSlab hs = c.owner_slabs[ow][b >> c.slab_shift];
+        const long long lb = b & c.slab_mask;
+        for (int a = 0; a < c.n_runs; ++a) {
+            const uint4* src = reinterpret_cast<const uint4*>(hs.p[a] + lb * c.len[a]);
+            uint4* dst = reinterpret_cast<uint4*>(c.dst[a] + sl * c.len[a]);
+            for (int i = threadIdx.x; i < c.len[a] / 16; i += blockDim.x) dst[i] = src[i];
+        }
+    }
+}
+
+__global__ void shared_reset_kernel(SharedKvStreamMap m) {
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+    for (int ow = 0; ow < m.n_owners; ++ow) {
+        int32_t* pt = m.page_tables[ow];
+        if (!pt) continue;
+        for (long long i = i0; i < m.n_blocks; i += st) pt[i] = -1;
+    }
+    for (long long i = i0; i < m.n_slots; i += st) {
+        m.slot_owner[i] = -1;
+        m.slot_block[i] = -1;
+        m.slot_stamp[i] = -1;
+        m.slot_ref[i] = 0;
+    }
+    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+}
+
+__global__ void shared_invalidate_owner_kernel(SharedKvStreamMap m, int owner) {
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+    int32_t* pt = m.page_tables[owner];
+    if (pt) {
+        for (long long i = i0; i < m.n_blocks; i += st) pt[i] = -1;
+    }
+    for (long long i = i0; i < m.n_slots; i += st) {
+        if (m.slot_owner[i] == owner) {
+            m.slot_owner[i] = -1;
+            m.slot_block[i] = -1;
+            m.slot_stamp[i] = -1;
+            m.slot_ref[i] = 0;
+        }
+    }
+}
+
+__global__ void shared_transfer_owner_kernel(SharedKvStreamMap m, int from_owner, int to_owner,
+                                             long long n_blocks_keep) {
+    const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
+    int32_t* fpt = m.page_tables[from_owner];
+    int32_t* tpt = m.page_tables[to_owner];
+    for (long long i = i0; i < m.n_slots; i += st) {
+        const int ow = m.slot_owner[i];
+        if (ow == to_owner) {
+            m.slot_owner[i] = -1;
+            m.slot_block[i] = -1;
+            m.slot_stamp[i] = -1;
+            m.slot_ref[i] = 0;
+        } else if (ow == from_owner) {
+            if (m.slot_block[i] < n_blocks_keep) {
+                m.slot_owner[i] = to_owner;
+            } else {
+                m.slot_owner[i] = -1;
+                m.slot_block[i] = -1;
+                m.slot_stamp[i] = -1;
+                m.slot_ref[i] = 0;
+            }
+        }
+    }
+    if (fpt && tpt) {
+        for (long long b = i0; b < m.n_blocks; b += st) {
+            const int32_t v = b < n_blocks_keep ? fpt[b] : -1;
+            tpt[b] = v;
+            fpt[b] = -1;
+        }
+    }
+}
+
 }  // namespace
 
 uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
@@ -352,6 +576,21 @@ void kv_stage_from_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (n_blocks <= 0) return;
     const Runs r = runs_of(stage, host, fmt, s);
+    if (host.cpu_slabs != nullptr) {
+        const int64_t sb = 1ll << host.slab_blocks_shift;
+        for (int64_t b = 0; b < n_blocks;) {
+            const int64_t si = b >> host.slab_blocks_shift;
+            const int64_t lb = b & host.slab_blocks_mask;
+            const int64_t run = std::min<int64_t>(n_blocks - b, sb - lb);
+            const KvHostSlab& hs = host.cpu_slabs[si];
+            for (int a = 0; a < r.n; ++a)
+                if (cudaMemcpyAsync(r.dst[a] + b * r.len[a], hs.p[a] + lb * r.len[a], (size_t) (run * r.len[a]),
+                                    cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                    check("stage slab");
+            b += run;
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync(r.dst[a], r.src[a], (size_t) (n_blocks * r.len[a]), cudaMemcpyDefault,
                             (cudaStream_t) stream) != cudaSuccess)
@@ -362,6 +601,21 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
                         const QsaShapes& s, void* stream) {
     if (b1 <= b0) return;
     const Runs r = runs_of(stage, host, fmt, s);   // src: the host copy, dst: the staging pool (identity layout both)
+    if (host.cpu_slabs != nullptr) {
+        const int64_t sb = 1ll << host.slab_blocks_shift;
+        for (int64_t b = b0; b < b1;) {
+            const int64_t si = b >> host.slab_blocks_shift;
+            const int64_t lb = b & host.slab_blocks_mask;
+            const int64_t run = std::min<int64_t>(b1 - b, sb - lb);
+            const KvHostSlab& hs = host.cpu_slabs[si];
+            for (int a = 0; a < r.n; ++a)
+                if (cudaMemcpyAsync(hs.p[a] + lb * r.len[a], r.dst[a] + b * r.len[a], (size_t) (run * r.len[a]),
+                                    cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
+                    check("unstage slab");
+            b += run;
+        }
+        return;
+    }
     for (int a = 0; a < r.n; ++a)
         if (cudaMemcpyAsync((void*) (r.src[a] + b0 * r.len[a]), r.dst[a] + b0 * r.len[a], (size_t) ((b1 - b0) * r.len[a]),
                             cudaMemcpyDefault, (cudaStream_t) stream) != cudaSuccess)
@@ -369,6 +623,92 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
 }
 
 KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
+    int32_t c[kKvCtlInts] = {};
+    KvStreamCounters r;
+    if (m.ctl == nullptr || cudaMemcpy(c, m.ctl, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return r;
+    const unsigned long long* u = reinterpret_cast<const unsigned long long*>(c + 4);
+    r.misses = u[0];
+    r.lookups = u[1];
+    r.calls = u[2];
+    r.overflow = c[3] != 0;
+    r.overflow_count = (uint32_t) c[3];
+    return r;
+}
+
+void kv_stream_shared_reset(const SharedKvStreamMap& m, void* stream) {
+    shared_reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m);
+    check("shared reset");
+}
+
+void kv_stream_shared_invalidate_owner(const SharedKvStreamMap& m, int owner, void* stream) {
+    if (owner < 0 || owner >= m.n_owners) return;
+    shared_invalidate_owner_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m, owner);
+    check("shared invalidate owner");
+}
+
+void kv_stream_shared_transfer_owner(const SharedKvStreamMap& m, int from_owner, int to_owner,
+                                     int64_t n_blocks_keep, void* stream) {
+    if (from_owner < 0 || from_owner >= m.n_owners || to_owner < 0 || to_owner >= m.n_owners ||
+        from_owner == to_owner)
+        return;
+    shared_transfer_owner_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m, from_owner, to_owner,
+                                                                         (long long) n_blocks_keep);
+    check("shared transfer owner");
+}
+
+void kv_stream_resolve_shared(const SharedKvResolve& r, const int32_t* ids, const int32_t* steps, int64_t cap,
+                              const QsaShapes& s, void* stream) {
+    if (r.ng <= 0) return;
+    if (r.ng > kKvResolveMaxGroups || r.map.n_slots < RT) {
+        std::fprintf(stderr, "kv_stream_resolve_shared: invalid ng=%d or n_slots=%lld; flagging overflow\n",
+                     r.ng, (long long) r.map.n_slots);
+        if (r.map.host_overflow != nullptr && r.map.n_owners > 0) {
+            if (r.ng > 0 && r.ng <= kKvResolveMaxGroups) {
+                for (int i = 0; i < r.ng; ++i) {
+                    const int ow = r.owner[i];
+                    if (ow >= 0 && ow < r.map.n_owners) {
+                        (void) cudaMemsetAsync(r.map.host_overflow + ow, 1, sizeof(int32_t), (cudaStream_t) stream);
+                    }
+                }
+            } else {
+                (void) cudaMemsetAsync(r.map.host_overflow, 1, (size_t) r.map.n_owners * sizeof(int32_t),
+                                       (cudaStream_t) stream);
+            }
+        }
+        return;
+    }
+    SharedResolveArgs ra{};
+    ra.map = r.map;
+    ra.ng = r.ng;
+    for (int i = 0; i < r.ng; ++i) {
+        ra.owner[i] = r.owner[i];
+        ra.first[i] = r.first[i];
+        ra.ntok[i] = r.ntok[i];
+    }
+    const KvHostPools dummy{};
+    const Runs runs = runs_of(r.slots, dummy, r.fmt, s);
+    SharedCopyArgs ca{};
+    ca.ctl = r.map.ctl;
+    ca.miss_owner = r.map.miss_owner;
+    ca.miss_block = r.map.miss_block;
+    ca.miss_slot = r.map.miss_slot;
+    for (int i = 0; i < kKvSharedMaxOwners; ++i) ca.owner_slabs[i] = r.map.owner_slabs[i];
+    for (int a = 0; a < runs.n; ++a) {
+        ca.dst[a] = runs.dst[a];
+        ca.len[a] = runs.len[a];
+    }
+    ca.n_runs = runs.n;
+    ca.slab_shift = r.map.slab_blocks_shift;
+    ca.slab_mask = r.map.slab_blocks_mask;
+
+    const cudaStream_t cs = (cudaStream_t) stream;
+    resolve_shared_kernel<<<1, RT, 0, cs>>>(ra, ids, steps, (int) cap, (int) s.page_size);
+    check("resolve shared");
+    copy_shared_kernel<<<96, 128, 0, cs>>>(ca);
+    check("copy shared");
+}
+
+KvStreamCounters kv_stream_shared_counters(const SharedKvStreamMap& m) {
     int32_t c[kKvCtlInts] = {};
     KvStreamCounters r;
     if (m.ctl == nullptr || cudaMemcpy(c, m.ctl, sizeof(c), cudaMemcpyDeviceToHost) != cudaSuccess) return r;

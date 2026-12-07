@@ -71,20 +71,84 @@ const Api& api() {
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
-VmmChunk vmm_chunk_new() {
+VmmChunk vmm_chunk_new_bytes(uint64_t bytes) {
     const Api& a = api();
-    if (!a.ok) return 0;
+    if (!a.ok || bytes == 0) return 0;
+    const uint64_t sz = (bytes + a.gran - 1) / a.gran * a.gran;
     CUmemAllocationProp prop{};
     prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
     prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     prop.location.id = a.dev;
     CUmemGenericAllocationHandle h = 0;
-    if (a.create(&h, (size_t) a.gran, &prop, 0) != CUDA_SUCCESS) return 0;
+    if (a.create(&h, (size_t) sz, &prop, 0) != CUDA_SUCCESS) return 0;
     return (VmmChunk) h;
+}
+
+VmmChunk vmm_chunk_new() {
+    const Api& a = api();
+    if (!a.ok) return 0;
+    return vmm_chunk_new_bytes(a.gran);
 }
 
 void vmm_chunk_free(VmmChunk h) {
     if (h != 0 && api().ok) api().release((CUmemGenericAllocationHandle) h);
+}
+
+bool VmmBlock::reserve(uint64_t bytes) {
+    release();
+    const Api& a = api();
+    if (!a.ok || bytes == 0) return false;
+    const uint64_t sz = (bytes + a.gran - 1) / a.gran * a.gran;
+    CUdeviceptr p = 0;
+    if (a.reserve(&p, (size_t) sz, 0, 0, 0) != CUDA_SUCCESS) return false;
+    base_ = (unsigned long long) p;
+    bytes_ = sz;
+    handle_ = 0;
+    return true;
+}
+
+void VmmBlock::release() {
+    if (base_ == 0) return;
+    const Api& a = api();
+    vmm_chunk_free(unmap());
+    a.free_va((CUdeviceptr) base_, (size_t) bytes_);
+    base_ = 0;
+    bytes_ = 0;
+}
+
+bool VmmBlock::map(VmmChunk h) {
+    if (base_ == 0 || bytes_ == 0) return false;
+    if (handle_ != 0) return true;
+    const Api& a = api();
+    const bool owned = (h == 0);
+    if (owned) {
+        h = vmm_chunk_new_bytes(bytes_);
+        if (h == 0) return false;
+    }
+    if (a.map((CUdeviceptr) base_, (size_t) bytes_, 0, (CUmemGenericAllocationHandle) h, 0) != CUDA_SUCCESS) {
+        if (owned) vmm_chunk_free(h);
+        return false;
+    }
+    CUmemAccessDesc d{};
+    d.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    d.location.id = a.dev;
+    d.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (a.access((CUdeviceptr) base_, (size_t) bytes_, &d, 1) != CUDA_SUCCESS) {
+        a.unmap((CUdeviceptr) base_, (size_t) bytes_);
+        if (owned) vmm_chunk_free(h);
+        return false;
+    }
+    handle_ = h;
+    return true;
+}
+
+VmmChunk VmmBlock::unmap() {
+    if (handle_ == 0 || base_ == 0) return 0;
+    const Api& a = api();
+    const VmmChunk h = handle_;
+    if (a.unmap((CUdeviceptr) base_, (size_t) bytes_) != CUDA_SUCCESS) return 0;
+    handle_ = 0;
+    return h;
 }
 
 bool VmmRange::reserve(uint64_t bytes) {
@@ -147,6 +211,23 @@ VmmChunk VmmRange::unmap(int64_t i) {
     if (a.unmap((CUdeviceptr) (base_ + (uint64_t) i * a.gran), (size_t) a.gran) != CUDA_SUCCESS) return 0;
     h_[(size_t) i] = 0;
     return h;
+}
+
+bool VmmRange::map_existing_run(int64_t lo, int64_t hi, const VmmChunk* handles) {
+    if (hi <= lo) return true;
+    if (lo < 0 || hi > chunks()) return false;
+    for (int64_t i = lo; i < hi; ++i) {
+        const VmmChunk h = handles[i - lo];
+        if (h == 0 || mapped(i) || !map_one(i, h)) {
+            for (int64_t c = lo; c < i; ++c) unmap(c);
+            return false;
+        }
+    }
+    if (!set_access(lo, hi)) {
+        for (int64_t c = lo; c < hi; ++c) unmap(c);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace strata::core
@@ -215,18 +296,30 @@ const Api& api() {
 bool vmm_available() { return api().ok; }
 uint64_t vmm_granularity() { return api().ok ? api().gran : 0; }
 
+VmmChunk vmm_chunk_new_bytes(uint64_t bytes) {
+    const Api& a = api();
+    if (!a.ok || bytes == 0) return 0;
+    const uint64_t sz = (bytes + a.gran - 1) / a.gran * a.gran;
+    const hipMemAllocationProp prop = alloc_prop(a.dev);
+    hipMemGenericAllocationHandle_t h = nullptr;
+    if (const hipError_t e = hipMemCreate(&h, (size_t) sz, &prop, 0); e != hipSuccess) { fail("hipMemCreate", e); return 0; }
+    return (VmmChunk) (uintptr_t) h;
+}
+
 VmmChunk vmm_chunk_new() {
     const Api& a = api();
     if (!a.ok) return 0;
-    const hipMemAllocationProp prop = alloc_prop(a.dev);
-    hipMemGenericAllocationHandle_t h = nullptr;
-    if (const hipError_t e = hipMemCreate(&h, (size_t) a.gran, &prop, 0); e != hipSuccess) { fail("hipMemCreate", e); return 0; }
-    return (VmmChunk) (uintptr_t) h;
+    return vmm_chunk_new_bytes(a.gran);
 }
 
 void vmm_chunk_free(VmmChunk h) {
     if (h != 0 && api().ok) (void) hipMemRelease((hipMemGenericAllocationHandle_t) (uintptr_t) h);
 }
+
+bool VmmBlock::reserve(uint64_t) { return false; }
+void VmmBlock::release() {}
+bool VmmBlock::map(VmmChunk) { return false; }
+VmmChunk VmmBlock::unmap() { return 0; }
 
 bool VmmRange::reserve(uint64_t bytes) {
     release();
@@ -295,6 +388,7 @@ VmmChunk VmmRange::unmap(int64_t i) {
     h_[(size_t) i] = 0;
     return h;
 }
+bool VmmRange::map_existing_run(int64_t, int64_t, const VmmChunk*) { return false; }
 }  // namespace strata::core
 #else
 
@@ -303,7 +397,12 @@ namespace strata::core {
 bool vmm_available() { return false; }
 uint64_t vmm_granularity() { return 0; }
 VmmChunk vmm_chunk_new() { return 0; }
+VmmChunk vmm_chunk_new_bytes(uint64_t) { return 0; }
 void vmm_chunk_free(VmmChunk) {}
+bool VmmBlock::reserve(uint64_t) { return false; }
+void VmmBlock::release() {}
+bool VmmBlock::map(VmmChunk) { return false; }
+VmmChunk VmmBlock::unmap() { return 0; }
 bool VmmRange::reserve(uint64_t) { return false; }
 void VmmRange::release() {}
 int64_t VmmRange::mapped_count() const { return 0; }
@@ -311,6 +410,7 @@ bool VmmRange::map_one(int64_t, VmmChunk) { return false; }
 bool VmmRange::set_access(int64_t, int64_t) { return false; }
 bool VmmRange::commit_run(int64_t, int64_t) { return false; }
 VmmChunk VmmRange::unmap(int64_t) { return 0; }
+bool VmmRange::map_existing_run(int64_t, int64_t, const VmmChunk*) { return false; }
 }  // namespace strata::core
 
 #endif
