@@ -921,11 +921,16 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
     }
     vram_ += total;
 
-    uint64_t max_bytes = 0;
-    for (const Tensor& t : tensors_) max_bytes = std::max(max_bytes, t.bytes);
+    uint64_t max_bytes = 0, max_tile_bytes = 0;
+    for (const Tensor& t : tensors_) {
+        max_bytes = std::max(max_bytes, t.bytes);
+        if (t.dtype == "q8_0" || (t.dtype == "q4_0" && t.name.find("_codebook") == std::string::npos)) {
+            max_tile_bytes = std::max(max_tile_bytes, t.bytes);
+        }
+    }
     std::vector<uint8_t> stage(max_bytes);
     uint8_t* tmp = nullptr;
-    if (cudaMalloc((void**) &tmp, max_bytes) != cudaSuccess) {
+    if (max_tile_bytes > 0 && cudaMalloc((void**) &tmp, max_tile_bytes) != cudaSuccess) {
         err = "q4_dflash2: upload staging cudaMalloc failed";
         destroy();
         return false;
