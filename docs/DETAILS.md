@@ -235,7 +235,7 @@ Every object has `"schema_version": 1` and an `"event"`:
 | `step` | `n`, `title` | a numbered step starts (`=== Step N: ... ===` in the text) |
 | `ok` | `message` | a check passed or a part is ready (an `[ok]` line) |
 | `warning` | `message` | setup goes on but says something (a `[!]` line) |
-| `progress` | `label`, `done_bytes`, `total_bytes` | during a download: at most once a second per file, and once at the end |
+| `progress` | `label`, `done_bytes`, `total_bytes` | during a download: at most once a second per file, and once at the end. The SHA-256 check of a finished file of 1 GiB or more sends the same event with the label `Verifying <file name>` (bytes hashed of the file's size, every 2 s, the last one at the whole size) |
 | `error` | `message`, `hint` (or null), `exit_code`; `kind` for some stops | setup stops, just before it exits with `exit_code`. `kind` is `no_space` (with `path`, `free_bytes`, `needed_bytes`) when the disk is too full, `refused` when the install would need a download it may not make, `interrupted` after Ctrl+C |
 | `done` | `exit_code`, `run_config` | the last line of a run that ends by itself: `run_config` is the absolute path of the `strata-<model>.json` setup wrote (null if it wrote none) |
 
@@ -285,6 +285,7 @@ When the RAM cannot hold them beside the system (the experts plus about 10 GB), 
 - With a page-locked copy the GPU also takes its share of the misses over PCIe (`--pcie-frac`). `--pcie-frac 0` (or
   `STRATA_RESIDENT_PIN=0`) gives the mapped mode's exact tokens. `STRATA_RESIDENT_PIN=0` applies to `--resident-experts`,
   `--resident-budget-gib N` and the RAM copy the engine makes on its own when the expert arena does not fit.
+- On a layer split of two or more cards with `--resident-budget-gib N`, the RAM copy first reserves room for the experts of the slots the prompt path borrows (the stages' lend regions, #6583), so a long prompt reads them from RAM and not from the file, and fills the coldest part of the expert copy from what is left. Opt-in `STRATA_SPLIT_LEND_RESERVE` (from PR #7091 by @svonolfen, #7089) changes that share: `0` fills the expert copy first (the order before 0.1.66), a number `1` to `99` reserves that percent of the borrowed slots' bytes (counted from the highest slot of each stage, the slots a short prompt borrows), unset or `full` reserves all (the default, unchanged). Measured with a RAM-tight 2-card split: `0` gives up to +9% decode (RTX 4090 + 3090 and NVMe 7 GB/s: 82.6 to 90.1 tok/s; RTX A6000 x2: +5.5%) and costs 5 to 17% of cold prompt reading at 18K tokens (the second prompt of a conversation does not pay it). Answers are identical either way. The startup line `FileExpertSource: the stage lend reservation takes N%` appears when it is not 100.
 - Linux, opt-in: `STRATA_ARENA_MMAP=1` maps a native pack's expert arena read-only from `experts.bin` instead of reading
   it into locked RAM (for example 2x 16 GB GPUs with 32 GB of RAM). Run it with `--pcie-frac 0`.
 - Windows, opt-in: `STRATA_FILE_RELEASE=1` trims the file-backed pages of experts after their GPU uploads. It is a
@@ -298,6 +299,13 @@ When the RAM cannot hold them beside the system (the experts plus about 10 GB), 
 - `STRATA_EXCHANGE_ROTATE=1` (opt-in): an adaptive swap hands buffer ownership over instead of copying the evicted blob into
   the RAM copy. Same tokens, fewer host copies, about 1.4 GiB more page-locked RAM. See
   [EXCHANGE_ROTATION.md](EXCHANGE_ROTATION.md).
+
+### Inkling CUDA expert staging
+
+For a native Inkling pack with pageable RAM experts and no SSD-tier experts, set
+`STRATA_INK_DYNAMIC_PINNED_MIB=N` to give frequently streamed experts up to 1024 MiB of extra page-locked host memory.
+A more frequently requested expert can replace an idle cache slot of the same size. Cached weights bypass the host
+staging copy. The cache is off by default and the normal staging path remains available if allocation fails.
 
 ### Linux file tier
 
@@ -531,9 +539,11 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 
 | Key | Default | Effect |
 | --- | --- | --- |
-| `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the web page's shared Chat settings win. |
+| `reasoning_effort` | model default (high) | Level for requests that name none. The engine has no such option; `--reasoning-effort` in `"args"` is moved here with a note. A request's level and the web page's shared Chat settings win. Inkling-2-Mini too: with no level in a request, the shared Chat settings level, then this key, and only when neither is set its own default (`low`). |
 | `reasoning_budget_tokens` | `0` (no budget) | Caps the thinking at N tokens: the server ends it with a short wrap-up line and `</think>` and the model answers from there. The wrap-up counts as output tokens. A request may send the budget as `reasoning_budget_tokens`, or under the name another provider uses: `thinking_token_budget` (vLLM), `thinking_budget` (Qwen) or `thinking_budget_tokens` (llama.cpp), which is what pi's `thinkingTokenBudgetField` sends. `reasoning_budget_tokens` wins over them, and of the others the first in that order does; a request's own value wins over the config's. |
 | `inkling_thinking_budget` | by level | Inkling-2-Mini only: the default thinking budget, in tokens, for a request (and config) that names none. One number for every level; `0` none. Unset: 1,024 at `none` / `minimal`, 2,048 at `low`, 4,096 at `medium`, 8,192 at `high`, 16,384 at `xhigh` / `max`. `STRATA_INKLING_THINKING_BUDGET` in the environment does the same, `STRATA_INKLING_EFFORT` sets the default thinking level (`low`). See [MODELS.md](MODELS.md#inkling-2-mini-thinking-levels). |
+| `inkling_budget_cap` | `true` | Inkling-2-Mini only (#7133): Claude Code's own default request, `thinking.budget_tokens` of exactly 31,999 on `/v1/messages` (level `high`), is held to the default budget of the level it runs at (above): 8,192 tokens at `high`, not 31,999. Every other budget a client sends goes through as it is: any other `budget_tokens`, `reasoning_budget_tokens` and its aliases (`thinking_token_budget`, `thinking_budget`, `thinking_budget_tokens`), a budget with `reasoning_effort` and `max_completion_tokens`; a request's own `0` still means no budget; the run config's own `reasoning_budget_tokens` is not capped. `false` (or `STRATA_INKLING_BUDGET_CAP=0` in the environment) lets Claude Code's default use the full 31,999. The first request that is held prints one `[strata] the client's default thinking budget of ...` line. |
+| `inkling_image_max_mp` | `0.8` on CUDA and CPU, off on HIP, SYCL and Metal | Inkling-2-Mini only: a picture with more megapixels than this is scaled down (same proportions; JPEG stays JPEG, else PNG) before the engine reads it; a picture at or under it, a 1024x768 one for instance, is passed on unchanged (a 1920x1080 screenshot is scaled to about 1190x670). The engine has no GPU picture reader on CUDA: its CPU reader takes about 15 s for 0.25 MP, 1 minute for 0.8 MP, 5.5 minutes for 2 MP and 12 minutes for 3 MP (measured on a 6-core PC, nothing else running), and says nothing meanwhile. One line in the server window names every picture that was scaled. `0` turns the cap off, any number above 0 sets it on every backend. `STRATA_INKLING_IMAGE_MAX_MP` in the environment does the same (the config wins). **Whatever the cap, a request with pictures on the CPU reader is never ended by `engine_silence_s`**: its silence allowance is 3 times the measured time of its pictures plus a minute (at most 3 hours), or your own `engine_silence_s` when that is larger; one line says so. |
 | `answer_room` | on | A request with thinking on, no budget and `max_tokens` of 1,024 or more gets one: thinking is wrapped up when a quarter of the cap (at least 512 tokens) is left. Requests without `max_tokens` get three quarters of the context. `false` turns it off. Clients should not cap the reply far below what the context allows. Inkling-2-Mini keeps the share for any `max_tokens` of 16 or more, thinking or not. |
 | `reasoning_close_retry` | off | Closes the thinking once and continues when a reply ended inside its thinking with no answer and no tool call (#1053). |
 | `reasoning_loop_recovery` | off | `"stop"` ends, `"recover"` (or `true`) restarts once, a reply whose reasoning repeats whole passages. Checked every 512 output tokens. It can mistake repeated useful code for a loop, so keep the answer quality alongside the completion rate when testing it (#728). |
@@ -549,6 +559,7 @@ applies at the next start. Network, key, MCP and program keys are not editable t
 | `sampling` | the model card | Defaults for requests that leave sampling fields out, for example `{"temperature": 1.0, "top_p": 0.95, "top_k": 20}`. |
 | `aliases` | none | Extra model names listed in `/v1/models`, like llama-server's `--alias`. Any other name is still served. |
 | `fit_max_tokens` | `true` | A request whose `max_tokens` runs past the context gets it shortened to the room left. `false` (or `--no-fit-max-tokens`) returns 400 instead. A prompt that leaves no room is always refused. |
+| `engine_ready_s` | `900` | How long the engine may start without a sign of life, in seconds (`STRATA_ENGINE_READY_S` in the environment does the same; `0` = wait forever). A sign of life is a new line in the engine log or more bytes read from disk by the engine, and each one gives it another full period, so a big model read from a slow hard disk is not ended after 15 minutes while it is still loading; an engine that goes quiet for this long is ended (`the engine did not report READY within ... s`). The whole start ends after 2 hours (or 4 times this number if that is longer) whatever it prints. A start from the Terminal gives a model above 40 GB more (about 8 s per GB, at most 30 minutes) by writing this key into its run config. |
 | `engine_silence_s` | `300` | Ends the engine after this many seconds without a line during a request (`0` = wait forever). While a prompt is read, each chunk may take three times the previous one's time. |
 | `parallel` | `1` | Up to N requests decoded together in batch slots ([BATCHING.md](BATCHING.md)). |
 | `api_monitor` | off | Records requests for `/api-monitor`. |
@@ -622,6 +633,11 @@ applies at the next start. Network, key, MCP and program keys are not editable t
   without the model card's penalties: a penalty makes the engine sample from its logits, so the answer would not be the
   greedy one, and the MTP drafts (which run only for greedy requests) would not run (#2940). With the default adaptive
   tier a sampled result is not reproducible from run to run. For seed-reproducible output add `--adapt-every 100000`.
+- Inkling-2-Mini (#7092): a request that names no sampling gets temperature 1.0, the one value its model card gives
+  (`generation_config.json`: `do_sample` true, `temperature` 1.0; the card names no top_p, top_k or penalty, so the engine keeps its
+  own top_k 64 and top_p 1.0). Before, such a request ran greedy (temperature 0), which can loop in long agent sessions. The same
+  order of precedence applies: the request, the shared Chat settings, the config's `sampling` block, then the card; `temperature: 0`
+  still asks for greedy.
 - Sampled drafting is opt-in and not faster in a way that holds up. `STRATA_SPEC_COUPLED=1` (or `--coupled-draft`) and
   `STRATA_SPEC_GUMBEL=1` raise the accepted-draft rate on some machines; `STRATA_SPEC_PROB=1` is speculative rejection
   sampling. `STRATA_SPEC_DEPTH=1` prints acceptance by draft depth and `STRATA_SPEC_MIN_TEMP=0.9` limits sampled drafting
@@ -852,7 +868,7 @@ system prompt with a billing header that changes on every request; the server pi
 | `--prompt-cache-spread` (opt-in) | The checkpoint that leaves is the one whose removal leaves the smallest gap, so the kept points thin out geometrically back from the end. An agent that rewrites its history a few thousand tokens back then resumes near the edit instead of at the system prompt. Same RAM. |
 | `"strata_checkpoint": false` (per request) | A one-shot request that no later request continues saves no checkpoints and keeps no session. |
 | `"strata_prefix": {"messages": 1}` (per request, opt-in) | One long document, many questions. Marks where the document ends: `{"messages": 1}`, `{"message": 0, "chars": 210000}` or `{"tokens": 12345}`. The checkpoint at the boundary is pinned, so 20 questions cost one read of the document. One pinned prefix at a time per engine; needs `--prompt-cache 3` or more; a malformed field is a 400. See [RESEARCH_RUNS.md](RESEARCH_RUNS.md). |
-| `--conversation-cache-mib N`, `--conversation-cache-slots N` | Park conversations in a bounded host-RAM cache so alternating requests (controller and worker histories, sub-agents) reuse their prompts. Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. It preserves histories; it does not run requests at once. With more clients taking turns than slots, the oldest parked conversation leaves and that client reads its whole prompt again when it returns ([measured with eight agents](#history--older-measurements)). |
+| `--conversation-cache-mib N`, `--conversation-cache-slots N` | Park conversations in a bounded host-RAM cache so alternating requests (controller and worker histories, sub-agents) reuse their prompts. Without `--conversation-cache-mib` the budget is 40% of the RAM left above `--conversation-cache-min-free-mib` once the model is loaded, at most 8192 MiB in steps of 256, off when under 1024; the engine log says which. `0` turns it off. **On a PC with a lot of RAM the 8192 MiB is not the end (0.2.21.2):** Control passes the same option itself at each start of a Qwen engine when the start sets none of the cache options, from the RAM it sees before the model loads: 40% of (free RAM minus the model file minus 4 GiB minus the floor), but at most a quarter of the PC's RAM and 128 GiB, in steps of 256, and only when that is above 8192 MiB (a PC of 32 GiB or less, or a model that fills the RAM, is left to the engine as before). The server prints `[strata] conversation cache: N MiB of this PC's ...`. The engine still refuses a park that would leave less than the floor free. `--conversation-cache-mib N` in the run config's `args` (0 included), `--prompt-cache 0` or `--conversation-cache-slots 0` keep their meaning, and `STRATA_NO_AUTO_CONVERSATION_CACHE=1` in the environment leaves the sizing to the engine. It preserves histories; it does not run requests at once. With more clients taking turns than slots, the oldest parked conversation leaves and that client reads its whole prompt again when it returns ([measured with eight agents](#history--older-measurements)). |
 | `--conversation-cache-min-tokens N` | Park only conversations of at least N tokens, so short side requests do not evict a long conversation. Default `0` (park all). |
 | `--conversation-cache-swap-block-mib N` (opt-in) | Exchange compatible host K/V in blocks when switching between parked conversations, reusing the incoming buffers for the outgoing conversation. Set `N` to any whole number from 1 to 256 MiB (for example `17`); default `0` disables it and keeps the original switch and K/V retention. An existing retained K/V prefix that matches the current conversation uses the ordinary park and restore path instead of exchange. |
 | `--conversation-cache-park-gain N` (opt-in) | Park a conversation again only after it advanced N tokens past the copy it would replace. |
@@ -1206,9 +1222,11 @@ bits of the answer: a switch that changes rounding can change a greedy answer at
 | PCIe share from the CPU's speed | CUDA, one GPU or a layer split, no `--pcie-frac` | `--pcie-frac N` always wins; `STRATA_PCIE_FRAC_DEFAULT=old` keeps the probe-only rule; `STRATA_PCIE_AUTO_SPLIT=0` keeps the fixed probe share on a CUDA layer split; `STRATA_PCIE_K_RULE=0` and `STRATA_PCIE_SHARE_MAX=0.60` keep the 0.2.10 rule | The share starts at the probe's value and is refined in the first decode windows from the CPU pool's time per missed expert: `L / (L + k R)`, rounded to 0.05 and kept between 0.10 and 0.95, changed at most three times. k is 1.85 from a pool rate R of 30 GB/s of expert bytes and falls linearly to 0.8 at 12 GB/s (a weak pool is compute-bound), so a strong pool gets exactly the 0.2.10 shares (below 0.60) and a weak one up to 0.95. A CUDA layer split refines each stage by its own probed link. Integrated GPUs (Strix Halo and the other APUs) and `STRATA_DEFAULTS=026` keep k 1.85 and 0.60; on HIP the layer-split refinement stays opt-in (`STRATA_PCIE_AUTO_SPLIT=1`). Each change prints a `PCIe share:` line. On HIP it is the default for gfx1200/gfx1201 and for a discrete gfx103x card (RX 6000, #4007); `STRATA_PCIE_FRAC_DEFAULT=auto` turns it on for other HIP parts. Measured on an RTX PRO 6000 (12 GB free): 2 x 12 GB layer split +12% decode; one card with 4 pool workers 56 -> 79 tok/s, 2 workers 31 -> 63, 32 workers unchanged. Output changes in the last bits (first-window KL 0.03 on the decode-window yardstick, the same as the single-card rule). |
 | Chunk follows the host's memory | Linux file tier | `STRATA_PREFILL_HOST_PLAN=0` | See [Linux file tier](#linux-file-tier). |
 | Fused int8 prompt experts | gfx12 (R9700): IQ3_S and IQ3_XXS packs. 12.0 NVIDIA cards with 80 or more SMs: IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS gate/up | `STRATA_PF_FUSED=0` | Replaces the MMQ prompt kernels. `STRATA_PF_FUSED=1` opts in every covered format on other cards (on HIP gfx11 and gfx1200/gfx1201 too; see [AMD_HIP.md](AMD_HIP.md)). |
+| `STRATA_I8_PASCAL_GRID=1` | CUDA, compute capability 6.1, INT8 prompt expert path | unset (off) | Uses the global IQ grid table when it allows a larger tile to fit in shared memory. |
 | Bare `--prefill auto` takes 32768-token chunks (16384 up to 0.2.10) | gfx12, Linux, one card | `STRATA_GFX12_CHUNK=0` (8192) or `=16` (16384), or `STRATA_GFX12_DEFAULTS=0` | An explicit `--prefill N`, `auto:N` or `STRATA_PREFILL_AUTO_MAX` is untouched. A 20K prompt is one chunk instead of 16384 + a tail (R9700, IQ3_S: 20K +12%, 32K +1.3%, 64K +2.6%; UD-Q4_K_XL 20K +26%); first-token KL against 16384 is at most 5e-5. The loan of cache slots is taken only for what a prompt needs; when the RAM left does not cover it the ceiling steps down to 16384, then 8192. |
 | K-quant experts read the prompt on MMQ | gfx12, Linux: UD-Q4/Q5/Q6_K_XL files (Q4_K, Q5_K, Q5_1, Q6_K experts) | `STRATA_MMQ_KQ=0` or `STRATA_GFX12_DEFAULTS=0` | Instead of dequantizing the experts to FP16 for hipBLASLt (R9700, UD-Q4_K_XL: prompt 4K +10%, 8K +14%, 32K +17%). It rounds differently: first-token KL against the FP16 path about 0.03. Models without K-quant experts never read it. |
 | gfx12 prompt staging ring | gfx12, Linux | `STRATA_GFX12_RING=0` or `STRATA_PREFILL_RING=96` | 256 slots below ~6K-token chunks, 192 up to 12K, 96 above (was 96): prompt 4K +16%, 2K +2%, 8K +3% on an R9700; bit-identical. |
+| Verify window launched from a helper thread (`STRATA_VERIFY_ASYNC_LAUNCH=1`) | Windows HIP: gfx1151 (Strix Halo) and gfx12 (RX 9060 XT / 9070 XT) | `STRATA_VERIFY_ASYNC_LAUNCH=0`, or `STRATA_GFX1151_DEFAULTS=0` / `STRATA_GFX12_DEFAULTS=0` | The main thread serves the GPU's doorbells while the launch call runs. Without it some starts stop after `captured the 1-token window` and Windows resets the driver (#7915, #7967). RX 9070 XT, reported in #7915: about 5 of 13 starts hung before, 0 of 6 with it; decode unchanged (122 tok/s with MTP at 256K). |
 | Per-architecture bitwise sets | sm_86, sm_60, sm_120 | See [below](#rtx-30-series-sm_86-and-tesla-p100-sm_60-bitwise-decode-switches-on-by-default) | |
 | `STRATA_ADAPT_CALLBACK_WARMUP` | Linux | `=0` | Starts the GPU host-callback thread before the CPU pool pins the host thread. |
 | `STRATA_ADAPT_SIGNAL` | CUDA | `host` / `copy` | The overlap's per-layer "landed" signal is a stream-ordered copy into pinned memory on Linux and a host function on Windows. |
@@ -1219,6 +1237,9 @@ bits of the answer: a switch that changes rounding can change a greedy answer at
 Windows by default, which is a little faster). Use it when sharing the machine matters more than speed. `=0` forces spinning on Linux.
 
 ### Route tail skip (`STRATA_ROUTE_TAIL_SKIP`): off by default since 0.2.17
+
+(Inkling-2-Mini has its own, separate opt-in tail skip, `strata launch --turbo` and `--turbo-max`, also off by default: see
+[INKLING_TURBO.md](INKLING_TURBO.md).)
 
 A missed expert (one that is not on the card) that every token of a verify window routes at rank 7 or lower is neither copied nor
 computed: its weight is dropped. It applies on CUDA and on HIP gfx1200/gfx1201, with one GPU or a layer split. It does not apply
@@ -1267,7 +1288,7 @@ them on your own card.
 | `STRATA_L3_PF=1` | CUDA, one GPU, a native pack with its experts in RAM, an AVX2 CPU; not with the NUMA split | After each layer the CPU workers run the next layer's router on this layer's input, pick its 4 most likely experts that are not in VRAM (`STRATA_L3_PF_TOP`, 1-16) and read them from RAM into their caches while the GPU works. The next batch of CPU work stops the reading. Each worker always computes the same rows of every expert (`STRATA_POOL_STATIC=1` alone), so it computes the rows it read; a native layer call then runs as two phases instead of `STRATA_POOL_DEP`'s one batch. The output does not change. The routers take 120 MiB of RAM. The startup log says when it is on or why it is off. | RTX 3090 at PCIe 4.0 x8 with a Ryzen 9 5950X and DDR4, against 0.1.64 with its defaults: decode +5.8% on short prompts and +6.0% on a 142K-174K token agent session. Top 2 to 8 gave about the same; static rows alone gave nothing. Measured on one machine only. |
 | `--prefill-head-alias` | `--serve`, one GPU | The output head's VRAM holds the prompt buffers while a prompt is read ([PREFILL_HEAD_ALIAS.md](PREFILL_HEAD_ALIAS.md)). | For 8 GB cards. |
 | `STRATA_EMB_REUSE_ACCOUNT=1` | CUDA | The planner counts the VRAM saved because the half-output buffer `bo` reuses the embedding buffer `emb`, so the auto chunk can grow. Changes prompt rounding. | Prompt about +3.9% on an RTX 3060, no KL measurement yet. |
-| `STRATA_VERIFY_ASYNC_LAUNCH=1` | CUDA, single-request verifier | Runs the CUDA graph launch of a verify window on a separate host thread so the caller keeps serving CPU expert doorbells. A diagnostic for Compute Sanitizer runs. | |
+| `STRATA_VERIFY_ASYNC_LAUNCH=1` | CUDA, single-request verifier; Windows HIP (on by default on gfx1151 and gfx12) | Runs the CUDA graph launch of a verify window on a separate host thread so the caller keeps serving CPU expert doorbells. A diagnostic for Compute Sanitizer runs. | |
 | `STRATA_CPU_IQ_ALL_EXACT1=1` | AVX2 CPUs without AVX-512 | Strata's AVX-2 decode for one-token i-quant gate/up rows, with ggml's float order, so the output does not change. On by default on sm_86. | End to end +0.4 to +2.5%, so left off elsewhere. |
 | `STRATA_Q2_BITPLANE=1` | AVX2 CPUs without AVX-512 | A bit-plane row kernel for Q2_0. Changes the last bits. | |
 | `STRATA_NO_AVXVNNI=1` | CPUs with AVX-VNNI | Turns the AVX-VNNI row forms off (they give the same bits, 4-25% faster rows). | A diagnostic. |
@@ -1333,11 +1354,12 @@ streamed for a 2K prompt and 4% fewer at 32K (8,192-token chunks); a 1,790-token
 conversation took 18% less time and fresh 2K, 4K and 32K reads ran 20%, 8% and 5% faster (4 pairs), with byte-identical
 replies in a deterministic lane at 1K to 32K.
 
-### RTX 20 (Turing, sm_75) kernels (opt-in)
+### RTX 20 (Turing, sm_75) kernels (on by default since 0.2.23)
 
 Kernels by rafatxf (#2069-#2072, #2093, #2220-#2222), imanu86 (#2081) and xrip (#1821) for compute capability 7.5 are bitwise
-equal to the ones they replace. Nobody on the team has an sm_75 card to confirm them, so they are off until asked for.
-`STRATA_SM75_PERF=1` turns on every bitwise Turing kernel on a 7.5 card (no other card is affected). Each has its own variable
+equal to the ones they replace. Until 0.2.22 nobody on the team had an sm_75 card to confirm them, so they were off until asked for;
+0.2.23 turns them on after a check on a real RTX 2080 Ti (identical ids, no speed change measured on that pack; #7041 reports +5% to +21%
+cold prefill from 32K to 207K tokens). `STRATA_SM75_PERF=0` turns the whole series off again; unset or `=1` it is on for a 7.5 card (no other card is affected). Each has its own variable
 that wins in both directions: `STRATA_SM75_IL`, `STRATA_SM75_EXP`, `STRATA_GR_UP75` / `STRATA_GR_DOWN_TG`, `STRATA_SCORES_HALVE`,
 `STRATA_TOPK_SPLIT`, `STRATA_TOPK_SAMPLE`, `STRATA_ATTN_V3`, `STRATA_Q2_WARP`, `STRATA_FUSE_WAIT=2`, `STRATA_QIL`,
 `STRATA_TC_SM75`, `STRATA_PA_V1_PREFETCH`, `STRATA_SCORES_THREAD` (a thread-per-head block scorer; `=1` works on any CUDA card).
@@ -1518,6 +1540,32 @@ ceiling 32768 -> 16384 -> 8192 when the RAM available does not cover the extra l
 or `STRATA_DEFAULTS=026` keep 8192 (`STRATA_NV_CHUNK=16` keeps 16384); `--prefill N`, `auto:N` and `STRATA_PREFILL_AUTO_MAX` are
 never changed. `STRATA_ROUTE_PRIOR` raises KL and is an opt-in again in 0.2.8 (0.2.7 set 1.5 by itself on a discrete NVIDIA card of 13 GiB or less, and the owner took that back on 2026-10-29 because of repetition loops and weaker results in long agent sessions, #4402). `STRATA_ROUTE_PRIOR=1.5` on an RTX 3060 12 GB: story +15%, code +37%, 80 tasks with no copy or code errors, but 4.5 of 10 agent tasks against 5.6 with it off.
 
+### The NVIDIA speed parts of the community work (PR #8211): opt-in
+
+The kernel and batching changes of the community NVIDIA work (PR #8211, 0.1.76) are opt-in on every card: with nothing set, every NVIDIA
+card, and every AMD (HIP), Apple (Metal) and Intel (SYCL) build, runs as 0.1.75.1 did. On an RTX PRO 6000 Blackwell they measured +13 %
+decode, but their greedy output was not yet shown identical to 0.1.75.1, so they wait for that gate (or the owner's yes).
+
+- Turning them on (`engine/include/strata/core/nv8211.hpp`): `STRATA_NV8211=1` on every NVIDIA card; per architecture
+  `STRATA_SM120_PERF=1` (12.0, the measured desktop cards only: RTX PRO 6000 Blackwell, RTX 5090, RTX 5080), `STRATA_SM120_5070=1` (the
+  desktop RTX 5070 12 GB), `STRATA_SM120_UNMEASURED=1` (any other 12.0 card: RTX 50 laptops, 5070 Ti, 5060 / 5060 Ti, RTX PRO 4000 / 5000),
+  `STRATA_SM121_PERF=1`, `STRATA_SM89_PERF=1`, `STRATA_SM86_PERF=1`, `STRATA_SM70_PERF=1` (a V100 4K prompt was 4.8 % slower with
+  them), `STRATA_SM60_PERF=1`. `STRATA_NV8211=0` keeps every card on the released path whatever else is set.
+- The SM*_PERF switches also turn the released per-architecture sets of the table above on and off: `=0` is therefore NOT the 0.1.75.1
+  path (0.1.75.1 itself is slower with `STRATA_SM120_PERF=0`). The released path is: nothing set, or `STRATA_NV8211=0`.
+- What they turn on (each keeps its own switch too): the QSA scorer `STRATA_SELECT_TC_V2` and prompt top-k (`STRATA_TOPK_512`,
+  `STRATA_TOPK_WIDE_V2`), PDL launches of the fused router, the sm_120 kernel paths (`STRATA_MOE_SH9`, `STRATA_GDN_W64_PIPE` and the
+  other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
+  `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
+- Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
+  `STRATA_HC_Q8_FAST`).
+- On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
+- strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (CMake default
+  OFF). The CUDA 13 packages (Windows and Linux) are built with it, so an RTX 50 / RTX PRO 6000 owner can opt in; with neither switch set
+  that build runs the stock path (the same kernels as a build without the option). The CUDA 12 packages are built without it: there the
+  switch is ignored with one line. `--kv seal4` / `seal2` need it on.
+
 ---
 
 ## Troubleshooting
@@ -1543,6 +1591,7 @@ never changed. `STRATA_ROUTE_PRIOR` raises KL and is an opt-in again in 0.2.8 (0
 | Output much slower than the tables, only with a large `--context`, and the start shows a small `... MiB of VRAM free with everything loaded` | The expert cache does not fit the card at that context. Use `--expert-cache auto`, a smaller number, or a larger `--vram-reserve-mib`. See [The expert cache size is a budget](#the-expert-cache-size-is-a-budget). |
 | A request ends with `no progress for ... s ... (issue #29)`, with a stall report under it | A request that stops moving ends with an error after 2 minutes, and the next request starts the engine again. `STRATA_WATCHDOG_S` sets the time in seconds (`0` turns it off). Open an issue with the line, the stall report and, on Windows, the `strata-stall-<pid>.dmp` file. |
 | `no progress for 60 s ... reading the prompt` on Linux with `threads waiting on the disk (state D)` in the stall report | The engine waits for the drive: the n-gram table is read at random (`--ple-io direct`), which a rotational disk cannot keep up with. `--ple-io ram` (needs RAM for the table) or the model on an SSD fixes it. Setup adds `--ple-io ram` itself on a rotational disk when the RAM holds the table. |
+| `the engine did not report READY within ... s` | The engine started but gave no sign of life (no new line in its log, nothing read from disk) for that long while loading, and was ended. Look at the end of the engine log for the reason. For a slow disk or a very big model add `"engine_ready_s": 3600` (seconds) to the model's run config, or `0` to wait without a limit. |
 | `the engine said nothing for ... s during the request` | The engine and the server lost step. The server ends the engine after `engine_silence_s` (300 by default), the request ends with an error and the next request starts the engine again. If it repeats, add the end of the engine log to issue #481. |
 | `the engine said nothing for ... s and used no CPU or disk in that time (frozen ...)` | A quicker version of the check above for an engine that stopped, not slowed: after 90 s the server ends it. `STRATA_ENGINE_STALL_S=180` sets the time, `0` turns it off (needs `psutil`, which setup installs). |
 | The desktop app or the Terminal could not find an engine, or a Mac says an app is "damaged" | [TROUBLESHOOTING.md](TROUBLESHOOTING.md#the-desktop-app-and-the-terminal). |
@@ -1780,6 +1829,10 @@ mean KL from the stock model 0.063 nats (max 4.1), perplexity +15% on code, +2.3
   the original 2,682 in 46 s. Speed: 4K IQ2_XS 465 prompt / 78.7 output tokens/s against 467 / 78.3 for the original.
 - UD-Q4_K_XL on a 64 GB PC with a 12 GB RTX 5070: 7-8.5 tok/s, picks the same tokens as llama.cpp on the same file at 97.5-99% of the
   positions of short greedy answers and 90-91% after a 16K prompt ([UNSLOTH_Q4.md](UNSLOTH_Q4.md#quality-against-llamacpp-on-the-same-file)).
+
+## Inkling-2-Mini conversation cache on disk (CUDA, opt-in)
+
+`strata-inkling --serve --conversation-cache-dir DIR [--conversation-cache-gb N]` (default cap 8 GB) writes a conversation to a file in `DIR` when it would otherwise be lost and when the engine stops, and the first request that continues it reads it back, also after a restart or an app update: the first turn of an old chat reads only its new text. A file holds the conversation's prompt-end checkpoint and the global K/V of its tokens (about 20 KB per token at the default FP8 K/V, 350 MB at 16K tokens, 613 MB at 32K), bound to the engine version, the model file, the K/V type and layout. A file of another model, engine build or K/V layout, a damaged or cut file is ignored and removed; the folder is capped: room is made before a file is written (so a conversation of about 2.4 GB at 128K tokens never needs the folder to hold the old files and the new one at once), only the newest file of a chat stays (a longer turn of the same chat removes the earlier files at once, and a conversation already covered by such a file is not written again), then the least recently used files go; a conversation larger than the cap is not written, and when the engine stops it writes at most one cap's worth. With `--slot-cache-mib` the conversation first goes to the RAM park cache and to a file only when that cache drops it, when it does not fit there, or when the engine stops, so a title or summary request costs no file write; without a RAM park cache it is written when another request overwrites its slot. A chat with pictures is restored only for the same pictures (a SHA-256 of their pixels). With a layer split or the elastic 1M tiers no file is written or read (one log line says so). A hard kill of the engine writes nothing new; the files written earlier stay. Measured on an RTX A6000 (SQ-20 v2): the first token of turn 2 after a restart 0.34 / 0.48 / 0.78 s at 8K / 16K / 32K tokens, against 3.4 / 7.2 / 15.8 s when the engine reads the prompt again. Other backends (HIP, Metal, SYCL) do not export a conversation yet. Strata starts the CUDA engine with it by default: the folder is `conversations/<model file name>` under Strata's state folder (`%LOCALAPPDATA%\Strata` on Windows, `$XDG_STATE_HOME/strata` or `~/.local/state/strata` elsewhere), one folder per model, the cap 8 GB. Set `"conversation_cache_gb": 0` in the run config (or in the Settings view) to turn it off, another number to change the cap; `--conversation-cache-dir` among your own engine arguments wins. The folder holds conversations: delete it to free the space.
 
 ## Conversation cache copies on a slow host link (CUDA, opt-in)
 

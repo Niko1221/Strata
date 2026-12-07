@@ -121,6 +121,9 @@ struct ConversationView {
     const std::vector<ConversationImageKey>& images;
     const std::vector<ConversationCheckpoint>& checkpoints;
     bool cvec;
+#ifdef STRATA_WITH_LOOP
+    uint64_t loop_key = 0;
+#endif
     bool lora = true;
 };
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session,

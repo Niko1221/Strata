@@ -125,3 +125,6 @@ node_modules/
 /terminal/.venv-build/
 /.venv-build/
 .DS_Store
+
+# scratch folder of local audit scripts (never committed)
+_tmp_audit/

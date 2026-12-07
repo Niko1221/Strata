@@ -1,8 +1,4 @@
-/* The task board (Tasks > Board) and its sidebar count. Only the kit's tokens: no new colours. */
-
-.navcount { display: inline-grid; place-items: center; min-width: 18px; height: 18px; margin-left: 8px; padding: 0 5px; border-radius: var(--st-r-pill); background: var(--st-warn-tint); color: var(--st-warn-text); font: 700 11px/1 var(--st-font); letter-spacing: 0; text-transform: none; }
-.navsession__dot { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--st-accent); }
-.navsession__dot--warn { background: var(--st-warn); }
+/* The task board (Tasks > Board). Sidebar badge primitives live in annotation-fixes.css. */
 
 .board-wrap { container-type: inline-size; min-width: 0; }
 .board { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; align-items: start; }

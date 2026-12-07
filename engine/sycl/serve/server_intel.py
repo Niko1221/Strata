@@ -336,9 +336,14 @@ def install_two_card_spec():
     def engine_args(cfg, exe=None, *, announce=True):      # the base signature (serve/server.py engine_args): start calls it with exe, the budget check with announce=False
         args = original(cfg, exe, announce=announce)
         try:
-            if cfg.get("backend") == "sycl" and S.layer_split_of(cfg):
+            if cfg.get("backend") == "sycl":
                 sysfs = intel_spec.sysfs_cards()
-                cards = [sysfs[i] for i in S.gpu_list(cfg) if isinstance(i, int) and 0 <= i < len(sysfs)]
+                if S.layer_split_of(cfg):
+                    cards = [sysfs[i] for i in S.gpu_list(cfg) if isinstance(i, int) and 0 <= i < len(sysfs)]
+                else:                                               # one card: the config's index, else the first
+                    g = cfg.get("gpu")
+                    i = g if isinstance(g, int) and not isinstance(g, bool) else 0
+                    cards = [sysfs[i]] if 0 <= i < len(sysfs) else []
                 new, note = intel_spec.plan(args, cfg.get("user_args"), cards, mtp_off=cfg.get("mtp") is False)
                 if note:
                     if announce:                                   # (announce=False builds the arguments without any line)

@@ -130,6 +130,7 @@ def _inputs(a) -> dict:
         slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig.get("vram_mib"), args=sig.get("args"), slots=parallel)   # the drafter is fetched before the start
     return {"mode": mode, "klass": drafting.card_class(archs), "model_name": model_name, "family": a.family, "data_dir": data,
             "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
+            "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
             "blocked": drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
             "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel),      # (False when the request count is not in the config: today's line)
             "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), parallel,
@@ -150,7 +151,8 @@ def _signals(a, want: dict) -> dict:
 
 
 HY4_DRAFTING_LINE = "Tencent Hy4-Flash has its DFly2 drafter built into the model file; no separate drafter download is needed."
-INKLING_DRAFTING_LINE = "Inkling-2-Mini has its DSpark Block-8 drafter built into the model file; no separate drafter download is needed."
+INKLING_DRAFTING_LINE = ("Inkling-2-Mini's drafter is DFlash 2: dflash2.safetensors (0.55 GB) beside the model file. Setup and update download it; without it the model runs "
+                             "with no drafter. This command downloads nothing for Inkling-2-Mini.")
 
 
 def _is_inkling_drafting(a) -> bool:
@@ -214,7 +216,7 @@ def run(a) -> int:
     if _is_hy4_drafting(a) or _is_inkling_drafting(a):
         is_ink = _is_inkling_drafting(a)
         line = INKLING_DRAFTING_LINE if is_ink else HY4_DRAFTING_LINE
-        drafter_id = "dspark" if is_ink else "dfly2"
+        drafter_id = "dflash2" if is_ink else "dfly2"
         if a.drafting_command == "plan":
             if machine:
                 print(json.dumps({"schema_version": 1, "ok": True, "needed": False, "tuned_needed": False, "mtp_here": False,
@@ -243,6 +245,7 @@ def run(a) -> int:
     needed = drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig)       # (the tuned drafter is a download of its own, where the set and the card use it)
     tuned_needed = drafting.needs_tuned(**want, **sig)
     mtp_needed = drafting.needs_mtp(**want, **sig) or (not needed and want["mtp_here"] is False and drafting.normalize(want["mode"]) != "off"
+                                                       and not drafting.intel_plain(want["backend"], want["model_name"])
                                                        and drafting.decide(**want, **sig).drafter == "off")   # the start's safety net (runner.fetch_missing_drafter): never no drafter unless Off was chosen
     if a.drafting_command == "plan":
         decision = drafting.decide(**want, **sig)

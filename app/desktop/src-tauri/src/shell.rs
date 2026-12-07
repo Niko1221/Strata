@@ -6,8 +6,10 @@
 //!   { "port": 0 | 1024..65535, "tray": false, "language": "en" }
 //!
 //! * `port`: the port the window's origin uses. 0 is the default, 47831. When the port is busy the shell takes a free one and tells the
-//!   host (`STRATA_PORT_NOTICE=busy:<wanted>:<used>`), which shows the person a warning: the chats and settings of the page are kept per
-//!   port, so a different port starts empty.
+//!   host (`STRATA_PORT_NOTICE=busy:<wanted>:<used>`, or `reserved:<wanted>:<used>` when nothing listens on it: the system keeps the port
+//!   back, #7244), which shows the person a warning: the chats and settings of the page are kept per port, so a different port starts
+//!   empty. The port taken is remembered in `shell-fallback-port.json` (written by the shell only) and used again at the next start while
+//!   it is free, so the page keeps one origin.
 //! * `tray`: closing the window hides it and keeps Strata running in the tray (Windows, macOS). The tray menu follows `language`.
 //! * `/shell/notify` on the loopback bridge shows a desktop notification (an approval is waiting) whether the window is open or hidden.
 
@@ -60,6 +62,74 @@ pub fn wanted_port(prefs: &Prefs, usual: u16) -> u16 {
 /// The notice the host shows when the wanted port was taken.
 pub fn busy_notice(wanted: u16, used: u16) -> String {
     format!("busy:{wanted}:{used}")
+}
+
+/// The notice when the wanted port could not be bound and NOTHING listens on it (#7244): Windows keeps blocks of ports for itself (WSL
+/// mirrored networking, Hyper-V, Docker) and answers a bind there like a port that is in use, without listing the block anywhere.
+pub fn reserved_notice(wanted: u16, used: u16) -> String {
+    format!("reserved:{wanted}:{used}")
+}
+
+/// What stands on a port the app could not bind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Holder {
+    /// A program answered a connection: it is in use.
+    Program,
+    /// The connection was refused: nobody listens, so the port is reserved by the system.
+    Nobody,
+    /// Neither (a timeout, a firewall): not told apart, the old wording is kept.
+    Unknown,
+}
+
+/// The holder from what a connection attempt to the port gave: `None` = it connected, else the error kind.
+pub fn holder_from(attempt: Option<std::io::ErrorKind>) -> Holder {
+    match attempt {
+        None => Holder::Program,
+        Some(std::io::ErrorKind::ConnectionRefused) => Holder::Nobody,
+        Some(_) => Holder::Unknown,
+    }
+}
+
+/// One connection attempt to 127.0.0.1:port. A closed loopback port answers "refused" at once on Linux and macOS but only after the SYN retries on
+/// Windows (about 2 s, measured on the owner PC: an 800 ms limit gave TimedOut), so the limit is 4 s; it is paid only when the wanted port could not be bound.
+pub fn holder_of(port: u16) -> Holder {
+    let address = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    holder_from(match std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(4000)) {
+        Ok(_) => None,
+        Err(e) => Some(e.kind()),
+    })
+}
+
+/// `<data folder>/shell-fallback-port.json`: the port the app used the last time its wanted port could not be bound, so a computer where the usual
+/// port is reserved keeps ONE port (the page's chats and settings belong to the port, #3402) instead of a new random one on every start (#7244).
+/// The shell alone writes it, so it never meets the host's write of shell-prefs.json.
+pub fn fallback_path() -> PathBuf {
+    crate::desktoplog::data_dir().join("shell-fallback-port.json")
+}
+
+/// The remembered port for this wanted port: only one saved for the same wanted port, in range, and not the wanted port itself.
+pub fn parse_fallback(text: &str, wanted: u16) -> Option<u16> {
+    let value: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).ok()?;
+    let saved_wanted = value.get("wanted").and_then(Value::as_u64)?;
+    let port = value.get("port").and_then(Value::as_u64).filter(|p| (1024..=65535).contains(p))? as u16;
+    (saved_wanted == wanted as u64 && port != wanted).then_some(port)
+}
+
+pub fn fallback_text(wanted: u16, port: u16) -> String {
+    format!("{{\"wanted\":{wanted},\"port\":{port}}}\n")
+}
+
+pub fn read_fallback(wanted: u16) -> Option<u16> {
+    std::fs::read_to_string(fallback_path()).ok().and_then(|t| parse_fallback(&t, wanted))
+}
+
+/// Best effort: a folder that cannot be written only means the next start picks again, as before.
+pub fn write_fallback(wanted: u16, port: u16) {
+    let path = fallback_path();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, fallback_text(wanted, port));
 }
 
 /// `%41%20b` -> "A b" (a query value from the host). Bad escapes are kept as typed.
@@ -120,8 +190,31 @@ mod native {
 
     const TRAY_ID: &str = "strata-tray";
 
-    fn show_main(app: &AppHandle) {
+    #[cfg(windows)]
+    fn set_webview_memory_low(window: &tauri::WebviewWindow, low: bool) {
+        use webview2_com::Microsoft::Web::WebView2::Win32::{
+            ICoreWebView2_19, COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
+        };
+        use windows_core::Interface;
+        let level = if low {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
+        } else {
+            COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+        };
+        let _ = window.with_webview(move |platform| unsafe {
+            if let Ok(core) = platform.controller().CoreWebView2() {
+                if let Ok(core19) = core.cast::<ICoreWebView2_19>() {
+                    let _ = core19.SetMemoryUsageTargetLevel(level);
+                }
+            }
+        });
+    }
+
+    pub fn show_main(app: &AppHandle) {
         if let Some(window) = app.get_webview_window("main") {
+            #[cfg(windows)]
+            set_webview_memory_low(&window, false);
             let _ = window.unminimize();
             let _ = window.show();
             let _ = window.set_focus();
@@ -163,6 +256,8 @@ mod native {
         }
         if let Some(window) = app.get_webview_window("main") {
             let _ = window.hide();
+            #[cfg(windows)]
+            set_webview_memory_low(&window, true);
         }
     }
 
@@ -186,7 +281,91 @@ mod native {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub use native::{hide_to_tray, notify, tray_exists};
+pub use native::{hide_to_tray, notify, show_main, tray_exists};
+
+/// Pure formatting helpers for OS login autostart entries (tested without touching the host machine).
+pub fn windows_autostart_args(exe: &str, enabled: bool) -> Vec<String> {
+    if enabled {
+        vec![
+            "add".into(),
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            "/v".into(),
+            "Strata".into(),
+            "/t".into(),
+            "REG_SZ".into(),
+            "/d".into(),
+            format!("\"{exe}\""),
+            "/f".into(),
+        ]
+    } else {
+        vec![
+            "delete".into(),
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run".into(),
+            "/v".into(),
+            "Strata".into(),
+            "/f".into(),
+        ]
+    }
+}
+
+pub fn macos_launchagent_plist(exe: &str) -> String {
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>Label</key><string>io.strata.desktop</string>\n  <key>ProgramArguments</key><array><string>{exe}</string></array>\n  <key>RunAtLoad</key><true/>\n</dict>\n</plist>\n"
+    )
+}
+
+pub fn linux_desktop_entry(exe: &str) -> String {
+    format!("[Desktop Entry]\nType=Application\nName=Strata\nExec=\"{exe}\"\nX-GNOME-Autostart-enabled=true\n")
+}
+
+/// Register or unregister Strata to start when the user logs in.
+pub fn apply_autostart(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_str = exe.to_string_lossy().into_owned();
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let args = windows_autostart_args(&exe_str, enabled);
+        let status = std::process::Command::new("reg.exe")
+            .args(&args)
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| e.to_string())?;
+        // Deleting an absent Run entry returns exit code 1 on Windows; treat unregister as idempotent.
+        if !status.success() && enabled {
+            return Err(format!("reg.exe exited with {}", status));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let home = std::env::var_os("HOME").ok_or_else(|| "HOME is not set".to_string())?;
+        let path = PathBuf::from(home).join("Library/LaunchAgents/io.strata.desktop.plist");
+        if enabled {
+            if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+            std::fs::write(&path, macos_launchagent_plist(&exe_str)).map_err(|e| e.to_string())
+        } else {
+            let _ = std::fs::remove_file(&path);
+            Ok(())
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .ok_or_else(|| "HOME is not set".to_string())?;
+        let path = base.join("autostart/strata.desktop");
+        if enabled {
+            if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| e.to_string())?; }
+            std::fs::write(&path, linux_desktop_entry(&exe_str)).map_err(|e| e.to_string())
+        } else {
+            let _ = std::fs::remove_file(&path);
+            Ok(())
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -213,6 +392,38 @@ mod tests {
     }
 
     #[test]
+    fn a_reserved_port_is_told_from_a_busy_one_by_what_a_connection_gives() {
+        use std::io::ErrorKind;
+        assert_eq!(reserved_notice(47831, 30159), "reserved:47831:30159");
+        assert_eq!(holder_from(None), Holder::Program, "somebody answered: in use");
+        assert_eq!(holder_from(Some(ErrorKind::ConnectionRefused)), Holder::Nobody, "nobody listens: the system keeps the port back");
+        assert_eq!(holder_from(Some(ErrorKind::TimedOut)), Holder::Unknown, "a firewall that drops is not told apart");
+        assert_eq!(holder_from(Some(ErrorKind::PermissionDenied)), Holder::Unknown);
+    }
+
+    #[test]
+    fn a_listening_port_is_a_program_and_a_closed_one_is_nobody() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let open = listener.local_addr().unwrap().port();
+        assert_eq!(holder_of(open), Holder::Program);
+        drop(listener);
+        assert_eq!(holder_of(open), Holder::Nobody);
+    }
+
+    #[test]
+    fn the_fallback_port_is_kept_for_the_port_it_replaced() {
+        let text = fallback_text(47831, 30159);
+        assert_eq!(parse_fallback(&text, 47831), Some(30159));
+        assert_eq!(parse_fallback(&text, 47900), None, "a different wanted port (the person changed it) forgets it");
+        assert_eq!(parse_fallback(&fallback_text(47831, 47831), 47831), None, "never the wanted port itself");
+        assert_eq!(parse_fallback(&fallback_text(47831, 80), 47831), None, "below 1024 is not used");
+        assert_eq!(parse_fallback("{ not json", 47831), None);
+        assert_eq!(parse_fallback("{\"wanted\":47831}", 47831), None);
+        assert_eq!(parse_fallback("\u{feff}{\"wanted\":47831,\"port\":51000}", 47831), Some(51000));
+        assert_eq!(parse_fallback(r#"{"wanted":"47831","port":"51000"}"#, 47831), None, "a text is not a number");
+    }
+
+    #[test]
     fn query_values_are_decoded_and_bounded() {
         let path = "/shell/notify?title=Strata%20needs%20your%20answer&body=a%20%26%20b%3F+ok";
         assert_eq!(query_value(path, "title").as_deref(), Some("Strata needs your answer"));
@@ -236,5 +447,18 @@ mod tests {
             }
         }
         assert_eq!(tray_labels("xx"), tray_labels("en"));
+    }
+
+    #[test]
+    fn autostart_helpers_format_clean_os_entries() {
+        let add = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", true);
+        assert_eq!(add[0], "add");
+        assert!(add.iter().any(|a| a.contains("Strata.exe")));
+        let del = windows_autostart_args(r"C:\Program Files\Strata\Strata.exe", false);
+        assert_eq!(del[0], "delete");
+        let plist = macos_launchagent_plist("/Applications/Strata.app/Contents/MacOS/Strata");
+        assert!(plist.contains("io.strata.desktop") && plist.contains("<true/>"));
+        let desktop = linux_desktop_entry("/usr/bin/strata");
+        assert!(desktop.contains("Exec=\"/usr/bin/strata\"") && desktop.contains("X-GNOME-Autostart-enabled=true"));
     }
 }

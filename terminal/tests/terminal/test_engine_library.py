@@ -86,7 +86,10 @@ class Library(UpdaterCase):
         self.assertEqual(out["results"][0]["status"], "updated")
         self.assertEqual(self.resolved(), "0.1.47")
         self.assertIsNone(ec.pinned_folder(self.components))
-        self.assertEqual(self.engine_folders(), [folder_of("0.1.45"), folder_of("0.1.46"), folder_of("0.1.47")])
+        self.assertEqual(self.engine_folders(), [folder_of("0.1.46"), folder_of("0.1.47")])
+        self.assertEqual(out["results"][0]["removed"], [folder_of("0.1.45")])
+        rolled = updater.rollback_engine(self.ctx())
+        self.assertEqual((rolled["status"], rolled["to"]), ("rolled-back", "0.1.46"))
 
     def test_the_engine_in_use_cannot_be_deleted_and_an_older_one_can(self):
         with self.assertRaisesRegex(updater.UpdateError, "engine in use"):

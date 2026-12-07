@@ -1201,39 +1201,48 @@ void launch_gr_up_more(dpct::queue_ptr st, const GrMulti& m) {
 // latency-bound on Xe2 (B70: 23.7 us for 6.55 MB of BF16, 46% of the bandwidth). STRATA_GR_UP_COLS=8 / 4 run 320 /
 // 640 blocks with 4 / 2 rows per warp; every row's dot and butterfly and every column's stream sum are the same.
 inline int gr_up_cols() {
-    static const int v = [] { const char* e = std::getenv("STRATA_GR_UP_COLS"); const int c = e ? std::atoi(e) : UPM_COLS;
-                              return c == 4 || c == 8 || c == 32 || c == 64 ? c : UPM_COLS; }();
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_GR_UP_COLS");
+        const int c = e ? std::atoi(e) : UPM_COLS;
+        return c == 4 || c == 8 || c == 32 || c == 64 ? c : UPM_COLS;
+    }();
     return v;
 }
 inline bool gr_up_ilp() {
-    static const bool v = [] { const char* e = std::getenv("STRATA_GR_UP_ILP"); return e && e[0] == '1'; }();
+    static const bool v = [] {
+        const char* e = std::getenv("STRATA_GR_UP_ILP");
+        return e && e[0] == '1';
+    }();
     return v;
 }
 template <int C>
 void launch_gr_up_cols(dpct::queue_ptr st, const GrMulti& m, bool grf) {
-    auto exp_props = sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
     const sycl::nd_range<3> r(sycl::range(1, 1, N / C) * sycl::range(1, 1, THREADS), sycl::range(1, 1, THREADS));
-    if constexpr (C == UPM_COLS) {
-        if (m.cached_norm || m.cached_lo) {
-            st->parallel_for<dpct_kernel_name<class gr_up_multi_reuse>>(r, exp_props,
+    if (m.cached_norm || m.cached_lo) {
+        if (gr_up_ilp()) {
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_reuse_ilp, dpct_kernel_scalar<C>>>(r,
+                [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
+                    gr_up_multi_kernel<C, true, false, true>(m);
+                });
+        } else {
+            strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_reuse_cols, dpct_kernel_scalar<C>>>(r,
                 [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {
                     gr_up_multi_kernel<C, false, false, true>(m);
                 });
-            return;
         }
+        return;
     }
     if (grf) {   // Arc A-series: large-GRF mode (256 regs/thread); at 128 this kernel spills ~3.4 KB/thread on the A770
         strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_grf256, dpct_kernel_scalar<C>>>(r,
-            sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync,
-                                                        sycl::ext::intel::experimental::grf_size<256>},
+            sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>},
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C>(m); });
         return;
     }
     if (gr_up_ilp())
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_ilp, dpct_kernel_scalar<C>>>(r, exp_props,
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols_ilp, dpct_kernel_scalar<C>>>(r,
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C, true>(m); });
     else
-        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols, dpct_kernel_scalar<C>>>(r, exp_props,
+        strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_up_multi_cols, dpct_kernel_scalar<C>>>(r,
             [=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] { gr_up_multi_kernel<C>(m); });
 }
 inline void launch_gr_up_multi(dpct::queue_ptr st, const GrMulti& m, bool grf = false) {
@@ -2514,20 +2523,30 @@ void launch_b60_gr_q8_up32_t1(dpct::queue_ptr st,GrMulti m){
  st->parallel_for<B60GrQ8Up32T1>(r,props,[=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {b60_gr_q8_up32_t1_kernel(m);});
 }
 
-inline bool gr_up_rows16_enabled(){static const bool on=[] {const char*p=std::getenv("STRATA_PRIVATE_GR_UP_ROWS16");return p&&p[0]=='1';}();return on&&b60_layout_requested()&&b60_main_actor();}
+inline bool gr_up_rows16_enabled(){
+    static const bool on=[] {
+        const char* p=std::getenv("STRATA_PRIVATE_GR_UP_ROWS16");
+        if(p)return p[0]=='1';
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
+    return on&&(strata::core::kCompiledGeometry.n_embd!=2560||(b60_layout_requested()&&b60_main_actor()));
+}
 void gf_dispatch_up(dpct::queue_ptr,GrMulti);
 class GrUpFromLo;
 class GrReduceSilu;
 void launch_gr_up_from_lo(dpct::queue_ptr st,const GrMulti& m) {
-    if(gr_up_rows16_enabled() && m.T==4){gf_dispatch_up(st,m);return;}
+    if(gr_up_rows16_enabled() && (m.T==4 || (strata::core::kCompiledGeometry.n_embd!=2560 && m.T>=1 && m.T<=4))){gf_dispatch_up(st,m);return;}
     if(gr_lo_vec4_enabled() && m.T>=2 && m.T<=4) {launch_gr_up_lo_vec4(st,m);return;}
     const sycl::nd_range<3> r(sycl::range<3>(1,1,UPM_BLOCKS*THREADS),sycl::range<3>(1,1,THREADS));
-    const auto p=sycl::ext::oneapi::experimental::properties{sycl::ext::oneapi::experimental::use_root_sync};
-    st->parallel_for<GrUpFromLo>(r,p,[=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {gr_up_from_lo_kernel(m);});
+    st->parallel_for<GrUpFromLo>(r,[=](sycl::nd_item<3>) [[sycl::reqd_sub_group_size(32)]] {gr_up_from_lo_kernel(m);});
 }
 
 inline bool gr_combo_silu_enabled() {
-    static const bool enabled=[] {const char* p=std::getenv("STRATA_PRIVATE_GR_SILU_FROM_LO");return p&&std::atoi(p)!=0;}();
+    static const bool enabled=[] {
+        const char* p=std::getenv("STRATA_PRIVATE_GR_SILU_FROM_LO");
+        if(p)return std::atoi(p)!=0;
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
     return enabled;
 }
 
@@ -2550,17 +2569,18 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,32> gf_xor(gf::simd<float,32> v)
 template<int E>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_up(GrMulti m,int d) {
 #pragma clang fp contract(off)
+    constexpr int LR_TAIL = LR > 256 ? (LR - 256) : 64;
     gf::simd<float,LR> lo[E];
 #pragma unroll
     for(int e=0;e<E;++e) {
         lo[e].template select<128,1>(0)=gf::block_load<float,128>(m.a[e].lo);
         lo[e].template select<128,1>(128)=gf::block_load<float,128>(m.a[e].lo+128);
-        lo[e].template select<64,1>(256)=gf::block_load<float,64>(m.a[e].lo+256);
+        if constexpr (LR > 256)
+            lo[e].template select<LR_TAIL,1>(256)=gf::block_load<float,LR_TAIL>(m.a[e].lo+256);
     }
     for(int c=0;c<HC;++c) {
         const auto* p=reinterpret_cast<const uint32_t*>(m.a[0].w_up+(size_t)(c*N+d)*LR);
         auto wa=gf::block_load<uint32_t,128>(p);
-        auto wb=gf::block_load<uint32_t,32>(p+128);
 #pragma unroll
         for(int e=0;e<E;++e) {
             gf::simd<float,32> a=0.f;
@@ -2573,17 +2593,20 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_up(GrMulti m,int d) {
                 a=gfm::fma(w0,x0,a);
                 a=gfm::fma(w1,x1,a);
             }
-            gf::simd<float,8> b=0.f;
+            if constexpr (LR > 256) {
+                auto wb=gf::block_load<uint32_t,LR_TAIL/2>(p+128);
+                gf::simd<float,8> b=0.f;
 #pragma unroll
-            for(int j=0;j<4;++j) {
-                gf::simd<uint32_t,8> bits=wb.template select<8,4>(j);
-                gf::simd<uint32_t,8> low=bits<<16,high=bits&0xffff0000u;
-                gf::simd<float,8> w0=low.template bit_cast_view<float>(),w1=high.template bit_cast_view<float>();
-                gf::simd<float,8> x0=lo[e].template select<8,8>(256+2*j),x1=lo[e].template select<8,8>(257+2*j);
-                b=gfm::fma(w0,x0,b);
-                b=gfm::fma(w1,x1,b);
+                for(int j=0;j<4;++j) {
+                    gf::simd<uint32_t,8> bits=wb.template select<8,4>(j);
+                    gf::simd<uint32_t,8> low=bits<<16,high=bits&0xffff0000u;
+                    gf::simd<float,8> w0=low.template bit_cast_view<float>(),w1=high.template bit_cast_view<float>();
+                    gf::simd<float,8> x0=lo[e].template select<8,8>(256+2*j),x1=lo[e].template select<8,8>(257+2*j);
+                    b=gfm::fma(w0,x0,b);
+                    b=gfm::fma(w1,x1,b);
+                }
+                a.template select<8,1>(0)=a.template select<8,1>(0)+b;
             }
-            a.template select<8,1>(0)=a.template select<8,1>(0)+b;
             a=gf_xor<16>(a);a=gf_xor<8>(a);a=gf_xor<4>(a);a=gf_xor<2>(a);a=gf_xor<1>(a);
             // xn is no longer read by down. Postop restores every scratch value.
             m.xn[(size_t)e*D+c*N+d]=a[e];
@@ -2594,11 +2617,12 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_up(GrMulti m,int d) {
 template<int E>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_down(GrMulti m,int sl,int tile) {
 #pragma clang fp contract(off)
-    if(tile>=21 || (tile==20 && !m.a[0].w_inject))return;
+    constexpr int INJ_TILE = LR / 16;
+    if(tile>INJ_TILE || (tile==INJ_TILE && !m.a[0].w_inject))return;
     gf::simd<uint32_t,16> rows(tile*16,1);
     auto valid=rows<uint32_t(GRS_ROWS);
-    const auto* base=reinterpret_cast<const uint32_t*>(tile==20?m.a[0].w_inject:m.a[0].w_down);
-    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==20?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
+    const auto* base=reinterpret_cast<const uint32_t*>(tile==INJ_TILE?m.a[0].w_inject:m.a[0].w_down);
+    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==INJ_TILE?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
     gf::simd<float,128> x[E];
     gf::simd<float,16> acc[E][4];
 #pragma unroll
@@ -2683,7 +2707,11 @@ __dpct_inline__ void gf_postop(GrMulti m) {
 }
 
 bool gf_enabled(dpct::queue_ptr st,const GrMulti& m) {
-    static const bool enabled=[] {const char* s=std::getenv("STRATA_PRIVATE_GR_F32_REG");return s&&std::atoi(s)!=0;}();
+    static const bool enabled=[] {
+        const char* s=std::getenv("STRATA_PRIVATE_GR_F32_REG");
+        if(s)return std::atoi(s)!=0;
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
     return enabled && m.T>=1 && m.T<=4 && gr_down_sliced() && !gr_more_groups(st) && !gr_large_grf(st) &&
         gr_norm_split() && gr_up_cols()==16 && !gr_up_ilp() && strata::intel_gpu_gen(st->get_device())==strata::IntelGpuGen::Battlemage;
 }
@@ -2716,7 +2744,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,E*16> gp_leaf(GrMulti m,int row)
 #pragma unroll
   for(int e=0;e<E;++e){dot[e]=gfm::fma(a,gf::simd<float,16>(x[e][2*j]),dot[e]);dot[e]=gfm::fma(b,gf::simd<float,16>(x[e][2*j+1]),dot[e]);}
  }
- if constexpr(Lane<8){
+ if constexpr(LR>256 && Lane<(LR-256)/8){
   auto wb=gf::load_2d<uint32_t,4,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,128+Lane*4,row);
   gf::simd<float,16> extra[E];
 #pragma unroll
@@ -2761,15 +2789,23 @@ template<int E>void gp_launch_compute(dpct::queue_ptr st,GrMulti m){
 }
 
 
-inline bool gr_2d_pair_enabled(){static const bool enabled=[] {const char*p=std::getenv("STRATA_PRIVATE_GR_2D_PAIR");return p&&p[0]=='1';}();return enabled&&b60_main_actor();}
+inline bool gr_2d_pair_enabled(){
+    static const bool enabled=[] {
+        const char* p=std::getenv("STRATA_PRIVATE_GR_2D_PAIR");
+        if(p)return p[0]=='1';
+        return strata::core::kCompiledGeometry.n_embd!=2560;
+    }();
+    return enabled&&(strata::core::kCompiledGeometry.n_embd!=2560||b60_main_actor());
+}
 template<int E>
 SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_down_2d(GrMulti m,int sl,int tile) {
 #pragma clang fp contract(off)
-    if(tile>=21 || (tile==20 && !m.a[0].w_inject))return;
+    constexpr int INJ_TILE = LR / 16;
+    if(tile>INJ_TILE || (tile==INJ_TILE && !m.a[0].w_inject))return;
     gf::simd<uint32_t,16> rows(tile*16,1);
     auto valid=rows<uint32_t(GRS_ROWS);
-    const auto* base=reinterpret_cast<const uint32_t*>(tile==20?m.a[0].w_inject:m.a[0].w_down);
-    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==20?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
+    const auto* base=reinterpret_cast<const uint32_t*>(tile==INJ_TILE?m.a[0].w_inject:m.a[0].w_down);
+    gf::simd<uint32_t,16> off=(rows-uint32_t(tile==INJ_TILE?LR:0))*uint32_t(D*2)+uint32_t(sl*GRS_COLS*2);
     gf::simd<float,128> x[E];
     gf::simd<float,16> acc[E][4];
 #pragma unroll
@@ -2780,8 +2816,8 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE void gf_down_2d(GrMulti m,int sl,int tile) {
     }
 #pragma unroll
     for(int cc=0;cc<4;++cc) {
-        const int height=(tile==20?HC:LR);
-        const int row0=tile==20?0:tile*16;
+        const int height=(tile==INJ_TILE?HC:LR);
+        const int row0=tile==INJ_TILE?0:tile*16;
         const int col0=sl*(GRS_COLS/2)+cc*16;
         auto first=gf::load_2d<uint32_t,8,16,1,true,false>(base,D*2-1,height-1,D*2-1,col0,row0);
         auto last=gf::load_2d<uint32_t,8,16,1,true,false>(base,D*2-1,height-1,D*2-1,col0+8,row0);
@@ -2821,7 +2857,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,E*32> gp_leaf_pair(GrMulti m,int
  const auto*w=reinterpret_cast<const uint32_t*>(m.a[0].w_up);
  auto wa=gf::load_2d<uint32_t,8,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,Even*4,row);
  gf::simd<uint32_t,128> wb;
- if constexpr(Even<8)wb=gf::load_2d<uint32_t,8,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,128+Even*4,row);
+ if constexpr(LR>256 && Even<(LR-256)/8)wb=gf::load_2d<uint32_t,8,16,1,true,false>(w,LR*2-1,D-1,LR*2-1,128+Even*4,row);
  gf::simd<float,E*32> result;
 #pragma unroll
  for(int parity=0;parity<2;++parity){
@@ -2835,7 +2871,7 @@ SYCL_ESIMD_FUNCTION ESIMD_INLINE gf::simd<float,E*32> gp_leaf_pair(GrMulti m,int
 #pragma unroll
   for(int e=0;e<E;++e){dot[e]=gfm::fma(a,gf::simd<float,16>(x[e][2*j]),dot[e]);dot[e]=gfm::fma(b,gf::simd<float,16>(x[e][2*j+1]),dot[e]);}
  }
- if constexpr(Even<8){
+ if constexpr(LR>256 && Even<(LR-256)/8){
   gf::simd<float,16> extra[E];
 #pragma unroll
   for(int e=0;e<E;++e){x[e]=gf::block_load<float,8>(m.a[e].lo+256+(Even+parity)*8);extra[e]=0.f;}
@@ -3101,7 +3137,7 @@ template<int E>void gf_launch_down_soa(dpct::queue_ptr st,GrMulti m){
 }
 
 template<int E> void gf_launch_up(dpct::queue_ptr st,GrMulti m) {
-    if(gr_up_rows16_enabled() && m.T==4){if(gr_soa_enabled())gp_launch_compute_soa<E>(st,m);else if(gr_2d_pair_enabled())gp_launch_compute_pair<E>(st,m);else gp_launch_compute<E>(st,m);}
+    if(gr_up_rows16_enabled() && (m.T==4 || (strata::core::kCompiledGeometry.n_embd!=2560 && m.T>=1 && m.T<=4))){if(gr_soa_enabled())gp_launch_compute_soa<E>(st,m);else if(gr_2d_pair_enabled())gp_launch_compute_pair<E>(st,m);else gp_launch_compute<E>(st,m);}
     else
     st->parallel_for<GfUp<E>>(sycl::nd_range<1>(N,8),[=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {gf_up<E>(m,int(it.get_global_id(0)));});
     st->parallel_for<GfPostop<E>>(sycl::nd_range<3>(sycl::range<3>(1,1,((m.T*N+127)/128)*128),sycl::range<3>(1,1,128)),
@@ -3111,7 +3147,7 @@ void gf_dispatch_down(dpct::queue_ptr st,GrMulti m) {
     if(gr_soa_enabled()){
         switch(m.T){case 1:gf_launch_down_soa<1>(st,m);return;case 2:gf_launch_down_soa<2>(st,m);return;case 4:gf_launch_down_soa<4>(st,m);return;}
     }
-    if(gr_2d_pair_enabled() && m.T==4){switch(m.T){case 1:gf_launch_down_2d<1>(st,m);break;case 2:gf_launch_down_2d<2>(st,m);break;case 4:gf_launch_down_2d<4>(st,m);break;}return;}
+    if(gr_2d_pair_enabled() && (m.T==4 || strata::core::kCompiledGeometry.n_embd!=2560)){switch(m.T){case 1:gf_launch_down_2d<1>(st,m);break;case 2:gf_launch_down_2d<2>(st,m);break;case 3:gf_launch_down_2d<3>(st,m);break;case 4:gf_launch_down_2d<4>(st,m);break;}return;}
     switch(m.T) {case 1:gf_launch_down<1>(st,m);break;case 2:gf_launch_down<2>(st,m);break;case 3:gf_launch_down<3>(st,m);break;case 4:gf_launch_down<4>(st,m);break;}
 }
 void gf_dispatch_up(dpct::queue_ptr st,GrMulti m) {
@@ -3298,10 +3334,12 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     const bool cached_norm=!gf_enabled(st,m)&&g_gr_cached_norm_mode>0&&g_gr_norm_direct_bounds&&gr_norm_split()&&
         gr_down_sliced()&&gr_cached_norm_safe(a,n_tok,xn_scratch);
     m.part = down_partials(st);
-    static const bool reuse_norm = strata::bm_default_on("STRATA_GR_CACHED_NORM", st->get_device(), false);
+    static const bool reuse_norm = strata::bm_default_on("STRATA_GR_CACHED_NORM", st->get_device(),
+                                                         strata::core::kCompiledGeometry.n_embd != 2560);
     static const bool reuse_lo = strata::bm_default_on("STRATA_GR_LO_REUSE", st->get_device());
     if ((reuse_norm || reuse_lo) && !cached_norm && !gf_enabled(st, m) && gr_norm_split() && gr_down_sliced() &&
-        !gr_more_groups(st) && !gr_large_grf(st) && !gr_up_ilp() && gr_up_cols() == UPM_COLS &&
+        !gr_more_groups(st) && !gr_large_grf(st) &&
+        (strata::core::kCompiledGeometry.n_embd != 2560 || (!gr_up_ilp() && gr_up_cols() == UPM_COLS)) &&
         strata::intel_gpu_gen(st->get_device()) == strata::IntelGpuGen::Battlemage &&
         gr_reuse_safe(a, n_tok, xn_scratch)) {
         m.cached_norm = reuse_norm;
@@ -3314,9 +3352,6 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         (void) note;
     }
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         if(cached_norm)
             strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<dpct_kernel_name<class gr_norm_cached_write>>(
                 sycl::nd_range<3>(sycl::range(1,1,n_tok*HC)*sycl::range(1,1,THREADS),sycl::range(1,1,THREADS)),
@@ -3334,7 +3369,6 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             sycl::nd_range<3>(sycl::range(1, 1, n_tok) *
                                   sycl::range(1, 1, THREADS),
                               sycl::range(1, 1, THREADS)),
-            exp_props,
             [=](sycl::nd_item<3> item_ct1) [[sycl::reqd_sub_group_size(32)]] {
                 gr_norm_multi_kernel(m);
             });

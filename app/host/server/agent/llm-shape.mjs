@@ -60,6 +60,71 @@ export function clampHy4Effort(value) {
   return mapped ?? 'high';
 }
 
+function isImageContentPart(part) {
+  return Boolean(part && typeof part === 'object' && /^(?:image_url|image|input_image)$/i.test(String(part.type ?? '')));
+}
+
+function hasImagePart(messages) {
+  return messages.some(m => Array.isArray(m?.content) && m.content.some(isImageContentPart));
+}
+
+function isToolResultImageContainer(messages, idx) {
+  const m = messages[idx];
+  if (!m || !Array.isArray(m.content)) return false;
+  if (m.role === 'tool') return true;
+  // Some OpenAI-completions adapters wrap tool-returned images into a synthetic `role: "user"` message right after `role: "tool"`.
+  if (m.role === 'user') {
+    for (let j = idx - 1; j >= 0; j--) {
+      const prevRole = messages[j]?.role;
+      if (prevRole === 'user') continue;
+      return prevRole === 'tool';
+    }
+  }
+  return false;
+}
+
+/**
+ * Keep only the `keepLatest` most recent tool-produced screenshots in multi-step agent history so local vision models
+ * do not re-encode 5–15 superseded browser/canvas frames on every subsequent step. Genuine user-attached chat photos are untouched.
+ */
+export function pruneSupersededToolImages(messages, keepLatest = 1) {
+  if (!Array.isArray(messages) || messages.length <= 2) return messages;
+  const coords = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (!isToolResultImageContainer(messages, i)) continue;
+    const content = messages[i].content;
+    for (let j = 0; j < content.length; j++) {
+      if (isImageContentPart(content[j])) coords.push([i, j]);
+    }
+  }
+  if (coords.length <= keepLatest) return messages;
+  const drop = new Map();
+  for (const [mi, pj] of coords.slice(0, coords.length - keepLatest)) {
+    let set = drop.get(mi);
+    if (!set) { set = new Set(); drop.set(mi, set); }
+    set.add(pj);
+  }
+  return messages.map((m, mi) => {
+    const indices = drop.get(mi);
+    if (!indices) return m;
+    return {
+      ...m,
+      content: m.content.map((part, pj) => (indices.has(pj)
+        ? { type: 'text', text: '[Earlier screenshot omitted — latest view is included below]' }
+        : part)),
+    };
+  });
+}
+
+function leadingInstructionCount(messages) {
+  let count = 0;
+  for (const m of messages) {
+    if (m?.role === 'system' || m?.role === 'developer') count++;
+    else break;
+  }
+  return count;
+}
+
 /**
  * The request body with the person's settings added. A field the request already carries is left alone (the Harness's own wins), the
  * thinking budget is only added while thinking is on, and an output cap only ever lowers the request's own.
@@ -68,6 +133,8 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
   if (!body || typeof body !== 'object' || Array.isArray(body)) return body;
   const out = { ...body };
   const isHy4 = hy4 || /^hy4-flash/i.test(String(out.model ?? ''));
+  const isInkling = /^inkling-2-mini/i.test(String(out.model ?? ''));
+  const isLing = /^(ling-3\.2-air|qwen4-35b-a3b)/i.test(String(out.model ?? ''));   // Ling-3.2-Air pins nothing through strata_prefix either (its own cache, serve/ling32_kind.py)
   if (isHy4) {
     if (typeof out.reasoning_effort === 'string') out.reasoning_effort = clampHy4Effort(out.reasoning_effort);
     if (out.chat_template_kwargs && typeof out.chat_template_kwargs === 'object' && !Array.isArray(out.chat_template_kwargs)) {
@@ -101,6 +168,20 @@ export function shapeBody(body, { sampling = null, budget = 0, nativeAgent = fal
       out[field] = Math.max(out[field], NATIVE_AGENT_COMPLETION_FLOOR);
       out.strata_min_completion_tokens = NATIVE_AGENT_COMPLETION_FLOOR;
     }
+  }
+  // Prune superseded tool/browser screenshots on multi-step local agent turns so context & prefill stay fast.
+  if (nativeAgent && Array.isArray(out.messages) && out.messages.length > 2) {
+    out.messages = pruneSupersededToolImages(out.messages, 1);
+  }
+  // Pin the shared system + tool-schema prefix on Turn 1 of an agent session so every new chat and subagent reuses the ~10.8K root checkpoint.
+  // Inkling-2 handles its own chunk-aligned prefix pinning inside serve/server.py via STRATA_INKLING_SHARED_PREFIX=1.
+  if (nativeAgent && !isHy4 && !isInkling && !isLing && out.strata_prefix === undefined
+      && Array.isArray(out.tools) && out.tools.length > 0
+      && Array.isArray(out.messages) && out.messages.length >= 2
+      && !out.messages.some(m => m?.role === 'assistant' || m?.role === 'tool')
+      && !hasImagePart(out.messages)) {
+    const lead = leadingInstructionCount(out.messages);
+    if (lead > 0 && lead < out.messages.length) out.strata_prefix = { messages: lead };
   }
   return out;
 }

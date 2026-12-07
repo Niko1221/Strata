@@ -42,6 +42,22 @@ int main() {
     CHECK(w_now == w_020);                // this change: v0.2.20's window again
     std::printf("windows (positions): v0.2.20 %d, 759ccf6c6 %d, this change %d\n", w_020, w_759, w_now);
 
+    // COMPACT_HYBRID with every SQ-15 expert on a 16 GB RTX 5080 (Windows, 2026-11-29): 1146 MiB free at the decision, SWA ring + ShortConv 107 MiB,
+    // 20,992 B per global position (FP8 K/V + the drafter's 4 KiB), max_batch 256
+    CHECK(ink_compact_resident_ws_reserve_bytes(256) == 519 * MiB);
+    CHECK(ink_compact_resident_ws_reserve_bytes(256) > 471 * MiB);   // measured: the workspaces this load allocates after the K/V
+    CHECK(ink_compact_resident_ws_reserve_bytes(0) == ink_compact_resident_ws_reserve_bytes(1));
+    {
+        const size_t vf = 1146 * MiB, swa_sc = 107 * MiB, pp = 20992;
+        const size_t shipped = ink_runner_ws_reserve_bytes(1, true) + (1152 * MiB) / 2;   // + WDDM floor / 2 on a 16 GB Windows card: 1376 MiB
+        const int w_shipped = window(vf, swa_sc, shipped, pp, max_ctx);
+        const int w_resident = window(vf, swa_sc, ink_compact_resident_ws_reserve_bytes(256), pp, max_ctx);
+        CHECK(shipped == 1376 * MiB);
+        CHECK(w_shipped == 0);            // measured before: global KV = 0 VRAM + 32768 mapped host tokens
+        CHECK(w_resident == 19200);       // measured after: global KV = 19200 VRAM + 13568 mapped host tokens
+        std::printf("compact-resident windows (positions): shipped reserve %d, compact-resident reserve %d\n", w_shipped, w_resident);
+    }
+
     if (failed) {
         std::fprintf(stderr, "ink_kv_reserve_test: %d failed\n", failed);
         return 1;

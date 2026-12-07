@@ -151,8 +151,36 @@ class StoreTest(unittest.TestCase):
         self.assertTrue(info["applied"])
         self.assertEqual(info["state"], "soft")
         self.assertTrue(any("driver" in r for r in info["reasons"]))
-        out, info = presets.overlay(CFG, now=identity(epoch=1))
+        now = identity()
+        now["engine"]["sha256"] = "rebuilt"            # the same engine version, rebuilt: soft
+        out, info = presets.overlay(CFG, now=now)
+        self.assertTrue(info["applied"])
         self.assertEqual(info["state"], "soft")
+
+    def test_a_tuning_made_on_another_engine_version_or_epoch_is_not_applied_on_its_own(self):
+        # our own old measurement: not auto-applied after a version change; the 2-minute re-check (record_recheck with an identity) refreshes it
+        p = self.make()
+        out, info = presets.overlay(CFG, now=identity(epoch=1))
+        self.assertFalse(info["applied"])
+        self.assertEqual(info["state"], "hard")
+        self.assertIn("older engine", info["why_not"])
+        newer = identity()
+        newer["engine"]["version"] = "0.1.74"
+        out, info = presets.overlay(CFG, now=newer)
+        self.assertFalse(info["applied"])
+        self.assertIn("0.1.45", info["why_not"])
+        self.assertIn("0.1.74", info["why_not"])
+        self.assertEqual(out, CFG, "the run config is left as it is")
+        presets.record_recheck(p["id"], {"verdict": "keep", "identity": newer})
+        out, info = presets.overlay(CFG, now=newer)
+        self.assertTrue(info["applied"], "kept by the re-check on this engine: applied again")
+
+    def test_a_preset_without_an_engine_version_is_not_judged(self):
+        p = self.make()
+        old = dict(p, identity={**p["identity"], "engine": {"sha256": "e1", "tuning_epoch": 0}})
+        newer = identity()
+        newer["engine"]["version"] = "0.1.74"
+        self.assertEqual(presets.staleness(old, newer)["state"], "fresh")
 
     def test_staleness_rules(self):
         p = self.make()

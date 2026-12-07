@@ -1,0 +1,40 @@
+{
+ "_about": "EXAMPLE release plan, filled with the values of Strata 0.2.25 (the last release). Copy it, change every value, and pass it to the scripts of this folder with --plan. Fields are described in tools/packaging/release/README.md. Keys do not belong in here: key files are always given on the command line.",
+ "app_version": "0.2.25",
+ "terminal_version": "0.2.25",
+ "control_version": "0.1.73",
+ "engine_version": "0.1.73",
+ "commit": "781d7d55abe30e99eb9394a8601f68536cf99f6c",
+ "tree_hash": "2b73d8663417997bae5a4c21dff6d006050de407b6a6d686dc51b1d60feaf045",
+ "repo": "Niko1221/Strata",
+ "tag": "v0.2.25",
+ "previous": {
+  "tag": "v0.2.24",
+  "feeds_dir": "live-feeds-v0.2.24"
+ },
+ "feed_sequence_min": {"strata-feed.json": 141, "strata-feed-linux-aarch64.json": 137},
+ "carried": [
+  {"prefix": "strata-hy4-", "tag": "v0.2.21", "version": "0.1.67"},
+  {"prefix": "strata-", "tag": "v0.2.24", "version": "0.1.73"}
+ ],
+ "carried_expect": null,
+ "required_packages": [
+  "strata-engine-{engine_version}-windows-x86_64-sycl.tar.gz",
+  "strata-inkling-{engine_version}-windows-x86_64-sycl.tar.gz",
+  "strata-ling32-{engine_version}-windows-x86_64-sycl.tar.gz"
+ ],
+ "planned_families": ["ling32"],
+ "release_key_id": "5d1bc23abbeffd0d",
+ "without": [],
+ "forbidden_name_parts": ["noavx2", "llama"],
+ "body_forbidden_words": ["basalt", "llama.cpp"],
+ "mac_engines": [
+  {"label": "Inkling", "id": "strata-inkling", "shape": "inkling2", "key": "ink"},
+  {"label": "Ling", "id": "strata-ling32", "shape": "ling32", "key": "ling"}
+ ],
+ "engine_base": "",
+ "extra_build_ids": ["release-0.1.73-ling32-metal"],
+ "glibc_floor": {"linux-x86_64": "2.35", "linux-aarch64": "2.38"},
+ "expected_main": ["03bb4f48bad58361bd44a3a5b360fa20ab0de6a8"],
+ "docker_flavors": [["cuda13"], ["cuda12", "rocm-gfx120x", "rocm-gfx110x", "rocm-gfx1151", "sycl"]]
+}

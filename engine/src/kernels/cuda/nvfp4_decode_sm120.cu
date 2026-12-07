@@ -27,7 +27,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int kTypeNVFP4 = 40;
-constexpr int kCnMax = 8;
+constexpr int kCnMax = 16;
 
 struct Q81Block {
     half2 ds;
@@ -120,11 +120,11 @@ __device__ __forceinline__ void stage_nvfp4_rows16(
     __syncwarp();
 }
 
-// Evaluate 16 staged rows in s_w[16][36] against up to 8 tokens in s_xq[8 * 256] (one <=256-elem chunk).
+// Evaluate 16 staged rows in s_w[16][36] against up to 16 tokens in s_xq[16 * 256] (one <=256-elem chunk).
 __device__ __forceinline__ void eval_nvfp4_chunk256_tc_smem(
-    const uint32_t (&s_w)[16][36], bool v0, bool v1, int n_blk64,
+    const uint32_t (&s_w)[16][36], bool v0, bool v1, int n_blk64, bool has_hi,
     const int8_t* __restrict__ s_xq, const float* __restrict__ s_dx,
-    int g, int tig, float (&acc)[4]) {
+    int g, int tig, float (&acc)[2][4]) {
 #if defined(STRATA_NVFP4_DEC_DEV)
     const int b_u32_off = (tig & 1);   // 0 or 1 (word offset within the 2-word = 8-byte sub-block)
     const int hi_nib = (tig >> 1);     // 0 for k=0..7 (low nibbles), 1 for k=8..15 (high nibbles)
@@ -150,28 +150,33 @@ __device__ __forceinline__ void eval_nvfp4_chunk256_tc_smem(
 
             const int b32 = blk * 2 + (is >> 1);
             const int half16 = is & 1;
-            const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (g * 8 + b32) * 32 + half16 * 16 + tig * 4);
 
-            int32_t d[4] = {0, 0, 0, 0};
-            mma_s8_m16n8k16(d, a0, a1, b0);
+            auto run_nt = [&](int nt) {
+                const int tg = nt * 8 + g;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(s_xq + (tg * 8 + b32) * 32 + half16 * 16 + tig * 4);
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k16(d, a0, a1, b0);
 
-            const int t0 = 2 * tig;
-            const int t1 = t0 + 1;
-            const float dx0 = s_dx[t0 * 8 + b32];
-            const float dx1 = s_dx[t1 * 8 + b32];
-            acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
-            acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
-            acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
-            acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+                const int t0 = nt * 8 + 2 * tig;
+                const int t1 = t0 + 1;
+                const float dx0 = s_dx[t0 * 8 + b32];
+                const float dx1 = s_dx[t1 * 8 + b32];
+                acc[nt][0] = fmaf(dw0 * dx0, (float) d[0], acc[nt][0]);
+                acc[nt][1] = fmaf(dw0 * dx1, (float) d[1], acc[nt][1]);
+                acc[nt][2] = fmaf(dw1 * dx0, (float) d[2], acc[nt][2]);
+                acc[nt][3] = fmaf(dw1 * dx1, (float) d[3], acc[nt][3]);
+            };
+            run_nt(0);
+            if (has_hi) run_nt(1);
         }
     }
 #else
-    (void) s_w; (void) v0; (void) v1; (void) n_blk64;
+    (void) s_w; (void) v0; (void) v1; (void) n_blk64; (void) has_hi;
     (void) s_xq; (void) s_dx; (void) g; (void) tig; (void) acc;
 #endif
 }
 
-// Kernel 1: Fused NVFP4 gate + up + SwiGLU + Q8_1 quantization using INT8 Tensor Cores (m16n8k16).
+// Kernel 1: Fused NVFP4 gate + up + SwiGLU + Q8_1 quantization using INT8 Tensor Cores (m16n8k16, kCnMax = 16).
 // Grid: (n_ff / 32, cap_groups), Block: 128 (4 warps: warps 0..1 = 32 gate rows, warps 2..3 = 32 up rows).
 __global__ void __launch_bounds__(128) nvfp4_gu_tc_sm120_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
@@ -201,19 +206,20 @@ __global__ void __launch_bounds__(128) nvfp4_gu_tc_sm120_kernel(
     const int hb = (int) (L.n_ff >> 5);         // 20 Q8_1 blocks for 640
     const int n_chunks = (int) (L.n_embd >> 8); // 10 chunks of 256 elements (4 NVFP4 blocks = 8 Q8_1 blocks)
 
-    __shared__ alignas(16) int8_t s_xq[kCnMax * 256]; // 2,048 B
-    __shared__ float s_dx[kCnMax * 8];                //   256 B
-    __shared__ float s_res[kCnMax][64];               // 2,048 B
-    __shared__ alignas(16) uint32_t s_w[4][16][36];   // 9,216 B (total 13.6 KB -> max occupancy!)
+    __shared__ alignas(16) int8_t s_xq[kCnMax * 256]; // 4,096 B
+    __shared__ float s_dx[kCnMax * 8];                //   512 B
+    __shared__ float s_res[kCnMax][64];               // 4,096 B
+    __shared__ alignas(16) uint32_t s_w[4][16][36];   // 9,216 B (total 17.9 KB -> max occupancy!)
 
     for (int c0 = e0; c0 < e1; c0 += kCnMax) {
         const int cn = min(kCnMax, e1 - c0);
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool has_hi = (cn > 8);
+        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
 
         for (int ch = 0; ch < n_chunks; ++ch) {
             __syncthreads();
-            // Cooperatively load cn * 8 Q8_1 blocks (at most 64 blocks) into 2 KB smem.
-            if (tid < kCnMax * 8) {
+            // Cooperatively load cn * 8 Q8_1 blocks (at most 128 blocks = 1 per thread) into 4 KB smem.
+            {
                 const int j = tid >> 3;
                 const int b = tid & 7;
                 if (j < cn) {
@@ -233,7 +239,7 @@ __global__ void __launch_bounds__(128) nvfp4_gu_tc_sm120_kernel(
             stage_nvfp4_rows16(w_base, L.gu_row, r_tile, (int) L.n_ff, ch * 4, 4, aligned4, lane, s_w[warp]);
             __syncthreads();
 
-            eval_nvfp4_chunk256_tc_smem(s_w[warp], true, true, 4, s_xq, s_dx, g, tig, acc);
+            eval_nvfp4_chunk256_tc_smem(s_w[warp], true, true, 4, has_hi, s_xq, s_dx, g, tig, acc);
         }
 
         const int t0 = 2 * tig;
@@ -241,16 +247,26 @@ __global__ void __launch_bounds__(128) nvfp4_gu_tc_sm120_kernel(
         const int col0 = ((warp >= 2) ? 32 : 0) + (warp & 1) * 16 + g;
         const int col1 = col0 + 8;
         if (t0 < cn) {
-            s_res[t0][col0] = acc[0] * s_scale;
-            s_res[t0][col1] = acc[2] * s_scale;
+            s_res[t0][col0] = acc[0][0] * s_scale;
+            s_res[t0][col1] = acc[0][2] * s_scale;
         }
         if (t1 < cn) {
-            s_res[t1][col0] = acc[1] * s_scale;
-            s_res[t1][col1] = acc[3] * s_scale;
+            s_res[t1][col0] = acc[0][1] * s_scale;
+            s_res[t1][col1] = acc[0][3] * s_scale;
+        }
+        if (has_hi) {
+            if (8 + t0 < cn) {
+                s_res[8 + t0][col0] = acc[1][0] * s_scale;
+                s_res[8 + t0][col1] = acc[1][2] * s_scale;
+            }
+            if (8 + t1 < cn) {
+                s_res[8 + t1][col0] = acc[1][1] * s_scale;
+                s_res[8 + t1][col1] = acc[1][3] * s_scale;
+            }
         }
         __syncthreads();
 
-        // Fused SwiGLU + exact Q8_1 quantization: 4 warps cover up to 8 tokens (2 iterations max).
+        // Fused SwiGLU + exact Q8_1 quantization: 4 warps cover up to 16 tokens (4 iterations max).
         for (int j = warp; j < cn; j += 4) {
             const float gg = s_res[j][lane];
             const float uu = s_res[j][32 + lane];
@@ -276,7 +292,7 @@ __global__ void __launch_bounds__(128) nvfp4_gu_tc_sm120_kernel(
 #endif
 }
 
-// Kernel 2: NVFP4 down projection using INT8 Tensor Cores (m16n8k16).
+// Kernel 2: NVFP4 down projection using INT8 Tensor Cores (m16n8k16, kCnMax = 16).
 // Grid: (ceil(n_embd / 64), cap_groups), Block: 128 (4 warps x 16 rows = 64 output rows/CTA).
 __global__ void __launch_bounds__(128) nvfp4_down_tc_sm120_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
@@ -309,19 +325,20 @@ __global__ void __launch_bounds__(128) nvfp4_down_tc_sm120_kernel(
     const int hb = (int) (L.n_ff >> 5);       // 20 Q8_1 blocks (n_ff = 640 -> 10 NVFP4 blocks)
     const int n_blk64 = (int) (L.n_ff >> 6);  // 10 NVFP4 blocks
 
-    __shared__ alignas(16) int8_t s_xq[kCnMax * 256]; // 2,048 B
-    __shared__ float s_dx[kCnMax * 8];                //   256 B
-    __shared__ alignas(16) uint32_t s_w[4][16][36];   // 9,216 B (total 11.5 KB -> max occupancy!)
+    __shared__ alignas(16) int8_t s_xq[kCnMax * 256]; // 4,096 B
+    __shared__ float s_dx[kCnMax * 8];                //   512 B
+    __shared__ alignas(16) uint32_t s_w[4][16][36];   // 9,216 B (total 13.8 KB -> max occupancy!)
 
     for (int c0 = e0; c0 < e1; c0 += kCnMax) {
         const int cn = min(kCnMax, e1 - c0);
-        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const bool has_hi = (cn > 8);
+        float acc[2][4] = {{0.0f, 0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f, 0.0f}};
 
         for (int b0 = 0; b0 < n_blk64; b0 += 4) {
             const int nb64 = min(4, n_blk64 - b0);
             const int nb32 = nb64 * 2;
             __syncthreads();
-            if (tid < kCnMax * 8) {
+            {
                 const int j = tid >> 3;
                 const int b = tid & 7;
                 if (j < cn && b < nb32) {
@@ -341,20 +358,32 @@ __global__ void __launch_bounds__(128) nvfp4_down_tc_sm120_kernel(
             stage_nvfp4_rows16(w_base, L.d_row, r_base, (int) L.n_embd, b0, nb64, aligned4, lane, s_w[warp]);
             __syncthreads();
 
-            eval_nvfp4_chunk256_tc_smem(s_w[warp], v0, v1, nb64, s_xq, s_dx, g, tig, acc);
+            eval_nvfp4_chunk256_tc_smem(s_w[warp], v0, v1, nb64, has_hi, s_xq, s_dx, g, tig, acc);
         }
 
         const int t0 = 2 * tig;
         const int t1 = t0 + 1;
         if (t0 < cn) {
             const int dst = ent_dst[c0 + t0];
-            if (v0) out[(size_t) dst * L.n_embd + r0] = acc[0] * s_down;
-            if (v1) out[(size_t) dst * L.n_embd + r1] = acc[2] * s_down;
+            if (v0) out[(size_t) dst * L.n_embd + r0] = acc[0][0] * s_down;
+            if (v1) out[(size_t) dst * L.n_embd + r1] = acc[0][2] * s_down;
         }
         if (t1 < cn) {
             const int dst = ent_dst[c0 + t1];
-            if (v0) out[(size_t) dst * L.n_embd + r0] = acc[1] * s_down;
-            if (v1) out[(size_t) dst * L.n_embd + r1] = acc[3] * s_down;
+            if (v0) out[(size_t) dst * L.n_embd + r0] = acc[0][1] * s_down;
+            if (v1) out[(size_t) dst * L.n_embd + r1] = acc[0][3] * s_down;
+        }
+        if (has_hi) {
+            if (8 + t0 < cn) {
+                const int dst = ent_dst[c0 + 8 + t0];
+                if (v0) out[(size_t) dst * L.n_embd + r0] = acc[1][0] * s_down;
+                if (v1) out[(size_t) dst * L.n_embd + r1] = acc[1][2] * s_down;
+            }
+            if (8 + t1 < cn) {
+                const int dst = ent_dst[c0 + 8 + t1];
+                if (v0) out[(size_t) dst * L.n_embd + r0] = acc[1][1] * s_down;
+                if (v1) out[(size_t) dst * L.n_embd + r1] = acc[1][3] * s_down;
+            }
         }
     }
 #else
