@@ -99,3 +99,30 @@ test('a mistake in the file holds the start back with its line; a typo’d key o
     assert.equal(done.state, 'done', done.error);
   } finally { await f.cleanup(); }
 });
+
+test('custom model metadata does not produce settings warnings, but typos do', async () => {
+  const f = nativeFixture();
+  try {
+    await f.control.refresh(true);
+    const path = configOf(f);
+    const config = JSON.parse(readFileSync(path, 'utf8'));
+    const metadata = {
+      custom: true,
+      display_name: 'Local',
+      base_family: 'qwen4-35b-a3b',
+      base_model: 'UD-Q4_K_XL',
+      custom_bytes: 123,
+      custom_source: '/models/local',
+      own_gguf_dir: '/models/local',
+      own_gguf_files: { model: '/models/local/model.gguf' },
+      qwen4_mtp_spec: 3,
+    };
+    Object.assign(config, metadata, { paralel: 2 });
+    writeFileSync(path, JSON.stringify(config, null, 2));
+    const issues = f.control.settingsFile('iq2_xs').issues;
+    for (const key of Object.keys(metadata)) {
+      assert.equal(issues.some(issue => issue.key === key), false, key);
+    }
+    assert.ok(issues.some(issue => issue.key === 'paralel' && issue.level === 'warning'));
+  } finally { await f.cleanup(); }
+});
