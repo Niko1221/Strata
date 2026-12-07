@@ -7564,8 +7564,11 @@ bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_
         }
     }
     if (dev_cc < 75) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
-    return n_embd == 2048 && n_ff == 512 && moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) &&
-           !g_grouped_v1 && exp_mode() == 8 && gu_nt512() && g_exp_phase == 0;
+    // UD-IQ4_XS (IQ4_XS gate/up, Q4_K down): sm_86 only, and no card takes it by default (STRATA_MOE_SH9=1).  Its routed
+    // kernels have 8 warps a block there; the 16-warp blocks here give the same bits (native_grouped_parity).
+    const bool iq4_xs_86 = dev_cc == 86 && gu_type == 23 && d_type == 12 && strata::core::q4_opt_enabled();
+    return n_embd == 2048 && n_ff == 512 && (iq4_xs_86 || (moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) && gu_nt512())) &&
+           !g_grouped_v1 && exp_mode() == 8 && g_exp_phase == 0;
 #else
     (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
     return false;
@@ -7597,6 +7600,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     switch (L.gu_type) {
         case 8:  launch_pdl(native_gu_fused_sh9_kernel<8>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 12: launch_pdl(native_gu_fused_sh9_kernel<12>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 23: launch_pdl(native_gu_fused_sh9_kernel<23>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;   // IQ4_XS
         case 13: launch_pdl(native_gu_fused_sh9_kernel<13>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
 #ifdef STRATA_Q6K_EXPERTS
         case 14: launch_pdl(native_gu_fused_sh9_kernel<14>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
