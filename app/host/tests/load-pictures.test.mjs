@@ -82,7 +82,8 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
       if (message.method === 'tools/call') rpc.push(message.params);
       let result;
       if (message.method === 'initialize') result = { protocolVersion: '2024-11-05' };
-      else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove'].map(name => ({ name })) };
+      else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove', 'strata_reset_model'].map(name => ({ name })) };
+      else if (message.params.name === 'strata_reset_model') result = { structuredContent: message.params.arguments?.confirm ? { summary: 'Reset done' } : { summary: 'Plan: the run config goes back to the defaults; the files stay. Nothing was done yet.', plan: { keep: ['model files'] } } };
       else if (message.params.name === 'strata_models') result = { structuredContent: catalog };
       else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: null, running: [], summary: 'x' } };
       else if (Object.keys(message.params.arguments ?? {}).length === 0) result = { structuredContent: { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
@@ -420,6 +421,28 @@ test('every sentence the Load of the picture files can say is in the catalog in 
     assert.equal(slots(t), slots(text), `${id} slots in ${l}`);
     if (l !== 'en' && text.length > 25) assert.notEqual(t, text, `${id} is translated in ${l}`);
   }
+});
+
+// A9: "Reset this model's settings": the plan is read first (nothing is done), the reset job resets through Control and then prepares the model again with the page's own choices
+test('reset: the plan text comes first and changes nothing; the job resets the model, then runs the install for it', async () => {
+  const f = fixture();
+  try {
+    await f.native.refresh(true);
+    const plan = await f.native.resetPlan({ model: 'iq3_s' });
+    assert.match(plan.summary, /run config goes back to the defaults/);
+    assert.deepEqual(f.rpc.filter(p => p.name === 'strata_reset_model').map(p => p.arguments), [{ model: 'iq3_s' }], 'the plan call has no confirm');
+    await assert.rejects(f.native.resetPlan({ model: '../x' }), /Choose an installed model/);
+    const bad = await finish(f.native, f.native.operation('reset', { model: 'iq3_s' }).id);
+    assert.equal(bad.state, 'error');
+    assert.match(String(bad.error), /Choose how to prepare/);
+    assert.equal(f.rpc.filter(p => p.name === 'strata_reset_model' && p.arguments.confirm).length, 0, 'nothing was reset without a way to prepare it again');
+    const before = f.rpc.length;
+    const job = await finish(f.native, f.native.operation('reset', { model: 'iq3_s', install: { family: 'qwen', model: 'iq3_s', context: 8192 } }).id);
+    assert.equal(job.state, 'done', job.error);
+    const after = f.rpc.slice(before).map(p => p.name);
+    assert.ok(after.indexOf('strata_reset_model') >= 0 && after.indexOf('strata_install') > after.indexOf('strata_reset_model'), 'reset first, then the install: ' + after.join(','));
+    assert.deepEqual(f.rpc.slice(before).find(p => p.name === 'strata_reset_model').arguments, { model: 'iq3_s', confirm: true });
+  } finally { await f.native.close(); f.cleanup(); }
 });
 
 // #7905: a Qwen4 UD GGUF runs on `strata`, where `--vision` is a bare switch: Read pictures on keeps the run config's section and never writes `--vision <file>` into the arguments

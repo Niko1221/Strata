@@ -14,6 +14,17 @@ test('A14: a model whose settings an older Strata planned (settings_epoch.refres
   assert.ok(Object.values(en).includes('Prepare again & load'));
 });
 
+test('A9: the Models page offers Reset settings for a prepared model; the dialog reads the plan first and only then starts the reset job', () => {
+  const page = source('src/components/NativeModels.tsx'), dialog = source('src/components/NativeReset.tsx'), index = source('server/index.mjs');
+  assert.match(page, /installed\?\.ready && !selectedSize\?\.custom \? <Btn variant="ghost"[^>]*setResetting\(selectedSize!\.id\)/);
+  assert.match(page, /<NativeResetDialog id=\{resetting\} installValues=\{downloadValues\}/);
+  assert.match(dialog, /api\.post<[^>]*>\('\/api\/native\/reset-plan', \{ model: id \}\)/);
+  assert.match(dialog, /kind: 'reset', args: \{ model: id, install: installValues \}/);
+  assert.match(index, /path==='\/api\/native\/reset-plan'&&method==='POST'\)return json\(res,200,await native\.resetPlan\(/);
+  const en = Object.values(JSON.parse(source('src/locales/gtui-en.json')));
+  for (const text of ['Reset settings', "Reset this model's settings?", 'Keep my settings', 'Reset and prepare again', 'Checking what a reset changes…', 'Your model files stay on this computer.']) assert.ok(en.includes(text), text);
+});
+
 test('A19: a tuning measured on an older engine says so and offers the short check', () => {
   const tune = source('src/components/NativeTune.tsx');
   assert.match(tune, /const olderEngine = !!active && status\?\.state === 'hard' && \(status\.reasons \?\? \[\]\)\.some\(r => \/tuned on an older engine\/i\.test\(r\)\)/);

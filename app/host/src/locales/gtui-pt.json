@@ -104,5 +104,11 @@
  "q445": "A leitura de imagens para esta versão chega mais tarde.",
  "q446": "A placa gráfica aparece aqui assim que o motor deste modelo for baixado. Ele vem junto com o modelo.",
  "q447": "Preparar de novo e carregar",
- "q448": "Estas configurações foram ajustadas em um motor mais antigo, por isso ainda não são usadas. Uma verificação rápida (cerca de 2 minutos) permite usá-las novamente."
+ "q448": "Estas configurações foram ajustadas em um motor mais antigo, por isso ainda não são usadas. Uma verificação rápida (cerca de 2 minutos) permite usá-las novamente.",
+ "q449": "Redefinir configurações",
+ "q450": "Redefinir as configurações deste modelo?",
+ "q451": "Manter minhas configurações",
+ "q452": "Redefinir e preparar de novo",
+ "q453": "Verificando o que uma redefinição altera…",
+ "q454": "Os arquivos do seu modelo permanecem neste computador."
 }
