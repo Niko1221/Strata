@@ -1,5 +1,7 @@
 #!/bin/bash
-# An allocation failure has to say what the card has room for, in a reading that can see (SYCL, xe).
+# An allocation failure has to say what the card has room for, in a reading that can see (SYCL, xe),
+# and so does every other card-room question: the sizing passes, the per-layer expert-cache ask, the
+# draft head's VRAM-vs-host choice, and the serve path's resize all read the same figure.
 #
 # The compute runtime's free-memory query (get_memory_info through the Intel extensions) answers 0 free
 # on an Arc under `xe` without `ext_intel_free_memory`, whatever the card holds (Arc A770 16 GB, xe;
@@ -44,5 +46,16 @@ if grep -q "VRAM free on this GPU" "$OUT" && ! grep -q "the runtime's pool on th
     grep -m1 -E "MiB free on this GPU|the runtime's pool on this GPU" "$OUT" | sed 's/^/    /'
     rm -f "$OUT"; exit 1
 fi
-echo "PASS: a refused allocation names all three readings, and none of them is a bare 0"
+# The per-layer expert-cache ask is the same reader: on a card whose runtime answers 0 free, its
+# budget was the product of that 0, and the per-layer layout was skipped silently on a card with
+# gigabytes free.  A named per-layer cache must still size per-layer slots here.
+OUT2=$(mktemp)
+timeout "${LEDGER_TIMEOUT:-900}" "$BIN" $MODEL_ARGS --prefill 4096 --expert-cache 300 --expert-cache-per-layer \
+    --tokens-file "$HERE/data/prompt_deadlock_2744.tok" --max-new 2 > "$OUT2" 2>&1
+if ! grep -q "per-layer slots use each layer's blob" "$OUT2"; then
+    echo "FAIL: --expert-cache-per-layer sized no per-layer slots: the ask budgeted from a free figure that cannot see the card"
+    tail -5 "$OUT2"; rm -f "$OUT" "$OUT2"; exit 1
+fi
+rm -f "$OUT2"
+echo "PASS: a refused allocation names the runtime pool, its free answer, what the DRM client usage stats hold for this process, and the room left to allocate against - none a bare 0 - and the per-layer ask sizes from the same reading"
 rm -f "$OUT"; exit 0
