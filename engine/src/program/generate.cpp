@@ -5466,6 +5466,28 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // Env-var fallbacks for launchers (e.g. qwen4_kind.py) that filter newer CLI flags.
+    if (o.draft.empty()) {
+        if (const char* v = std::getenv("STRATA_DRAFT"); v != nullptr && v[0] != '\0') {
+            o.draft = v;
+            if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
+        }
+    }
+    if (o.draft_model.empty()) {
+        if (const char* v = std::getenv("STRATA_DRAFT_MODEL"); v != nullptr && v[0] != '\0') o.draft_model = v;
+    }
+    if (o.draft_fallback.empty()) {
+        if (const char* v = std::getenv("STRATA_DRAFT_FALLBACK"); v != nullptr && v[0] != '\0') o.draft_fallback = v;
+    }
+    if (!o.draft_tap_block) {
+        if (const char* v = std::getenv("STRATA_DRAFT_TAP"); v != nullptr && v[0] != '\0') {
+            const std::string s(v);
+            if (s == "block-input" || s == "block_input" || s == "block") o.draft_tap_block = true;
+        }
+    }
+    if (o.draft_cap == 0) {
+        if (const char* v = std::getenv("STRATA_DRAFT_CAP"); v != nullptr && v[0] != '\0') o.draft_cap = std::atoi(v);
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -7765,6 +7787,28 @@ int main(int argc, char** argv) {
         // fields directly, replicating kv_plan's arithmetic (layer.cpp:634) with the public getters.
         auto chunk_bytes = [&](int64_t lb, int64_t c) -> uint64_t {
             strata::core::qsa_set_kv_resident(o.kv_resident);
+    // Env-var fallbacks for launchers (e.g. qwen4_kind.py) that filter newer CLI flags.
+    if (o.draft.empty()) {
+        if (const char* v = std::getenv("STRATA_DRAFT"); v != nullptr && v[0] != '\0') {
+            o.draft = v;
+            if (o.draft == "auto") { o.draft = "dflash2"; o.draft_auto = true; }
+        }
+    }
+    if (o.draft_model.empty()) {
+        if (const char* v = std::getenv("STRATA_DRAFT_MODEL"); v != nullptr && v[0] != '\0') o.draft_model = v;
+    }
+    if (o.draft_fallback.empty()) {
+        if (const char* v = std::getenv("STRATA_DRAFT_FALLBACK"); v != nullptr && v[0] != '\0') o.draft_fallback = v;
+    }
+    if (!o.draft_tap_block) {
+        if (const char* v = std::getenv("STRATA_DRAFT_TAP"); v != nullptr && v[0] != '\0') {
+            const std::string s(v);
+            if (s == "block-input" || s == "block_input" || s == "block") o.draft_tap_block = true;
+        }
+    }
+    if (o.draft_cap == 0) {
+        if (const char* v = std::getenv("STRATA_DRAFT_CAP"); v != nullptr && v[0] != '\0') o.draft_cap = std::atoi(v);
+    }
             const strata::kernels::QsaShapes s = strata::core::qsa_shapes(g);
             const int64_t pages = (o.max_context + s.page_size - 1) / s.page_size;
             int mode = 0;

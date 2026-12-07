@@ -2231,7 +2231,9 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         // (K-quant DOWN, gfx12 Qwen3.6 copy: n_ff 512 = two whole 256-value super-blocks a row, UD-Q4_K_XL's Q5_K / Q6_K downs) the same walk for a down row: a Q4_K / Q5_K / Q6_K down with K a multiple
         // of 256, as the CUDA kernel's GU256 (D_ROWS_K % 256 == 0).  False for every other instance: GU instances keep their value, and the downs that exist (Q2_0, Q5_0, Q5_1, Q8_0, IQ4_NL,
         // the trellis types) are no K-quants.
-        constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
+        constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K ||
+                                    WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S ||
+                                    WT == T_IQ3_XXS || WT == T_IQ3_S || WT == T_IQ4_XS) && D_ROWS_K % 256 == 0;
         constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0) || KQD256;
         auto unit = [&](int s) -> const uint8_t* {
             if constexpr (B128) return wrow + (s >> 1) * BS;
@@ -2993,7 +2995,9 @@ native_h11p_kernel(const Batch b, const NativeGeom geo, const Tables tb, const _
     nw_barrier();
     const int ur = tid >> 1, uj = tid & 1;
     const int nwork = spp[ne] * NFB;
-    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K) && D_ROWS_K % 256 == 0;
+    constexpr bool KQD256 = !GU && (WT == T_Q4_K || WT == T_Q5_K || WT == T_Q6_K ||
+                                    WT == T_IQ2_XXS || WT == T_IQ2_XS || WT == T_IQ2_S ||
+                                    WT == T_IQ3_XXS || WT == T_IQ3_S || WT == T_IQ4_XS) && D_ROWS_K % 256 == 0;
     constexpr bool GU256 = (GU && WT != T_Q2_0 && WT != T_Q8_0 && WT != T_NVFP4) || KQD256;
     for (int w = blockIdx.x; w < nwork; w += gridDim.x) {
         const int p = w / NFB, fb = w % NFB;
@@ -3957,6 +3961,8 @@ bool d_covered_on(int t, const DevInfo& d) {
     if (t == T_Q6_K && d.g11_wmma && !d.w12 && D_ROWS_K % 256 == 0 && strata::core::rdna23_rx7900xt() && q6k_hip_requested()) return true;
     if (t == T_TQK7 || t == T_TQ2_T) return tq_hip_device(d);   // STRATA_PF_FUSED_TQ=1 on gfx12, gfx1151 by fused_tq_hip.hpp (behind a trellis gate/up only: native_supported)
     if (t == T_NVFP4) return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): behind an NVFP4 gate/up only (native_supported)
+    if (D_ROWS_K % 256 == 0 && (t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ2_S || t == T_IQ3_XXS || t == T_IQ3_S || t == T_IQ4_XS))
+        return d.g11_wmma && !d.w12 && h11p_wanted();   // gfx11 WMMA (STRATA_PF_F16=2): 256-superblock IQ downs (e.g. Qwen4 IQ3_S, n_ff=512)
 #else
     if (iq_down_format(t)) return d.occ_iq_down > 0 && d.occ_nt <= 0 && !d.ws;
     if (t == T_Q5_0) return d.q50;   // STRATA_PF_FUSED_Q50=1 and its kernels set up (dev_info)
@@ -4350,6 +4356,11 @@ bool native_supported(int gu_type, int d_type) {
         const DevInfo& d = dev_info();
         return d.ok && d.g11_wmma && !d.w12 && d_covered_on(d_type, d);
     }
+    // gfx11 WMMA (STRATA_PF_F16=2): native_h11p_kernel covers all IQ/K pairs (including IQ3_S/IQ3_XXS/IQ2_S downs when D_ROWS_K % 256 == 0).
+    if (h11p_wanted() && h11p_takes_pair(gu_type, d_type)) {
+        const DevInfo& d = dev_info();
+        return d.ok && d.g11_wmma && !d.w12;
+    }
 #endif
     // default: only these three; the Q2_0 one (148-amd) is on Linux only: on Windows it is opt-in (STRATA_PF_FUSED=1) until tested there.
     // AMD-Q (owner decision 10-31): the IQ2_S and IQ4_XS gate/up layers too (the IQ3_S pack's 21 layers that kept MMQ), Linux only like the Q2_0 entry.
@@ -4440,7 +4451,8 @@ bool h11p_takes_pair(int gu_type, int d_type) {
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
     const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
-                      ((d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
+                      ((d_type == T_Q5_K || d_type == T_Q6_K || d_type == T_IQ2_XXS || d_type == T_IQ2_XS ||
+                        d_type == T_IQ2_S || d_type == T_IQ3_XXS || d_type == T_IQ3_S || d_type == T_IQ4_XS) && D_ROWS_K % 256 == 0);
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -4551,6 +4563,12 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else if constexpr (D_ROWS_K % 256 == 0) {
                 if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
                 else if (g.d_type == T_Q6_K) STRATA_NH_D(T_Q6_K);
+                else if (g.d_type == T_IQ3_S) STRATA_NH_D(T_IQ3_S);
+                else if (g.d_type == T_IQ3_XXS) STRATA_NH_D(T_IQ3_XXS);
+                else if (g.d_type == T_IQ2_S) STRATA_NH_D(T_IQ2_S);
+                else if (g.d_type == T_IQ2_XS) STRATA_NH_D(T_IQ2_XS);
+                else if (g.d_type == T_IQ2_XXS) STRATA_NH_D(T_IQ2_XXS);
+                else if (g.d_type == T_IQ4_XS) STRATA_NH_D(T_IQ4_XS);
                 else STRATA_NH_D(T_IQ4_NL);
             }
             else STRATA_NH_D(T_IQ4_NL);
