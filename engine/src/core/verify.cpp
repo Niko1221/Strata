@@ -46,6 +46,7 @@
 #include "strata/kernels/native_router.hpp"
 #ifdef STRATA_Q4_OPT
 #include "strata/core/q4_opt.hpp"
+#endif
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
 #include "strata/core/nv8211.hpp"
 #endif
@@ -62,7 +63,6 @@ bool nv8211_batch_wide() {
 #endif
 }
 }  // namespace
-#endif
 #include "strata/core/halo_q4.hpp"
 #ifdef STRATA_WITH_LOOP
 #include "strata/kernels/router_top10.hpp"
