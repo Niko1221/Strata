@@ -658,6 +658,12 @@ if(STRATA_BUILD_TESTS)
     target_link_libraries(direct_file_async_test PRIVATE Threads::Threads)
     add_test(NAME direct_file_async_test COMMAND direct_file_async_test)
   endif()
+  if(WIN32)
+    # #8132: DirectFile::open of a path in the ANSI code page (what main() gets from the command line) and of a UTF-8 path
+    add_executable(direct_file_ansi_path_win_test tests/platform/direct_file_ansi_path_win.cpp src/platform/direct_file.cpp)
+    target_include_directories(direct_file_ansi_path_win_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME direct_file_ansi_path_win_test COMMAND direct_file_ansi_path_win_test)
+  endif()
   # --aux-cpus: the CPU-set derivation (pure) and the placement of live threads; header-only, no GPU
   add_executable(aux_cpus_test tests/platform/aux_cpus_test.cpp)
   target_include_directories(aux_cpus_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
