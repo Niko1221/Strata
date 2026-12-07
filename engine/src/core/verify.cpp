@@ -2303,22 +2303,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
                 bool gdn_qkvz_fused = false;
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                static const bool dense_fuse_env = [] {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
+                static const int dense_fuse_env = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
-                    return !(e != nullptr && e[0] == '0');
+                    if (e == nullptr || e[0] == '\0') return -1;
+                    return e[0] == '0' ? 0 : 1;
                 }();
+                const bool dense_fuse_on = dense_fuse_env == 1 || (dense_fuse_env < 0 && strata::nv8211_sm120_current());
                 static const int dense_fuse_min_t = [] {
                     const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                     return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
                 }();
 #ifdef STRATA_WITH_LOOP
-                const bool gdn_can_fuse_qkvz = dense_fuse_env && !has_gdn_l && !batch_rec_ && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = dense_fuse_on && !has_gdn_l && !batch_rec_ && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
 #else
-                const bool gdn_can_fuse_qkvz = dense_fuse_env && !batch_rec_ && !tree_rec_ &&
+                const bool gdn_can_fuse_qkvz = dense_fuse_on && !batch_rec_ && !tree_rec_ &&
                                                n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                wqkv->native_type == 8 && wg->native_type == 8 &&
                                                dense_i8_tc_decode_enabled();
@@ -2361,7 +2363,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                     df_side_[1]);
                     }
                 }
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
                 if (gdn_can_fuse_qkvz) {
                     const strata::kernels::DenseI8TcQ8Out outs[2] = {
                         {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
@@ -2653,16 +2655,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 bool qsa_qkv_fused = false;
                 if (qbr) {
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
-                    static const bool qsa_fuse_env = [] {
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
+                    static const int qsa_fuse_env = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
-                        return !(e != nullptr && e[0] == '0');
+                        if (e == nullptr || e[0] == '\0') return -1;
+                        return e[0] == '0' ? 0 : 1;
                     }();
+                    const bool qsa_fuse_on = qsa_fuse_env == 1 || (qsa_fuse_env < 0 && strata::nv8211_sm120_current());
                     static const int qsa_fuse_min_t = [] {
                         const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
                         return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
                     }();
-                    const bool qsa_can_fuse_qkv = qsa_fuse_env && !batch_rec_ && !tree_rec_ && !side_proj &&
+                    const bool qsa_can_fuse_qkv = qsa_fuse_on && !batch_rec_ && !tree_rec_ && !side_proj &&
                                                   n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
                                                   wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
                                                   dense_i8_tc_decode_enabled();
@@ -2674,7 +2678,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                         bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
                                                   IQ * ID, N, IQ * ID, n, df_side_[1]);
                         norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
-#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_USE_SYCL)
                         const strata::kernels::DenseI8TcQ8Out outs[3] = {
                             {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
                             {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
