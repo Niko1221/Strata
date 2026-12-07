@@ -23253,8 +23253,16 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_DF2_COUPLED");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
+            static const double df2_coupled_min_p = [] {
+                const char* v = std::getenv("STRATA_DF2_COUPLED_MIN_P");
+                if (v == nullptr || v[0] == '\0') return -1.0;
+                char* end = nullptr;
+                const double val = std::strtod(v, &end);
+                return (end != v && std::isfinite(val)) ? std::clamp(val, 0.0, 1.0) : -1.0;
+            }();
             const bool df2_coupled = df2_coupled_env && (req_df2 || (batch_df2 && admit_slot >= 0)) && !req_sp.greedy && req_sp.temperature > 0.0f;
             if (df2_coupled) req_sp.gumbel = true;
+            if (df2_coupled && !req_min_p_set && df2_coupled_min_p >= 0.0) req_spec_min_p = df2_coupled_min_p;
             if (use_df2) df2.set_sampling(req_sp.seed, req_sp.temperature, req_sp.top_p, req_sp.min_p, req_sp.top_k, df2_coupled);
 #endif
             ver.set_sampling(req_sp);
