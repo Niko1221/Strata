@@ -957,7 +957,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
                 cfg[qwen4_family.MTP_CONFIG_KEY] = str(found)
         if mtp_word in ("on", "auto") and cfg.get(qwen4_family.MTP_CONFIG_KEY):
             cfg[qwen4_family.MTP_MODE_KEY] = "on" if mtp_word == "on" else "auto"
-        if s.loop == "off" or not qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
+        if s.loop == "off" or not qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")):      # (coming for this build on this backend: an old config's key and flags go too) the Loop adapter (off by default): the key holds the file's path only when it is on; serve makes the engine flags from it
             cfg.pop(qwen4_family.LOOP_CONFIG_KEY, None)
             if isinstance(cfg.get("args"), list):            # (setup also writes `--loop-adapter FILE --loop-passes N --loop-coda C --loop-direct-t1` into the arguments: off takes them all out)
                 cargs2 = [str(a) for a in cfg["args"]]
@@ -970,7 +970,7 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
             found_loop = qwen4_family.find_file(qwen4_family.LOOP_FILE, qwen4_family.model_arg(cfg.get("args")))
             if found_loop is not None:
                 cfg[qwen4_family.LOOP_CONFIG_KEY] = str(found_loop)
-        if cfg.get(qwen4_family.LOOP_CONFIG_KEY) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend")):
+        if cfg.get(qwen4_family.LOOP_CONFIG_KEY) and qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend")):
             cfg[qwen4_family.LOOP_DIRECT_CONFIG_KEY] = True       # the server's own option (thinking off: loop_passes=1), never an engine flag
         else:
             cfg.pop(qwen4_family.LOOP_DIRECT_CONFIG_KEY, None)
@@ -1734,7 +1734,7 @@ class Runner:
             if path is None:
                 return False
             cfg = read_config(path)
-            if not q4.is_gguf_build(q4.build_of_model_name(cfg.get("model_name"))):
+            if not q4.is_gguf_build(q4.build_of_config(cfg)):
                 return False                                 # the .strata tiers: their install already holds the layer, untouched
             key = cfg.get(q4.MTP_CONFIG_KEY)
             metal = str(cfg.get("backend") or "").lower() == "metal"      # a Mac: the Metal layout (rt + mtp-q2_0.gguf + the MTP.strata); CUDA / HIP: the mtp-rt runtime (dense.bin)

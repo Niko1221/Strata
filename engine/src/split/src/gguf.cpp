@@ -13,6 +13,20 @@
 #include <unistd.h>
 #endif
 
+#ifdef _MSC_VER
+// MSVC has no __builtin_mul_overflow/__builtin_add_overflow (the checked arithmetic
+// below; every call site is uint64_t). Same value and same overflow verdict as the
+// GCC/clang builtins for the unsigned type.
+inline bool __builtin_mul_overflow(uint64_t a, uint64_t b, uint64_t* r) {
+    *r = a * b;
+    return a != 0 && *r / a != b;
+}
+inline bool __builtin_add_overflow(uint64_t a, uint64_t b, uint64_t* r) {
+    *r = a + b;
+    return *r < a;
+}
+#endif
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
