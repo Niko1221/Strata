@@ -5,6 +5,7 @@
 #include "q4_dflash2_bw.hpp"
 #include "q4_bw.hpp"
 #include "ling32_kernels.hpp"
+#include "strata/core/dflash2_attention_mode.hpp"
 #include "strata/kernels/dflash2.hpp"
 
 #if !defined(STRATA_USE_HIP)   // ROCm has no cuda_bf16.h; the HIP build gets the stubs at the end of this file (REVIEW-NV B1)
@@ -15,12 +16,14 @@
 #include <algorithm>
 #include <cfloat>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 
 #if !defined(STRATA_USE_HIP)
 namespace strata::q4lite {
@@ -646,15 +649,46 @@ void Q4Dflash2::gemm(std::initializer_list<const char*> names,
     K::df2_gemm(mats, n, xq, xd, n_in, ncols, s);
 }
 
+void Q4Dflash2::set_tap_style(const std::string& style) {
+    if (style == "output" || style == "0") tap_block_input_ = false;
+    else if (style == "block-input" || style == "block_input" || style == "block" || style == "1") tap_block_input_ = true;
+}
+
 bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err) {
     destroy();
-    if (!bw::df2_on(device)) {
-        err = "q4_dflash2: requires Blackwell sm_120 with STRATA_BW_Q4=1 (and STRATA_BW_Q4_DF2!=0)";
+    if (!bw::env_flag_set("STRATA_BW_Q4_DF2", true)) {
+        err = "q4_dflash2: disabled by STRATA_BW_Q4_DF2=0";
+        return false;
+    }
+    if (device < 0) {
+        if (cudaGetDevice(&device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            err = "q4_dflash2: cudaGetDevice failed";
+            return false;
+        }
+    }
+    cudaDeviceProp dp{};
+    if (cudaGetDeviceProperties(&dp, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = "q4_dflash2: cudaGetDeviceProperties failed";
+        return false;
+    }
+    if (dp.major < 7 || (dp.major == 7 && dp.minor < 5)) {
+        err = "q4_dflash2: requires NVIDIA sm_75 or newer (Turing / RTX 20 series or newer); device is sm_" +
+              std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
     device_ = device;
     if (cudaSetDevice(device_) != cudaSuccess) {
+        (void)cudaGetLastError();
         err = "q4_dflash2: cudaSetDevice failed";
+        return false;
+    }
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, k_q4_df2_attn_part_gqa) != cudaSuccess) {
+        (void)cudaGetLastError();
+        err = "q4_dflash2: this strata-q4-lite binary has no compiled CUDA image for sm_" +
+              std::to_string(dp.major) + std::to_string(dp.minor);
         return false;
     }
 
@@ -662,9 +696,25 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
     if (!f) { err = "q4_dflash2: cannot open " + pack_path; return false; }
     struct Closer { std::FILE* f; ~Closer() { std::fclose(f); } } closer{f};
 
+#if defined(_WIN32)
+    if (_fseeki64(f, 0, SEEK_END) != 0) { err = "q4_dflash2: fseek failed on " + pack_path; return false; }
+    const long long fsz = _ftelli64(f);
+    if (fsz < 16 || _fseeki64(f, 0, SEEK_SET) != 0) { err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack"; return false; }
+#else
+    if (fseeko(f, 0, SEEK_END) != 0) { err = "q4_dflash2: fseek failed on " + pack_path; return false; }
+    const long long fsz = static_cast<long long>(ftello(f));
+    if (fsz < 16 || fseeko(f, 0, SEEK_SET) != 0) { err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack"; return false; }
+#endif
+    const uint64_t file_size = static_cast<uint64_t>(fsz);
+
     uint32_t hdr[3] = {};
     if (std::fread(hdr, 4, 3, f) != 3 || std::memcmp(hdr, "DF2P", 4) != 0 || hdr[1] != 1) {
         err = "q4_dflash2: " + pack_path + " is not a DF2P v1 pack";
+        return false;
+    }
+    constexpr uint32_t kMaxIndexBytes = 4u << 20;   // 4 MiB max index (81 tensors is ~8 KiB)
+    if (hdr[2] == 0 || hdr[2] > kMaxIndexBytes || 12ULL + static_cast<uint64_t>(hdr[2]) >= file_size) {
+        err = "q4_dflash2: invalid or truncated DF2P index length in " + pack_path;
         return false;
     }
     std::string index(hdr[2], ' ');
@@ -673,11 +723,19 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
         return false;
     }
     const long long data_off = 12LL + static_cast<long long>(hdr[2]);
+    const uint64_t udata_off = static_cast<uint64_t>(data_off);
+    const uint64_t payload_avail = file_size - udata_off;
     uint64_t total = 0;
     tensors_.clear();
     taps_.clear();
+    N_ = 2048; L_ = 5; NH_ = 16; NKV_ = 2; HD_ = 128; I_ = 6144;
+    window_ = 2048; group_ = 16; rank_ = 256; mask_token_ = 0; vocab_ = 0;
+    theta_ = 10000.0f; eps_ = 1e-6f;
+    q4_ = false;
+    int block_sz = kRows, conv_kernel = 2, top_k = K::kDf2TopK;
     tap_block_input_ = true;   // Qwen4-35B-A3B DFlash2 packs use block-input taps (layer_of(r) = r + 1)
-    causal_attn_ = false;      // DFlash2 8-token draft block attention is bidirectional by default (matches dflash2.cu)
+    causal_attn_ = strata::core::dflash2_causal_attention("", "q4_lite");   // Qwen4-35B-A3B-Dflash2 uses causal 5-layer GQA attention
+    std::unordered_set<std::string> seen_names;
 
     for (size_t i = 0; i < index.size();) {
         const size_t j = index.find('\n', i);
@@ -698,6 +756,9 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
             else if (key == "rope_theta") theta_ = static_cast<float>(std::atof(c));
             else if (key == "eps")        eps_ = static_cast<float>(std::atof(c));
             else if (key == "conv_group") group_ = std::atoi(c);
+            else if (key == "conv_kernel") conv_kernel = std::atoi(c);
+            else if (key == "block")      block_sz = std::atoi(c);
+            else if (key == "top_k")      top_k = std::atoi(c);
             else if (key == "rank")       rank_ = std::atoi(c);
             else if (key == "mask_token") mask_token_ = std::atoi(c);
             else if (key == "vocab")      vocab_ = std::atoll(c);
@@ -714,22 +775,145 @@ bool Q4Dflash2::load(const std::string& pack_path, int device, std::string& err)
                 }
             }
         } else if (std::sscanf(line.c_str(), "t %255s %63s %lld %lld %lld %lld", a, b, &v1, &v2, &v3, &v4) == 6) {
+            if (v1 <= 0 || v1 > INT_MAX || v2 <= 0 || v2 > INT_MAX || v3 < 0 || (v3 & 15LL) != 0 || v4 <= 0) {
+                err = std::string("q4_dflash2: invalid tensor dimensions or offset for ") + a;
+                return false;
+            }
+            const uint64_t urows = static_cast<uint64_t>(v1);
+            const uint64_t ucols = static_cast<uint64_t>(v2);
+            const uint64_t uoff = static_cast<uint64_t>(v3);
+            const uint64_t ubytes = static_cast<uint64_t>(v4);
+            if (urows > (1ULL << 32) / ucols) {
+                err = std::string("q4_dflash2: tensor size overflow for ") + a;
+                return false;
+            }
+            const std::string dt = b;
+            uint64_t want_bytes = 0;
+            if (dt == "q8_0") {
+                if ((ucols & 31ULL) != 0) { err = std::string("q4_dflash2: q8_0 cols not a multiple of 32 for ") + a; return false; }
+                want_bytes = urows * (ucols / 32ULL) * 34ULL;
+            } else if (dt == "q4_0") {
+                if ((ucols & 31ULL) != 0) { err = std::string("q4_dflash2: q4_0 cols not a multiple of 32 for ") + a; return false; }
+                want_bytes = urows * (ucols / 32ULL) * 18ULL;
+            } else if (dt == "bf16") {
+                want_bytes = urows * ucols * 2ULL;
+            } else if (dt == "f32") {
+                want_bytes = urows * ucols * 4ULL;
+            } else {
+                err = std::string("q4_dflash2: unsupported tensor dtype '") + dt + "' for " + a;
+                return false;
+            }
+            if (ubytes != want_bytes) {
+                err = std::string("q4_dflash2: byte length mismatch for ") + a;
+                return false;
+            }
+            if (uoff > payload_avail || ubytes > payload_avail - uoff) {
+                err = std::string("q4_dflash2: tensor lies past end of file for ") + a;
+                return false;
+            }
+            if (!seen_names.insert(a).second) {
+                err = std::string("q4_dflash2: duplicate tensor ") + a;
+                return false;
+            }
             Tensor t;
-            t.name = a; t.dtype = b;
+            t.name = a; t.dtype = dt;
             t.rows = v1; t.cols = v2;
-            t.off = static_cast<uint64_t>(v3);
-            t.bytes = static_cast<uint64_t>(v4);
+            t.off = uoff;
+            t.bytes = ubytes;
             tensors_.push_back(std::move(t));
-            total = std::max(total, static_cast<uint64_t>(v3) + static_cast<uint64_t>(v4));
+            total = std::max(total, uoff + ubytes);
         }
     }
 
-    if (tensors_.empty() || N_ != 2048 || NH_ != 16 || NKV_ != 2 || HD_ != 128 ||
-        L_ <= 0 || L_ > 8 || group_ <= 0 || (N_ % group_) != 0 || window_ + 16 > kRing) {
+    if (taps_.empty()) taps_ = {19, 23, 27, 31, 35};
+    {
+        std::vector<int> st = taps_;
+        std::sort(st.begin(), st.end());
+        if (st.size() > 16 || st.front() < 0 || std::adjacent_find(st.begin(), st.end()) != st.end()) {
+            err = "q4_dflash2: invalid target tap layers in pack";
+            return false;
+        }
+    }
+    if (tensors_.empty() || total == 0 || N_ != 2048 || NH_ != 16 || NKV_ != 2 || HD_ != 128 ||
+        L_ <= 0 || L_ > 8 || I_ < 512 || (I_ % 512) != 0 || group_ <= 0 || (N_ % group_) != 0 ||
+        (dyn_stride() % 16) != 0 || window_ < 1 || window_ + 16 > kRing ||
+        block_sz != kRows || conv_kernel != 2 || top_k != K::kDf2TopK ||
+        mask_token_ < 0 || vocab_ < 0 || vocab_ > INT_MAX) {
         err = "q4_dflash2: pack geometry mismatch (expected Qwen4-35B-A3B 16/2/128/2048, L<=8)";
         return false;
     }
-    if (taps_.empty()) taps_ = {19, 23, 27, 31, 35};
+
+    // Verify non-overlapping tensor ranges inside blob_ before GPU allocation/tiling
+    {
+        std::vector<std::pair<uint64_t, uint64_t>> spans;
+        spans.reserve(tensors_.size());
+        for (const Tensor& t : tensors_) spans.emplace_back(t.off, t.off + t.bytes);
+        std::sort(spans.begin(), spans.end());
+        for (size_t k = 1; k < spans.size(); ++k) {
+            if (spans[k].first < spans[k - 1].second) {
+                err = "q4_dflash2: overlapping tensor offsets in pack";
+                return false;
+            }
+        }
+    }
+
+    // Validate all required matrices and vectors before allocating GPU memory
+    auto check_mat = [&](const std::string& name, int64_t r, int64_t c) -> bool {
+        const Tensor* t = find_opt(name);
+        if (!t || (t->dtype != "q4_0" && t->dtype != "q8_0") || t->rows != r || t->cols != c) {
+            err = "q4_dflash2: missing or misshapen matrix " + name;
+            return false;
+        }
+        return true;
+    };
+    auto check_vec = [&](const std::string& name, int64_t n_elem) -> bool {
+        const Tensor* t = find_opt(name);
+        if (!t || t->dtype != "f32" || t->rows * t->cols != n_elem) {
+            err = "q4_dflash2: missing or misshapen vector " + name;
+            return false;
+        }
+        return true;
+    };
+    if (!check_mat("fc.weight", N_, static_cast<int64_t>(taps_.size()) * N_) ||
+        !check_vec("hidden_norm.weight", N_) ||
+        !check_vec("norm.weight", N_)) {
+        return false;
+    }
+    const int64_t ds = dyn_stride();
+    for (int l = 0; l < L_; ++l) {
+        const std::string p = "layers." + std::to_string(l) + ".";
+        if (!check_mat(p + "attention_conv.kernel_projection.weight", ds, N_) ||
+            !check_mat(p + "mlp_conv.kernel_projection.weight", ds, N_) ||
+            !check_mat(p + "self_attn.q_proj.weight", static_cast<int64_t>(NH_) * HD_, N_) ||
+            !check_mat(p + "self_attn.k_proj.weight", static_cast<int64_t>(NKV_) * HD_, N_) ||
+            !check_mat(p + "self_attn.v_proj.weight", static_cast<int64_t>(NKV_) * HD_, N_) ||
+            !check_mat(p + "self_attn.o_proj.weight", N_, static_cast<int64_t>(NH_) * HD_) ||
+            !check_mat(p + "mlp.gate_proj.weight", I_, N_) ||
+            !check_mat(p + "mlp.up_proj.weight", I_, N_) ||
+            !check_mat(p + "mlp.down_proj.weight", N_, I_) ||
+            !check_vec(p + "input_layernorm.weight", N_) ||
+            !check_vec(p + "post_attention_layernorm.weight", N_) ||
+            !check_vec(p + "self_attn.q_norm.weight", HD_) ||
+            !check_vec(p + "self_attn.k_norm.weight", HD_) ||
+            !check_vec(p + "attention_conv.base_kernel", 4LL * N_) ||
+            !check_vec(p + "mlp_conv.base_kernel", 4LL * N_)) {
+            return false;
+        }
+    }
+    const Tensor* hp_chk = find_opt("candidate_selector.hidden_projection.weight");
+    const Tensor* pc_chk = find_opt("candidate_selector.predecessor_codebook");
+    const Tensor* sc_chk = find_opt("candidate_selector.successor_codebook");
+    if (hp_chk || pc_chk || sc_chk) {
+        if (!hp_chk || !pc_chk || !sc_chk || rank_ != 256 ||
+            !check_mat("candidate_selector.hidden_projection.weight", rank_, N_) ||
+            pc_chk->dtype != sc_chk->dtype || (pc_chk->dtype != "bf16" && pc_chk->dtype != "q4_0") ||
+            pc_chk->cols != rank_ || sc_chk->cols != rank_ || pc_chk->rows != sc_chk->rows ||
+            (vocab_ > 0 && pc_chk->rows != vocab_)) {
+            err = "q4_dflash2: invalid candidate_selector tensors in pack";
+            return false;
+        }
+        if (vocab_ == 0) vocab_ = pc_chk->rows;
+    }
 
     if (cudaMalloc((void**) &blob_, total) != cudaSuccess) {
         err = "q4_dflash2: failed to allocate pack blob (" + std::to_string(total >> 20) + " MiB)";
@@ -824,16 +1008,43 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
         err = "q4_dflash2: target hidden dim mismatch (" + std::to_string(target.cfg.D) + " vs " + std::to_string(N_) + ")";
         return false;
     }
-    if (!target.embed.p) {
-        err = "q4_dflash2: requires GPU-resident embed_tokens (disable --embed-on-host)";
+    if (vocab_ > 0 && target.cfg.V != vocab_) {
+        err = "q4_dflash2: target vocab mismatch (" + std::to_string(target.cfg.V) + " vs " + std::to_string(vocab_) + ")";
         return false;
     }
-    if (cudaSetDevice(device_) != cudaSuccess) { err = "q4_dflash2: cudaSetDevice failed"; return false; }
+    if (mask_token_ < 0 || mask_token_ >= target.cfg.V) {
+        err = "q4_dflash2: mask_token out of range for target vocab";
+        return false;
+    }
+    if (capture_layers(target.cfg.n_layers).size() != taps_.size()) {
+        err = "q4_dflash2: tap layers out of range for target model layers (" + std::to_string(target.cfg.n_layers) + ")";
+        return false;
+    }
+    if (cudaSetDevice(device_) != cudaSuccess) { (void)cudaGetLastError(); err = "q4_dflash2: cudaSetDevice failed"; return false; }
+
+    d_embed_ = target.embed.p;
+    if (!d_embed_ && target.h_embed) {
+        void* mapped = nullptr;
+        if (cudaHostGetDevicePointer(&mapped, const_cast<uint8_t*>(target.h_embed), 0) == cudaSuccess && mapped != nullptr) {
+            d_embed_ = static_cast<const uint8_t*>(mapped);
+        } else {
+            (void)cudaGetLastError();
+        }
+    }
+    if (!d_embed_) {
+        err = "q4_dflash2: embed_tokens is not accessible on device";
+        return false;
+    }
 
     target_ = &target;
     vocab_ = target.cfg.V;
+    int cc_maj = 0;
+    if (cudaDeviceGetAttribute(&cc_maj, cudaDevAttrComputeCapabilityMajor, device_) != cudaSuccess) {
+        (void)cudaGetLastError();
+        cc_maj = 0;
+    }
     const bool force_exact_head = bw::env_flag_set("STRATA_BW_Q4_DF2_EXACT_HEAD", false);
-    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head && bw::device_profile(device_).has_tc_sm80;
+    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head && (cc_maj >= 8);
     chain_on_ = bw::df2_chain_on(device_);
     chain_thresh_ = 0.45f;
     if (const char* ct = std::getenv("STRATA_BW_Q4_DF2_CHAIN_THRESH"); ct && ct[0]) {
@@ -957,6 +1168,7 @@ void Q4Dflash2::destroy() {
     tensors_.clear();
     taps_.clear();
     target_ = nullptr;
+    d_embed_ = nullptr;
     vram_ = 0;
     ready_ = false;
     device_ = -1;
@@ -1010,8 +1222,8 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
         const int B = kRows;
         K::df2_rope_table_inv(d_blk_pos, B, rope_inv_, rt_blk_, s);
 
-        // Reuse Ultra.strata's GPU-resident S8_K embed_tokens (FWHT-128 domain -> true domain)
-        L::embed_s8k(target_->embed.p, N_, d_blk_toks, B, h_rot_, s);
+        // Reuse target .strata's S8_K embed_tokens (GPU-resident or UVA-mapped host-pinned, FWHT-128 domain -> true domain)
+        L::embed_s8k(d_embed_, N_, d_blk_toks, B, h_rot_, s);
         L::fwht128(h_rot_, h_, B, N_, s);
 
         K::df2_rms_quant(h_, f32("layers.0.input_layernorm.weight"), xn_, B, N_, eps_, xqp_, xdp_, s);
@@ -1179,8 +1391,9 @@ bool Q4Dflash2::record_round_dev(const float* d_taps_win,
 std::string Q4Dflash2::report() const {
     const std::vector<int> cap = capture_layers();
     std::ostringstream oss;
-    oss << "DFlash2(q4lite sm_120): L=" << L_ << " H=" << NH_ << "/" << NKV_ << "/" << HD_
+    oss << "DFlash2 drafter on (q4lite): L=" << L_ << " H=" << NH_ << "/" << NKV_ << "/" << HD_
         << " D=" << N_ << " fmt=" << (q4_ ? "Q4_0" : "Q8_0")
+        << (cb_q4_ ? " (selector codebooks: Q4_0 rows)" : "")
         << " attn=" << (causal_attn_ ? "causal" : "noncausal")
         << " head=" << (use_vhead_bp_ ? "vhead_bp(0MiB)" : "full_s8k")
         << " chain=" << (chain_on_ ? "on" : "off")
@@ -1466,6 +1679,7 @@ namespace strata::q4lite {
 static const char* const kDf2HipMsg = "DFlash2 for .strata models (--draft-model / --dflash2) is NVIDIA-only; this is an AMD (HIP) build of strata-q4-lite";
 
 bool Q4Dflash2::load(const std::string&, int, std::string& err) { err = kDf2HipMsg; return false; }
+void Q4Dflash2::set_tap_style(const std::string&) {}
 bool Q4Dflash2::init(const GpuModel&, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
 void Q4Dflash2::destroy() {}
 void Q4Dflash2::reset(cudaStream_t) {}

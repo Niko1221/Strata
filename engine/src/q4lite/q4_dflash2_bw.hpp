@@ -35,10 +35,13 @@ public:
     Q4Dflash2(const Q4Dflash2&) = delete;
     Q4Dflash2& operator=(const Q4Dflash2&) = delete;
 
-    // Load DF2P v1 .pack onto `device` (gated on bw::df2_on(device)).
+    // Load DF2P v1 .pack onto `device` (NVIDIA sm_75+ Turing or newer; STRATA_BW_Q4_DF2=0 disables).
     bool load(const std::string& pack_path, int device, std::string& err);
 
-    // Bind target Ultra.strata model (reuses target.embed + target.vhead_bp -> 0 MiB extra draft head VRAM!).
+    // Override tap style after load ("block-input" or "output"; Qwen4 DFlash2 packs default to block-input).
+    void set_tap_style(const std::string& style);
+
+    // Bind target .strata model (reuses target.embed / h_embed + optional target.vhead_bp).
     bool init(const GpuModel& target, cudaStream_t stream, std::string& err);
 
     void destroy();
@@ -139,6 +142,7 @@ private:
     std::vector<Tensor> tensors_;
 
     const GpuModel* target_ = nullptr;
+    const uint8_t* d_embed_ = nullptr;
     uint8_t* blob_ = nullptr;
     uint64_t vram_ = 0;
 
