@@ -331,6 +331,7 @@ from serve.frontend import (CALL_END, CALL_START, FUNC_END, FUNC_START, THINK_EN
 from serve.mcp import McpCancelled, hub_from_config, resolve_image_results  # noqa: E402
 from serve import appendlog  # noqa: E402
 from serve.hy4_flash_pictures import Hy4FlashPictures
+from serve import cf_access  # noqa: E402
 from serve import runconfig  # noqa: E402
 from serve import expert_heat  # noqa: E402
 from serve import commit_limit  # noqa: E402
@@ -4608,6 +4609,7 @@ class Service:
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.key_limits = None                         # #5004 (the config's "api_keys"): KeyLimits when some keys
                                                        # carry their own limits; None = one shared pool, nothing counted
+        self.cf_access = cf_access.from_env()         # Cloudflare Access opt-in (STRATA_CF_ACCESS_TEAM)
         # #458 (opt-in, the config's "effort_position": "end"): a non-default reasoning effort goes in a short system
         # turn before the answer instead of the top of the prompt, so switching it keeps the cached conversation
         self.effort_end = False
@@ -7762,15 +7764,22 @@ def make_handler(svc: Service):
                              f"turns this check off"}})
             return False
 
+        def _given_key(self) -> str:
+            auth = self.headers.get("Authorization", "")
+            return auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+
         def _foreign_page(self, body: bool = True) -> bool:
             """Without an API key, a /v1 POST from a browser page of another site (any site can POST text/plain
             there without a CORS preflight) would burn GPU time: an Origin header must name an allowed page, and
             then the body must be JSON.  No Origin (curl, the SDKs, other servers): any content type, as before.
             The /v1 foreign-Origin rule (owner 11-16, the same contract as the app host's /v1): an Origin header
             that is present but empty is another site too, and GET /v1 goes through the same check (body=False:
-            no content type to check)."""
+            no content type to check).
+            With Cloudflare Access on (STRATA_CF_ACCESS_TEAM) a browser sends its Access login by itself, so with an
+            API key set only a request that gives a valid key skips this check; the others are checked as without one."""
             origin = self.headers.get("Origin")
-            if svc.api_key or origin is None:
+            if origin is None or (svc.api_key and (getattr(svc, "cf_access", None) is None
+                                                   or matched_key(self._given_key(), svc.api_key) is not None)):
                 return False
             if not origin_allowed(origin, self.headers.get("Host"), svc.host_names,
                                   [*svc.trusted_origins, *svc.cors_origins]):
@@ -7892,15 +7901,22 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _access_claims(self) -> dict | None:
+            verifier = getattr(svc, "cf_access", None)
+            if verifier is None or self.client_address[0] not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return None
+            tok = cf_access.token_of(self.headers)
+            return verifier.verify(tok) if tok else None
+
         def _authorized(self) -> bool:
             self.key_id = None                             # #5004: which configured key this request came with (None = keyless)
             if not svc.api_key:
                 return True
-            auth = self.headers.get("Authorization", "")
-            given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
-            hit = matched_key(given, svc.api_key)
+            hit = matched_key(self._given_key(), svc.api_key)
             if hit is not None:
                 self.key_id = hit                          # #5004: the per-key limits count this request against it
+                return True
+            if self._access_claims() is not None:          # a Cloudflare Access login: counted as keyless
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong API key"}})
             return False
@@ -7908,10 +7924,10 @@ def make_handler(svc: Service):
         def _authorized_telemetry(self) -> bool:
             if not svc.api_key and not svc.telemetry_key:
                 return True
-            auth = self.headers.get("Authorization", "")
-            given = auth[7:].strip() if auth.lower().startswith("bearer ") else self.headers.get("x-api-key", "")
+            given = self._given_key()
             if (svc.api_key and key_matches(given, svc.api_key)) or \
-                    (svc.telemetry_key and key_matches(given, svc.telemetry_key)):
+                    (svc.telemetry_key and key_matches(given, svc.telemetry_key)) or \
+                    self._access_claims() is not None:
                 return True
             self._json(401, {"error": {"type": "authentication_error", "message": "missing or wrong telemetry key"}})
             return False
@@ -10323,6 +10339,10 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         print(f"[strata] model aliases: {', '.join(svc.aliases)}", flush=True)
     if a.strict_model or cfg.get("strict_model") is True:
         svc.strict_model = True
+    if getattr(svc, "cf_access", None) is not None:
+        print(f"[strata] Cloudflare Access logins from {svc.cf_access.issuer} are accepted in place of the API key"
+              if svc.cf_access.auds else f"[strata] Cloudflare Access: STRATA_CF_ACCESS_AUD is not set; the first "
+              f"login from {svc.cf_access.issuer} logs its AUD tag", flush=True)
     svc.api_key = preflight_api_key
     # #5004 (the config's "api_keys"): keys with their own admission limits.  They are keys the server accepts,
     # so they join the accepted set before the telemetry-key clash check below sees it.  The reservations are

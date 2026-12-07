@@ -749,6 +749,9 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
   wait, and the gate's own expiries are not in the `queue_timeouts` metric. The reservation is checked against the
   `"parallel"` the server starts with; if the engine's slots shrink below the reservations later (VRAM fit), keys
   without a reservation can lose their reach and their requests queue-time out until the next start.
+- **Cloudflare Access:** with a Cloudflare Access application on the tunnel, set `STRATA_CF_ACCESS_TEAM=<team>` and
+  `STRATA_CF_ACCESS_AUD=<aud>`: requests that come through the local tunnel (127.0.0.1) with a valid
+  `Cf-Access-Jwt-Assertion` are authorized without an API key in the browser.
 - **Browser pages (CORS):** off by default. `"cors_origins": ["https://chat.example.com"]` lets those origins call `/v1/*`;
   `["*"]` lets any page and is only sensible with an API key. It never opens `/settings`, `/unload` or the MCP tools. It
   belongs to the engine's own server; the desktop app answers browser pages on its own API address and already allows
