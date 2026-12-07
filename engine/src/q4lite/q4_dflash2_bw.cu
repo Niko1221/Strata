@@ -1466,14 +1466,19 @@ bool Q4Dflash2Runner::prefill(Q4Engine& eng, Q4Dflash2& df2, const int* prompt, 
 
 bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, int max_new,
                                     const std::vector<int>& stops, int tree_n, float draft_conf,
-                                    std::vector<int>& out, Stats& stats, std::string& err) {
+                                    std::vector<int>& out, Stats& stats, std::string& err,
+                                    const std::function<bool(int)>& on_token,
+                                    const std::function<bool()>& should_stop,
+                                    bool* out_need_plain) {
+    if (out_need_plain) *out_need_plain = false;
     if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
     stats = Stats{};
     out.clear();
     if (max_new <= 0) return true;
 
     const int N_max = std::max(2, std::min(16, tree_n));
-    const bool use_cond = !eng.has_ple() && bw::cond_loop_on(eng.opt.device);
+    const bool streaming = static_cast<bool>(on_token) || static_cast<bool>(should_stop);
+    const bool use_cond = !streaming && !eng.has_ple() && bw::cond_loop_on(eng.opt.device);
     const bool adaptive = !use_cond && (N_max > 8) && bw::adapt_tree_on(eng.opt.device);
     cudaStream_t st = eng.stream();
     auto is_stop = [&](int tok) -> bool {
@@ -1561,6 +1566,7 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
 
     int prev_anchor = first_tok;
     while (static_cast<int>(out.size()) < max_new) {
+        if (should_stop && should_stop()) break;
         const int rem = max_new - static_cast<int>(out.size());
         const bool use_wide = (wide_cap >= 32) && (suf_ctx >= 4) && (suf_len >= 20) &&
                               (rem >= 16) && (eng.pos() + 32 <= eng.opt.max_ctx);
@@ -1596,14 +1602,16 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             bool stopped = false;
             for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
                 out.push_back(h_am[i]);
+                if (on_token && !on_token(h_am[i])) { stopped = true; break; }
                 if (is_stop(h_am[i])) { stopped = true; break; }
             }
             prev_anchor = h_am[keep - 1];
-            if (stopped || static_cast<int>(out.size()) >= max_new) break;
-
-            // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 is lossless when novel text begins!
+            // Keep DFlash2 KV ring 100% up-to-date so fallback to DFlash2 or multi-turn RESUME is lossless!
             if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
             suffix_.ingest_host_dyn(h_am, keep, st);
+            if (stopped || static_cast<int>(out.size()) >= max_new) break;
+            if (should_stop && should_stop()) break;
+
             suffix_.propose_dev_dyn(gpu::BwGpuSuffixIndex::kMaxDraft, st);
             if (cudaMemcpyAsync(&suf_len, suffix_.d_out_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
                 cudaMemcpyAsync(&suf_ctx, suffix_.d_out_ctx_len, sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
@@ -1633,7 +1641,10 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
             cur_N = std::max(2, std::min(N_max, static_cast<int>(h_cur_n)));
             tree_ready = true;
         }
-        if (eng.pos() + cur_N > eng.opt.max_ctx) break;
+        if (eng.pos() + cur_N > eng.opt.max_ctx) {
+            if (out_need_plain) *out_need_plain = true;
+            break;
+        }
 
         auto post_commit = make_post_commit(cur_N);
         if (!eng.spec_launch_tree(tree_, cur_N, h_ids, h_par, post_commit, err, 0)) return false;
@@ -1655,9 +1666,11 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
         bool stopped = false;
         for (int i = 0; i < keep && static_cast<int>(out.size()) < max_new; ++i) {
             out.push_back(acc[i]);
+            if (on_token && !on_token(acc[i])) { stopped = true; break; }
             if (is_stop(acc[i])) { stopped = true; break; }
         }
         if (stopped) break;
+        if (should_stop && should_stop()) break;
         prev_anchor = next_anc;
         cur_N = std::max(2, std::min(N_max, static_cast<int>(h_rb_[50])));
         suf_len = h_rb_[51];
@@ -1671,9 +1684,96 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
     return true;
 }
 
+bool Q4Dflash2Runner::decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
+                                     const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                                     const std::function<bool(int)>& on_token,
+                                     const std::function<bool()>& should_stop,
+                                     Stats& stats, bool& out_need_plain, std::string& err) {
+    out_need_plain = false;
+    stats = Stats{};
+    if (!ready_) { err = "q4_dflash2_runner: not initialized"; return false; }
+    if (made >= limit || seq.empty()) return true;
+
+    const int V = eng.vocab();
+    const int N_max = std::max(2, std::min({8, tree_n, eng.opt.logits_rows}));
+    if (!eng.window_ok(N_max)) { out_need_plain = true; return true; }
+
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaStream_t st = eng.stream();
+    const int32_t ft32 = seq.back();
+    suffix_.ingest_host_dyn(&ft32, 1, st);
+
+    std::vector<float> win_lg(static_cast<size_t>(N_max) * static_cast<size_t>(V)), copy;
+    std::vector<int> scratch, hist;
+    int32_t h_tok[8] = {};
+    float h_prob[8] = {};
+    int win[16] = {};
+
+    while (made < limit) {
+        if (should_stop && should_stop()) break;
+        if (eng.pos() + 2 > eng.opt.max_ctx || limit - made < 2) {
+            out_need_plain = true;
+            break;
+        }
+        const int room = std::min({N_max, limit - made, eng.opt.max_ctx - eng.pos()});
+        if (!df2.draft_initial(seq.back(), eng.pos(), st, err)) return false;
+        const int max_nd = std::max(1, std::min(df2.ndraft(), room - 1));
+        if (cudaMemcpyAsync(h_tok, df2.d_b1_tok(), static_cast<size_t>(max_nd) * sizeof(int32_t), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaMemcpyAsync(h_prob, df2.d_b1_prob(), static_cast<size_t>(max_nd) * sizeof(float), cudaMemcpyDeviceToHost, st) != cudaSuccess ||
+            cudaStreamSynchronize(st) != cudaSuccess) {
+            err = "q4_dflash2_runner: sampled draft D2H failed";
+            return false;
+        }
+        int nd = max_nd;
+        if (draft_conf > 0.0f) {
+            float cum = 1.0f;
+            int keep_d = 0;
+            while (keep_d < max_nd && cum * h_prob[keep_d] >= draft_conf) {
+                cum *= h_prob[keep_d++];
+            }
+            nd = std::max(1, keep_d);
+        }
+        while (nd > 1 && !eng.window_ok(nd + 1)) --nd;
+        if (!eng.window_ok(nd + 1)) { out_need_plain = true; break; }
+
+        const int N = nd + 1;
+        win[0] = seq.back();
+        for (int j = 0; j < nd; ++j) win[1 + j] = h_tok[j];
+
+        const int pos0 = eng.pos();
+        if (!eng.spec_launch(win, N, err, true)) return false;
+        if (!eng.spec_logits(win_lg.data(), N, err)) return false;
+
+        int keep = 1, next_tok = -1;
+        spec_accept_sampled_host(win_lg.data(), N, V, win, sp, seq, rng, copy, scratch, hist, keep, next_tok);
+        if (!eng.spec_commit_keep(keep, next_tok, err)) return false;
+        eng.spec_finish(keep);
+        if (!df2.ingest_taps(eng.taps_dev(), keep, pos0, st, err)) return false;
+
+        int32_t emitted[16] = {};
+        for (int j = 1; j <= keep; ++j) emitted[j - 1] = (j < keep) ? win[j] : next_tok;
+        suffix_.ingest_host_dyn(emitted, keep, st);
+
+        ++stats.rounds;
+        stats.tokens += keep;
+        if (keep > stats.max_accept) stats.max_accept = keep;
+        bool stopped = false;
+        for (int j = 0; j < keep; ++j) {
+            const int t = emitted[j];
+            seq.push_back(t);
+            ++made;
+            if (on_token && !on_token(t)) { stopped = true; break; }
+            if (made >= limit) { stopped = true; break; }
+        }
+        if (stopped) break;
+    }
+    stats.ms_decode = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
 }  // namespace strata::q4lite
 
-#else   // STRATA_USE_HIP: DFlash2 for .strata models is NVIDIA-only (bw::df2_on is off on HIP); --draft-model fails at load with a message
+#else   // STRATA_USE_HIP: DFlash2 for .strata models is NVIDIA-only; --draft-model fails at load with a message
 namespace strata::q4lite {
 
 static const char* const kDf2HipMsg = "DFlash2 for .strata models (--draft-model / --dflash2) is NVIDIA-only; this is an AMD (HIP) build of strata-q4-lite";
@@ -1695,7 +1795,15 @@ std::string Q4Dflash2::report() const { return kDf2HipMsg; }
 bool Q4Dflash2Runner::init(Q4Engine&, Q4Dflash2&, std::string& err) { err = kDf2HipMsg; return false; }
 void Q4Dflash2Runner::destroy() {}
 bool Q4Dflash2Runner::prefill(Q4Engine&, Q4Dflash2&, const int*, int, int&, double&, std::string& err) { err = kDf2HipMsg; return false; }
-bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err) {
+bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err,
+                                    const std::function<bool(int)>&, const std::function<bool()>&, bool* out_need_plain) {
+    if (out_need_plain) *out_need_plain = false;
+    err = kDf2HipMsg;
+    return false;
+}
+bool Q4Dflash2Runner::decode_sampled(Q4Engine&, Q4Dflash2&, std::vector<int>&, int&, int, const SpecSampling&, std::mt19937_64&, int, float,
+                                     const std::function<bool(int)>&, const std::function<bool()>&, Stats&, bool& out_need_plain, std::string& err) {
+    out_need_plain = false;
     err = kDf2HipMsg;
     return false;
 }

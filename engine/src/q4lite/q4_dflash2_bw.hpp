@@ -12,12 +12,15 @@
 
 #include "q4_engine.hpp"
 #include "q4_model.hpp"
+#include "q4_mtp.hpp"
 #include "q4_tree_bw.hpp"
 #include "q4_vhead_bw.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -245,9 +248,20 @@ public:
 
     // Greedy speculative decoding (m=16 Hybrid Tree + 2-block chained DFlash2 + BwGpuSuffixIndex + Single-Graph / Conditional WHILE Loop).
     // Note: `out` receives ALL generated tokens starting with `first_tok` (matching q4_main.cpp / SpecDecoder convention).
+    // In `--serve`, `on_token` streams newly accepted tokens (excluding `first_tok`) after each verify round and `should_stop` cancels within one round.
     bool decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok, int max_new,
                        const std::vector<int>& stops, int tree_n, float draft_conf,
-                       std::vector<int>& out, Stats& stats, std::string& err);
+                       std::vector<int>& out, Stats& stats, std::string& err,
+                       const std::function<bool(int)>& on_token = nullptr,
+                       const std::function<bool()>& should_stop = nullptr,
+                       bool* out_need_plain = nullptr);
+
+    // Lossless speculative sampling (temperature > 0 or repetition/presence/frequency penalties) over DFlash2 drafts.
+    bool decode_sampled(Q4Engine& eng, Q4Dflash2& df2, std::vector<int>& seq, int& made, int limit,
+                        const SpecSampling& sp, std::mt19937_64& rng, int tree_n, float draft_conf,
+                        const std::function<bool(int)>& on_token,
+                        const std::function<bool()>& should_stop,
+                        Stats& stats, bool& out_need_plain, std::string& err);
 
 private:
     gpu::BwTree16Dev tree_;
