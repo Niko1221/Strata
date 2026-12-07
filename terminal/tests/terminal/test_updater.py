@@ -483,7 +483,7 @@ class OneEngineDecisionPerRun(UpdaterCase):
         (full 27)'), keeping the real check. The packager's own check of a package it just built does not count."""
         real, counted = ec.verify, []
         def counting(component, **options):
-            if options.get("full") and self.components in component.root.parents:
+            if options.get("full") and not options.get("structure_only") and self.components in component.root.parents:
                 counted.append(component.root.name)
             return real(component, **options)
         patch = mock.patch.object(ec, "verify", counting)
@@ -498,9 +498,9 @@ class OneEngineDecisionPerRun(UpdaterCase):
         counted = self.full_verifies()
         out = updater.run_update(self.ctx(), control=False)
         self.assertEqual(out["results"][0]["status"], "current", out)
-        self.assertEqual(sorted(counted), sorted(self.engine_folders()),
-                         "one full hash of each installed copy for the whole run, not one per decision pass")
-        self.assertEqual(len(counted), 2)
+        self.assertEqual(counted, [f"0.1.45-{self.platform}-{self.tag}"],
+                         "one full hash of the engine the run decides on (#7622: the other copies are only looked at), not one per decision pass")
+        self.assertEqual(len(counted), 1)
 
     def test_a_second_command_hashes_again_and_a_changed_disk_is_never_answered_from_before(self):
         self.install_current("0.1.45")
@@ -508,9 +508,9 @@ class OneEngineDecisionPerRun(UpdaterCase):
         counted = self.full_verifies()
         hardware = {**self.hardware}
         self.assertEqual(updater.installed_engine(self.components, hardware)[0].version, "0.1.46")
-        self.assertEqual(len(counted), 2)
+        self.assertEqual(len(counted), 1)
         updater.installed_engine(self.components, hardware)          # the same disk: answered, not re-hashed
-        self.assertEqual(len(counted), 2)
+        self.assertEqual(len(counted), 1)
         # a pin written by a switch (a State.save) drops the answer: the pinned package wins
         state = updater.State(self.components)
         state.section("engine")["pinned"] = f"0.1.45-{self.platform}-{self.tag}"
@@ -524,7 +524,7 @@ class OneEngineDecisionPerRun(UpdaterCase):
         # a package folder that appears (another process installed one) changes the answer with no save of ours
         self.install_current("0.1.47")
         self.assertEqual(updater.installed_engine(self.components, hardware)[0].version, "0.1.47")
-        self.assertEqual(len(counted), 2 + 2 + 2 + 3, "each change re-hashes: 2 + the pin 2 + the unpin 2 + the new folder 3")
+        self.assertEqual(len(counted), 1 + 1 + 1 + 1, "each change re-hashes the engine it picks: the first answer, the pin, the unpin, the new folder")
 
 
 class StartPathSignature(UpdaterCase):
