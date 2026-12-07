@@ -419,6 +419,14 @@ int main(int argc, char** argv) {
             o.vram_reserve_mb = res;
         }
     }
+    // STRATA_RDNA23's prefill stage buffer (q4_engine.cu ensure_pf_stage) is taken on the first prompt chunk, after the experts filled the card down to the reserve, so it
+    // comes on top of the reserve computed above (the drafter's plan, or the RDNA23 bump).  An explicit --vram-reserve is the person's and is left as given.
+    if (!o.vram_reserve_set && gpu::rdna23_pf_stage_on(o.device)) {
+        const uint64_t st_mib = q4_rdna23_stage_reserve_mib(gpu::rdna23_pf_stage_mib());
+        o.vram_reserve_mb += st_mib;
+        std::fprintf(stderr, "strata-q4-lite: note: VRAM reserve +%llu MiB for the STRATA_RDNA23 prefill stage buffer (now %llu MiB)\n", static_cast<unsigned long long>(st_mib),
+                     static_cast<unsigned long long>(o.vram_reserve_mb));
+    }
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;
     bool vision_on = false;

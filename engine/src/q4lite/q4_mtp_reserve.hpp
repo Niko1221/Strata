@@ -62,6 +62,12 @@ inline uint64_t q4_mtp_resident_mib(int chunk, long long ctx, int slots) {
     return static_cast<uint64_t>(3300.0 + 0.72 * chunk + 350.0 * std::max(0, slots - 1)) + q4_mtp_reserve_mib(chunk, ctx, slots);
 }
 
+// STRATA_RDNA23's staged prefill experts (q4_engine.cu ensure_pf_stage): a VRAM stage buffer of `stage_mib` (STRATA_RDNA23_PF_STAGE_MB, default 160, at least 32) and the
+// per-expert slab pointers (40 layers x 256 experts x 8 B: under 1 MiB), taken on the first prompt chunk of 16+ tokens, AFTER the experts took the card down to the reserve.
+// Not one of the things the reserve above was measured for, so it comes on top of it: without it a 128K int8-KV start with the drafter kept only the 128 MiB stage
+// headroom for KV growth and the prompt workspace.
+inline uint64_t q4_rdna23_stage_reserve_mib(int stage_mib) { return static_cast<uint64_t>(std::max(32, stage_mib)) + 1; }
+
 struct Q4MtpPlan {
     int chunk = 256;
     int slots = 1;

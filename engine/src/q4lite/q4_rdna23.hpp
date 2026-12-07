@@ -26,5 +26,7 @@ bool rdna23_mtp_on(int dev);         // STRATA_RDNA23_MTP
 bool rdna23_pf_direct_on(int dev);   // STRATA_RDNA23_PF_DIRECT
 bool rdna23_pf_stage_on(int dev);    // STRATA_RDNA23_PF_STAGE
 bool rdna23_rdna2_pf_on(int dev);    // STRATA_RDNA23_RDNA2_PF
+// MiB the staged prefill asks for (STRATA_RDNA23_PF_STAGE_MB, default 160, at least 32): q4_engine.cu takes it, q4_main.cpp adds it to the VRAM reserve
+int rdna23_pf_stage_mib();
 
 }  // namespace strata::q4lite::gpu

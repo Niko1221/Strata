@@ -1040,7 +1040,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         size_t free_b = 0, tot_b = 0;
         if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return;
         const size_t headroom_mb = static_cast<size_t>(std::max(64, env_int("STRATA_RDNA23_PF_HEADROOM_MB", 128)));
-        const size_t target_mb = static_cast<size_t>(std::max(32, env_int("STRATA_RDNA23_PF_STAGE_MB", 160)));
+        const size_t target_mb = static_cast<size_t>(gpu::rdna23_pf_stage_mib());   // (q4_main.cpp added it to the VRAM reserve: q4_rdna23_stage_reserve_mib)
         const size_t headroom = headroom_mb << 20;
         if (free_b <= headroom + (32ull << 20)) return;
         const size_t avail_mb = (free_b - headroom) >> 20;

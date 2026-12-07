@@ -167,6 +167,15 @@ bool rdna23_pf_stage_on(int dev) {
     return kOn && rdna23_check_device(dev).active;
 }
 
+int rdna23_pf_stage_mib() {
+    static const int v = [] {
+        const char* e = std::getenv("STRATA_RDNA23_PF_STAGE_MB");
+        const int n = e && e[0] ? std::atoi(e) : 160;
+        return n > 32 ? n : 32;
+    }();
+    return v;
+}
+
 bool rdna23_rdna2_pf_on(int dev) {
     static const bool kOn = env_subknob_on("STRATA_RDNA23_RDNA2_PF");
     const auto cfg = rdna23_check_device(dev);
