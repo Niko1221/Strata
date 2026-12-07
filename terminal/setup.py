@@ -11565,6 +11565,30 @@ QWEN4_FAMILIES = {
 }
 
 
+def qwen4_esp(a) -> Path | None:
+    """EXPERIMENTAL, off by default, as for Qwen3.8-Flash-Next: Qwen4-35B-A3B's experimental-speed-projection control vector.  --experimental-speed-projection on|off|GGUF; without
+    the option setup asks, and only when the vector ships (data/experimental-speed-projection/<qwen4_family.ESP_FILE>).  The flags come from the vector's JSON (strata_control/esp.py)."""
+    choice = (getattr(a, "experimental_speed_projection", None) or "").strip()
+    shipped = ESP_VECTOR.parent / qwen4_family.ESP_FILE
+    if not choice:
+        if not shipped.is_file():
+            return None
+        say()
+        say("  EXPERIMENTAL - speed projection: a small control vector applied while the model runs. It is a refusal-direction")
+        say("  projection: with it on, the model declines far fewer requests, harmful ones included, so it removes a safety")
+        say("  behaviour. Off unless you choose it; when on, the web app can switch it off per chat.")
+        say("  Details: data/experimental-speed-projection/README.md")
+        choice = "on" if ask("Turn on the experimental speed projection?", ["y", "n"], "n", a.yes) == "y" else "off"
+    if choice.lower() in ("off", "no", "n", "0"):
+        ok("experimental speed projection: off")
+        return None
+    esp = shipped if choice.lower() in ("on", "yes", "y", "1") else Path(choice).expanduser().resolve()
+    if not esp.is_file():
+        fail(f"the experimental speed projection's vector is missing: {esp}")
+    ok("experimental speed projection: ON (experimental)")
+    return esp
+
+
 def qwen4_folder(a) -> Path:
     """Where the Qwen4-35B-A3B files live: --gguf-dir (the person's own folder or file), else <models>/qwen4-35b-a3b."""
     if getattr(a, "gguf_dir", None):
@@ -12477,6 +12501,10 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         mmproj = None
     spec_k = qwen4_fit.mtp_spec_k((gpu or {}).get("name"))                  # K = 3 on every card (Q4-SMALL's matrix), a per-card override in qwen4_fit.MTP_SPEC_BY_CARD
     args = qwen4_family.gguf_engine_args(trunk, shard2, pack=pack, profile=profile, vision=mmproj, loop=loop_path, ctx=ctx, kv=kv, vram_gb=None if unified else vram_gib, ram_gb=ram_gib, unified=unified, backend=backend)         # the MTP runtime is a config key, turned into --mtp <rt> --spec 4 --spec-min-p 0.5 (in place of --spec 2) at the start
+    esp = qwen4_esp(a)
+    if esp is not None:
+        from strata_control import esp as esp_profile
+        args += esp_profile.engine_args(esp, qwen4_family.ESP_DEFAULT)
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            **qwen4_family.effort_keys(effort)}
@@ -13325,6 +13353,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, model_path, extra, "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
     args = qwen4_engine_args(model_path, paths.get(qwen4_family.ple_file(ple)), loop_path, vis_path, ctx, kv=kv, backend=backend)      # `--kv int8` once the host takes the flag (qwen4_family.KV_READY)
+    esp = qwen4_esp(a)
+    if esp is not None:                             # serve passes the flags only to an engine that says cvec=1 to --features (serve/qwen4_kind.py)
+        from strata_control import esp as esp_profile
+        args += esp_profile.engine_args(esp, qwen4_family.ESP_DEFAULT)
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(tokdir), "model_name": qwen4_family.model_key(model), "arch": fam["arch"],
            "log": str(home() / f"strata-{tag.lower()}.log"), "lib_dirs": lib_dirs, "port": port, "drafting": "off",
            **qwen4_family.effort_keys(effort)}

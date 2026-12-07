@@ -427,9 +427,9 @@ def config_for(inp: SetupInputs, lib) -> SetupConfig:
             if w:
                 warn(w)                                   # #1445: a warning only, never a refusal
     if esp is not None:
-        # the package's profile, with llama.cpp's flags (the engine takes the same ones)
-        args += ["--control-vector-scaled", f"{esp}:1.0", "--control-vector-layer-range", "4", "44",
-                 "--cvec-mode", "project", "--cvec-dir", "per-layer"]
+        # the package's profile (its JSON: Flash-Next's is layers 4-44 at scale 1), with llama.cpp's flags (the engine takes the same ones)
+        from strata_control import esp as esp_profile
+        args += esp_profile.engine_args(esp)
     cfg = {"exe": engine_exe(eng), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            "model_name": f"{fam['name']}-{model.lower()}", "log": str(home() / f"strata-{tag.lower()}.log"),
            "lib_dirs": lib_dirs, "port": port}

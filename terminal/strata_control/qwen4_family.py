@@ -824,6 +824,9 @@ STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "-
                       "--control-vector-scaled", "--control-vector", "--control-vector-layer-range", "--cvec-mode", "--cvec-dir")
 #: the control vector (strata.exe's flags, the experimental-speed-projection package): passed only to an engine that says cvec=1 to `--features` (an older one exits 2 on them)
 STRATA_CVEC_FLAGS = ("--control-vector-scaled", "--control-vector", "--control-vector-layer-range", "--cvec-mode", "--cvec-dir")
+#: EXPERIMENTAL, off by default: Qwen4-35B-A3B's experimental-speed-projection vector in data/experimental-speed-projection (setup offers it when the file ships; its JSON gives the profile)
+ESP_FILE = "Qwen4-35B-A3B-experimental-speed-projection.gguf"
+ESP_DEFAULT = {"mode": "project", "dir": "per-layer", "scale": 1.0, "layer_range": [8, 33]}     # a vector without a JSON beside it
 #: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
 STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
