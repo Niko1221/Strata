@@ -3,6 +3,7 @@
 #include "strata/core/kv_grow_rules.hpp"
 
 #include <cstdio>
+#include <vector>
 
 using namespace strata::core;
 
@@ -42,6 +43,30 @@ int main() {
         CHECK(t >= c && t <= 131072 && t % 8192 == 0);
     }
     for (int64_t c = 1; c <= 100000; c += 991) CHECK(kv_grow_target(c, 8192, 100000) >= c);
+    // the refill: every slot gets back the expert it lost (the cache is whole again)
+    {
+        const std::vector<uint64_t> bytes = {100, 100, 200, 200};
+        std::vector<char> res = {1, 0, 1, 0};   // experts 1 and 3 were given up
+        const auto p = kv_refill_plan({3, 1}, {200, 100}, res, bytes, {0, 1, 2, 3});
+        CHECK(p.size() == 2 && p[0] == 3 && p[1] == 1);
+    }
+    // the dropped-candidate case: the hottest missing expert is too big for the first slot and must still go into
+    // the second (a single forward walk over the profile placed only the small one)
+    {
+        const std::vector<uint64_t> bytes = {200, 100};
+        const auto p = kv_refill_plan({-1, -1}, {100, 200}, {0, 0}, bytes, {0, 1});
+        CHECK(p.size() == 2 && p[0] == 1 && p[1] == 0);
+    }
+    // a lost expert that is resident again (or does not fit) is not placed twice; the slot takes the hottest missing one
+    {
+        const auto p = kv_refill_plan({0, 0}, {100, 100}, {0, 0, 1}, {100, 100, 100}, {2, 0, 1});
+        CHECK(p.size() == 2 && p[0] == 0 && p[1] == 1);
+    }
+    // more slots than missing experts: the rest stay empty
+    {
+        const auto p = kv_refill_plan({}, {100, 100, 100}, {1, 0}, {100, 100}, {0, 1});
+        CHECK(p.size() == 3 && p[0] == 1 && p[1] == -1 && p[2] == -1);
+    }
     if (failed) {
         std::fprintf(stderr, "kv_grow_rules_test: %d failed\n", failed);
         return 1;
