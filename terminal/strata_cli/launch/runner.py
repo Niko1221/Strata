@@ -1852,7 +1852,8 @@ class Runner:
                 # the copy that is installed is not what this launch uses (another --data-dir): the start runs setup with the given folder, so
                 # the plan counts what setup fetches there, not the other copy (lane NET 4a)
                 path, desc, installed = None, None, False
-        return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=s.data_dir,
+        data_dir = s.data_dir or (self.existing_data_dir() if s.model_path and self.is_qwen4() else None)
+        return modelstate.assess(self.catalog, s.family, s.model, vision=s.vision, model_path=s.model_path, data_dir=data_dir,
                                  config=path, desc=desc, mtp=s.mtp, drafting=self.resolved_drafting(s.family), use_installed=installed, custom_id=s.custom_id, loop=s.loop, ple=s.ple,
                                  backend=self.loop_backend() if s.loop == "on" and self.is_qwen4() else None)
 
@@ -3361,7 +3362,7 @@ class Runner:
         disk = (drafting.PACK_BYTES + (drafting.CONVERTED_BYTES if reads_q4 else 0)) / 1e9
         return {"kind": "dflash2", "label": label, "gb": drafting.DOWNLOAD_GB, "disk_gb": round(disk, 2), "tuned": False, "reads_q4": reads_q4, "data_dir": str(want["data_dir"])}
 
-    def download_plan(self) -> dict:
+    def download_plan(self, state=None) -> dict:
         """What this launch would download, in numbers and words (nothing is changed): the model's missing files, and for a model that is
         not on this computer yet also the draft layer and the picture reader that setup fetches after it. 0 when everything is here."""
         from strata_control import engine_component
@@ -3377,7 +3378,7 @@ class Runner:
                     "own_files": True, "engine": str(exe), "pack": str(pack), "prepare_pack": bool(missing),
                     "text": "Local hy4-flash files; no downloads. " +
                             (f"Prepare pack in {pack}." if missing else f"Use prepared pack {pack}.")}
-        st = self.model_state()
+        st = state if state is not None else self.model_state()
         parts = [{"kind": p.kind, "label": p.label, "gb": round(p.gb, 1)} for p in st.parts if p.gb >= 0.05]     # a part already on disk is not a download
         row = self.row()
         helpers = s.family in modelstate.HELPER_FAMILIES
@@ -3476,6 +3477,8 @@ class Runner:
             text += " The engine for your graphics card is downloaded first (from the update source; its size is shown when it starts)."
         if intel:
             text += " For the Intel card Strata builds the model's pack from your files itself, once; it takes a few minutes and downloads nothing."
+        if st.notes:
+            text += " " + " ".join(st.notes)
         return {"gb": gb, "parts": parts, "engine_missing": not engine and not here, "engine_usable": engine, "own_files": st.own_files, "text": text,
                 "engine_update": self.engine_update_offer()}
 
@@ -3578,7 +3581,8 @@ class Runner:
         except Exception:                                    # noqa: BLE001
             pass
         try:
-            download = self.download_plan()
+            state = self.model_state() if s.model_path and self.is_qwen4() else None
+            download = self.download_plan(state)
         except Exception:                                    # noqa: BLE001 - a plan that cannot count the download still shows the rest
             download = {"gb": None, "parts": [], "engine_missing": None, "own_files": bool(s.model_path),
                         "text": "How much would be downloaded could not be worked out here."}

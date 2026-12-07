@@ -178,7 +178,23 @@ def assess(catalog, family: str | None, model: str | None, *, vision: str = "off
             fam_mod = inkling_family if family == "inkling-2-mini" else ling32_family if family == "ling-3.2-air" else qwen4_family if family == "qwen4-35b-a3b" else hy4_family
             p = Path(model_path)
             own_dir = p if p.is_dir() else p.parent
-            if wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
+            if family == "qwen4-35b-a3b" and qwen4_family.is_gguf_build(model) and not wants_pictures:
+                return st
+            if family == "qwen4-35b-a3b" and qwen4_family.is_gguf_build(model):
+                name, size, _ = qwen4_family.gguf_files(model)["mmproj"]
+                cache_folder = qwen4_family.gguf_reader_folder(data or Path(catalog.data_dir()), own_dir, Path(name).name)
+                cached = [cache_folder / Path(name).name] if cache_folder else []
+                reader, parent = qwen4_family.gguf_local_reader(own_dir, model)
+                own_reader = reader is not None
+                if parent:
+                    st.notes.append("The picture reader beside the model folder will be checked before use; if it differs from the pinned file, Strata will download the reader.")
+                cache_reader = any(f.is_file() and f.stat().st_size == size and not f.with_name(f.name + ".part").exists() for f in cached)
+                if wants_pictures and not (own_reader or cache_reader):
+                    if cache_folder is None:
+                        st.notes.append("Pictures are off: the data folder is inside your model folder, so the picture reader cannot be downloaded there. Choose another --data-dir or put the reader beside the model files.")
+                    else:
+                        st.parts.append(Part("mmproj", "the picture reader", round(size / 1e9, 2)))
+            elif wants_pictures and not reader_present(catalog, family, [data, *data_places(catalog, data)], own=own_dir):
                 st.parts.append(Part("mmproj", "the picture reader", round(fam_mod.FILES[fam_mod.VISION_FILE][0] / 1e9, 2)))
             return st
         first = _first_gguf(Path(model_path))
