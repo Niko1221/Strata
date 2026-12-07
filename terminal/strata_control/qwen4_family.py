@@ -817,16 +817,16 @@ STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft
 STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
                       "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
                       "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
-                      "--control-vector-scaled": 1, "--control-vector": 1, "--control-vector-layer-range": 2, "--cvec-mode": 1, "--cvec-dir": 1,
+                      "--control-vector-scaled": 1, "--control-vector": 1, "--control-vector-layer-range": 2, "--cvec-mode": 1, "--cvec-dir": 1, "--cvec-combine": 1,
                       **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
 STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS,
-                      "--control-vector-scaled", "--control-vector", "--control-vector-layer-range", "--cvec-mode", "--cvec-dir")
+                      "--control-vector-scaled", "--control-vector", "--control-vector-layer-range", "--cvec-mode", "--cvec-dir", "--cvec-combine")
 #: the control vector (strata.exe's flags, the experimental-speed-projection package): passed only to an engine that says cvec=1 to `--features` (an older one exits 2 on them)
-STRATA_CVEC_FLAGS = ("--control-vector-scaled", "--control-vector", "--control-vector-layer-range", "--cvec-mode", "--cvec-dir")
+STRATA_CVEC_FLAGS = ("--control-vector-scaled", "--control-vector", "--control-vector-layer-range", "--cvec-mode", "--cvec-dir", "--cvec-combine")
 #: EXPERIMENTAL, off by default: Qwen4-35B-A3B's experimental-speed-projection vector in data/experimental-speed-projection (setup offers it when the file ships; its JSON gives the profile)
 ESP_FILE = "Qwen4-35B-A3B-experimental-speed-projection.gguf"
-ESP_DEFAULT = {"mode": "project", "dir": "per-layer", "scale": 1.0, "layer_range": [8, 33]}     # a vector without a JSON beside it
+ESP_DEFAULT = {"mode": "project", "dir": "per-layer", "scale": 1.0, "layer_range": [8, 33]}     # a vector without a JSON beside it (the shipped JSON adds the second file: rank 2)
 #: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
 STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.

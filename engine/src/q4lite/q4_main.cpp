@@ -169,11 +169,12 @@ bool parse_args(int argc, char** argv, Opts& o) {
         if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
         else if (a == "--serve") o.serve = true;
-        else if (a == "--control-vector-scaled" || a == "--control-vector" || a == "--cvec-mode" || a == "--cvec-dir") {   // the control vector (q4_cvec.hpp), strata.exe's flags
+        else if (a == "--control-vector-scaled" || a == "--control-vector" || a == "--cvec-mode" || a == "--cvec-dir" || a == "--cvec-combine") {   // the control vector (q4_cvec.hpp), strata.exe's flags
             std::string v = next(), perr;
             bool ok = true;
             if (a == "--cvec-mode") { ok = v == "project" || v == "add"; o.cvec.mode = v == "add" ? 1 : 0; if (!ok) perr = "--cvec-mode project|add, got " + v; }
             else if (a == "--cvec-dir") ok = q4_cvec_parse_dir(v, o.cvec, perr);
+            else if (a == "--cvec-combine") ok = q4_cvec_parse_combine(v, o.cvec, perr);
             else ok = q4_cvec_parse_scaled(a == "--control-vector" ? v + ":1" : v, o.cvec, perr);
             if (!ok) { std::fprintf(stderr, "%s\n", perr.c_str()); return false; }
         }

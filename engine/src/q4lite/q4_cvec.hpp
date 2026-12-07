@@ -23,6 +23,7 @@ struct Q4CvecOpts {
     int first = 0, last = 0;                            // --control-vector-layer-range A B (0 0: every layer that has a direction)
     int mode = 0;                                       // --cvec-mode project (0) | add (1)
     int single = -1;                                    // --cvec-dir single:L (project only): layer L's direction on every steered layer
+    int combine = 0;                                    // --cvec-combine sum (0) | separate (1: one projection per file, project only)
     bool any() const { return !files.empty(); }
 };
 
@@ -35,6 +36,13 @@ inline bool q4_cvec_parse_scaled(const std::string& v, Q4CvecOpts& o, std::strin
     if (*e || !std::isfinite(s)) { err = "--control-vector-scaled: bad scale in " + v; return false; }
     o.files.emplace_back(v.substr(0, c), static_cast<float>(s));
     return true;
+}
+
+inline bool q4_cvec_parse_combine(const std::string& v, Q4CvecOpts& o, std::string& err) {
+    if (v == "sum") { o.combine = 0; return true; }
+    if (v == "separate") { o.combine = 1; return true; }
+    err = "--cvec-combine sum|separate, got " + v;
+    return false;
 }
 
 inline bool q4_cvec_parse_dir(const std::string& v, Q4CvecOpts& o, std::string& err) {
@@ -53,9 +61,13 @@ inline bool q4_cvec_load(const Q4CvecOpts& o, int n_layers, int n_embd, int hc, 
     summary.clear();
     if (!o.any()) return true;
     const int64_t L = n_layers, N = n_embd;
-    std::vector<float> data(static_cast<size_t>(L * N), 0.0f);
-    std::vector<bool> have(static_cast<size_t>(L), false);
+    if (o.combine == 1 && o.mode != 0) { err = "--cvec-combine separate needs --cvec-mode project"; return false; }
+    const int64_t R = o.combine == 1 ? static_cast<int64_t>(o.files.size()) : 1;   // separate: one direction per file
+    std::vector<float> data(static_cast<size_t>(L * N), 0.0f), each(R > 1 ? static_cast<size_t>(R * L * N) : 0, 0.0f);
+    std::vector<bool> have(static_cast<size_t>(L), false), have_each(R > 1 ? static_cast<size_t>(R * L) : 0, false);
+    int64_t fj = -1;
     for (const auto& [path, scale] : o.files) {
+        ++fj;
         try {
             strata::GgufFile f(path);
             const strata::MetaValue* arch = f.get("general.architecture");
@@ -74,6 +86,10 @@ inline bool q4_cvec_load(const Q4CvecOpts& o, int n_layers, int n_embd, int hc, 
                 if (t.offset > payload || need > payload - t.offset) { err = path + ": " + t.name + " is truncated"; return false; }
                 const float* src = reinterpret_cast<const float*>(f.tensor_data(t));
                 for (int64_t j = 0; j < N; ++j) data[static_cast<size_t>(l * N + j)] += scale * src[j];
+                if (R > 1) {
+                    for (int64_t j = 0; j < N; ++j) each[static_cast<size_t>((fj * L + l) * N + j)] = scale * src[j];
+                    have_each[static_cast<size_t>(fj * L + l)] = true;
+                }
                 have[static_cast<size_t>(l)] = true;
                 ++found;
             }
@@ -87,9 +103,25 @@ inline bool q4_cvec_load(const Q4CvecOpts& o, int n_layers, int n_embd, int hc, 
     const int last = (o.last <= 0 || o.last >= L) ? static_cast<int>(L) - 1 : o.last;
     const int single = o.mode == 0 ? o.single : -1;
     if (single >= 0 && (single >= L || !have[static_cast<size_t>(single)])) { err = "--cvec-dir single:" + std::to_string(single) + ": the vector has no direction for that layer"; return false; }
-    std::vector<float> dir(static_cast<size_t>(L * N), 0.0f), s(static_cast<size_t>(L), 0.0f);
+    std::vector<float> dir(static_cast<size_t>(L * R * N), 0.0f), s(static_cast<size_t>(L * R), 0.0f);
     int steered = 0;
-    for (int64_t l = first; l <= last; ++l) {
+    for (int64_t l = first; l <= last && R > 1; ++l) {   // separate: row l*R + j is file j's unit direction, s its norm
+        const int64_t src = single >= 0 ? single : l;
+        bool any = false;
+        for (int64_t j = 0; j < R; ++j) {
+            if (!have_each[static_cast<size_t>(j * L + src)]) continue;
+            const float* d = each.data() + static_cast<size_t>((j * L + src) * N);
+            double nrm = 0.0;
+            for (int64_t q = 0; q < N; ++q) nrm += static_cast<double>(d[q]) * d[q];
+            nrm = std::sqrt(nrm);
+            if (nrm <= 0.0) continue;
+            s[static_cast<size_t>(l * R + j)] = static_cast<float>(nrm);
+            for (int64_t q = 0; q < N; ++q) dir[static_cast<size_t>((l * R + j) * N + q)] = static_cast<float>(d[q] / nrm);
+            any = true;
+        }
+        if (any) ++steered;
+    }
+    for (int64_t l = first; l <= last && R == 1; ++l) {
         const int64_t src = single >= 0 ? single : l;
         if (!have[static_cast<size_t>(src)]) continue;
         const float* d = data.data() + static_cast<size_t>(src * N);
@@ -107,9 +139,11 @@ inline bool q4_cvec_load(const Q4CvecOpts& o, int n_layers, int n_embd, int hc, 
         ++steered;
     }
     if (steered == 0) { err = "the control vector has no direction in layers " + std::to_string(first) + ".." + std::to_string(last); return false; }
-    if (!strata::kernels::cvec_upload(dir, s, o.mode, first, last, N, hc, err)) return false;
-    summary = std::string(o.mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "");
-    std::fprintf(stderr, "q4-lite: control vector mode = %s, dir = %s, layers %d..%d (%d steered)\n", o.mode == 0 ? "project" : "add",
-                 single >= 0 ? "single" : "per-layer", first, last, steered);
+    if (!strata::kernels::cvec_upload(dir, s, o.mode, first, last, N, hc, err, static_cast<int>(R))) return false;
+    summary = std::string(o.mode == 0 ? "project" : "add") + ":" + std::to_string(first) + "-" + std::to_string(last) + (single >= 0 ? ":single" + std::to_string(single) : "") +
+              (R > 1 ? ":rank" + std::to_string(R) : "");
+    const std::string rk = R > 1 ? ", " + std::to_string(R) + " directions per layer" : "";
+    std::fprintf(stderr, "q4-lite: control vector mode = %s, dir = %s, layers %d..%d (%d steered)%s\n", o.mode == 0 ? "project" : "add",
+                 single >= 0 ? "single" : "per-layer", first, last, steered, rk.c_str());
     return true;
 }
