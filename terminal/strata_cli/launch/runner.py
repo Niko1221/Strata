@@ -1992,6 +1992,7 @@ class Runner:
         if path is not None and desc is not None and desc_matches(desc, s) and not files_present(read_config(path)) and not self.layer_back(path) \
                 and not getattr(self, "_layer_fetch", False):
             if self.installed_serves_request(path):
+                self.refresh_old_drafter(path)
                 self.emit("model", f"{s.family} {s.model} is already installed with these choices.", 100)
                 return path
             self.emit("model", "The model already installed here is somewhere else than the folder you gave, so Strata uses the folder you gave "
@@ -2110,6 +2111,38 @@ class Runner:
         self.say_reused_data(path)
         self.check_pictures(path)
         return path
+
+    def refresh_old_drafter(self, path: Path) -> None:
+        """An installed Qwen4 GGUF model whose draft layer was made from Qwen's earlier weights (before 2026-12-07; strata_control/drafter_source.py): setup makes it again, once, before the start
+        (setup.py --refresh-draft-layer: only that layer is fetched, a GSQ-RCO file gets its changed 464 MiB, no model file is downloaded).  A failure of any kind leaves the working draft layer in place
+        and the model starts: nothing here ever stops a launch, only a stop by the person does.  After a failed try it is left alone for six hours (drafter_source.RETRY_AFTER_S)."""
+        try:
+            from strata_control import drafter_source
+            if not drafter_source.refresh_needed(read_config(path)):
+                return
+        except Exception:                                    # noqa: BLE001 - never block a launch over this
+            return
+        cat = self.catalog
+        self.emit("model", "Updating the draft layer to Qwen's new weights (one time; only that layer is fetched)…", None)
+        env = self._env()
+        env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(cat.root), PYTHONNOUSERSITE="1")
+        env.pop("STRATA_NEED_ENGINE", None)
+        for k in ("PYTHONHOME", "PYTHONPATH", "VIRTUAL_ENV"):
+            env.pop(k, None)
+        env["PYTHONPATH"] = str(cat.src)
+        try:
+            p = self._spawn([self.python, str(cat.src / "setup.py"), "--refresh-draft-layer", str(path)], env=env, cwd=str(cat.src))
+            for line in self._read_lines(p):
+                if self.cancel.is_set():
+                    self._stop_children()
+                    raise Cancelled()
+                if line and line.strip():
+                    self.emit("model", line.strip(), None)
+            p.wait()
+        except Cancelled:
+            raise
+        except Exception:                                    # noqa: BLE001 - the model starts with the draft layer it has
+            pass
 
     def say_reused_data(self, path: Path) -> None:
         """C08 note: your own model files are used where they are, and when the prepared pack or the draft layer are read from another data folder
