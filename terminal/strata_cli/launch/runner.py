@@ -2345,6 +2345,14 @@ class Runner:
         if self.s.model_path and not self._own_checked:
             self.resolve_own_files()
             self._own_checked = True
+        s = self.s
+        if s.custom_label and s.model_path and s.family and s.model and not s.custom_id:
+            # #8335: --custom-label with the model named (and files the fingerprint table has no word for, or an early return above) never got its id, so the launch
+            # looked for the official run config after setup had written strata-<family>custom-<name>.json
+            try:
+                self.name_custom_build(s.custom_label)
+            except ValueError:                                # a family setup cannot make a custom build of: setup says so in its own words
+                pass
 
     def resolve_own_files(self) -> None:
         """"Use model files I already have": the fingerprint table says which catalog model the files are, and which folder holds them (the
