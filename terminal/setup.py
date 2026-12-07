@@ -11829,9 +11829,7 @@ def qwen4_prepared_folder(a, folder: Path, own: bool, data: Path, build: str | N
     """Where the files an install of a GGUF build makes (the model view for the engine, the expert table, the draft layer's runtime) are written.  The person's own folder gets none of them
     unless asked (`--prepared-beside-files`) or an earlier install already put the model view there (it is reused, not made twice); the default is ONE stable folder per build under Strata's
     models folder.  A download into Strata's own folder keeps them beside the files, as always."""
-    if not own or getattr(a, "prepared_beside_files", False) or (folder / qwen4_family.gguf_trunk_view(build)).is_file():
-        return folder
-    return data / "models" / qwen4_family.FAMILY / "prepared" / qwen4_family._quant(build)
+    return qwen4_family.gguf_prepared_folder(folder, own, data, build, bool(getattr(a, "prepared_beside_files", False)))
 
 
 def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = None) -> Path:

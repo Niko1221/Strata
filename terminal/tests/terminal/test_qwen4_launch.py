@@ -41,6 +41,68 @@ def value(args, flag):
 
 
 class Which(unittest.TestCase):
+    def test_local_gguf_download_plan_does_not_promise_no_draft_download(self):
+        from tests.terminal.launch_support import HW_12, Home, catalog
+        with Home(), tempfile.TemporaryDirectory() as folder:
+            for model, mode, mtp, expected in (("UD-Q4_K_XL", "mtp", None, True), ("UD-Q4_K_XL", None, "on", True),
+                                                ("UD-Q4_K_XL", "auto", None, False), ("UD-Q4_K_XL", "off", None, False),
+                                                ("UD-Q4_K_XL", "mtp", "off", False), ("GSQ-RCO-IQ2_S", "mtp", None, False)):
+                with self.subTest(model=model, drafting=mode, mtp=mtp):
+                    s = S.LaunchSettings(family=FAM, model=model, model_path=folder, data_dir=folder, vision="off", drafting=mode, mtp=mtp)
+                    r = R.Runner(s, catalog=catalog(HW_12))
+                    state = mock.Mock(parts=[], own_files=True, installed=False, on_disk_gb=0)
+                    with mock.patch.object(r, "model_state", return_value=state), mock.patch.object(r, "row", return_value=None), \
+                         mock.patch.object(r, "drafter_part", return_value=None), mock.patch.object(r, "ready_pack_gap", return_value=None), \
+                         mock.patch.object(r, "intel_chosen", return_value=False), mock.patch.object(r, "model_shape", return_value=None), \
+                         mock.patch.object(r, "engine_update_offer", return_value=None), mock.patch.object(r, "other_copy", return_value=None), \
+                         mock.patch.object(r, "room_words", return_value=""), mock.patch.object(r, "loop_backend", return_value="cuda"), mock.patch.object(R.sys, "platform", "linux"):
+                        plan = r.download_plan()
+                    self.assertEqual(plan["gb"] > 0, expected, plan)
+                    self.assertEqual("less if already partly downloaded" in plan["text"], expected, plan)
+            rt = Path(folder) / "models" / FAM / "prepared" / "UD-Q4_K_XL" / "mtp-rt"
+            rt.mkdir(parents=True)
+            (rt / "dense.bin").write_bytes(b"x")
+            s = S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", model_path=folder, data_dir=folder, vision="off", drafting="mtp")
+            r = R.Runner(s, catalog=catalog(HW_12))
+            state = mock.Mock(parts=[], own_files=True, installed=False, on_disk_gb=0)
+            with mock.patch.object(r, "model_state", return_value=state), mock.patch.object(r, "row", return_value=None), \
+                 mock.patch.object(r, "drafter_part", return_value=None), mock.patch.object(r, "ready_pack_gap", return_value=None), \
+                 mock.patch.object(r, "intel_chosen", return_value=False), mock.patch.object(r, "model_shape", return_value=None), \
+                 mock.patch.object(r, "engine_update_offer", return_value=None), mock.patch.object(r, "other_copy", return_value=None), \
+                 mock.patch.object(r, "room_words", return_value=""), mock.patch.object(r, "loop_backend", return_value="cuda"):
+                for platform in ("linux", "win32"):
+                    with mock.patch.object(R.sys, "platform", platform):
+                        self.assertEqual(r.download_plan()["gb"], 0)
+                        with mock.patch.object(r.catalog.strata, "setup_module", return_value=None):
+                            self.assertEqual(r.download_plan()["gb"], 0)
+                        (Path(folder) / F.gguf_trunk_view("UD-Q4_K_XL")).write_bytes(b"x")
+                        self.assertGreater(r.download_plan()["gb"], 0)  # setup now prepares beside the trunk, not in data/prepared
+                        (Path(folder) / "mtp-rt").mkdir(exist_ok=True)
+                        (Path(folder) / "mtp-rt" / "dense.bin").write_bytes(b"x")
+                        self.assertEqual(r.download_plan()["gb"], 0)
+                        (Path(folder) / F.gguf_trunk_view("UD-Q4_K_XL")).unlink()
+                        (Path(folder) / "mtp-rt" / "dense.bin").unlink()
+
+    def test_explicit_mtp_reaches_setup_for_local_gguf(self):
+        cases = (("UD-Q4_K_XL", True, "mtp", None, "on"), ("UD-Q4_K_XL", True, "auto", None, None),
+                 ("UD-Q4_K_XL", True, None, None, None), ("UD-Q4_K_XL", True, "mtp", "off", "off"),
+                 ("UD-Q4_K_XL", True, "mtp", "on", "on"), ("UD-Q4_K_XL", True, "mtp", "auto", None),
+                 ("UD-Q4_K_XL", False, "mtp", None, None), ("Compact", True, "mtp", None, None))
+        with tempfile.TemporaryDirectory() as folder:
+            for model, local, drafting, mtp, expected in cases:
+                with self.subTest(model=model, local=local, drafting=drafting, mtp=mtp):
+                    r = runner_for(FAM, model=model, model_path=folder if local else None, vision="off", drafting=drafting, mtp=mtp)
+                    r._catalog = mock.Mock()
+                    r._catalog.resolve.side_effect = lambda model, fam: (fam, model)
+                    r.feed = None
+                    r.move_data = False
+                    r.existing_data_dir = lambda: None
+                    r.installed_card_args = lambda: []
+                    with mock.patch.object(R.Runner, "intel_chosen", return_value=False), mock.patch.object(R.Runner, "intel_route_here", return_value=False):
+                        args = r.setup_args()
+                    self.assertEqual(value(args, "--mtp"), expected)
+                    self.assertEqual(value(args, "--gguf-dir"), folder if local else None)
+
     def test_the_shape_is_q4_lite_only_for_qwen4(self):
         self.assertEqual(runner_for(FAM).model_shape(), "q4_lite")
         self.assertTrue(runner_for(FAM).is_qwen4())
