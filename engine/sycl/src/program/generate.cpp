@@ -2526,9 +2526,15 @@ int main(int argc, char **argv) try {
                 }
             } catch (...) { return false; }
         }();
+        const bool uma_igpu = strata::core::device_unified_memory();
+        const char* uma_borrow = std::getenv("STRATA_UMA_PREFILL_BORROW");
         if (!multi_gpu && alchemist) {
             o.no_prefill_borrow = true;
             if (o.prefill_auto && o.prefill_chunk > 2048) o.prefill_chunk = o.prefill_auto_max = 2048;
+        } else if (!multi_gpu && uma_igpu && !(uma_borrow != nullptr && uma_borrow[0] == '1')) {
+            // #4712 / #5156 / #2114: an integrated GPU shares system RAM with the host mirror and OS; keeping prefill
+            // on its own exactly-priced buffers avoids borrow-slot corruption and overlapping UMA pressure.
+            o.no_prefill_borrow = true;
         } else {
             o.no_prefill_borrow = o.max_context <= 32768;
         }

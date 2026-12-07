@@ -204,7 +204,30 @@ class ToSycl(unittest.TestCase):
         self.assertEqual(c["args"][c["args"].index("--ple-io") + 1], "ram")
         self.assertEqual(c["args"][c["args"].index("--vram-reserve-mib") + 1], "300")
         self.assertEqual(c["env"]["STRATA_VERIFY_NO_HOST"], "0")
+        self.assertEqual(c["env"]["NEO_FP64_EMULATION"], "1")
         self.assertEqual(c["env"]["STRATA_SYCL_BIN"], "engine/build-sycl/strata")
+        with mock.patch.dict(m.os.environ, {"STRATA_ALCHEMIST_MIRROR": "1"}):
+            cm = m.to_sycl(self.cfg(m), m.ROOT / "build-sycl" / "strata", 64.0, {}, 16.0, "i915", "56a0")
+        self.assertIn("--stream-experts", cm["args"])
+        self.assertNotIn("STRATA_VERIFY_NO_HOST", cm["env"])
+
+    def test_to_sycl_igpu_and_native_launcher(self):
+        m = self.mod()
+        cfg = {"exe": "x", "cwd": "/home/u/Strata", "lib_dirs": [], "env": {"X": "1"},
+               "args": ["--pack", "/home/u/Strata-data/packs/p", "--native", "/home/u/Strata-data/models/a.gguf",
+                        "--expert-cache", "auto", "--prefill", "auto", "--max-context", "98304", "--kv", "int8",
+                        "--kv-resident", "32768", "--ple-io", "ram"]}
+        c = m.to_sycl_igpu(cfg, m.REPO / "build-sycl" / "strata", {}, "7d51")
+        self.assertEqual(c["exe"], str(m.SYCL_NATIVE))
+        self.assertIn("--stream-experts", c["args"])
+        self.assertNotIn("--kv-resident", c["args"])
+        self.assertNotIn("--ple-io", c["args"])
+        self.assertEqual(c["env"], {"SYCL_CACHE_PERSISTENT": "1"})
+        c2 = m.to_sycl_igpu(cfg, m.REPO / "build-sycl-aot" / "strata", {}, "64a0")
+        self.assertEqual(c2["env"], {"STRATA_SYCL_BIN": "build-sycl-aot/strata"})
+        native_src = m.SYCL_NATIVE.read_text(encoding="utf-8")
+        self.assertNotIn("\r", native_src)
+        self.assertIn('case "$bin" in /*) ;; *) bin=$here/$bin ;; esac', native_src)
 
     def test_gyro_memory_warning_reads_the_real_ram(self):
         # setup's RAM rule is fed 1024 GB on the Intel path; Gyro counts VRAM + RAM, so it must see the real RAM

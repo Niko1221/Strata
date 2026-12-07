@@ -171,7 +171,8 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
         {
             namespace exp = sycl::ext::oneapi::experimental;
             const auto a = d.get_info<exp::info::device::architecture>();
-            if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31)
+            if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_bmg_g31 ||
+                a == exp::architecture::intel_gpu_lnl_m)
                 return IntelGpuGen::Battlemage;
             if (a == exp::architecture::intel_gpu_acm_g10 || a == exp::architecture::intel_gpu_acm_g11 ||
                 a == exp::architecture::intel_gpu_acm_g12)
@@ -188,10 +189,13 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     // "Intel(R) Graphics [0xe223]": drivers that print the PCI id instead of a marketing name (the B70 on Linux)
     if (const size_t b = n.find("[0x"); b != std::string::npos) {
         const unsigned long id = std::strtoul(n.c_str() + b + 1, nullptr, 16);
-        if (id >= 0xE200 && id <= 0xE2FF) return IntelGpuGen::Battlemage;                 // BMG-G21 / G31
+        if ((id >= 0xE200 && id <= 0xE2FF) || (id >= 0x6400 && id <= 0x64FF))
+            return IntelGpuGen::Battlemage;                                              // BMG-G21 / G31 + Lunar Lake Xe2
         if ((id >= 0x5690 && id <= 0x56BF) || id == 0x56C0 || id == 0x56C1) return IntelGpuGen::Alchemist;   // DG2
     }
-    if (n.find("Battlemage") != std::string::npos) return IntelGpuGen::Battlemage;
+    if (n.find("Battlemage") != std::string::npos || n.find("Lunar Lake") != std::string::npos ||
+        n.find("140V") != std::string::npos || n.find("130V") != std::string::npos)
+        return IntelGpuGen::Battlemage;
     if (n.find("Alchemist") != std::string::npos) return IntelGpuGen::Alchemist;
     // "Arc(TM) Pro B70", "Arc(TM) B580", "Arc(TM) A750": a letter and 2-3 digits, as a whole word
     for (size_t i = 0; i + 2 < n.size(); ++i) {
@@ -204,13 +208,14 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     return IntelGpuGen::Unknown;
 }
 
-// #7135: BMG-G21 (Arc B580 / B570 / Pro B50, PCI 0xE200..0xE21F) vs BMG-G31 (Arc Pro B60 / B65 / B70, 0xE220+).
+// #7135: BMG-G21 (Arc B580 / B570 / Pro B50, PCI 0xE200..0xE21F) and integrated Xe2/Xe3 GPUs vs discrete BMG-G31 (Arc Pro B60 / B65 / B70, 0xE220+).
 inline bool intel_gpu_bmg_g21(const sycl::device& d) {
     if (!d.is_gpu()) return false;
+    if (d.has(sycl::aspect::ext_oneapi_is_integrated_gpu)) return true;
     try {
         namespace exp = sycl::ext::oneapi::experimental;
         const auto a = d.get_info<exp::info::device::architecture>();
-        if (a == exp::architecture::intel_gpu_bmg_g21) return true;
+        if (a == exp::architecture::intel_gpu_bmg_g21 || a == exp::architecture::intel_gpu_lnl_m) return true;
         if (a == exp::architecture::intel_gpu_bmg_g31) return false;
     } catch (...) {
     }
@@ -218,7 +223,7 @@ inline bool intel_gpu_bmg_g21(const sycl::device& d) {
     try { n = d.get_info<sycl::info::device::name>(); } catch (...) { return false; }
     if (const size_t b = n.find("[0x"); b != std::string::npos) {
         const unsigned long id = std::strtoul(n.c_str() + b + 1, nullptr, 16);
-        if (id >= 0xE200 && id <= 0xE21F) return true;
+        if ((id >= 0xE200 && id <= 0xE21F) || (id >= 0x6400 && id <= 0x64FF)) return true;
     }
     for (const char* tag : {" B50", " B570", " B580"}) {
         if (const size_t p = n.find(tag); p != std::string::npos) {
