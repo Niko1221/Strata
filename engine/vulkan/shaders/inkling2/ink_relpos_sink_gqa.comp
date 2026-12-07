@@ -1,5 +1,5 @@
 // ink_relpos_sink_gqa.comp - grid (M, 24, 1), 128 threads (4 subgroups).
-// KV caches bound twice: f16 view (bindings 5/6) + u8 view (11/12) for kv_fp8.
+// KV caches aliased: f16 view + u8 view (kv_fp8) share bindings 5/6.
 layout(local_size_x = 128) in;
 layout(set=0, binding=0) readonly buffer QB { float qb[]; };
 layout(set=0, binding=1) readonly buffer RB { float rb[]; };
@@ -7,12 +7,12 @@ layout(set=0, binding=2) readonly buffer RelT { float16_t rt[]; };
 layout(set=0, binding=3) readonly buffer Sinks { float sk[]; };
 layout(set=0, binding=4) readonly buffer Gate { float gt[]; };
 layout(set=0, binding=5) readonly buffer KC { float16_t kc[]; };
+layout(set=0, binding=5) readonly buffer KC8 { uint8_t kc8[]; };
 layout(set=0, binding=6) readonly buffer VC { float16_t vc[]; };
+layout(set=0, binding=6) readonly buffer VC8 { uint8_t vc8[]; };
 layout(set=0, binding=7) readonly buffer SlotIds { int sl[]; };
 layout(set=0, binding=8) readonly buffer PosB { int pos[]; };
 layout(set=0, binding=9) writeonly buffer OutB { float outb[]; };
-layout(set=0, binding=11) readonly buffer KC8 { uint8_t kc8[]; };
-layout(set=0, binding=12) readonly buffer VC8 { uint8_t vc8[]; };
 layout(push_constant) uniform PCA { InkAttnArgs A; } pc;
 
 shared float sh_m[4];

@@ -16,9 +16,13 @@ find_package(Vulkan REQUIRED)
 # Runtime GLSL->SPIR-V via shaderc when present; otherwise kernels must be
 # precompiled to .spv at build time (glslangValidator) and compile() loads them.
 find_library(SHADERC_COMBINED shaderc_combined)
-find_library(SHADERC_SHARED shaderc_shared)
-if(SHADERC_COMBINED OR SHADERC_SHARED)
-  set(VK_SHADERC_LIB ${SHADERC_COMBINED} ${SHADERC_SHARED})
+find_library(SHADERC_SHARED shaderc_shared shaderc)
+if(SHADERC_SHARED)
+  set(VK_SHADERC_LIB ${SHADERC_SHARED})
+elseif(SHADERC_COMBINED)
+  find_library(SPIRV_TOOLS_LIB SPIRV-Tools)
+  find_library(SPIRV_TOOLS_OPT_LIB SPIRV-Tools-opt)
+  set(VK_SHADERC_LIB ${SHADERC_COMBINED} ${SPIRV_TOOLS_OPT_LIB} ${SPIRV_TOOLS_LIB})
 endif()
 
 add_library(vk_rt STATIC src/vk_rt.cpp)

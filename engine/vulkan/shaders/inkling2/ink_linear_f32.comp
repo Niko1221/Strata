@@ -1,5 +1,5 @@
 // ink_linear_f32.comp - grid (ceil(N/4) * 8 sgs... row = x*4 + sg, m-block y*4)
-layout(local_size_x = 256) in;
+layout(local_size_x = 128) in;
 layout(set=0, binding=0) readonly buffer WB { float w[]; };
 layout(set=0, binding=1) readonly buffer XB { float x[]; };
 layout(set=0, binding=2) writeonly buffer YB { float y[]; };

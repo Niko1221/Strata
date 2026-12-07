@@ -2402,10 +2402,10 @@ struct InkVulkanRunner {
                         // vk V1: generic situ kernel covers every codec.
                         { d.p = &p_moe_gu;      d.ind_off = 2 * sizeof(uint32_t); }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
+                        d.args = {vk::Arg::BArr(mod->sec4_bufs, (int)mod->n_sec4_chunks, 0),
+                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
-                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
-                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
                         ds.push_back(std::move(d));
                     }
                     if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
@@ -2424,19 +2424,13 @@ struct InkVulkanRunner {
                         }
                     } else {
                         vk::Dispatch d;
-                        if (layer_homog_dn[ip] == 15)      { d.p = (m5.active && m5.use_fast_sf4_shfl) ? &p_moe_dn_sf4_shfl : &p_moe_dn_sf4;  d.ind_off = 11 * sizeof(uint32_t); }
-                        else if (layer_homog_dn[ip] == 16) { d.p = &p_moe_dn_mx8;  d.ind_off = 5 * sizeof(uint32_t); }
-                        else if (layer_homog_dn[ip] == 2)  { d.p = &p_moe_dn_sk2;  d.ind_off = 2 * sizeof(uint32_t); }
-                        else if (layer_homog_dn[ip] == 3)  { d.p = &p_moe_dn_sk3;  d.ind_off = 2 * sizeof(uint32_t); }
-                        else if (layer_homog_dn[ip] == 4)  { d.p = &p_moe_dn_sk4;  d.ind_off = 2 * sizeof(uint32_t); }
-                        else if (layer_homog_dn[ip] == 5)  { d.p = &p_moe_dn_sk5;  d.ind_off = 2 * sizeof(uint32_t); }
-                        else if ((layer_dn_mask[ip] & ~kSk23Mask) == 0) { d.p = &p_moe_dn_sk23; d.ind_off = 5 * sizeof(uint32_t); }
-                        else                               { d.p = &p_moe_dn;      d.ind_off = 2 * sizeof(uint32_t); }
+                        // vk V1: generic situ dn kernel covers every codec.
+                        d.p = &p_moe_dn;      d.ind_off = 2 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
-                        d.args = {mod->sec4_arg(0), vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
+                        d.args = {vk::Arg::BArr(mod->sec4_bufs, (int)mod->n_sec4_chunks, 0),
+                                  vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
                                   vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
-                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
-                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                                  vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp)};
                         ds.push_back(std::move(d));
                     }
                 }
@@ -2484,8 +2478,10 @@ struct InkVulkanRunner {
 
         // 2. Prelude: physical layers 0..5 (visits 0..5)
         int visit = 0;
+        std::vector<size_t> visit_marks;
         for (int ip = 0; ip < c.core_start; ++ip) {
             run_visit(ip, visit++, 0, false);
+            visit_marks.push_back(ds.size());
         }
 
         // 3. Looped Core: physical layers 6..17 x 3 passes (visits 6..41)
@@ -2518,12 +2514,14 @@ struct InkVulkanRunner {
                     ds.push_back(std::move(dm));
                 }
                 run_visit(ip, visit++, p_idx, p_idx > 0);
+                visit_marks.push_back(ds.size());
             }
         }
 
         // 4. Coda: physical layers 18..23 (visits 42..47)
         for (int ip = c.core_end; ip < c.n_phys; ++ip) {
             run_visit(ip, visit++, 0, false);
+            visit_marks.push_back(ds.size());
         }
 
         // 5. Fused Final Output Attention-Residual mix + model.llm.norm
@@ -2764,7 +2762,8 @@ struct InkVulkanRunner {
                     ds.push_back(std::move(dr));
                 } else {
                     // For M=5..8 S6_K unembed, use mm8 (1.56 ms vs 2.60 ms mv!); for M=9..16 S6_K, split into two mm8 calls (3.1 ms vs 5.25 ms!)
-                    if (uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
+                    // vk V1: mm8 unported -> mv handles any M.
+                    if (false && uti.fmt == FMT_S6 && n_lg >= 5 && n_lg <= 16) {
                         for (int m0 = 0; m0 < n_lg; m0 += 8) {
                             const int mm = std::min(8, n_lg - m0);
                             vk::Dispatch du;
@@ -2814,6 +2813,84 @@ struct InkVulkanRunner {
         }
 
         // Execute ALL 48 visits in ONE Vulkan command buffer!
+        if (std::getenv("INK_VK_DSLIST")) {   // debug: host-side dispatch list (no GPU submit)
+            for (size_t k = 0; k < ds.size(); ++k)
+                fprintf(stderr, "[ds %3zu] %-34s g=(%u,%u,%u) tg=%u args=%zu%s\n", k,
+                        ds[k].p ? ds[k].p->name.c_str() : "(null)", ds[k].grid[0], ds[k].grid[1],
+                        ds[k].grid[2], ds[k].tg[0], ds[k].args.size(), ds[k].barrier ? " B" : "");
+            return true;
+        }
+        if (const char* sd = std::getenv("INK_VK_STEPDUMP")) {   // debug: buffer stats after every dispatch (linear replay)
+            const size_t kmax = std::min(ds.size(), (size_t)std::atol(sd));
+            struct TB { const char* nm; const vk::Buffer* b; size_t n; };
+            std::vector<TB> tbs = {
+                {"cur", &b_cur, (size_t)M * D}, {"in3", &b_in3, (size_t)3 * M_stride},
+                {"q", &b_q, (size_t)M * 3072}, {"attn_out", &b_attn_out, (size_t)M * 3072},
+                {"wo_raw", &b_wo_raw, (size_t)M * D}, {"moe_yp", &b_moe_yp, (size_t)M * 8 * D},
+            };
+            std::vector<vk::Dispatch> one(1);
+            for (size_t k = 0; k < kmax; ++k) {
+                one[0] = ds[k];
+                cx->run_graph(one);
+                fprintf(stderr, "[step %3zu] %-24s", k + 1, ds[k].p->name.c_str());
+                for (const TB& t : tbs) {
+                    const float* cf = (const float*)t.b->ptr;
+                    if (!cf) { fprintf(stderr, " %s=?", t.nm); continue; }
+                    double s2 = 0; for (size_t i = 0; i < t.n; ++i) s2 += (double)cf[i] * cf[i];
+                    fprintf(stderr, " %s=%.3g", t.nm, std::sqrt(s2 / t.n));
+                }
+                fprintf(stderr, "\n");
+            }
+            return true;
+        }
+        if (const char* vd = std::getenv("INK_VK_VISIT_DUMP")) {   // debug: per-visit cur dump (linear replay)
+            FILE* vf = std::fopen(vd, "wb");
+            int nv = (int)visit_marks.size(), mm = M, dd = D;
+            std::fwrite(&nv, 4, 1, vf); std::fwrite(&mm, 4, 1, vf); std::fwrite(&dd, 4, 1, vf);
+            std::vector<vk::Dispatch> one(1);
+            size_t k = 0;
+            for (size_t m : visit_marks) {
+                for (; k < m; ++k) { one[0] = ds[k]; cx->run_graph(one); }
+                std::fwrite(b_cur.ptr, 4, (size_t)M * D, vf);
+                fprintf(stderr, "[visit-dump k=%zu] last=%s\n", m, ds[m - 1].p->name.c_str());
+            }
+            for (; k < ds.size(); ++k) { one[0] = ds[k]; cx->run_graph(one); }
+            std::fwrite(b_h_norm.ptr, 4, (size_t)M * D, vf);
+            const int vv = c.vocab_unpadded;
+            std::fwrite(&vv, 4, 1, vf);
+            std::fwrite(b_logits.ptr, 4, (size_t)M * vv, vf);
+            const auto& uw = mod->man.get("model.llm.unembed.weight");
+            const uint8_t* up = mod->sec1_ptr("model.llm.unembed.weight");
+            std::fwrite(up, 1, (size_t)uw.bytes, vf);
+            std::fclose(vf);
+            fprintf(stderr, "[visit-dump] %d visits M=%d D=%d -> %s\n", nv, mm, dd, vd);
+            return true;
+        }
+        if (const char* pk = std::getenv("INK_VK_PREFIX")) {   // debug: prefix-run + dump
+            const size_t kp = (size_t)std::atol(pk);
+            if (kp < ds.size()) {
+                cx->run_graph(ds, kp);
+                fprintf(stderr, "[prefix %zu] last kernel: %s\n", kp, ds[kp - 1].p->name.c_str());
+            } else {
+                cx->run_graph(ds);
+            }
+            auto dumpf = [&](const char* nm, const vk::Buffer& b, size_t n) {
+                const float* f = (const float*)b.ptr;
+                if (!f) { fprintf(stderr, "[dump %s] unmapped\n", nm); return; }
+                double s = 0, s2 = 0; size_t nz = 0, nn = 0;
+                for (size_t i = 0; i < n; ++i) { float v = f[i]; s += v; s2 += (double)v * v;
+                    nz += (v != 0); nn += !std::isfinite(v); }
+                fprintf(stderr, "[dump %s] n=%zu nz=%zu nan=%zu mean=%.4g rms=%.4g | %.4g %.4g %.4g %.4g\n",
+                        nm, n, nz, nn, s / n, std::sqrt(s2 / n), f[0], f[1], f[2], f[3]);
+            };
+            dumpf("cur", b_cur, (size_t)M * D);
+            dumpf("attn_out", b_attn_out, (size_t)M * D);
+            dumpf("moe_h", b_moe_h, (size_t)M * D);
+            dumpf("logits", b_logits, (size_t)M * std::min<int>(c.vocab_unpadded, 64));
+            const int* ai = (const int*)b_argmax.ptr;
+            fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
+            return true;
+        }
         last_gpu_ms = exec_dispatches(ds) * 1e3;
         if (const char* pe = std::getenv("STRATA_INK_M5MAX_PROF"); pe && pe[0] == '1') {
             static int prof_seen[4] = {0, 0, 0, 0};

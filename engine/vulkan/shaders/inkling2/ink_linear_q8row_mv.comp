@@ -1,9 +1,9 @@
 // ink_linear_q8row_mv.comp - grid ceil(N/16), 256 threads, 2 rows/subgroup
 layout(local_size_x = 256) in;
 layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=0) readonly buffer WBSc { float wsc[]; };
 layout(set=0, binding=1) readonly buffer XB { float x[]; };
 layout(set=0, binding=2) writeonly buffer YB { float y[]; };
-layout(set=0, binding=6) readonly buffer WBSc { float wsc[]; };
 layout(push_constant) uniform PC { int N; int K; int M; } pc;
 
 vec4 q4_at(uint eidx) {

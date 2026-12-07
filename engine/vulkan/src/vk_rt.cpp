@@ -106,15 +106,17 @@ Context::Context() : impl_(new Impl) {
     int want = -1;
     if (const char* e = std::getenv("STRATA_VK_DEVICE")) want = std::atoi(e);
     i.phys = phys[0];
-    for (auto& p : phys) {
+    for (size_t pi = 0; pi < phys.size(); ++pi) {
+        if (want >= 0) { i.phys = phys[want < (int)phys.size() ? want : 0]; break; }
         VkPhysicalDeviceProperties pr;
-        vkGetPhysicalDeviceProperties(p, &pr);
-        if (want >= 0 && (int)(&p - phys.data()) == want) { i.phys = p; break; }
+        vkGetPhysicalDeviceProperties(phys[pi], &pr);
         if (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU ||
             pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU)
-            { i.phys = p; break; }
+            { i.phys = phys[pi]; break; }
     }
     vkGetPhysicalDeviceProperties(i.phys, &i.props);
+    fprintf(stderr, "strata-vk: device %s (type %d)\n", i.props.deviceName,
+            (int)i.props.deviceType);
     vkGetPhysicalDeviceMemoryProperties(i.phys, &i.mem_props);
     i.max_storage_range = i.props.limits.maxStorageBufferRange;
 
@@ -162,8 +164,20 @@ Context::Context() : impl_(new Impl) {
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = sizeof(dev_exts) / sizeof(dev_exts[0]);
-    dci.ppEnabledExtensionNames = dev_exts;
+    std::vector<const char*> have_exts;
+    {
+        uint32_t n_ext = 0;
+        vkEnumerateDeviceExtensionProperties(i.phys, nullptr, &n_ext, nullptr);
+        std::vector<VkExtensionProperties> ep(n_ext);
+        vkEnumerateDeviceExtensionProperties(i.phys, nullptr, &n_ext, ep.data());
+        for (const char* want : dev_exts) {
+            bool ok = false;
+            for (auto& e : ep) ok = ok || (std::strcmp(e.extensionName, want) == 0);
+            if (ok) have_exts.push_back(want);
+        }
+        dci.enabledExtensionCount = (uint32_t)have_exts.size();
+        dci.ppEnabledExtensionNames = have_exts.data();
+    }
     // Feature chain: coopmat + 8/16-bit storage + float16/int8 shader types.
     // All queried then tolerated-absent (fallback create below drops the chain).
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
@@ -189,6 +203,10 @@ Context::Context() : impl_(new Impl) {
     f11.storageBuffer16BitAccess &= VK_TRUE;
     f12.shaderFloat16 &= VK_TRUE;
     f12.shaderInt8 &= VK_TRUE;
+    // sec4[4] expert-chunk array is indexed by a divergent chunk_idx.
+    f12.descriptorIndexing &= VK_TRUE;
+    f12.shaderStorageBufferArrayNonUniformIndexing &= VK_TRUE;
+    f12.runtimeDescriptorArray &= VK_TRUE;
     f2.features.shaderInt16 &= VK_TRUE;
     dci.pNext = &f2;
     VkResult dr = vkCreateDevice(i.phys, &dci, nullptr, &i.dev);
@@ -334,7 +352,11 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
             VkMemoryHostPointerPropertiesEXT hp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
             VkResult hr = i.get_mem_host_ptr_props(
                 i.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, cp, &hp);
-            if (hr != VK_SUCCESS || !hp.memoryTypeBits) { delete top; goto staged; }
+            if (hr != VK_SUCCESS || !hp.memoryTypeBits) {
+                std::fprintf(stderr, "strata-vk: wrap(): host-ptr props hr=%d mtb=0x%x\n",
+                             (int)hr, (unsigned)hp.memoryTypeBits);
+                delete top; goto staged;
+            }
             int32_t mti = -1;
             for (uint32_t t = 0; t < 32; ++t)
                 if ((hp.memoryTypeBits >> t) & 1u) {
@@ -376,7 +398,10 @@ staged:
     {
         static bool warned = false;
         if (!warned) {
-            std::fprintf(stderr, "strata-vk: wrap(): host-import unavailable; staging via alloc\n");
+            std::fprintf(stderr,
+                         "strata-vk: wrap(): host-import unavailable (aligned=%d fn=%p align=%llu); staging via alloc\n",
+                         (int)aligned, (void*)i.get_mem_host_ptr_props,
+                         (unsigned long long)pg);
             warned = true;
         }
         Buffer a = alloc(bytes);
@@ -410,6 +435,8 @@ void Context::free(Buffer& b) {
     vkDestroyBuffer(i.dev, bi->buf, nullptr);
     if (bi->mem) vkFreeMemory(i.dev, bi->mem, nullptr);
     allocated_ -= b.bytes;
+    auto it = std::find(i.bufs.begin(), i.bufs.end(), bi);
+    if (it != i.bufs.end()) i.bufs.erase(it);
     delete bi;
     b.handle = nullptr; b.ptr = nullptr; b.bytes = 0;
 }
@@ -612,8 +639,15 @@ static std::vector<std::pair<uint32_t, uint32_t>> reflect_bindings(
         }
         out.push_back({b->second, count});
     }
+    // Aliased views (same binding, different block type) merge to one entry.
     std::sort(out.begin(), out.end());
-    return out;
+    std::vector<std::pair<uint32_t, uint32_t>> ded;
+    for (auto& e : out) {
+        if (!ded.empty() && ded.back().first == e.first)
+            ded.back().second = std::max(ded.back().second, e.second);
+        else ded.push_back(e);
+    }
+    return ded;
 }
 
 
@@ -737,16 +771,19 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     for (size_t k = 0; k < count; ++k) {
         const Dispatch& d = ds[k];
         if (!d.p || !d.p->handle)
-            fatal("run_graph", "dispatch of unbound pipeline (unported kernel path)");
+            fatal("run_graph", "dispatch of unbound pipeline: " +
+                              (d.p ? d.p->name : std::string("(null)")));
         require_fit(d);
         PipelineImpl* p = (PipelineImpl*)d.p->handle;
         if (d.barrier && k) {
             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                               VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
             vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr,
-                                 0, nullptr);
+                                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                     VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
+                                 0, 1, &mb, 0, nullptr, 0, nullptr);
         }
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->pipe);
 
@@ -792,7 +829,9 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                 binding = (uint32_t)a.bind;
             } else {
                 if (next_decl >= p->bindings.size())
-                    fatal("run_graph", "more buffer args than declared bindings");
+                    fatal("run_graph", "more buffer args than declared bindings: " +
+                          (d.p ? d.p->name : std::string("?")) +
+                          " declared=" + std::to_string(p->bindings.size()));
                 binding = p->bindings[next_decl].first;
             }
             size_t di = SIZE_MAX;
@@ -800,7 +839,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
                 if (p->bindings[q].first == binding) { di = q; break; }
             if (di == SIZE_MAX)
                 fatal("run_graph", "arg pins undeclared binding " + std::to_string(binding));
-            if (a.bind < 0) next_decl = di + 1;  // only sequential args advance
+            next_decl = std::max(next_decl, di + 1);  // pinned args consume too
             const uint32_t want = p->bindings[di].second;
             const uint32_t base = (uint32_t)infos.size();
             for (uint32_t e = 0; e < want; ++e) {
@@ -822,6 +861,20 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             wr.pBufferInfo = &infos[base];
             wrs.push_back(wr);
         }
+        size_t n_written = 0;
+        {
+            std::vector<char> seen(p->bindings.size(), 0);
+            for (auto& w : wrs)
+                for (size_t q = 0; q < p->bindings.size(); ++q)
+                    if (p->bindings[q].first == w.dstBinding && !seen[q]) {
+                        seen[q] = 1; ++n_written; break;
+                    }
+        }
+        if (n_written < p->bindings.size())
+            fatal("run_graph", "under-filled descriptors: " +
+                  (d.p ? d.p->name : std::string("?")) + " declared=" +
+                  std::to_string(p->bindings.size()) + " written=" +
+                  std::to_string(n_written));
         if (!wrs.empty())
             vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
         if (dset)

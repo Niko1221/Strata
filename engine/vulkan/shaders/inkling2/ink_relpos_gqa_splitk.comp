@@ -5,13 +5,13 @@ layout(set=0, binding=0) readonly buffer QB { float qb[]; };
 layout(set=0, binding=1) readonly buffer RB { float rb[]; };
 layout(set=0, binding=2) readonly buffer RelT { float16_t rt[]; };
 layout(set=0, binding=3) readonly buffer KC { float16_t kc[]; };
+layout(set=0, binding=3) readonly buffer KC8 { uint8_t kc8[]; };
 layout(set=0, binding=4) readonly buffer VC { float16_t vc[]; };
+layout(set=0, binding=4) readonly buffer VC8 { uint8_t vc8[]; };
 layout(set=0, binding=5) readonly buffer SlotIds { int sl[]; };
 layout(set=0, binding=6) readonly buffer PosB { int pos[]; };
 layout(set=0, binding=7) writeonly buffer PartO { float po[]; };
 layout(set=0, binding=8) writeonly buffer PartML { float pm[]; };
-layout(set=0, binding=10) readonly buffer KC8 { uint8_t kc8[]; };
-layout(set=0, binding=11) readonly buffer VC8 { uint8_t vc8[]; };
 layout(push_constant) uniform PCA { InkAttnArgs A; } pc;
 
 #define S_PARTS 8

@@ -4,9 +4,9 @@ layout(local_size_x = 128) in;
 layout(set=0, binding=0) readonly buffer PK { float16_t pk[]; };
 layout(set=0, binding=1) readonly buffer PV { float16_t pv[]; };
 layout(set=0, binding=2) buffer KC { float16_t kc[]; };
+layout(set=0, binding=2) buffer KC8 { uint8_t kc8[]; };
 layout(set=0, binding=3) buffer VC { float16_t vc[]; };
-layout(set=0, binding=4) writeonly buffer KC8 { uint8_t kc8[]; };
-layout(set=0, binding=5) writeonly buffer VC8 { uint8_t vc8[]; };
+layout(set=0, binding=3) buffer VC8 { uint8_t vc8[]; };
 layout(push_constant) uniform PC {
     int slot; int pos0; int M; int tail; int kv_stride; int kv_fp8;
 } pc;

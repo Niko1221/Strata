@@ -2,7 +2,9 @@
 // Concatenated AFTER ink_common.glsl, BEFORE the kernel body.
 // Declares the 4 sec4 chunk buffers as an array of buffer blocks so
 // InkExpertDev::chunk_idx selects dynamically (Metal's ink_sec4_ptr).
+// Divergent per-invocation index: requires nonuniformEXT + descriptorIndexing.
 layout(set=0, binding=0) readonly buffer Sec4B { uint8_t d[]; } sec4[4];
+#define S4C(c) sec4[nonuniformEXT(c)]
 // buffer(2): x_in for gu_situ, topk_w for moe_dn - same float SSBO slot.
 // Kernels refer to it via #define (x_in / topk_w) set in each .comp.
 layout(set=0, binding=2) readonly buffer B2 { float xb2[]; };
@@ -12,9 +14,9 @@ layout(set=0, binding=2) readonly buffer B2 { float xb2[]; };
 layout(set=0, binding=8) buffer B8 { float h_act[]; };
 
 #define LDU32(b, i) (uint(b[i]) | (uint(b[i + 1]) << 8) | (uint(b[i + 2]) << 16) | (uint(b[i + 3]) << 24))
-#define SEC4U32(c, i) LDU32(sec4[c].d, i)
+#define SEC4U32(c, i) LDU32(S4C(c).d, i)
 #define SEC4F32(c, i) uintBitsToFloat(SEC4U32(c, i))
-#define SEC4HF(c, i) unpackHalf2x16(uint(sec4[c].d[i]) | (uint(sec4[c].d[i + 1]) << 8)).x
+#define SEC4HF(c, i) unpackHalf2x16(uint(S4C(c).d[i]) | (uint(S4C(c).d[i + 1]) << 8)).x
 
 // InkExpertDev fields at byte 16*e of the u8 expert buffer:
 //   body_off u64@0 (lo32 suffices, buffers < 4GB), dn_off u32@8,
@@ -34,7 +36,7 @@ float moe_sum16(float v) {
 }
 
 // ---- codec helpers: (c = chunk index, base = absolute byte offset in chunk) ----
-#define S4B(c, i) sec4[c].d[i]
+#define S4B(c, i) S4C(c).d[i]
 
 vec4 sf4_e2m1x4(uint packed8) {
     return vec4(kE2M1(packed8 & 15u), kE2M1((packed8 >> 4) & 15u),
@@ -141,8 +143,8 @@ void sk_w13(int c, uint body, int r, int F, uint tk0, uint tk1, uint tk2, uint t
         const float effg = SEC4HF(c, bg) * (float(S4B(c, bg + 2 + uint(g))) * (1.0 / 255.0));
         const float effu = SEC4HF(c, bu) * (float(S4B(c, bu + 2 + uint(g))) * (1.0 / 255.0));
         vec4 wg0, wg1, wu0, wu1;
-        SK_W8(sec4[c].d, bg + 6, j, F, wg0, wg1)
-        SK_W8(sec4[c].d, bu + 6, j, F, wu0, wu1)
+        SK_W8(S4C(c).d, bg + 6, j, F, wg0, wg1)
+        SK_W8(S4C(c).d, bu + 6, j, F, wu0, wu1)
         const uint col = uint(sbi) * 256 + j;
         for (int i = 0; i < mm; ++i) {
             const uint tk = (i == 0) ? tk0 : (i == 1) ? tk1 : (i == 2) ? tk2 : tk3;
@@ -248,7 +250,7 @@ void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint p0_, uint p1_, uin
         const uint blk = pr + uint(sbi) * SB;
         const float eff = SEC4HF(c, blk) * (float(S4B(c, blk + 2 + uint(g))) * (1.0 / 255.0));
         vec4 w0, w1;
-        SK_W8(sec4[c].d, blk + 6, j, F, w0, w1)
+        SK_W8(S4C(c).d, blk + 6, j, F, w0, w1)
         const bool is_r1 = (unit >= 144);
         const uint col = uint(is_r1 ? (unit - 144) : unit) << 3;
         for (int i = 0; i < mm; ++i) {

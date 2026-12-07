@@ -1,10 +1,10 @@
 // ink_unembed_argmax_q8row.comp - fused unembed + per-TG argmax. grid ceil(N/32), 256 thr
 layout(local_size_x = 256) in;
 layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=0) readonly buffer WBSc { float wsc[]; };
 layout(set=0, binding=1) readonly buffer XB { float x[]; };
 layout(set=0, binding=2) writeonly buffer PV { float pv[]; };
 layout(set=0, binding=3) writeonly buffer PI { int pi[]; };
-layout(set=0, binding=6) readonly buffer WBSc { float wsc[]; };
 layout(push_constant) uniform PC { int N; int K; } pc;
 
 shared float sh_v[8];
