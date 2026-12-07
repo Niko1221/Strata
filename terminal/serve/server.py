@@ -6154,7 +6154,7 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
-        self.drop_embeddings()                      # an earlier pass of this request left its files and records: gone first
+        self._drop_pictures()                       # an earlier pass of this request left its files and records: gone first
         self.embeddings.keys = None
         images = images_of(messages)
         had_images = bool(images)
@@ -6451,6 +6451,10 @@ class Service:
         """Delete the combined image file prepare() wrote when no run() took it over (a run deletes its own as it
         ends): a request can end before its answer starts - its client gone, anything raised after prepare() - and
         then nothing else would.  The handler calls this when a request is done."""
+        self._drop_pictures()
+
+    def _drop_pictures(self) -> None:
+        """drop_embeddings() is the handler's step when a request is done; prepare() clears an earlier pass of the request here."""
         path, self.embeddings.path = getattr(self.embeddings, "path", None), None
         if path is not None:
             Path(path).unlink(missing_ok=True)
