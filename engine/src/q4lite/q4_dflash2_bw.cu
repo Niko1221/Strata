@@ -505,6 +505,85 @@ __global__ void k_q4_df2_extract_alt2(const int32_t* __restrict__ toptok0,
     *out_alt2_0 = pick;
 }
 
+// Self-contained Q4_0 / BF16 bilinear candidate selector with runner-up fork extraction (primary out_tok/out_prob
+// are bitwise identical to strata::kernels::df2_select, while alt_tok/alt_prob feed hybrid confidence-fork trees).
+__device__ __forceinline__ float q4_df2_q4row_at(const uint8_t* row, int idx) {
+    const uint8_t* b = row + (idx >> 5) * 18;
+    uint16_t dh;
+    std::memcpy(&dh, b, 2);
+    const float d = __half2float(__ushort_as_half(dh));
+    const int k = idx & 31;
+    const uint8_t byte = b[2 + (k & 15)];
+    const int q = (k < 16) ? (byte & 0x0f) : (byte >> 4);
+    return static_cast<float>(q - 8) * d;
+}
+
+__device__ __forceinline__ float q4_df2_bf16f(uint16_t u) {
+    return __uint_as_float(static_cast<uint32_t>(u) << 16);
+}
+
+__device__ __forceinline__ float q4_df2_warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    return v;
+}
+
+template <bool Q4>
+__global__ void k_q4_df2_select_forks(const float* __restrict__ hp, const float* __restrict__ unary,
+                                      const int32_t* __restrict__ tok, const uint16_t* __restrict__ pred_cb,
+                                      const uint16_t* __restrict__ succ_cb, int rank, int rows,
+                                      const int32_t* __restrict__ anchor_tok, int32_t* __restrict__ out_tok,
+                                      float* __restrict__ out_prob, int32_t* __restrict__ alt_tok,
+                                      float* __restrict__ alt_prob) {
+    __shared__ float vp[256];
+    __shared__ float sc[K::kDf2TopK];
+    __shared__ int prev;
+    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
+    if (tid == 0) prev = *anchor_tok;
+    __syncthreads();
+    for (int i = 0; i < rows; ++i) {
+        if (Q4) vp[tid] = q4_df2_q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) * hp[(size_t) i * rank + tid];
+        else vp[tid] = q4_df2_bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) i * rank + tid];
+        __syncthreads();
+        for (int j = w * 2; j < w * 2 + 2; ++j) {
+            const int t = tok[i * K::kDf2TopK + j];
+            float acc = 0.0f;
+            if (Q4) {
+                const uint8_t* row = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc = fmaf(q4_df2_q4row_at(row, lane * 8 + e), vp[lane * 8 + e], acc);
+            } else {
+                const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
+                const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
+                    acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
+                }
+            }
+            acc = q4_df2_warp_sum(acc);
+            if (lane == 0) sc[j] = unary[i * K::kDf2TopK + j] + acc;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int bj = 0, aj = 1;
+            float bv = sc[0], av = -INFINITY;
+            for (int j = 1; j < K::kDf2TopK; ++j) {
+                if (sc[j] > bv) { av = bv; aj = bj; bv = sc[j]; bj = j; }
+                else if (sc[j] > av) { av = sc[j]; aj = j; }
+            }
+            float z = 0.0f;
+            for (int j = 0; j < K::kDf2TopK; ++j) z += __expf(sc[j] - bv);
+            out_tok[i] = tok[i * K::kDf2TopK + bj];
+            out_prob[i] = 1.0f / z;
+            if (alt_tok) alt_tok[i] = tok[i * K::kDf2TopK + aj];
+            if (alt_prob) alt_prob[i] = (av > -INFINITY) ? (__expf(av - bv) / z) : 0.0f;
+            prev = out_tok[i];
+        }
+        __syncthreads();
+    }
+}
+
 // Fallback selector when a pack omits candidate_selector (direct top-1 / top-2 + softmax over top-16).
 __global__ void k_q4_df2_greedy_from_topk(const float* __restrict__ topval,
                                           const int32_t* __restrict__ toptok,
@@ -998,8 +1077,14 @@ bool Q4Dflash2::run_block_dev(const int32_t* d_blk_pos,
             gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, s, xqp_, xdp_);
             const uint16_t* pred_cb = reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off);
             const uint16_t* succ_cb = reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off);
-            K::df2_select_forks(hsel_, topval_, toptok_, pred_cb, succ_cb, rank_, ndraft_,
-                                d_anchor_tok, out_tok, out_prob, alt_tok, alt_prob, s, cb_q4_);
+            if (rank_ != 256) { err = "q4_dflash2: selector rank must be 256"; return false; }
+            if (cb_q4_) {
+                k_q4_df2_select_forks<true><<<1, 256, 0, s>>>(hsel_, topval_, toptok_, pred_cb, succ_cb, rank_, ndraft_,
+                                                              d_anchor_tok, out_tok, out_prob, alt_tok, alt_prob);
+            } else {
+                k_q4_df2_select_forks<false><<<1, 256, 0, s>>>(hsel_, topval_, toptok_, pred_cb, succ_cb, rank_, ndraft_,
+                                                               d_anchor_tok, out_tok, out_prob, alt_tok, alt_prob);
+            }
         } else {
             k_q4_df2_greedy_from_topk<<<1, 32, 0, s>>>(topval_, toptok_, ndraft_, out_tok, out_prob, alt_tok, alt_prob);
         }
