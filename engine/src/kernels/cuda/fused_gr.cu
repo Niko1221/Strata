@@ -2609,7 +2609,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
-                ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
+                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
         }
@@ -2627,7 +2627,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
+            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
