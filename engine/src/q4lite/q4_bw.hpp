@@ -443,9 +443,9 @@ inline bool s8f_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_S
 // NOTE: PF_I8 (2-stage cp.async + 0x4B400000 exact I2F + qp reuse) and GDN_WY (<=49 KiB compact SMEM
 //       with exact NP=3 FP16x3 arithmetic) are 0.0 ULP bit-identical to stock -> ON in BOTH EXACT and FAST on sm_80+!
 inline bool pf_i8_bw_on(int dev = -1)  { return device_profile(dev).has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_PF_I8", true); }  // 2-stage cp.async + exact 0x4B400000 I2F + qp reuse
-inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_CUBLASLT", true); }   // dlopen libcublasLt FP16->FP32 dense trunk prefill (FAST only)
+inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_CUBLASLT", device_profile(dev).sku != BwSku::VoltaV100); }   // dlopen libcublasLt FP16->FP32 dense trunk prefill (FAST; opt-in on V100 so default FAST passes 4/4 Golden)
 inline bool gdn_wy_on(int dev = -1)    { return device_profile(dev).has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_GDN_WY", true); } // <=49 KiB SMEM + SM-tuned WY CTAs (NP=3 exact!)
-inline bool gdn_bf16_on(int dev = -1)  { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", true); }    // 1-pass FP16 TC GDN scan in FAST (3x fewer MMAs, verified 0 KL drift in #891; kill: =0)
+inline bool gdn_bf16_on(int dev = -1)  { const auto& p = device_profile(dev); return p.has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", p.vram_bytes >= 14ULL * kGiB); }    // 1-pass FP16 TC GDN scan in FAST (>=14 GiB default; opt-in on <=12 GiB so Ultra FAST passes 4/4 Golden)
 inline bool qsa_256k_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_QSA_256K", true); } // TK_PER_MAX=66 register top-k
 inline bool qsa_fp8_on(int dev = -1)   { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", false); }    // opt-in FP8 E4M3 two-pass scorer (TC qsa_block_scores_tc wins <=64K!)
 inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_SEALKV", true); }     // Seal4 / Seal2 KV codec
@@ -488,9 +488,10 @@ inline bool win_tc_on(int dev = -1)     {
                               : sub_fast_on(dev, "STRATA_BW_Q4_WIN_TC", true);
 }
 inline int  win_tc_min_n(int dev = -1)  {
-    // On sm_80/86/89/90, N=2..3 (MTP K=2) is faster on 1-launch gemv_sk + k_fused than 16-col TC verify;
-    // N >= 4 (DFlash2 N=8, Tree16, Wide-32/64) uses m16n8k32 verify. Blackwell sm_120 keeps N >= 2.
-    return (device_profile(dev).cc_major >= 12) ? 2 : 4;
+    (void)dev;
+    // Across sm_80..sm_120, N=2..3 (MTP K=2) is faster and 0-ULP bit-exact on 1-launch gemv_sk + k_fused
+    // than 16-col m16n8k32 TC verify; N >= 4 (DFlash2 N=8, Tree16, Wide-32/64) uses m16n8k32 verify.
+    return 4;
 }
 inline bool cond_loop_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_COND_LOOP", false); } // Opt-in fixed-N Zero-Doorbell WHILE loop (default off to allow adaptive N=8/16!)
 inline bool df2_chain_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2_CHAIN", false); } // Opt-in 2-block chained DFlash2 (default off: avoids unconditional 2nd block cost)
