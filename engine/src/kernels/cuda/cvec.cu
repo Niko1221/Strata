@@ -42,22 +42,23 @@ bool upload_here(std::string& err) {
 // the fused hyper-connection read's gate (fused_gr.cu), so a write done here is bitwise the one it would have folded
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
-// one block per (stream, token): the pending write, then h . v over the stream, then the update
+// one block per (stream, token): the pending write, then per direction j of the layer (rank of them, in order)
+// h . v_j over the stream and the update.  Rank 1 is the original single pass: the same per-thread order of the
+// dot (d = tid + 256 k) and the same reduction, so its results are bitwise unchanged.
 __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir, const float* __restrict__ s_l,
                             const int* __restrict__ on, int mode, int64_t layer, int n, int hc, int64_t r_ld,
                             const float* __restrict__ bo, int64_t bo_ld, const float* __restrict__ inj,
-                            int64_t inj_ld, int write) {
+                            int64_t inj_ld, int write, int rank) {
     const int c = blockIdx.x;
     const int64_t t = blockIdx.y;
     float* r = R + t * r_ld + (int64_t) c * n;
-    const float s = s_l[layer];
-    const bool steer = *on != 0 && s != 0.0f;   // uniform over the block
-    if (!steer && !write) return;
-    const float* v = dir + layer * n;
+    const bool live = *on != 0;   // uniform over the block
+    bool any = false;
+    for (int j = 0; j < rank; ++j) any = any || s_l[layer * rank + j] != 0.0f;
+    if (!(live && any) && !write) return;
     const float w = write ? 2.0f * sigmoidf_(inj[t * inj_ld + c] / (float) hc) : 0.0f;
     const float* b = write ? bo + t * bo_ld : nullptr;
     float x[MAXK];
-    float dot = 0.0f;
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
         const int d = threadIdx.x + k * THREADS;
@@ -65,32 +66,45 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
             float xv = r[d];
             if (write) xv = fmaf(b[d], w, xv);
             x[k] = xv;
-            if (steer && mode == 0) dot = fmaf(xv, v[d], dot);
         }
     }
-    if (steer && mode == 0) {
-        __shared__ float part[THREADS / 32];
+    __shared__ float part[THREADS / 32];
+    for (int j = 0; j < rank; ++j) {
+        const float s = s_l[layer * rank + j];
+        const bool steer = live && s != 0.0f;   // uniform over the block
+        if (!steer) continue;
+        const float* v = dir + (layer * rank + j) * n;
+        float dot = 0.0f;
+        if (mode == 0) {
 #pragma unroll
-        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
-        if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
-        __syncthreads();
-        if (threadIdx.x < 32) {
-            float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
+            for (int k = 0; k < MAXK; ++k) {
+                const int d = threadIdx.x + k * THREADS;
+                if (d < n) dot = fmaf(x[k], v[d], dot);
+            }
 #pragma unroll
-            for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
-            if (threadIdx.x == 0) part[0] = p;
+            for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+            if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = dot;
+            __syncthreads();
+            if (threadIdx.x < 32) {
+                float p = threadIdx.x < THREADS / 32 ? part[threadIdx.x] : 0.0f;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+                if (threadIdx.x == 0) part[0] = p;
+            }
+            __syncthreads();
+            dot = part[0] * s;   // s (h . v)
+            __syncthreads();     // every thread has read part[0] before the next direction writes it
         }
-        __syncthreads();
-        dot = part[0] * s;   // s (h . v)
+#pragma unroll
+        for (int k = 0; k < MAXK; ++k) {
+            const int d = threadIdx.x + k * THREADS;
+            if (d < n) x[k] = mode == 0 ? fmaf(-dot, v[d], x[k]) : x[k] + v[d];
+        }
     }
 #pragma unroll
     for (int k = 0; k < MAXK; ++k) {
         const int d = threadIdx.x + k * THREADS;
-        if (d < n) {
-            float xv = x[k];
-            if (steer) xv = mode == 0 ? fmaf(-dot, v[d], xv) : xv + v[d];
-            r[d] = xv;
-        }
+        if (d < n) r[d] = x[k];
     }
 }
 
@@ -99,9 +113,10 @@ __global__ void cvec_kernel(float* __restrict__ R, const float* __restrict__ dir
 const Cvec& cvec() { return g_cvec; }
 
 bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int mode, int first, int last,
-                 int64_t n_embd, int64_t hc, std::string& err) {
+                 int64_t n_embd, int64_t hc, std::string& err, int rank) {
     if (n_embd < 1 || n_embd > (int64_t) THREADS * MAXK) { err = "control vector: unsupported n_embd"; return false; }
-    if (s.empty() || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
+    if (rank < 1 || (rank > 1 && mode != 0)) { err = "control vector: more than one direction per layer is for project mode"; return false; }
+    if (s.empty() || s.size() % (size_t) rank != 0 || dir.size() != s.size() * (size_t) n_embd) { err = "control vector: bad table sizes"; return false; }
     int prev = 0;   // a new vector replaces the old one on every device
     cudaGetDevice(&prev);
     for (int d = 0; d < kDevices; ++d) {
@@ -123,12 +138,13 @@ bool cvec_upload(const std::vector<float>& dir, const std::vector<float>& s, int
     g_cvec.s = t.s;
     g_cvec.on = t.on;
     g_cvec.mode = mode;
+    g_cvec.rank = rank;
     g_cvec.first = first;
     g_cvec.last = last;
     g_cvec.n_embd = n_embd;
     g_cvec.hc = hc;
-    g_cvec.steered.assign(s.size(), false);
-    for (size_t l = 0; l < s.size(); ++l) g_cvec.steered[l] = s[l] != 0.0f;
+    g_cvec.steered.assign(s.size() / (size_t) rank, false);
+    for (size_t i = 0; i < s.size(); ++i) if (s[i] != 0.0f) g_cvec.steered[i / (size_t) rank] = true;
     return true;
 }
 
@@ -152,7 +168,7 @@ void cvec_set_enabled(bool on) {
 bool cvec_enabled() { return g_cvec.loaded() && g_on_host; }
 
 bool cvec_tables(const float** dir, const float** s, const int** on) {
-    if (!g_cvec.loaded()) return false;
+    if (!g_cvec.loaded() || g_cvec.rank != 1) return false;   // the fused callers take one direction per layer
     const DevTables& t = g_dev[cur_device()];
     if (t.dir == nullptr) return false;
     *dir = t.dir; *s = t.s; *on = t.on;
@@ -167,7 +183,7 @@ void cvec_apply(float* R, int64_t layer, int64_t T, int64_t r_ld, const float* b
     const dim3 grid((unsigned) g_cvec.hc, (unsigned) T);
     cvec_kernel<<<grid, THREADS, 0, (cudaStream_t) stream>>>(R, t.dir, t.s, t.on, g_cvec.mode, layer,
                                                             (int) g_cvec.n_embd, (int) g_cvec.hc, r_ld, bo, bo_ld,
-                                                            inj, inj_ld, write ? 1 : 0);
+                                                            inj, inj_ld, write ? 1 : 0, g_cvec.rank);
     if (cudaPeekAtLastError() != cudaSuccess) throw std::runtime_error("cvec_apply: launch failed");
 }
 
