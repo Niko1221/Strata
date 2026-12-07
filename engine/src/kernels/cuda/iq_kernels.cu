@@ -7392,14 +7392,9 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
     return cudaGetLastError() == cudaSuccess;
 }
 
-// tile 6 (i8t_ampere.cuh): STRATA_I8_MMA=1 turns it on (i8_expert_rule.hpp, i8t_takes)
-int i8t_mode() {
-    static const int m = strata::kernels::i8t_env_mode(std::getenv("STRATA_I8_MMA"));
-    return m;
-}
 // the current device is sm_86 and runs tile 6 from sm_80+ code (compute_75 PTX holds a trap in its place)
 bool i8t_sm86() {
-#if defined(__HIPCC__) || !defined(STRATA_Q4_OPT)   // (tile 6 is built in the q4_lite build only)
+#ifndef I8T_BUILT   // (i8_expert.cuh: the q4_lite CUDA build only)
     return false;
 #else
     static strata::core::PerDeviceFlag<> yes;
@@ -7410,15 +7405,24 @@ bool i8t_sm86() {
         cudaFuncAttributes fa{};
         const auto ok = [](cudaError_t e) { if (e != cudaSuccess) cudaGetLastError(); return e == cudaSuccess; };   // (clears a failed query's own error only)
         return ok(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d)) &&
-               ok(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d)) && major == 8 && minor == 6 &&
-               strata::cc_of(major, minor) == 86 &&   // (STRATA_EMULATE_CC: not while another card is emulated)
+               ok(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d)) &&
+               strata::kernels::i8t_card(major, minor, strata::cc_of(major, minor)) &&
                ok(cudaFuncGetAttributes(&fa, i8t_kernel<12, false>)) && fa.ptxVersion >= 80;
     });
 #endif
 }
-// tile 6 is gated to its measured configuration (i8_expert_rule.hpp, i8t_allowed: sm_86, i8t_pair's formats, 2048 x 512, the q4_lite build with STRATA_Q4_OPT on)
-bool i8t_allowed(const NativeExpertLayout& L) {
-    return strata::kernels::i8t_allowed(i8t_sm86(), L.gu_type, L.d_type, L.n_embd, L.n_ff, strata::core::q4_opt_enabled());
+// Does tile 6 (i8t_ampere.cuh; bit-identical output) take this launch?  STRATA_I8_MMA=1 only (i8_expert_rule.hpp); unset: no device probe, the stock tiles.
+bool i8t_pick(const NativeExpertLayout& L, int tm_req, int64_t avg) {
+    const bool on = strata::kernels::i8t_switch_on(std::getenv("STRATA_I8_MMA"));
+    if (!on) return false;
+    const bool allowed = strata::kernels::i8t_allowed(i8t_sm86(), L.gu_type, L.d_type, L.n_embd, L.n_ff, strata::core::q4_opt_enabled());
+    if (!allowed) {   // asked for outside its measured configuration: the stock tile, said once
+        static std::atomic<bool> said_no{false};
+        if (!said_no.exchange(true))
+            std::fprintf(stderr, "strata i8: tile 6 runs only in its measured configuration (sm_86, the measured expert format pairs at 2048 x 512, the q4_lite build with "
+                                 "sm_80+ code and STRATA_Q4_OPT on); here gate/up %d, down %d at %lld x %lld take the stock tile\n", L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff);
+    }
+    return strata::kernels::i8t_takes(on, allowed, tm_req, avg);
 }
 
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
@@ -7453,22 +7457,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
-    // tile 6: the sm_80+ int8 tensor-core form (i8t_ampere.cuh; bit-identical output), in its measured configuration only (i8t_allowed) and only
-    // on request: STRATA_I8_MMA=1 from kI8tMinAvg entries an expert, STRATA_I8_TM=6 forces it, STRATA_I8_MMA=0 never.  Elsewhere the stock tile (one log line if a switch asked).
-    const bool t_asked = tm == 6 || i8t_mode() == 1;   // not asked: no device probe, the stock tiles as before
-    const bool t_allowed = t_asked && i8t_allowed(L);
-    const bool t_takes = strata::kernels::i8t_takes(t_allowed, i8t_mode(), tm_set ? tm : 0, avg);
-    if (t_asked && !t_allowed) {   // a switch asked for tile 6 outside its measured configuration: the stock tile, said once
-        static std::atomic<bool> said_no{false};
-        if (!said_no.exchange(true))
-            std::fprintf(stderr, "strata i8: tile 6 runs only in its measured configuration (sm_86, the measured expert format pairs at 2048 x 512, the q4_lite build with "
-                                 "sm_80+ code and STRATA_Q4_OPT on); here gate/up %d, down %d at %lld x %lld take the stock tile\n", L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff);
-    }
-    if (tm == 6 && !t_takes) tm = 4;
-    if (!tm_set && t_takes) tm = 6;
+    const bool t6 = i8t_pick(L, tm_set ? tm : 0, avg);
     const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
-    if (tm != 5 && tm != 6) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
+    if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
+    if (t6) tm = 6;
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     bool gg = vo.on && i8_gg_type(L.gu_type);
@@ -7498,7 +7491,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const int bm = tm == 8 ? 128 : tm == 5 || tm == 6 ? 64 : 16 * tm;
     if (tm == 6) {   // once per process: the log names the form (the gates read it)
         static std::atomic<bool> said{false};
-        if (!said.exchange(true)) std::fprintf(stderr, "strata i8: prompt experts on the sm_80+ int8 tensor-core form (tile 6; bit-identical to the dp4a tiles)\n");
+        if (!said.exchange(true)) std::fprintf(stderr, "strata i8: prompt experts on the int8 tensor-core form (tile 6; bit-identical to the dp4a tiles)\n");
     }
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,

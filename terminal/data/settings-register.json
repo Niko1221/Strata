@@ -23695,7 +23695,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7289,
+     "line": 7308,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -23716,7 +23716,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "kernels",
-   "note": "CUDA, sm_86 cards, the Qwen4-35B-A3B build (q4_lite). =1 runs the prompt experts that take our int8 kernels on the int8 tensor cores (tile 6, the same bits), for the K-quant and i-quant format pairs of i8t_pair (include/strata/kernels/i8_expert_rule.hpp). Unset or =0: the dp4a tiles.",
+   "note": "CUDA, sm_86 cards, the Qwen4-35B-A3B build (q4_lite). =1 runs the prompt experts that take our int8 kernels on the int8 tensor cores (tile 6, the same bits), for the K-quant and i-quant format pairs of kI8tPairs (include/strata/kernels/i8_expert_rule.hpp). Unset or =0: the dp4a tiles.",
    "retire_after": "",
    "retired_in": ""
   },

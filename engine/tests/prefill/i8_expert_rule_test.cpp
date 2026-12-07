@@ -210,15 +210,11 @@ int main() {
         CHECK(!i8t_allowed(true, 23, 12, 2048, 768, true));
         CHECK(!i8t_allowed(true, 14, 12, 2048, 512, true) && !i8t_allowed(true, 18, 12, 2048, 512, true));   // Q6_K / Q4_K, IQ3_XXS / Q4_K
         CHECK(i8t_built(23, true) && !i8t_built(23, false) && i8t_built(14, true) && i8t_built(14, false) && !i8t_built(18, true) && !i8t_built(8, false));
-        const bool A = true;
-        CHECK(!i8t_takes(A, -1, 0, kI8tMinAvg) && !i8t_takes(A, -1, 0, 4096));          // unset: the stock tiles
-        CHECK(i8t_env_mode(nullptr) == -1 && i8t_env_mode("") == -1 && i8t_env_mode("1") == 1 && i8t_env_mode("0") == 0);
-        CHECK(i8t_takes(A, 1, 0, kI8tMinAvg) && !i8t_takes(A, 1, 0, kI8tMinAvg - 1));   // =1: from kI8tMinAvg entries
-        CHECK(!i8t_takes(A, 0, 0, 4096) && !i8t_takes(A, 0, 6, 4096));                  // =0 wins, STRATA_I8_TM=6 included
-        CHECK(i8t_takes(A, -1, 6, 1));                             // STRATA_I8_TM=6 forces it where allowed
-        CHECK(!i8t_takes(A, -1, 4, 4096) && !i8t_takes(A, 1, 3, 4096));                  // another forced tile keeps it
-        for (int mode : {-1, 0, 1})                                // outside: never, the switches included
-            for (int tm : {0, 4, 6}) CHECK(!i8t_takes(false, mode, tm, 4096));
+        CHECK(i8t_card(8, 6, 86) && !i8t_card(8, 6, 75) && !i8t_card(8, 9, 86) && !i8t_card(8, 0, 80));   // no emulated card, either way
+        CHECK(!i8t_switch_on(nullptr) && !i8t_switch_on("") && !i8t_switch_on("0") && i8t_switch_on("1"));
+        CHECK(i8t_takes(true, true, 0, kI8tMinAvg) && !i8t_takes(true, true, 0, kI8tMinAvg - 1));   // =1: from kI8tMinAvg entries
+        CHECK(i8t_takes(true, true, 6, 1) && !i8t_takes(true, true, 4, 4096));                      // STRATA_I8_TM=6 drops the floor, another tile keeps it out
+        for (int tm : {0, 4, 6}) CHECK(!i8t_takes(false, true, tm, 4096) && !i8t_takes(true, false, tm, 4096));   // switch off, or outside: never
     }
     if (failed) {
         std::fprintf(stderr, "i8_expert_rule_test: %d check(s) failed\n", failed);

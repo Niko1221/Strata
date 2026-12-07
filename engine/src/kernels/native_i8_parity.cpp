@@ -10,6 +10,7 @@
 // maps to are untouched (the NaN pattern is still there), and three runs of the same call give the same bits (the tile order never changes a sum).
 // Every gate/up format of the kernel with both down formats; groups of 0, 1, 31..33, 47..49, 63..65 and 130 entries (zero-entry groups too),
 // the three tile sizes (STRATA_I8_TM = 2, 3, 4), scattered destinations, random tokens, stale scratch.
+#include "strata/core/emulate.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -406,19 +407,18 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
 void check_tile6(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
     set_env("STRATA_I8_SMEM_LIMIT", "0");
     set_env("STRATA_I8_N8", "0");
+    set_env("STRATA_I8_MMA", "1");
     if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, 2048, 512))) { g_tile6_skipped++; return; }
     Setup S(gu, dt, 2048, 512, 40, 8, 12, rng, s);
     int dev = 0, mj = 0, mn = 0;
     cudaGetDevice(&dev);
     cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev);
     cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev);
-    const char *mma = std::getenv("STRATA_I8_MMA"), *cc = std::getenv("STRATA_EMULATE_CC");
-    const bool must_run = mj == 8 && mn == 6 && strata::core::q4_opt_enabled() && k::i8t_env_mode(mma) != 0 && (cc == nullptr || cc[0] == '\0');
+    const bool must_run = k::i8t_allowed(k::i8t_card(mj, mn, strata::cc_of(mj, mn)), gu, dt, 2048, 512, strata::core::q4_opt_enabled());
     int calls = 0, bad = 0;
     for (const int base : {0, 9})
         for (const auto& sizes : std::vector<std::vector<int>>{{1, 0, 31, 32, 33}, {47, 48, 49, 0, 63, 64}, {65, 130, 5}, {200, 5, 63, 0, 33}, {311}}) {
-            if (base + std::accumulate(sizes.begin(), sizes.end(), 0) > S.cap) continue;
-            S.plan_sizes(sizes, base, rng, s);
+            S.plan_sizes(sizes, base, rng, s);   // (at most 320 entries, S.cap)
             set_env("STRATA_I8_TM", "4");
             const auto a = S.result(true, 0x00, s);
             set_env("STRATA_I8_TM", "6");
@@ -486,7 +486,7 @@ int main() {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
-    for (const auto& pr : std::vector<std::pair<int, int>>{{23, 12}, {12, 12}, {12, 14}, {12, 13}, {13, 14}, {21, 12}, {14, 14}}) check_tile6(pr.first, pr.second, s, rng);   // i8t_pair
+    for (const auto& p : k::kI8tPairs) check_tile6(p.gu, p.d, s, rng);
     if (g_tile6_skipped) std::printf("native_i8_parity: tile 6 not checked (%d pairs skipped)\n", g_tile6_skipped);
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
