@@ -1,0 +1,67 @@
+{
+ "control_versions": {
+  "old": "0.1.70",
+  "new": "0.1.72"
+ },
+ "engine_versions": {
+  "old": "0.1.69-linux-x86_64-cuda-cuda13",
+  "new": "0.1.72-linux-x86_64-cuda-cuda13"
+ },
+ "engine_versions_by_model": {
+  "qwen3.8-flash-next-ud-q4_k_xl": {
+   "old": "0.1.69-linux-x86_64-cuda-cuda13",
+   "new": "0.1.72-linux-x86_64-cuda-cuda13"
+  },
+  "qwen3.8-flash-next-ud-q6_k_xl": {
+   "old": "0.1.69-linux-x86_64-cuda-cuda13",
+   "new": "0.1.72-linux-x86_64-cuda-cuda13"
+  },
+  "inkling-2-mini-sq-20": {
+   "old": "0.1.70",
+   "new": "0.1.72"
+  },
+  "hy4-flash-sq-96": {
+   "old": "0.1.64",
+   "new": "0.1.67"
+  }
+ },
+ "qwen3.8-flash-next-ud-q4_k_xl": {
+  "gguf": "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf",
+  "pack": "/home/user/Desktop/AI-Stash/packs/ud-q4_k_xl",
+  "size_gib": 103.7,
+  "bytes": 111334654784,
+  "gguf_shards": 4,
+  "size_source": "du -sb /home/user/Desktop/models/04-qwen3.8-flash-next-ud-q4_k_xl/UD-Q4_K_XL (all 4 shards; du -sh reports 104G)"
+ },
+ "qwen3.8-flash-next-ud-q6_k_xl": {
+  "gguf": "Qwen3.8-Flash-Next-UD-Q6_K_XL-00001-of-00006.gguf",
+  "pack": "/home/user/Desktop/AI-Stash/packs/unsloth-ud-q6_k_xl",
+  "size_gib": 157.5,
+  "bytes": 169165383114,
+  "gguf_shards": 6,
+  "size_source": "du -sb /home/user/Desktop/models/16-qwen3.8-flash-next-ud-q6_k_xl/UD-Q6_K_XL (all 6 shards; du -sh reports 158G)"
+ },
+ "inkling-2-mini-sq-20": {
+  "gguf": "Inkling-2-Mini-SQ-20.strata",
+  "pack": null,
+  "size_gib": 18.0,
+  "bytes": 19346685952,
+  "gguf_shards": 1,
+  "size_source": "du -sb /home/user/.local/share/strata/Strata-data/models/inkling-2-mini/Inkling-2-Mini-SQ-20.strata (du -sh reports 19G)"
+ },
+ "hy4-flash-sq-96": {
+  "gguf": "Hy4-Flash-SQ-96.strata",
+  "pack": null,
+  "size_gib": null,
+  "bytes": null,
+  "gguf_shards": null,
+  "size_source": null,
+  "size_note": "Not measurable at packaging time: the --native path /home/user/.local/share/strata/Strata-data/models/hy4-flash/Hy4-Flash-SQ-96.strata does not exist on this machine (the hy4-flash model directory is empty). No size is estimated."
+ },
+ "notes": {
+  "gguf": "File name taken from the config's --native value. For the two Qwen entries --native names shard 1 of N; size_gib and bytes cover the whole shard set.",
+  "pack": "Value of --pack in the config. The Inkling and Hy4 configs pass no --pack, so it is null rather than guessed.",
+  "engine_versions": "Read back from the \"engine\" field of the result rows: 0.1.69-linux-x86_64-cuda-cuda13 (old) and 0.1.72-linux-x86_64-cuda-cuda13 (new) for the Qwen arms. The two shape models report shorter version strings, listed under engine_versions_by_model.",
+  "sizes": "size_gib = bytes / 2^30, rounded to one decimal. bytes is the apparent size reported by du -sb on the path named in size_source."
+ }
+}

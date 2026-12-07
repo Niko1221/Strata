@@ -20,6 +20,14 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-03: 2x RTX 3080 20 GB (sm_86, PHB, no NVLink), Ryzen Threadripper PRO 5955WX, 125 GiB RAM](bench-results/2026-12-03-community-2x-rtx3080-20g-p620-engine-ab/README.md):
+  self-built harness (not `strata bench run`), Qwen3.8-Flash-Next Unsloth UD-Q4_K_XL (103.7 GiB) and UD-Q6_K_XL
+  (157.5 GiB) on engine 0.1.69 against 0.1.72: decode 121.7 -> 120.4 tok/s (medians of six repetitions), no Qwen
+  prefill case moving by more than 3 %, the 120k prompt +1.4 %; Inkling-2-Mini SQ-20 on 0.1.70 against 0.1.72, and a
+  Hy4-Flash 0.1.64/0.1.67 pair as older context; four configuration contrasts on 0.1.72 (`--pipeline-windows` is a
+  net gain, `--kv-resident 131072` loses 7.8 % on 32k decode). Also reports that decode has two modes under
+  speculative decoding inside one run (109.2-172.7 tok/s over twelve repetitions, tracking that run's draft
+  acceptance), so an A/B with one or two repetitions per arm reads a mode rather than a version.
 - [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
   engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
   UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
