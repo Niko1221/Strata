@@ -300,7 +300,8 @@ def _arc_entry(did: str) -> tuple[str, float] | None:
 #: Files under /sys/class/drm/cardN that hold an Intel card's own memory size in bytes, where the kernel lets an ordinary user read them
 #: (xe: the tile's physical VRAM; i915: the local memory total). A card's PCI BAR is not used: it is a power of two (a 24 GB card has a
 #: 32 GiB BAR) or a 256 MiB window.
-ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "lmem_total_bytes", "device/lmem_total_bytes")
+ARC_VRAM_FILES = ("device/tile0/physical_vram_size_bytes", "device/tile0/gt0/lmem_total_bytes",
+                  "lmem_total_bytes", "device/lmem_total_bytes")
 _PCI_ADDRESS = re.compile(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]")
 _SYSMAN_TOTAL: dict[str, int | None] = {}
 

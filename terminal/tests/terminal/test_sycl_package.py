@@ -77,6 +77,24 @@ class ArcChoice(unittest.TestCase):
             best, _ = self.pick(hw)
             self.assertEqual(best.backend, want, vendors)
 
+    def test_nouveau_bound_nvidia_card_does_not_hide_an_intel_arc_beside_it(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_drm(root, "0x10de", "0x8086")
+            (root / "card0" / "device" / "driver").write_text("")
+            (root / "card1" / "device" / "driver").write_text("")
+            mapping = {str(root / "card0" / "device" / "driver"): "/sys/bus/pci/drivers/nouveau",
+                       str(root / "card1" / "device" / "driver"): "/sys/bus/pci/drivers/xe"}
+            with mock.patch.object(ec.os.path, "realpath", side_effect=lambda p: mapping.get(str(p), str(p))):
+                self.assertEqual(ec._drm_vendor_backend(str(root)), "sycl")
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            fake_drm(root, "0x10de")
+            (root / "card0" / "device" / "driver").write_text("")
+            mapping = {str(root / "card0" / "device" / "driver"): "/sys/bus/pci/drivers/nouveau"}
+            with mock.patch.object(ec.os.path, "realpath", side_effect=lambda p: mapping.get(str(p), str(p))):
+                self.assertEqual(ec._drm_vendor_backend(str(root)), "cuda")
+
     def test_windows_has_no_intel_package_in_this_feed_and_a_mac_is_not_a_sycl_platform(self):
         hw = self.detect("0x8086", platform=WIN)
         best, why = self.pick(hw)
