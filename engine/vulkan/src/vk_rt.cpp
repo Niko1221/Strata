@@ -45,6 +45,8 @@ struct BufferImpl {
     void* mapped = nullptr;         // persistent map (host-visible+coherent on UMA)
     bool imported = false;          // wrap() of host pages, not owned memory
     VkDeviceSize size = 0;
+    VkDeviceSize alloc_size = 0;    // vkAllocateMemory size (req.size, >= size)
+    uint32_t mem_type = UINT32_MAX; // memory type index for owned+imported mem
     std::vector<BufferImpl*> subs;  // chunked wrap > maxStorageBufferRange
 };
 
@@ -72,6 +74,8 @@ struct Context::Impl {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties mem_props{};
+    std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
+    std::vector<VkDeviceSize> heap_used;    // our live allocations per heap
     VkDeviceSize max_storage_range = 0;
     bool coopmat = false;
     uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
@@ -160,11 +164,15 @@ Context::Context() : impl_(new Impl) {
         VK_KHR_8BIT_STORAGE_EXTENSION_NAME,
         VK_KHR_16BIT_STORAGE_EXTENSION_NAME,
         "VK_EXT_subgroup_size_control",
+#ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
+        VK_EXT_MEMORY_BUDGET_EXTENSION_NAME,
+#endif
     };
     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     dci.queueCreateInfoCount = 1;
     dci.pQueueCreateInfos = &qci;
     std::vector<const char*> have_exts;
+    bool budget_ext = false;
     {
         uint32_t n_ext = 0;
         vkEnumerateDeviceExtensionProperties(i.phys, nullptr, &n_ext, nullptr);
@@ -175,6 +183,11 @@ Context::Context() : impl_(new Impl) {
             for (auto& e : ep) ok = ok || (std::strcmp(e.extensionName, want) == 0);
             if (ok) have_exts.push_back(want);
         }
+#ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
+        for (const char* h : have_exts)
+            if (std::strcmp(h, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0)
+                budget_ext = true;
+#endif
         dci.enabledExtensionCount = (uint32_t)have_exts.size();
         dci.ppEnabledExtensionNames = have_exts.data();
     }
@@ -229,6 +242,23 @@ Context::Context() : impl_(new Impl) {
         i.get_mem_host_ptr_props = (PFN_vkGetMemoryHostPointerPropertiesEXT)
             vkGetDeviceProcAddr(i.dev, "vkGetMemoryHostPointerPropertiesEXT");
     }
+    i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
+    i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
+    for (uint32_t h = 0; h < i.mem_props.memoryHeapCount; ++h)
+        i.heap_budget[h] = i.mem_props.memoryHeaps[h].size;
+#ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
+    if (dr == VK_SUCCESS && budget_ext) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 mp2{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        mp2.pNext = &bp;
+        vkGetPhysicalDeviceMemoryProperties2(i.phys, &mp2);
+        for (uint32_t h = 0; h < i.mem_props.memoryHeapCount; ++h)
+            if (bp.heapBudget[h] && bp.heapBudget[h] < i.heap_budget[h])
+                i.heap_budget[h] = bp.heapBudget[h];
+    }
+#endif
     // Kernels are Metal-faithful: simd_width 32 semantics everywhere. Devices
     // that can select a subgroup size (VK_EXT_subgroup_size_control, core in
     // 1.3) get it pinned; fixed-32 devices (asahi) match natively.
@@ -296,6 +326,61 @@ bool Context::has_family_apple(int) const {
 
 bool Context::supports_vulkan4() const { return impl_->coopmat; }
 
+// A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
+// dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
+// Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
+// our live allocations on that heap, not the raw heap size.
+static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
+    auto avail = [&](uint32_t t) -> VkDeviceSize {
+        uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+        VkDeviceSize b = (h < i.heap_budget.size() && i.heap_budget[h])
+                             ? i.heap_budget[h]
+                             : i.mem_props.memoryHeaps[h].size;
+        VkDeviceSize u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        return b > u ? b - u : 0;
+    };
+    auto allowed = [&](uint32_t t) {
+        return t != UINT32_MAX && ((type_bits >> t) & 1u) && avail(t) >= need;
+    };
+    for (uint32_t t : {i.device_local_host_visible_type, i.host_visible_type})
+        if (allowed(t)) return t;
+    uint32_t best = UINT32_MAX;
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if (!allowed(t) || !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+            !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+            continue;
+        if (best == UINT32_MAX || avail(t) > avail(best)) best = t;
+    }
+    return best;
+}
+
+// Pick a DEVICE_LOCAL memory type whose heap budget fits . Prefers pure
+// DEVICE_LOCAL (unmappable VRAM) over DEVICE_LOCAL|HOST_VISIBLE apertures.
+static uint32_t pick_dl_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
+    uint32_t best = UINT32_MAX;
+    bool best_pure = false;
+    VkDeviceSize best_av = 0;
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        if (!((type_bits >> t) & 1u)) continue;
+        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if (!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+        uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+        VkDeviceSize b = (h < i.heap_budget.size() && i.heap_budget[h])
+                             ? i.heap_budget[h]
+                             : i.mem_props.memoryHeaps[h].size;
+        VkDeviceSize u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        VkDeviceSize a = b > u ? b - u : 0;
+        if (a < need) continue;
+        bool pure = !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+        if (best == UINT32_MAX || (pure && !best_pure) ||
+            (pure == best_pure && a > best_av)) {
+            best = t; best_pure = pure; best_av = a;
+        }
+    }
+    return best;
+}
+
 Buffer Context::alloc(size_t bytes) {
     Impl& i = *impl_;
     BufferImpl* b = new BufferImpl;
@@ -308,20 +393,239 @@ Buffer Context::alloc(size_t bytes) {
     b->size = bytes;
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
-    uint32_t type = i.device_local_host_visible_type != UINT32_MAX
-                        ? i.device_local_host_visible_type
-                        : i.host_visible_type;
-    if (!(req.memoryTypeBits & (1u << type))) type = i.host_visible_type;
-    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-    mai.allocationSize = req.size;
-    mai.memoryTypeIndex = type;
-    vk_check(vkAllocateMemory(i.dev, &mai, nullptr, &b->mem), "vkAllocateMemory");
+    uint32_t type = UINT32_MAX;
+    VkResult ar = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (uint32_t tries = 0; tries < i.mem_props.memoryTypeCount; ++tries) {
+        type = pick_mem_type(i, req.memoryTypeBits, req.size);
+        if (type == UINT32_MAX) break;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
+        if (ar == VK_SUCCESS) break;
+        // driver refused: treat that heap as full for subsequent picks
+        uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
+        if (h < i.heap_budget.size()) i.heap_budget[h] = i.heap_used[h];
+    }
+    if ((type == UINT32_MAX || ar != VK_SUCCESS) && i.get_mem_host_ptr_props &&
+        bytes > (32ull << 20)) {
+        if (b->buf) { vkDestroyBuffer(i.dev, b->buf, nullptr); b->buf = VK_NULL_HANDLE; }
+        delete b;
+        // Small-BO-cap fallback (ANV small-BAR ~800MiB single-BO limit): back the
+        // buffer with a contiguous host region and import <=cap-sized chunks.
+        // .ptr stays contiguous for callers; bindings resolve through chunks[].
+        const uint64_t aln = i.host_import_align ? i.host_import_align : 4096;
+        const uint64_t cap = std::min<uint64_t>(
+            512ull << 20, i.max_storage_range ? i.max_storage_range : ~0ull) & ~(aln - 1);
+        const uint64_t n_chunks = (bytes + cap - 1) / cap;
+        void* base = nullptr;
+        if (posix_memalign(&base, (size_t)aln, bytes) == 0 && base) {
+            std::memset(base, 0, bytes);
+            BufferImpl* top = new BufferImpl;
+            top->size = bytes;
+            top->mapped = base;  // host-owned; free() releases it when mem==null
+            Buffer r2; r2.handle = top; r2.ptr = base; r2.bytes = bytes;
+            r2.chunks = std::make_shared<std::vector<void*>>();
+            r2.stride = cap;
+            bool ok = true;
+            for (uint64_t c = 0; c < n_chunks && ok; ++c) {
+                const uint64_t coff = c * cap;
+                const uint64_t clen = std::min<uint64_t>(bytes - coff, cap);
+                uint8_t* cp = (uint8_t*)base + coff;
+                VkMemoryHostPointerPropertiesEXT hp{
+                    VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+                VkResult pr = i.get_mem_host_ptr_props(
+                    i.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                    cp, &hp);
+                if (pr != VK_SUCCESS || !hp.memoryTypeBits) {
+                    std::fprintf(stderr, "strata-vk: import-alloc ptrprops=%d mtb=0x%x c=%llu\n",
+                                 (int)pr, (unsigned)hp.memoryTypeBits, (unsigned long long)c);
+                    ok = false; break;
+                }
+                int32_t mti = (int32_t)pick_mem_type(i, hp.memoryTypeBits, clen);
+                if (mti < 0) {
+                    std::fprintf(stderr, "strata-vk: import-alloc no type mtb=0x%x clen=%llu\n",
+                                 (unsigned)hp.memoryTypeBits, (unsigned long long)clen);
+                    ok = false; break;
+                }
+                BufferImpl* cb = new BufferImpl;
+                cb->size = clen;
+                cb->imported = true;
+                VkExternalMemoryBufferCreateInfo emb{
+                    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+                emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bci.pNext = &emb;
+                bci.size = clen;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+                if (vkCreateBuffer(i.dev, &bci, nullptr, &cb->buf) != VK_SUCCESS) {
+                    delete cb; ok = false; break;
+                }
+                VkImportMemoryHostPointerInfoEXT imp{
+                    VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+                imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                imp.pHostPointer = cp;
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                mai.pNext = &imp;
+                mai.allocationSize = clen;
+                mai.memoryTypeIndex = (uint32_t)mti;
+                VkResult ir2 = vkAllocateMemory(i.dev, &mai, nullptr, &cb->mem);
+                if (ir2 != VK_SUCCESS ||
+                    vkBindBufferMemory(i.dev, cb->buf, cb->mem, 0) != VK_SUCCESS) {
+                    std::fprintf(stderr, "strata-vk: import-alloc c=%llu clen=%llu type=%d -> %d\n",
+                                 (unsigned long long)c, (unsigned long long)clen,
+                                 (int)mti, (int)ir2);
+                    vkDestroyBuffer(i.dev, cb->buf, nullptr);
+                    delete cb; ok = false; break;
+                }
+                cb->mapped = cp;
+                cb->alloc_size = clen;
+                cb->mem_type = (uint32_t)mti;
+                {
+                    uint32_t h = i.mem_props.memoryTypes[mti].heapIndex;
+                    if (h < i.heap_used.size()) i.heap_used[h] += clen;
+                }
+                top->subs.push_back(cb);
+                impl_->bufs.push_back(cb);
+                r2.chunks->push_back(cb);
+            }
+            if (ok && r2.chunks->size() == (size_t)n_chunks) {
+                std::fprintf(stderr, "strata-vk: import-alloc %llu bytes in %llu chunks ok\n",
+                             (unsigned long long)bytes, (unsigned long long)n_chunks);
+                std::fflush(stderr);
+                allocated_ += bytes;
+                return r2;
+            }
+            for (BufferImpl* sb : top->subs) {
+                if (sb->buf) vkDestroyBuffer(i.dev, sb->buf, nullptr);
+                if (sb->mem) vkFreeMemory(i.dev, sb->mem, nullptr);
+                if (sb->mem_type != UINT32_MAX) {
+                    uint32_t h = i.mem_props.memoryTypes[sb->mem_type].heapIndex;
+                    if (h < i.heap_used.size())
+                        i.heap_used[h] =
+                            (i.heap_used[h] > sb->alloc_size) ? i.heap_used[h] - sb->alloc_size : 0;
+                }
+                auto it = std::find(i.bufs.begin(), i.bufs.end(), sb);
+                if (it != i.bufs.end()) i.bufs.erase(it);
+                delete sb;
+            }
+            delete top;
+            ::free(base);
+        }
+    }
+    if (type == UINT32_MAX || ar != VK_SUCCESS) {
+        std::fprintf(stderr, "strata-vk: alloc %llu bytes failed: mtb=0x%x types:",
+                     (unsigned long long)req.size, (unsigned)req.memoryTypeBits);
+        for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t)
+            std::fprintf(stderr, " t%u{h%u,f=0x%x}", t,
+                         (unsigned)i.mem_props.memoryTypes[t].heapIndex,
+                         (unsigned)i.mem_props.memoryTypes[t].propertyFlags);
+        std::fprintf(stderr, "\n");
+        fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
+    }
     vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
+    b->alloc_size = req.size;
+    b->mem_type = type;
+    {
+        uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
+        if (h < i.heap_used.size()) i.heap_used[h] += req.size;
+    }
     vk_check(vkMapMemory(i.dev, b->mem, 0, bytes, 0, &b->mapped), "vkMapMemory");
     std::memset(b->mapped, 0, bytes);  // alloc() zeroes, matching Metal shared storage
     i.bufs.push_back(b);
     allocated_ += bytes;
     Buffer r; r.handle = b; r.ptr = b->mapped; r.bytes = bytes;
+    return r;
+}
+
+// DEVICE_LOCAL buffer for GPU-only data (KV, scratch, workspace). Zeroed via
+// vkCmdFillBuffer on the device queue; .ptr is null — callers must not touch it.
+// On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
+Buffer Context::alloc_device(size_t bytes) {
+    Impl& i = *impl_;
+    bool has_pure_dl = false;
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            has_pure_dl = true;
+    }
+    if (!has_pure_dl) return alloc(bytes);
+
+    BufferImpl* b = new BufferImpl;
+    b->size = bytes;
+    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bci.size = bytes;
+    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    vk_check(vkCreateBuffer(i.dev, &bci, nullptr, &b->buf), "alloc_device vkCreateBuffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
+    uint32_t type = UINT32_MAX;
+    VkResult ar = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    for (uint32_t tries = 0; tries < i.mem_props.memoryTypeCount; ++tries) {
+        type = pick_dl_mem_type(i, req.memoryTypeBits, req.size);
+        if (type == UINT32_MAX) break;
+        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = type;
+        ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
+        if (ar == VK_SUCCESS) break;
+        uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
+        if (hidx < i.heap_budget.size()) i.heap_budget[hidx] = i.heap_used[hidx];
+    }
+    if (type == UINT32_MAX || ar != VK_SUCCESS) {
+        // VRAM exhausted: mirror in host memory (GPU reads via GGTT sysmem window)
+        vkDestroyBuffer(i.dev, b->buf, nullptr);
+        delete b;
+        std::fprintf(stderr, "strata-vk: alloc_device %llu -> sysmem mirror\n",
+                     (unsigned long long)bytes);
+        std::fflush(stderr);
+        return alloc(bytes);
+    }
+    vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "alloc_device bind");
+    b->alloc_size = req.size;
+    b->mem_type = type;
+    {
+        uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
+        if (hidx < i.heap_used.size()) i.heap_used[hidx] += req.size;
+    }
+    // zero via GPU fill (buffer is unmappable)
+    {
+        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        cai.commandPool = i.pool;
+        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        cai.commandBufferCount = 1;
+        VkCommandBuffer cb;
+        vk_check(vkAllocateCommandBuffers(i.dev, &cai, &cb), "alloc_device cb");
+        VkCommandBufferBeginInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        cbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        vk_check(vkBeginCommandBuffer(cb, &cbi), "alloc_device begin");
+        vkCmdFillBuffer(cb, b->buf, 0, VK_WHOLE_SIZE, 0);
+        vk_check(vkEndCommandBuffer(cb), "alloc_device end");
+        VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence f;
+        vk_check(vkCreateFence(i.dev, &fci, nullptr, &f), "alloc_device fence");
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &cb;
+        vk_check(vkQueueSubmit(i.queue, 1, &si, f), "alloc_device submit");
+        vk_check(vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX), "alloc_device wait");
+        vkDestroyFence(i.dev, f, nullptr);
+        vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
+    }
+    i.bufs.push_back(b);
+    allocated_ += bytes;
+    std::fprintf(stderr, "strata-vk: alloc_device %llu bytes -> heap %u (h0 used=%llu)\n",
+                 (unsigned long long)bytes,
+                 i.mem_props.memoryTypes[type].heapIndex,
+                 (unsigned long long)i.heap_used[i.mem_props.memoryTypes[type].heapIndex]);
+    std::fflush(stderr);
+    Buffer r; r.handle = b; r.ptr = nullptr; r.bytes = bytes;
     return r;
 }
 
@@ -333,7 +637,18 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
     const uint64_t pg = i.host_import_align;
     const uint64_t need_align = pg ? pg : 4096;
     const bool aligned = ((uintptr_t)page_aligned % need_align) == 0;
-    if (aligned && i.get_mem_host_ptr_props) {
+    // On small-BAR dGPUs the host-import path device-losts ANV (latching the
+    // device dead), so prefer the DEVICE_LOCAL staged upload whenever a pure
+    // DEVICE_LOCAL heap exists and the wrap is big enough to matter.
+    bool has_pure_dl = false;
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+            !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            has_pure_dl = true;
+    }
+    const bool dl_first = has_pure_dl && bytes >= (64ull << 20);
+    if (aligned && i.get_mem_host_ptr_props && !dl_first) {
         // VK_EXT_external_memory_host zero-copy import.
         const uint64_t span = (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
         const uint64_t hw = i.max_storage_range ? i.max_storage_range : ~0ull;
@@ -357,14 +672,12 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
                              (int)hr, (unsigned)hp.memoryTypeBits);
                 delete top; goto staged;
             }
-            int32_t mti = -1;
-            for (uint32_t t = 0; t < 32; ++t)
-                if ((hp.memoryTypeBits >> t) & 1u) {
-                    if ((int32_t)t == (int32_t)i.device_local_host_visible_type) { mti = t; break; }
-                    if (mti < 0) mti = (int32_t)t;
-                    if ((int32_t)t == (int32_t)i.host_visible_type) { mti = t; break; }
-                }
-            if (mti < 0) { delete top; goto staged; }
+            int32_t mti = (int32_t)pick_mem_type(i, hp.memoryTypeBits, clen);
+            if (mti < 0) {
+                std::fprintf(stderr, "strata-vk: wrap(): host-import mtb=0x%x clen=%llu -> no fitting type\n",
+                             (unsigned)hp.memoryTypeBits, (unsigned long long)clen);
+                delete top; goto staged;
+            }
             BufferImpl* b = new BufferImpl;
             b->size = clen;
             b->imported = true;
@@ -374,7 +687,11 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
             bci.pNext = &emb;
             bci.size = clen;
             bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-            if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) { delete b; delete top; goto staged; }
+            if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) {
+                std::fprintf(stderr, "strata-vk: wrap(): import vkCreateBuffer failed clen=%llu\n",
+                             (unsigned long long)clen);
+                delete b; delete top; goto staged;
+            }
             VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
             imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
             imp.pHostPointer = cp;
@@ -382,12 +699,21 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
             mai.pNext = &imp;
             mai.allocationSize = clen;
             mai.memoryTypeIndex = (uint32_t)mti;
-            if (vkAllocateMemory(i.dev, &mai, nullptr, &b->mem) != VK_SUCCESS ||
+            VkResult ir = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
+            if (ir != VK_SUCCESS ||
                 vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS) {
+                std::fprintf(stderr, "strata-vk: wrap(): import alloc clen=%llu type=%u -> %d\n",
+                             (unsigned long long)clen, (unsigned)mti, (int)ir);
                 vkDestroyBuffer(i.dev, b->buf, nullptr);
                 delete b; delete top; goto staged;
             }
             b->mapped = cp;
+            b->alloc_size = clen;
+            b->mem_type = (uint32_t)mti;
+            {
+                uint32_t h = i.mem_props.memoryTypes[mti].heapIndex;
+                if (h < i.heap_used.size()) i.heap_used[h] += clen;
+            }
             top->subs.push_back(b);
             impl_->bufs.push_back(b);
             r.chunks->push_back(b);
@@ -403,6 +729,163 @@ staged:
                          (int)aligned, (void*)i.get_mem_host_ptr_props,
                          (unsigned long long)pg);
             warned = true;
+        }
+        // dGPU path: model sections are write-once. Keep the section in VRAM
+        // and upload it through a small HOST_VISIBLE staging buffer instead of
+        // mirroring the whole thing in system memory.
+        if (dl_first) {
+            const uint64_t span =
+                (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
+            const uint64_t hw = i.max_storage_range ? i.max_storage_range : ~0ull;
+            const uint64_t cap =
+                std::min<uint64_t>({span, hw, 512ull << 20});
+            const uint64_t ovlp = 16ull << 20;  // minimal straddle overlap; cap/4 duplicates GBs on dGPU
+            const uint64_t n_chunks = (bytes + cap - 1) / cap;
+            BufferImpl* top = new BufferImpl;
+            top->size = bytes;
+            r.handle = top; r.ptr = page_aligned; r.bytes = bytes;
+            r.chunks = std::make_shared<std::vector<void*>>();
+            r.stride = cap;
+
+            const VkDeviceSize stage = 64ull << 20;
+            Buffer staging{};
+            VkCommandBuffer ucb = VK_NULL_HANDLE;
+            VkFence ufence = VK_NULL_HANDLE;
+            auto cleanup_up = [&]() {
+                if (ucb) vkFreeCommandBuffers(i.dev, i.pool, 1, &ucb);
+                if (ufence) vkDestroyFence(i.dev, ufence, nullptr);
+                if (staging.handle) free(staging);
+            };
+            bool ok = true;
+            for (uint64_t c = 0; c < n_chunks && ok; ++c) {
+                const uint64_t coff = c * cap;
+                const uint64_t clen = std::min<uint64_t>(
+                    bytes - coff, cap + (c + 1 < n_chunks ? ovlp : 0));
+                uint8_t* cp = (uint8_t*)page_aligned + coff;
+                std::fprintf(stderr, "strata-vk: dl-wrap chunk %llu/%llu clen=%llu\n",
+                             (unsigned long long)c, (unsigned long long)n_chunks,
+                             (unsigned long long)clen);
+                std::fflush(stderr);
+                BufferImpl* b = new BufferImpl;
+                b->size = clen;
+                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                bci.size = clen;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                            VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+                bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+                if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) {
+                    delete b; ok = false; break;
+                }
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
+                uint32_t t = pick_dl_mem_type(i, req.memoryTypeBits, req.size);
+                if (t == UINT32_MAX) {
+                    for (uint32_t tt = 0; tt < i.mem_props.memoryTypeCount; ++tt) {
+                        uint32_t hh = i.mem_props.memoryTypes[tt].heapIndex;
+                        std::fprintf(stderr,
+                                     "strata-vk: pick_dl fail mtb=0x%x t%u h%u f=0x%x used=%llu budget=%llu need=%llu\n",
+                                     req.memoryTypeBits, tt, hh,
+                                     i.mem_props.memoryTypes[tt].propertyFlags,
+                                     (unsigned long long)i.heap_used[hh],
+                                     (unsigned long long)i.heap_budget[hh],
+                                     (unsigned long long)req.size);
+                    }
+                    // VRAM full: mirror this chunk in host memory instead.
+                    vkDestroyBuffer(i.dev, b->buf, nullptr);
+                    delete b;
+                    Buffer a = alloc(clen);
+                    std::memcpy(a.ptr, cp, clen);
+                    top->subs.push_back((BufferImpl*)a.handle);
+                    r.chunks->push_back(a.handle);
+                    continue;
+                }
+                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = t;
+                VkResult ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
+                if (ar != VK_SUCCESS ||
+                    vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS) {
+                    uint32_t hh = (t != UINT32_MAX) ? i.mem_props.memoryTypes[t].heapIndex : 999u;
+                    std::fprintf(stderr,
+                                 "strata-vk: dl-wrap chunk alloc FAILED ar=%d type=%u heap=%u used=%llu budget=%llu req=%llu\n",
+                                 (int)ar, t, hh,
+                                 (unsigned long long)(hh < i.heap_used.size() ? i.heap_used[hh] : 0),
+                                 (unsigned long long)(hh < i.heap_budget.size() ? i.heap_budget[hh] : 0),
+                                 (unsigned long long)req.size);
+                    std::fflush(stderr);
+                    if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
+                    vkDestroyBuffer(i.dev, b->buf, nullptr);
+                    delete b; ok = false; break;
+                }
+                b->alloc_size = req.size;
+                b->mem_type = t;
+                {
+                    uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+                    if (h < i.heap_used.size()) i.heap_used[h] += req.size;
+                }
+                if (!staging.handle) {
+                    staging = alloc((size_t)std::min<VkDeviceSize>(stage, clen));
+                    VkCommandBufferAllocateInfo cai{
+                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+                    cai.commandPool = i.pool;
+                    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+                    cai.commandBufferCount = 1;
+                    vk_check(vkAllocateCommandBuffers(i.dev, &cai, &ucb),
+                             "vkAllocateCommandBuffers");
+                    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+                    vk_check(vkCreateFence(i.dev, &fci, nullptr, &ufence),
+                             "vkCreateFence");
+                }
+                BufferImpl* st = (BufferImpl*)staging.handle;
+                std::fprintf(stderr, "strata-vk: dl-wrap chunk %llu type=%u staged, uploading\n",
+                             (unsigned long long)c, t);
+                std::fflush(stderr);
+                for (VkDeviceSize off = 0; off < clen; off += st->size) {
+                    VkDeviceSize n =
+                        std::min<VkDeviceSize>((VkDeviceSize)st->size, clen - off);
+                    std::memcpy(st->mapped, cp + off, n);
+                    VkCommandBufferBeginInfo bi2{
+                        VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                    bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                    vk_check(vkBeginCommandBuffer(ucb, &bi2), "vkBeginCommandBuffer");
+                    VkBufferCopy reg{0, off, n};
+                    vkCmdCopyBuffer(ucb, st->buf, b->buf, 1, &reg);
+                    vk_check(vkEndCommandBuffer(ucb), "vkEndCommandBuffer");
+                    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                    si.commandBufferCount = 1;
+                    si.pCommandBuffers = &ucb;
+                    vk_check(vkQueueSubmit(i.queue, 1, &si, ufence), "vkQueueSubmit");
+                    vk_check(vkWaitForFences(i.dev, 1, &ufence, VK_TRUE, UINT64_MAX),
+                             "vkWaitForFences");
+                    vk_check(vkResetFences(i.dev, 1, &ufence), "vkResetFences");
+                    vk_check(vkResetCommandBuffer(ucb, 0), "vkResetCommandBuffer");
+                }
+                top->subs.push_back(b);
+                impl_->bufs.push_back(b);
+                r.chunks->push_back(b);
+            }
+            cleanup_up();
+            if (ok && r.chunks && r.chunks->size() == (size_t)n_chunks) return r;
+            // partial failure: drop what was made and fall back to sysmem staging
+            for (BufferImpl* sb : top->subs) {
+                if (sb->buf) vkDestroyBuffer(i.dev, sb->buf, nullptr);
+                if (sb->mem) vkFreeMemory(i.dev, sb->mem, nullptr);
+                if (sb->mem_type != UINT32_MAX) {
+                    uint32_t h = i.mem_props.memoryTypes[sb->mem_type].heapIndex;
+                    if (h < i.heap_used.size())
+                        i.heap_used[h] =
+                            (i.heap_used[h] > sb->alloc_size)
+                                ? i.heap_used[h] - sb->alloc_size
+                                : 0;
+                }
+                auto it = std::find(i.bufs.begin(), i.bufs.end(), sb);
+                if (it != i.bufs.end()) i.bufs.erase(it);
+                delete sb;
+            }
+            delete top;
+            r = Buffer{};
         }
         Buffer a = alloc(bytes);
         std::memcpy(a.ptr, page_aligned, bytes);
@@ -432,8 +915,29 @@ void Context::free(Buffer& b) {
     if (!b.handle) return;
     Impl& i = *impl_;
     BufferImpl* bi = (BufferImpl*)b.handle;
-    vkDestroyBuffer(i.dev, bi->buf, nullptr);
+    for (BufferImpl* sub : bi->subs) {
+        if (sub->buf) vkDestroyBuffer(i.dev, sub->buf, nullptr);
+        if (sub->mem) vkFreeMemory(i.dev, sub->mem, nullptr);
+        if (sub->mem_type != UINT32_MAX) {
+            uint32_t h = i.mem_props.memoryTypes[sub->mem_type].heapIndex;
+            if (h < i.heap_used.size())
+                i.heap_used[h] =
+                    (i.heap_used[h] > sub->alloc_size) ? i.heap_used[h] - sub->alloc_size : 0;
+        }
+        auto sit = std::find(i.bufs.begin(), i.bufs.end(), sub);
+        if (sit != i.bufs.end()) i.bufs.erase(sit);
+        delete sub;
+    }
+    bi->subs.clear();
+    if (bi->buf) vkDestroyBuffer(i.dev, bi->buf, nullptr);
     if (bi->mem) vkFreeMemory(i.dev, bi->mem, nullptr);
+    else if (bi->mapped && !bi->subs.empty()) ::free(bi->mapped);
+    if (bi->mem_type != UINT32_MAX) {
+        uint32_t h = i.mem_props.memoryTypes[bi->mem_type].heapIndex;
+        if (h < i.heap_used.size())
+            i.heap_used[h] =
+                (i.heap_used[h] > bi->alloc_size) ? i.heap_used[h] - bi->alloc_size : 0;
+    }
     allocated_ -= b.bytes;
     auto it = std::find(i.bufs.begin(), i.bufs.end(), bi);
     if (it != i.bufs.end()) i.bufs.erase(it);
