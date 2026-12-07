@@ -101,5 +101,17 @@
  "q442": "Herunterladen",
  "q443": "Jetzt nicht",
  "q444": "{0} (Download {1} GB)",
- "q445": "Das Lesen von Bildern kommt für diese Version später."
+ "q445": "Das Lesen von Bildern kommt für diese Version später.",
+ "q446": "Die Grafikkarte erscheint hier, sobald die Engine dieses Modells heruntergeladen ist. Sie kommt mit dem Modell.",
+ "q447": "Erneut vorbereiten & laden",
+ "q448": "Diese Einstellungen wurden auf einer älteren Engine abgestimmt und werden deshalb noch nicht verwendet. Eine kurze Prüfung (etwa 2 Minuten) macht sie wieder nutzbar.",
+ "q449": "Einstellungen zurücksetzen",
+ "q450": "Einstellungen dieses Modells zurücksetzen?",
+ "q451": "Meine Einstellungen behalten",
+ "q452": "Zurücksetzen und neu vorbereiten",
+ "q453": "Es wird geprüft, was ein Zurücksetzen ändert…",
+ "q454": "Ihre Modelldateien bleiben auf diesem Computer.",
+ "q455": "Download-Quelle",
+ "q456": "Woher Modelldateien kommen, wenn Hugging Face und ModelScope dieselbe Datei haben. Automatisch misst beide einige Sekunden lang und nimmt die schnellere. Jede Datei wird gegen dieselbe SHA-256-Prüfsumme geprüft, egal von welcher Seite sie stammt. Gilt für den nächsten Download.",
+ "q457": "Automatisch (die schnellere Quelle)"
 }
