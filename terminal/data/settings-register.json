@@ -57740,6 +57740,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_GU_RPW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7229,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": "value",
+   "code_default": "4",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "",
+   "first_date": "",
+   "since": "",
+   "last_commit": "",
+   "last_date": "",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Rows per warp (1, 2, or default 4) for s27_gu_kernel on Qwen3.6/4-35B-A3B geometry (n_embd=2048, n_ff=512, d_type=13); 1 raises wave occupancy on wide-CU RDNA3 GPUs (e.g. 96-CU RX 7900 XTX).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_HIP_NO_CHUNK",
    "backends": [
     "hip"
