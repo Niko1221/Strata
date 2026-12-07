@@ -7,6 +7,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -1982,7 +1983,7 @@ bool df2_dev_is_sm120(int dev) {
             (void) cudaGetLastError();
             return false;
         }
-        return strata::is_sm120(maj, mnr);
+        return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // the measured desktop SKUs (strata/core/nv8211.hpp)
     });
 }
 #endif

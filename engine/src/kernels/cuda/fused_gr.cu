@@ -2,6 +2,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -6485,7 +6486,7 @@ static int hc_wide_fused_mode() {
         int ma = 0, mi = 0;
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::is_sm120(ma, mi) && !strata::qwen_defaults_026();
+                        strata::is_sm120(ma, mi) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);
         if (!ok) (void) cudaGetLastError();
         dev_ok[dev] = ok ? 1 : -1;
     }

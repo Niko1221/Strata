@@ -32,6 +32,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/rdna23_opt.hpp"
@@ -4252,7 +4253,7 @@ int il_pf_table(int type, int ncols, int n_out) {
 }
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
 bool il_pf_default_on(int type, int ncols) {
-    if (g_tune_rows != 0 || il_cc() != 1201 || strata::qwen_defaults_026() || !strata::sm120_series()) return false;
+    if (g_tune_rows != 0 || il_cc() != 1201 || strata::qwen_defaults_026() || !strata::sm120_series() || !strata::nv8211_current()) return false;
     static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");
     if (!own120) return false;
     for (const IlEnvRow& e : il_env_rows())

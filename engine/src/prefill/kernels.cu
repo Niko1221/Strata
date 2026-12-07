@@ -9,6 +9,7 @@
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/per_device_flag.hpp"
+#include "strata/core/nv8211.hpp"
 #include "strata/core/device_error_exit.hpp"
 
 #include <cuda_fp16.h>
@@ -127,7 +128,7 @@ bool is_desktop_sm120() {
         int mj = 0, mn = 0;
         const bool good = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                           cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                          strata::cc_of(mj, mn) == 120;
+                          strata::cc_of(mj, mn) == 120 && strata::nv8211_device(d);   // the measured desktop SKUs (strata/core/nv8211.hpp)
         cudaGetLastError();
         return good;
     });
@@ -1712,7 +1713,7 @@ int gdn_tc_tiles() {
         const char* v = std::getenv("STRATA_GDN_TC_TILES4");
         return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
-    const bool tiles4 = tiles4_env >= 0 ? (tiles4_env != 0) : (cc_of_dev[dev] == 120);
+    const bool tiles4 = tiles4_env >= 0 ? (tiles4_env != 0) : (cc_of_dev[dev] == 120 && strata::nv8211_device(dev));
     return tiles4 && sms_of[dev] >= 4 * HV ? 4 : sms_of[dev] >= 2 * HV ? 2 : 1;
 }
 // the output norm's operands, when the split scan fuses it (see gdn_tc_scan_kernel NORM)
@@ -2713,7 +2714,7 @@ static bool gdn_norm_warp_ok() {
             cc_of_dev[dev] = strata::cc_of(mj, mn);
         }
     }
-    return cc_of_dev[dev] == 120;
+    return cc_of_dev[dev] == 120 && strata::nv8211_device(dev);
 }
 #endif
 

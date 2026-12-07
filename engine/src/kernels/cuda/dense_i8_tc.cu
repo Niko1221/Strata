@@ -16,6 +16,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
@@ -2487,7 +2488,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
             const bool cc_ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                                cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
             if (!cc_ok) (void) cudaGetLastError();
-            const bool sm120_pdl = cc_ok && strata::sm120_default(ma, mi) && !strata::qwen_defaults_026() && pdl_supported();
+            const bool sm120_pdl = cc_ok && strata::sm120_default(ma, mi) && !strata::qwen_defaults_026() && pdl_supported() && strata::nv8211_device(dev);
             v = sm120_pdl ? 2 : 1;
         }
         ready[dev].store(v, std::memory_order_release);
