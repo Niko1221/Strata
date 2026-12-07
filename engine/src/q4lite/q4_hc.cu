@@ -7,6 +7,7 @@
 // All arithmetic is float32 with the same operations as the separate kernels; only the summation order of the GEMV differs from Ling's (as gemv_s8_split).
 #include "q4_hc.hpp"
 #include "q4_bw.hpp"
+#include "q4_gemv.hpp"
 
 #include "ling32_dev.cuh"
 #include "ling32_kernels.hpp"
