@@ -25,6 +25,15 @@
 #include <initializer_list>
 #include <stdexcept>
 
+#if defined(STRATA_OWN_CPU_QUANT)
+#include "strata/quant/act.hpp"
+#include "strata/quant/dequant.hpp"
+#define STRATA_DF2_Q4_HEAD 1
+#elif defined(STRATA_NATIVE_EXPERTS)
+#include "ggml.h"
+#define STRATA_DF2_Q4_HEAD 1
+#endif
+
 namespace strata::core {
 namespace {
 
@@ -38,6 +47,27 @@ bool mapped(size_t bytes, void** h, void** d) {
 }
 
 constexpr int GGML_Q8_0 = 8;
+constexpr int GGML_Q4_0 = 2;
+
+#ifdef STRATA_DF2_Q4_HEAD
+bool df2_to_float(int type, const void* src, float* dst, int64_t n) {
+#if defined(STRATA_OWN_CPU_QUANT)
+    return strata::quant::dequant_row((strata::quant::Type) type, src, dst, n);
+#else
+    const auto* t = ggml_get_type_traits((ggml_type) type);
+    if (t == nullptr || t->to_float == nullptr) return false;
+    t->to_float(src, dst, n);
+    return true;
+#endif
+}
+void df2_quant_q4_0(const float* x, void* dst, int64_t n) {
+#if defined(STRATA_OWN_CPU_QUANT)
+    strata::quant::quantize_q4_0_ref(x, dst, n);
+#else
+    ggml_quantize_chunk(GGML_TYPE_Q4_0, x, dst, 0, 1, n, nullptr);
+#endif
+}
+#endif
 
 }  // namespace
 
@@ -568,9 +598,53 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-    if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
+    int bind_head_type = head->type();
+    int64_t bind_row_bytes = row_bytes;
+    const char* head_q4_env = std::getenv("STRATA_DF2_HEAD_Q4");
+    const bool want_head_q4 = head_q4_env != nullptr && head_q4_env[0] == '1';
+    if (want_head_q4 && !vocab.empty() && !dhead_shared_ && dhead_ != nullptr && bind_head_type != GGML_Q4_0) {
+#ifdef STRATA_DF2_Q4_HEAD
+        const size_t in_row = (size_t) row_bytes;
+        const size_t out_row = (size_t) (N_ / 32) * 18;
+        const size_t n_rows = vocab.size();
+        std::vector<uint8_t> src(n_rows * in_row), dst(n_rows * out_row);
+        if (cudaMemcpy(src.data(), dhead_, src.size(), cudaMemcpyDeviceToHost) == cudaSuccess) {
+            std::vector<float> row((size_t) N_);
+            bool qok = true;
+            for (size_t r = 0; r < n_rows; ++r) {
+                if (!df2_to_float(bind_head_type, src.data() + r * in_row, row.data(), N_)) { qok = false; break; }
+                df2_quant_q4_0(row.data(), dst.data() + r * out_row, N_);
+            }
+            if (qok) {
+                uint8_t* q4_buf = nullptr;
+                if (cudaMalloc((void**) &q4_buf, dst.size()) == cudaSuccess &&
+                    cudaMemcpy(q4_buf, dst.data(), dst.size(), cudaMemcpyHostToDevice) == cudaSuccess) {
+                    cudaFree(dhead_);
+                    vram_ -= (uint64_t) (n_rows * in_row);
+                    dhead_ = q4_buf;
+                    vram_ += (uint64_t) dst.size();
+                    hw = dhead_;
+                    bind_head_type = GGML_Q4_0;
+                    bind_row_bytes = (int64_t) out_row;
+                    std::fprintf(stderr, "strata dflash2: STRATA_DF2_HEAD_Q4=1: draft head requantized to Q4_0 (%.1f MiB, was %.1f MiB)\n",
+                                 (double) dst.size() / 1048576.0, (double) src.size() / 1048576.0);
+                } else if (q4_buf) {
+                    cudaFree(q4_buf);
+                }
+            }
+        }
+#endif
+    } else if (bind_head_type == 14 && !dhead_shared_ && dhead_ != nullptr && kernels::native_q6_k_packed_enabled()) {
+        const char* q6p = std::getenv("STRATA_DF2_HEAD_Q6P");
+        if (q6p != nullptr && q6p[0] == '1') {
+            kernels::native_q6_k_pack(dhead_, N_, (int) head_rows, "DFlash2 draft head");
+        }
+    }
+    if (!bind_raw(embed, hw, bind_head_type, head_rows, vocab, err)) return false;
     std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+                 (double) (n_dvocab_ * bind_row_bytes) / 1048576.0,
+                 dhead_shared_ ? ", the MTP drafter's copy, no second one" : (bind_head_type == GGML_Q4_0 ? ", Q4_0" : ""),
+                 (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
