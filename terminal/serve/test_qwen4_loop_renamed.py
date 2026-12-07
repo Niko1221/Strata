@@ -40,6 +40,7 @@ class TheBuildOfAConfig(unittest.TestCase):
         self.assertEqual(F.build_of_config(dict(GGUF, model_name="x")), "UD-IQ3_XXS")                           # a quant's trunk view
         self.assertEqual(F.build_of_config(dict(STRATA, model_name="qwen4-35b-a3b-compact")), "Compact")         # a name that names a build wins, as before
         self.assertEqual(F.build_of_config(dict(STRATA, model_name="x"), ["--model", "C:/m/Qwen4-35B-A3B-Balanced.strata"]), "Balanced")      # the arguments of THIS start
+        self.assertEqual(F.build_of_config({"model_name": "qwen4-35b-a3b-custom-gsq-rco-iq3-xxs", "args": ["--native", "C:/m/Own-main-weights.gguf"]}), F.GGUF_BUILD)   # a custom-label GGUF (#8472, #8092)
         self.assertIsNone(F.build_of_config({"model_name": "other", "args": ["--model", "C:/m/other.strata"]}))
         self.assertIsNone(F.build_of_config(None))
         self.assertIsNone(F.build_of_config({}))
@@ -105,6 +106,27 @@ class LoopSurvivesARename(unittest.TestCase):
             args = K.strata_engine_args({**STRATA, F.LOOP_CONFIG_KEY: str(self.loop)}, None, announce=True)
         self.assertNotIn("--loop-adapter", args)
         self.assertEqual(sum(F.loop_coming_note("Ultra", "cuda") in str(c) for c in printed.call_args_list), 1)
+
+
+class DraftLayerSurvivesACustomName(unittest.TestCase):
+    """#8472, #8092: a GGUF of the person's own (setup --custom-label: model_name qwen4-35b-a3b-custom-<label>, files with their own names) lost its draft layer, and the log blamed a missing file."""
+
+    def test_the_runtime_folder_is_taken_and_the_flags_are_added(self):
+        with tempfile.TemporaryDirectory() as d:
+            rt = Path(d) / "mtp-rt"
+            rt.mkdir()
+            (rt / "dense.bin").write_bytes(b"d")
+            (rt / "experts.bin").write_bytes(b"e")
+            cfg = {**GGUF, "model_name": "qwen4-35b-a3b-custom-gsq-rco-iq3-xxs", F.MTP_CONFIG_KEY: str(rt), "drafting": "mtp",
+                   "args": ["--native", "C:/m/IST-main-weights.gguf", "--native-dense-gguf", "C:/m/IST-main-weights.gguf", "--ple-gguf", "C:/m/IST-PLE-table.gguf", "--spec", "2", "--max-context", "32768"]}
+            with mock.patch("builtins.print") as printed:
+                args = K.extra_args(cfg, list(cfg["args"]), None, announce=True)
+            self.assertEqual(args[args.index("--mtp") + 1], str(rt))
+            self.assertEqual(args[args.index("--spec") + 1], "3")
+            self.assertEqual(args.count("--spec"), 1)
+            self.assertFalse([c for c in printed.call_args_list if "not complete" in str(c)])
+            named = {**cfg, "model_name": "qwen4-35b-a3b-ud-q4_k_xl"}                 # the shipped name: the same start
+            self.assertEqual(K.extra_args(named, list(named["args"]), None, announce=False), args)
 
 
 class LaunchKeepsTheKey(unittest.TestCase):

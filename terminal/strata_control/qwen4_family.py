@@ -1154,7 +1154,12 @@ def build_of_config(cfg, args=None) -> str | None:
     if named:
         return named
     path = model_arg(args if args is not None else cfg.get("args"))
-    return build_of_file(path) or build_of_gguf_file(path)
+    named = build_of_file(path) or build_of_gguf_file(path)
+    if named:
+        return named
+    if str(path or "").lower().endswith(".gguf"):             # a GGUF of the person's own (an imported or custom-label build): the engine of the GGUF builds, as the app host reads it (qwen4.mjs qwen4BuildOfConfig)
+        return GGUF_BUILD
+    return None
 
 
 def build_of_file(path) -> str | None:
