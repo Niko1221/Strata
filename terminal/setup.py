@@ -10204,10 +10204,11 @@ def shape_engine_cuda_defs(gpu: dict, toolkit, yes: bool) -> list:
 
 
 def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool = False) -> Path | None:
-    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`) locally from `engine/` when `--build` is passed (#6588).
+    """Compile a shape engine (`hy4` -> `strata-hy4`, `inkling2` -> `strata-inkling`, `ling32` -> `strata-ling32`, `q4_lite` -> `strata` and its
+    standalone host `strata-q4-lite`) locally from `engine/` when `--build` is passed (#6588).
     Returns the installed engine directory containing the built executable + `BUILD.json`, or None if unsupported."""
     from strata_control import shape_engine
-    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+    if shape not in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.Q4_LITE_SHAPE):
         return None
     src = engine_src()
     if not (src / "CMakeLists.txt").is_file():
@@ -10230,6 +10231,13 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
         else:
             cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
         target = "strata-hy4"
+    elif shape == shape_engine.Q4_LITE_SHAPE:
+        cfg_cmd += ["-DSTRATA_GEOMETRY=q4_lite", "-DSTRATA_BUILD_TESTS=OFF"]      # the feed package's geometry (tools/packaging/shape_build.sh with SHAPE=q4_lite)
+        if hip:
+            cfg_cmd += ["-DSTRATA_ENABLE_HIP=ON", "-DSTRATA_ENABLE_CUDA=OFF"]    # the AMD package builds it with these (tools/packaging/build_hip_linux.sh)
+        else:
+            cfg_cmd += ["-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF", *shape_engine_cuda_defs(gpu, cuda_tk, yes)]
+        target = "strata"
     elif shape == shape_engine.LING32_SHAPE:
         cfg_cmd += ["-DSTRATA_BUILD_LING32=ON", "-DSTRATA_BUILD_HY4=OFF", "-DSTRATA_BUILD_INKLING=OFF", "-DSTRATA_BUILD_TESTS=OFF"]
         cfg_cmd += ["-DLING32_CUDA=ON", "-DSTRATA_ENABLE_CUDA=ON", "-DSTRATA_ENABLE_HIP=OFF"]       # NVIDIA only for now (P4 brings the other backends)
@@ -10259,6 +10267,8 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     shutil.copy2(built, dst)
     if not WIN:
         dst.chmod(dst.stat().st_mode | 0o755)
+    if shape == shape_engine.Q4_LITE_SHAPE:
+        build_q4lite_host(src, build_dir, out_dir, hip=hip, gpu=gpu)
     meta = {"version": "local", "backend": "hip" if hip else ("metal" if sys.platform == "darwin" else "cuda"),
             "source": "local", "shape": shape, "entrypoint": exe_name}
     (out_dir / "BUILD.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
@@ -10266,17 +10276,54 @@ def build_shape_engine(shape: str, gpu: dict, hip: bool, cuda_tk=None, yes: bool
     return out_dir
 
 
+def build_q4lite_host(src: Path, build_dir: Path, out_dir: Path, *, hip: bool, gpu: dict) -> Path | None:
+    """`strata-q4-lite`, the standalone host of the owner's .strata files: it is its own CMake project (engine/src/q4lite), which the main engine
+    CMake does not build, so a local q4_lite build makes it here the way the feed's packages do (tools/packaging/build_cuda_linux.sh, build_hip_linux.sh).
+    A tree without the project keeps the GGUF engine only: a .strata build then starts after an engine update."""
+    proj = src / "src" / "q4lite"
+    if not (proj / "CMakeLists.txt").is_file():
+        return None
+    cmake = shutil.which("cmake")
+    cfg = [cmake, "-S", str(proj), "-B", str(build_dir.parent / "build-q4lite"), "-DCMAKE_BUILD_TYPE=Release",
+           "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1"]
+    if ninja := shutil.which("ninja"):
+        cfg += ["-G", "Ninja"]
+    archs = ";".join(str(a) for a in (gpu or {}).get("archs") or [])       # CUDA compute capabilities or AMD gfx names, as the card probe reports them
+    if hip:
+        cfg += ["-DQ4LITE_HIP=ON"]                                        # without it the project configures the CUDA variant (Q4LITE_HIP_ARCH is read only under it)
+        if archs:
+            cfg += [f"-DQ4LITE_HIP_ARCH={archs}"]
+    elif archs:
+        cfg += [f"-DQ4LITE_CUDA_ARCH={archs}"]
+    say("  compiling strata-q4-lite locally (the standalone host of the .strata builds) ...")
+    run(cfg)
+    run([cmake, "--build", str(build_dir.parent / "build-q4lite"), "--target", "strata-q4-lite"])
+    built = build_dir.parent / "build-q4lite" / "strata-q4-lite"
+    if not built.is_file():
+        warn(f"strata-q4-lite was not found after its build ({built}): the .strata builds start after an engine update")
+        return None
+    dst = out_dir / "strata-q4-lite"
+    shutil.copy2(built, dst)
+    if not WIN:
+        dst.chmod(dst.stat().st_mode | 0o755)
+    ok(f"built strata-q4-lite locally: {dst}")
+    return dst
+
+
 def shape_engine_step(a, gpu, vision, *, hip: bool = False, cuda_tk=None):
     """Step 4 for a model that runs on the engine of its own shape (a Qwen4 model whose geometry is not Flash-Next's: strata_control/shape_engine.py). That engine is a
-    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4` / `strata-inkling` locally (#6588)."""
+    separate component next to the Strata engine (shape_engine_fetch); with `--build` outside CONTROL mode, compiles `strata-hy4`, `strata-inkling`, `strata-ling32` or the
+    q4_lite engine (`strata` plus `strata-q4-lite`) locally (#6588)."""
     shape = SHAPE_ENGINE["shape"]
     llama = llama_cpp_if_here()
     if getattr(a, "build", False) and not CONTROL:
         from strata_control import shape_engine
-        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE):
+        if shape in (shape_engine.HY4_SHAPE, shape_engine.INKLING_SHAPE, shape_engine.LING32_SHAPE, shape_engine.Q4_LITE_SHAPE):
             eng = build_shape_engine(shape, gpu, hip, cuda_tk, getattr(a, "yes", False))
             if eng is not None:
                 exe_path = eng / shape_engine.exe_name(shape)
+                if SHAPE_ENGINE.get("program") and (eng / SHAPE_ENGINE["program"]).is_file():
+                    exe_path = eng / SHAPE_ENGINE["program"]     # a .strata build runs on the component's standalone host (strata-q4-lite), not on the GGUF `strata`
                 SHAPE_ENGINE["local_exe"] = str(exe_path)
                 meta = json.loads((eng / "BUILD.json").read_text(encoding="utf-8"))
                 lib_dirs = cuda_lib_dirs(cuda_tk) if (not hip and not sys.platform == "darwin") else []

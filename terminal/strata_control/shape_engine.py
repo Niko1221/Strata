@@ -128,6 +128,8 @@ def reference(shape: str) -> str:
 #: through the signed feed, named by the run config's exe "component:strata-hy4" / "component:strata-inkling") but not a compile of the Qwen Strata engine: each has its own
 #: program (`strata-hy4`, `strata-inkling`) and no Qwen geometry, so it identifies itself with `--version` / `--info`.
 HY4_SHAPE = "hy4"
+#: Qwen Qwen4-35B-A3B runs on the Strata engine compiled at the q4_lite geometry (component strata-q4-lite, GGUF and .strata builds).
+Q4_LITE_SHAPE = "q4_lite"
 INKLING_SHAPE = "inkling2"
 #: inclusionAI Ling-3.2-Air is the third one (`strata-ling32`, component id strata-ling32 by the general rule): own program, no Qwen geometry, `--version` names it.
 LING32_SHAPE = "ling32"
