@@ -3683,6 +3683,7 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
             o.pipeline_windows = 0;
         }
+        if (o.pipeline_windows >= 2) strata::spin_cpu_or_pipe_waits_expected(true);   // #5219 / #5370: stage-1 inter-GPU handoff outlasts 20,000 reads
     }
     // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
     // head, made on its device before the host arena is mapped (as the drafter below, for the same WDDM reason)

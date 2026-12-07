@@ -933,6 +933,7 @@ bool Verifier::init(const WeightTable &wt, const ModelGeometry &g,
     // sized for, so the bound goes up whenever the host can be asked (h_res_ present) or must be (not all resident). The flag is
     // process-wide (a stage of a --layer-split run raises it for every device) and spin_max() no longer freezes its answer.
     if (!all_resident_ || h_res_ != nullptr) strata::spin_host_waits_expected(true);
+    if (!all_resident_ && !device_plan_) strata::spin_cpu_or_pipe_waits_expected(true);
     // (halo's STRATA_VERIFY_RESIDENT=1 is this window's all_resident_ graph above, which 0.1.39 has on by default)
     if (g_qfuse()) {   // S26: the HC read's q8_1 group counters, zeroed once (each launch leaves them zero)
         if (DPCT_CHECK_ERROR(qcnt_ = sycl::malloc_device<unsigned int>(
