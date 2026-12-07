@@ -26,9 +26,9 @@ def families() -> tuple:
 
 
 def can_set_up(family: str, family_def: dict | None = None) -> bool:
-    """An Arc run config can be written for this family: one of families(), a native .strata family (Hy4-Flash, Inkling-2-Mini), or a model of the signed feed."""
+    """An Arc run config can be written for this family: one of families(), a native .strata family (Hy4-Flash, Inkling-2-Mini, Qwen4-35B-A3B), or a model of the signed feed."""
     fd = family_def or {}
-    return family in families() or family in ("hy4-flash", "inkling-2-mini") or bool(fd.get("feed") or fd.get("hy4") or fd.get("inkling"))
+    return family in families() or family in ("hy4-flash", "inkling-2-mini", "qwen4-35b-a3b") or bool(fd.get("feed") or fd.get("hy4") or fd.get("inkling") or fd.get("qwen4"))
 
 
 def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
@@ -42,14 +42,14 @@ def model_files_in(folder, family: str, family_def: dict | None = None) -> list:
 
 
 def can_download(family: str, model: str | None = None, family_def: dict | None = None, platform: str | None = None) -> bool:
-    """Does Strata download this model's files for an Intel Arc card on this PC.  Ling-3.2-Air, Inkling-2-Mini and Hy4-Flash download through their own installs (setup.py install_ling32_air / install_inkling2 /
-    install_hy4_flash, the same steps as for NVIDIA and AMD) wherever their Arc route runs.  The GGUF families (Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth) download from the pinned sources of setup.py
+    """Does Strata download this model's files for an Intel Arc card on this PC.  Ling-3.2-Air, Inkling-2-Mini, Hy4-Flash and Qwen4-35B-A3B download through their own installs (setup.py install_ling32_air / install_inkling2 /
+    install_hy4_flash / install_qwen4, the same steps as for NVIDIA and AMD) wherever their Arc route runs.  The GGUF families (Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth) download from the pinned sources of setup.py
     (fetch_gguf_shards) where their Arc route runs for this pack: Linux every pack, Windows the gated ones (QWEN_SYCL_WINDOWS_PACKS, only the qwen and coder families); a model of the signed feed has no such
     source here and stays on "use your own files".  Never raises."""
     try:
         fd = family_def or {}
         kind = ("ling32" if family == "ling-3.2-air" or fd.get("ling32") else "inkling" if family == "inkling-2-mini" or fd.get("inkling")
-                else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen")
+                else "hy4" if family == "hy4-flash" or fd.get("hy4") else "qwen4" if family == "qwen4-35b-a3b" or fd.get("qwen4") else "qwen")
         if kind != "qwen":
             return route_here(kind, platform)
         if fd.get("feed"):
@@ -69,6 +69,7 @@ def supported_here(platform: str | None = None) -> bool:
 INKLING_SYCL_WINDOWS_SHIPPED = True
 QWEN_SYCL_WINDOWS_SHIPPED = True
 HY4_SYCL_WINDOWS_SHIPPED = False
+QWEN4_SYCL_WINDOWS_SHIPPED = True
 #: The Qwen packs that ship on Windows Intel, each with its drafting (QFN-B70's gates on the B70 with the shipping package, coordinator decision 2026-12-03): Coder IQ1_M is bit-identical to the first Windows build on
 #: 7 of 7 prompts with --spec 2 and with spec off, so it runs with --spec 2 and the suffix drafter on (True; 64 tok/s decode).  IQ2_XS and IQ3_S are deterministic (45-51 and 39-45 tok/s) but --spec 2 with the drafter
 #: is not bit-equal to plain decode on them (near-tie flips from token 56 to 185), so they run plain: False = `--spec 2 --suffix-draft 0` (the engine refuses a native pack without a spec window, T >= 2; with the suffix drafter
@@ -92,7 +93,7 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
             return False
         from strata_control import ling32_family
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
-                "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
+                "qwen4": bool(QWEN4_SYCL_WINDOWS_SHIPPED), "qwen": bool(QWEN_SYCL_WINDOWS_SHIPPED)}.get(kind, False)
     except Exception:                                          # noqa: BLE001
         return False
 
@@ -106,9 +107,9 @@ def cards_supported_here(platform: str | None = None) -> bool:
 
 
 def family_kind(md: dict | None) -> str:
-    """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4" or "qwen" (every other family)."""
+    """The route kind of a model-table entry (strata_mcp): "ling32", "inkling", "hy4", "qwen4" or "qwen" (every other family)."""
     md = md or {}
-    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen"
+    return "ling32" if md.get("ling32") else "inkling" if md.get("inkling") else "hy4" if md.get("hy4") else "qwen4" if md.get("qwen4") else "qwen"
 
 
 def windows_arc_cards(adapters=None) -> list[dict]:

@@ -136,7 +136,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8778,
+     "line": 8793,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -567,7 +567,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1485,
+     "line": 1487,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -609,7 +609,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1429,
+     "line": 1431,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -725,7 +725,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1419,
+     "line": 1421,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1260,25 +1260,25 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 240,
+     "line": 241,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 240,
+     "line": 241,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1910,
+     "line": 1907,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1910,
+     "line": 1907,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1480,13 +1480,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6569,
+     "line": 6584,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6569,
+     "line": 6584,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1679,7 +1679,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 768,
+     "line": 769,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -1915,7 +1915,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3916,
+     "line": 3919,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2334,7 +2334,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1491,
+     "line": 1497,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2417,7 +2417,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11518,
+     "line": 11533,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2632,13 +2632,13 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1281,
+     "line": 1287,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3431,
+     "line": 3437,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2681,7 +2681,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4451,
+     "line": 4455,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -2772,7 +2772,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4418,
+     "line": 4422,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4033,7 +4033,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 962,
+     "line": 963,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4075,7 +4075,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11687,
+     "line": 11702,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4144,13 +4144,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 426,
+     "line": 427,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14364,
+     "line": 14379,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4413,13 +4413,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11128,
+     "line": 11143,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11201,
+     "line": 11216,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4687,7 +4687,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3165,
+     "line": 3171,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -4799,13 +4799,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/copy_queue.cpp",
-     "line": 77,
+     "line": 33,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/copy_queue.cpp",
-     "line": 95,
+     "line": 46,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5471,7 +5471,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 404,
+     "line": 405,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5535,7 +5535,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5447,
+     "line": 5450,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5601,7 +5601,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14221,
+     "line": 14236,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5713,7 +5713,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4003,
+     "line": 4006,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5819,7 +5819,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2979,
+     "line": 2985,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -5831,31 +5831,31 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1332,
+     "line": 1329,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4881,
+     "line": 4884,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5372,
+     "line": 5375,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5684,
+     "line": 5687,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5886,
+     "line": 5889,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -5981,7 +5981,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11796,
+     "line": 11811,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6060,7 +6060,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1050,
+     "line": 1051,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -6255,7 +6255,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/xmx_dense_gemm.dp.cpp",
-     "line": 396,
+     "line": 412,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6288,7 +6288,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/xmx_dense_gemm.dp.cpp",
-     "line": 403,
+     "line": 419,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6321,7 +6321,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/xmx_dense_gemm.dp.cpp",
-     "line": 387,
+     "line": 394,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6849,7 +6849,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
-     "line": 195,
+     "line": 239,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -6875,6 +6875,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_ATTN_CAUSAL",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_dflash2_sy.cu",
+     "line": 321,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "research",
+   "owner": "sycl",
+   "note": "Optional causal-mask toggle inside the SYCL DFlash2 draft block attention kernel (default off: full block attention matches the trained DFlash2 drafter).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_ATTN_CHUNK",
    "backends": [
     "sycl"
@@ -6882,7 +6910,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
-     "line": 197,
+     "line": 241,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7330,7 +7358,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/dflash2.dp.cpp",
-     "line": 718,
+     "line": 774,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7483,7 +7511,7 @@
     },
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 216,
+     "line": 232,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7597,7 +7625,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7967,
+     "line": 7982,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7761,7 +7789,7 @@
     },
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 215,
+     "line": 231,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -7816,13 +7844,13 @@
     },
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 593,
+     "line": 608,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 696,
+     "line": 711,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8150,19 +8178,19 @@
     },
     {
      "file": "engine/sycl/src/core/dflash2.cpp",
-     "line": 161,
+     "line": 174,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7968,
+     "line": 7983,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12976,
+     "line": 12991,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8473,7 +8501,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5831,
+     "line": 5846,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -8658,7 +8686,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 190,
+     "line": 191,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -8730,13 +8758,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4490,
+     "line": 4726,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4490,
+     "line": 4726,
      "backend": "sycl",
      "fn": "lanes_env"
     }
@@ -8923,7 +8951,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1960,
+     "line": 1957,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9002,7 +9030,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14232,
+     "line": 14247,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9118,7 +9146,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3886,
+     "line": 3889,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9184,7 +9212,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14184,
+     "line": 14199,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -9224,7 +9252,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2861,
+     "line": 2860,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10075,7 +10103,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 3938,
+     "line": 4174,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -10135,7 +10163,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7791,
+     "line": 8029,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10201,7 +10229,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7792,
+     "line": 8030,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10257,13 +10285,13 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7612,
+     "line": 7850,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7757,
+     "line": 7995,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10422,7 +10450,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4775,
+     "line": 4790,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10649,7 +10677,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5436,
+     "line": 5451,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10684,7 +10712,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5328,
+     "line": 5343,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10726,7 +10754,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11814,
+     "line": 11829,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -10801,7 +10829,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11823,
+     "line": 11838,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -11314,7 +11342,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1702,
+     "line": 1708,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -13638,7 +13666,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7769,
+     "line": 8007,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -13678,7 +13706,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1536,
+     "line": 1533,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14597,7 +14625,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 421,
+     "line": 422,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -14965,13 +14993,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4487,
+     "line": 4723,
      "backend": "sycl",
      "fn": "lanes_env"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4528,
+     "line": 4764,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -16565,7 +16593,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 399,
+     "line": 400,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -17170,7 +17198,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 381,
+     "line": 382,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -17606,7 +17634,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 276,
+     "line": 277,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -17957,7 +17985,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 255,
+     "line": 256,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -18714,7 +18742,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 7895,
+     "line": 8133,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -18883,7 +18911,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 300,
+     "line": 301,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -19104,7 +19132,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2282,
+     "line": 2287,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -23460,7 +23488,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/esimd_moe.dp.cpp",
-     "line": 995,
+     "line": 1099,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -23569,7 +23597,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/esimd_moe.dp.cpp",
-     "line": 1087,
+     "line": 1191,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -23604,7 +23632,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/esimd_moe.dp.cpp",
-     "line": 1009,
+     "line": 1113,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -23639,7 +23667,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/esimd_moe.dp.cpp",
-     "line": 999,
+     "line": 1103,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -23888,7 +23916,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/esimd_moe.dp.cpp",
-     "line": 1005,
+     "line": 1109,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -23930,7 +23958,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3783,
+     "line": 3786,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -24085,7 +24113,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3675,
+     "line": 3678,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -35158,7 +35186,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6512,
+     "line": 6750,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -35508,7 +35536,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 3958,
+     "line": 4194,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -35553,7 +35581,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 3965,
+     "line": 4201,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -35942,13 +35970,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4527,
+     "line": 4763,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4527,
+     "line": 4763,
      "backend": "sycl",
      "fn": "lanes_env"
     }
@@ -35988,7 +36016,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5935,
+     "line": 6171,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36649,7 +36677,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4326,
+     "line": 4330,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36691,7 +36719,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6858,
+     "line": 6873,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36764,7 +36792,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4338,
+     "line": 4342,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36804,7 +36832,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6856,
+     "line": 6871,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36863,7 +36891,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3625,
+     "line": 3628,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -36988,7 +37016,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2733,
+     "line": 2730,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37114,13 +37142,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2584,
+     "line": 2583,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8249,
+     "line": 8264,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -37164,7 +37192,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 914,
+     "line": 915,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -38619,7 +38647,7 @@
     },
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 39,
+     "line": 45,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -38630,11 +38658,11 @@
    "engine_sets": [
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 40
+     "line": 46
     },
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 47
+     "line": 60
     }
    ],
    "engine_defaults": [],
@@ -40083,7 +40111,7 @@
     },
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 35,
+     "line": 41,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40094,11 +40122,11 @@
    "engine_sets": [
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 36
+     "line": 42
     },
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 45
+     "line": 58
     }
    ],
    "engine_defaults": [],
@@ -40137,7 +40165,7 @@
     },
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 37,
+     "line": 43,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40148,11 +40176,11 @@
    "engine_sets": [
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 38
+     "line": 44
     },
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 46
+     "line": 59
     }
    ],
    "engine_defaults": [],
@@ -40438,7 +40466,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 165,
+     "line": 166,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40537,7 +40565,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5512,
+     "line": 5527,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40582,7 +40610,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 131,
+     "line": 132,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40673,7 +40701,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 132,
+     "line": 133,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40713,7 +40741,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 133,
+     "line": 134,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40832,7 +40860,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2965,
+     "line": 2971,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40895,13 +40923,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11339,
+     "line": 11354,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11367,
+     "line": 11382,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40950,7 +40978,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11371,
+     "line": 11386,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -40990,7 +41018,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 3144,
+     "line": 3150,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41037,7 +41065,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5851,
+     "line": 5866,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41083,7 +41111,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5865,
+     "line": 5880,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -41168,13 +41196,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11781,
+     "line": 11796,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14142,
+     "line": 14157,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -42797,7 +42825,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8226,
+     "line": 8241,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -44364,13 +44392,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5269,
+     "line": 5284,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5527,
+     "line": 5542,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -45965,7 +45993,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1884,
+     "line": 1881,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -46005,7 +46033,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1925,
+     "line": 1922,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -46045,7 +46073,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1889,
+     "line": 1886,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47071,7 +47099,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 244,
+     "line": 245,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -47209,7 +47237,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2954,
+     "line": 2958,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -47645,7 +47673,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 243,
+     "line": 244,
      "backend": "sycl",
      "fn": "env_on"
     },
@@ -47918,7 +47946,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 3939,
+     "line": 4175,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -48742,7 +48770,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 3933,
+     "line": 4169,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -48877,7 +48905,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 288,
+     "line": 289,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -48919,7 +48947,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4885,
+     "line": 4900,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -49892,7 +49920,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2900,
+     "line": 2899,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50326,7 +50354,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3844,
+     "line": 3848,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50374,7 +50402,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3846,
+     "line": 3850,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50480,7 +50508,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11649,
+     "line": 11664,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50690,7 +50718,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 156,
+     "line": 157,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -50725,7 +50753,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5206,
+     "line": 5209,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52021,7 +52049,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 412,
+     "line": 413,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52153,7 +52181,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 189,
+     "line": 190,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52199,7 +52227,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 391,
+     "line": 392,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52268,7 +52296,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 338,
+     "line": 339,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52813,7 +52841,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 412,
+     "line": 413,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -52875,7 +52903,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2330,
+     "line": 2327,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53047,7 +53075,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2297,
+     "line": 2294,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53087,7 +53115,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2349,
+     "line": 2346,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53127,7 +53155,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2345,
+     "line": 2342,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53588,7 +53616,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 377,
+     "line": 378,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53882,7 +53910,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/xmx_moe.dp.cpp",
-     "line": 153,
+     "line": 157,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53920,7 +53948,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/xmx_moe.dp.cpp",
-     "line": 178,
+     "line": 183,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -53953,7 +53981,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5076,
+     "line": 5079,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54609,7 +54637,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12188,
+     "line": 12203,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -54649,7 +54677,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3642,
+     "line": 3646,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54724,7 +54752,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 359,
+     "line": 360,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54766,7 +54794,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11979,
+     "line": 11994,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -54799,19 +54827,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 4501,
+     "line": 4507,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12498,
+     "line": 12513,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12880,
+     "line": 12895,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -54851,7 +54879,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11219,
+     "line": 11234,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -54957,7 +54985,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11876,
+     "line": 11891,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -54997,7 +55025,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12137,
+     "line": 12152,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -55070,7 +55098,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12184,
+     "line": 12199,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -55110,7 +55138,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8068,
+     "line": 8083,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -55183,7 +55211,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11222,
+     "line": 11237,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -55223,7 +55251,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11215,
+     "line": 11230,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -55263,7 +55291,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11963,
+     "line": 11978,
      "backend": "sycl",
      "fn": "pipe_dbg_env"
     }
@@ -55381,7 +55409,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 204,
+     "line": 205,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -55421,7 +55449,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3433,
+     "line": 3437,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55524,19 +55552,19 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1146,
+     "line": 1147,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1155,
+     "line": 1156,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2799,
+     "line": 2796,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55807,7 +55835,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3422,
+     "line": 3426,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -55922,7 +55950,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2289,
+     "line": 2294,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56274,7 +56302,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2069,
+     "line": 2066,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56317,7 +56345,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 367,
+     "line": 368,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56801,13 +56829,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5612,
+     "line": 5615,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5887,
+     "line": 5890,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56853,13 +56881,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5627,
+     "line": 5630,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5887,
+     "line": 5890,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56911,7 +56939,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6713,
+     "line": 6728,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -56949,13 +56977,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2815,
+     "line": 2812,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5886,
+     "line": 5889,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57016,7 +57044,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4737,
+     "line": 4740,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57064,7 +57092,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2087,
+     "line": 2084,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57144,7 +57172,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2099,
+     "line": 2096,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57335,7 +57363,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 6734,
+     "line": 6749,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57591,13 +57619,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 337,
+     "line": 338,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1280,
+     "line": 1277,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -57871,7 +57899,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 295,
+     "line": 296,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58018,7 +58046,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 322,
+     "line": 323,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58060,7 +58088,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 219,
+     "line": 220,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58100,7 +58128,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2591,
+     "line": 2588,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58179,13 +58207,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2584,
+     "line": 2581,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 2644,
+     "line": 2641,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58348,7 +58376,7 @@
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5443,
+     "line": 5679,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -58399,7 +58427,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4973,
+     "line": 5209,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58696,7 +58724,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5068,
+     "line": 5304,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58729,7 +58757,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5165,
+     "line": 5401,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58762,19 +58790,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5342,
+     "line": 5578,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
-     "line": 401,
+     "line": 402,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
-     "line": 424,
+     "line": 425,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58807,13 +58835,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4466,
+     "line": 4702,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4703,
+     "line": 4939,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58846,7 +58874,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5562,
+     "line": 5798,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58879,7 +58907,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5444,
+     "line": 5680,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58912,7 +58940,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5679,
+     "line": 5915,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58945,19 +58973,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4875,
+     "line": 5111,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
-     "line": 400,
+     "line": 401,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/weight_permute.dp.cpp",
-     "line": 423,
+     "line": 424,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -58990,7 +59018,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5732,
+     "line": 5968,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59056,7 +59084,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12193,
+     "line": 12208,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59089,7 +59117,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12324,
+     "line": 12339,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59122,7 +59150,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 12611,
+     "line": 12626,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59155,19 +59183,19 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4719,
+     "line": 4955,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4635,
+     "line": 4650,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8112,
+     "line": 8127,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59200,7 +59228,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9417,
+     "line": 9432,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -59315,7 +59343,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3883,
+     "line": 3886,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -60785,6 +60813,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_DF2_VOCAB",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_dflash2_sy.cu",
+     "line": 354,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Explicit path to the 64K draft_vocab.bin frequency screen for SYCL strata-q4-lite DFlash2 when no --mtp-draft-vocab or sibling file is present.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_D_ARGMAX",
    "backends": [
     "cuda-hip"
@@ -61121,6 +61177,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_FORCE_CTX",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
+     "line": 575,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Keep the requested --max-ctx in SYCL strata-q4-lite without automatic VRAM headroom clamping on smaller Intel Arc cards.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_FUSED",
    "backends": [
     "cuda-hip",
@@ -61141,7 +61225,7 @@
     },
     {
      "file": "engine/src/q4lite/sycl/port/q4_engine.cu",
-     "line": 51,
+     "line": 53,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -61596,13 +61680,19 @@
     },
     {
      "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
-     "line": 403,
+     "line": 607,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_model.cu",
+     "line": 125,
      "backend": "sycl",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -61774,7 +61864,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/sycl/port/q4_model.cu",
-     "line": 361,
+     "line": 124,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62075,13 +62165,25 @@
    "reads": [
     {
      "file": "engine/src/q4lite/sycl/port/q4_mtp.cu",
-     "line": 491,
+     "line": 517,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/sycl/port/q4_mtp.cu",
-     "line": 491,
+     "line": 517,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_mtp.cu",
+     "line": 782,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_mtp.cu",
+     "line": 782,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -62109,13 +62211,20 @@
   {
    "name": "STRATA_Q4_PLE_IO",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "sycl"
    ],
    "reads": [
     {
      "file": "engine/src/q4lite/q4_main.cpp",
      "line": 574,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
+     "line": 618,
+     "backend": "sycl",
      "fn": "getenv"
     }
    ],
@@ -63128,7 +63237,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 136,
+     "line": 137,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63508,7 +63617,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3853,
+     "line": 3856,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -63554,13 +63663,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3854,
+     "line": 3857,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3855,
+     "line": 3858,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65500,7 +65609,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 340,
+     "line": 341,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65576,7 +65685,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11435,
+     "line": 11450,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65721,13 +65830,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2238,
+     "line": 2243,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2249,
+     "line": 2254,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65813,13 +65922,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2236,
+     "line": 2241,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2247,
+     "line": 2252,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65920,7 +66029,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 285,
+     "line": 286,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -65960,7 +66069,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 303,
+     "line": 304,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -66864,7 +66973,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 326,
+     "line": 327,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67325,7 +67434,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3708,
+     "line": 3711,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67358,7 +67467,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3709,
+     "line": 3712,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67484,7 +67593,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3698,
+     "line": 3701,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67633,7 +67742,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 6000,
+     "line": 6003,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -67867,7 +67976,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3753,
+     "line": 3756,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68054,7 +68163,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1566,
+     "line": 1572,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -68138,7 +68247,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 256,
+     "line": 257,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -69383,7 +69492,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11081,
+     "line": 11096,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -69444,13 +69553,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8692,
+     "line": 8707,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 11054,
+     "line": 11069,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70480,19 +70589,19 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4020,
+     "line": 4024,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4020,
+     "line": 4024,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4026,
+     "line": 4030,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70626,7 +70735,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4080,
+     "line": 4084,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70661,13 +70770,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4084,
+     "line": 4088,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4084,
+     "line": 4088,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70818,13 +70927,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3994,
+     "line": 3998,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3994,
+     "line": 3998,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -70993,7 +71102,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 2427,
+     "line": 2432,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71046,7 +71155,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7468,
+     "line": 7483,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71086,7 +71195,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3940,
+     "line": 3944,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71126,7 +71235,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7294,
+     "line": 7309,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71170,7 +71279,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7698,
+     "line": 7713,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71210,7 +71319,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 7696,
+     "line": 7711,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71283,7 +71392,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13297,
+     "line": 13312,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71432,7 +71541,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3410,
+     "line": 3414,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71472,7 +71581,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3411,
+     "line": 3415,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71586,19 +71695,19 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 506,
+     "line": 507,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1524,
+     "line": 1521,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1525,
+     "line": 1522,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71716,7 +71825,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1515,
+     "line": 1512,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71826,7 +71935,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 3140,
+     "line": 3144,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71942,7 +72051,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2424,
+     "line": 2430,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -71982,7 +72091,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13042,
+     "line": 13057,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72017,7 +72126,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 183,
+     "line": 184,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72063,13 +72172,13 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5813,
+     "line": 5816,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13096,
+     "line": 13111,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72345,7 +72454,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2795,
+     "line": 2801,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72481,7 +72590,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6888,
+     "line": 7126,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -72514,7 +72623,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6859,
+     "line": 7097,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72547,7 +72656,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6892,
+     "line": 7130,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -72580,7 +72689,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6891,
+     "line": 7129,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -72613,7 +72722,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4496,
+     "line": 4732,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72646,7 +72755,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1740,
+     "line": 1746,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -72679,7 +72788,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1745,
+     "line": 1751,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72712,7 +72821,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1744,
+     "line": 1750,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72745,13 +72854,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1351,
+     "line": 1348,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4657,
+     "line": 4660,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -72852,7 +72961,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2236,
+     "line": 2242,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -73059,7 +73168,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 6793,
+     "line": 7031,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -73257,13 +73366,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 78,
+     "line": 79,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 175,
+     "line": 176,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -73338,13 +73447,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5893,
+     "line": 6129,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 5900,
+     "line": 6136,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -73377,7 +73486,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 1492,
+     "line": 1489,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -73410,13 +73519,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 3945,
+     "line": 4181,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/kernels/cuda/iq_kernels.dp.cpp",
-     "line": 4172,
+     "line": 4408,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -73521,7 +73630,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 987,
+     "line": 988,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -73554,7 +73663,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 3908,
+     "line": 3911,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -73576,6 +73685,34 @@
    "status": "research",
    "owner": "sycl",
    "note": "Opt-in (=1), off by default, and compiled only in builds that define the macro of the same name: the TLA attention kernel for batch 32 with a 2,051 cap (sycl/src/prefill/prefill.cpp:3638). Read from the code only; the integration lane measured nothing on it.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SYCL_VMM",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/vmm.cpp",
+     "line": 39,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "sycl",
+   "note": "Enable or disable (0) the Level Zero virtual-memory reservation and physical-slab mapping allocator on Intel Arc GPUs.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -73718,20 +73855,14 @@
    ],
    "reads": [
     {
-     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
-     "line": 358,
-     "backend": "sycl",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/q4lite/sycl/port/q4_main.cpp",
-     "line": 358,
+     "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
+     "line": 26,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 26,
+     "line": 48,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -73838,7 +73969,7 @@
    "reads": [
     {
      "file": "engine/src/q4lite/sycl/port/sycl/sycl_compat/cuda_runtime.h",
-     "line": 199,
+     "line": 212,
      "backend": "sycl",
      "fn": "getenv"
     },
@@ -74065,13 +74196,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5181,
+     "line": 5196,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5181,
+     "line": 5196,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -74216,7 +74347,7 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 210,
+     "line": 211,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -74348,7 +74479,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 411,
+     "line": 412,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -74506,7 +74637,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 401,
+     "line": 402,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -75378,31 +75509,31 @@
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 4973,
+     "line": 4976,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5931,
+     "line": 5934,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/prefill/prefill.cpp",
-     "line": 5985,
+     "line": 5988,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1405,
+     "line": 1407,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9521,
+     "line": 9536,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -75455,13 +75586,13 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13885,
+     "line": 13900,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13923,
+     "line": 13938,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -75975,7 +76106,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4794,
+     "line": 4809,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76029,7 +76160,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 13807,
+     "line": 13822,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76055,6 +76186,62 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_USM_HOST_CAP_MIB",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/gguf_expert_source.cpp",
+     "line": 145,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Override the total pinned USM host expert mirror budget in MiB on Intel Arc GPUs.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_USM_HOST_CHUNK_MIB",
+   "backends": [
+    "sycl"
+   ],
+   "reads": [
+    {
+     "file": "engine/sycl/src/core/gguf_expert_source.cpp",
+     "line": 143,
+     "backend": "sycl",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "sycl",
+   "note": "Override the per-slab USM host allocation size in MiB (default 128 MiB on Arc A-series Alchemist, 512 MiB on Battlemage).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_VERIFY_ALL_RESIDENT",
    "backends": [
     "cuda-hip",
@@ -76069,7 +76256,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 906,
+     "line": 907,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76104,7 +76291,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5384,
+     "line": 5399,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76237,7 +76424,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 189,
+     "line": 190,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -76318,31 +76505,31 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 130,
+     "line": 131,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 880,
+     "line": 881,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 992,
+     "line": 993,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2761,
+     "line": 2767,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2846,
+     "line": 2852,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76494,19 +76681,19 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 923,
+     "line": 924,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1896,
+     "line": 1893,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4634,
+     "line": 4649,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76517,11 +76704,11 @@
    "engine_sets": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1898
+     "line": 1895
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1900
+     "line": 1897
     }
    ],
    "engine_defaults": [],
@@ -76556,7 +76743,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5415,
+     "line": 5430,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76589,43 +76776,43 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1053,
+     "line": 1054,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2104,
+     "line": 2110,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2108,
+     "line": 2114,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2331,
+     "line": 2337,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2482,
+     "line": 2488,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2591,
+     "line": 2597,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2924,
+     "line": 2930,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76700,7 +76887,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5402,
+     "line": 5417,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76733,7 +76920,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 317,
+     "line": 318,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -76766,7 +76953,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1028,
+     "line": 1029,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76828,13 +77015,13 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2092,
+     "line": 2098,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2139,
+     "line": 2145,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76867,61 +77054,61 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 979,
+     "line": 980,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1029,
+     "line": 1030,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 1739,
+     "line": 1745,
      "backend": "sycl",
      "fn": "env_on"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2623,
+     "line": 2629,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 1896,
+     "line": 1893,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 4633,
+     "line": 4648,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5254,
+     "line": 5269,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5268,
+     "line": 5283,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5569,
+     "line": 5584,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 5700,
+     "line": 5715,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -76978,7 +77165,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2530,
+     "line": 2536,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77018,7 +77205,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 817,
+     "line": 818,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77063,13 +77250,13 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2342,
+     "line": 2348,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2931,
+     "line": 2937,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77109,7 +77296,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 134,
+     "line": 135,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77144,7 +77331,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2079,
+     "line": 2085,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77177,7 +77364,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 195,
+     "line": 196,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -77250,7 +77437,7 @@
     },
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 192,
+     "line": 193,
      "backend": "sycl",
      "fn": "env_on"
     }
@@ -77453,7 +77640,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 14023,
+     "line": 14038,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77530,7 +77717,7 @@
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 9607,
+     "line": 9622,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77573,6 +77760,12 @@
     {
      "file": "engine/sycl/src/core/device.dp.cpp",
      "line": 228,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/core/device.dp.cpp",
+     "line": 410,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -77673,7 +77866,7 @@
    "reads": [
     {
      "file": "engine/sycl/src/core/verify.cpp",
-     "line": 2473,
+     "line": 2479,
      "backend": "sycl",
      "fn": "getenv"
     }

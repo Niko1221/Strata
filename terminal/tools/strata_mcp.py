@@ -2393,7 +2393,7 @@ class Strata:
 
 
 SHARD_NAME = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$")
-TRUNK_VIEW_NAME = re.compile(r"^trunk40(?:-(UD-[A-Za-z0-9_]+))?\.gguf$")      # qwen4_family.gguf_trunk_view: trunk40.gguf (the default build) or trunk40-<build>.gguf
+TRUNK_VIEW_NAME = re.compile(r"^trunk40(?:-((?:UD|GSQ-RCO)-[A-Za-z0-9_]+))?\.gguf$")      # qwen4_family.gguf_trunk_view: trunk40.gguf (the default build) or trunk40-<build>.gguf
 DEFAULT_MMPROJ_BYTES = 907_543_008          # the Flash-Next picture reader (mmproj BF16), when a family does not pin its size
 
 
@@ -3425,17 +3425,15 @@ class Tools:
         if arc:
             from strata_control import intel_app
             ling_arc = bool(md.get("ling32"))                    # Ling-3.2-Air: its own Intel engine (setup.py routes it before the GGUF route)
-            if md.get("qwen4"):
-                raise ToolError("Qwen4-35B-A3B is not offered on Intel Arc cards in this release")
             if mac or not any(g.get("vendor") == "intel" for g in hw.get("gpus", [])):
                 raise ToolError("no Intel Arc card Strata can use was found in this computer")
             if not intel_app.route_here(intel_app.family_kind(md), model=model, family=family):
-                raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
+                raise ToolError(f"{families[family]['title']} {model} has no Intel Arc engine for Windows yet (it runs on Linux); Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes run on an Arc card on Windows")
             if not ling_arc and not intel_app.can_set_up(family, families[family]):
                 raise ToolError(f"{families[family]['title']} {model} can't be set up for an Intel Arc card yet; "
-                                "the Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
+                                "the Qwen4-35B-A3B, Qwen3.8-Flash-Next, Swift, Coder, Gyro, Unsloth, Hy4-Flash and Inkling-2-Mini sizes can")
             backend = "sycl"
-            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32"):
+            if not md.get("hy4") and not md.get("inkling") and not md.get("ling32") and not md.get("qwen4"):
                 vision = "no"                  # pictures stay off on an Arc for GGUF families (strata_cli/launch/adopt.py)
                 if not gguf_dir and not intel_app.model_files_in(have_dir, family, families[family]) and not intel_app.can_download(family, model, families[family]):
                     raise ToolError(intel_app.NO_DOWNLOAD)

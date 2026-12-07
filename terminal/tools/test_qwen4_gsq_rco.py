@@ -20,7 +20,7 @@ import setup  # noqa: E402
 from strata_control import model_scan, prepared_files, qwen4_family as F, qwen4_fit  # noqa: E402
 
 UD = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL")
-GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
+GSQ = ("GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")
 HEX64, HEX40 = re.compile(r"^[0-9a-f]{64}$"), re.compile(r"^[0-9a-f]{40}$")
 
 
@@ -49,13 +49,15 @@ class Rows(unittest.TestCase):
             self.assertEqual(row["remote"], name)
             self.assertIsNone(row["top1"])              # not measured: never invented
             self.assertEqual(row["split_args"], [])      # IQ1_S is read natively; the one-line switch is here
-            self.assertEqual(tuple(row["backends"]), ("cuda", "hip"))
+            self.assertEqual(tuple(row["backends"]), ("cuda", "hip", "sycl"))
             self.assertEqual(row["ple"], "Q8_0")
 
     def test_the_sizes_are_the_hub_files(self):
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["shard1"][1], 13_386_391_840)
+        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["shard1"][1], 14_462_927_136)
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ3_XXS"]["shard1"][1], 15_537_914_144)
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["shard1"][2], "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11")       # the files of ISTA revision 57c1c9fe (2026-12-07, the new draft layer)
+        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["shard1"][2], "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8")
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ3_XXS"]["shard1"][2], "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033")
         self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-IQ3_S"]["shard1"], ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"))
 
@@ -122,16 +124,16 @@ class Offering(unittest.TestCase):
                     self.assertIn("needs engine 0.1.76", why)
                     self.assertIn(version, why)
 
-    def test_mac_and_intel_arc_never_offer_them_and_the_six_stay_as_they_were(self):
+    def test_mac_never_offers_them_and_intel_arc_offers_them_from_0_1_76(self):
         with engine("0.1.74"):
             self.assertEqual(F.offered_builds("sycl"), UD)
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + tuple(g for g in UD if g not in F.METAL_NEW_ENGINE_QUANTS))
         with engine("0.1.74.1"):
             self.assertEqual(F.offered_builds("metal"), F.BUILDS + UD)
         with engine(None):
-            self.assertEqual(F.offered_builds("sycl"), UD)
+            self.assertEqual(F.offered_builds("sycl"), UD + GSQ)
             self.assertIn("not offered on a Mac", F.gsq_hidden("GSQ-RCO-IQ2_S", "metal"))
-            self.assertIn("not offered on an Intel Arc card", F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
+            self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ3_XXS", "sycl"))
 
     def test_the_0_2_28_app_does_not_get_them_the_terminal_and_the_next_app_do(self):
         """0.1.76 ships to the 0.2.28 app (owner 12-07: GSQ-RCO through the Terminal now, in the app with the next app release); STRATA_APP_VERSION is what the desktop shell passes."""
@@ -377,15 +379,14 @@ class OwnFiles(unittest.TestCase):
             self.assertFalse(set(GSQ) & got, (env, version))
             self.assertTrue(set(UD) <= got, (env, version))
 
-    def test_the_intake_takes_their_expert_types_on_nvidia_and_amd_only(self):
+    def test_the_intake_takes_their_expert_types_on_nvidia_amd_and_intel_sycl(self):
         import qwen4_intake as I
-        need_gu, need_down = {19, 29, 16, 17, 22, 18, 21}, {16, 17, 22, 18, 21}                       # the types of the IQ2_S file (IQ1_S/IQ1_M gate/up) and of the IQ3_XXS file
-        for be in ("cuda", "hip"):
+        need_gu, need_down = {19, 29, 16, 17, 22, 18, 21, 10, 11}, {16, 17, 22, 18, 21, 10, 11}
+        for be in ("cuda", "hip", "sycl"):
             self.assertLessEqual(need_gu, I.BACKEND_LISTS[be]["gu"])
             self.assertLessEqual(need_down, I.BACKEND_LISTS[be]["down"])
-        self.assertFalse(need_down <= I.BACKEND_LISTS["sycl"]["down"])
         self.assertFalse(need_down <= I.BACKEND_LISTS["metal"]["down"])
-        self.assertEqual(set(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["backends"]), {"cuda", "hip"})
+        self.assertEqual(set(F.GGUF_QUANTS["GSQ-RCO-IQ2_S"]["backends"]), {"cuda", "hip", "sycl"})
 
 
 class Drafter(unittest.TestCase):
@@ -447,7 +448,7 @@ class Notices(unittest.TestCase):
 
 
 WITH_COST = ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_S")                # the rows with "run_env": STRATA_SPEC_COST=1 was positive on both (R9700 and RTX 5090) and mixed on IQ3_XXS
-WITHOUT_COST = UD + ("GSQ-RCO-IQ3_XXS",)
+WITHOUT_COST = UD + ("GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS")
 
 
 class RunEnv(unittest.TestCase):

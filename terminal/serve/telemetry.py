@@ -1414,10 +1414,130 @@ class _Intel:
         return out
 
 
+class _IntelWin:
+    """An Intel Arc card's live VRAM readings on Windows 10/11 via DXGI IDXGIAdapter3::QueryVideoMemoryInfo (pure ctypes,
+    no third-party DLLs). Matches discrete Intel adapters (VendorId == 0x8086, DedicatedVideoMemory >= 4 GiB) in DXGI order."""
+
+    def __init__(self, index=0):
+        self.display_name = None
+        self.mem_total = None
+        self._luid = None
+        self._ok = False
+        if os.name != "nt" or sys.platform != "win32":
+            return
+        try:
+            cards = self._query_cards()
+            if 0 <= index < len(cards):
+                self.display_name, self.mem_total, self._luid, _used = cards[index]
+                self._ok = True
+        except Exception:  # noqa: BLE001
+            self._ok = False
+
+    @staticmethod
+    def _query_cards():
+        class GUID(ctypes.Structure):
+            _fields_ = [("Data1", ctypes.c_uint32), ("Data2", ctypes.c_uint16), ("Data3", ctypes.c_uint16), ("Data4", ctypes.c_ubyte * 8)]
+
+        class LUID(ctypes.Structure):
+            _fields_ = [("LowPart", ctypes.c_uint32), ("HighPart", ctypes.c_int32)]
+
+        class DXGI_ADAPTER_DESC1(ctypes.Structure):
+            _fields_ = [
+                ("Description", ctypes.c_wchar * 128),
+                ("VendorId", ctypes.c_uint32),
+                ("DeviceId", ctypes.c_uint32),
+                ("SubSysId", ctypes.c_uint32),
+                ("Revision", ctypes.c_uint32),
+                ("DedicatedVideoMemory", ctypes.c_size_t),
+                ("DedicatedSystemMemory", ctypes.c_size_t),
+                ("SharedSystemMemory", ctypes.c_size_t),
+                ("AdapterLuid", LUID),
+                ("Flags", ctypes.c_uint32),
+            ]
+
+        class DXGI_QUERY_VIDEO_MEMORY_INFO(ctypes.Structure):
+            _fields_ = [
+                ("Budget", ctypes.c_uint64),
+                ("CurrentUsage", ctypes.c_uint64),
+                ("AvailableForReservation", ctypes.c_uint64),
+                ("CurrentReservation", ctypes.c_uint64),
+            ]
+
+        dxgi = ctypes.windll.dxgi
+        iid_fac1 = GUID(0x770AAE78, 0xF26F, 0x4DBA, (ctypes.c_ubyte * 8)(0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87))
+        iid_ad3 = GUID(0x645967A4, 0x1392, 0x4310, (ctypes.c_ubyte * 8)(0xA7, 0x98, 0x80, 0x53, 0xCE, 0x3E, 0x93, 0xFD))
+        fac = ctypes.c_void_p()
+        dxgi.CreateDXGIFactory1.argtypes = [ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p)]
+        dxgi.CreateDXGIFactory1.restype = ctypes.c_long
+        if dxgi.CreateDXGIFactory1(ctypes.byref(iid_fac1), ctypes.byref(fac)) < 0 or not fac.value:
+            return []
+
+        def vtbl_fn(ptr, slot, restype, *argtypes):
+            vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))).contents
+            return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vt[slot])
+
+        release_fac = vtbl_fn(fac, 2, ctypes.c_ulong)
+        enum_ad1 = vtbl_fn(fac, 12, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
+        out = []
+        try:
+            idx = 0
+            while idx < 32:
+                ad1 = ctypes.c_void_p()
+                if enum_ad1(fac, idx, ctypes.byref(ad1)) < 0 or not ad1.value:
+                    break
+                idx += 1
+                release_ad1 = vtbl_fn(ad1, 2, ctypes.c_ulong)
+                try:
+                    desc = DXGI_ADAPTER_DESC1()
+                    get_desc1 = vtbl_fn(ad1, 10, ctypes.c_long, ctypes.POINTER(DXGI_ADAPTER_DESC1))
+                    if get_desc1(ad1, ctypes.byref(desc)) < 0:
+                        continue
+                    if desc.VendorId != 0x8086 or (desc.Flags & 2) or desc.DedicatedVideoMemory < (4 << 30):
+                        continue
+                    used = None
+                    ad3 = ctypes.c_void_p()
+                    qi = vtbl_fn(ad1, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))
+                    if qi(ad1, ctypes.byref(iid_ad3), ctypes.byref(ad3)) >= 0 and ad3.value:
+                        try:
+                            info = DXGI_QUERY_VIDEO_MEMORY_INFO()
+                            qmem = vtbl_fn(ad3, 14, ctypes.c_long, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(DXGI_QUERY_VIDEO_MEMORY_INFO))
+                            if qmem(ad3, 0, 0, ctypes.byref(info)) >= 0:
+                                used = int(info.CurrentUsage)
+                        finally:
+                            vtbl_fn(ad3, 2, ctypes.c_ulong)(ad3)
+                    out.append((str(desc.Description).strip() or "Intel Arc GPU", int(desc.DedicatedVideoMemory), (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart), used))
+                finally:
+                    release_ad1(ad1)
+        finally:
+            release_fac(fac)
+        return out
+
+    def ok(self):
+        return self._ok
+
+    def name(self):
+        return self.display_name or "Intel Arc GPU"
+
+    def read(self):
+        out = {"util": None, "mem_used": None, "mem_total": self.mem_total, "temp": None, "power": None, "power_limit": None}
+        if not self._ok:
+            return out
+        try:
+            for _nm, total, luid, used in self._query_cards():
+                if luid == self._luid:
+                    out["mem_total"] = total
+                    out["mem_used"] = used
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+        return out
+
+
 def gpu_reader(index=0, amd=False):
     """The card's readings: NVML (NVIDIA), the amdgpu sysfs files with the AMD backend (#301), or IOKit's
     IOAccelerator registry on macOS (Metal backend).  `amd` comes first: no Mac runs the HIP backend, and the
-    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353)."""
+    tests' AMD trees are read on a Mac too.  On Linux without NVML, an Intel Arc card's sysfs readings (#5353);
+    on Windows without NVML, an Intel Arc card's DXGI VRAM readings (_IntelWin)."""
     if amd:
         return _Amd(index)
     if sys.platform == "darwin":
@@ -1425,6 +1545,10 @@ def gpu_reader(index=0, amd=False):
     nv = _Nvml(index)
     if not nv.ok() and sys.platform.startswith("linux"):
         intel = _Intel(index)
+        if intel.ok():
+            return intel
+    if not nv.ok() and os.name == "nt" and sys.platform == "win32":
+        intel = _IntelWin(index)
         if intel.ok():
             return intel
     return nv

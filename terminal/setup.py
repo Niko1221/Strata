@@ -10025,12 +10025,10 @@ def intel_control_setup(a) -> int:
     say("Strata on an Intel Arc card (the SYCL engine)")
     step(1, "checking this computer")
     family = a.family or "qwen"
-    if family in QWEN4_FAMILIES:
-        fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
-    kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen"
+    kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen4" if family in QWEN4_FAMILIES else "qwen"
     if not intel_app.route_here(kind, model=a.model if kind == "qwen" else None, family=family if kind == "qwen" else None):
-        fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes; there is no Mac Intel engine")
-    if family in HY4_FAMILIES or family in INKLING_FAMILIES:
+        fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes; there is no Mac Intel engine")
+    if family in HY4_FAMILIES or family in INKLING_FAMILIES or family in QWEN4_FAMILIES:
         cards = intel_app.arc_cards()
         if not cards:
             fail("no Intel Arc card Strata can use was found in this computer")
@@ -10043,6 +10041,8 @@ def intel_control_setup(a) -> int:
         a.backend = "sycl"
         if family in HY4_FAMILIES:
             return install_hy4_flash(a, family, main_gpu, False, [], None, multi, a.port or 8080, ram_gb(), None)
+        if family in QWEN4_FAMILIES:
+            return install_qwen4(a, family, main_gpu, False, [], None, multi, a.port or 8080, ram_gb(), None)
         return install_inkling2(a, family, main_gpu, False, [], None, multi, a.port or 8080, ram_gb(), None)
     if family not in FAMILIES or not intel_app.can_set_up(family, FAMILIES[family]):
         fail(f"cannot set up {family} for an Intel Arc card", "choose a Qwen3.8-Flash-Next, Swift, Coder, Gyro or Unsloth size")
@@ -14770,8 +14770,11 @@ def main() -> int:
         intel = ling32_intel_cards()
         if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
             return ling32_intel_setup(a, intel)
-    if a.family in QWEN4_FAMILIES and a.backend == "sycl":
-        fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
+    if a.family in QWEN4_FAMILIES and a.backend in (None, "sycl"):
+        intel = ling32_intel_cards()
+        if a.backend == "sycl" or (intel and not any(gpu_problem(g) is None for g in gpus()) and not any(amd_problem(g) is None for g in amd_gpus())):
+            a.backend = "sycl"
+            return intel_control_setup(a)
     if a.backend == "sycl":                            # Intel Arc: the app / Terminal's installer mode prepares the files and writes the config; a checkout builds from source
         if CONTROL:
             return intel_control_setup(a)

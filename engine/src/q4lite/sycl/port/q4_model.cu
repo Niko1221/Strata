@@ -121,7 +121,8 @@ struct LoaderImpl {
     LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e)
         : m(mm), f(ff), opt(o), err(e) {
 #if defined(STRATA_USE_SYCL)
-        do_pack = opt.pack_in_place && (std::getenv("STRATA_Q4_NO_PACK") == nullptr);
+        const char* pf = std::getenv("STRATA_Q4_PACK_FORCE");
+        do_pack = opt.pack_in_place && (std::getenv("STRATA_Q4_NO_PACK") == nullptr) && !(pf && pf[0] == '0');
 #else
         do_pack = false;
 #endif
