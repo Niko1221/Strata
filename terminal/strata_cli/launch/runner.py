@@ -2506,7 +2506,8 @@ class Runner:
     def ensure_drafter(self, base_path: Path) -> None:
         """Fetch the DFlash2 drafter when this launch will use it and it is not here yet. Never stops the launch: if it cannot be had, the model
         starts with the MTP and the person is told (recommend, never force)."""
-        if self.is_native_strata_family():                   # Hy4-Flash carries its drafter (DFly2) inside the model file; Inkling-2-Mini's DFlash 2 file is fetched by setup and `setup --update` (setup.inkling_fetch_dflash2)
+        q4_df2 = self.is_qwen4() and str(self.s.drafting or "").strip().lower() == "dflash2"
+        if self.is_native_strata_family() and not q4_df2:    # Hy4-Flash carries its drafter (DFly2) inside the model file; Inkling-2-Mini's DFlash 2 file is fetched by setup and `setup --update` (setup.inkling_fetch_dflash2)
             return
         from strata_control import drafting, drafting_fetch
         want: dict = {}
@@ -2514,17 +2515,23 @@ class Runner:
             cfg = read_config(base_path)
             want = self.drafting_inputs(cfg)
             sig = self.drafting_signals(cfg, want)
-            if want["data_dir"] is not None and drafting.needs_conversion(**want) and drafting.engine_has_selector_q4():
+            dl_gb = drafting.QWEN4_DOWNLOAD_GB if q4_df2 else (
+                drafting.tuned_pack(drafting.tuned_variant(want["backend"], want["model_name"])).gb
+                if drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
+                else drafting.DOWNLOAD_GB
+            )
+            if not q4_df2 and want["data_dir"] is not None and drafting.needs_conversion(**want) and drafting.engine_has_selector_q4():
                 drafting_fetch.convert_selector(want["data_dir"])        # Load, not a start: the smaller selector (174 MiB), made here from the checked pack, no network
+            elif q4_df2 and want["data_dir"] is not None and drafting.needs_conversion(**want):
+                drafting_fetch.convert_qwen4_selector(want["data_dir"])
             if want["data_dir"] is None or not (drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig)):
                 return
-            tuned = drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig)
             if not self.drafter_fetch_allowed():             # #7918: a start never downloads a drafter nobody named: it starts without and offers it
                 if drafting.normalize(want["mode"]) != "off":
-                    self.offer_drafter("dflash2", gb=drafting.tuned_pack(drafting.tuned_variant(want["backend"], want["model_name"])).gb if tuned else drafting.DOWNLOAD_GB)
+                    self.offer_drafter("dflash2", gb=dl_gb)
                 return
             if drafting.needs_pack(**want, **sig):
-                self.emit("model", f"Downloading the DFlash2 drafter ({drafting.tuned_pack(drafting.tuned_variant(want['backend'], want['model_name'])).gb if tuned else drafting.DOWNLOAD_GB:g} GB, once)…", 0)
+                self.emit("model", f"Downloading the DFlash2 drafter ({dl_gb:g} GB, once)…", 0)
             else:                                            # S4: the drafter is on this computer (only the tuned file may still come, quietly): no size, no "downloading"
                 self.emit("model", "The DFlash2 drafter is ready.", 100)
 
@@ -2534,7 +2541,11 @@ class Runner:
                           100.0 * done / total if total > 0 else None)
             got = drafting_fetch.ensure_for(want["data_dir"], model_name=want["model_name"], backend=want["backend"], progress=show, cancel=self.cancel, throttle=True,
                                             archs=want["archs"], **sig)
-            if drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"]):
+            ready_now = (
+                drafting.qwen4_pack_ready(want["data_dir"], strata_tier=drafting.is_qwen4_strata_tier(want["model_name"], backend=want["backend"]))
+                if q4_df2 else drafting.drafter_ready(want["data_dir"], want["model_name"], want["backend"])
+            )
+            if ready_now:
                 self.emit("model", "The DFlash2 drafter is ready.", 100)       # (what the person reads last: present, whatever the lines in between said)
             elif got is None and drafting.needs_pack(**want, **sig):
                 # ensure_for answers None for "no internet" (the MTP runs, silent for the caller): this launch says it, in the DFlash2 drafter's own words and with the file to copy in
@@ -3756,7 +3767,7 @@ class Runner:
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_ling32() or self.is_qwen4():
+        if self.is_ling32() or (self.is_qwen4() and str(self.s.drafting or "").strip().lower() != "dflash2"):
             return "Drafting: MTP sidecar (on; --mtp off turns it off)"
         if S.is_hy4_gguf(self.s):
             if self.s.dfly_model:
