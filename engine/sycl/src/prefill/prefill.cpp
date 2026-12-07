@@ -915,7 +915,7 @@ struct Prefill::Impl {
     // in-order queue, which dpct owns. release() destroys only a queue this object created: destroying the default one freed
     // dpct's _q_in_order, and every later get_in_order_queue() (the frees in release() itself, the next prompt path after
     // a reset(), the frees at exit) ran on a freed queue.
-    dpct::queue_ptr kv_copy = &dpct::get_in_order_queue();
+    dpct::queue_ptr kv_copy = nullptr;
     bool kv_copy_owned = false;
     dpct::event_ptr kv_released = nullptr, kv_ready = nullptr;
     // layer split: the device, and the hand-off to the next stage (two pinned chunk buffers, used in turn)
@@ -3085,38 +3085,11 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 if (state.kv_mode != 1) { ++ordinal; continue; }
                 // Reuse one KV pool only after its last attention reader completes. The next layer's
                 // [0, p0) host prefix is immutable throughout this chunk; its new rows are appended later.
-                /*
-                DPCT1024: The original code returned the error code that
-                was further consumed by the program logic. This original code
-                was replaced with 0. You may need to rewrite the program logic
-                consuming the error code.
-                */
-                if (DPCT_CHECK_ERROR(dpct::sync_barrier(m.kv_released, cs)) !=
-                        0 ||
-                    DPCT_CHECK_ERROR((m.kv_copy)->ext_oneapi_submit_barrier(
-                        {*m.kv_released})) != 0) {
-                    err = "prefill: releasing KV staging pool";
-                    return false;
-                }
+                *m.kv_released = cs->ext_oneapi_submit_barrier();
+                m.kv_copy->ext_oneapi_submit_barrier({*m.kv_released});
                 strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), state.host,
                     core::qsa_kv_format(state), (p0 + s.page_size - 1) / s.page_size, s, m.kv_copy);
-                /*
-                DPCT1010: SYCL uses exceptions to report errors and does
-                not use the error codes. The cudaPeekAtLastError function call
-                was replaced with 0. You need to rewrite this code.
-                */
-                if (0 != 0 ||
-                    /*
-                    DPCT1024: The original code returned the error code
-                    that was further consumed by the program logic. This
-                    original code was replaced with 0. You may need to rewrite
-                    the program logic consuming the error code.
-                    */
-                    DPCT_CHECK_ERROR(
-                        dpct::sync_barrier(m.kv_ready, m.kv_copy)) != 0) {
-                    err = "prefill: enqueueing KV prefetch";
-                    return false;
-                }
+                *m.kv_ready = m.kv_copy->ext_oneapi_submit_barrier();
                 kv_pending = ordinal;
                 ++kv_prefetches;
                 break;
