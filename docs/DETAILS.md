@@ -1548,8 +1548,10 @@ The kernel and batching changes of the community NVIDIA work (PR #8211, 0.1.76) 
 - The table: every NVIDIA architecture, except that on compute capability 12.0 only the measured desktop cards take them: RTX PRO 6000
   Blackwell, RTX 5090 and RTX 5080. RTX 50 laptops, the RTX 5070 / 5070 Ti, the 5060 / 5060 Ti and the RTX PRO 4000 / 5000 keep the
   released behaviour. `STRATA_SM120_5070=1` adds the desktop RTX 5070 12 GB, `STRATA_SM120_UNMEASURED=1` any other 12.0 card.
+  Volta (V100) and Turing (RTX 20, T4) keep the released behaviour too until they are measured again (a V100 4K prompt was 4.8% slower
+  with them); `STRATA_SM70_PERF=1` or `STRATA_NV8211=1` turns them on there.
 - Off switches: `STRATA_NV8211=0` for every card; per architecture `STRATA_SM120_PERF=0`, `STRATA_SM121_PERF=0`, `STRATA_SM89_PERF=0`,
-  `STRATA_SM86_PERF=0`, `STRATA_SM70_PERF=0`, `STRATA_SM60_PERF=0`. `STRATA_NV8211=1` takes them on a 12.0 card the table leaves out.
+  `STRATA_SM86_PERF=0`, `STRATA_SM60_PERF=0`. `STRATA_NV8211=1` takes them on a card the table leaves out.
 - On by default on those cards (each keeps its own switch): the bit-exact QSA scorer (`STRATA_SELECT_TC_V2`) and prompt top-k
   (`STRATA_TOPK_512`, `STRATA_TOPK_WIDE_V2`), PDL launches of the fused router, the measured sm_120 kernel paths (`STRATA_MOE_SH9`,
   `STRATA_GDN_W64_PIPE` and the other sm_120 tiles), and the drafting / batching defaults (`STRATA_SUFFIX_V2`, `STRATA_SUFFIX_SHADOW`,

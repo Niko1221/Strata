@@ -2266,7 +2266,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "program",
-   "note": "Asynchronous batch commit (commit_slot_prefixes_async) behind the next drafting: 1 on, 0 off; never on Metal. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
+   "note": "Asynchronous batch commit (commit_slot_prefixes_async) behind the next drafting: 1 on, 0 off; never on Metal. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3251,7 +3251,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "program",
-   "note": "DFlash2 batch windows wider than 8 rows (up to kVerifyMaxT) on wide builds: 1 on, 0 = 8 rows. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
+   "note": "DFlash2 batch windows wider than 8 rows (up to kVerifyMaxT) on wide builds: 1 on, 0 = 8 rows. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46783,7 +46783,7 @@
    "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "core/nv8211",
-   "note": "0 = every card gets the 0.1.75.1 defaults back for the speed defaults of the community NVIDIA work (PR #8211, 0.1.76): the kernel and drafting/batching parts that default on for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL). 1 = also on a 12.0 card the table leaves out (RTX 50 laptops, 5070 Ti, 5060, RTX PRO 4000/5000). Unset: the table decides. REVIEW-NV 2026-12-07 B2/M3/M4.",
+   "note": "0 = every card gets the 0.1.75.1 defaults back for the speed defaults of the community NVIDIA work (PR #8211, 0.1.76): the kernel and drafting/batching parts that default on for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL). 1 = also on a 12.0 card the table leaves out (RTX 50 laptops, 5070 Ti, 5060, RTX PRO 4000/5000) and on Volta / Turing. Unset: the table decides. REVIEW-NV 2026-12-07 B2/M3/M4.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64910,7 +64910,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "qsa",
-   "note": "Bit-exact V2 3xTF32 tensor-core QSA block scorer (sm_80+): 1 on, 0 = block_scores_tc_kernel. Unset: on for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL). REVIEW-NV 2026-12-07 B2.",
+   "note": "Bit-exact V2 3xTF32 tensor-core QSA block scorer (sm_80+): 1 on, 0 = block_scores_tc_kernel. Unset: on for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL). REVIEW-NV 2026-12-07 B2.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66356,7 +66356,7 @@
    "last_date": "2026-11-23",
    "status": "rollback",
    "owner": "core/nv_defaults",
-   "note": "PR #6529: 0 = Volta sm_70 gets the released defaults back: its nv_defaults bundle and the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07 B2.",
+   "note": "PR #6529: 0 = Volta sm_70 gets the released defaults back for its nv_defaults bundle. The #8211 parts (engine/include/strata/core/nv8211.hpp) are off on Volta unless STRATA_SM70_PERF=1 or STRATA_NV8211=1 (a V100 4K prompt was 4.8% slower with them, review S6). REVIEW-NV 2026-12-07 B2.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66790,7 +66790,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "program",
-   "note": "Defer DFlash2 context updates across consecutive solo suffix-draft rounds (up to 2000 rows): 1 on, 0 = flush every round; never on Metal. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
+   "note": "Defer DFlash2 context updates across consecutive solo suffix-draft rounds (up to 2000 rows): 1 on, 0 = flush every round; never on Metal. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -69537,7 +69537,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "spec",
-   "note": "JSON-escaped and unified-diff shadow proposers of the suffix drafter (needs the pack's tokenizer): 1 on, 0 off. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
+   "note": "JSON-escaped and unified-diff shadow proposers of the suffix drafter (needs the pack's tokenizer): 1 on, 0 off. Unset: on only when the engine's main card is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL); HIP, Metal and SYCL keep the 0.1.75.1 default (off). REVIEW-NV 2026-12-07 M3.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -69572,7 +69572,7 @@
    "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "spec",
-   "note": "The suffix (prompt lookup) drafter's index: 1 = the #8211 index (8 ways, a 6-gram table, a cursor hint; about 3x the index memory), 0 = the 0.1.75.1 index (4 ways of the trigram table). Unset: on for the GGUF engine's main card when it is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL), in strata-q4-lite with STRATA_NV_Q4 on; off elsewhere (tests and tools: on). REVIEW-NV 2026-12-07 M3.",
+   "note": "The suffix (prompt lookup) drafter's index: 1 = the #8211 index (8 ways, a 6-gram table, a cursor hint; about 3x the index memory), 0 = the 0.1.75.1 index (4 ways of the trigram table). Unset: on for the GGUF engine's main card when it is in the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL), in strata-q4-lite with STRATA_NV_Q4 on; off elsewhere (tests and tools: on). REVIEW-NV 2026-12-07 M3.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -71917,7 +71917,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "qsa",
-   "note": "Bit-exact 512-thread register top-k for prompt active_blocks <= 4096: 1 on, 0 off. Unset: on for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL). REVIEW-NV 2026-12-07 B2/M1.",
+   "note": "Bit-exact 512-thread register top-k for prompt active_blocks <= 4096: 1 on, 0 off. Unset: on for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL). REVIEW-NV 2026-12-07 B2/M1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -72351,7 +72351,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "qsa",
-   "note": "Minimum active_blocks for the bit-exact 2-pass radix QSA top-k (0 = off). Unset: 4096 for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture; on compute capability 12.0 only the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080; never HIP, Metal or SYCL), off elsewhere. REVIEW-NV 2026-12-07 B2.",
+   "note": "Minimum active_blocks for the bit-exact 2-pass radix QSA top-k (0 = off). Unset: 4096 for the #8211 card table (engine/include/strata/core/nv8211.hpp: every CUDA architecture from Pascal on except Volta and Turing; on compute capability 12.0 only the measured desktop RTX PRO 6000 / RTX 5090 / RTX 5080; never HIP, Metal or SYCL), off elsewhere. REVIEW-NV 2026-12-07 B2.",
    "retire_after": "",
    "retired_in": ""
   },

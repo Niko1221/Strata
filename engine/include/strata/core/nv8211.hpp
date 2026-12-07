@@ -6,7 +6,8 @@
 // STRATA_HC_Q8_Q4, prompt attention v3 STRATA_QSA_PA_V3) are opt-in on every card and do not ask this header.
 //
 // The per-architecture off switches (each "0" gives that architecture the released defaults back, the #8211 parts included):
-//   STRATA_NV8211=0       every card (all architectures); "1" also takes them on a card the table leaves out (laptops, unmeasured SKUs)
+//   STRATA_NV8211=0       every card (all architectures); "1" also takes them on a card the table leaves out (laptops, unmeasured SKUs,
+//                         Volta, Turing)
 //   STRATA_SM120_PERF=0   compute capability 12.0 (RTX 50 / RTX PRO Blackwell)
 //   STRATA_SM121_PERF=0   12.1 (GB10, DGX Spark)
 //   STRATA_SM89_PERF=0    8.9 (RTX 40 / Ada)
@@ -19,6 +20,8 @@
 // measured; the gate turns them on with:
 //   STRATA_SM120_5070=1        the desktop RTX 5070 12 GB (46-50 SMs, 11-13 GiB), measured by us on the owner's PC
 //   STRATA_SM120_UNMEASURED=1  any other 12.0 card
+// Volta (7.0) and Turing (7.5) do not take them unless asked (STRATA_NV8211=1, or STRATA_SM70_PERF=1 on Volta): the review measured a
+// slower 4K prompt on a V100 (S6) and an unexplained golden shift on sm_75 (B2d).
 // A HIP, SYCL or Metal build (a gfx12 card reports 12.0 too) never takes them.
 #pragma once
 
@@ -80,6 +83,9 @@ inline bool nv8211_rule(bool hip, int cc, Sm120Sku sku, const char* all_env, con
         if (nv8211_env_tri(env_unm) == 1) return true;
         return all == 1;
     }
+    // Volta (the 4K prompt is 4.8% slower with the #8211 parts, review S6) and Turing (the golden shift is not explained yet, B2d; plain
+    // decode -1.2%): only when asked for, STRATA_NV8211=1 or STRATA_SM70_PERF=1
+    if (cc == 70 || cc == 75) return all == 1 || nv8211_env_tri(arch_env) == 1;
     return true;
 }
 
