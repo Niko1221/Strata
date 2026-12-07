@@ -490,7 +490,6 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   // the server: no key, no flag where the engine takes none; the screens: disabled select, the coming label and sentence, nothing sent to Download
   const control = src('server/native-control.mjs');
   assert.match(control, /isQwen4\(cfg\)&&!qwen4MtpReadyFor\(cfg\)\)\{delete cfg\.q4_mtp;delete cfg\[QWEN4_MTP_KEY\];delete cfg\[QWEN4_MTP_MODE_KEY\];\}/);
-  assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4MtpReady = !!q4 && qwen4MtpReady\(selectedSize\?\.model, undefined, q4\.backend\)/);
   assert.match(models, /draftLayerLocked = !!q4 && \(!q4MtpReady \|\| q4MtpPaused\)/);

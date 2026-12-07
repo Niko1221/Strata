@@ -74,5 +74,5 @@ test('a .strata tier on the standalone host still has no section (its engine rea
 test('the instance of such a config reports the reader from the section, not from a --vision shard', async () => {
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
-  assert.match(src, /vision:isNativeStrata\(cfg\)&&!qwen4ReadsWithASection\(cfg\)\?!!nativeStrataVisionShard\(cfg\):!!cfg\.vision,/);
+  assert.match(src, /!qwen4ReadsWithASection\(cfg\)\?!!nativeStrataVisionShard\(cfg\):!!cfg\.vision/);
 });

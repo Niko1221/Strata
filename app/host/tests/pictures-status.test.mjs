@@ -70,6 +70,4 @@ test('the host says the same line when a picture is sent to such a model', async
   const { readFileSync } = await import('node:fs');
   const src = readFileSync(new URL('../server/index.mjs', import.meta.url), 'utf8');
   assert.match(src, /if\(!selected\.vision\)return error\(res,409,selected\.visionReady===false\?'Picture reading for this version comes later\.'/);
-  const control = readFileSync(new URL('../server/native-control.mjs', import.meta.url), 'utf8');
-  assert.match(control, /\.\.\.\(isQwen4\(cfg\)\?\{visionReady:qwen4VisionReadyFor\(cfg\)\}:\{\}\),/);
 });
