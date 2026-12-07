@@ -451,9 +451,10 @@ bool Dflash2Drafter::record_block(std::string& err) {
         gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, xqp_, xdp_);
         native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs_);
         df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs_);
-        df2_select(hsel_, topval_, toptok_, blob_ + find("candidate_selector.predecessor_codebook").off,
-                   blob_ + find("candidate_selector.successor_codebook").off, cb_q4_, rank_, ndraft_, d_meta_ + 16, d_out_,
-                   reinterpret_cast<float*>(d_out_) + 16, cs_);
+        df2_select(hsel_, topval_, toptok_,
+                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.predecessor_codebook").off),
+                   reinterpret_cast<const uint16_t*>(blob_ + find("candidate_selector.successor_codebook").off),
+                   rank_, ndraft_, d_meta_ + 16, d_out_, reinterpret_cast<float*>(d_out_) + 16, cs_, cb_q4_);
     } catch (const std::exception& e) {
         err = e.what();
         return false;
