@@ -2460,13 +2460,13 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 6077,
+     "line": 6081,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16148,
+     "line": 16289,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2780,6 +2780,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_BATCH_KV_GROW",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 8417,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "=1: each batch slot's K/V starts at 16384 cells and grows with its chat, from free VRAM first, then from the expert cache (serve --batch, context above 16384, q4_lite build, one sm_86 card)",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_BATCH_LOOKUP",
    "backends": [
     "cuda-hip"
@@ -2787,7 +2815,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 8641,
+     "line": 8664,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2815,7 +2843,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 8643,
+     "line": 8666,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -2999,7 +3027,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 8535,
+     "line": 8558,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -4505,7 +4533,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 14980,
+     "line": 15118,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -9056,7 +9084,7 @@
    "reads": [
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 10607,
+     "line": 10668,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

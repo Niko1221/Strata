@@ -48,6 +48,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::core {
 
@@ -308,6 +309,15 @@ int64_t qsa_kv_elastic_shrink(int64_t cells, const std::function<void(VmmChunk)>
 /// Physical bytes the elastic pools hold, and what all of them would at the full context.
 uint64_t qsa_kv_elastic_mapped_bytes();
 uint64_t qsa_kv_elastic_full_bytes();
+/// STRATA_BATCH_KV_GROW: the states made after qsa_kv_elastic_group(k) are in group k (0 until then), and these forms take the
+/// cells per group, by index; a group past the end keeps what it has.  cells_of: what every state of the group can hold now.
+void qsa_kv_elastic_group(int group);
+int64_t qsa_kv_elastic_cells_of(int group);
+/// Frees the last made pools, back to the first one outside groups `from` .. `to` (batch slots or drafters that are not kept).  Nothing may use them any more.
+void qsa_kv_elastic_drop(int from, int to = 1 << 30);
+int64_t qsa_kv_elastic_need(const std::vector<int64_t>& cells);
+bool qsa_kv_elastic_grow(const std::vector<int64_t>& cells, const std::function<VmmChunk()>& take);
+int64_t qsa_kv_elastic_shrink(const std::vector<int64_t>& cells, const std::function<void(VmmChunk)>& give);
 int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.

@@ -109,6 +109,27 @@ int main(int argc, char** argv) {
     CHECK(qsa_kv_elastic_grow(max_cells, [] { return (VmmChunk) 0; }));
     CHECK(qsa_kv_elastic_cells() >= max_cells && qsa_kv_elastic_need(max_cells) == 0);
     CHECK(fill_and_check(st, s, max_cells, 0x33));
+    // groups (STRATA_BATCH_KV_GROW): a second state in group 2 grows and shrinks alone; group 1 has no pool; -1 and a short list leave a group as it is
+    {
+        void* base2 = nullptr;
+        CHECK(cudaMalloc(&base2, qsa_state_bytes(g, max_cells)) == cudaSuccess);
+        QsaState st2;
+        qsa_kv_elastic_group(2);
+        CHECK(qsa_state_init(g, max_cells, base2, st2) > 0);
+        qsa_kv_elastic_group(0);
+        const int64_t first2 = qsa_kv_elastic_cells_of(2);
+        CHECK(first2 >= init && first2 < target && qsa_kv_elastic_cells_of(0) >= max_cells && qsa_kv_elastic_cells_of(1) == INT64_MAX);
+        const std::vector<int64_t> up{-1, -1, target}, down{-1, -1, first2}, main_only{max_cells};
+        CHECK(qsa_kv_elastic_need(main_only) == 0 && qsa_kv_elastic_need(up) > 0);
+        CHECK(qsa_kv_elastic_grow(up, [] { return (VmmChunk) 0; }) && qsa_kv_elastic_cells_of(2) >= target && qsa_kv_elastic_need(up) == 0);
+        CHECK(fill_and_check(st2, s, target, 0x55) && fill_and_check(st, s, max_cells, 0x66));
+        int64_t given = 0;
+        CHECK(qsa_kv_elastic_shrink(down, [&](VmmChunk h) { ++given; vmm_chunk_free(h); }) == given && given > 0);
+        CHECK(qsa_kv_elastic_cells_of(2) == first2 && qsa_kv_elastic_cells_of(0) >= max_cells && qsa_kv_elastic_shrink(down, [](VmmChunk) {}) == 0);
+        CHECK(fill_and_check(st2, s, first2, 0x77) && fill_and_check(st, s, max_cells, 0x33));
+        qsa_kv_elastic_drop(2);   // the second state's pools go, the first one's stay
+        CHECK(qsa_kv_elastic_cells_of(2) == INT64_MAX && qsa_kv_elastic_cells_of(0) >= max_cells && fill_and_check(st, s, max_cells, 0x33));
+    }
     std::printf("kv_grow_refused_test: grown from new VRAM to %lld then %lld cells (%lld new chunks for the first grow)\n",
                 (long long) cells1, (long long) qsa_kv_elastic_cells(), (long long) fresh);
     CHECK(cudaGetLastError() == cudaSuccess);
