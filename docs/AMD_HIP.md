@@ -603,8 +603,11 @@ runs the build there. The first build takes 10-20 minutes; it is repeated only w
 ROCm 5.7's CMake files need CMake 3 (CMake 4 removed the support for them), so setup builds that card with a
 CMake 3; the development environment has one.
 
-The build is checked to compile for gfx803. The maintainers have no gfx803 card, so it is not run on one: please
-report how it runs on your card.
+The build is checked to compile for gfx803. The engine was also measured on an RX 570 (4 GiB VRAM, a Ryzen 5 3600,
+47 GiB RAM, Linux 6.18.55): the Inkling-2-Mini GSQ-RCO IQ3_S model decoded at 7.10 tok/s, 3.7x llama.cpp's CPU backend
+and 3.8x its Vulkan backend on the same file, the same settings and the same prompt
+([report](bench-results/2026-12-05-community-rx-570-gfx803-inkling-vs-llamacpp/README.md)). Other cards of the family:
+please report how it runs on yours.
 
 The Inkling-2-Mini engine (`strata-inkling`, a program of its own) is compiled for that card the same way: the update
 feed has no `strata-inkling` for gfx803, so setup compiles it from source against the same ROCm 5.7 and puts it in
