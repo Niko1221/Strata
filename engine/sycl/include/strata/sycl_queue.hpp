@@ -203,6 +203,31 @@ inline IntelGpuGen intel_gpu_gen(const sycl::device& d) {
     }
     return IntelGpuGen::Unknown;
 }
+
+// #7135: BMG-G21 (Arc B580 / B570 / Pro B50, PCI 0xE200..0xE21F) vs BMG-G31 (Arc Pro B60 / B65 / B70, 0xE220+).
+inline bool intel_gpu_bmg_g21(const sycl::device& d) {
+    if (!d.is_gpu()) return false;
+    try {
+        namespace exp = sycl::ext::oneapi::experimental;
+        const auto a = d.get_info<exp::info::device::architecture>();
+        if (a == exp::architecture::intel_gpu_bmg_g21) return true;
+        if (a == exp::architecture::intel_gpu_bmg_g31) return false;
+    } catch (...) {
+    }
+    std::string n;
+    try { n = d.get_info<sycl::info::device::name>(); } catch (...) { return false; }
+    if (const size_t b = n.find("[0x"); b != std::string::npos) {
+        const unsigned long id = std::strtoul(n.c_str() + b + 1, nullptr, 16);
+        if (id >= 0xE200 && id <= 0xE21F) return true;
+    }
+    for (const char* tag : {" B50", " B570", " B580"}) {
+        if (const size_t p = n.find(tag); p != std::string::npos) {
+            const size_t e = p + std::strlen(tag);
+            if (e == n.size() || n[e] == ' ' || n[e] == '(') return true;
+        }
+    }
+    return false;
+}
 // The Battlemage decode controls of PR #4185 (glorysdj): unset = `bm_default` for a Battlemage device and off for every other
 // device (Arc A-series included); a set value turns the control on ("1") or off ("0") whatever the device, as before. The
 // controls with bm_default=false measured neutral or slower on 2x Arc Pro B65 (IQ3_S): they stay opt-in.

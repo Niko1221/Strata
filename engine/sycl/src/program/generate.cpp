@@ -4898,10 +4898,13 @@ int main(int argc, char **argv) try {
     // and gives that cache the difference.  A recommendation to try, so it is not the default.
     auto owned_prefill_mib = [&]() -> int64_t {
         if (!(o.prefill_chunk > 0 && !pf_borrow)) return 0;
-        static const bool exact = [] { const char* v = std::getenv("STRATA_OWNED_PRICE"); return v != nullptr && std::string(v) == "exact"; }();
+        const char* v = std::getenv("STRATA_OWNED_PRICE");
+        const bool exact = (v != nullptr && v[0] != '\0')
+            ? (std::string(v) == "exact" || v[0] == '1')
+            : o.vram_reserve_given;
         if (!exact) return 160 + (o.prefill_chunk * 680) / 1024;
         const int64_t mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk) + (1 << 20) - 1) >> 20;
-        std::fprintf(stderr, "strata generate: STRATA_OWNED_PRICE=exact: the prompt path's own buffers for a %lld-token chunk: %lld MiB (the 0.1.39 rule: %lld MiB)\n",
+        std::fprintf(stderr, "strata generate: exact owned-prefill pricing: the prompt path's own buffers for a %lld-token chunk: %lld MiB (the 0.1.39 rule: %lld MiB)\n",
                      (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
@@ -6030,6 +6033,9 @@ int main(int argc, char **argv) try {
     // residual chain; the CPU term is answered by Phase 3's VRAM expert cache, not by this pipeline.
 
     // ---- the graphs
+    if (const char* ng = std::getenv("STRATA_SYCL_NO_GRAPH"); ng != nullptr && ng[0] != '\0' && ng[0] != '0') {
+        if (!native_pack && o.no_pool) o.no_capture = true;
+    }
     strata::core::SessionGraphs gr;
     if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
         // a layer split's CUDA0 session owns only [0, split_at[0]), so its graphs cover that range; the
@@ -14619,6 +14625,10 @@ int main(int argc, char **argv) try {
     sycl::free(d_parts, dpct::get_in_order_queue());
     sycl::free(sbuf, dpct::get_in_order_queue());
     sycl::free(arena, dpct::get_in_order_queue());
+    // Free the draft layer's device allocations before main() returns so its destructor never touches a shutting-down
+    // Level Zero runtime (#5159 / #5161).
+    for (auto &s : slot_mtp) if (s) s->release();
+    mtp.release();
     return 0;
 }
 catch (sycl::exception const &exc) {

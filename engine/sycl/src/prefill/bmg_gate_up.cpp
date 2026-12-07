@@ -239,8 +239,18 @@ void project_middle(sycl::queue& queue, const uint16_t* input, const uint16_t* w
 
 bool supported(const sycl::queue& queue) {
     const auto dev = queue.get_device();
-    return queue.get_backend() == sycl::backend::ext_oneapi_level_zero &&
-           strata::intel_gpu_gen(dev) == strata::IntelGpuGen::Battlemage;
+    if (queue.get_backend() != sycl::backend::ext_oneapi_level_zero ||
+        strata::intel_gpu_gen(dev) != strata::IntelGpuGen::Battlemage) {
+        return false;
+    }
+    if (const char* force = std::getenv("STRATA_SYCL_BMG_ROUTED_EXPERTS"); force != nullptr && force[0] != '\0') {
+        return force[0] != '0';
+    }
+#if defined(STRATA_SYCL_TLA_AOT)
+    return !strata::intel_gpu_bmg_g21(dev);
+#else
+    return false;
+#endif
 }
 
 bool run(sycl::queue& q, const uint16_t* x, const uint16_t* w, uint16_t* h, int rows) {
