@@ -1,6 +1,9 @@
 #include "strata/core/conversation_snapshot.hpp"
 #include "strata/core/conversation_file.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#if defined(STRATA_SESSION_OPENZL) && !defined(STRATA_USE_HIP)
+#include "strata/kernels/verify_kernels.hpp"
+#endif
 #include <cuda_runtime.h>
 
 #include <array>
@@ -364,6 +367,10 @@ void full_session(int fmt, int mode, int experts) {
     g.n_layers=4; g.n_expert=experts;
     g.ssm_state_size=2; g.ssm_v_heads=2; g.ssm_conv_channels=8;
     if (std::getenv("STRATA_TEST_BIG_GDN")) { g.ssm_state_size=64; g.ssm_v_heads=64; }   // a GDN state over 1 MiB: the async checkpoint path
+#if defined(STRATA_SESSION_OPENZL) && !defined(STRATA_USE_HIP)
+    const bool test_deferred = fmt == kKvInt8 && mode == 1 && experts == 256 && g.ssm_state_size == 2;
+    if (test_deferred) g.ssm_state_size = kGdnDeferredS;
+#endif
     SessionState ss;
     ss.max_cells=96; ss.qsa_states=&main.state;
     ss.layer_hi=g.n_layers; ss.gdn_alloc=g.n_gdn_layers(); ss.qsa_alloc=g.n_qsa_layers();   // the whole-model carve
@@ -572,6 +579,51 @@ void full_session(int fmt, int mode, int experts) {
         check(snap_save(checked, view, ss, g, nullptr, err) && checked.live.gdn == no_draft.live.gdn &&
               checked.live.ple == no_draft.live.ple && equal(checked.kv[0], no_draft.kv[0]),
               "OpenZL staging restores byte-exact CUDA state and K/V");
+#ifndef STRATA_USE_HIP
+        if (test_deferred) {
+            int device = 0;
+            cuda_check(cudaGetDevice(&device));
+            check(ss.init_gdn_deferred(g, device, err), "allocate deferred GDN for restore parity");
+            GdnDeferredHead previous{};
+            previous.count = 1;
+            previous.g[0] = previous.k[0][0] = previous.delta[0][0] = 1.0f;
+            auto enqueue = [&] {
+                cuda_check(cudaMemcpy(ss.gdn_defer, &previous, sizeof(previous), cudaMemcpyHostToDevice));
+            };
+            auto pending = [&] {
+                int32_t count = -1;
+                cuda_check(cudaMemcpy(&count, ss.gdn_defer, sizeof(count), cudaMemcpyDeviceToHost));
+                return count;
+            };
+            auto flush_state = [&] {
+                ss.flush_gdn_deferred(nullptr);
+                std::vector<uint8_t> state(sizes.gdn);
+                cuda_check(cudaMemcpy(state.data(), ss.gdn_state, state.size(), cudaMemcpyDeviceToHost));
+                return state;
+            };
+            enqueue();
+            check(flush_state() != loaded.live.gdn, "fixture's pending rank-one update changes GDN state");
+            for (bool live : {true, false}) {
+                const auto& expected = live ? loaded.live : loaded.checkpoints.front();
+                fill(91);
+                enqueue();
+                check(live ? conversation_snapshot_restore(loaded, ss, g, nullptr, err) == ConversationRestore::restored
+                           : conversation_checkpoint_restore(expected, ss, g, err), "synchronous deferred GDN restore");
+                const int32_t sync_pending = pending();
+                const auto sync_state = flush_state();
+                check(sync_pending == 0 && sync_state == expected.gdn, "synchronous restore discards old GDN updates");
+
+                fill(91);
+                enqueue();
+                check(streamed_restore(live ? 0 : expected.ids.size()) == ConversationRestore::restored,
+                      "stream deferred GDN state from OpenZL");
+                const int32_t stream_pending = pending();
+                const auto stream_state = flush_state();
+                check(stream_state == sync_state, "flushing after OpenZL restore preserves the restored GDN bytes");
+                check(stream_pending == 0, "OpenZL restore discards old GDN updates");
+            }
+        }
+#endif
 #endif
         const auto& boundary = no_draft.checkpoints[0];
         fill(91);

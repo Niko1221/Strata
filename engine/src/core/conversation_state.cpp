@@ -934,6 +934,7 @@ ConversationRestore conversation_snapshot_stream(SessionState& ss, const ModelGe
         if (error.empty()) error = "pinned staging allocation failed";
         return ConversationRestore::transfer_failed;
     }
+    if (!prepare_deferred(nullptr, &ss, error)) return ConversationRestore::transfer_failed;
     target.restore_live = checkpoint_tokens == 0;
     target.restore_checkpoint = checkpoint_tokens;
     target.live_state = {SessionPart{ss.gdn_state, z.gdn, true}, SessionPart{ss.ple_hist, ss.ple_hist ? z.ple : 0, true}};
