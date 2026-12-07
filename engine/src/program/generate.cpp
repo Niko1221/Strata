@@ -9021,7 +9021,7 @@ int main(int argc, char** argv) {
         return strata::core::fallback_headroom(env_headroom, o.ram_keep, strata::core::fallback_safety_headroom(kWindowsHost));
     }();
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-    if (!o.mmap_experts && !multi_gpu && !profile.empty() &&
+    if ((kWindowsHost || strata::core::halo_q4_requested()) && !o.mmap_experts && !multi_gpu && !profile.empty() &&   // Linux HIP: only for the Strix Halo switch (it was Windows-only)
         (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
         (int64_t) profile.size() >= g.n_layers * g.n_expert) {
         const uint64_t host_tot = strata::platform::total_physical_memory();
