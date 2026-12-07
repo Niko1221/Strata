@@ -986,11 +986,6 @@ def gguf_source(build=None, role="shard1") -> tuple[str, str]:
     return GGUF_REPO, GGUF_REVISION
 
 
-def gguf_on_modelscope(build=None, role="shard1") -> bool:
-    """Is this file also on ModelScope's copy of Unsloth's repo (setup's --source modelscope)?  Not ISTA-DASLab's files: they come from Hugging Face only."""
-    return gguf_source(build, role)[0] == GGUF_REPO
-
-
 def gguf_mtp_in_file(build=None) -> bool:
     """Is the draft layer of this build the block blk.40 inside shard 1 (the GSQ-RCO files: tools/qwen4_mtp_rt.py --experts native, no download) and not the BF16 route (GGUF_MTP_CHAIN)?"""
     return bool(GGUF_QUANTS[_quant(build)].get("mtp_in_file"))

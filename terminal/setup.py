@@ -11722,6 +11722,11 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
             "download_gb": round(dl, 2), "files": qwen4_family.gguf_files_of(vision, build=build), "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
 
 
+def qwen4_gguf_on_modelscope(build: str | None = None, role: str = "shard1") -> bool:
+    """Is this file also on ModelScope's copy of Unsloth's repo (--source modelscope)?  Not ISTA-DASLab's files: they come from Hugging Face only.  Install side only (the runtime names no model host)."""
+    return qwen4_family.gguf_source(build, role)[0] == qwen4_family.GGUF_REPO
+
+
 def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
     """Where one file of a GGUF build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
     name = qwen4_family.gguf_files(build)[role][0]
@@ -11732,7 +11737,7 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
     repo, revision = qwen4_family.gguf_source(build, role)               # Unsloth's repo, except shard 1 of a GSQ-RCO build (ISTA-DASLab's repo, Hugging Face only)
-    if model_source() == "modelscope" and qwen4_family.gguf_on_modelscope(build, role):                 # --source modelscope: ModelScope's copy first (its files are the same bytes: size and SHA-256 are the pinned ones, checked after the download), Hugging Face after it
+    if model_source() == "modelscope" and qwen4_gguf_on_modelscope(build, role):                 # --source modelscope: ModelScope's copy first (its files are the same bytes: size and SHA-256 are the pinned ones, checked after the download), Hugging Face after it
         out.append(ms_url(repo, remote))
     out.append(f"{hf_endpoint()}/{repo}/resolve/{revision or 'main'}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
     return out
@@ -11768,7 +11773,7 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
     Qwen4 GGUF file.  Only under Automatic with no HF_ENDPOINT mirror chosen on purpose (#495); any other setting is what qwen4_gguf_urls already says."""
     choice, _where = source_setting()
     hf = urls[-1]
-    if choice != "auto" or (os.environ.get("HF_ENDPOINT") or "").strip() or not hf.startswith("https://huggingface.co/") or not qwen4_family.gguf_on_modelscope(build, role):
+    if choice != "auto" or (os.environ.get("HF_ENDPOINT") or "").strip() or not hf.startswith("https://huggingface.co/") or not qwen4_gguf_on_modelscope(build, role):
         return urls, (), None                                    # (a file that is not on ModelScope, ISTA-DASLab's, has no second source to measure)
     ms = qwen4_ms_url(role, build)
     pick = qwen4_pick_source(hf, ms, size)

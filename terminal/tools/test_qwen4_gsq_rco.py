@@ -96,7 +96,7 @@ class Rows(unittest.TestCase):
         for b in UD:
             self.assertEqual(F.gguf_source(b), (F.GGUF_REPO, F.GGUF_REVISION))
             self.assertEqual(F.gguf_remote(b)["shard1"], b + "/" + F.GGUF_QUANTS[b]["shard1"][0])
-            self.assertTrue(F.gguf_on_modelscope(b))
+            self.assertTrue(setup.qwen4_gguf_on_modelscope(b))
 
 
 class Offering(unittest.TestCase):
