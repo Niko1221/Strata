@@ -1026,7 +1026,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         static const bool halo_hc_pf = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
         if (!no_fuse && N >= 1 && N <= 16 && gpu::rdna23_hc_on(opt.device) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
-            (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
+            (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) &&
+            (N == 1 || !gpu::rdna23_exact_enabled())) {   // EXACT: N = 2..16 run the switch-off path's unfused chain (hc_norm, fwht128, gemv_dense, hc_down_act, hc_mix): this fused read's arithmetic differs there (mixed input x, RX 7900 XT, N = 3); N = 1 is the switch-off path's own kernel family
             gpu::hc_read_fused_f_rdna23(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
         } else if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
