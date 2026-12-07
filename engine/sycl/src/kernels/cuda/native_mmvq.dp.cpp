@@ -4203,6 +4203,7 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
         return false;
     const auto& reg = q8_packed_registry();
     if (reg.count(w1) || reg.count(w2)) return false;
+    if (b60_has_mtp_q8_cache(w1) || b60_has_mtp_q8_cache(w2)) return false;
     const auto* a = static_cast<const Q80Block*>(w1);
     const auto* b = static_cast<const Q80Block*>(w2);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -4223,12 +4224,22 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void b60_mtp_q8_multi_soa_probe(const void*,const void*,float*,int,int,int,void*);
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
-    if(b60_mtp_q8_cache_requested() && ncols >= 1 && ncols <= 8 &&
+    if(b60_mtp_q8_cache_requested() && ncols >= 1 &&
        (strata::core::kCompiledGeometry.n_embd != 2560 || b60_weights_packed() || b60_single_actor_requested())){
         auto*q=strata::q_of(stream);
         const int device=int(dpct::get_device_id(q->get_device()));
-        if(const void* cached=b60_cached_mtp_q8_weight(weights,n_out,n_in,ncols,device)){
-            b60_mtp_q8_multi_soa_probe(cached,x_q8_1,y,n_in,n_out,ncols,stream);return;
+        if (ncols <= 8) {
+            if(const void* cached=b60_cached_mtp_q8_weight(weights,n_out,n_in,ncols,device)){
+                b60_mtp_q8_multi_soa_probe(cached,x_q8_1,y,n_in,n_out,ncols,stream);return;
+            }
+        } else if (const void* cached=b60_cached_mtp_q8_weight(weights,n_out,n_in,8,device)) {
+            const size_t x_col_bytes = (size_t) (n_in / 32) * sizeof(Q81Block);
+            for (int c0 = 0; c0 < ncols; c0 += 8) {
+                const int m = std::min(8, ncols - c0);
+                b60_mtp_q8_multi_soa_probe(cached, static_cast<const uint8_t*>(x_q8_1) + (size_t) c0 * x_col_bytes,
+                                           y + (size_t) c0 * (size_t) n_out, n_in, n_out, m, stream);
+            }
+            return;
         }
     }
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // STRATA_Q8_PACKED=1 tensors
@@ -4238,6 +4249,11 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (b60_has_mtp_q8_cache(weights)) {
+        native_quantize_q8_1(x, scratch_q8_1, n_in, ncols, stream);
+        native_q8_0_mmvq(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
+        return;
+    }
     small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
@@ -4253,20 +4269,23 @@ void native_iq4_nl_f32(const void* weights, const float* x, void* scratch_q8_1,
 }
 
 bool native_mmvq_supported(int ggml_type) noexcept {
-    return ggml_type == 2 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 || ggml_type == 11 ||
-           ggml_type == 12 || ggml_type == 13 || ggml_type == 14 || ggml_type == 20 ||
-           ggml_type == 23 || ggml_type == 40 || ggml_type == 42 || ggml_type == 16 || ggml_type == 17 ||
-           ggml_type == 18 || ggml_type == 21 || ggml_type == 22 || ggml_type == 29;
+    return ggml_type == 2 || ggml_type == 3 || ggml_type == 6 || ggml_type == 7 || ggml_type == 8 ||
+           ggml_type == 10 || ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 ||
+           ggml_type == 16 || ggml_type == 17 || ggml_type == 18 || ggml_type == 19 || ggml_type == 20 ||
+           ggml_type == 21 || ggml_type == 22 || ggml_type == 23 || ggml_type == 29 || ggml_type == 40 ||
+           ggml_type == 42 || ggml_type == 144 || ggml_type == 145 || ggml_type == 146;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     int block_elems, block_bytes;
     switch (ggml_type) {
     case 2: block_elems = 32; block_bytes = 18; break;
+    case 3: block_elems = 32; block_bytes = 20; break;
     case 6: block_elems = 32; block_bytes = 22; break;
     case 7: block_elems = 32; block_bytes = 24; break;
     case 8: block_elems = 32; block_bytes = 34; break;
     case 20: block_elems = 32; block_bytes = 18; break;
+    case 10: block_elems = 256; block_bytes = 84; break;
     case 11: block_elems = 256; block_bytes = 110; break;
     case 12: block_elems = 256; block_bytes = 144; break;
     case 13: block_elems = 256; block_bytes = 176; break;
@@ -4274,7 +4293,9 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 23: block_elems = 256; block_bytes = 136; break;
     case 40: block_elems = 64; block_bytes = 36; break;
     case 42: block_elems = 64; block_bytes = 18; break;
-    case 16: case 17: case 18: case 21: case 22: case 29:
+    case 144: case 145: case 146:
+        block_elems = 128; block_bytes = (int) iq_row_bytes(ggml_type, 128); break;
+    case 16: case 17: case 18: case 19: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
@@ -4293,7 +4314,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     switch (ggml_type) {
     case 2: native_q4_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 6: native_q5_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
+    case 3: case 7: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 8: native_q8_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 20: native_iq4_nl_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 11: native_q3_k_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
@@ -4303,7 +4324,8 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 23: native_iq4_xs_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 40: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
-    case 16: case 17: case 18: case 21: case 22: case 29:
+    case 10: case 16: case 17: case 18: case 19: case 21: case 22: case 29:
+    case 144: case 145: case 146:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }

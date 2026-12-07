@@ -79,7 +79,7 @@ public:
 
     /// DFlash2 taps (the CUDA verifier's contract): before init(), the zero-based layers whose completed output the drafter reads.  Each window then leaves
     /// tap_dev() = [max_t][n_taps][n_embd] floats (the mean of the hc streams after the layer's FFN write), valid until the next window.  Single-stage only.
-    void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    void set_taps(const std::vector<int>& layers, bool block_input = false) { tap_req_ = layers; tap_block_ = block_input; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
 
@@ -289,6 +289,7 @@ private:
     std::vector<SessionState*> slots_;
     bool batch_rec_ = false;               ///< record_window is capturing a batch window
     bool tap_on_ = false;
+    bool tap_block_ = false;               ///< --draft-tap block-input: capture next layer's mixed input
     std::vector<int> tap_req_;             ///< set_taps
     std::vector<int> tap_layers_;          ///< the tapped layer ids (zero-based, completed outputs)
     std::vector<int> tap_slot_;            ///< layer -> slot in tap_layers_, or -1

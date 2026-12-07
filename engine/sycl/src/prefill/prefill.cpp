@@ -12,6 +12,7 @@
 #include "strata/prefill/esimd_moe.hpp"
 #include "strata/prefill_copy_queue.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/workload_trace.hpp"
 #include "strata/core/gguf_expert_source.hpp"
@@ -1152,13 +1153,9 @@ Prefill::~Prefill() {
 
 // DFlash2 prompt taps (single stage): staging for the completed output of each tapped layer for the last prompt rows; see include/strata/prefill/prefill.hpp
 bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input) {
-    if (block_input) {
-        err = "block-input DFlash2 prompt taps are not supported on SYCL";
-        return false;
-    }
     tap_layers_ = layers;
     tap_cap_ = cap_rows;
-    tap_block_ = false;
+    tap_block_ = block_input;
     if (tap_dev_ != nullptr) return true;
     tap_dev_ = sycl::malloc_device<float>((size_t) cap_rows * layers.size() * (size_t) n_embd, dpct::get_in_order_queue());
     if (tap_dev_ == nullptr) {
@@ -2838,13 +2835,16 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
     int ple_buf = 0;
 
     std::vector<int> tap_slot;
-    if (!tap_layers_.empty() && stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)) {
+    const auto tap_style = tap_block_ ? core::tap_plan::Style::BlockInput : core::tap_plan::Style::Output;
+    tap_local_ = core::tap_plan::stage_layers(tap_layers_, tap_style, (int) stage_lb_,
+                                              (int) (stage_le_ < 0 ? g.n_layers : stage_le_), (int) g.n_layers);
+    if (!tap_local_.empty() && stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)) {
         if (tap_dev_ == nullptr) {
-            tap_dev_ = sycl::malloc_device<float>((size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd, dpct::get_in_order_queue());
+            tap_dev_ = sycl::malloc_device<float>((size_t) tap_cap_ * tap_local_.size() * (size_t) g.n_embd, dpct::get_in_order_queue());
             if (tap_dev_ == nullptr) { err = "prefill: the DFlash2 tap staging does not fit in VRAM"; return false; }
         }
         tap_slot.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot[(size_t) tap_layers_[i]] = (int) i;
+        for (size_t i = 0; i < tap_local_.size(); ++i) tap_slot[(size_t) tap_local_[i]] = (int) i;
     }
     for (int64_t c0 = 0; c0 < n; c0 += chunk_len(c0)) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
@@ -3531,6 +3531,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
+                if (half == 0 && tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)
+                    strata::kernels::df2_tap_rows(m.mixed + (size_t) tap_t0 * N, tap_dev_ + (size_t) tap_slot[(size_t) l] * N,
+                                                  (int64_t) tap_local_.size() * N, N, 1, (int) tap_rows, m.cs);
 
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================
@@ -4808,10 +4811,10 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             ? ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22) &&
                                (f_i8.d_type == 20 || f_i8.d_type == 42) &&
                                f_i8.n_ff == 640 && f_i8.n_embd == 2560)
-                            : ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 ||
-                                f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8) &&
-                               (f_i8.d_type == 20 || f_i8.d_type == 42 ||
-                                f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8) &&
+                            : ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 || f_i8.gu_type == 23 ||
+                                f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8 || f_i8.gu_type == 7) &&
+                               (f_i8.d_type == 20 || f_i8.d_type == 42 || f_i8.d_type == 23 ||
+                                f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8 || f_i8.d_type == 7) &&
                                f_i8.n_ff >= 256 && f_i8.n_ff % 256 == 0 &&
                                f_i8.n_embd >= 256 && f_i8.n_embd % 256 == 0);
                         const bool i8on = !xmx2_only && i8m != 0 && !use_mmq && lay.native && !had_gu && !had_d &&
@@ -5554,8 +5557,8 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 }
                 if (steered && !cv_fused)   // --control-vector-scaled
                     strata::kernels::cvec_apply(m.R, l, T, D, nullptr, 0, nullptr, 0, false, m.cs);
-                if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
-                    strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_layers_.size() * N, N,
+                if (half == 1 && !tap_block_ && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
+                    strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_local_.size() * N, N,
                                                   (int) HC, (int) tap_rows, m.cs);
             }
         }
