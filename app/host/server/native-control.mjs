@@ -744,6 +744,11 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
  async function ensurePictures(job,args,configFile,config,{strict=false,missing=false}={}){
   const keep={config,args,note:null};
   if(!packaged||args.visionUnavailable===true)return keep;
+  /* A Qwen4 run on the program `strata` (the UD GGUF builds, a .strata tier on a Mac) reads pictures with the run config's "vision" section, which setup wrote with the install; `--vision <file>` is a bare switch there and a path after it ends the start with "unknown argument" (#7905). Nothing to fetch or write: the section is there and its file is on the disk, or pictures are off for this start. */
+  if(qwen4ReadsWithASection(config)){
+   if(missing||pictureFileGone(config))return config.vision||askedPictures(args.vision)?{config,args:{...args,vision:'no',visionUnavailable:true},note:PICTURES_WORDS.gone}:keep;
+   return keep;
+  }
   if(isNativeStrata(config)){
    const pictureFamily=isLing32(config)?'ling-3.2-air':isQwen4(config)?'qwen4-35b-a3b':isInkling(config)?'inkling-2-mini':'hy4-flash';
    const shard=nativeStrataVisionShard(config),asked=askedPictures(args.vision);
@@ -819,6 +824,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   if(!packaged)throw new Error('The picture files are downloaded by the installed app.');
   const {entry}=recordFile(args.model);
   const nativeShard=nativeStrataVisionShard(config);
+  if(qwen4ReadsWithASection(config)){if(config.vision&&!entry.picturesMissing&&!pictureFileGone(config))return {summary:'The picture files are ready.'};throw new Error('The picture files are not on this computer. Prepare the model again to download them.');}
   if(isNativeStrata(config)?(nativeShard&&!entry.picturesMissing&&existsSync(resolve(repo(),nativeShard))):(config.vision&&!entry.picturesMissing&&!pictureFileGone(config)))return {summary:'The picture files are ready.'};
   await ensurePictures(job,{...args,vision:askedPictures(args.vision)?args.vision:'yes'},configFile,config,{strict:true,missing:entry.picturesMissing===true});
   if(job.state!=='running')return;

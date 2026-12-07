@@ -421,3 +421,30 @@ test('every sentence the Load of the picture files can say is in the catalog in 
     if (l !== 'en' && text.length > 25) assert.notEqual(t, text, `${id} is translated in ${l}`);
   }
 });
+
+// #7905: a Qwen4 UD GGUF runs on `strata`, where `--vision` is a bare switch: Read pictures on keeps the run config's section and never writes `--vision <file>` into the arguments
+test('Qwen4 UD GGUF with Read pictures on: the picture section is kept, nothing is fetched, and no --vision argument is written', async () => {
+  const f = fixture({ arch: 'qwen4exp_q4_lite', vision: true, mmprojFile: true });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.fetches().length, 0, 'the section is there: nothing to fetch');
+    assert.equal(f.saved.length, 1);
+    assert.ok(!f.saved[0].args.includes('--vision'), 'no --vision argument: ' + JSON.stringify(f.saved[0].args));
+    assert.equal(f.saved[0].vision.mmproj, f.mmproj);
+    assert.deepEqual(f.config().args, f.args, 'the run config is untouched');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('Qwen4 UD GGUF with Read pictures on and the picture file gone: the model loads without pictures and no --vision argument is written', async () => {
+  const f = fixture({ arch: 'qwen4exp_q4_lite', vision: true, mmprojFile: false });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.fetches().length, 0);
+    assert.ok(!f.saved[0].args.includes('--vision'));
+    assert.equal(f.saved[0].vision, undefined);
+  } finally { await f.native.close(); f.cleanup(); }
+});
