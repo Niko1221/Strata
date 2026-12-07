@@ -61,6 +61,32 @@ class Profile(unittest.TestCase):
         a = esp.engine_args(self.gguf, qwen4_family.ESP_DEFAULT)
         self.assertEqual(a[2:5], ["--control-vector-layer-range", "8", "33"])
 
+    def test_rank_two_lists_the_second_file_and_keeps_them_apart(self):
+        (Path(self.dir.name) / "v2.gguf").write_bytes(b"GGUF")
+        self.gguf.with_suffix(".json").write_text(json.dumps({"layer_range": [8, 33], "extra_files": ["v2.gguf"], "combine": "separate"}), encoding="utf-8")
+        a = esp.engine_args(self.gguf)
+        self.assertEqual(a[:4], ["--control-vector-scaled", f"{self.gguf}:1.0", "--control-vector-scaled", f"{Path(self.dir.name) / 'v2.gguf'}:1.0"])
+        self.assertEqual(a[-2:], ["--cvec-combine", "separate"])
+        self.assertEqual(a[4:7], ["--control-vector-layer-range", "8", "33"])
+
+    def test_the_shipped_qwen4_package_gives_two_separate_projections(self):
+        d = ROOT / "data" / "experimental-speed-projection"
+        first = d / qwen4_family.ESP_FILE
+        if not first.is_file():
+            self.skipTest("the Qwen4 package is not in this checkout")
+        a = esp.engine_args(first, qwen4_family.ESP_DEFAULT)
+        second = d / json.loads(first.with_suffix(".json").read_text(encoding="utf-8"))["extra_files"][0]
+        self.assertTrue(second.is_file())
+        self.assertEqual(a[:4], ["--control-vector-scaled", f"{first}:1.0", "--control-vector-scaled", f"{second}:1.0"])
+        self.assertEqual(a[4:], ["--control-vector-layer-range", "8", "33", "--cvec-mode", "project", "--cvec-dir", "per-layer",
+                                 "--cvec-combine", "separate"])
+
+    def test_a_second_file_without_separate_is_summed_as_before(self):
+        self.gguf.with_suffix(".json").write_text(json.dumps({"extra_files": ["v2.gguf"], "extra_scales": [0.5]}), encoding="utf-8")
+        a = esp.engine_args(self.gguf)
+        self.assertIn(f"{Path(self.dir.name) / 'v2.gguf'}:0.5", a)
+        self.assertNotIn("--cvec-combine", a)
+
     def test_a_broken_json_falls_back_to_the_default(self):
         self.gguf.with_suffix(".json").write_text("{not json", encoding="utf-8")
         self.assertEqual(esp.engine_args(self.gguf)[2:], FLASH_NEXT_ARGS)

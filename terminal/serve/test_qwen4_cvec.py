@@ -74,7 +74,8 @@ class RunFilter(unittest.TestCase):
 
 class StartFlags(unittest.TestCase):
     """--control-vector-* reach strata-q4-lite --serve only when its --features says cvec=1; otherwise they leave with ALL their values."""
-    CVEC = ["--control-vector-scaled", "C:/v/q4.gguf:1.0", "--control-vector-layer-range", "8", "33", "--cvec-mode", "project", "--cvec-dir", "per-layer"]
+    CVEC = ["--control-vector-scaled", "C:/v/q4.gguf:1.0", "--control-vector-scaled", "C:/v/q4b.gguf:1.0", "--control-vector-layer-range", "8", "33",
+            "--cvec-mode", "project", "--cvec-dir", "per-layer", "--cvec-combine", "separate"]
     CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-ultra",
            "args": ["--model", "C:/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "C:/m/P.gguf", "--max-ctx", "32768"] + CVEC + ["--vram-reserve", "1536"]}
 
@@ -86,8 +87,9 @@ class StartFlags(unittest.TestCase):
         a = self.args({"cvec": "1"})
         i = a.index("--control-vector-layer-range")
         self.assertEqual(a[i:i + 3], ["--control-vector-layer-range", "8", "33"])
-        for f, v in (("--control-vector-scaled", "C:/v/q4.gguf:1.0"), ("--cvec-mode", "project"), ("--cvec-dir", "per-layer")):
+        for f, v in (("--control-vector-scaled", "C:/v/q4.gguf:1.0"), ("--cvec-mode", "project"), ("--cvec-dir", "per-layer"), ("--cvec-combine", "separate")):
             self.assertEqual(a[a.index(f) + 1], v)
+        self.assertIn("C:/v/q4b.gguf:1.0", a)                      # the second file of a rank-2 vector stays
 
     def test_an_older_engine_gets_none_of_it(self):
         for feats in ({}, {"cvec": "0"}, None):
