@@ -48,6 +48,25 @@ def engine_version() -> str:
     return m.group(1)
 
 
+def keep_symbols() -> bool:
+    """The release keeps a PDB per exe (owner decision 2026-11-25, as build_sycl_windows.py); STRATA_KEEP_SYMBOLS=0 builds without (a test build)."""
+    return os.environ.get("STRATA_KEEP_SYMBOLS", "1") != "0"
+
+
+def symbols_dir(ver: str, variant: str = "port") -> Path:
+    """Where the symbol files of this package go: ${SYMBOLS_DIR:-<repo>/symbols}/<package name>/ (never inside the package)."""
+    suffix = f"-{variant}" if variant else ""
+    return Path(os.environ.get("SYMBOLS_DIR") or REPO / "symbols") / f"strata-q4-lite-{ver}-windows-x86_64-sycl{suffix}"
+
+
+def port_sycl_targets(aot: str) -> str:
+    """Map --aot device tokens (e.g. 'bmg-g31', 'bmg-g21,bmg-g31', 'bmg-g31,spir64') to -DQ4LITE_SYCL_TARGETS=..."""
+    targets = []
+    for tok in [x.strip() for x in aot.replace(";", ",").split(",") if x.strip()]:
+        targets.append("spir64" if tok == "spir64" else ("intel_gpu_" + tok.replace("-", "_")))
+    return ",".join(targets) or "intel_gpu_bmg_g31"
+
+
 def env_line(vcvars: str, setvars: str, cmd: list[str]) -> str:
     line = 'call "{}" >nul && call "{}" --force >nul && '.format(vcvars.replace("/", "\\"), setvars.replace("/", "\\"))
     return line + subprocess.list2cmdline(cmd)
@@ -107,6 +126,7 @@ def main(argv=None) -> int:
     ap.add_argument("--jobs", type=int, default=4, help="compile jobs of the port (and of strata.exe when it is built here)")
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--variant", default="port", help="the variant tag of the folder name (default port: <version>-windows-x86_64-sycl-port)")
+    ap.add_argument("--pdb-dir", type=Path, default=None, help="optional directory containing strata.pdb and strata-q4-lite.pdb when packaging prebuilt binaries (default: beside each exe); STRATA_KEEP_SYMBOLS=0 skips symbol archival")
     ap.add_argument("--serves", action="store_true", help='write "features": ["strata_tiers"] into the manifest: only for a port that serves (its --features must name strata_tiers)')
     ap.add_argument("--smoke", action="store_true", help="after packaging, run the minimal-PATH checks of both programs")
     a = ap.parse_args(argv)
@@ -117,12 +137,14 @@ def main(argv=None) -> int:
         ap.error(f"no setvars.bat in {a.oneapi}")
     out = a.out or REPO / "out-port-sycl-win"
     build = a.build_dir or REPO / "engine" / "build-sycl-port-win"
-    sdev = "intel_gpu_" + a.aot.split(",")[0].strip().replace("-", "_")
+    sdev = port_sycl_targets(a.aot)
+    symbols = keep_symbols()
+    sym_flags = ["-DSTRATA_KEEP_SYMBOLS=ON"] if symbols else []
 
     strata_exe, port_exe = a.strata_exe, a.port_exe
     if strata_exe is None:
         sb = build / "b-strata"
-        cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={a.aot}", "-DSTRATA_GEOMETRY=" + SHAPE]
+        cfg = ["-DCMAKE_BUILD_TYPE=Release", "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DSTRATA_SYCL_PARITY=OFF", f"-DSTRATA_SYCL_AOT={a.aot}", "-DSTRATA_GEOMETRY=" + SHAPE, *sym_flags]
         if not (REPO / "engine" / "include" / "strata" / "core" / "geometries" / (SHAPE + ".hpp")).is_file():
             print(f"build_sycl_port_windows.py: no engine/include/strata/core/geometries/{SHAPE}.hpp", file=sys.stderr)
             return 1
@@ -132,7 +154,7 @@ def main(argv=None) -> int:
     if port_exe is None:
         pb = build / "b-port"
         run(["cmake", "-S", str(REPO / "engine" / "src" / "q4lite" / "sycl" / "port"), "-B", str(pb), "-G", "Ninja", "-DCMAKE_BUILD_TYPE=Release",
-             "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DQ4LITE_SYCL=ON", f"-DQ4LITE_SYCL_TARGETS={sdev}"], a.vcvars, setvars)
+             "-DCMAKE_C_COMPILER=icx", "-DCMAKE_CXX_COMPILER=icx", "-DQ4LITE_SYCL=ON", "-DQ4LITE_VENDORED_ZSTD=ON", f"-DQ4LITE_SYCL_TARGETS={sdev}", *sym_flags], a.vcvars, setvars)
         run(["cmake", "--build", str(pb), "--target", "strata-q4-lite", "--", "-j", str(a.jobs), "-k", "0"], a.vcvars, setvars)
         port_exe = pb / "strata-q4-lite.exe"
     for exe in (strata_exe, port_exe):
@@ -163,6 +185,15 @@ def main(argv=None) -> int:
         print(f"build_sycl_port_windows.py: strata-q4-lite.exe --features names {FEATURE}: package it with --serves", file=sys.stderr)
         return 1
     print(f"features: {'[' + FEATURE + ']' if a.serves else 'none (the port does not serve)'}", flush=True)
+
+    if symbols:
+        sym = symbols_dir(ver, a.variant)
+        sym_cmd = [a.python, str(PACK / "keep_symbols.py"), "pe", "--out", str(sym), "--require"]
+        if a.pdb_dir is not None:
+            sym_cmd += ["--pdb-dir", str(a.pdb_dir)]
+        sym_cmd += [str(strata_exe), str(port_exe)]
+        subprocess.run(sym_cmd, check=True)
+        print("symbols:", sym, flush=True)
 
     stage = Path(tempfile.mkdtemp(prefix="strata-sycl-port-stage-"))
     try:
