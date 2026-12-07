@@ -43,6 +43,7 @@ extern "C" {
 typedef struct _ze_context_handle_t* ze_context_handle_t;
 typedef struct _ze_device_handle_t* ze_device_handle_t;
 typedef struct _ze_command_list_handle_t* ze_command_list_handle_t;
+typedef struct _ze_event_handle_t* ze_event_handle_t;
 typedef struct _ze_physical_mem_handle_t* ze_physical_mem_handle_t;
 
 typedef int32_t ze_result_t;
@@ -141,11 +142,15 @@ namespace strata::ze {
 struct Api {
     bool loaded = false;
 
-    // Copy engine / queue group discovery
+    // Copy engine / queue group discovery & direct immediate copy (#6162)
     ze_result_t (STRATA_ZE_CALL *deviceGetCommandQueueGroupProperties)(
         ze_device_handle_t, uint32_t*, ze_command_queue_group_properties_t*) = nullptr;
     ze_result_t (STRATA_ZE_CALL *commandListCreateImmediate)(
         ze_context_handle_t, ze_device_handle_t, const ze_command_queue_desc_t*, ze_command_list_handle_t*) = nullptr;
+    ze_result_t (STRATA_ZE_CALL *commandListAppendMemoryCopy)(
+        ze_command_list_handle_t, void*, const void*, size_t, ze_event_handle_t, uint32_t, ze_event_handle_t*) = nullptr;
+    ze_result_t (STRATA_ZE_CALL *commandListHostSynchronize)(
+        ze_command_list_handle_t, uint64_t) = nullptr;
 
     // Uncached host memory
     ze_result_t (STRATA_ZE_CALL *memAllocHost)(
@@ -191,6 +196,10 @@ inline const Api& api() {
             reinterpret_cast<decltype(a.deviceGetCommandQueueGroupProperties)>(sym("zeDeviceGetCommandQueueGroupProperties"));
         a.commandListCreateImmediate =
             reinterpret_cast<decltype(a.commandListCreateImmediate)>(sym("zeCommandListCreateImmediate"));
+        a.commandListAppendMemoryCopy =
+            reinterpret_cast<decltype(a.commandListAppendMemoryCopy)>(sym("zeCommandListAppendMemoryCopy"));
+        a.commandListHostSynchronize =
+            reinterpret_cast<decltype(a.commandListHostSynchronize)>(sym("zeCommandListHostSynchronize"));
         a.memAllocHost =
             reinterpret_cast<decltype(a.memAllocHost)>(sym("zeMemAllocHost"));
         a.memFree =

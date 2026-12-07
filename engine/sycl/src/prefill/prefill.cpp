@@ -153,6 +153,7 @@ using Clock = std::chrono::steady_clock;
 // stager's pinned buffers by its threads first, the path unpinned experts already take.  STRATA_PF_DMA_PAGEABLE=1 restores the
 // direct copy from pageable memory.
 inline bool dma_direct(const core::ExpertSource* src, int64_t layer, int64_t expert, const void* blob) {
+    if (strata::sycl_arena_copy_registered(blob)) return true;
     if (!src->pinned(layer, expert)) return false;
     static const bool pageable_ok = [] { const char* v = std::getenv("STRATA_PF_DMA_PAGEABLE"); return v && v[0] == '1'; }();
     if (pageable_ok) return true;
@@ -483,6 +484,8 @@ struct Stager {
     };
     std::vector<uint8_t*> buf;
     std::vector<char> pinned;
+    uint8_t* block = nullptr;                // STRATA_PF_BATCH_COPY>=2: one contiguous USM host allocation for kRing slots
+    size_t stride = 0;
     std::vector<std::vector<uint8_t>> pageable;   // the fallback when no more RAM can be pinned
     std::vector<dpct::event_ptr> dma_done;
     uint64_t* done_seq = nullptr;            // page-locked: the copy queue's last finished DMA per buffer
@@ -505,9 +508,17 @@ struct Stager {
 
     bool init(size_t blob_bytes, int nthreads) {
         if (const char* v = std::getenv("STRATA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
+        const int batch_copy = [] {
+            const char* e = std::getenv("STRATA_PF_BATCH_COPY");
+            return e != nullptr ? std::atoi(e) : 0;
+        }();
         buf.assign((size_t) kRing, nullptr);
         pinned.assign((size_t) kRing, 0);
         dma_done.assign((size_t) kRing, nullptr);
+        if (batch_copy >= 2 && !force_pageable() && g_nonres_share > 0.0) {
+            stride = (blob_bytes + 255) & ~(size_t) 255;
+            block = static_cast<uint8_t*>(sycl::malloc_host(stride * (size_t) kRing, dpct::get_in_order_queue()));
+        }
         want.assign((size_t) kRing, 0);
         done_seq = sycl::malloc_host<uint64_t>((size_t) kRing, dpct::get_in_order_queue());
         if (done_seq == nullptr) return false;
@@ -517,15 +528,20 @@ struct Stager {
         for (int i = 0; i < 4 * kRing; ++i) src_seq[i] = 0;
         pageable.resize(kRing);
         for (int i = 0; i < kRing; ++i) {
-            /*
-            DPCT1048: The original value cudaHostAllocDefault is not
-            meaningful in the migrated code and was removed or replaced with 0.
-            You may need to check the migrated code.
-            */
-            pinned[i] = !force_pageable() && g_nonres_share > 0.0 &&
-                        DPCT_CHECK_ERROR(
-                            buf[i] = (unsigned char *)sycl::malloc_host(
-                                blob_bytes, dpct::get_in_order_queue())) == 0;
+            if (block != nullptr) {
+                buf[i] = block + (size_t) i * stride;
+                pinned[i] = 1;
+            } else {
+                /*
+                DPCT1048: The original value cudaHostAllocDefault is not
+                meaningful in the migrated code and was removed or replaced with 0.
+                You may need to check the migrated code.
+                */
+                pinned[i] = !force_pageable() && g_nonres_share > 0.0 &&
+                            DPCT_CHECK_ERROR(
+                                buf[i] = (unsigned char *)sycl::malloc_host(
+                                    blob_bytes, dpct::get_in_order_queue())) == 0;
+            }
             if (!pinned[i]) {
                 /*
                 DPCT1026: The call to cudaGetLastError was removed because
@@ -548,9 +564,10 @@ struct Stager {
         for (auto& t : threads) t.join();
         if (done_seq) sycl::free(done_seq, dpct::get_in_order_queue());
         if (src_seq) sycl::free(src_seq, dpct::get_in_order_queue());
+        if (block) sycl::free(block, dpct::get_in_order_queue());
         for (int i = 0; i < kRing; ++i) {
             if (dma_done[i]) dpct::destroy_event(dma_done[i]);
-            if (buf[i] && pinned[i])
+            if (block == nullptr && buf[i] && pinned[i])
                 sycl::free(buf[i], dpct::get_in_order_queue());
         }
     }
@@ -641,6 +658,12 @@ struct Stager {
         } else {
             copy->fill<uint64_t>(done_seq + j % kRing, s, 1);
         }
+        issued.store(j + 1, std::memory_order_release);
+    }
+    void completed_direct(int j) {
+        const uint64_t s = ++issue_seq;
+        want[(size_t) (j % kRing)] = s;
+        *(volatile uint64_t*) (done_seq + j % kRing) = s;
         issued.store(j + 1, std::memory_order_release);
     }
     bool buffer_free(int b) const {
@@ -1485,6 +1508,7 @@ bool Prefill::init(const core::WeightTable &wt, const core::ModelGeometry &g,
     // 0.1.43: the expert copies on the GPU's copy engine when the device has one the SYCL runtime does not use itself
     // (the Level Zero v2 adapter runs every queue on the compute engine: ~0.8 s of a 4K prompt on a B70 is the compute
     // engine waiting for its own DMA).  nullptr: the ordinary in-order queue.  STRATA_COPY_ENGINE=0 turns it off.
+    strata::direct_l0_copy_init("the prompt path's expert");
     m.copy = strata::make_copy_engine_queue("the prompt path's expert");
     const char* copy_profiling = std::getenv("STRATA_SYCL_PREFILL_COPY_PROFILING");
     if (m.copy == nullptr && copy_profiling && std::strcmp(copy_profiling, "0") == 0) {
@@ -3224,31 +3248,26 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 const int sl = (int) (issued % (size_t) m.ring);
                 const auto th = Clock::now();
                 const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                if (m.stage_live[sl])(m.copy)->ext_oneapi_submit_barrier(
-                    {*m.used[m.used_of[sl]]});
-                if (en.job < 0) {
-                    /*
-                    DPCT1124: cudaMemcpyAsync is migrated to asynchronous
-                    memcpy API. While the origin API might be synchronous, it
-                    depends on the type of operand memory, so you may need to
-                    call wait() on event return by memcpy API to ensure
-                    synchronization behavior.
-                    */
-                    m.copy->memcpy(m.stage_dev[sl], en.blob, bytes);
-                    ++stats_.experts_dma;
+                if (strata::direct_l0_copy_active()) {
+                    if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
+                    const uint8_t* src_ptr = en.job < 0 ? en.blob : m.stager->wait(en.job);
+                    strata::direct_l0_memcpy(m.stage_dev[sl], src_ptr, bytes);
+                    strata::direct_l0_sync();
+                    if (en.job < 0) ++stats_.experts_dma;
+                    else m.stager->completed_direct(en.job);
                 } else {
-                    const uint8_t* hb = m.stager->wait(en.job);
-                    /*
-                    DPCT1124: cudaMemcpyAsync is migrated to asynchronous
-                    memcpy API. While the origin API might be synchronous, it
-                    depends on the type of operand memory, so you may need to
-                    call wait() on event return by memcpy API to ensure
-                    synchronization behavior.
-                    */
-                    m.copy->memcpy(m.stage_dev[sl], hb, bytes);
-                    m.stager->issued_one(en.job, m.copy);
+                    if (m.stage_live[sl])(m.copy)->ext_oneapi_submit_barrier(
+                        {*m.used[m.used_of[sl]]});
+                    if (en.job < 0) {
+                        m.copy->memcpy(m.stage_dev[sl], en.blob, bytes);
+                        ++stats_.experts_dma;
+                    } else {
+                        const uint8_t* hb = m.stager->wait(en.job);
+                        m.copy->memcpy(m.stage_dev[sl], hb, bytes);
+                        m.stager->issued_one(en.job, m.copy);
+                    }
+                    dpct::sync_barrier(m.copied[sl], m.copy);
                 }
-                dpct::sync_barrier(m.copied[sl], m.copy);
                 m.stage_live[sl] = true;
                 stats_.ms_experts_host += ms_since(th);
                 ++stats_.experts_streamed;
@@ -3292,31 +3311,26 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     const int sl = (int) (idx % (size_t) m.ring);
                     const auto th = Clock::now();
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
-                    if (m.stage_live[sl])(m.copy)->ext_oneapi_submit_barrier(
-                        {*m.used[m.used_of[sl]]});
-                    if (en.job < 0) {
-                        /*
-                        DPCT1124: cudaMemcpyAsync is migrated to
-                        asynchronous memcpy API. While the origin API might be
-                        synchronous, it depends on the type of operand memory,
-                        so you may need to call wait() on event return by memcpy
-                        API to ensure synchronization behavior.
-                        */
-                        m.copy->memcpy(m.stage_dev[sl], en.blob, bytes);
-                        ++iss_dma;
+                    if (strata::direct_l0_copy_active()) {
+                        if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
+                        const uint8_t* src_ptr = en.job < 0 ? en.blob : m.stager->wait(en.job);
+                        strata::direct_l0_memcpy(m.stage_dev[sl], src_ptr, bytes);
+                        strata::direct_l0_sync();
+                        if (en.job < 0) ++iss_dma;
+                        else m.stager->completed_direct(en.job);
                     } else {
-                        const uint8_t* hb = m.stager->wait(en.job);
-                        /*
-                        DPCT1124: cudaMemcpyAsync is migrated to
-                        asynchronous memcpy API. While the origin API might be
-                        synchronous, it depends on the type of operand memory,
-                        so you may need to call wait() on event return by memcpy
-                        API to ensure synchronization behavior.
-                        */
-                        m.copy->memcpy(m.stage_dev[sl], hb, bytes);
-                        m.stager->issued_one(en.job, m.copy);
+                        if (m.stage_live[sl])(m.copy)->ext_oneapi_submit_barrier(
+                            {*m.used[m.used_of[sl]]});
+                        if (en.job < 0) {
+                            m.copy->memcpy(m.stage_dev[sl], en.blob, bytes);
+                            ++iss_dma;
+                        } else {
+                            const uint8_t* hb = m.stager->wait(en.job);
+                            m.copy->memcpy(m.stage_dev[sl], hb, bytes);
+                            m.stager->issued_one(en.job, m.copy);
+                        }
+                        dpct::sync_barrier(m.copied[sl], m.copy);
                     }
-                    dpct::sync_barrier(m.copied[sl], m.copy);
                     m.stage_live[sl] = true;
                     iss_ms += ms_since(th);
                     ++iss_streamed;
@@ -4049,8 +4063,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 // one copy stream, in order: the batch's last blob covers the others
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k - 1);
-                                (m.cs)->ext_oneapi_submit_barrier(
-                                    {*m.copied[(k - 1) % (size_t)m.ring]});
+                                if (!strata::direct_l0_copy_active())
+                                    (m.cs)->ext_oneapi_submit_barrier(
+                                        {*m.copied[(k - 1) % (size_t)m.ring]});
                             }
                             pt.mark(kPfGemmGU, cs);
                             if (fused_nat) {
@@ -4687,7 +4702,8 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             f16_n = 0;
                         };
                         const bool prefetch = strata::bmg::experts_enabled();
-                        const bool bmg_prefetch = prefetch && !m.pp && !stream_all && m.cs->is_in_order() &&
+                        const bool l0_direct = strata::direct_l0_copy_active();
+                        const bool bmg_prefetch = prefetch && !l0_direct && !m.pp && !stream_all && m.cs->is_in_order() &&
                             m.copy->is_in_order() && m.cs->get_backend() == sycl::backend::ext_oneapi_level_zero &&
                             strata::intel_gpu_gen(m.cs->get_device()) == strata::IntelGpuGen::Battlemage;
                         auto stage_one = [&](size_t j) -> bool {
@@ -4705,17 +4721,25 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             if (pinned && !b) { err = "prefill: expert source has no blob"; return false; }
                             const uint8_t* source = pinned ? b : m.stager->wait(job_of[j]);
                             const size_t bytes = size_t(lay.blob_bytes(l));
-                            if (bmg_prefetch) {
-                                *m.copied[sl] = m.stage_live[sl]
-                                    ? m.copy->memcpy(m.stage_dev[sl], source, bytes, *m.used[m.used_of[sl]])
-                                    : m.copy->memcpy(m.stage_dev[sl], source, bytes);
+                            if (l0_direct) {
+                                if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
+                                strata::direct_l0_memcpy(m.stage_dev[sl], source, bytes);
+                                strata::direct_l0_sync();
+                                if (pinned) ++stats_.experts_dma;
+                                else m.stager->completed_direct(job_of[j]);
                             } else {
-                                if (m.stage_live[sl]) m.copy->ext_oneapi_submit_barrier({*m.used[m.used_of[sl]]});
-                                m.copy->memcpy(m.stage_dev[sl], source, bytes);
+                                if (bmg_prefetch) {
+                                    *m.copied[sl] = m.stage_live[sl]
+                                        ? m.copy->memcpy(m.stage_dev[sl], source, bytes, *m.used[m.used_of[sl]])
+                                        : m.copy->memcpy(m.stage_dev[sl], source, bytes);
+                                } else {
+                                    if (m.stage_live[sl]) m.copy->ext_oneapi_submit_barrier({*m.used[m.used_of[sl]]});
+                                    m.copy->memcpy(m.stage_dev[sl], source, bytes);
+                                }
+                                if (pinned) ++stats_.experts_dma;
+                                else m.stager->issued_one(job_of[j], m.copy);
+                                if (!bmg_prefetch) dpct::sync_barrier(m.copied[sl], m.copy);
                             }
-                            if (pinned) ++stats_.experts_dma;
-                            else m.stager->issued_one(job_of[j], m.copy);
-                            if (!bmg_prefetch) dpct::sync_barrier(m.copied[sl], m.copy);
                             m.stage_live[sl] = true;
                             stage_of[j] = sl;
                             stats_.ms_experts_host += ms_since(th);
@@ -4751,8 +4775,9 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const auto& f = lay.fmt[(size_t) l];
                             if (gg_nslots > 0) {   // the copies land in order: the last one covers the others
                                 pt.mark(kPfWaitCopy, cs);
-                                (m.cs)->ext_oneapi_submit_barrier(
-                                    {*m.copied[gg_slots[gg_nslots - 1]]});
+                                if (!l0_direct)
+                                    (m.cs)->ext_oneapi_submit_barrier(
+                                        {*m.copied[gg_slots[gg_nslots - 1]]});
                                 pt.mark(kPfDequant, cs);
                             }
                             if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
@@ -5300,7 +5325,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                     ++stats_.experts_resident;
                                     if (!compute(j, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1)) return false;
                                 } else {
-                                    if (!prefetch_group) {
+                                    if (!prefetch_group && !l0_direct) {
                                         pt.mark(kPfWaitCopy, cs);
                                         m.cs->ext_oneapi_submit_barrier({*m.copied[stage_of[j]]});
                                     }
@@ -5339,7 +5364,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                                 if (k < kend && seq[k].e == e) {
                                     const int sl = (int) (k % (size_t) m.ring);
                                     wait_issued(k);
-                                    if (!group_gather) {
+                                    if (!group_gather && !l0_direct) {
                                         pt.mark(kPfWaitCopy, cs);
                                         (m.cs)->ext_oneapi_submit_barrier(
                                             {*m.copied[sl]});
