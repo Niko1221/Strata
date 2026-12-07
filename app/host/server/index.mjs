@@ -1395,6 +1395,8 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native'&&method==='PATCH')return json(res,200,await native.configure(await readBody(req)));
   if(path==='/api/native/ram-reserve'&&method==='GET')return json(res,200,native.ramReserve());
   if(path==='/api/native/ram-reserve'&&method==='POST')return json(res,200,native.saveRamReserve((await readBody(req))?.gib));
+  if(path==='/api/native/download-source'&&method==='GET')return json(res,200,native.downloadSource());
+  if(path==='/api/native/download-source'&&method==='POST')return json(res,200,native.saveDownloadSource((await readBody(req))?.source));
   if(path==='/api/native/model-port'&&method==='GET')return json(res,200,native.modelPort());
   if(path==='/api/native/model-port'&&method==='POST')return json(res,200,native.saveModelPort((await readBody(req))?.port??null));
   if(path==='/api/native/prompt-cache-spread'&&method==='GET')return json(res,200,native.promptCacheSpread());
@@ -1414,6 +1416,7 @@ async function api(req, res, path, method, url) {
   if(path==='/api/native/models-folder/resume'&&method==='POST'){const body=await readBody(req);return json(res,202,await native.finishInterruptedMove({stopRunning:body.stopRunning===true}));}
   if(path==='/api/native/models-folder/leave'&&method==='POST')return json(res,200,await native.leaveInterruptedMove());
   if(path==='/api/native/plan'&&method==='POST')return json(res,200,await native.plan(await readBody(req)));
+  if(path==='/api/native/reset-plan'&&method==='POST')return json(res,200,await native.resetPlan(await readBody(req)));
   if(path==='/api/native/operations'&&method==='POST'){if(storageChanging)return error(res,409,'Wait for the model folder check to finish.');const body=await readBody(req);return json(res,202,native.operation(body.kind,body.args));}
   if(path==='/api/native/engine-restart/dismiss'&&method==='POST')return json(res,200,native.dismissRestart());
   if(path==='/api/native/logs'&&method==='GET')return json(res,200,{logs:native.logs()});

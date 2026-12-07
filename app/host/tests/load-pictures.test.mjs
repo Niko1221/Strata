@@ -82,7 +82,8 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
       if (message.method === 'tools/call') rpc.push(message.params);
       let result;
       if (message.method === 'initialize') result = { protocolVersion: '2024-11-05' };
-      else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove'].map(name => ({ name })) };
+      else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove', 'strata_reset_model'].map(name => ({ name })) };
+      else if (message.params.name === 'strata_reset_model') result = { structuredContent: message.params.arguments?.confirm ? { summary: 'Reset done' } : { summary: 'Plan: the run config goes back to the defaults; the files stay. Nothing was done yet.', plan: { keep: ['model files'] } } };
       else if (message.params.name === 'strata_models') result = { structuredContent: catalog };
       else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: null, running: [], summary: 'x' } };
       else if (Object.keys(message.params.arguments ?? {}).length === 0) result = { structuredContent: { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
@@ -420,4 +421,71 @@ test('every sentence the Load of the picture files can say is in the catalog in 
     assert.equal(slots(t), slots(text), `${id} slots in ${l}`);
     if (l !== 'en' && text.length > 25) assert.notEqual(t, text, `${id} is translated in ${l}`);
   }
+});
+
+// A20: the "Download source" setting is the file Control reads (tools/download_source.py: download-source.json beside the settings file, {"download_source": word}); nothing saved is Automatic
+test('download source: Automatic until chosen; the choice is written where Control reads it, in its words; anything else is refused', async () => {
+  const f = fixture();
+  try {
+    const file = join(join(f.settingsFile, '..'), 'download-source.json');
+    assert.equal(existsSync(file), false);
+    assert.deepEqual(f.native.downloadSource(), { source: 'auto', choices: ['auto', 'huggingface', 'modelscope'] });
+    assert.equal(f.native.saveDownloadSource('modelscope').source, 'modelscope');
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { download_source: 'modelscope' });
+    assert.equal(f.native.downloadSource().source, 'modelscope');
+    assert.equal(f.native.saveDownloadSource('HF').source, 'huggingface');
+    assert.throws(() => f.native.saveDownloadSource('mirror'), /Choose Automatic, Hugging Face or ModelScope/);
+    assert.equal(f.native.downloadSource().source, 'huggingface', 'a refused word changes nothing');
+    writeFileSync(file, '{ not json');
+    assert.equal(f.native.downloadSource().source, 'auto', 'an unreadable file is Automatic, as Control reads it');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+// A9: "Reset this model's settings": the plan is read first (nothing is done), the reset job resets through Control and then prepares the model again with the page's own choices
+test('reset: the plan text comes first and changes nothing; the job resets the model, then runs the install for it', async () => {
+  const f = fixture();
+  try {
+    await f.native.refresh(true);
+    const plan = await f.native.resetPlan({ model: 'iq3_s' });
+    assert.match(plan.summary, /run config goes back to the defaults/);
+    assert.deepEqual(f.rpc.filter(p => p.name === 'strata_reset_model').map(p => p.arguments), [{ model: 'iq3_s' }], 'the plan call has no confirm');
+    await assert.rejects(f.native.resetPlan({ model: '../x' }), /Choose an installed model/);
+    const bad = await finish(f.native, f.native.operation('reset', { model: 'iq3_s' }).id);
+    assert.equal(bad.state, 'error');
+    assert.match(String(bad.error), /Choose how to prepare/);
+    assert.equal(f.rpc.filter(p => p.name === 'strata_reset_model' && p.arguments.confirm).length, 0, 'nothing was reset without a way to prepare it again');
+    const before = f.rpc.length;
+    const job = await finish(f.native, f.native.operation('reset', { model: 'iq3_s', install: { family: 'qwen', model: 'iq3_s', context: 8192 } }).id);
+    assert.equal(job.state, 'done', job.error);
+    const after = f.rpc.slice(before).map(p => p.name);
+    assert.ok(after.indexOf('strata_reset_model') >= 0 && after.indexOf('strata_install') > after.indexOf('strata_reset_model'), 'reset first, then the install: ' + after.join(','));
+    assert.deepEqual(f.rpc.slice(before).find(p => p.name === 'strata_reset_model').arguments, { model: 'iq3_s', confirm: true });
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+// #7905: a Qwen4 UD GGUF runs on `strata`, where `--vision` is a bare switch: Read pictures on keeps the run config's section and never writes `--vision <file>` into the arguments
+test('Qwen4 UD GGUF with Read pictures on: the picture section is kept, nothing is fetched, and no --vision argument is written', async () => {
+  const f = fixture({ arch: 'qwen4exp_q4_lite', vision: true, mmprojFile: true });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.fetches().length, 0, 'the section is there: nothing to fetch');
+    assert.equal(f.saved.length, 1);
+    assert.ok(!f.saved[0].args.includes('--vision'), 'no --vision argument: ' + JSON.stringify(f.saved[0].args));
+    assert.equal(f.saved[0].vision.mmproj, f.mmproj);
+    assert.deepEqual(f.config().args, f.args, 'the run config is untouched');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('Qwen4 UD GGUF with Read pictures on and the picture file gone: the model loads without pictures and no --vision argument is written', async () => {
+  const f = fixture({ arch: 'qwen4exp_q4_lite', vision: true, mmprojFile: false });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.fetches().length, 0);
+    assert.ok(!f.saved[0].args.includes('--vision'));
+    assert.equal(f.saved[0].vision, undefined);
+  } finally { await f.native.close(); f.cleanup(); }
 });

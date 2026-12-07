@@ -101,5 +101,17 @@
  "q442": "Télécharger",
  "q443": "Pas maintenant",
  "q444": "{0} (télécharger {1} Go)",
- "q445": "La lecture d’images pour cette version arrive plus tard."
+ "q445": "La lecture d’images pour cette version arrive plus tard.",
+ "q446": "La carte graphique s’affichera ici une fois le moteur de ce modèle téléchargé. Il arrive avec le modèle.",
+ "q447": "Préparer à nouveau et charger",
+ "q448": "Ces réglages ont été optimisés sur un moteur plus ancien : ils ne sont pas encore utilisés. Une courte vérification (environ 2 minutes) permet de les réutiliser.",
+ "q449": "Réinitialiser les réglages",
+ "q450": "Réinitialiser les réglages de ce modèle ?",
+ "q451": "Garder mes réglages",
+ "q452": "Réinitialiser et préparer à nouveau",
+ "q453": "Vérification de ce que change une réinitialisation…",
+ "q454": "Les fichiers de votre modèle restent sur cet ordinateur.",
+ "q455": "Source de téléchargement",
+ "q456": "D’où viennent les fichiers de modèle quand Hugging Face et ModelScope ont le même fichier. Automatique mesure les deux pendant quelques secondes et prend le plus rapide. Chaque fichier est vérifié avec le même SHA-256, quel que soit le site. S’applique au prochain téléchargement.",
+ "q457": "Automatique (la source la plus rapide)"
 }

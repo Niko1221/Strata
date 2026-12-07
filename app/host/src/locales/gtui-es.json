@@ -101,5 +101,17 @@
  "q442": "Descargar",
  "q443": "Ahora no",
  "q444": "{0} (descargar {1} GB)",
- "q445": "La lectura de imágenes para esta versión llegará más tarde."
+ "q445": "La lectura de imágenes para esta versión llegará más tarde.",
+ "q446": "La tarjeta gráfica aparecerá aquí cuando se descargue el motor de este modelo. Viene con el modelo.",
+ "q447": "Preparar de nuevo y cargar",
+ "q448": "Estos ajustes se optimizaron con un motor anterior, por lo que aún no se usan. Una comprobación breve (unos 2 minutos) permite volver a usarlos.",
+ "q449": "Restablecer ajustes",
+ "q450": "¿Restablecer los ajustes de este modelo?",
+ "q451": "Conservar mis ajustes",
+ "q452": "Restablecer y preparar de nuevo",
+ "q453": "Comprobando qué cambia un restablecimiento…",
+ "q454": "Los archivos de tu modelo se quedan en este equipo.",
+ "q455": "Fuente de descarga",
+ "q456": "De dónde vienen los archivos de modelo cuando Hugging Face y ModelScope tienen el mismo archivo. Automático mide ambos durante unos segundos y usa el más rápido. Cada archivo se comprueba con el mismo SHA-256, venga del sitio que venga. Se aplica a la próxima descarga.",
+ "q457": "Automática (la fuente más rápida)"
 }
