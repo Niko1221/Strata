@@ -5,13 +5,17 @@
 A tiny synthetic file carries the three merged tensors, an ordinary one, an in-file MTP block (blk.2 with
 block_count 3 / nextn_predict_layers 1) and a PLE table.  The test checks the output's metadata (trunk
 block_count, no nextn, the per-layer arrays cut to the trunk, no split.*) and that each merged tensor became the
-canonical pair with the source rows, byte for byte - the parts are slices, never a re-quantization.
+canonical pair with the source rows, byte for byte - the parts are slices, never a re-quantization.  The
+stdout's JSON summary is checked too: its `sha256_pins` are the source file and the written trunk view, byte
+for byte.
 """
 from __future__ import annotations
 
 import contextlib
 import gc
+import hashlib
 import io
+import json
 import sys
 import tempfile
 import unittest
@@ -118,6 +122,25 @@ class TrunkView(unittest.TestCase):
             # drop every reader and view of the files before the temp folder is removed (Windows keeps a mapped file open)
             del t, r
             gc.collect()
+
+    def test_sha256_pins(self):
+        # the tool's last stdout line is a JSON summary; its sha256_pins must be the files as stored, hashed
+        # independently here (one whole read - the fixture is tiny) rather than with the tool's own helper
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src, out = Path(td) / "model-00001-of-00002.gguf", Path(td) / "trunk.gguf"
+            write_fixture(src)
+            argv = sys.argv
+            sys.argv = ["qwen4_split_gguf.py", "--gguf", str(src), "--out", str(out)]
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as cap:
+                    self.assertEqual(SPLIT.main(), 0)
+            finally:
+                sys.argv = argv
+            pins = json.loads(cap.getvalue().strip().splitlines()[-1])["sha256_pins"]
+            self.assertEqual(pins["source"], hashlib.sha256(src.read_bytes()).hexdigest())
+            self.assertEqual(pins["output"], hashlib.sha256(out.read_bytes()).hexdigest())
+            self.assertNotEqual(pins["source"], pins["output"])   # the trunk view is not a byte copy
+            gc.collect()   # main's reader memmap must be gone before the temp folder goes (Windows)
 
 
 if __name__ == "__main__":

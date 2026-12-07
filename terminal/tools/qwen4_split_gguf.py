@@ -18,8 +18,14 @@ alone, with those tensors apart.  This tool writes one GGUF that is exactly that
 
 The output is a normal single-shard GGUF.  Use it as `--native` (and `--native-dense-gguf` where that is wanted);
 `--ple-gguf` keeps pointing at the original shard 1 so the PLE table is still found in shard 2.
+
+The tool's last stdout line is a JSON summary whose `sha256_pins` carries the SHA-256 of the source file and of
+the written trunk view, each streamed in 1 MiB chunks (no giant read), so a benchmark or a report can pin the
+exact bytes of both files.
 """
 from __future__ import annotations
+import hashlib
+import json
 import sys
 if sys.platform == "win32":
     # CPython 3.12's WMI helper (_wmi, behind platform.system() / uname()) takes an access violation in a worker thread when WMI refuses the
@@ -73,6 +79,15 @@ def merged_splits(meta: dict) -> dict:
             (b + "hc_ffn_inject.weight", lr, lr + hc),
         ]
     return out
+
+
+def sha256_of(path) -> str:
+    """The file's SHA-256, streamed in 1 MiB chunks: a shard is tens of GB and is never read into RAM whole."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 def main() -> int:
@@ -141,8 +156,12 @@ def main() -> int:
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+    # both files are hashed once, after the output is complete: the source as given (--gguf; shard 1) and the
+    # trunk view as written (--out), so a benchmark or a report can pin the exact bytes of both
     print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
           % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
+    print(json.dumps({"sha256_pins": {"source": sha256_of(src), "output": sha256_of(Path(a.out))}},
+                     sort_keys=True))
     return 0
 
 
