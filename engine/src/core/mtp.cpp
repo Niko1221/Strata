@@ -1671,6 +1671,11 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
     return true;
 }
 
+std::function<bool()>& mtp_graph_room() {
+    static std::function<bool()> f;
+    return f;
+}
+
 namespace {
 bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
     cudaGraph_t graph = nullptr;
@@ -1680,7 +1685,19 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         return false;
     }
     cudaGraphExec_t got = nullptr;   // (a failed instantiate leaves nothing in the member)
-    const cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
+    cudaError_t ie = ce != cudaSuccess ? ce : cudaGraphInstantiate(&got, graph, 0);
+    int freed = 0;
+    while (ce == cudaSuccess && ie == cudaErrorMemoryAllocation && mtp_graph_room()) {
+        (void) cudaGetLastError();   // (the failed instantiate's, before the hook's own calls)
+        if (!mtp_graph_room()()) {
+            (void) cudaGetLastError();
+            break;
+        }
+        ++freed;
+        ie = cudaGraphInstantiate(&got, graph, 0);
+    }
+    if (freed > 0)
+        std::fprintf(stderr, "strata mtp: no VRAM for a new draft graph: freed the graphs of %d older batch slot layouts\n", freed);
     if (ie != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
         err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ie);   // the status that failed

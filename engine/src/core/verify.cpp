@@ -1783,7 +1783,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // projections may start while the kernel before them finishes, loading their weights before they wait for its
     // output.  Only a launch whose predecessors in the graph are all kernels gets programmatic edges; every value is
     // the same as without them.
-    const bool dev_hits = !batch_rec_ && device_hits_active();
+    const bool dev_hits = (!batch_rec_ || batch_dev_hits_) && device_hits_active();
 #if defined(STRATA_GPU_METAL)
     constexpr bool tail_renorm_env = false;
 #else
@@ -5530,7 +5530,7 @@ void Verifier::set_plan_slot(int grp) {
     const int G = last_batch_ ? 1 : (groups_[last_t_] > 0 ? groups_[last_t_] : 1);
     const int64_t per = G == 2 ? kStagingBlobs / 2 : kStagingBlobs;
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
-    sink_.device_hits_only = !last_batch_ && device_hits_active();
+    sink_.device_hits_only = (!last_batch_ || batch_dev_hits_) && device_hits_active();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
@@ -6451,6 +6451,14 @@ bool Verifier::batch_commit_rows(const int* rows, int S, int hbase, const int* k
             }
         }
     return true;
+}
+
+bool Verifier::free_batch_graph() {
+    if (prelaunched_ != 0 || fl_active_ || b_running_.load(std::memory_order_acquire)) return false;
+    const OnDevice on(device_);
+    bool evicted = false;
+    std::string e;
+    return evict_batch_graph({}, evicted, e) && evicted;
 }
 
 bool Verifier::evict_batch_graph(const std::vector<int>& keep, bool& evicted, std::string& err) {

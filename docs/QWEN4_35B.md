@@ -154,6 +154,8 @@ All 10,240 expert pairs resident; cards at 11.8 / 13.1 / 15.1 GiB of 16.
 | 4 streams | 136-176 tok/s | 51-81 tok/s |
 | 8 streams | 232-266 tok/s | 38-54 tok/s |
 
+On one RTX 30xx card with more than 16 GiB (q4_lite build), `STRATA_BATCH_DEVICE_HITS=1` (opt-in) makes a server of 2 or more slots take no PCIe share and plan its VRAM expert hits on the GPU; the rare missed experts run on the CPU. Not bitwise against the share.
+
 ### The known limit: one reader beside writers
 
 A 45K-token prompt read beside 3 decoding streams still slows the writers to 9-33 tok/s (reader ~5,900-6,000

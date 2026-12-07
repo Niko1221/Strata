@@ -38,6 +38,9 @@ namespace strata::core {
 
 class NativeHead;
 
+/// Called while a draft graph finds no VRAM: frees one graph nothing uses and returns true, or false when there is none (unset: the capture fails).
+std::function<bool()>& mtp_graph_room();
+
 class MtpDrafter {
 public:
     MtpDrafter() = default;

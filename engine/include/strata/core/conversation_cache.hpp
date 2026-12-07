@@ -324,6 +324,8 @@ public:
     /// instead of being destroyed (its RAM is freed when the sink returns).  Not for the copies drop_superseded() drops (the
     /// outgoing chain holds them) or for clear() (#879: after non-finite logits nothing is kept).  Empty: as before.
     void set_evict_sink(std::function<void(SavedConversation&&)> sink) { sink_ = std::move(sink); }
+    /// Where make_room hands a conversation it drops (no sink set), so the next checkpoint can reuse its buffers.  Never the RAM gate's evictions.
+    void set_recycle(std::function<void(SavedConversation&&)> recycle) { recycle_ = std::move(recycle); }
     size_t pool_idle_bytes() const { return pool_ != nullptr ? pool_->idle_bytes() : 0; }
     /// What the cache holds in RAM: its images, the retained K/V and the pool's idle bytes
     size_t resident_bytes() const { return bytes() + pool_idle_bytes(); }
@@ -525,7 +527,7 @@ public:
         while (!entries_.empty() && (entries_.size() >= slots_ || bytes_ > budget_ - held - incoming)) {
             // the oldest entry that does not hold a pinned shared prefix leaves; with only pinned ones left the new
             // image does not fit (the caller skips parking it - the pinned prefix is what the queries come back to)
-            if (!drop_oldest()) return false;
+            if (!drop_oldest(true)) return false;
         }
         trim_pool(held + incoming);   // (an evicted image that lived in the pool left its bytes idle)
         return true;
@@ -756,16 +758,18 @@ private:
         const size_t total = bytes() + pool_->idle_bytes();
         if (incoming_and_held > budget_ || total > budget_ - incoming_and_held) pool_->shrink(total - (budget_ - std::min(budget_, incoming_and_held)));
     }
-    // evict_oldest() without handing the memory back (make_room's loop)
-    bool drop_oldest() {
+    // evict_oldest() without handing the memory back (make_room's loop, which lets `recycle_` have the buffers)
+    bool drop_oldest(bool recycle = false) {
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
             bytes_ -= entries_[i].bytes();
-            SavedConversation victim = sink_ ? std::move(entries_[i]) : SavedConversation{};
+            recycle = recycle && recycle_ && !sink_;
+            SavedConversation victim = sink_ || recycle ? std::move(entries_[i]) : SavedConversation{};
             erase(i);
             ++evictions_;
-            if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
+            if (recycle) recycle_(std::move(victim));
+            else if (sink_) sink_(std::move(victim));   // (its RAM is freed when the sink is done with it)
             return true;
         }
         return false;
@@ -783,6 +787,7 @@ private:
     ConversationKvReuse reuse_;
     SegmentPoolBudget* pool_ = nullptr;   // STRATA_PARK_SEGPOOL_MIB (not owned)
     std::function<void(SavedConversation&&)> sink_;   // P2: where an evicted conversation goes (set_evict_sink)
+    std::function<void(SavedConversation&&)> recycle_;   // set_recycle
 };
 
 } // namespace strata::core

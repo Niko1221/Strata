@@ -1064,6 +1064,7 @@ struct Options {
     /// Plan v0.3 P6: the share (0..1) of each layer's distinct missed experts the GPU reads over PCIe from the
     /// pinned arena while the CPU computes the rest (verify windows).
     double pcie_frac = -1.0;   ///< < 0: the model's default (0.2 direct for the Q2_0 pack, 0.55 DMA for native packs)
+    bool batch_dev_hits = false;     ///< a multi-slot server's batch windows plan their VRAM hits on the device (no PCIe share; STRATA_BATCH_DEVICE_HITS)
     bool pcie_frac_auto = false;     ///< single-GPU serve (CUDA + HIP/gfx1100), no --pcie-frac: the share is refined in the first decode windows (PcieAuto)
     double pcie_probe_gbps = 0.0;    ///< the start-up probe's reading (for PcieAuto)
     std::string pcie_mode = "auto";   ///< auto | dma | kernel | direct
@@ -1587,6 +1588,24 @@ struct LookupMask {
         return t < 64 ? (((lo >> t) & 1ull) != 0) : (((hi >> (t - 64)) & 1ull) != 0);
     }
 };
+
+/// The batch-window switches of the Qwen4 build (STRATA_BATCH_DEVICE_HITS, STRATA_BATCH_MTP_SLOTS alone, STRATA_BATCH_LOOKUP) run on
+/// an sm_86 card only: the configuration they were measured in.
+bool batch_card_ok() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_GPU_METAL) || defined(STRATA_GPU_VULKAN)
+    return false;
+#else
+    int dev = -1, major = 0, minor = 0;
+    const bool sm86 = cudaGetDevice(&dev) == cudaSuccess && cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                      cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess && major == 8 && minor == 6;
+    (void) cudaGetLastError();
+    return sm86 && strata::core::q4_opt_enabled();
+#endif
+}
+/// an opt-in switch: set, not empty and not 0
+bool batch_switch_on(const char* v) {
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
 
 LookupMask lookup_size_mask(const Options& o) {
     if (o.lookup_max_t <= 0) return {~0ull, ~0ull};
@@ -6050,6 +6069,21 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: STRATA_VERIFY_DEVICE_HITS=1 -> pcie_frac 0.00 "
                                  "(on-device VRAM hit planning; pass --pcie-frac or STRATA_VERIFY_DEVICE_HITS=0 to override)\n");
         }
+        // STRATA_BATCH_DEVICE_HITS=1 (opt-in; sm_86, the Qwen4 build): a server of 2 or more slots on one card takes no PCIe share.  Its
+        // rare missed experts run on the CPU, and its batch windows plan their VRAM hits on the device as a solo window can, instead of
+        // waiting each layer for the host's plan.  Not bitwise against the share (a missed expert on the CPU rounds differently from the
+        // GPU).  It needs STRATA_VERIFY_DEVICE_HITS (the default above 16 GiB); --pcie-frac N keeps N.
+        {
+            const bool want = batch_switch_on(std::getenv("STRATA_BATCH_DEVICE_HITS")) && dh_env != nullptr && std::atoi(dh_env) != 0 && batch_card_ok();
+            if (want && o.batch >= 2 && !pf_old && o.layer_split.empty() && o.peer_device < 0 && !o.adapt_async && !o.spec_split &&
+                !adapt_overlap() && o.pipeline_windows <= 0 && o.expert_cache_remote[0] == 0 && !o.expert_cache_remote_auto[0]) {   // (what keeps the device hits off later keeps the share)
+                o.pcie_frac = 0.0;
+                o.pcie_frac_auto = false;
+                o.batch_dev_hits = true;
+                std::fprintf(stderr, "strata generate: %d slots -> pcie_frac 0.00: the batch windows plan their VRAM hits on the device "
+                                     "(STRATA_BATCH_DEVICE_HITS=1; --pcie-frac N keeps a PCIe share)\n", o.batch);
+            }
+        }
     }
     // STRATA_PCIE_BALANCE=1 (opt-in): each verify layer's PCIe count from measured costs (Verifier::set_pcie_balance)
     // instead of the probe's fixed share above - the CPU's speed sets the right share as much as the link's.  IQ2_XS,
@@ -8495,7 +8529,16 @@ int main(int argc, char** argv) {
         return stages.empty() || batch_groups_for(false).groups <= 1;
     }();
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
-    bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0') || batch_df2_wanted;
+    // ADAPTIVE slot drafts, STRATA_BATCH_MTP_SLOTS=N (opt-in): a batch window carries each slot's token and one MTP proposal only while
+    // at most N slots are active, and plain rows above that: a proposal's row costs about what another request's row costs, so drafts
+    // pay only while a window has rows to spare.  The switch alone turns them on for a server of 2 or more slots on one sm_86 card (the
+    // Qwen4 build) with the MTP layer; with --batch-mtp / STRATA_BATCH_MTP=1 it limits those.  STRATA_BATCH_MTP=0: no slot drafts.
+    const char* bm_slots_env = std::getenv("STRATA_BATCH_MTP_SLOTS");
+    const int batch_mtp_slots = bm_slots_env != nullptr ? std::max(0, std::atoi(bm_slots_env)) : 0;
+    const bool batch_mtp_asked = o.batch_mtp || batch_switch_on(std::getenv("STRATA_BATCH_MTP"));
+    const bool batch_mtp_adaptive = batch_mtp_slots > 0 && !batch_mtp_asked && !(batch_mtp_env != nullptr && batch_mtp_env[0] == '0') && !batch_df2_wanted &&
+                                    o.batch >= 2 && o.serve && !o.mtp.empty() && o.spec >= 2 && o.layer_split.empty() && o.draft != "dflash2" && batch_card_ok();
+    bool batch_mtp = batch_mtp_asked || batch_mtp_adaptive || batch_df2_wanted;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
         const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() && !batch_df2_wanted ? "it needs --mtp"
@@ -8586,16 +8629,33 @@ int main(int argc, char** argv) {
         return batch_mtp && !piped_mtp && stages.empty() && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                v != nullptr && v[0] != '\0' && v[0] != '0';
     };
+    // Batch prompt lookup (blk): the plain batch windows (no --batch-mtp, no DFlash2, one stage) give a slot whose last tokens repeat a long
+    // stretch of its own history (the prompt, the reply so far) that stretch's next kBlkK tokens as draft rows, in the rows the active slots leave
+    // free.  The target's pick for each row is the one it makes without them (the sampler draws by position), so a slot's tokens are its plain
+    // window's, bit for bit; a draft only stands where it equals that pick.  The verifier's window widens to kBlkWindowT rows for them.  STRATA_BATCH_LOOKUP=1
+    // (opt-in; CUDA, one sm_86 card, the q4_lite build with q4_opt on).
+    // STRATA_BATCH_LOOKUP_MIN=N: the shortest match (tokens) that earns draft rows (default 12).
+    constexpr int kBlkK = 4;
+    constexpr int kBlkWindowT = strata::kernels::kVerifyMaxT > 16 ? 16 : (int) strata::kernels::kVerifyMaxT;   // (measured up to 16 rows)
+    // (not const: an explicit --expert-cache that leaves no room for the draft rows turns it off, below; with --mtp's slot drafts only in
+    // their adaptive form, whose rows the lookup's join)
+    bool blk_on = batch_switch_on(std::getenv("STRATA_BATCH_LOOKUP")) && o.batch >= 2 && o.serve && !(batch_mtp && batch_mtp_slots <= 0) && !batch_df2_wanted && stages.empty() &&
+                  o.batch_groups <= 1 && !multi_gpu && (int) strata::kernels::kVerifyMaxT >= 1 + kBlkK + 1 && batch_card_ok();
+    const int blk_min = [] { const char* e = std::getenv("STRATA_BATCH_LOOKUP_MIN"); return e != nullptr && e[0] != '\0' ? std::max(3, std::atoi(e)) : 12; }();
     auto batch_max_t = [&]() -> int {
         // Wide DFlash2+Suffix batch: allow full kVerifyMaxT rows per batch window (16 or 32) on wide builds!
         const bool wide_df2 = batch_df2_wanted && !piped_mtp && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
                               ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
         if (wide_df2) return std::max(o.spec, (int) strata::kernels::kVerifyMaxT);
         if (batch_mtp_wide()) return strata::program::batch_groups::wide_batch_rows(batch_df2_wanted, o.spec, o.batch, (int) strata::kernels::kVerifyMaxT);
-        if (batch_mtp && !piped_mtp)
-            return g_nv8211_main ? strata::program::batch_groups::mtp_fallback_rows(o.batch, o.batch_groups, strata::kernels::kVerifyNarrowT, strata::kernels::kVerifyMaxT)
-                                 : (int) strata::kernels::kVerifyNarrowT;   // 0.1.75.1
-        const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+        const int rows0 = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+        // (the batch lookup widens the plain windows for its draft rows, to at most kBlkWindowT)
+        const int plain = blk_on ? std::max(rows0, kBlkWindowT) : rows0;
+        if (batch_mtp && !piped_mtp) {
+            const int rows = g_nv8211_main ? strata::program::batch_groups::mtp_fallback_rows(o.batch, o.batch_groups, strata::kernels::kVerifyNarrowT, strata::kernels::kVerifyMaxT)
+                                           : (int) strata::kernels::kVerifyNarrowT;   // 0.1.75.1
+            return batch_mtp_slots > 0 && !batch_df2_wanted ? std::max(rows, plain) : rows;   // (adaptive slot drafts: the draft windows stay narrow, the plain ones keep the plain width)
+        }
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
         return std::max(plain, group_rows);
@@ -8604,9 +8664,11 @@ int main(int argc, char** argv) {
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
     // group for --adapt-async 1), dividing the slots, each at most kVerifyMaxT, all at most one group's worth per
     // stage.  (--batch-mtp: n, as before.)
+    // windows that carry drafts rotate over the slots, so more slots than rows are served; the adaptive drafts' plain windows do not
+    const bool batch_rotates = batch_mtp && !(batch_mtp_slots > 0 && !batch_df2_wanted && stages.empty());
     auto slots_in_windows = [&](int n) {
         const int cap = strata::kernels::kVerifyMaxT;
-        if (batch_mtp || n <= cap) return n;
+        if (batch_rotates || n <= cap) return n;
         if (strata::core::halo_q4_active() && stages.empty())
             return std::min(n, (int) strata::kernels::kBatchMaxSlots);
         const int asked = o.batch;
@@ -8627,7 +8689,7 @@ int main(int argc, char** argv) {
         if (off != nullptr) {
             std::fprintf(stderr, "strata generate: WARNING: --batch %d is off: %s\n", o.batch, off);
             o.batch = 0;
-        } else if (o.batch > cap && !batch_mtp) {
+        } else if (o.batch > cap && !batch_rotates) {
             const int n = slots_in_windows(o.batch);
             if (n < o.batch) {
                 std::fprintf(stderr, "strata generate: WARNING: --batch %d: a batch window holds at most %d rows, so %d "
@@ -8767,6 +8829,7 @@ int main(int argc, char** argv) {
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
             bslot_ss.clear();
             o.batch = 0;
+            blk_on = false;
         } else {
             const int n = slots_in_windows(fit);   // (the slots that fit are held to kVerifyMaxT rows per group too)
             if (n < fit) {
@@ -8829,6 +8892,7 @@ int main(int argc, char** argv) {
     // slots' draft-KV copies use this one too
     static const strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
+    bool bm_pool = false;   // adaptive slot drafts: STRATA_BATCH_MTP_SLOTS drafters lent to the slots (null: the slot holds none now)
     // KVA (0.2.7: opt-in with STRATA_KVA=1; unset is the exact 0.2.6 path): what only the engine knows.  A layer split and
     // the batch slots read their prompts in pieces and in stages, which the one-device, one-cold-read rule of the
     // approximate prompt read cannot follow, so they stay on the exact path (and say so here, once).  The draft layer
@@ -9047,11 +9111,15 @@ int main(int argc, char** argv) {
         }
 #endif
         if (batch_mtp && !batch_df2_wanted) {
+            bm_pool = batch_mtp_slots > 0 && stages.empty() && !piped_mtp;
             // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
             // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
             // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
             // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).
+            // adaptive slot drafts: only STRATA_BATCH_MTP_SLOTS drafters, lent to the slots that draft (bm_acquire below)
+            const int n_dr = bm_pool ? std::min(batch_mtp_slots, o.batch) : o.batch;
             for (int b = 0; b < o.batch; ++b) {
+                if (b >= n_dr) { slot_mtp.push_back(nullptr); continue; }
                 auto d = std::make_unique<strata::core::MtpDrafter>();
                 // STRATA_PIPED_MTP: the slot's proposal is drafted as an asynchronous chain (chain_launch), so the
                 // pipeline goes on while it runs: the chain graphs carry the forcing kernel (a no-op here)
@@ -9072,7 +9140,8 @@ int main(int argc, char** argv) {
                 cudaMemGetInfo(&fb, &tb);
                 std::fprintf(stderr, "strata generate: --batch-mtp: %d slot drafters on CUDA%d (%.0f MiB of private K/V "
                                      "state and buffers each, sharing the solo drafter's weights); %.2f GiB free there\n",
-                             (int) slot_mtp.size(), mtp.device(), (double) slot_mtp.front()->vram_bytes() / 1048576.0,
+                             (int) std::count_if(slot_mtp.begin(), slot_mtp.end(), [](const auto& d) { return d != nullptr; }), mtp.device(),
+                             (double) slot_mtp.front()->vram_bytes() / 1048576.0,
                              (double) fb / 1073741824.0);
             }
         }
@@ -9575,7 +9644,7 @@ int main(int argc, char** argv) {
                         if (use_df2 && native_head.loaded()) mtp_b += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging)
 #endif
                         if (stages.empty())
-                            for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+                            for (const auto& d : slot_mtp) if (d) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
                         const int64_t pipe_b = o.pipeline_windows <= 0 ? 0
                             : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
                         const int64_t room = (int64_t) strata::core::device_free_bytes() -
@@ -9961,7 +10030,7 @@ int main(int argc, char** argv) {
         // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
         if (stages.empty())
             for (const auto& d : slot_mtp)
-                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+                if (d) mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
 #endif
@@ -10516,6 +10585,40 @@ int main(int argc, char** argv) {
                          o.vram_reserve_mib, (long long) ((pipe_first + post_cache_extra_b) >> 20));
             xcache.close();
             if (!shrink_to(keep_bytes)) break;
+        }
+        // An EXPLICIT --expert-cache is a byte budget nobody checks against what loads after it (auto is checked above).
+        // The batch drafts (the lookup's 16-row windows and their graphs, the MTP slot drafters) need ~150 MiB more of it than plain batch
+        // windows: on a card where the cache leaves too little, the first batch window failed 'verify: batch instantiate: out of memory'
+        // where upstream (no drafts) starts.  So with an explicit size, the drafts start only if the VRAM left once the cache is written,
+        // less what the load still allocates after it, keeps kDraftRoomMiB; else the server starts without them (one line says why), as
+        // with STRATA_BATCH_MTP=0 STRATA_BATCH_LOOKUP=0.  Before the verifier is made, so its window is the plain width.
+        if (!auto_cache && o.expert_cache > 0 && o.serve && o.batch >= 2 && stages.empty() && !batch_df2_wanted && (blk_on || (batch_mtp && bm_pool))) {
+            // (calibrated on an RTX 3090, IQ4_XS, --batch 8, 32K: the price runs ~110 MiB above what the load really takes after the cache; the
+            // drafts served with 141 MiB left by this count (9834 slots: 253 MiB free once loaded) and failed at -37 and -63 (75 / 49 MiB free), so
+            // 64 keeps them wherever they ran and drops them ~100 MiB before the failures)
+            constexpr int64_t kDraftRoomMiB = 64;
+            cudaMemset(xcache.device_slot(0), 0, (size_t) xcache.bytes());   // (written: the free figure is then what it will be)
+            cudaDeviceSynchronize();
+            const int64_t free_mib = (int64_t) (strata::core::device_free_bytes() >> 20);
+            int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded()) ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
+            for (const auto& d : slot_mtp)
+                if (d) mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+            const int64_t after_mib = owned_prefill_mib() + (mtp_bind >> 20) + (pipe_first >> 20) + strata::core::kLateAllocMib;
+            const int64_t left_mib = free_mib - after_mib;
+            if (std::getenv("STRATA_DRAFT_ROOM_TRACE") != nullptr)
+                std::fprintf(stderr, "strata generate: draft room: %lld MiB free after the cache, %lld MiB priced after it (mtp bind %lld), %lld left\n",
+                             (long long) free_mib, (long long) after_mib, (long long) (mtp_bind >> 20), (long long) left_mib);
+            if (left_mib < kDraftRoomMiB) {
+                std::fprintf(stderr, "strata generate: --expert-cache %d leaves about %lld MiB once the load is done, short of the ~%lld MiB the batch "
+                                     "drafts need: the slots start without them (no batch lookup or MTP slot drafts; the plain batch windows). "
+                                     "A smaller --expert-cache or --expert-cache auto keeps them\n",
+                             o.expert_cache, (long long) std::max<int64_t>(0, left_mib), (long long) kDraftRoomMiB);
+                blk_on = false;
+                batch_mtp = false;
+                bm_pool = false;
+                slot_mtp.clear();   // (their VRAM back before the verifier and its graphs)
+                cudaDeviceSynchronize();
+            }
         }
         if (failed > 0 && o.expert_cache > 0)
             std::fprintf(stderr, "strata generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
@@ -14392,7 +14495,7 @@ int main(int argc, char** argv) {
         }
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
-        if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        if (batch_mtp || blk_on) ver.set_batch_graph_limit(64);   // --batch-mtp / batch lookup: slot rotation and draft rows make many layouts (LRU); 0.1.39 keeps all
 #if defined(STRATA_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_df2) ver.set_batch_taps(true);
@@ -14554,6 +14657,7 @@ int main(int argc, char** argv) {
             // buffers on the drafter's device (the last stage's GPU with a layer split)
             const strata::core::OnDevice on_slot_mtp(mtp.device());
             for (int b = 0; b < o.batch; ++b) {
+                if (!slot_mtp[(size_t) b]) { slot_mtp_rows.emplace_back(nullptr, free_slot_mtp_rows); continue; }   // (adaptive: lent later)
                 float* r = nullptr;
                 const size_t bytes = (size_t) pm_drafter_rows() * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
                 if (cudaMalloc((void**) &r, bytes) != cudaSuccess) {
@@ -14571,6 +14675,9 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // adaptive slot drafts: the drafters (and their residual buffers) no slot holds now
+        std::vector<std::unique_ptr<strata::core::MtpDrafter>> bm_free_dr;
+        std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> bm_free_rows;
         // each stage's verifier gets its stage's slot sessions
         if (o.batch > 0) {
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -14868,6 +14975,15 @@ int main(int argc, char** argv) {
             }
         }
         if (conversations.enabled() && (segpool != nullptr || ckpt_pool.on())) conversations.set_pool(&pools_budget);
+        // a parked conversation that makes room for the next one leaves its running states to the checkpoint pool: with several chats the
+        // pool is not topped up between requests (the engine is busy), and a fresh 62 MB buffer costs the save 30 ms of page faults
+        // (STRATA_CKPT_RECYCLE=1, opt-in: the same bytes are saved, only into memory whose pages are in)
+        if (conversations.enabled() && ckpt_pool.on() && stages.empty() && batch_switch_on(std::getenv("STRATA_CKPT_RECYCLE")))
+            conversations.set_recycle([&ckpt_pool](strata::core::SavedConversation&& v) {
+                v.live_pending.reset();   // (STRATA_CKPT_ASYNC: waits for the copy that fills it; give joins the checkpoints' own)
+                ckpt_pool.give(std::move(v.live));
+                for (ConvCheckpoint& c : v.checkpoints) ckpt_pool.give(std::move(c));
+            });
         if (std::getenv("STRATA_PARK_TRACE"))
             std::fprintf(stderr, "strata parktrace: park pools: segment pool %zu MiB, checkpoint pool %s (ready %zu, cap %zu, %zu MiB each), cache %zu MiB, stages %zu\n",
                          segpool != nullptr ? segpool->capacity() >> 20 : (size_t) 0, ckpt_pool.on() ? "on" : "off", ckpt_pool_ready_env(),
@@ -16030,6 +16146,22 @@ int main(int argc, char** argv) {
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "
                                      "(--pcie-frac 0: no plan/PCIe flag waits)\n");
+        } else if (o.batch > 0 && (o.batch_dev_hits || (batch_switch_on(std::getenv("STRATA_BATCH_DEVICE_HITS")) && batch_card_ok()))) {
+            // STRATA_BATCH_DEVICE_HITS: the batch slots' windows of one GPU plan their VRAM hits on the device too.  The pool admits
+            // nothing during a batch window (fetch_on is off for --batch) and the adaptive tier's evictions reach the device
+            // table before each launch, so the device's residency is the host's; the PCIe share must be 0 (no PCIe part)
+            const char* why = n_stages != 1 || multi_gpu ? "a layer split" : o.batch < 2 ? "it needs 2 or more slots" : d_res == nullptr ? "no residency table"
+                            : o.spec_split ? "--spec-split" : peer.valid() ? "--peer-device" : remote_opt || drive.d.remote_count > 0 ? "helper GPUs"
+                            : o.adapt_async ? "--adapt-async" : o.pipeline_windows > 0 ? "--pipeline-windows" : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : pcie_auto.on ? "the automatic PCIe share"
+                            : drive.d.pcie_num != 0 ? "a PCIe share (--pcie-frac 0 removes it)" : fs_swap != nullptr ? "the SSD tier"
+                            : ver.pcie_balance_on() ? "the PCIe balance" : nullptr;
+            if (why == nullptr) {
+                ver.set_no_pcie_share(true);
+                ver.set_batch_dev_hits(true);
+            }
+            std::fprintf(stderr, "strata serve: STRATA_BATCH_DEVICE_HITS: %s (pcie_num %d, device hits %d)\n",
+                         why == nullptr ? "the batch windows plan their VRAM hits on the device" : why, drive.d.pcie_num,
+                         (int) ver.device_hits_active());
         }
         if (adapt_fetch() > 0) {   // STRATA_ADAPT_FETCH (opt-in; the default on a 12.x card of 16 GiB or less)
             const char* off = drive.d.usage.empty() ? "the adaptive tier is off" : fetch_off != nullptr ? fetch_off
@@ -16215,6 +16347,12 @@ int main(int argc, char** argv) {
         // STRATA_ADAPT_CHECKRES=1 reads the tables back at each launch and compares them with the host's.
         const bool piped_groups = o.batch > 0 && o.batch_groups > 1 && !stages.empty();
         const bool serial_windows = !pipe && !piped_groups;
+        // a draft graph that finds no VRAM frees an older batch layout's graphs: with this file's opt-in batch switches only, and not while
+        // a prompt may be read on its own thread (its draft capture would touch the graphs the windows use)
+        if (o.batch > 0 && serial_windows && stages.empty() && batch_card_ok() && !batch_switch_on(std::getenv("STRATA_BATCH_CONCURRENT_READ")) &&
+            (batch_mtp_slots > 0 || blk_on || o.batch_dev_hits))
+            strata::core::mtp_graph_room() = [&ver] { return ver.free_batch_graph(); };
+        struct GraphRoomOff { ~GraphRoomOff() { strata::core::mtp_graph_room() = nullptr; } } graph_room_off;   // (the hook holds ver)
         const bool tier_lags = !drive.d.usage.empty() && (adapt_nowait() || adapt_lag() > 1);
         drive.d.evict_sync = serial_windows && tier_lags && (adapt_evict_sync() || drive.d.fetch_admit > 0);
         if (piped_groups && tier_lags && adapt_evict_sync()) {
@@ -17761,6 +17899,12 @@ int main(int argc, char** argv) {
             int32_t x = 0;                 ///< the token the next window feeds (not yet in the slot's state)
             std::array<int32_t, strata::kernels::kVerifyMaxT> draft{}; ///< the slot's next MTP / DFlash2 / Suffix proposal
             bool draft_ready = false;
+            // adaptive slot drafts: the plain windows' rows of this slot its drafter has not seen yet - the final residual row
+            // and the token the window gave, from cell bm_cell - caught up when the slot drafts again
+            std::vector<int64_t> bm_at;    ///< where each row is in bm_ring: window number * the window's width + its row
+            std::vector<int32_t> bm_tok;
+            int64_t bm_cell = -1;
+            void bm_clear() { bm_at.clear(); bm_tok.clear(); bm_cell = -1; }
             std::array<float, strata::kernels::kVerifyMaxT> dprob{};   ///< DFlash2 slot drafts: the selector's probability of each draft
             int n_drafts = 1;              ///< STRATA_PIPED_MTP: how many of `draft` its next window checks
             // STRATA_PIPED_LOOKUP: the lookup's proposal at position lk_at (asked once a position: lk_n tokens behind a
@@ -17822,6 +17966,34 @@ int main(int argc, char** argv) {
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
         uint64_t next_batch_gen = 1;
+        // adaptive slot drafts: a slot that is not active gives its drafter back; slot b takes one (its own first) when it drafts.  A
+        // drafter lent to another slot keeps the K/V cells of the slot before: they shape the proposals only, never what is emitted
+        auto bm_release_slot = [&](size_t b) {
+            if (bs[b].active || !slot_mtp[b]) return;
+            bm_free_dr.push_back(std::move(slot_mtp[b]));
+            bm_free_rows.push_back(std::move(slot_mtp_rows[b]));
+            bs[b].draft_ready = false;
+        };
+        auto bm_acquire = [&](int b) -> bool {
+            if (slot_mtp[(size_t) b]) return true;
+            if (!bm_pool) return false;
+            for (size_t i = 0; i < bs.size(); ++i) bm_release_slot(i);
+            if (bm_free_dr.empty()) return false;
+            slot_mtp[(size_t) b] = std::move(bm_free_dr.back());
+            bm_free_dr.pop_back();
+            slot_mtp_rows[(size_t) b] = std::move(bm_free_rows.back());
+            bm_free_rows.pop_back();
+            slot_mtp[(size_t) b]->set_ple_session(bslot_ss[0][(size_t) b].get());
+            slot_mtp[(size_t) b]->set_prompt_len(0);   // (the last slot's: a long prompt there would make the catch-up skip this slot's rows)
+            return true;
+        };
+        // batch lookup (blk_on): per slot its drafter over the slot's history (ids), made on first use; blk_fed: the ids it holds;
+        // blk_gen: the request they belong to (a new request in the slot: the history is read again)
+        std::vector<std::unique_ptr<strata::spec::SuffixDrafter>> blk_sfx(bs.size());
+        std::vector<size_t> blk_fed(bs.size(), 0);
+        std::vector<uint64_t> blk_gen(bs.size(), 0);
+        size_t blk_next = 0;
+        int64_t blk_off = 0, blk_acc = 0, bm_off = 0;   // (bm_off: the MTP proposals the windows without lookup rows checked)
         // STRATA_BATCH_DF2_DEFER=0: every round drafts for every slot, spare rows or not (the first measurement's behaviour, for the A/B)
         // STRATA_BATCH_DF2_CONF=P (default: --draft-conf, else 0.35; 0 off): a slot's draft rows stop where the product of the selector's probabilities falls below P;
         // STRATA_BATCH_DF2_MAXX=N: at most N draft rows a slot and window (default kDrafts)
@@ -17896,6 +18068,29 @@ int main(int argc, char** argv) {
             const int target = extra <= 3 ? 3 : 7;
             return std::min(target, max_extra);
         };
+        // adaptive slot drafts (batch_mtp_slots, above): one card, the serial windows, the MTP layer's own drafts
+        const bool bm_adapt = batch_mtp && !batch_df2 && batch_mtp_slots > 0 && stages.empty();
+        const size_t bm_stride = (size_t) g.hc * (size_t) g.n_embd;
+        // the last kBmWin low windows' final residual rows (pinned, written by one copy a window on the verifier's stream): a slot's drafter
+        // catches up its last kBmWin rows at most (its older cells stay as they were: they shape the proposals only, never what is emitted)
+        constexpr int64_t kBmWin = 64;
+        const int64_t bm_w = (int64_t) batch_max_t();
+        float* bm_ring = nullptr;
+        int64_t bm_seq = 0;   // adaptive windows so far
+        int bm_low = 0;       // windows in a row with at most batch_mtp_slots slots active (drafting starts after kBmEnter of them)
+        constexpr int kBmEnter = 4;
+        struct BmFree {
+            float*& r;
+            ~BmFree() { if (r) (void) cudaFreeHost(r); }   // (cudaFreeHost waits for the device)
+        } bm_free{bm_ring};
+        if (bm_adapt && cudaMallocHost((void**) &bm_ring, (size_t) (kBmWin * bm_w) * bm_stride * sizeof(float)) != cudaSuccess) {
+            (void) cudaGetLastError();
+            bm_ring = nullptr;   // (then no window drafts: the plain windows, as without the slot drafts)
+            std::fprintf(stderr, "strata serve: slot drafts: no pinned memory for their row ring: the slots decode without drafts\n");
+        }
+        if (bm_adapt)
+            std::fprintf(stderr, "strata serve: slot drafts: one MTP proposal a slot while at most %d slots are active, plain rows above "
+                                 "(STRATA_BATCH_MTP_SLOTS)\n", batch_mtp_slots);
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -18045,7 +18240,9 @@ int main(int argc, char** argv) {
                 if (!slot_df2[(size_t) b]->copy_state_from(df2, e)) return false;
 #endif
             } else
-            if (batch_mtp) {
+            if (bm_pool && std::count_if(bs.begin(), bs.end(), [](const BSlot& q) { return q.active; }) >= batch_mtp_slots) {
+                bm_release_slot((size_t) b);   // too many slots to draft: slot b starts without the drafter its last request left
+            } else if (batch_mtp && bm_acquire(b)) {
                 // Admission first builds the solo draft KV; copy it into the slot before drafting.  Both drafters' K/V
                 // are on the drafter's device (the last stage's GPU with a layer split): the copy's ring refill is a
                 // kernel launch there.
@@ -18130,7 +18327,7 @@ int main(int argc, char** argv) {
                 if (!df2.copy_state_from(*slot_df2[(size_t) b], e)) return false;   // a returning solo request goes on from the slot's ring
 #endif
             } else
-            if (batch_mtp) {
+            if (batch_mtp && slot_mtp[(size_t) b]) {
                 // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
                 const strata::core::OnDevice on_mtp(mtp.device());
                 strata::core::ConversationKv image;
@@ -18181,9 +18378,10 @@ int main(int argc, char** argv) {
                                  "lives in the decode window, not in its sessions; #5401)\n", b);
             return;
 #endif
-            if (use_mtp && !batch_mtp) {   // no draft K/V of its own: an image without it would not restore beside the drafter
+            // (STRATA_BATCH_MTP_SLOTS, also beside --batch-mtp: not parked, as without --batch-mtp; a slot has no drafter of its own there)
+            if (use_mtp && (!batch_mtp || bm_adapt)) {   // no draft K/V of its own: an image without it would not restore beside the drafter
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
-                                     "have no per-slot draft K/V without --batch-mtp)\n", b, sl.ids.size());
+                                     "have no per-slot draft K/V %s)\n", b, sl.ids.size(), bm_adapt ? "with STRATA_BATCH_MTP_SLOTS" : "without --batch-mtp");
                 return;
             }
             if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -18261,10 +18459,68 @@ int main(int argc, char** argv) {
             static size_t next_slot = 0;
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             int A = 0;
-            // Wide DFlash2+Suffix batch uses the full kVerifyMaxT window (up to 16 or 32 rows across active slots!)
-            const int win_cap = batch_df2
-                                    ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
-                                    : batch_mtp ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
+            // adaptive slot drafts: this window drafts only while at most batch_mtp_slots slots are active
+            bool bm_draft = batch_mtp;
+            bool bm_keep = false;   // this window's rows go to the ring (only while at most batch_mtp_slots slots are active)
+            if (bm_adapt) {
+                int nact = 0;
+                for (const BSlot& q : bs) nact += q.active ? 1 : 0;
+                bm_low = nact <= batch_mtp_slots ? bm_low + 1 : 0;
+                bm_draft = bm_ring != nullptr && bm_low > kBmEnter;   // (hysteresis: a slot that ends or joins does not flip the windows back and forth)
+                bm_keep = bm_ring != nullptr && bm_low > 0;
+                if (!bm_keep)   // (more slots than draft: their drafters will start again from the rows after this, not from the history)
+                    for (BSlot& q : bs) {
+                        if (!q.bm_tok.empty()) q.bm_clear();
+                    }
+                // a slot back to drafting: its drafter reads the rows of the plain windows it missed (all but the last as a prompt
+                // pass, the last one as the first round, which gives the slot's next proposal), on the drafter's stream
+                for (size_t b = 0; bm_draft && b < bs.size(); ++b) {
+                    BSlot& q = bs[b];
+                    if (!q.active || q.draft_ready || q.bm_tok.empty()) continue;
+                    // the rows still in the ring: its last kBmWin windows
+                    size_t from = 0;
+                    while (from < q.bm_at.size() && q.bm_at[from] / bm_w < bm_seq - kBmWin) ++from;
+                    const int64_t cell0 = q.bm_cell + (int64_t) from;
+                    const int64_t n = (int64_t) (q.bm_tok.size() - from);
+                    if (n <= 0) {   // every kept row has left the ring: plain rows for now, the drafter starts from the ones after
+                        q.bm_clear();
+                        continue;
+                    }
+                    if (!bm_acquire((int) b)) continue;
+                    strata::core::MtpDrafter& dr = *slot_mtp[b];
+                    const strata::core::OnDevice on_d(dr.device());
+                    float* dev = slot_mtp_rows[b].get();
+                    const int32_t* toks = q.bm_tok.data() + from;
+                    const int64_t chunk = std::max(1, pm_drafter_rows());
+                    bool ok = cudaStreamSynchronize(ver.stream()) == cudaSuccess;
+                    for (int64_t i = 0; ok && i < n; i += chunk) {
+                        const int64_t m = std::min(chunk, n - i);
+                        for (int64_t j = 0; ok && j < m; ++j) {
+                            const int64_t at = q.bm_at[from + (size_t) (i + j)];
+                            ok = cudaMemcpyAsync(dev + (size_t) j * bm_stride, bm_ring + (size_t) ((at / bm_w) % kBmWin * bm_w + at % bm_w) * bm_stride,
+                                                 bm_stride * sizeof(float), cudaMemcpyHostToDevice, dr.stream()) == cudaSuccess;
+                        }
+                        if (ok && i + m < n) ok = dr.prefill(dev, toks + i, m, cell0 + i, err);
+                        else if (ok) {
+                            if (m > 1) ok = dr.prefill(dev, toks + i, m - 1, cell0 + i, err);
+                            ok = ok && cudaStreamSynchronize(dr.stream()) == cudaSuccess;   // (draft_first reads the row on the default stream)
+                            ok = ok && dr.draft_first(1, dev + (size_t) (m - 1) * bm_stride, toks[n - 1], cell0 + n - 1, q.draft.data(), err);
+                        }
+                    }
+                    if (!ok) {
+                        std::printf("ERR batch MTP slot %d: the catch-up failed: %s\n", (int) b, err.c_str());
+                        return false;
+                    }
+                    q.bm_clear();
+                    q.n_drafts = 1;
+                    q.draft_ready = true;
+                }
+            }
+            // (wide DFlash2 + suffix windows: the full kVerifyMaxT; --batch-mtp: two rows a slot, at most kVerifyNarrowT; the plain windows hold up to kVerifyMaxT, and the adaptive form's
+            // plain windows the verifiers' width)
+            const int win_cap = batch_df2 ? std::min(batch_df2_win_cap, batch_wide_df2 ? (int) strata::kernels::kVerifyMaxT : batch_max_t())
+                              : bm_adapt && bm_draft && !batch_mtp_wide() ? (int) strata::kernels::kVerifyNarrowT
+                              : (batch_mtp || blk_on) ? batch_max_t() : (int) strata::kernels::kVerifyMaxT;
             int nrow[strata::kernels::kVerifyMaxT] = {};   // the rows slot a (the a-th active) holds: its token and its drafts
             int df2_extra[64] = {};
             bool used_sfx[64] = {};
@@ -18349,13 +18605,50 @@ int main(int argc, char** argv) {
             // When all active slots fit in one window, always pack in canonical ascending slot order (0, 1, ...) so CUDA graphs are reused 100%!
             const size_t saved_next_slot = next_slot;
             const size_t start_slot = (batch_df2 && batch_wide_df2 && nact_all > 0 && nact_all <= win_cap) ? 0 : next_slot;
+            // batch lookup: the rows the active slots leave free go, kBlkK at a time and in turn, to the slots with a long match (a fixed
+            // kBlkK a slot, so a window's layout is one of few: the captured graphs are reused)
+            int blk_extra[64] = {};
+            bool blk_any = false;
+            // (per slot and window, a long match takes lookup rows in place of the slot's MTP proposal; the other
+            // slots keep their proposal in a drafting window, their one row in a plain one)
+            auto mtp_rows = [&](const BSlot& q) { return bm_draft && (!bm_adapt || q.draft_ready) ? 1 : 0; };
+            if (blk_on && !batch_df2) {
+                int base = 0;
+                for (const BSlot& q : bs) base += q.active ? 1 + mtp_rows(q) : 0;
+                int spare = win_cap - base;
+                size_t last_b = bs.size();
+                for (size_t offset = 0; offset < bs.size(); ++offset) {
+                    const size_t b = (blk_next + offset) % bs.size();
+                    BSlot& q = bs[b];
+                    if (!q.active || b >= 64 || spare < kBlkK - mtp_rows(q)) continue;
+                    if (strata::core::slot_cap(q.max_new, q.hold) - q.produced - 1 < kBlkK || (int64_t) o.max_context - q.p - 2 < kBlkK) continue;
+                    if (!blk_sfx[b]) blk_sfx[b] = std::make_unique<strata::spec::SuffixDrafter>(3, 64, (size_t) o.max_context + 4096);
+                    strata::spec::SuffixDrafter& d = *blk_sfx[b];
+                    if (blk_gen[b] != q.req_gen || blk_fed[b] > q.ids.size()) {
+                        const std::vector<int32_t>& h = d.history();
+                        if (h.size() > q.ids.size() || !std::equal(h.begin(), h.end(), q.ids.begin())) { d.reset(); blk_fed[b] = 0; }
+                        blk_gen[b] = q.req_gen;
+                    }
+                    if (blk_fed[b] < q.ids.size()) { d.append(q.ids.data() + blk_fed[b], q.ids.size() - blk_fed[b]); blk_fed[b] = q.ids.size(); }
+                    const int32_t x = (int32_t) q.x;
+                    if (d.propose_after(&x, 1, kBlkK, q.lk_tok.data()) == kBlkK && d.last_match() >= blk_min) {
+                        blk_extra[b] = kBlkK;
+                        spare -= kBlkK - mtp_rows(q);
+                        blk_any = true;
+                        last_b = b;
+                    }
+                }
+                if (last_b < bs.size()) blk_next = (last_b + 1) % bs.size();
+            }
             for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((start_slot + offset) % bs.size());
                 if (!bs[(size_t) b].active) continue;
-                const int extra = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : batch_mtp ? 1 : 0;
-                if (S + 1 + extra > win_cap) break;
+                const bool lk = blk_any && b < 64 && blk_extra[b] > 0;   // the batch lookup's rows this window
+                const int extra0 = batch_df2 ? (b < (int) (sizeof df2_extra / sizeof df2_extra[0]) ? df2_extra[b] : 0) : lk ? blk_extra[b] : bm_draft ? 1 : 0;
                 BSlot& q = bs[(size_t) b];
-                if (batch_mtp && !q.draft_ready && !batch_df2) {
+                const int extra = extra0 > 0 && !lk && bm_adapt && !q.draft_ready ? 0 : extra0;   // (adaptive: a slot not caught up has no proposal yet)
+                if (S + 1 + extra > win_cap) break;
+                if (bm_draft && !bm_adapt && !q.draft_ready && !batch_df2 && !lk) {
                     err = "batch MTP: a live slot has no draft";
                     return false;
                 }
@@ -18368,14 +18661,14 @@ int main(int argc, char** argv) {
                 ++S;
                 for (int j = 0; j < extra; ++j) {
                     rows[S] = b;
-                    tok[S] = q.draft[(size_t) j];
+                    tok[S] = lk ? q.lk_tok[(size_t) j] : q.draft[(size_t) j];
                     pos[S] = q.p + 1 + j;
                     ++S;
                 }
             }
-            if ((batch_mtp || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
+            if ((bm_draft || bs.size() > (size_t) win_cap) && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
-            bool fixed = fixed_graph && !batch_mtp && !batch_df2 && A >= fixed_graph_min &&
+            bool fixed = fixed_graph && !batch_mtp && !batch_df2 && !blk_any && A >= fixed_graph_min &&
                          bs.size() <= (size_t) strata::kernels::kVerifyMaxT;
             if (fixed) {
                 for (size_t b = 0; b < bs.size(); ++b) {
@@ -18463,6 +18756,15 @@ int main(int argc, char** argv) {
                 std::printf("ERR %s\n", drive.d.failed && drive.d.fail ? drive.d.fail : err.c_str());
                 return false;
             }
+            if (bm_adapt && bm_keep) {
+                // on the verifier's own stream: whatever writes the rows next (the next window, or a prompt read between windows, which
+                // uses the same verifier) runs after the copy.  (Only windows of at most batch_mtp_slots slots copy: 2 rows, ~64 KB.)
+                if (cudaMemcpyAsync(bm_ring + (size_t) (bm_seq % kBmWin * bm_w) * bm_stride, ver.final_R_all(), (size_t) S * bm_stride * sizeof(float),
+                                    cudaMemcpyDeviceToHost, ver.stream()) != cudaSuccess) {
+                    std::printf("ERR batch MTP: the plain window's rows could not be read back\n");
+                    return false;
+                }
+            }
             const Clock::time_point w1 = Clock::now();
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
             // the drafts.  Every stage's window has finished here (run_slot_rows synchronised each stage's stream), and
@@ -18487,7 +18789,7 @@ int main(int argc, char** argv) {
                 const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
                 (void) eos;
                 int kp = 1;   // the proposals the target picked, in order: row j + 1 stands when the target's pick after row j is its token and nothing ended
-                while (batch_mtp && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
+                while ((batch_mtp || blk_any) && kp < nrow[a] && outb[i + kp - 1] == tok[i + kp] && !sl.stop &&
                        std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i + kp - 1]) == o.eos_ids.end() &&
                        sl.produced + kp + 1 <= strata::core::slot_cap(sl.max_new, sl.hold) && sl.p + kp + 2 <= o.max_context)
                     ++kp;
@@ -18501,9 +18803,10 @@ int main(int argc, char** argv) {
                 return v != nullptr ? v[0] != '0' : g_nv8211_main;
 #endif
             }();
-            const bool async_commit_active = batch_mtp && batch_async_commit;
+            const bool prefix_commit = bm_draft || blk_any;   // (a window with draft rows keeps a prefix per slot)
+            const bool async_commit_active = prefix_commit && batch_async_commit;
             if (!(async_commit_active ? ver.commit_slot_prefixes_async(keep.data(), err)
-                                      : (batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
+                                      : (prefix_commit ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err)))) {
                 std::printf("ERR %s\n", err.c_str());
                 return false;
             }
@@ -18529,10 +18832,12 @@ int main(int argc, char** argv) {
             for (int a = 0; a < A; ++a) {
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
-                if (batch_mtp) {   // #5890: the slot's own counters, for its BDONE (the response's draft_n / draft_n_accepted)
+                if (batch_mtp || blk_any) {   // #5890: the slot's own counters, for its BDONE (the response's draft_n / draft_n_accepted)
                     bs[(size_t) active[a]].drafts_off += nrow[a] - 1;
                     bs[(size_t) active[a]].drafts_acc += keep[active[a]] - 1;
                 }
+                if (blk_any && active[a] < 64 && blk_extra[active[a]] > 0) { blk_off += nrow[a] - 1; blk_acc += keep[active[a]] - 1; }
+                else bm_off += nrow[a] - 1;
             }
             std::vector<int> df2_launched;   // batch DFlash2: slots whose draft graph is queued
             // STRATA_BATCH_MTP_FUSED=1 (opt-in, default off): batch all active slots' MTP drafting into one
@@ -18541,7 +18846,7 @@ int main(int argc, char** argv) {
                 const char* v = std::getenv("STRATA_BATCH_MTP_FUSED");
                 return v != nullptr && v[0] != '\0' && v[0] != '0';
             }();
-            const bool try_fused_mtp = batch_mtp_fused && batch_mtp && !batch_df2 && stages.empty();
+            const bool try_fused_mtp = batch_mtp_fused && bm_draft && !batch_df2 && stages.empty();
             struct PendingSlotMtp {
                 int b = -1;
                 int first = 0;
@@ -18553,7 +18858,7 @@ int main(int argc, char** argv) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[t]; r < first[t] + (batch_mtp ? nrow[t] : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                for (int r = first[t]; r < first[t] + (batch_mtp || blk_any ? nrow[t] : 1); ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "strata batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -18646,7 +18951,25 @@ int main(int argc, char** argv) {
                     }
                 }
 #endif
-                if (batch_mtp && !batch_df2 && sl.active) {
+                const bool lk_t = blk_any && b < 64 && blk_extra[b] > 0;
+                if (bm_adapt && sl.active && !bm_keep) {
+                    sl.draft_ready = false;   // (a window of more slots than draft: no rows kept, see bm_keep)
+                } else if (bm_adapt && sl.active && (nrow[t] == 1 || lk_t)) {
+                    // adaptive slot drafts, a plain window (or the batch lookup's rows in place of the proposal): the slot's kept rows and
+                    // the tokens they gave wait for its drafter
+                    if (sl.bm_tok.empty()) sl.bm_cell = pos[first[t]];
+                    for (int j = 0; j < (lk_t ? keep[b] : 1); ++j) {
+                        sl.bm_at.push_back(bm_seq * bm_w + first[t] + j);
+                        sl.bm_tok.push_back(outb[first[t] + j]);
+                    }
+                    if (sl.bm_tok.size() >= (size_t) (4 * kBmWin)) {   // only the last kBmWin can still be in the ring
+                        const size_t drop = sl.bm_tok.size() - (size_t) kBmWin;
+                        sl.bm_tok.erase(sl.bm_tok.begin(), sl.bm_tok.begin() + (std::ptrdiff_t) drop);
+                        sl.bm_at.erase(sl.bm_at.begin(), sl.bm_at.begin() + (std::ptrdiff_t) drop);
+                        sl.bm_cell += (int64_t) drop;
+                    }
+                    sl.draft_ready = false;
+                } else if (batch_mtp && !batch_df2 && sl.active && !lk_t) {
                     if (try_fused_mtp) {
                         pending_mtp.push_back({b, first[t], keep[b]});
                     } else {
@@ -18668,6 +18991,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
+            if (bm_adapt && bm_keep) ++bm_seq;
 #if defined(STRATA_HAVE_DFLASH2)
             for (const int b : df2_launched) {
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
@@ -18798,10 +19122,14 @@ int main(int argc, char** argv) {
                                  (long long) dr, (long long) cu, (long long) cr, cm, cu > 0 ? cm / (double) cu : 0.0);
                 }
 #endif
+                if (blk_on && blk_off > 0)
+                    std::fprintf(stderr, "strata batch: lookup drafts accepted %lld of %lld (%.1f%%)\n", (long long) blk_acc, (long long) blk_off,
+                                 100.0 * (double) blk_acc / (double) blk_off);
+                const int64_t m_acc = bt_accepted - blk_acc, m_off = bm_adapt ? bm_off : bt_rows - bt_accepted;   // (adaptive: only the windows that drafted)
+                blk_off = blk_acc = bm_off = 0;
                 if (batch_mtp)   // each slot-window offers one proposal and yields 1 + (accepted) tokens
                     std::fprintf(stderr, "strata batch: MTP proposals accepted %lld of %lld (%.1f%%)\n",
-                                 (long long) bt_accepted, (long long) (bt_rows - bt_accepted),
-                                 100.0 * (double) bt_accepted / (double) std::max<int64_t>(bt_rows - bt_accepted, 1));
+                                 (long long) m_acc, (long long) m_off, 100.0 * (double) m_acc / (double) std::max<int64_t>(m_off, 1));
                 bt_run = bt_commit = bt_emit = bt_adapt_wait = 0;
                 bt_windows = bt_rows = bt_tokens = bt_accepted = bt_adapt_rounds = bt_adapt_swaps = 0;
             }
@@ -25261,7 +25589,9 @@ int main(int argc, char** argv) {
                         sl.draft_ready = true;
                     } else
 #endif
-                    if (batch_mtp) {
+                    if (batch_mtp && !slot_mtp[(size_t) admit_slot]) {
+                        sl.draft_ready = false;   // (adaptive slot drafts: no drafter free now; it catches up when it drafts)
+                    } else if (batch_mtp) {
                         int nd = 1;   // (STRATA_PIPED_MTP: up to its proposals per window, as --spec-min-p allows)
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
                                                                         sl.p - 1, sl.draft.data(), err, nullptr,

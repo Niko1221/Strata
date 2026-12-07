@@ -523,6 +523,19 @@ int main() {
         check(!cache.evict_oldest(), "the gate's loop can reach an empty cache: false");
         check(cache.size() == 0 && cache.evictions() == 2, "evict_oldest on an empty cache is a no-op");
     }
+    {   // set_recycle: make_room hands over the conversation it drops; the RAM gate's eviction does not; a sink goes first
+        ConversationCache cache(4096, 1);
+        int recycled = 0, sunk = 0;
+        cache.set_recycle([&](SavedConversation&& v) { recycled += v.live.ids.size() == 3; });
+        cache.put(image({1, 2, 3}));
+        check(cache.make_room(image({9, 8, 7}).bytes()) && cache.size() == 0 && cache.bytes() == 0, "make_room drops the oldest");
+        check(recycled == 1 && cache.evictions() == 1, "make_room hands it to recycle");
+        cache.put(image({1, 2, 3}));
+        check(cache.evict_oldest() && recycled == 1, "evict_oldest frees it");
+        cache.set_evict_sink([&](SavedConversation&&) { ++sunk; });
+        cache.put(image({1, 2, 3}));
+        check(cache.make_room(image({9, 8, 7}).bytes()) && sunk == 1 && recycled == 1, "a sink takes it instead");
+    }
     {   // the RAM gate's eviction skips a conversation that holds a pinned shared prefix, and says so (false)
         ConversationCache cache(1 << 20, 4);
         auto pinned = image({1, 2, 3});

@@ -53,6 +53,14 @@ engine's free-memory log before using it on a smaller card. If it cannot run (on
 GPU) the engine says so and batches as usual. RTX PRO 5000 owners measured +31% to +39% total throughput with 2 to 4
 clients on one GPU (a RX R9700 run too).
 
+On an RTX 30xx card (one GPU, the q4_lite build, `--mtp`), `STRATA_BATCH_MTP_SLOTS=N` (opt-in, for a server with 2 or more
+slots) is a lighter form: a window carries an MTP proposal for each slot only while at most N requests are running, and
+plain rows when more run. A proposal row costs about as much as another request's row, so it pays only when the window
+has rows to spare. Only N drafters are made, so the expert cache keeps its room. It
+keeps the limit of one window's rows (8 slots in the default build).
+
+`STRATA_BATCH_LOOKUP=1` (opt-in, same cards) gives the windows' spare rows to prompt-lookup drafts.
+
 **With a layer split** (e.g. `"layer_split": "24"` on two GPUs, `"parallel": 2`, `--spec 4 --mtp ...`) it works the
 same way, with the slot drafters on the **last stage's GPU** (where the solo drafter and the head are): each slot gets a
 drafter that shares the solo drafter's weights and owns only its K/V ring and buffers (the engine logs `--batch-mtp: N
