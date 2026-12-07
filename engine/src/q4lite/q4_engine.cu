@@ -1221,7 +1221,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else {
             L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         }
-        L::fwht128        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
+        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
         const bool fused_router_wide = I.win_mode && N > 16 && N <= 64 && bw::exact_mode(opt.device) && !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, 16);
         const bool fused_router = fused_router_wide || (!std::getenv("STRATA_Q4_NOFUSE") &&
