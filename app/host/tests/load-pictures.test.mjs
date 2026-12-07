@@ -25,7 +25,7 @@ const listing = root => { const out = {}; const walk = dir => { for (const e of 
  * layout 'normal'   everything under <data>/models/<tag>, <data>/packs, <data>/mtp (what the app's own download makes)
  * layout 'local'    a model added with "Use a local GGUF": files in the person's folder, pack and draft layer in a Strata data folder of that day
  */
-function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = null, mmprojFile = false, engineRoot = null, epoch = undefined } = {}) {
+function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = null, mmprojFile = false, engineRoot = null, epoch = undefined, q4 = null } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-lp-test-'));
   const install = join(root, 'install'), data = join(root, 'host-data'), home = join(root, 'home'), modelsDir = join(home, 'models');
   for (const d of [install, data, modelsDir]) mkdirSync(d, { recursive: true });
@@ -45,6 +45,14 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
   const args = ['--pack', pack, '--native', gguf, '--ple-gguf', gguf.replace('00001', '00002'), '--mtp', mtp, '--max-context', '8192', '--kv', 'int8'];
   const config = { exe: 'component:strata-engine', tokenizer: join(pack, 'tokenizer'), args, model_name: 'qwen3.8-flash-next-iq3_s', port: 8080, ...(arch ? { arch } : {}),
     ...(vision ? { vision: { exe: join(root, 'engine', 'strata-vision'), mmproj, model: gguf, gpu: false, max_tokens: 300 } } : {}) };
+  /* q4: a Qwen4 .strata tier (Compact) on the standalone host: Control's word on pictures (the catalog row's `images`), the card's make, and whether the engine stops when it starts with --vision */
+  if (q4) {
+    const q4dir = join(root, 'q4'); mkdirSync(q4dir, { recursive: true });
+    for (const f of ['Qwen4-35B-A3B-Compact.strata', 'Qwen4-35B-A3B-Vision.strata', 'Qwen4-35B-A3B-PLE-Q4.gguf']) writeFileSync(join(q4dir, f), 'x');
+    Object.assign(config, { exe: 'component:strata-q4-lite/strata-q4-lite', arch: 'qwen4exp_q4_lite', model_name: 'qwen4-35b-a3b-compact', backend: q4.backend ?? 'cuda',
+      args: ['--model', join(q4dir, 'Qwen4-35B-A3B-Compact.strata'), '--ple-gguf', join(q4dir, 'Qwen4-35B-A3B-PLE-Q4.gguf'), '--max-ctx', '8192', '--vision', join(q4dir, 'Qwen4-35B-A3B-Vision.strata')] });
+    delete config.tokenizer;
+  }
   writeFileSync(configPath, JSON.stringify(config));
   const settingsFile = process.env.STRATA_SETTINGS_FILE;
   writeFileSync(settingsFile, JSON.stringify({ data_dir: join(root, 'host-owned', 'Strata-data'), data_dir_at: 1700000000 }));
@@ -58,7 +66,7 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
     },
     async engine() { return { usable: true, backend: 'cuda', components_dir: join(root, 'c'), engine: { version: '0.1.55', platform: 'linux-x86_64', backend: 'cuda', exe: join(root, 'engine', 'strata'), root: engineRoot ?? join(root, 'engine') } }; },
     async saveProfile(name, path) { calls.push(['saveProfile', name]); saved.push(JSON.parse(readFileSync(path, 'utf8'))); return {}; },
-    async start() { calls.push(['start']); return { ok: true, state: 'ready' }; },
+    async start() { calls.push(['start']); if (q4?.stopsWithVision && saved.at(-1)?.args?.includes('--vision')) throw new ControlError('server_exited: the engine stopped before it was ready', { exitCode: 1, output: { error: { message: 'server_exited' } } }); return { ok: true, state: 'ready' }; },
     async stop() { return { ok: true }; },
     async picturesFetch(options) {
       calls.push(['picturesFetch', options]);
@@ -69,7 +77,8 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
       return { ok: true, event: 'result', mmproj, vision: { exe: join(root, 'engine', 'strata-vision'), mmproj, model: gguf, gpu: false, max_tokens: 300, threads: 6 }, fetched: true, note: '', data_dir: options.dataFolder };
     },
   };
-  const catalog = { families: [{ family: 'qwen', title: 'Qwen3.8-Flash-Next', about: 'x', images: true, experimental: false, sizes: [
+  const catalog = { families: [q4 ? { family: 'qwen4-35b-a3b', title: 'Qwen4-35B-A3B', about: 'x', images: q4.images !== false, experimental: false, sizes: [
+    { id: 'iq3_s', model: 'Compact', download_gb: 24, ram_needed_gb: 22, about: 'compact', on_this_pc: 'fits', installed: true, images: q4.images !== false, experimental: false, qwen4: { backend: q4.backend ?? 'cuda' } }] } : { family: 'qwen', title: 'Qwen3.8-Flash-Next', about: 'x', images: true, experimental: false, sizes: [
     { id: 'iq3_s', model: 'IQ3_S', download_gb: 75.8, ram_needed_gb: 60, about: 'high quality', on_this_pc: 'fits', installed: true, images: true, experimental: false }] }],
     contexts: [8192, 32768], recommendation: { family: 'qwen', model: 'IQ3_S', context: 32768 }, context_note: '' };
   const hardware = { ram_gb: 63, cpu: { name: 'cpu', cores: 12 }, engine_vendor: 'nvidia', gpus: [{ index: 0, name: 'NVIDIA GeForce RTX 5070', vendor: 'nvidia', vram_gb: 11.9, arch: 120, usable: true }] };
@@ -403,7 +412,7 @@ test('every sentence the Load of the picture files can say is in the catalog in 
   const host = read('../server/native-control.mjs');
   const words = host.slice(host.indexOf('const PICTURES_WORDS={'), host.indexOf('const PLAIN_PICTURE_CODES'));
   const hostSentences = [...words.matchAll(/:'([^']+)'/g)].map(m => m[1]);
-  assert.equal(hostSentences.length, 7, 'download, check, loading, offline, disk, failed, gone');
+  assert.equal(hostSentences.length, 8, 'download, check, loading, offline, disk, failed, gone, fit');
   // the sentences Control's pictures module gives the page's button (strata_control/pictures.py WORDS, with the "Try again" the module adds)
   const python = ["There is no internet connection, so the picture files can't be downloaded now.", 'There is not enough free disk space for the picture files (about 1 GB).',
     'The picture files could not be downloaded. Try again; it continues where it stopped.', 'The downloaded picture files did not pass the safety check, so they were deleted. Try again.',
@@ -503,5 +512,84 @@ test('Qwen4 UD GGUF with Read pictures on and the picture file gone: the model l
     assert.equal(f.fetches().length, 0);
     assert.ok(!f.saved[0].args.includes('--vision'));
     assert.equal(f.saved[0].vision, undefined);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+// Pictures on a Qwen4 .strata tier (Compact) on NVIDIA: the host takes Control's word (the catalog row's `images`: the installed engine has the reader), not its frozen table.
+// Measured 2026-12-08: strata-q4-lite 0.1.76 on an RTX 5070 reads pictures on Compact (phaseA-tests/gui0229/notes).
+test('Qwen4 Compact on CUDA, Control says the engine reads pictures: the start keeps --vision and the instance reads pictures', async () => {
+  const f = fixture({ q4: { backend: 'cuda', images: true } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.ok(f.saved[0].args.includes('--vision'), 'the picture reader stays in the engine arguments: ' + JSON.stringify(f.saved[0].args));
+    const instance = f.native.state().instances[0];
+    assert.equal(instance.vision, true);
+    assert.equal(instance.visionReady, true);
+    assert.equal(instance.picturesNote, undefined);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('Qwen4 Compact on CUDA, Control says the engine has no reader (an older engine): --vision is dropped and the page says it comes later, as before', async () => {
+  const f = fixture({ q4: { backend: 'cuda', images: false } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes', visionUnavailable: true }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.ok(!f.saved[0].args.includes('--vision'));
+    const instance = f.native.state().instances[0];
+    assert.equal(instance.vision, false);
+    assert.equal(instance.visionReady, false);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('Qwen4 Compact on AMD (hip) takes Control\x27s word too (the R9700 answered pictures correctly); an unmeasured make (sycl) stays off', async () => {
+  let f = fixture({ q4: { backend: 'hip', images: true } });
+  try {
+    const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
+    assert.equal(row.images, true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.ok(f.saved[0].args.includes('--vision'));
+    assert.equal(f.native.state().instances[0].visionReady, true);
+  } finally { await f.native.close(); f.cleanup(); }
+  f = fixture({ q4: { backend: 'sycl', images: true } });
+  try {
+    const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
+    assert.equal(row.images, false, 'a make nobody measured is not offered pictures');
+    assert.equal(row.imagesCapable, true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes', visionUnavailable: true }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.ok(!f.saved[0].args.includes('--vision'));
+    assert.equal(f.native.state().instances[0].visionReady, false);
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('a start with the picture reader that the engine stops on is tried once more without it, in plain words, and never fails the load', async () => {
+  const f = fixture({ q4: { backend: 'cuda', images: true, stopsWithVision: true } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.saved.length, 2, 'two starts: with the reader, then without');
+    assert.ok(f.saved[0].args.includes('--vision') && !f.saved[1].args.includes('--vision'));
+    const instance = f.native.state().instances[0];
+    assert.equal(instance.status, 'ready');
+    assert.equal(instance.vision, false);
+    assert.match(String(instance.picturesNote), /did not start with picture reading on this computer, so it started without it/);
+    assert.ok(!JSON.stringify(f.config()).includes('"--vision",""'), 'nothing is saved about it');
+    assert.ok(f.config().args.includes('--vision'), 'the saved run config still has the reader: the next Load tries it again');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
+test('a start without the picture reader that fails is not retried on its own account: the engine\'s own error is the answer', async () => {
+  const f = fixture({ q4: { backend: 'cuda', images: true } });
+  try {
+    await f.native.refresh(true);
+    const job = await finish(f.native, loadOp(f, { vision: 'no' }).id);
+    assert.equal(job.state, 'done', job.error);
+    assert.equal(f.saved.length, 1);
+    assert.ok(!f.saved[0].args.includes('--vision'));
   } finally { await f.native.close(); f.cleanup(); }
 });
