@@ -1072,36 +1072,40 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         }
         if (has_eagle_proj_ && fn_save_ != nullptr)
             cudaMemcpyAsync(fn_save_, fn_, (size_t) B * (size_t) N_ * sizeof(float), cudaMemcpyDeviceToDevice, cs);
-        native_quantize_q8_1(fn_ + N_, xq_, N_, ndraft_, cs);   // rows 1..7, the head's format
+        const int eff_draft = [&] {
+            static const int cap = [] { const char* e = std::getenv("STRATA_DF2_MAX_DRAFTS"); return e ? std::atoi(e) : 0; }();
+            return (!tree_mode_ && cap >= 1 && cap < ndraft_) ? cap : ndraft_;
+        }();
+        native_quantize_q8_1(fn_ + N_, xq_, N_, eff_draft, cs);   // rows 1..eff_draft, the head's format
         // Opt-in STRATA_DF2_KV_FUSE=1: layer L_-1's df2_conv_rms_quant already planar-quantized rows 0..7 of fn_
-        // into xqp_/xdp_ bit-identically; reuse rows 1..ndraft_ at +N_ / +(N_/32) when xdp_ has >= 9 rows capacity.
+        // into xqp_/xdp_ bit-identically; reuse rows 1..eff_draft at +N_ / +(N_/32) when xdp_ has >= 9 rows capacity.
         const size_t block_width_q = std::max({(size_t) N_, (size_t) NH_ * (size_t) HD_, (size_t) I_});
         const bool reuse_fn_q = kv_fuse_ && !skip_part("small") &&
                                 ((size_t) (kRows + 1) * (size_t) (N_ / 32) <= (size_t) kRows * (block_width_q / 32) + 64);
         const uint8_t* sel_xq = reuse_fn_q ? (xqp_ + N_) : xqp_;
         const float* sel_xd = reuse_fn_q ? (xdp_ + N_ / 32) : xdp_;
-        if (!reuse_fn_q) df2_quant_rows(fn_ + N_, N_, ndraft_, xqp_, xdp_, cs);   // and the selector projection's
+        if (!reuse_fn_q) df2_quant_rows(fn_ + N_, N_, eff_draft, xqp_, xdp_, cs);   // and the selector projection's
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
         if (hs_fork) {
             cudaEventRecord(ev_hs_[0], cs);
             cudaStreamWaitEvent(cs2_, ev_hs_[0], 0);
-            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs2_, sel_xq, sel_xd);
+            gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, eff_draft, cs2_, sel_xq, sel_xd);
             cudaEventRecord(ev_hs_[1], cs2_);
         }
         if (!skip_part("head")) {
             // the verify window's head kernel (interleaved activations, rows a warp by the card's table): bitwise native_mmvq's output, so the drafts are the same
             static const bool il_on = [] { const char* e = std::getenv("STRATA_DF2_HEAD_IL"); return !(e && e[0] == '0'); }();
-            if (il_on && native_mmvq_il_supported(head_type_, ndraft_, (int) n_dvocab_)) {
-                native_q8_1_interleave(xq_, xil_, N_, ndraft_, cs);
-                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+            if (il_on && native_mmvq_il_supported(head_type_, eff_draft, (int) n_dvocab_)) {
+                native_q8_1_interleave(xq_, xil_, N_, eff_draft, cs);
+                native_mmvq_il(head_type_, head_w_, xq_, xil_, logits_, N_, (int) n_dvocab_, eff_draft, cs);
             } else
-                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, ndraft_, cs);
+                native_mmvq(head_type_, head_w_, xq_, logits_, N_, (int) n_dvocab_, eff_draft, cs);
         }
         stamp("native_mmvq");
-        df2_topk(logits_, (int) n_dvocab_, dvocab_, ndraft_, topscratch_, topval_, toptok_, cs);
+        df2_topk(logits_, (int) n_dvocab_, dvocab_, eff_draft, topscratch_, topval_, toptok_, cs);
         stamp("df2_topk");
         if (hs_fork) cudaStreamWaitEvent(cs, ev_hs_[1], 0);
-        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, ndraft_, cs, sel_xq, sel_xd);
+        else gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, eff_draft, cs, sel_xq, sel_xd);
         stamp("gemm:candidate_selector.hidden_projection");
         const auto& pred_t = find("candidate_selector.predecessor_codebook");
         const auto& succ_t = find("candidate_selector.successor_codebook");
@@ -1116,7 +1120,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
         df2_select(hsel_, topval_, toptok_,
                    reinterpret_cast<const uint16_t*>(blob_ + pred_t.off),
                    reinterpret_cast<const uint16_t*>(blob_ + succ_t.off),
-                   rank_, ndraft_, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
+                   rank_, eff_draft, d_meta_ + 16, out_tok_, out_prob_, cs, cb_q4,
                    reinterpret_cast<float*>(topscratch_));
         if (tree_mode_) {
             cudaStream_t tcs = tree_fork ? cs2_ : cs;

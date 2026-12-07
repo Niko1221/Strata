@@ -76,18 +76,21 @@ inline void prefetch2(const uint8_t* p) {
 inline void prefetch2(const uint8_t*) {}
 #endif
 
-// Q4_K / Q5_K 6-bit scales and mins of a block (12 bytes at s12).  The eight scales go to memory as 32-bit words (scale in both halves), so that
-// each sub-block's scale is one broadcast load; the eight mins come back as a register of 32-bit words (min in the low half) for the min madd.
-inline __m256i unpack_scales_mins(const uint8_t* s12, uint32_t sc32[8]) {
+// Q4_K / Q5_K 6-bit scales and mins of a block (12 bytes at s12). Returns mins as 8 x uint32 in YMM and writes scales as 8 x int16 in XMM (no stack store-forwarding stall).
+inline __m256i unpack_scales_mins_reg(const uint8_t* s12, __m128i& sc16) {
     const uint32_t u0 = ld32(s12), u1 = ld32(s12 + 4), u2 = ld32(s12 + 8);
     const uint32_t sc_lo = u0 & 0x3f3f3f3fu;
     const uint32_t m_lo = u1 & 0x3f3f3f3fu;
     const uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | (((u0 >> 6) & 0x03030303u) << 4);
     const uint32_t m_hi = ((u2 >> 4) & 0x0f0f0f0fu) | (((u1 >> 6) & 0x03030303u) << 4);
-    const __m256i scd = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)sc_lo | ((uint64_t)sc_hi << 32))));
-    _mm256_store_si256((__m256i*)sc32, _mm256_or_si256(scd, _mm256_slli_epi32(scd, 16)));
-    const __m256i md = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)m_lo | ((uint64_t)m_hi << 32))));
-    return md;
+    sc16 = _mm_cvtepu8_epi16(_mm_cvtsi64_si128((long long)((uint64_t)sc_lo | ((uint64_t)sc_hi << 32))));
+    return _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)m_lo | ((uint64_t)m_hi << 32))));
+}
+
+template <int J>
+inline __m256i bcast_i16_lane(__m128i v) {
+    if constexpr (J == 0) return _mm256_broadcastw_epi16(v);
+    else return _mm256_broadcastw_epi16(_mm_bsrli_si128(v, 2 * J));
 }
 
 // the min products of a block: lane j = m_j * B_j with B_j = bsums[2j] + bsums[2j+1] added as 16-bit integers (8 x int32)
@@ -122,17 +125,22 @@ inline __m256i q8_0_lanes(const uint8_t* w, const uint8_t* y) {
 // Q4_K / Q5_K x Q8_K : 144 / 176-byte blocks of 256 elements; activation block 292 bytes (d float, qs[256], bsums[16] int16)
 // ============================================================================================================================================
 // sub-blocks j = 2g (low nibbles of qs[32g .. 32g+31]) and 2g+1 (high nibbles); aq = the activation's qs
-inline __m256i q4_K_lanes(const uint8_t* wq, const uint32_t sc[8], const uint8_t* aq) {
+template <int G>
+inline void q4_pair(const uint8_t* wq, __m128i sc16, const uint8_t* aq, __m256i lowmask, __m256i& s0, __m256i& s1) {
+    const __m256i q = ld256(wq + 32 * G);
+    const __m256i lo = _mm256_and_si256(q, lowmask);
+    const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
+    s0 = _mm256_add_epi32(s0, madd_group(lo, ld256(aq + 64 * G), bcast_i16_lane<2 * G>(sc16)));
+    s1 = _mm256_add_epi32(s1, madd_group(hi, ld256(aq + 64 * G + 32), bcast_i16_lane<2 * G + 1>(sc16)));
+}
+
+inline __m256i q4_K_lanes(const uint8_t* wq, __m128i sc16, const uint8_t* aq) {
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-    D2_UNROLL4
-    for (int g = 0; g < 4; ++g) {
-        const __m256i q = ld256(wq + 32 * g);
-        const __m256i lo = _mm256_and_si256(q, lowmask);
-        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
-        s0 = _mm256_add_epi32(s0, madd_group(lo, ld256(aq + 64 * g), bcast16p(sc + 2 * g)));
-        s1 = _mm256_add_epi32(s1, madd_group(hi, ld256(aq + 64 * g + 32), bcast16p(sc + 2 * g + 1)));
-    }
+    q4_pair<0>(wq, sc16, aq, lowmask, s0, s1);
+    q4_pair<1>(wq, sc16, aq, lowmask, s0, s1);
+    q4_pair<2>(wq, sc16, aq, lowmask, s0, s1);
+    q4_pair<3>(wq, sc16, aq, lowmask, s0, s1);
     return _mm256_add_epi32(s0, s1);
 }
 
@@ -144,22 +152,22 @@ inline __m256i q5_bit(__m256i qh) {
 }
 
 template <int G>
-inline void q5_pair(const uint8_t* wq, __m256i qh, const uint32_t sc[8], const uint8_t* aq, __m256i& s0, __m256i& s1) {
+inline void q5_pair(const uint8_t* wq, __m256i qh, __m128i sc16, const uint8_t* aq, __m256i& s0, __m256i& s1) {
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
     const __m256i q = ld256(wq + 32 * G);
     const __m256i lo = _mm256_or_si256(_mm256_and_si256(q, lowmask), q5_bit<2 * G>(qh));
     const __m256i hi = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask), q5_bit<2 * G + 1>(qh));
-    s0 = _mm256_add_epi32(s0, madd_group(lo, ld256(aq + 64 * G), bcast16p(sc + 2 * G)));
-    s1 = _mm256_add_epi32(s1, madd_group(hi, ld256(aq + 64 * G + 32), bcast16p(sc + 2 * G + 1)));
+    s0 = _mm256_add_epi32(s0, madd_group(lo, ld256(aq + 64 * G), bcast_i16_lane<2 * G>(sc16)));
+    s1 = _mm256_add_epi32(s1, madd_group(hi, ld256(aq + 64 * G + 32), bcast_i16_lane<2 * G + 1>(sc16)));
 }
 
-inline __m256i q5_K_lanes(const uint8_t* qh_p, const uint8_t* wq, const uint32_t sc[8], const uint8_t* aq) {
+inline __m256i q5_K_lanes(const uint8_t* qh_p, const uint8_t* wq, __m128i sc16, const uint8_t* aq) {
     const __m256i qh = ld256(qh_p);
     __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-    q5_pair<0>(wq, qh, sc, aq, s0, s1);
-    q5_pair<1>(wq, qh, sc, aq, s0, s1);
-    q5_pair<2>(wq, qh, sc, aq, s0, s1);
-    q5_pair<3>(wq, qh, sc, aq, s0, s1);
+    q5_pair<0>(wq, qh, sc16, aq, s0, s1);
+    q5_pair<1>(wq, qh, sc16, aq, s0, s1);
+    q5_pair<2>(wq, qh, sc16, aq, s0, s1);
+    q5_pair<3>(wq, qh, sc16, aq, s0, s1);
     return _mm256_add_epi32(s0, s1);
 }
 
@@ -220,22 +228,26 @@ inline __m256i iq4_group(__m256i kv, const uint8_t* ay, __m256i scale16) {
     return madd_group(ax, sy, scale16);
 }
 
+template <int K>
+inline void iq4_pair(const uint8_t* xb, const uint8_t* aq, __m256i table, __m256i lowmask, __m128i lsv, __m256i& s0, __m256i& s1) {
+    const __m256i raw = ld256(xb + 8 + 32 * K);
+    const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(raw, lowmask));
+    const __m256i hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask));
+    const __m256i kv0 = _mm256_permute2x128_si256(lo, hi, 0x20);
+    const __m256i kv1 = _mm256_permute2x128_si256(lo, hi, 0x31);
+    s0 = _mm256_add_epi32(s0, iq4_group(kv0, aq + 64 * K, bcast_i16_lane<2 * K>(lsv)));
+    s1 = _mm256_add_epi32(s1, iq4_group(kv1, aq + 64 * K + 32, bcast_i16_lane<2 * K + 1>(lsv)));
+}
+
 inline __m256i iq4_xs_lanes(const uint8_t* xb, const uint8_t* aq) {
     const __m256i table = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
-    alignas(16) int16_t ls[8];
-    _mm_store_si128((__m128i*)ls, iq4_xs_scales(xb));
+    const __m128i lsv = iq4_xs_scales(xb);
     __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-    D2_UNROLL4
-    for (int k = 0; k < 4; ++k) {   // two groups per step: groups 2k and 2k + 1 share one 32-byte load
-        const __m256i raw = ld256(xb + 8 + 32 * k);
-        const __m256i lo = _mm256_shuffle_epi8(table, _mm256_and_si256(raw, lowmask));                     // low nibbles: elements 0..15 of groups 2k | 2k+1
-        const __m256i hi = _mm256_shuffle_epi8(table, _mm256_and_si256(_mm256_srli_epi16(raw, 4), lowmask)); // high nibbles: elements 16..31
-        const __m256i kv0 = _mm256_permute2x128_si256(lo, hi, 0x20);   // group 2k
-        const __m256i kv1 = _mm256_permute2x128_si256(lo, hi, 0x31);   // group 2k + 1
-        s0 = _mm256_add_epi32(s0, iq4_group(kv0, aq + 64 * k, _mm256_set1_epi16(ls[2 * k])));
-        s1 = _mm256_add_epi32(s1, iq4_group(kv1, aq + 64 * k + 32, _mm256_set1_epi16(ls[2 * k + 1])));
-    }
+    iq4_pair<0>(xb, aq, table, lowmask, lsv, s0, s1);
+    iq4_pair<1>(xb, aq, table, lowmask, lsv, s0, s1);
+    iq4_pair<2>(xb, aq, table, lowmask, lsv, s0, s1);
+    iq4_pair<3>(xb, aq, table, lowmask, lsv, s0, s1);
     return _mm256_add_epi32(s0, s1);
 }
 
@@ -279,9 +291,9 @@ namespace d2_ {
 // one Q4_K block of one row against the activation block: float accumulators updated
 inline void q4_K_block(const uint8_t* xb, const uint8_t* yb, __m256& acc, __m256& accm) {
     const float da = ldf(yb);
-    alignas(32) uint32_t sc[8];
-    const __m256i m = unpack_scales_mins(xb + 4, sc);
-    acc = acc_step(acc, h2f(ld16(xb)) * da, q4_K_lanes(xb + 16, sc, yb + 4));
+    __m128i sc16;
+    const __m256i m = unpack_scales_mins_reg(xb + 4, sc16);
+    acc = acc_step(acc, h2f(ld16(xb)) * da, q4_K_lanes(xb + 16, sc16, yb + 4));
 #ifndef D2_NO_MIN
     const float dm = h2f(ld16(xb + 2)) * da;
     accm = _mm256_fmadd_ps(_mm256_set1_ps(dm), _mm256_cvtepi32_ps(min_lanes4(m, yb + 260)), accm);
@@ -330,9 +342,9 @@ void dot_q5_K_q8_K_opt(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTR
         const uint8_t* yb = y + (size_t)i * 292;
         d2_::prefetch2(xb + 3 * 176);
         const float da = d2_::ldf(yb);
-        alignas(32) uint32_t sc[8];
-        const __m256i m = d2_::unpack_scales_mins(xb + 4, sc);
-        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * da, d2_::q5_K_lanes(xb + 16, xb + 48, sc, yb + 4));
+        __m128i sc16;
+        const __m256i m = d2_::unpack_scales_mins_reg(xb + 4, sc16);
+        acc = d2_::acc_step(acc, h2f(d2_::ld16(xb)) * da, d2_::q5_K_lanes(xb + 16, xb + 48, sc16, yb + 4));
         // the min part of Q5_K is one integer per block: sum_j m_j * (bsums[2j] + bsums[2j+1])
         const __m256i p = d2_::min_products(m, yb + 260);
         const __m128i v4 = _mm_add_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
