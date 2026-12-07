@@ -28,6 +28,7 @@
 #include "q4_kv_elastic.hpp"
 #include "strata/platform/memory.hpp"
 #include "strata/kernels/ngram.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 #include "q4_mtp_reserve.hpp"
 #include "q4_rdna23.hpp"
 #include "q4_moe_cpu_rdna23.hpp"
@@ -316,6 +317,8 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "--kv seal4 / seal2 needs STRATA_NV_Q4=1 (FAST mode, a build with -DQ4LITE_BW_Q4=ON) on a supported NVIDIA card; use fp16, int8, fp8, k8v4 or q4_0\n");
         return 2;
     }
+    // REVIEW-NV M3: the #8211 suffix index (8 ways + the 6-gram table) only with the switch on; otherwise the 0.1.75.1 index
+    strata::spec::SuffixDrafter::set_v2_default(bw::enabled(o.device));
     const bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
     if (want_df2 && o.mtp.empty()) {
         const uint64_t df2_res = q4_dflash2_reserve_mib(o.max_tokens, std::max(1, o.parallel));
