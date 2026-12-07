@@ -1,5 +1,6 @@
 // src/core/device.cu - P2.S1: the CUDA side of the runtime core.
 #include "strata/core/device.hpp"
+#include "strata/core/wddm_recovery.hpp"
 
 #include <cuda_runtime.h>
 
@@ -134,6 +135,9 @@ bool device_summary(int ordinal, std::string& name, std::string& detail) {
 #endif
 #include <windows.h>
 #include <dxgi1_4.h>
+#include <pdh.h>
+#include <pdhmsg.h>
+#include <cwchar>
 #include <atomic>
 #include <cstdlib>
 #include <mutex>
@@ -217,6 +221,101 @@ hipError_t mem_get_info(size_t* free_bytes, size_t* total_bytes) {
     return e;
 }
 }  // namespace strata::hip_compat
+
+namespace strata::core {
+
+namespace {
+class ResidencyCounters {
+public:
+    ~ResidencyCounters() { if (query_) PdhCloseQuery(query_); }
+
+    bool read(const DXGI_ADAPTER_DESC2& desc, std::uint64_t& dedicated,
+              std::uint64_t& shared, std::uint64_t& adapter_used) {
+        if (!query_ && !open(desc.AdapterLuid)) return false;
+        return PdhCollectQueryData(query_) == ERROR_SUCCESS &&
+               value(process_dedicated_, dedicated) &&
+               value(process_shared_, shared) &&
+               value(adapter_dedicated_, adapter_used);
+    }
+
+private:
+    bool open(LUID luid) {
+        wchar_t adapter[64], dedicated[160], shared[160], total[160];
+        std::swprintf(adapter, 64, L"luid_0x%08lx_0x%08lx_phys_0",
+                      static_cast<unsigned long>(luid.HighPart), static_cast<unsigned long>(luid.LowPart));
+        const auto pid = static_cast<unsigned long>(GetCurrentProcessId());
+        std::swprintf(dedicated, 160, LR"(\GPU Process Memory(pid_%lu_%ls)\Dedicated Usage)", pid, adapter);
+        std::swprintf(shared, 160, LR"(\GPU Process Memory(pid_%lu_%ls)\Shared Usage)", pid, adapter);
+        std::swprintf(total, 160, LR"(\GPU Adapter Memory(%ls)\Dedicated Usage)", adapter);
+        if (PdhOpenQueryW(nullptr, 0, &query_) != ERROR_SUCCESS) return false;
+        if (PdhAddEnglishCounterW(query_, dedicated, 0, &process_dedicated_) == ERROR_SUCCESS &&
+            PdhAddEnglishCounterW(query_, shared, 0, &process_shared_) == ERROR_SUCCESS &&
+            PdhAddEnglishCounterW(query_, total, 0, &adapter_dedicated_) == ERROR_SUCCESS)
+            return true;
+        PdhCloseQuery(query_);
+        query_ = nullptr;
+        return false;
+    }
+
+    static bool value(PDH_HCOUNTER counter, std::uint64_t& bytes) {
+        PDH_FMT_COUNTERVALUE out{};
+        if (PdhGetFormattedCounterValue(counter, PDH_FMT_LARGE, nullptr, &out) != ERROR_SUCCESS ||
+            (out.CStatus != PDH_CSTATUS_VALID_DATA && out.CStatus != PDH_CSTATUS_NEW_DATA) || out.largeValue < 0)
+            return false;
+        bytes = static_cast<std::uint64_t>(out.largeValue);
+        return true;
+    }
+
+    PDH_HQUERY query_ = nullptr;
+    PDH_HCOUNTER process_dedicated_ = nullptr, process_shared_ = nullptr, adapter_dedicated_ = nullptr;
+};
+}  // namespace
+
+WddmMemorySample wddm_memory_sample() {
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) return {};
+    auto* adapter = strata::hip_compat::budget_adapter(dev);
+    DXGI_ADAPTER_DESC2 desc{};
+    DXGI_QUERY_VIDEO_MEMORY_INFO local{}, nonlocal{};
+    if (!adapter || FAILED(adapter->GetDesc2(&desc)) ||
+        FAILED(adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &local)))
+        return {};
+    adapter->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nonlocal);
+
+    // The WDDM process counters measure residency. DXGI CurrentUsage can stay
+    // fixed while physical residency moves to shared memory. Keep both in logs.
+    static ResidencyCounters counters;  // the single gfx1201 serve thread
+    WddmMemorySample s{};
+    s.budget = local.Budget;
+    s.dxgi_local = local.CurrentUsage;
+    s.dxgi_nonlocal = nonlocal.CurrentUsage;
+    std::uint64_t adapter_used = 0;
+    if (counters.read(desc, s.local, s.nonlocal, adapter_used) && adapter_used < desc.DedicatedVideoMemory)
+        s.adapter_free = desc.DedicatedVideoMemory - adapter_used;
+    else if (!s.local || adapter_used == 0)
+        s.local = 0;
+    return s;
+}
+
+namespace {
+__global__ void touch_pages(const volatile std::uint8_t* data, std::uint64_t bytes) {
+    // Device allocations are page aligned. Volatile loads keep the reads even
+    // though the values are discarded. No cache contents or pointers change.
+    const std::uint64_t at = (static_cast<std::uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x) * 4096;
+    if (at < bytes) (void) data[at];
+}
+}  // namespace
+
+bool hip_touch_device_pages(const std::uint8_t* data, std::uint64_t bytes) {
+    if (!data || !bytes || bytes > WddmRecovery::kStep) return false;
+    constexpr unsigned threads = 128;
+    const unsigned blocks = static_cast<unsigned>((bytes + 4096 * threads - 1) / (4096 * threads));
+    touch_pages<<<blocks, threads>>>(data, bytes);
+    if (hipGetLastError() != hipSuccess) return false;
+    return hipStreamSynchronize(nullptr) == hipSuccess;
+}
+
+}  // namespace strata::core
 #endif
 
 namespace strata::core {

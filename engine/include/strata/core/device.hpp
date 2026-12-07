@@ -18,6 +18,13 @@
 
 namespace strata::core {
 
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+struct WddmMemorySample;
+WddmMemorySample wddm_memory_sample();
+// Bounded read of an existing device allocation. No remap or host copy.
+bool hip_touch_device_pages(const std::uint8_t* data, std::uint64_t bytes);
+#endif
+
 struct DeviceInfo {
     int ordinal = -1;
     std::string name;

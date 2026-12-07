@@ -15964,6 +15964,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_HIP_WDDM_RECOVERY",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 17100,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:151"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Experimental recovery after GPU memory pressure.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_HIP_WMMA",
    "backends": [
     "cuda-hip",
@@ -46573,6 +46603,36 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PCIE_EVIDENCE_TUNER",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15544,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:851"
+   ],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Experimental request-paired PCIe share trials.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PCIE_FRAC_DEFAULT",
    "backends": [
     "cuda-hip",
@@ -46703,6 +46763,40 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Stays opt-in (RubenTorney opt-ins). [review-144.md:354]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PCIE_RECHECK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15541,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 15542,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Experimental recovery after GPU memory pressure.",
    "retire_after": "",
    "retired_in": ""
   },

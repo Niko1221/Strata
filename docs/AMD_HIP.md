@@ -148,6 +148,12 @@ source-checkout option for developers, not a way to start the released app.
 - **VRAM budget:** `hipMemGetInfo` on Windows does not subtract what the desktop and other programs hold. The engine lowers
   the free figure by what Windows' video memory budget for the process withholds (logged once). `STRATA_WDDM_BUDGET=0` turns
   that off.
+- **Experimental GPU cache recovery:** `STRATA_HIP_WDDM_RECOVERY=1` enables a recovery attempt for a single
+  gfx1201 card running the fixed expert cache. After the Windows process counters show a loss of dedicated memory
+  and a rise in shared memory, the engine waits for both the adapter and the process budget to have enough room.
+  At each check it touches the GPU pages in a range of up to 256 MiB, at a request or decode boundary where the cache is available. The driver decides what moves to
+  the card. The log reports whether process memory counters recover, including when a sweep ends without that
+  confirmation. A CPU simulation covers the recovery policy. GPU migration and latency still need measurement.
 - **Pinned expert arena (#3431):** the HIP runtime gives each page-locked range of the arena a second address for the GPU, and
   it takes any pointer of the process inside that range for the arena. Through engine 0.1.54 about one start in ten on an RX
   7900 XTX had the engine thread's stack there (the same symptom was reported on an R9700): every long prompt was then read
@@ -841,3 +847,5 @@ tokens in a load test without stalls. llama.cpp (3cf0325, ROCm) on the same mach
 **Community gfx1150 (890M).** Prompts 3.6K tokens 124 -> 216 tok/s and 7K 130 -> 226 tok/s with the table, decode unchanged.
 
 **gfx1151 table (100400).** `hip_prefill_hipblaslt_gemm` passes (`launches=4 fallbacks=0`); HIP ctest 61 of 62.
+
+- **Experimental evidence-based PCIe tuning:** `STRATA_PCIE_EVIDENCE_TUNER=1` tries a small change to the automatic PCIe share on single-GPU Windows HIP after the initial estimate settles. It temporarily alternates the candidate with the previous share across real requests. Three comparable pairs must each show at least 5% lower decode time per token, without a prefill-time-per-token regression over 3%, before the candidate is kept for this process. Short, cancelled, explicitly overridden, or dissimilar requests abort a trial and restore the prior share. This is measured evidence, not proof of a universal speedup; live candidates can temporarily be slower and numerical results can change with a different execution path. The experiment is off by default, does not persist settings, and does not run with a fixed draft-cost table, pipeline, async adaptation or split engine. Periodic `STRATA_PCIE_RECHECK` continues between trials and waits while a trial is active. Its later estimates are proposals and go through the same comparison before adoption.

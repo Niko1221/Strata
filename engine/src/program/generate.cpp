@@ -21,6 +21,9 @@
 #include "strata/core/win_hip_risky.hpp"
 #include "strata/platform/io_priority.hpp"
 #include "strata/core/adapt_async_default.hpp"
+#include "strata/core/pcie_recheck.hpp"
+#include "strata/core/pcie_evidence_tuner.hpp"
+#include "strata/core/wddm_recovery.hpp"
 #include "strata/core/arch_defaults.hpp"
 #include "strata/core/prompt_checkpoint_grid.hpp"
 #include "strata/core/reader_room.hpp"
@@ -3171,41 +3174,7 @@ static double pcie_pool_k(double r) {
 // A4000 flat from 0.15 to 0.40; the 0.1.41 rule gave 0.55, 0.29, 0.30) lie within one 0.05 step of link / (link + 1.85 x pool rate).
 // Three updates at most (after 48, then 96 and 96 more windows), each rounded to 0.05, so a noisy window cannot move
 // the share by less than a step and it stops moving after the third.  STRATA_PCIE_FRAC_DEFAULT=old keeps the 0.1.41 rule.
-struct PcieAuto {
-    static constexpr double kPoolFactor = 1.85;
-    bool on = false;
-    double link_gbps = 0.0, blob_bytes = 0.0;
-    double mark_ms = 0.0;
-    int64_t mark_jobs = 0;
-    double acc_ms = 0.0;
-    int64_t acc_jobs = 0;
-    int acc_win = 0, updates = 0;
-    void mark(double ms_run, int64_t jobs) { mark_ms = ms_run; mark_jobs = jobs; }
-    /// After a decode window: the new share, or -1 while there is nothing to change.  `tc_us`/`rate` get the reading.
-    double window(double ms_run, int64_t jobs, double cur, double* tc_us, double* rate) {
-        if (!on) return -1.0;
-        acc_ms += ms_run - mark_ms;
-        acc_jobs += jobs - mark_jobs;
-        mark(ms_run, jobs);
-        ++acc_win;
-        if (acc_win < (updates == 0 ? 12 : 48)) return -1.0;
-        if (acc_jobs < 300) {          // too few missed experts to read the pool's speed (everything hits): look again
-            if (acc_win >= 2000) on = false;
-            return -1.0;
-        }
-        const double tc = acc_ms * 1000.0 / (double) acc_jobs;
-        acc_ms = 0.0;
-        acc_jobs = 0;
-        acc_win = 0;
-        if (++updates >= 3) on = false;
-        if (!(tc > 1.0) || !(blob_bytes > 0.0) || !(link_gbps > 0.0)) return -1.0;
-        const double r = blob_bytes / (tc * 1e-6) / 1e9;
-        const double f = std::min(pcie_share_max(), std::max(0.10, std::round(link_gbps / (link_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0));
-        *tc_us = tc;
-        *rate = r;
-        return std::fabs(f - cur) < 0.025 ? -1.0 : f;
-    }
-};
+
 
 // ---- STRATA_EXPERT_NIBBLE=1 (strata/core/expert_nibble.hpp): the gate/up experts of IQ2_S / IQ3_XXS / IQ3_S layers as
 // 4-bit codes in their VRAM slots.  Everything below runs only with the switch on.
@@ -15538,7 +15507,7 @@ int main(int argc, char** argv) {
         }
         if (o.adapt_every > 0 && o.adapt_swaps > 0 && !all_experts_resident && live_gpu_slots > 0)
             drive.d.usage.assign((size_t) (g.n_layers * g.n_expert), 0.0f);
-        PcieAuto pcie_auto;
+        strata::core::PcieAuto pcie_auto;
         if (o.pcie_frac_auto && !all_experts_resident && o.batch == 0 && o.peer_device < 0 && (n_stages == 1 || pcie_auto_split_ok())) {
             const auto& pl = strata::kernels::cpu::expert_layout();
             double sum = 0.0;
@@ -15547,16 +15516,49 @@ int main(int argc, char** argv) {
             pcie_auto.link_gbps = o.pcie_probe_gbps;
             pcie_auto.blob_bytes = g.n_layers > 0 ? sum / (double) g.n_layers : 0.0;
         }
+        // Opt-in evidence-based trials only on the single-GPU Windows HIP path.
+        // Preserve the initial estimator and periodic recheck, but do not let
+        // the recheck change the setting underneath an active experiment.
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        const char* evidence_env = std::getenv("STRATA_PCIE_EVIDENCE_TUNER");
+        const bool evidence_tuning = evidence_env && std::strcmp(evidence_env, "1") == 0 && pcie_auto.on &&
+                                     n_stages == 1 && !multi_gpu && !peer.valid() && drive.d.remote_count == 0 &&
+                                     !ver.pcie_balance_on() && !ver.device_hits_active() && o.draft_costs.empty() &&
+                                     !o.adapt_async && o.pipeline_windows == 0 && !o.spec_split;
+#else
+        const bool evidence_tuning = false;
+#endif
+        strata::core::PcieEvidenceTuner pcie_evidence;
+        if (evidence_tuning)
+            std::fprintf(stderr, "strata serve: PCIe evidence tuner: enabled; trials require comparable requests and preserve the baseline otherwise\n");
+        // Experimental recovery: re-check a settled share while work continues. Off unless explicitly requested;
+        // a fixed --draft-costs table or explicit request share never opts into retuning.
+        const bool pcie_recheck_enabled = pcie_auto.on && std::getenv("STRATA_PCIE_RECHECK") &&
+                                          std::atoi(std::getenv("STRATA_PCIE_RECHECK")) != 0 && o.draft_costs.empty();
+        strata::core::PcieRecheck pcie_recheck;
+        bool evidence_initial_settled = false;
         // PcieAuto after a decode window (the serial loop, and 0.1.44 the pipelined one at every verdict): the share, refined from
         // the CPU pool's speed.  A layer split: every later stage takes the share its own probed link gives against the same pool
         // rate, on both parities' routing (the pipelined loop's second verifier).
         auto pcie_auto_step = [&](double& req_pcie_frac) {
-            if (!pcie_auto.on) return;
+            if (pcie_recheck.tick(pcie_recheck_enabled && !pcie_evidence.active(), pcie_auto.on, req_pcie_frac == o.pcie_frac)) {
+                pcie_auto.rearm(drive.d.ms_run, drive.d.multi_misses);
+            }
+            if (!pcie_auto.on) {
+                if (evidence_tuning) evidence_initial_settled = true;
+                return;
+            }
             double tc_us = 0.0, rate = 0.0;
             const double nf = req_pcie_frac == o.pcie_frac
-                                  ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate)
+                                  ? pcie_auto.window(drive.d.ms_run, drive.d.multi_misses, o.pcie_frac, &tc_us, &rate,
+                                      [&](double r) { return std::min(pcie_share_max(), std::max(0.10, std::round(o.pcie_probe_gbps / (o.pcie_probe_gbps + pcie_pool_k(r) * r) * 20.0) / 20.0)); })
                                   : (pcie_auto.mark(drive.d.ms_run, drive.d.multi_misses), -1.0);
             if (nf < 0.0) return;
+            if (evidence_tuning && evidence_initial_settled) {
+                pcie_evidence.offer(nf);
+                std::fprintf(stderr, "strata serve: PCIe evidence tuner: recheck suggests %.2f; current %.2f stays until a comparison succeeds\n", nf, o.pcie_frac);
+                return;
+            }
             std::fprintf(stderr, "strata serve: PCIe share: the CPU pool takes %.0f us per missed expert (%.1f GB/s of expert bytes), "
                                  "the link %.1f GB/s -> pcie_frac %.2f (was %.2f; --pcie-frac N fixes it, "
                                  "STRATA_PCIE_FRAC_DEFAULT=old keeps the start-up rule)\n",
@@ -17097,6 +17099,58 @@ int main(int argc, char** argv) {
         bool mrope_identity = true;
         std::vector<float> img_rows;
         std::vector<const float*> row_ptr;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+        // The Windows driver owns placement of the fixed HIP cache allocation.
+        // Opt in while validating the effectiveness of re-touching it on gfx1201.
+        const char* wddm_recover_env = std::getenv("STRATA_HIP_WDDM_RECOVERY");
+        const bool wddm_recover_requested = wddm_recover_env && std::strcmp(wddm_recover_env, "1") == 0;
+        const bool wddm_recover = wddm_recover_requested && !multi_gpu && !peer.valid() && o.batch == 0 && !xcache.segmented() &&
+                                 xcache.valid() && spill_discrete_gpu() &&
+                                 strata::core::device_info(strata::core::primary_device()).arch == "gfx1201";
+        if (wddm_recover_requested)
+            std::fprintf(stderr, "strata serve: WDDM recovery: %s\n",
+                         wddm_recover ? "enabled for the fixed expert cache" : "unsupported cache or GPU");
+        strata::core::WddmRecovery wddm_recovery;
+        auto next_wddm_sample = Clock::time_point::min();
+        bool wddm_missing_logged = false;
+        auto recover_wddm = [&](bool cache_idle) {
+            if (!wddm_recover) return;
+            const auto now = Clock::now();
+            if (now < next_wddm_sample) return;
+            const auto s = strata::core::wddm_memory_sample();
+            using Recovery = strata::core::WddmRecovery;
+            const auto event = wddm_recovery.step(s, static_cast<std::uint64_t>(xcache.bytes()), cache_idle,
+                [&](std::uint64_t offset, std::uint64_t bytes) {
+                    const auto begin = Clock::now();
+                    const bool ok = strata::core::hip_touch_device_pages(xcache.device_slot(0) + offset, bytes);
+                    const auto ms = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
+                    if (offset == 0 || offset % (1024 * Recovery::MiB) == 0 || ms >= 25.0)
+                        std::fprintf(stderr, "strata serve: WDDM recovery: touched range at %llu MiB, %llu MiB, %.1f ms (%s)\n",
+                                     (unsigned long long) (offset >> 20), (unsigned long long) (bytes >> 20),
+                                     ms, ok ? "read completed" : "read failed");
+                    return ok;
+                });
+            next_wddm_sample = Clock::now() + std::chrono::milliseconds(125);
+            if (event == Recovery::Event::None) {
+                if (!s.local && !wddm_missing_logged) {
+                    wddm_missing_logged = true;
+                    std::fprintf(stderr, "strata serve: WDDM recovery: no usable Windows process memory counters\n");
+                }
+                return;
+            }
+            const char* status = "read failed";
+            if (event == Recovery::Event::Baseline) status = "residency baseline";
+            if (event == Recovery::Event::Displaced) status = "possible displacement";
+            if (event == Recovery::Event::Recovered) status = "process usage recovered";
+            if (event == Recovery::Event::SweepExhausted) status = "sweep ended without readback confirmation";
+            std::fprintf(stderr, "strata serve: WDDM recovery: %s "
+                         "(dedicated %llu MiB, shared %llu MiB, adapter free %llu MiB, "
+                         "DXGI local %llu MiB, non-local %llu MiB, budget %llu MiB)\n",
+                         status, (unsigned long long) (s.local >> 20), (unsigned long long) (s.nonlocal >> 20),
+                         (unsigned long long) (s.adapter_free >> 20), (unsigned long long) (s.dxgi_local >> 20),
+                         (unsigned long long) (s.dxgi_nonlocal >> 20), (unsigned long long) (s.budget >> 20));
+        };
+#endif
         // ---- #533: VRAM <reserve_mib>, between requests, only with --vram-elastic.  It shrinks the expert cache
         // until that much VRAM is free for other programs (a game, a CAD session), or grows it back towards its full
         // size when more than that is free.  Never on its own: only this command (the server's POST /v1/vram) moves
@@ -19086,6 +19140,9 @@ int main(int argc, char** argv) {
                     g_gpu_pause_idle.idle(gpu_pause_now());   // the gap to the next request starts here, whichever way this one ended
                 }
             } busy_scope;
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+            recover_wddm(!aov && !ajob && pending.empty());
+#endif
             {   // AMD on Linux: the driver's GPU pause counter, once per request; a pause since the engine went idle gets its own line
                 const int64_t pause_begin = gpu_pause_now();
                 const std::string gap_line = g_gpu_pause_idle.begin(pause_begin);
@@ -23913,6 +23970,9 @@ int main(int argc, char** argv) {
                     std::printf("ERR %s\n", err.c_str());
                     return 1;
                 }
+#if defined(_WIN32) && defined(STRATA_USE_HIP)
+                recover_wddm(!merged && !eos && !aov && !ajob && pending.empty());
+#endif
                 if (gated_proposal && !eos && !initial_round)
                     source_policy.observe_committed(from_sfx, from_sfx ? T : std::min<int>(S_mtp, (int) std::min<int64_t>(S, o.max_context - p)),
                                                     a, sfx_match);
@@ -24271,6 +24331,23 @@ int main(int argc, char** argv) {
             // cancel stopped it part-way (a cancelled request used to be logged and counted as having read them all)
             const int64_t fresh = n - resume;
             const int64_t read_n = cancelled ? std::clamp<int64_t>(pp_reached - resume, 0, fresh) : fresh;
+            if (evidence_tuning && evidence_initial_settled && !pcie_auto.on) {
+                using Tuner = strata::core::PcieEvidenceTuner;
+                const Tuner::Sample sample{n, read_n, produced_n, draft_accepted, draft_offered,
+                                           req_hits, req_look, req_offload, prompt_ms, decode_ms};
+                const auto decision = pcie_evidence.observe(sample, o.pcie_frac, pcie_share_max(),
+                                                            !cancelled && !nf_hit && !req_pcie_set);
+                if (decision.event != Tuner::Event::None) {
+                    const double before = o.pcie_frac;
+                    o.pcie_frac = decision.share;
+                    const char* state = decision.event == Tuner::Event::Trial ? "temporary candidate" :
+                                        decision.event == Tuner::Event::Baseline ? "baseline comparison" :
+                                        decision.event == Tuner::Event::Accepted ? "accepted after three matched pairs" :
+                                        decision.event == Tuner::Event::Rejected ? "rejected; baseline restored" :
+                                        "inconclusive; baseline restored";
+                    std::fprintf(stderr, "strata serve: PCIe evidence tuner: %s (%.2f -> %.2f)\n", state, before, o.pcie_frac);
+                }
+            }
             if (!cancelled) {   // (the SSD tier's cost rule learns this engine's prompt speed)
                 std::lock_guard<std::mutex> lk(spill_cost_mu);
                 spill_cost.saw_prompt(read_n, read_pass_ms);
