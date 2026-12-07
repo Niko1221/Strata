@@ -285,6 +285,9 @@ def tool_retry_note(reason: str, names: list[str], declared: list[str], near: st
             "or answer in plain text if no tool is needed.")
 
 
+_EMPTY_ENVELOPES = re.compile(r"\s*(?:<tool_call>\s*</tool_call>\s*)+")   # only empty `<tool_call></tool_call>` pairs
+
+
 class ToolMarkupHold:
     """(a) The answer's text from a tool-call opener at a line start is held back until the reply goes on past the block
     (then it is sent as it is) or ends in it (then the server may write the reply's end again, once, in place of it).
@@ -345,7 +348,9 @@ class ToolMarkupHold:
         return out
 
     def release(self) -> list:
-        evs, self.held, self.text, self.closed = self.held, [], "", False
+        evs, empty, self.held, self.text, self.closed = self.held, self.calls and _EMPTY_ENVELOPES.fullmatch(self.text), [], "", False
+        if empty:                                       # a real call came out beside it: nothing in it to read, so not answer text
+            return []
         return [self._send(ev) for ev in evs]
 
     def drop(self) -> str:
