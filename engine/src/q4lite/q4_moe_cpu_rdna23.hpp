@@ -1,7 +1,9 @@
-// src/q4lite/q4_moe_cpu_rdna23.hpp - 0-ULP bit-exact Zen 5 AVX-512 hybrid MoE worker pool for STRATA_RDNA23.
+// src/q4lite/q4_moe_cpu_rdna23.hpp - Zen 5 AVX-512 hybrid MoE worker pool for STRATA_RDNA23 (bit-exact against the scalar CPU expert).
 //
 // Pure host C++20 (no CUDA/HIP headers; belongs to q4lite_core).
-// Arithmetic matches q4_moe.cu (row_dot<C, false> + k_act<false>) and q4_moe_cpu.cpp bit-for-bit (0 ULP).
+// Arithmetic: the scalar CPU expert of q4_moe_cpu.cpp bit for bit (0 ULP; rdna23_cpu_moe_selftest checks it).  That expert is the GPU float path
+// of q4_moe.cu (row_dot<C, false> + k_act<false>), not the tensor-core grouped (WMMA) path, so under STRATA_RDNA23_EXACT the engine sends an expert
+// here only where the switch-off path runs the float path (q4_engine.cu cpu_ok_exact).
 #pragma once
 
 #include <cstdint>
@@ -40,7 +42,8 @@ private:
     int n_threads_ = 0;
 };
 
-// Standalone 0-ULP bitwise parity self-test comparing AVX-512 kernels against q4_moe_cpu.cpp across codes 1..8.
+// Self-test: the AVX-512 pool against the scalar CPU expert (q4_moe_cpu.cpp expert_forward), bit for bit, codes 1..8, synthetic slabs.  It does not run
+// the GPU: the CPU-expert-equals-GPU-float-path property is q4_moe_cpu.hpp's and is not checked here.
 bool rdna23_cpu_moe_selftest(std::string& report);
 
 }  // namespace strata::q4lite::cpu

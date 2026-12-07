@@ -2,7 +2,10 @@
 // and RDNA2 (RX 6700 XT gfx1031) + Zen 5 AVX-512 host.
 //
 // Master switch: STRATA_RDNA23=1 (OFF by default: when unset or "0", every engine path runs identically to upstream).
-// Exact switch : STRATA_RDNA23_EXACT=1 (forces 100% bitwise-exact optimizations only; non-bitwise-exact paths stay gated).
+// Exact switch : STRATA_RDNA23_EXACT=1 (the RDNA23 paths whose kernels compute the switch-off bits; the lossy FAST-only paths stay off).  Not bit for bit
+//                the switch-off path end to end: the strata CPU prefill share takes the C expf where the GPU expert takes __expf, and its other
+//                defaults (FUSE_HITS, ONE_TOKEN_COMMIT, QFUSE_HC, I8_DEFER, GU_NT512, PF_SHARE_OWN, KQ_SPLIT, tile 8) are claimed exact, not gated, so
+//                EXACT means the same greedy answers and golden top-1 / KL inside the band (docs/SETTINGS.md lists what differs).
 #pragma once
 
 #include <atomic>

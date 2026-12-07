@@ -5092,10 +5092,14 @@ int main(int argc, char** argv) {
             set_rdna23_env("STRATA_GU_NT512", "1", rdna23_user_env.gu_nt512);
             set_default_env("STRATA_I8_DEFER", "1");
             set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
+            // STRATA_ADAPT_OVERLAP places experts by wall-clock timing (which ones run on the CPU in Q8_K and which on the GPU in Q8_1): not under
+            // STRATA_RDNA23_EXACT, whose placement follows the switch-off path's.
+            if (!strata::core::rdna23_exact()) {
 #if !defined(_WIN32)
-            set_default_env("STRATA_ADAPT_OVERLAP", "1");
+                set_default_env("STRATA_ADAPT_OVERLAP", "1");
 #endif
-            set_default_env("STRATA_ADAPT_OVERLAP_RESIDENT", "1");
+                set_default_env("STRATA_ADAPT_OVERLAP_RESIDENT", "1");
+            }
             set_default_env("STRATA_PF_SHARE_OWN", "1");
             set_default_env("STRATA_Q80_ROWS1", "1");
             if (card == strata::core::Rdna23Card::Rx6700Xt) {

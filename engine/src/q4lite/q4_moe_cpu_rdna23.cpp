@@ -907,8 +907,8 @@ bool rdna23_cpu_moe_selftest(std::string& report) {
         report = buf;
         return false;
     }
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "rdna23_cpu_moe_selftest: PASS 0-ULP bitwise exact across codes 1..8 (%zu floats, %d threads)",
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "rdna23_cpu_moe_selftest: PASS AVX-512 pool == scalar CPU expert, bit for bit, codes 1..8 (%zu floats, %d threads; the GPU is not part of this test)",
                   ye_ref.size(), detect_default_threads());
     report = buf;
     return true;

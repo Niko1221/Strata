@@ -1151,9 +1151,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const bool rdna2_pf = (N >= 16) && !is_verify && gpu::rdna23_rdna2_pf_on(opt.device);
             const bool tc_code_lists = (N >= 16) && !is_verify && gpu::rdna23_pf_direct_on(opt.device);
             const int grp_min = I.win_mode ? 0 : (is_verify && gpu::rdna23_mtp_on(opt.device) ? 2 : opt.moe_tc_min_n);
+            // The CPU expert gives the GPU float path's bits (moe_gu / moe_dn), not the tensor-core grouped path's.  Under STRATA_RDNA23_EXACT a host
+            // expert goes to the CPU only where the switch-off path would run that float path: no tensor-core route, or a chunk below its minimum
+            // (on the RX 7900 XT the switch-off path takes WMMA from tc_min_n tokens on; the RX 6700 XT has no tensor-core route).
+            const bool cpu_ok_exact = !gpu::rdna23_exact_enabled() || !I.moe.tc || N < I.moe.tc_min_n || !I.moe.gw.perm || !tc_codes_ok(*m_, I.moe);
 
             // Regime 1: concurrent GPU (VRAM experts) + 12-core Zen 5 AVX-512 CPU (host-spilled experts) for N <= 16 (decode & MTP verify) or small tail chunks when pf_stage is off.
-            const bool want_cpu_hybrid = (N <= 16) && (N < 16 || is_verify || !gpu::rdna23_pf_stage_on(opt.device)) &&
+            const bool want_cpu_hybrid = cpu_ok_exact && (N <= 16) && (N < 16 || is_verify || !gpu::rdna23_pf_stage_on(opt.device)) &&
                                          !I.graphs && !I.win_mode && !m_->stager && m_->experts_host > 0 &&
                                          m_->d_vram_slab_ptrs && !m_->rdna23_host_slabs.empty() && gpu::rdna23_cpu_moe_on(opt.device);
             // Regime 2: async VRAM staging buffer for prefill (N >= 16) when experts_host > 0.
@@ -1205,7 +1209,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         if (m_->rdna23_vram_slabs[lb + eid]) {
                             ++vram_hits;
                         } else if (m_->rdna23_host_slabs[lb + eid]) {
-                            if (I.cpu_moe_ready && N < 128 && exp_cnt_h[eid] <= 3) {
+                            if (cpu_ok_exact && I.cpu_moe_ready && N < 128 && exp_cnt_h[eid] <= 3) {
                                 I.h_cpu_mask[eid] = 1;
                                 ++cold_cpu_cnt;
                             } else {
