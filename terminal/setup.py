@@ -12616,7 +12616,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if adv["kv_stepped"]:
         say("  " + qwen4_fit.kv_step_note(model, kv, adv["kv"], ctx))
     kv = adv["kv"]
-    ple = ple_asked or adv["ple"]
+    ple, ple_note = qwen4_family.ple_on_disk(adv["ple"], ple_asked, lambda n: qwen4_have(a, folder / n))      # a table already on the disk is not replaced by a download of the other one (#8196)
+    if ple_note:
+        say("  " + ple_note)
     say()
     for w in adv["warnings"]:
         warn(w)

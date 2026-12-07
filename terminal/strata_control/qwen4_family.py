@@ -1107,6 +1107,21 @@ def ple_file(ple: str = DEFAULT_PLE) -> str:
         raise KeyError(ple) from None
 
 
+def ple_on_disk(wanted: str, asked, present) -> tuple[str, str | None]:
+    """(table, note): the PLE table a setup run of a .strata build uses.  The one the person named (`asked`) is theirs.  Otherwise the recommended one (`wanted`), unless it is not on the disk and the other
+    table is: the two are interchangeable (Q8_0 is the better of the two, Q4 starts and serves as well), so a PC that already holds a complete table is never sent to download the other one: a re-plan after
+    an update chose Q8_0, the 21.8 GB download then failed, and a model that had been working did not start (#8196).  `present(file name)` says whether that file is on the disk, whole.  `note` is one
+    plain sentence when the table changed, else None."""
+    if asked or wanted not in PLE_FILES:
+        return (asked or wanted), None
+    if present(PLE_FILES[wanted]):
+        return wanted, None
+    for other in PLE_KINDS:
+        if other != wanted and present(PLE_FILES[other]):
+            return other, f"the {other} PLE table is already on this computer, so it is used and the {wanted} one is not downloaded"
+    return wanted, None
+
+
 def files_of(build: str | None = None, vision: bool = DEFAULT_VISION, mtp: bool = DEFAULT_MTP, ple: str | None = None, loop: bool = DEFAULT_LOOP) -> list[str]:
     """The files one choice needs, in download order: the model, the PLE table, then the Vision shard, the MTP sidecar and the Loop file when wanted (Loop only when on).  `build` None is the default build."""
     build = build or DEFAULT_BUILD
