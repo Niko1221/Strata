@@ -1039,9 +1039,9 @@ __device__ __forceinline__ void down_epilogue_coalesced(uint8_t* __restrict__ sm
 
 template <int NT> using BatchOf = std::conditional_t<NT == THREADS, Batch, WideBatch>;
 template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false, bool DM16 = false>
-__global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
-native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
-              const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+__device__ __forceinline__ void
+native_kernel_impl(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int TR = tile_rows(WW, NT), WR = weight_rows(WW);
     static_assert(2 * WR <= NT, "every decode unit is a thread of the block");
@@ -1755,6 +1755,22 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
     }
 #endif
 }
+
+template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
+__global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
+native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+              const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    native_kernel_impl<WT, GU, WW, NT, F16, false>(b, geo, tb, act, src, out, dm);
+}
+
+#if !defined(__HIPCC__)
+template <int WT, int WW>
+__global__ void __launch_bounds__(THREADS, 1)
+native_kernel_dm16(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
+                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
+    native_kernel_impl<WT, false, WW, THREADS, false, true>(b, geo, tb, act, src, out, dm);
+}
+#endif
 
 #if !defined(__HIPCC__)
 // STRATA_PF_FUSED_WS=1 (sm_80+, opt-in; the F16 products of native_kernel's F16 path, so the same rounding as
@@ -3389,7 +3405,7 @@ struct DevInfo {
     int occ_tq_gu = 1, occ_tq_d = 1;   // their blocks per multiprocessor (their own)
     bool nvfp4 = false; // the NVFP4 kernels (gate/up and down) are set up on this sm_80+ card (whether a layer takes them: native_supported)
     int occ_nvfp4_gu = 1, occ_nvfp4_d = 1;   // their blocks per multiprocessor (their own)
-    bool dm16_q51 = false, dm16_q80 = false, dm16_q5k = false, dm16_q6k = false, dm16_q4k = false;
+    bool dm16_q5k = false, dm16_q6k = false, dm16_q4k = false;
 #endif
 };
 std::mutex g_mu;
@@ -3450,28 +3466,40 @@ int tq_env() {
     return v;
 }
 [[maybe_unused]] bool kq_on();   // STRATA_PF_FUSED_KQ (below): the HIP builds' reading of the switch (the CUDA builds decide in dev_info with fused_tile::kq_takes)
-template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false, bool DM16 = false> bool setup_ww(int& occ) {
+template <int T, bool GU, int WW, int NT = THREADS, bool F16 = false> bool setup_ww(int& occ) {
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16, DM16>) != cudaSuccess || fa.ptxVersion < 75) return false;
+    if (cudaFuncGetAttributes(&fa, native_kernel<T, GU, WW, NT, F16>) != cudaSuccess || fa.ptxVersion < 75) return false;
     const size_t sm = smem_bytes(T, WW, host_astages(), NT, F16, GU);
     {   // the block's shared memory on the card as the code sees it (STRATA_EMULATE_CC=75 on a bigger card: 64 KB, so the Turing set-up does not accept what a real Turing card refuses)
         int dev = 0, optin = 0;
         cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && sm > (size_t) strata::smem_optin_of(optin)) return false;
     }
-    if (cudaFuncSetAttribute(native_kernel<T, GU, WW, NT, F16, DM16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
+    if (cudaFuncSetAttribute(native_kernel<T, GU, WW, NT, F16>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess)
         return false;
     int o = 0;
-    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel<T, GU, WW, NT, F16, DM16>, NT, sm) != cudaSuccess || o < 1)
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel<T, GU, WW, NT, F16>, NT, sm) != cudaSuccess || o < 1)
         return false;
     occ = std::min(occ, o);
     return true;
 }
 template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(occ) && setup_ww<T, GU, 2>(occ); }
-template <int T> bool setup_dm16() {
-    int o = 1 << 20;
-    return setup_ww<T, false, 4, THREADS, false, true>(o) && setup_ww<T, false, 2, THREADS, false, true>(o);
+#if !defined(__HIPCC__)
+template <int T, int WW> bool setup_dm16_ww() {
+    cudaFuncAttributes fa{};
+    if (cudaFuncGetAttributes(&fa, native_kernel_dm16<T, WW>) != cudaSuccess || fa.ptxVersion < 75) return false;
+    const size_t sm = smem_bytes(T, WW, host_astages(), THREADS, false, false);
+    int dev = 0, optin = 0;
+    cudaGetDevice(&dev);
+    if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && sm > (size_t) strata::smem_optin_of(optin)) return false;
+    if (cudaFuncSetAttribute(native_kernel_dm16<T, WW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess) return false;
+    int o = 0;
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel_dm16<T, WW>, THREADS, sm) == cudaSuccess && o >= 1;
 }
+template <int T> bool setup_dm16() { return setup_dm16_ww<T, 4>() && setup_dm16_ww<T, 2>(); }
+#else
+template <int T> bool setup_dm16() { return false; }
+#endif
 // Turing: one i-quant instance pair.  The 128-row (WW 2) instance must fit and be set up; the 64-row one (WW 4: 256 weight rows, about 6 KB more shared memory) only if it fits 64 KB too.
 // A format not in kT75Formats is left out.  A failed WW 2 set-up leaves occ as it was.
 template <int T, bool GU> void t75_setup(DevInfo& d, int& occ) {
@@ -3703,10 +3731,9 @@ const DevInfo& dev_info() {
     if (int o4 = 1 << 20; d.ok && kq_want && setup_one<T_Q4_K, true>(o4) && setup_one<T_Q5_K, true>(o4) && setup_one<T_Q5_1, false>(o4)) {
         d.kq = true;
         d.occ_kq = o4;
-        d.dm16_q51 = setup_dm16<T_Q5_1>();
         // (A2) the Q8_0 down behind a K-quant gate/up: int8 codes and one scale per 32 values, no minimum (load_unit / convert<T_Q8_0>);
         // its own occupancy, and a failed setup leaves those layers on MMQ
-        if (int o5 = 1 << 20; setup_one<T_Q8_0, false>(o5)) { d.kq8 = true; d.occ_kq8 = o5; d.dm16_q80 = setup_dm16<T_Q8_0>(); }
+        if (int o5 = 1 << 20; setup_one<T_Q8_0, false>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
         // the Q5_K / Q6_K downs (kKqDownGeo: n_ff a whole number of 256-value super-blocks): the same instances the Qwen3.6 copy sets up for its UD-Q4_K_XL (kqdown_info); their own occupancies.
         // STRATA_PF_FUSED_KQD=0 leaves them off (those layers stay on the int8 dp4a kernels), =1 sets them up, unset = the per-card default above.
         if constexpr (kKqDownGeo) {
@@ -4026,10 +4053,10 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
     const uint8_t* a = (const uint8_t*) act;
     uint8_t* o = (uint8_t*) out;
 #if !defined(__HIPCC__)
-    if constexpr (!GU) {
+    if constexpr (!GU && (T == T_Q4_K || T == T_Q5_K || T == T_Q6_K)) {
         if (dm16) {
-            if (ww == 4) native_kernel<T, GU, 4, THREADS, false, true><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
-            else native_kernel<T, GU, 2, THREADS, false, true><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
+            if (ww == 4) native_kernel_dm16<T, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
+            else native_kernel_dm16<T, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
             return;
         }
     }
@@ -4792,14 +4819,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         }
         if (g.d_type == T_Q8_0) {   // (A2) its own occupancy
             const unsigned k8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
-            const bool d16 = g_dm16_want && d.dm16_q80;
-            launch<T_Q8_0, false>(ww, k8, b, g, tb, ha, src, nullptr, dm, s, d16);
-            if (d16) g_dm16_used = true;
+            launch<T_Q8_0, false>(ww, k8, b, g, tb, ha, src, nullptr, dm, s);
             dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k8);
         } else {
-            const bool d16 = g_dm16_want && d.dm16_q51;
-            launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s, d16);
-            if (d16) g_dm16_used = true;
+            launch<T_Q5_1, false>(ww, k_d, b, g, tb, ha, src, nullptr, dm, s);
             dbg_sync(s, "down", b, g.gu_type, g.d_type, n, n_expert, ww, k_d);
         }
         ck(cudaGetLastError(), "experts_native");
@@ -4856,9 +4879,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         launch<T_Q5_0, false>(ww, g_q, b, g, tb, ha, src, nullptr, dm, s);
     } else if (g.d_type == T_Q8_0) {   // STRATA_PF_FUSED_Q8D=1 (d_covered_on checked d.q8d above); A2's instances and occupancy
         const unsigned g8 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kq8);
-        const bool d16 = g_dm16_want && d.dm16_q80;
-        launch<T_Q8_0, false>(ww, g8, b, g, tb, ha, src, nullptr, dm, s, d16);
-        if (d16) g_dm16_used = true;
+        launch<T_Q8_0, false>(ww, g8, b, g, tb, ha, src, nullptr, dm, s);
     } else if (kKqDownGeo && g.d_type == T_Q4_K) {   // UD-IQ4_XS: an IQ4_XS gate/up (whose epilogue wrote the code sums) with a Q4_K down (kqd_pair checked d.kqd4 above)
         const unsigned g4 = (unsigned) std::min<int64_t>(tiles * (D_ROWS_N / weight_rows(ww)), (int64_t) d.sms * d.occ_kqd4);
         const bool d16 = g_dm16_want && d.dm16_q4k;

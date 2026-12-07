@@ -2559,8 +2559,11 @@ __device__ __forceinline__ void dense_i8_tc_q8_k512_body(const uint8_t* __restri
     asm volatile("cp.async.commit_group;" ::: "memory");
 
     float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int b0 = warp * 2;
-    const int b1 = b0 + 1;
+    // Process blocks (warp, warp + 8) per 512-col chunk so each warp accumulates blocks warp + 8*k in the
+    // exact same FP32 summation order as dense_i8_tc_q8_smem_kernel<8, 1, 1> (0-ULP bitwise identical!).
+    const int b0 = warp;
+    const int b1 = warp + 8;
+    const bool even_w = (warp & 1) == 0;
     const int t0 = 2 * tig;
     const int t1 = t0 + 1;
     const bool v0 = (m0 + g) < n_out;
@@ -2575,54 +2578,60 @@ __device__ __forceinline__ void dense_i8_tc_q8_k512_body(const uint8_t* __restri
             asm volatile("cp.async.wait_group 0;" ::: "memory");
         }
         __syncthreads();
-        // b0 (even): 4-byte aligned start, qs offset +2 -> __funnelshift_r on 32-bit SMEM words.
-        {
-            const uint32_t* p0 = reinterpret_cast<const uint32_t*>(sw[cur][g] + b0 * 34);
-            const uint32_t* p1 = reinterpret_cast<const uint32_t*>(sw[cur][g + 8] + b0 * 34);
-            const float dw0 = v0 ? __half2float(__ushort_as_half((uint16_t) (p0[0] & 0xffffu))) : 0.0f;
-            const float dw1 = v1 ? __half2float(__ushort_as_half((uint16_t) (p1[0] & 0xffffu))) : 0.0f;
-            const uint32_t a0 = v0 ? __funnelshift_r(p0[tig], p0[tig + 1], 16) : 0u;
-            const uint32_t a2 = v0 ? __funnelshift_r(p0[4 + tig], p0[5 + tig], 16) : 0u;
-            const uint32_t a1 = v1 ? __funnelshift_r(p1[tig], p1[tig + 1], 16) : 0u;
-            const uint32_t a3 = v1 ? __funnelshift_r(p1[4 + tig], p1[5 + tig], 16) : 0u;
-            const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b0 * 36 + 4 + tig * 4) : 0u;
-            const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b0 * 36 + 20 + tig * 4) : 0u;
-            int32_t d[4] = {0, 0, 0, 0};
-            mma_s8_m16n8k32(d, a0, a1, a2, a3, bv0, bv1);
-            if (t0 < T) {
-                const float dx0 = smem_ld_fp16_b2(u.sx[cur][t0] + b0 * 36);
-                acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
-                acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
+        const int bs[2] = {b0, b1};
+        if (even_w) {
+#pragma unroll
+            for (int bi = 0; bi < 2; ++bi) {
+                const int b = bs[bi];
+                const uint32_t* p0 = reinterpret_cast<const uint32_t*>(sw[cur][g] + b * 34);
+                const uint32_t* p1 = reinterpret_cast<const uint32_t*>(sw[cur][g + 8] + b * 34);
+                const float dw0 = v0 ? __half2float(__ushort_as_half((uint16_t) (p0[0] & 0xffffu))) : 0.0f;
+                const float dw1 = v1 ? __half2float(__ushort_as_half((uint16_t) (p1[0] & 0xffffu))) : 0.0f;
+                const uint32_t a0 = v0 ? __funnelshift_r(p0[tig], p0[tig + 1], 16) : 0u;
+                const uint32_t a2 = v0 ? __funnelshift_r(p0[4 + tig], p0[5 + tig], 16) : 0u;
+                const uint32_t a1 = v1 ? __funnelshift_r(p1[tig], p1[tig + 1], 16) : 0u;
+                const uint32_t a3 = v1 ? __funnelshift_r(p1[4 + tig], p1[5 + tig], 16) : 0u;
+                const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b * 36 + 4 + tig * 4) : 0u;
+                const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b * 36 + 20 + tig * 4) : 0u;
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, bv0, bv1);
+                if (t0 < T) {
+                    const float dx0 = smem_ld_fp16_b2(u.sx[cur][t0] + b * 36);
+                    acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
+                    acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
+                }
+                if (t1 < T) {
+                    const float dx1 = smem_ld_fp16_b2(u.sx[cur][t1] + b * 36);
+                    acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
+                    acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+                }
             }
-            if (t1 < T) {
-                const float dx1 = smem_ld_fp16_b2(u.sx[cur][t1] + b0 * 36);
-                acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
-                acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
-            }
-        }
-        // b1 (odd): (b1 * 34 - 2) % 4 == 0 -> qs naturally 32-bit aligned (zero funnelshift!).
-        {
-            const uint32_t* p0 = reinterpret_cast<const uint32_t*>(sw[cur][g] + b1 * 34 - 2);
-            const uint32_t* p1 = reinterpret_cast<const uint32_t*>(sw[cur][g + 8] + b1 * 34 - 2);
-            const float dw0 = v0 ? __half2float(__ushort_as_half((uint16_t) (p0[0] >> 16))) : 0.0f;
-            const float dw1 = v1 ? __half2float(__ushort_as_half((uint16_t) (p1[0] >> 16))) : 0.0f;
-            const uint32_t a0 = v0 ? p0[1 + tig] : 0u;
-            const uint32_t a2 = v0 ? p0[5 + tig] : 0u;
-            const uint32_t a1 = v1 ? p1[1 + tig] : 0u;
-            const uint32_t a3 = v1 ? p1[5 + tig] : 0u;
-            const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b1 * 36 + 4 + tig * 4) : 0u;
-            const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b1 * 36 + 20 + tig * 4) : 0u;
-            int32_t d[4] = {0, 0, 0, 0};
-            mma_s8_m16n8k32(d, a0, a1, a2, a3, bv0, bv1);
-            if (t0 < T) {
-                const float dx0 = smem_ld_fp16_b2(u.sx[cur][t0] + b1 * 36);
-                acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
-                acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
-            }
-            if (t1 < T) {
-                const float dx1 = smem_ld_fp16_b2(u.sx[cur][t1] + b1 * 36);
-                acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
-                acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+        } else {
+#pragma unroll
+            for (int bi = 0; bi < 2; ++bi) {
+                const int b = bs[bi];
+                const uint32_t* p0 = reinterpret_cast<const uint32_t*>(sw[cur][g] + b * 34 - 2);
+                const uint32_t* p1 = reinterpret_cast<const uint32_t*>(sw[cur][g + 8] + b * 34 - 2);
+                const float dw0 = v0 ? __half2float(__ushort_as_half((uint16_t) (p0[0] >> 16))) : 0.0f;
+                const float dw1 = v1 ? __half2float(__ushort_as_half((uint16_t) (p1[0] >> 16))) : 0.0f;
+                const uint32_t a0 = v0 ? p0[1 + tig] : 0u;
+                const uint32_t a2 = v0 ? p0[5 + tig] : 0u;
+                const uint32_t a1 = v1 ? p1[1 + tig] : 0u;
+                const uint32_t a3 = v1 ? p1[5 + tig] : 0u;
+                const uint32_t bv0 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b * 36 + 4 + tig * 4) : 0u;
+                const uint32_t bv1 = (g < T) ? *reinterpret_cast<const uint32_t*>(u.sx[cur][g] + b * 36 + 20 + tig * 4) : 0u;
+                int32_t d[4] = {0, 0, 0, 0};
+                mma_s8_m16n8k32(d, a0, a1, a2, a3, bv0, bv1);
+                if (t0 < T) {
+                    const float dx0 = smem_ld_fp16_b2(u.sx[cur][t0] + b * 36);
+                    acc[0] = fmaf(dw0 * dx0, (float) d[0], acc[0]);
+                    acc[2] = fmaf(dw1 * dx0, (float) d[2], acc[2]);
+                }
+                if (t1 < T) {
+                    const float dx1 = smem_ld_fp16_b2(u.sx[cur][t1] + b * 36);
+                    acc[1] = fmaf(dw0 * dx1, (float) d[1], acc[1]);
+                    acc[3] = fmaf(dw1 * dx1, (float) d[3], acc[3]);
+                }
             }
         }
         __syncthreads();
