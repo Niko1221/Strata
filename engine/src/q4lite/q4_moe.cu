@@ -990,6 +990,19 @@ bool moe_init(int device) {
     return ok;
 }
 
+const uint32_t* moe_e8p_table_dev(int device) {
+    int dev = device;
+    if (dev < 0) {
+        if (cudaGetDevice(&dev) != cudaSuccess) return nullptr;
+    }
+    const uint32_t* p = g_e8p_dev[dev & 63];
+    if (!p) {
+        moe_init(dev);
+        p = g_e8p_dev[dev & 63];
+    }
+    return p;
+}
+
 void fwht128(const float* x, float* y, int M, int K, cudaStream_t s) {
     const int n128 = M * (K / 128);
     k_fwht128<<<(n128 + 3) / 4, 128, 0, s>>>(x, y, n128);

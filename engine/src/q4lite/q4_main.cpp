@@ -348,12 +348,18 @@ int main(int argc, char** argv) {
         if (cudaSetDevice(o.device) == cudaSuccess && cudaMemGetInfo(&fr, &tot) == cudaSuccess) {
             const double gib = static_cast<double>(tot) / (1024.0 * 1024.0 * 1024.0);
             o.max_tokens = gib >= 20.0 ? 1024 : gib >= 14.0 ? 512 : 256;
-            // Blackwell optimal prefill chunk (both EXACT & FAST): larger chunks give 2x-4x higher MoE weight reuse
+            // Multi-gen NVIDIA optimal prefill chunk (both EXACT & FAST): larger chunks give 2x-4x higher MoE weight reuse
             // (TN=64 tiles!). Prompts < 1024 tokens (incl. cmp27) remain 100% single-chunk bit-identical!
             if (bw::enabled(o.device) && o.mtp.empty() && o.parallel <= 1) {
+                const auto& bwp = bw::device_profile(o.device);
+                std::error_code cf_ec;
+                const uint64_t mf_b = o.model.empty() ? 0 : static_cast<uint64_t>(std::filesystem::file_size(o.model, cf_ec));
+                const bool full_fit_headroom = !cf_ec && mf_b > 0 && (static_cast<uint64_t>(tot) >= mf_b + (3ull << 30));
                 if (gib >= 72.0) o.max_tokens = 4096;
+                else if (gib >= 44.0) o.max_tokens = 2048;
                 else if (gib >= 28.0 && o.max_ctx <= 131072) o.max_tokens = 2048;
-                else if (gib >= 14.0 && o.max_ctx <= 65536 && o.jobs.empty()) o.max_tokens = 2048;
+                else if (bwp.cc_major >= 12 && gib >= 14.0 && o.max_ctx <= 65536 && o.jobs.empty()) o.max_tokens = 2048;
+                else if (gib >= 14.0 && full_fit_headroom && o.max_ctx <= 65536 && o.jobs.empty()) o.max_tokens = 2048;
                 else if (gib >= 14.0 && o.max_ctx <= 32768) o.max_tokens = 1024;
             }
         }
@@ -467,6 +473,11 @@ int main(int argc, char** argv) {
     if (!o.loop_file.empty() || o.loop_passes >= 2) { if (slots_asked > 1) std::fprintf(stderr, "q4lite: --parallel %d: the Loop runs with one slot\n", slots_asked); slots_asked = 1; }
     eo.slots = slots_asked;
     if (slots_asked > 1 && eo.logits_rows < slots_asked) eo.logits_rows = std::max(16, slots_asked);
+    if (bw::wide_win_on(o.device) && total0 < (28ull << 30)) {
+        std::error_code wf_ec;
+        const std::uintmax_t wf_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, wf_ec);
+        eo.allow_wide_win = (slots_asked <= 1) && !wf_ec && (free0 > static_cast<uint64_t>(wf_b) + (1536ull << 20));
+    }
     eo.profile = o.profile || std::getenv("STRATA_Q4_PROFILE") != nullptr;
     KvElastic kv_el;
     if (el_mode) { eo.kv_elastic = &kv_el; eo.kv_init_cells = (slots_asked > 1 && !o.kv_init_set) ? std::min(o.kv_init_cells, 1024) : o.kv_init_cells; }   // --parallel: 1024 cells per slot at start, the pools grow with each slot's context

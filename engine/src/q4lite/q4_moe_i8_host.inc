@@ -43,11 +43,11 @@ void tc8_run(const TcArgs& a) {
     }
 #endif
 #if !defined(STRATA_USE_HIP)
-    if constexpr (C == 4) {
+    if constexpr (C == 4 || ((C == 1 || C == 3 || C == 7) && TN == 64)) {
         int dev = 0;
         if (cudaGetDevice(&dev) == cudaSuccess && bw::pf_i8_bw_on(dev)) {
-            const size_t smem16 = tc8_smem_bytes<4, Q4I8_NST, true>(NS, TN);
-            auto kern16 = k_tc8<4, DN, NS, TN, Q4I8_NST, true>;
+            const size_t smem16 = tc8_smem_bytes<C, Q4I8_NST, true>(NS, TN);
+            auto kern16 = k_tc8<C, DN, NS, TN, Q4I8_NST, true>;
             cudaFuncSetAttribute(kern16, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem16));
             const GroupWork& w = *a.w;
             const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);

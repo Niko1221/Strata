@@ -231,7 +231,7 @@ bool BwMoeLru::init(const GpuModel& m, int device, uint64_t keep_free, std::stri
     active_ = true;
     sync_residency(m, 0);
     cudaDeviceSynchronize();
-    std::fprintf(stderr, "q4lite bw: in-graph GPU Temporal-STRP LRU active (%d slots x %.2f MiB = %.1f MiB GDDR7, %d host experts)\n",
+    std::fprintf(stderr, "q4lite nv: in-graph GPU Temporal-STRP LRU active (%d slots x %.2f MiB = %.1f MiB VRAM, %d host experts)\n",
                  n_slots_, slot_stride_ / 1048576.0, pool_bytes_ / 1048576.0, m.experts_host);
     (void)err;
     return true;

@@ -104,7 +104,9 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
     if (bw::gdn_wy_on(dev)) {
         const bool fast_1p = bw::gdn_bf16_on(dev);
         const int prof_ntl = bw::device_profile(dev).gdn_tc_ntl;
-        const int ntl_bw = (forced == 2 || forced == 4 || forced == 8) ? forced : (prof_ntl == 8 ? 8 : (prof_ntl == 4 ? 4 : 2));
+        const int ntl_bw = (forced == 1 || forced == 2 || forced == 4 || forced == 8)
+                               ? forced
+                               : (prof_ntl == 8 ? 8 : (prof_ntl == 4 ? 4 : (prof_ntl == 2 ? 2 : 1)));
         for (int64_t t0 = 0; t0 < T; t0 += GSB) {
             const int nch = static_cast<int>((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
             gdn_tc_prep_kernel<<<dim3(static_cast<unsigned>(nch), HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
@@ -116,8 +118,10 @@ bool gdn_tc_scan(float* state, const float* h, const float* gate, const float* b
                 gdn_tc_scan_kernel_bw<3, 8><<<HV * 8, (GTC_CW / 8) * 32, kTcScanSmemBw<3, 8>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
             } else if (ntl_bw == 4) {
                 gdn_tc_scan_kernel<false, true, 3, 4><<<HV * 4, GTC_CW * 8, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
-            } else {
+            } else if (ntl_bw == 2) {
                 gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
+            } else {
+                gdn_tc_scan_kernel<false, true, 3, 1><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, oc, t0, nch, T);
             }
         }
         return true;

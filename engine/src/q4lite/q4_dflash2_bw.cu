@@ -751,7 +751,7 @@ bool Q4Dflash2::init(const GpuModel& target, cudaStream_t stream, std::string& e
     target_ = &target;
     vocab_ = target.cfg.V;
     const bool force_exact_head = bw::env_flag_set("STRATA_BW_Q4_DF2_EXACT_HEAD", false);
-    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head;
+    use_vhead_bp_ = target.vhead_bp.valid() && !force_exact_head && bw::device_profile(device_).has_tc_sm80;
     chain_on_ = bw::df2_chain_on(device_);
     chain_thresh_ = 0.45f;
     if (const char* ct = std::getenv("STRATA_BW_Q4_DF2_CHAIN_THRESH"); ct && ct[0]) {

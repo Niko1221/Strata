@@ -446,41 +446,34 @@ k_bw_attn_batch_decode_256(const AttnState* __restrict__ d_st_tab,
         const int c = ids[idx];
         if (c < 0 || c >= n_kv) continue;
         const size_t row = ((static_cast<size_t>(c >> 2) * nkv) + kvh) * 4 + (c & 3);
-        float kv[8], vv[8];
+        float dot = 0.0f;
         if constexpr (FMT == 0) {
-            const uint16_t* kp = st.k_pool + row * HD + lane * 8;
-            const uint16_t* vp = st.v_pool + row * HD + lane * 8;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                kv[j] = K::f32_from_f16(kp[j]);
-                vv[j] = K::f32_from_f16(vp[j]);
-            }
+            const uint4 raw_k = *reinterpret_cast<const uint4*>(st.k_pool + row * HD + lane * 8);
+            const uint16_t* kp = reinterpret_cast<const uint16_t*>(&raw_k);
+            dot = q0.x * K::f32_from_f16(kp[0]) + q0.y * K::f32_from_f16(kp[1]) +
+                  q0.z * K::f32_from_f16(kp[2]) + q0.w * K::f32_from_f16(kp[3]) +
+                  q1.x * K::f32_from_f16(kp[4]) + q1.y * K::f32_from_f16(kp[5]) +
+                  q1.z * K::f32_from_f16(kp[6]) + q1.w * K::f32_from_f16(kp[7]);
         } else {
-            const int8_t* kp = st.k_q + row * HD + lane * 8;
-            const int8_t* vp = st.v_q + row * HD + lane * 8;
+            const uint2 raw_k = *reinterpret_cast<const uint2*>(st.k_q + row * HD + lane * 8);
+            const int8_t* kp = reinterpret_cast<const int8_t*>(&raw_k);
             const float ks = K::f32_from_f16(st.k_scale[row * 4 + grp]);
-            const float vs = K::f32_from_f16(st.v_scale[row * 4 + grp]);
+            float kv[8];
             if constexpr (FMT == 2) {
 #if defined(STRATA_KV_FP8)
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    kv[j] = K::kv_fp8_to_f32(static_cast<uint8_t>(kp[j])) * ks;
-                    vv[j] = K::kv_fp8_to_f32(static_cast<uint8_t>(vp[j])) * vs;
-                }
+                for (int j = 0; j < 8; ++j) kv[j] = K::kv_fp8_to_f32(static_cast<uint8_t>(kp[j])) * ks;
 #else
 #pragma unroll
-                for (int j = 0; j < 8; ++j) { kv[j] = 0.0f; vv[j] = 0.0f; }
+                for (int j = 0; j < 8; ++j) kv[j] = 0.0f;
 #endif
             } else {
 #pragma unroll
-                for (int j = 0; j < 8; ++j) {
-                    kv[j] = static_cast<float>(kp[j]) * ks;
-                    vv[j] = static_cast<float>(vp[j]) * vs;
-                }
+                for (int j = 0; j < 8; ++j) kv[j] = static_cast<float>(kp[j]) * ks;
             }
+            dot = q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] +
+                  q1.x * kv[4] + q1.y * kv[5] + q1.z * kv[6] + q1.w * kv[7];
         }
-        float dot = q0.x * kv[0] + q0.y * kv[1] + q0.z * kv[2] + q0.w * kv[3] +
-                    q1.x * kv[4] + q1.y * kv[5] + q1.z * kv[6] + q1.w * kv[7];
 #pragma unroll
         for (int off = 16; off >= 1; off >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, off);
         dot *= kScale;
@@ -490,8 +483,28 @@ k_bw_attn_batch_decode_256(const AttnState* __restrict__ d_st_tab,
         const float p = __expf(dot - m_new);
         l = l * alpha + p;
         m = m_new;
+        if constexpr (FMT == 0) {
+            const uint4 raw_v = *reinterpret_cast<const uint4*>(st.v_pool + row * HD + lane * 8);
+            const uint16_t* vp = reinterpret_cast<const uint16_t*>(&raw_v);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) acc[j] = fmaf(p, vv[j], acc[j] * alpha);
+            for (int j = 0; j < 8; ++j) acc[j] = fmaf(p, K::f32_from_f16(vp[j]), acc[j] * alpha);
+        } else {
+            const uint2 raw_v = *reinterpret_cast<const uint2*>(st.v_q + row * HD + lane * 8);
+            const int8_t* vp = reinterpret_cast<const int8_t*>(&raw_v);
+            const float vs = K::f32_from_f16(st.v_scale[row * 4 + grp]);
+            if constexpr (FMT == 2) {
+#if defined(STRATA_KV_FP8)
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = fmaf(p, K::kv_fp8_to_f32(static_cast<uint8_t>(vp[j])) * vs, acc[j] * alpha);
+#else
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = acc[j] * alpha;
+#endif
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; ++j) acc[j] = fmaf(p, static_cast<float>(vp[j]) * vs, acc[j] * alpha);
+            }
+        }
     }
 
     __shared__ float sm_m[4];

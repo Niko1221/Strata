@@ -21,7 +21,7 @@
 namespace strata::q4lite {
 
 constexpr double kMtpWeightsMib = 203.0 + 254.0;   // the drafter's weights and its experts (printed by "MTP: weights 203 MiB, experts 254 MiB")
-constexpr double kMtpWeightsQ8Mib = 54.0 + 254.0; // Blackwell Q8_G64 MTP trunk (54 MiB) + experts (254 MiB)
+constexpr double kMtpWeightsQ8Mib = 54.0 + 254.0 + 52.0; // Q8_G64 MTP trunk (54 MiB) + experts (254 MiB) + BPE Q4_G64 draft head (52 MiB)
 constexpr double kMtpGraphsMib = 350.0;            // verify-window graphs, forward graphs, prefill workspace at chunk 256 (worst measured card: 335)
 constexpr double kMtpGraphsPerTokenMib = 0.07;     // the same, per chunk token above 256 (measured slope 0.5 MiB per token in all, 0.4323 of it the drafter's scratch)
 constexpr double kMtpSlotMib = 300.0;            // per --parallel slot beyond the first, kept free after the experts (RTX 5090 Ultra, chunk 1024: --parallel 3 needs 1450 - 1600 MiB, --parallel 1 runs with 1000: 225 - 300 per slot)

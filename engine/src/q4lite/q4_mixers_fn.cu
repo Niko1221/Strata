@@ -71,7 +71,7 @@ public:
         const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
                             al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
-        max_ver_n_ = (bw::wide_win_on(opt.device) && maxn_ >= kGdnVerifyWideMax) ? kGdnVerifyWideMax : kGdnVerifyMax;
+        max_ver_n_ = (opt.allow_wide_win && bw::wide_win_on(opt.device) && maxn_ >= kGdnVerifyWideMax) ? kGdnVerifyWideMax : kGdnVerifyMax;
         size_t per_gdn = al(gdn_state_bytes(gs_)) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
         ke_ = opt.kv_elastic;
         device_ = opt.device;

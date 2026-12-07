@@ -1191,14 +1191,22 @@ void bw_vhead_argmax(const BwVheadBitplane& bp, BwVheadScratch& sc, const float*
     (void)bp; (void)sc; (void)x; (void)N; (void)d_argmax; (void)s;
 #else
     if (!bp.valid() || !sc.arena || N < 1 || sc.max_n < 1) return;
+    int dev = 0;
+    const bool has_tc80 = (cudaGetDevice(&dev) == cudaSuccess) && bw::device_profile(dev).has_tc_sm80;
     const unsigned grid_tc = static_cast<unsigned>((bp.V + 63) / 64);
     for (int off = 0; off < N; off += sc.max_n) {
         const int nb = std::min(sc.max_n, N - off);
         const float* x_sub = x + static_cast<size_t>(off) * kK;
         int* am_sub = d_argmax + off;
-        if (nb == 1) {
-            k_bp_prep<<<1, 256, 0, s>>>(x_sub, 1, bp.V, sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
-            launch_bp_stage1<1>(bp, sc, x_sub, 1, s);
+        if (nb == 1 || !has_tc80) {
+            k_bp_prep<<<nb, 256, 0, s>>>(x_sub, nb, bp.V, sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
+            if (nb == 1) launch_bp_stage1<1>(bp, sc, x_sub, 1, s);
+            else if (nb == 2) launch_bp_stage1<2>(bp, sc, x_sub, 2, s);
+            else if (nb == 3) launch_bp_stage1<3>(bp, sc, x_sub, 3, s);
+            else if (nb == 4) launch_bp_stage1<4>(bp, sc, x_sub, 4, s);
+            else if (nb <= 8) launch_bp_stage1<8>(bp, sc, x_sub, nb, s);
+            else if (nb <= 12) launch_bp_stage1<12>(bp, sc, x_sub, nb, s);
+            else launch_bp_stage1<16>(bp, sc, x_sub, nb, s);
         } else {
             k_bp_prep_tc<<<nb, 256, 0, s>>>(x_sub, nb, bp.V, sc.tc_xq1, sc.tc_xq2, sc.tc_xs,
                                             sc.p_pos, sc.p_neg, sc.seed_pack, sc.max_lb, sc.surv_cnt, sc.part_ctr);
@@ -1224,7 +1232,9 @@ void bw_vhead_draft_topk16(const BwVheadBitplane& bp, BwVheadScratch& sc, const 
 #if defined(STRATA_USE_HIP)
     (void)bp; (void)sc; (void)x_rot; (void)ndraft; (void)out_val; (void)out_tok; (void)s;
 #else
+    int dev = 0;
     if (!bp.valid() || !sc.arena || !sc.draft_xq || ndraft < 1 || ndraft > 8) return;
+    if (cudaGetDevice(&dev) != cudaSuccess || !bw::device_profile(dev).has_tc_sm80) return;
     k_bp_draft_quant<<<ndraft, 256, 0, s>>>(x_rot, ndraft, sc.draft_xq, sc.draft_xd, sc.draft_xbias);
     k_bp_draft_scan_tc<<<kDraftBlocks, 128, 0, s>>>(
         bp.hi_nibbles, bp.ep_view, sc.draft_xq, sc.draft_xd, sc.draft_xbias,

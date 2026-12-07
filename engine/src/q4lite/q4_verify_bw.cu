@@ -74,7 +74,11 @@ __device__ __forceinline__ uint32_t ver_ld32_u2(const uint8_t* p) {
 }
 
 __host__ __device__ __forceinline__ constexpr int ver_sb_bytes(int C) {
-    return C == 3 ? 102 : C == 4 ? 134 : C == 5 ? 166 : C == 6 ? 198 : 262;
+    return C == 1 ? 58 : C == 2 ? 70 : C == 3 ? 102 : C == 4 ? 134 : C == 5 ? 166 : C == 6 ? 198 : C == 7 ? 70 : 262;
+}
+
+__device__ __forceinline__ uint32_t ver_swar_sub4(uint32_t x, uint32_t y) {
+    return ((x | 0x80808080u) - (y & 0x7F7F7F7Fu)) ^ ((x ^ ~y) & 0x80808080u);
 }
 
 template <int C>
@@ -130,16 +134,35 @@ __device__ __forceinline__ const uint8_t* ver_stage_row(const uint8_t* stage, co
 
 // Decode 4 consecutive elements starting at idx (multiple of 4) inside a staged SMEM 256-weight superblock payload (blk + 6)
 // into 4 packed signed int8 bytes for m16n8k32.
-//   C = 8 (S8_K): signed int8 verbatim, half-scale = 1.0f
-//   C = 6 (S6_K): 6-bit unsigned q in [0..63] -> 2q - 63 in [-63..+63], half-scale = 0.5f
-//   C = 5 (S5_K): 5-bit unsigned q in [0..31] -> 2q - 31 in [-31..+31], half-scale = 0.5f
-//   C = 4 (S4_K): 4-bit unsigned q in [0..15] -> 2q - 15 in [-15..+15] via branchless 3-prmt LUT, half-scale = 0.5f
-//   C = 3 (S3_K): 3-bit unsigned q in [0..7]  -> 2q -  7 in [ -7.. +7], half-scale = 0.5f
+//   C = 8 (S8_K):   signed int8 verbatim, half-scale = 1.0f
+//   C = 7 (S2_E8P): 2-bit E8P codebook (256 x 8 bytes in s_tab), signed integers, half-scale = 1.0f
+//   C = 6 (S6_K):   6-bit unsigned q in [0..63] -> 2q - 63 in [-63..+63], half-scale = 0.5f
+//   C = 5 (S5_K):   5-bit unsigned q in [0..31] -> 2q - 31 in [-31..+31], half-scale = 0.5f
+//   C = 4 (S4_K):   4-bit unsigned q in [0..15] -> 2q - 15 in [-15..+15] via branchless 3-prmt LUT, half-scale = 0.5f
+//   C = 3 (S3_K):   3-bit unsigned q in [0..7]  -> 2q -  7 in [ -7.. +7], half-scale = 0.5f
+//   C = 2 (S2_K):   2-bit unsigned q in [0..3]  -> 2q -  3 in [ -3.. +3], half-scale = 0.5f
+//   C = 1 (S1.5):   base-3 ternary (5 trits/byte via s_tab), signed {-1, 0, +1}, half-scale = 1.0f
 template <int C>
-__device__ __forceinline__ uint32_t ver_decode4(const uint8_t* pl, int idx) {
+__device__ __forceinline__ uint32_t ver_decode4(const uint8_t* pl, int idx, const uint32_t* s_tab = nullptr) {
     if constexpr (C == 8) {
+        (void)s_tab;
         return ver_ld32_u2(pl + idx);
+    } else if constexpr (C == 1) {
+        const int k0 = idx / 5;
+        const int o  = idx - 5 * k0;
+        const int b0 = pl[k0];
+        const int b1 = pl[k0 + 1];
+        const uint64_t u0 = static_cast<uint64_t>(s_tab[2 * b0]) | (static_cast<uint64_t>(s_tab[2 * b0 + 1]) << 32);
+        const uint64_t u1 = static_cast<uint64_t>(s_tab[2 * b1]) | (static_cast<uint64_t>(s_tab[2 * b1 + 1]) << 32);
+        return static_cast<uint32_t>((u0 | (u1 << 40)) >> (8 * o));
+    } else if constexpr (C == 2) {
+        (void)s_tab;
+        const uint32_t c0 = pl[idx >> 2];
+        const uint32_t w = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) |
+                           (((c0 >> 4) & 3u) << 16) | (((c0 >> 6) & 3u) << 24);
+        return ((w << 1) + 0x7D7D7D7Du) ^ 0x80808080u;   // 2q - 3 (0x80 - 3 = 0x7D)
     } else if constexpr (C == 3) {
+        (void)s_tab;
         const uint32_t c0 = pl[idx >> 2];
         const uint32_t hb = (static_cast<uint32_t>(pl[64 + (idx >> 3)]) >> (idx & 7)) & 0x0Fu;
         uint32_t w = (c0 & 3u) | (((c0 >> 2) & 3u) << 8) |
@@ -148,6 +171,7 @@ __device__ __forceinline__ uint32_t ver_decode4(const uint8_t* pl, int idx) {
              (((hb >> 2) & 1u) << 18) | (((hb >> 3) & 1u) << 26);
         return ((w << 1) + 0x79797979u) ^ 0x80808080u;   // 2q - 7 (0x80 - 7 = 0x79)
     } else if constexpr (C == 4) {
+        (void)s_tab;
         static constexpr uint32_t kS4Lut[4] = {
             0xF7F5F3F1u,  // -15, -13, -11, -9
             0xFFFDFBF9u,  //  -7,  -5,  -3, -1
@@ -159,6 +183,7 @@ __device__ __forceinline__ uint32_t ver_decode4(const uint8_t* pl, int idx) {
                               ((u16 & 0x0F00u) << 8) | ((u16 & 0xF000u) << 12);
         return bw::prmt_lut16_s8x4(idx4, kS4Lut);
     } else if constexpr (C == 5) {
+        (void)s_tab;
         const uint32_t u16 = ver_ld16_u(pl + (idx >> 1));
         const uint32_t hb  = (static_cast<uint32_t>(pl[128 + (idx >> 3)]) >> (idx & 7)) & 0x0Fu;
         const uint32_t q0 = (u16 & 0x0Fu) | ((hb & 1u) << 4);
@@ -167,7 +192,17 @@ __device__ __forceinline__ uint32_t ver_decode4(const uint8_t* pl, int idx) {
         const uint32_t q3 = ((u16 >> 12) & 0x0Fu) | (((hb >> 3) & 1u) << 4);
         const uint32_t w = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
         return ((w << 1) + 0x61616161u) ^ 0x80808080u;   // 2q - 31 (0x80 - 31 = 0x61)
+    } else if constexpr (C == 7) {
+        const uint32_t v   = ver_ld16_u(pl + 2 * (idx >> 3));
+        const uint32_t ci  = v & 0xFFu;
+        const uint32_t sg  = v >> 8;
+        const int half4    = (idx >> 2) & 1;
+        const uint32_t mag = s_tab[ci * 2 + half4];
+        const uint32_t s4  = half4 ? ((sg >> 4) & 15u) : (sg & 15u);
+        const uint32_t neg = ((s4 * 0x00204081u) & 0x01010101u) * 255u;
+        return ver_swar_sub4(mag ^ neg, neg);
     } else {
+        (void)s_tab;
         // C == 6 (S6_K): low 4 bits in pl[0..127], high 2 bits in pl[128..191]
         const uint32_t u16 = ver_ld16_u(pl + (idx >> 1));
         const uint32_t hb  = pl[128 + (idx >> 2)];
@@ -629,7 +664,7 @@ __global__ void __launch_bounds__(256) k_bw_ver_route(
     }
 }
 
-// Coalesced 16B cp.async.cg expert-deduplicated m16n8k32 MoE verify kernel (S3/S4/S5/S6/S8_K).
+// Coalesced 16B cp.async.cg expert-deduplicated m16n8k32 MoE verify kernel (S1.5/S2_K/S3/S4/S5/S6/S2_E8P/S8_K).
 // Grid: ((rows + 63) / 64, P) where P = N * top_k <= 128. Block: 128 (4 warps x 16 rows).
 // One coalesced expert read serves ALL nt <= 16 tokens routed to it!
 template <int C, bool DN, int NS>
@@ -641,7 +676,8 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_moe(
     const int* __restrict__ ntiles,
     int top_k, int rows, int K, int I_moe,
     const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const int8_t* __restrict__ x3,
-    const float* __restrict__ xs, float* __restrict__ out) {
+    const float* __restrict__ xs, float* __restrict__ out,
+    const uint32_t* __restrict__ e8p) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
     const int tile = static_cast<int>(blockIdx.y);
     if (tile >= ntiles[0]) return;
@@ -655,6 +691,7 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_moe(
     __shared__ __align__(16) int8_t  s_x1[16][kActRowPad];
     __shared__ __align__(16) int8_t  s_x2[NS >= 2 ? 16 : 1][kActRowPad];
     __shared__ __align__(16) int8_t  s_x3[NS >= 3 ? 16 : 1][kActRowPad];
+    __shared__ uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
     __shared__ float s_xs[16][4];
     __shared__ int s_pair[16];
     __shared__ int s_xrow[16];
@@ -669,6 +706,28 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_moe(
     const int first = exp_start[e];
     const int nt    = min(16, exp_cnt[e]);
     if (nt <= 0) return;
+
+    if constexpr (C == 7) {
+        for (int i = tid; i < 512; i += 128) s_tab[i] = e8p[i];
+    } else if constexpr (C == 1) {
+        (void)e8p;
+        for (int b = tid; b < 256; b += 128) {
+            uint32_t lo = 0, hi = 0;
+            if (b < 243) {
+                int x = b;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    lo |= static_cast<uint32_t>((x % 3 - 1) & 0xFF) << (8 * j);
+                    x /= 3;
+                }
+                hi = static_cast<uint32_t>((x % 3 - 1) & 0xFF);
+            }
+            s_tab[2 * b] = lo;
+            s_tab[2 * b + 1] = hi;
+        }
+    } else {
+        (void)e8p;
+    }
 
     if (tid < 16) {
         if (tid < nt) {
@@ -704,7 +763,7 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_moe(
     const int rlA  = okA ? rA_l : 0;
     const int rlB  = okB ? rB_l : 0;
 
-    constexpr float kHalf = (C == 8) ? 1.0f : 0.5f;
+    constexpr float kHalf = (C == 1 || C == 7 || C == 8) ? 1.0f : 0.5f;
     const int nsb = K >> 8;
     const int ngr = K >> 6;
     const bool has_hi = (nt > 8);
@@ -746,14 +805,14 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_moe(
             const int goff = g * 64;
             const int base_idx = goff + tq * 4;
             uint32_t a0[4], a1[4];
-            a0[0] = ver_decode4<C>(plA, base_idx);
-            a0[1] = ver_decode4<C>(plB, base_idx);
-            a0[2] = ver_decode4<C>(plA, base_idx + 16);
-            a0[3] = ver_decode4<C>(plB, base_idx + 16);
-            a1[0] = ver_decode4<C>(plA, base_idx + 32);
-            a1[1] = ver_decode4<C>(plB, base_idx + 32);
-            a1[2] = ver_decode4<C>(plA, base_idx + 48);
-            a1[3] = ver_decode4<C>(plB, base_idx + 48);
+            a0[0] = ver_decode4<C>(plA, base_idx, s_tab);
+            a0[1] = ver_decode4<C>(plB, base_idx, s_tab);
+            a0[2] = ver_decode4<C>(plA, base_idx + 16, s_tab);
+            a0[3] = ver_decode4<C>(plB, base_idx + 16, s_tab);
+            a1[0] = ver_decode4<C>(plA, base_idx + 32, s_tab);
+            a1[1] = ver_decode4<C>(plB, base_idx + 32, s_tab);
+            a1[2] = ver_decode4<C>(plA, base_idx + 48, s_tab);
+            a1[3] = ver_decode4<C>(plB, base_idx + 48, s_tab);
 
             const float effA = okA ? (DhA * ver_div255(blkA[2 + g])) : 0.0f;
             const float effB = okB ? (DhB * ver_div255(blkB[2 + g])) : 0.0f;
@@ -830,7 +889,7 @@ __global__ void __launch_bounds__(128, C == 8 ? 3 : 4) k_bw_ver_moe(
 #else
     (void)sec4; (void)desc; (void)layer_base; (void)slab_ptrs; (void)perm; (void)tile_e;
     (void)exp_start; (void)exp_cnt; (void)ntiles; (void)top_k; (void)rows; (void)K;
-    (void)I_moe; (void)x1; (void)x2; (void)x3; (void)xs; (void)out;
+    (void)I_moe; (void)x1; (void)x2; (void)x3; (void)xs; (void)out; (void)e8p;
 #endif
 }
 
@@ -857,23 +916,33 @@ void launch_dense_wire_ns(const uint8_t* W, int rows, int K, int N,
 template <bool DN, int NS>
 void launch_moe_codes(unsigned code_mask, const BwVerifyWs& ws, const uint8_t* sec4, const ExpertDesc* desc,
                       int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int rows, int K, int I_moe,
-                      const int8_t* x1, const int8_t* x2, const int8_t* x3, const float* xs, float* out, cudaStream_t s) {
+                      const int8_t* x1, const int8_t* x2, const int8_t* x3, const float* xs, float* out,
+                      const uint32_t* e8p, cudaStream_t s) {
     const dim3 grid(static_cast<unsigned>((rows + 63) / 64), static_cast<unsigned>(P));
+    if (code_mask & (1u << 1))
+        k_bw_ver_moe<1, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
+    if (code_mask & (1u << 2))
+        k_bw_ver_moe<2, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
     if (code_mask & (1u << 3))
         k_bw_ver_moe<3, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
-                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out);
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
     if (code_mask & (1u << 4))
         k_bw_ver_moe<4, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
-                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out);
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
     if (code_mask & (1u << 5))
         k_bw_ver_moe<5, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
-                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out);
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
     if (code_mask & (1u << 6))
         k_bw_ver_moe<6, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
-                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out);
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
+    if (code_mask & (1u << 7))
+        k_bw_ver_moe<7, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
     if (code_mask & (1u << 8))
         k_bw_ver_moe<8, DN, NS><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, ws.perm, ws.tile_e,
-                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out);
+                                                     ws.exp_start, ws.exp_cnt, ws.ntiles, top_k, rows, K, I_moe, x1, x2, x3, xs, out, e8p);
 }
 
 }  // namespace
@@ -969,7 +1038,7 @@ bool bw_verify_dense_use_x(const uint8_t* W, int code, int rows, int K,
 #else
     if (device < 0 || device >= 64) return false;
     if (N < 2 || N > kVerMaxN || rows < 1 || rows > kVerMaxRow || K < 256 || K > kVerMaxK || (K & 255) != 0) return false;
-    if (code != 3 && code != 4 && code != 5 && code != 6 && code != 8) return false;
+    if (code != 2 && code != 3 && code != 4 && code != 5 && code != 6 && code != 8) return false;
     if (!bw::win_tc_on(device)) return false;
     const BwVerifyWs& ws = g_ws[device];
     if (!ws.inited) return false;
@@ -1009,10 +1078,14 @@ bool bw_verify_dense_use_x(const uint8_t* W, int code, int rows, int K,
         if (ns >= 3) launch_dense_wire_ns<4, 3>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
         else if (ns == 2) launch_dense_wire_ns<4, 2>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
         else launch_dense_wire_ns<4, 1>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
-    } else {
+    } else if (code == 3) {
         if (ns >= 3) launch_dense_wire_ns<3, 3>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
         else if (ns == 2) launch_dense_wire_ns<3, 2>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
         else launch_dense_wire_ns<3, 1>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
+    } else {
+        if (ns >= 3) launch_dense_wire_ns<2, 3>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
+        else if (ns == 2) launch_dense_wire_ns<2, 2>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
+        else launch_dense_wire_ns<2, 1>(W, rows, K, N, ws, dst, stride, zstride, nz, s);
     }
 
     if (nz > 1) {
@@ -1074,12 +1147,14 @@ bool bw_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
     if (N < 2 || N > kVerMaxN || P > kVerMaxP || n_exp > kVerMaxExp || D > 2048 || I_moe > 2048) return false;
     if ((D & 255) != 0 || (I_moe & 255) != 0) return false;
     const unsigned dn_mask = (dn_code_mask != 0u) ? dn_code_mask : gu_code_mask;
-    // Supported fast verify codes: S3_K (3), S4_K (4), S5_K (5), S6_K (6), S8_K (8).
-    constexpr unsigned kSupported = (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 8);
+    // Supported fast verify codes: S1.5 (1), S2_K (2), S3_K (3), S4_K (4), S5_K (5), S6_K (6), S2_E8P (7), S8_K (8).
+    constexpr unsigned kSupported = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
     if (gu_code_mask == 0u || ((gu_code_mask | dn_mask) & ~kSupported) != 0u) return false;
     if (!bw::win_tc_on(device)) return false;
     const BwVerifyWs& ws = g_ws[device];
     if (!ws.inited) return false;
+    const uint32_t* e8p = ((gu_code_mask | dn_mask) & (1u << 7)) ? moe_e8p_table_dev(device) : nullptr;
+    if (((gu_code_mask | dn_mask) & (1u << 7)) && !e8p) return false;
 
     const int ns = bw::win_tc_ns(device);
     // 1. Deduplicate P <= 128 pairs into distinct active experts
@@ -1091,15 +1166,15 @@ bool bw_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
     if (ns >= 3) {
         launch_split_act<3>(d_xr, gu_groups, ws.mx1, ws.mx2, ws.mx3, ws.mxs, s);
         launch_moe_codes<false, 3>(gu_code_mask, ws, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I_moe, D, I_moe,
-                                   ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_gu, s);
+                                   ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_gu, e8p, s);
     } else if (ns == 2) {
         launch_split_act<2>(d_xr, gu_groups, ws.mx1, ws.mx2, ws.mx3, ws.mxs, s);
         launch_moe_codes<false, 2>(gu_code_mask, ws, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I_moe, D, I_moe,
-                                   ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_gu, s);
+                                   ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_gu, e8p, s);
     } else {
         launch_split_act<1>(d_xr, gu_groups, ws.mx1, ws.mx2, ws.mx3, ws.mxs, s);
         launch_moe_codes<false, 1>(gu_code_mask, ws, sec4, desc, layer_base, slab_ptrs, P, top_k, 2 * I_moe, D, I_moe,
-                                   ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_gu, s);
+                                   ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_gu, e8p, s);
     }
 
     // 3. SwiGLU + sxd divide + FWHT-128 -> float d_act[P][I_moe]
@@ -1110,15 +1185,15 @@ bool bw_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
     if (ns >= 3) {
         launch_split_act<3>(d_act, dn_groups, ws.mx1, ws.mx2, ws.mx3, ws.mxs, s);
         launch_moe_codes<true, 3>(dn_mask, ws, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I_moe, I_moe,
-                                  ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_ye, s);
+                                  ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_ye, e8p, s);
     } else if (ns == 2) {
         launch_split_act<2>(d_act, dn_groups, ws.mx1, ws.mx2, ws.mx3, ws.mxs, s);
         launch_moe_codes<true, 2>(dn_mask, ws, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I_moe, I_moe,
-                                  ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_ye, s);
+                                  ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_ye, e8p, s);
     } else {
         launch_split_act<1>(d_act, dn_groups, ws.mx1, ws.mx2, ws.mx3, ws.mxs, s);
         launch_moe_codes<true, 1>(dn_mask, ws, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I_moe, I_moe,
-                                  ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_ye, s);
+                                  ws.mx1, ws.mx2, ws.mx3, ws.mxs, d_ye, e8p, s);
     }
     return true;
 #endif

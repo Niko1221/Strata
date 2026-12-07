@@ -1,17 +1,18 @@
-// src/q4lite/q4_bw.hpp - Per-device NVIDIA Blackwell (sm_120 / sm_120a) guard, SKU table,
-// granular feature switches, and Blackwell PTX/L2 primitives for strata-q4-lite.
+// src/q4lite/q4_bw.hpp - Per-device multi-gen NVIDIA (Volta sm_70 / Turing sm_75 / Ampere sm_80,sm_86 /
+// Ada sm_89 / Hopper sm_90 / Blackwell sm_120,sm_120a) guard, SKU table, granular feature switches,
+// and PTX/L2 primitives for strata-q4-lite.
 //
-// ALL Blackwell optimizations are OFF by default behind STRATA_BW_Q4=1:
-//   - STRATA_BW_Q4 unset or 0: 100% unchanged stock 0.1.75.1 code path on every card.
-//   - STRATA_BW_Q4=1 STRATA_BW_Q4_EXACT=1: exact/lossless mode (100% bit-identical greedy
-//     output vs STRATA_BW_Q4=0 on the same prompts).
-//   - STRATA_BW_Q4=1 (without _EXACT=1): fast mode (lossless + approved fast paths).
+// ALL optimizations are OFF by default behind STRATA_BW_Q4=1 or STRATA_NV_Q4=1:
+//   - Both STRATA_BW_Q4 and STRATA_NV_Q4 unset/0: 100% unchanged stock 0.1.75.1 code path on every card.
+//   - STRATA_BW_Q4_EXACT=1 or STRATA_NV_Q4_EXACT=1: exact/lossless mode (100% bit-identical greedy
+//     output vs switch off on the same prompts).
+//   - STRATA_BW_Q4=1 / STRATA_NV_Q4=1 (without _EXACT=1): fast mode (lossless + approved fast paths).
 //   - Granular kill switches: STRATA_BW_Q4_<SUB>=0/1 (WAVE, ACT_Q8, S8F, VHEAD, PDL, L2,
 //     ELASTIC, LRU, PF_I8, CUBLASLT, GDN_BF16, GDN_WY, QSA_256K, QSA_FP8, SEALKV, MTP_Q8,
-//     MTP_TREE, BATCH_GRAPH).
-//   - Per-CUDA-device matching: requires sm_120 (major == 12 && minor == 0, NOT sm_121) AND
-//     explicitly verified SKU (RTX PRO 6000, RTX 5090, RTX 5080, RTX 5070 Ti; desktop only,
-//     non-Laptop), or STRATA_BW_Q4_ALLOW_UNPROVEN_SM120=1 for dev testing on other sm_120 SKUs.
+//     MTP_TREE, BATCH_GRAPH, etc.).
+//   - Per-CUDA-device matching: verifies compute capability, SKU name, SM count, and VRAM size
+//     (desktop/datacenter only, non-Laptop; strictly excludes sm_121), or
+//     STRATA_BW_Q4_ALLOW_UNPROVEN_SM120=1 for dev testing on other sm_120 SKUs.
 #pragma once
 
 #include <cuda_runtime.h>
@@ -32,30 +33,52 @@ constexpr uint64_t kGiB = 1024ULL * kMiB;
 
 enum class BwSku : uint8_t {
     None = 0,
+    // Blackwell (sm_120)
     RtxPro6000 = 1,
     Rtx5090 = 2,
     Rtx5080 = 3,
     Rtx5070Ti = 4,
     UnprovenSm120 = 5,
+    // Hopper (sm_90)
+    HopperH100 = 6,
+    // Ada Lovelace (sm_89)
+    Rtx6000Ada = 7,
+    Rtx4090 = 8,
+    Rtx4080 = 9,
+    Rtx4070Class = 10,
+    // Ampere (sm_80 / sm_86)
+    AmpereA100 = 11,
+    RtxA6000 = 12,
+    Rtx3090Class = 13,
+    Rtx3080_3060Class = 14,
+    Rtx3070Class = 15,
+    // Turing (sm_75)
+    TuringRtx20Class = 16,
+    // Volta (sm_70)
+    VoltaV100 = 17,
 };
 
 struct BwDeviceProfile {
-    bool enabled = false;        // true iff STRATA_BW_Q4=1 AND this CUDA device passed strict guard
-    bool exact = false;          // true iff STRATA_BW_Q4_EXACT=1
+    bool enabled = false;        // true iff (STRATA_BW_Q4=1 || STRATA_NV_Q4=1) AND this CUDA device passed strict guard
+    bool exact = false;          // true iff STRATA_BW_Q4_EXACT=1 || STRATA_NV_Q4_EXACT=1
     BwSku sku = BwSku::None;
     const char* sku_name = "none";
     int device = -1;
+    int cc_major = 0;
+    int cc_minor = 0;
+    bool has_tc_sm80 = false;    // sm_80+: m16n8k32 INT8 TC, m16n8k16 BF16/FP16 TC, ldmatrix, cp.async
+    bool has_pdl_sm90 = false;   // sm_90+: griddepcontrol PDL
     int sm_count = 0;
     uint64_t vram_bytes = 0;
     uint32_t l2_bytes = 0;
     uint32_t l2_persist_pin_bytes = 0;
-    int persistent_gemm_ctas = 0;      // Exact 2 * sm_count (376 / 340 / 168 / 140)
-    int gdn_wy_tiles_per_head = 2;     // 6 (PRO 6000 -> 192 CTAs), 5 (5090 -> 160), 3 (5080/5070Ti -> 96)
-    int gdn_tc_ntl = 2;                // Power-of-2 NTL for q4_gdn_tc (4 -> 128 CTAs, 8 -> 256 CTAs)
+    int persistent_gemm_ctas = 0;      // Exact 2 * sm_count
+    int gdn_wy_tiles_per_head = 2;     // WY tiles per head tuned to SM count
+    int gdn_tc_ntl = 2;                // Power-of-2 NTL for q4_gdn_tc (1, 2, 4, or 8)
     int prefill_chunk_tokens = 1024;
     int verify_tree_width = 16;
     int batch_max_slots = 64;
-    bool allow_qp_full = false;        // true on 96 GB PRO 6000 where full packed S8_K fits easily
+    bool allow_qp_full = false;        // true on >=48 GB cards where full packed S8_K fits easily
 };
 
 inline bool env_flag_set(const char* name, bool dflt) {
@@ -108,8 +131,8 @@ inline const BwDeviceProfile& device_profile(int dev) {
         if (!inited[dev]) {
             BwDeviceProfile p{};
             p.device = dev;
-            const bool req = env_flag_set("STRATA_BW_Q4", false);
-            const bool exact = env_flag_set("STRATA_BW_Q4_EXACT", false);
+            const bool req = env_flag_set("STRATA_BW_Q4", false) || env_flag_set("STRATA_NV_Q4", false);
+            const bool exact = env_flag_set("STRATA_BW_Q4_EXACT", false) || env_flag_set("STRATA_NV_Q4_EXACT", false);
             p.exact = exact;
 
             if (req) {
@@ -122,6 +145,12 @@ inline const BwDeviceProfile& device_profile(int dev) {
                     const uint32_t l2 = static_cast<uint32_t>(dp.l2CacheSize);
                     const bool is_laptop = str_icontains(dp.name, "Laptop") || str_icontains(dp.name, "Mobile") || str_icontains(dp.name, "Max-Q");
                     const bool is_sm120 = (maj == 12 && minr == 0);   // Strictly sm_120, NOT sm_121!
+                    const bool is_sm90  = (maj == 9  && minr == 0);
+                    const bool is_sm89  = (maj == 8  && minr == 9);
+                    const bool is_sm86  = (maj == 8  && minr == 6);
+                    const bool is_sm80  = (maj == 8  && minr == 0);
+                    const bool is_sm75  = (maj == 7  && minr == 5);
+                    const bool is_sm70  = (maj == 7  && minr == 0);
 
                     BwSku matched = BwSku::None;
                     if (is_sm120 && !is_laptop) {
@@ -138,11 +167,63 @@ inline const BwDeviceProfile& device_profile(int dev) {
                         }
                     } else if (is_sm120 && env_flag_set("STRATA_BW_Q4_ALLOW_UNPROVEN_SM120", false)) {
                         matched = BwSku::UnprovenSm120;
+                    } else if (is_sm90 && !is_laptop) {
+                        if ((str_icontains(dp.name, "H100") || str_icontains(dp.name, "H200")) && sms >= 110 && sms <= 136 && vram >= 72ULL * kGiB) {
+                            matched = BwSku::HopperH100;
+                        }
+                    } else if (is_sm89 && !is_laptop) {
+                        if ((str_icontains(dp.name, "6000 Ada") || str_icontains(dp.name, "L40")) && sms >= 136 && sms <= 146 && vram >= 44ULL * kGiB) {
+                            matched = BwSku::Rtx6000Ada;
+                        } else if (str_icontains(dp.name, "4090") && sms >= 112 && sms <= 132 && vram >= 22ULL * kGiB && vram <= 28ULL * kGiB) {
+                            matched = BwSku::Rtx4090;
+                        } else if (str_icontains(dp.name, "4080") && sms >= 72 && sms <= 84 && vram >= 14ULL * kGiB && vram <= 18ULL * kGiB) {
+                            matched = BwSku::Rtx4080;
+                        } else if ((str_icontains(dp.name, "4070 Ti") && sms >= 58 && sms <= 70 && vram >= 11ULL * kGiB && vram <= 18ULL * kGiB) ||
+                                   (str_icontains(dp.name, "4070") && sms >= 44 && sms <= 60 && vram >= 11ULL * kGiB && vram <= 18ULL * kGiB) ||
+                                   (str_icontains(dp.name, "4060 Ti") && sms >= 32 && sms <= 38 && vram >= 14ULL * kGiB && vram <= 18ULL * kGiB)) {
+                            matched = BwSku::Rtx4070Class;
+                        }
+                    } else if (is_sm80 && !is_laptop) {
+                        if (str_icontains(dp.name, "A100") && sms >= 100 && sms <= 112 && vram >= 36ULL * kGiB) {
+                            matched = BwSku::AmpereA100;
+                        }
+                    } else if (is_sm86 && !is_laptop) {
+                        if (str_icontains(dp.name, "A6000") && sms >= 80 && sms <= 88 && vram >= 44ULL * kGiB) {
+                            matched = BwSku::RtxA6000;
+                        } else if (((str_icontains(dp.name, "3090") && sms >= 80 && sms <= 86) ||
+                                    (str_icontains(dp.name, "A5000") && sms >= 60 && sms <= 68)) &&
+                                   vram >= 22ULL * kGiB && vram <= 28ULL * kGiB) {
+                            matched = BwSku::Rtx3090Class;
+                        } else if ((str_icontains(dp.name, "3080 Ti") && sms >= 76 && sms <= 84 && vram >= 11ULL * kGiB && vram <= 14ULL * kGiB) ||
+                                   (str_icontains(dp.name, "3080") && sms >= 64 && sms <= 74 && vram >= 9ULL * kGiB && vram <= 14ULL * kGiB) ||
+                                   (str_icontains(dp.name, "3060") && !str_icontains(dp.name, "3060 Ti") && sms >= 26 && sms <= 32 && vram >= 11ULL * kGiB && vram <= 14ULL * kGiB)) {
+                            matched = BwSku::Rtx3080_3060Class;
+                        } else if ((str_icontains(dp.name, "3070") || str_icontains(dp.name, "3060 Ti")) && sms >= 36 && sms <= 50 && vram >= 7ULL * kGiB && vram <= 10ULL * kGiB) {
+                            matched = BwSku::Rtx3070Class;
+                        }
+                    } else if (is_sm75 && !is_laptop) {
+                        if ((str_icontains(dp.name, "2080 Ti") && sms >= 64 && sms <= 72 && vram >= 10ULL * kGiB && vram <= 13ULL * kGiB) ||
+                            (str_icontains(dp.name, "2080") && sms >= 44 && sms <= 52 && vram >= 7ULL * kGiB && vram <= 10ULL * kGiB) ||
+                            (str_icontains(dp.name, "2070") && sms >= 34 && sms <= 44 && vram >= 7ULL * kGiB && vram <= 10ULL * kGiB) ||
+                            (str_icontains(dp.name, "2060") && sms >= 28 && sms <= 38 && vram >= 5ULL * kGiB && vram <= 13ULL * kGiB) ||
+                            ((str_icontains(dp.name, "RTX 6000") || str_icontains(dp.name, "RTX 8000") ||
+                              str_icontains(dp.name, "RTX 5000") || str_icontains(dp.name, "T4")) &&
+                             sms >= 38 && sms <= 76 && vram >= 14ULL * kGiB && vram <= 50ULL * kGiB)) {
+                            matched = BwSku::TuringRtx20Class;
+                        }
+                    } else if (is_sm70 && !is_laptop) {
+                        if (str_icontains(dp.name, "V100") && sms >= 76 && sms <= 84 && vram >= 14ULL * kGiB && vram <= 36ULL * kGiB) {
+                            matched = BwSku::VoltaV100;
+                        }
                     }
 
                     if (matched != BwSku::None) {
                         p.enabled = true;
                         p.sku = matched;
+                        p.cc_major = maj;
+                        p.cc_minor = minr;
+                        p.has_tc_sm80 = (maj >= 8);
+                        p.has_pdl_sm90 = (maj >= 9);
                         p.sm_count = sms;
                         p.vram_bytes = vram;
                         p.l2_bytes = l2;
@@ -155,7 +236,7 @@ inline const BwDeviceProfile& device_profile(int dev) {
                                 p.sku_name = "RTX PRO 6000 Blackwell";
                                 p.l2_persist_pin_bytes = std::min<uint32_t>(96u * 1048576u, (l2 * 3u) / 4u);
                                 p.gdn_wy_tiles_per_head = 6;   // 6 * 32 = 192 CTAs
-                                p.gdn_tc_ntl = 8;              // 8 * 32 = 256 CTAs (or 4 -> 128)
+                                p.gdn_tc_ntl = 8;              // 8 * 32 = 256 CTAs
                                 p.prefill_chunk_tokens = 4096;
                                 p.allow_qp_full = true;
                                 break;
@@ -191,24 +272,132 @@ inline const BwDeviceProfile& device_profile(int dev) {
                                 p.prefill_chunk_tokens = vram >= 28ULL * kGiB ? 2048 : 1024;
                                 p.allow_qp_full = vram >= 80ULL * kGiB;
                                 break;
+                            case BwSku::HopperH100:
+                                p.sku_name = "NVIDIA Hopper H100/H200";
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(48u * 1048576u, (l2 * 3u) / 4u);
+                                p.gdn_wy_tiles_per_head = 4;
+                                p.gdn_tc_ntl = 4;
+                                p.prefill_chunk_tokens = 4096;
+                                p.allow_qp_full = true;
+                                break;
+                            case BwSku::Rtx6000Ada:
+                                p.sku_name = "NVIDIA RTX 6000 Ada / L40";
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(72u * 1048576u, (l2 * 3u) / 4u);
+                                p.gdn_wy_tiles_per_head = 5;   // 5 * 32 = 160 CTAs (142 SMs)
+                                p.gdn_tc_ntl = 4;              // 4 * 32 = 128 CTAs
+                                p.prefill_chunk_tokens = 2048;
+                                p.allow_qp_full = true;
+                                break;
+                            case BwSku::Rtx4090:
+                                p.sku_name = "GeForce RTX 4090";
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(54u * 1048576u, (l2 * 3u) / 4u);
+                                p.gdn_wy_tiles_per_head = 4;   // 4 * 32 = 128 CTAs (128 SMs)
+                                p.gdn_tc_ntl = 2;              // 2 * 32 = 64 CTAs (2x less k/q/T/P traffic; optimal on 4090)
+                                p.prefill_chunk_tokens = 1024;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::Rtx4080:
+                                p.sku_name = "GeForce RTX 4080";
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(48u * 1048576u, (l2 * 3u) / 4u);
+                                p.gdn_wy_tiles_per_head = 3;   // 3 * 32 = 96 CTAs (76-80 SMs)
+                                p.gdn_tc_ntl = 2;              // 2 * 32 = 64 CTAs
+                                p.prefill_chunk_tokens = 1024;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::Rtx4070Class:
+                                p.sku_name = "GeForce RTX 4070/4060 Ti Ada";
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(32u * 1048576u, (l2 * 3u) / 4u);
+                                p.gdn_wy_tiles_per_head = 2;   // 2 * 32 = 64 CTAs (34-66 SMs)
+                                p.gdn_tc_ntl = (sms >= 56) ? 2 : 1;
+                                p.prefill_chunk_tokens = (vram >= 14ULL * kGiB) ? 1024 : 512;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::AmpereA100:
+                                p.sku_name = "NVIDIA A100 Ampere";
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(30u * 1048576u, (l2 * 3u) / 4u);
+                                p.gdn_wy_tiles_per_head = 4;
+                                p.gdn_tc_ntl = 4;
+                                p.prefill_chunk_tokens = 2048;
+                                p.allow_qp_full = (vram >= 44ULL * kGiB);
+                                break;
+                            case BwSku::RtxA6000:
+                                p.sku_name = "NVIDIA RTX A6000 Ampere";
+                                p.l2_persist_pin_bytes = 0u;   // 6 MiB L2: keep L2 fully dynamic for activations & KV
+                                p.gdn_wy_tiles_per_head = 3;   // 96 CTAs (84 SMs)
+                                p.gdn_tc_ntl = 2;              // 64 CTAs
+                                p.prefill_chunk_tokens = 1024;
+                                p.allow_qp_full = true;
+                                break;
+                            case BwSku::Rtx3090Class:
+                                p.sku_name = "GeForce RTX 3090 / A5000";
+                                p.l2_persist_pin_bytes = 0u;   // 6 MiB L2: do not pin 60 MiB GDN state in 6 MiB L2!
+                                p.gdn_wy_tiles_per_head = (sms >= 80) ? 3 : 2;
+                                p.gdn_tc_ntl = 2;              // 64 CTAs (64-84 SMs)
+                                p.prefill_chunk_tokens = 1024;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::Rtx3080_3060Class:
+                                p.sku_name = "GeForce RTX 3080/3060 Ampere";
+                                p.l2_persist_pin_bytes = 0u;   // 3-6 MiB L2: keep dynamic
+                                p.gdn_wy_tiles_per_head = (sms >= 64) ? 2 : 1;
+                                p.gdn_tc_ntl = (sms >= 64) ? 2 : 1;
+                                p.prefill_chunk_tokens = (sms >= 64) ? 512 : 256;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::Rtx3070Class:
+                                p.sku_name = "GeForce RTX 3070/3060 Ti Ampere";
+                                p.l2_persist_pin_bytes = 0u;   // 4 MiB L2: keep dynamic
+                                p.gdn_wy_tiles_per_head = 2;
+                                p.gdn_tc_ntl = 1;
+                                p.prefill_chunk_tokens = 256;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::TuringRtx20Class:
+                                p.sku_name = "NVIDIA Turing RTX 20 / T4";
+                                p.l2_persist_pin_bytes = 0u;
+                                p.gdn_wy_tiles_per_head = 2;
+                                p.gdn_tc_ntl = 1;
+                                p.prefill_chunk_tokens = (vram >= 20ULL * kGiB) ? 1024 : 256;
+                                p.allow_qp_full = false;
+                                break;
+                            case BwSku::VoltaV100:
+                                p.sku_name = "NVIDIA Volta Tesla V100";
+                                p.l2_persist_pin_bytes = 0u;
+                                p.gdn_wy_tiles_per_head = 2;
+                                p.gdn_tc_ntl = 1;
+                                p.prefill_chunk_tokens = (vram >= 20ULL * kGiB) ? 1024 : 512;
+                                p.allow_qp_full = false;
+                                break;
                             default:
                                 break;
                         }
-                        if (p.l2_persist_pin_bytes == 0 && l2 > 0) p.l2_persist_pin_bytes = l2 / 2u;
+                        // Hardware-clamp persisting L2 window to device limits so cudaDeviceSetLimit never fails
+                        if (p.l2_persist_pin_bytes > 0) {
+                            if (dp.persistingL2CacheMaxSize > 0) {
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(p.l2_persist_pin_bytes, static_cast<uint32_t>(dp.persistingL2CacheMaxSize));
+                            } else {
+                                p.l2_persist_pin_bytes = 0;
+                            }
+                            if (dp.accessPolicyMaxWindowSize > 0) {
+                                p.l2_persist_pin_bytes = std::min<uint32_t>(p.l2_persist_pin_bytes, static_cast<uint32_t>(dp.accessPolicyMaxWindowSize));
+                            }
+                        }
                         std::fprintf(stderr,
-                            "q4lite bw: STRATA_BW_Q4=1 active (%s mode) on device %d: %s (%s, sm_%d%d, %d SMs, %.1f GiB, L2 %.0f MiB, wave=%d CTAs)\n",
+                            "q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4=1 active (%s mode) on device %d: %s (%s, sm_%d%d, %d SMs, %.1f GiB, L2 %.0f MiB, pin %.0f MiB, tc80=%d, wave=%d CTAs)\n",
                             exact ? "EXACT" : "FAST", dev, p.sku_name, dp.name, maj, minr, sms,
                             static_cast<double>(vram) / static_cast<double>(kGiB),
                             static_cast<double>(l2) / static_cast<double>(kMiB),
+                            static_cast<double>(p.l2_persist_pin_bytes) / static_cast<double>(kMiB),
+                            p.has_tc_sm80 ? 1 : 0,
                             p.persistent_gemm_ctas);
                     } else {
                         std::fprintf(stderr,
-                            "q4lite bw: STRATA_BW_Q4=1 refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB): unsupported card, running stock path\n",
+                            "q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4=1 refused on device %d (%s, sm_%d%d, %d SMs, %.1f GiB): unsupported card, running stock path\n",
                             dev, dp.name, maj, minr, sms, static_cast<double>(vram) / static_cast<double>(kGiB));
                     }
                 } else {
                     (void)cudaGetLastError();
-                    std::fprintf(stderr, "q4lite bw: STRATA_BW_Q4=1 refused on device %d (cudaGetDeviceProperties failed): running stock path\n", dev);
+                    std::fprintf(stderr, "q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4=1 refused on device %d (cudaGetDeviceProperties failed): running stock path\n", dev);
                 }
             }
             profiles[dev] = p;
@@ -234,15 +423,15 @@ inline bool sub_lossless_on(int dev, const char* env_name, bool default_on = tru
 inline bool sub_fast_on(int dev, const char* env_name, bool default_in_fast = true) {
     const auto& p = device_profile(dev);
     if (!p.enabled) return false;
-    if (p.exact) return false;   // NEVER run non-bit-exact paths when STRATA_BW_Q4_EXACT=1!
+    if (p.exact) return false;   // NEVER run non-bit-exact paths when STRATA_BW_Q4_EXACT=1 / STRATA_NV_Q4_EXACT=1!
     return env_flag_set(env_name, default_in_fast);
 }
 
 // Stage 1 switches
 inline bool vhead_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", true); }
 inline bool vhead_forced(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_VHEAD", false); }
-inline bool pdl_on(int dev = -1)       { return sub_lossless_on(dev, "STRATA_BW_Q4_PDL", true); }
-inline bool l2_on(int dev = -1)        { return sub_lossless_on(dev, "STRATA_BW_Q4_L2", true); }
+inline bool pdl_on(int dev = -1)       { return device_profile(dev).has_pdl_sm90 && sub_lossless_on(dev, "STRATA_BW_Q4_PDL", true); }
+inline bool l2_on(int dev = -1)        { return device_profile(dev).l2_persist_pin_bytes > 0 && sub_lossless_on(dev, "STRATA_BW_Q4_L2", true); }
 inline bool elastic_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_ELASTIC", true); }
 inline bool lru_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_LRU", true); }         // FAST only so EXACT N=1 and N=64 stay 100% identical on partial-VRAM!
 inline bool wave_exact_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_WAVE", true); }   // bit-exact grid sizing (e.g. k_fused)
@@ -252,13 +441,13 @@ inline bool s8f_on(int dev = -1)       { return sub_fast_on(dev, "STRATA_BW_Q4_S
 
 // Stage 2 switches (prefill TC, WY GDN, 256K QSA, SealKV)
 // NOTE: PF_I8 (2-stage cp.async + 0x4B400000 exact I2F + qp reuse) and GDN_WY (<=49 KiB compact SMEM
-//       with exact NP=3 FP16x3 arithmetic) are 0.0 ULP bit-identical to stock -> ON in BOTH EXACT and FAST!
-inline bool pf_i8_bw_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_PF_I8", true); }  // 2-stage cp.async + exact 0x4B400000 I2F + qp reuse
-inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_CUBLASLT", true); }   // dlopen libcublasLt FP8 dense trunk prefill (FAST only)
-inline bool gdn_wy_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_WY", true); } // <=49 KiB SMEM (2 CTAs/SM) + 192/160/96 WY CTAs (NP=3 exact!)
-inline bool gdn_bf16_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", true); }    // 1-pass FP16 TC GDN scan in FAST (3x fewer MMAs, verified 0 KL drift in #891; kill: =0)
+//       with exact NP=3 FP16x3 arithmetic) are 0.0 ULP bit-identical to stock -> ON in BOTH EXACT and FAST on sm_80+!
+inline bool pf_i8_bw_on(int dev = -1)  { return device_profile(dev).has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_PF_I8", true); }  // 2-stage cp.async + exact 0x4B400000 I2F + qp reuse
+inline bool cublaslt_on(int dev = -1)  { return sub_fast_on(dev, "STRATA_BW_Q4_CUBLASLT", true); }   // dlopen libcublasLt FP16->FP32 dense trunk prefill (FAST only)
+inline bool gdn_wy_on(int dev = -1)    { return device_profile(dev).has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_GDN_WY", true); } // <=49 KiB SMEM + SM-tuned WY CTAs (NP=3 exact!)
+inline bool gdn_bf16_on(int dev = -1)  { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_GDN_BF16", true); }    // 1-pass FP16 TC GDN scan in FAST (3x fewer MMAs, verified 0 KL drift in #891; kill: =0)
 inline bool qsa_256k_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_QSA_256K", true); } // TK_PER_MAX=66 register top-k
-inline bool qsa_fp8_on(int dev = -1)   { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", false); }    // opt-in FP8 E4M3 two-pass scorer (TC qsa_block_scores_tc wins <=64K!)
+inline bool qsa_fp8_on(int dev = -1)   { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_QSA_FP8", false); }    // opt-in FP8 E4M3 two-pass scorer (TC qsa_block_scores_tc wins <=64K!)
 inline bool sealkv_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_SEALKV", true); }     // Seal4 / Seal2 KV codec
 
 // Stage 3 switches (Zero-Doorbell MTP/Tree, graphed C32/C64)
@@ -268,27 +457,34 @@ inline bool mtp_q8_on(int dev = -1)    { return sub_lossless_on(dev, "STRATA_BW_
 inline bool mtp_tree_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_TREE", true); } // 1-graph verify+commit + Zero-Doorbell MTP/Tree16
 inline bool batch_graph_on(int dev = -1){ return sub_lossless_on(dev, "STRATA_BW_Q4_BATCH_GRAPH", true); } // single-stream batched GDN/QSA + bucketed C8..C64 graphs
 
-// Stage 5B / 6 switches (100% Strata-native Blackwell sm_120 kernels)
-inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_SPLIT", true); } // 8-way split-CTA GDN decode/verify/commit (256 CTAs, bitwise identical)
-inline bool qsa_tc_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_QSA_TC", false); }       // Opt-in GQA-16 TC QSA prompt attention (stock attn is 7 ms faster on PRO 6000 & 0 KL drift!)
-inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", false); }        // Opt-in global-scale cublasLt INT8 (lossless FP16 cublasLt passes KL with ~600+ TFLOPS!)
+// Stage 5B / 6 switches (100% Strata-native kernels)
+inline bool gdn_split_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_GDN_SPLIT", true); } // 16-way split-CTA GDN decode/verify/commit (bitwise identical)
+inline bool qsa_tc_on(int dev = -1)    { return device_profile(dev).has_tc_sm80 && sub_fast_on(dev, "STRATA_BW_Q4_QSA_TC", false); }       // Opt-in GQA-16 TC QSA prompt attention (sm_80+)
+inline bool lt_i8_on(int dev = -1)     { return sub_fast_on(dev, "STRATA_BW_Q4_LT_I8", false); }        // Opt-in global-scale cublasLt INT8 (lossless FP16 cublasLt passes KL!)
 inline bool mtp_bpe_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_MTP_BPE", true); }   // 49,472-row BPE-frequency + special-token Q4_G64 MTP draft head (~51 MiB, lossless)
-inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", false); }       // Opt-in 1-slice INT8 TC activations on S4_K MoE (NS=2 keeps Golden KL +4.9% PASS & PAR C64 64/64!)
-inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_GROUP", false); } // Opt-in grouped MoE for N=2..16 (moe_gu saturates 170-188 SMs far better for small N!)
+inline bool pf_ns1_on(int dev = -1)    { return sub_fast_on(dev, "STRATA_BW_Q4_PF_NS1", false); }       // Opt-in 1-slice INT8 TC activations on S4_K MoE (NS=2 keeps Golden KL PASS & PAR C64 64/64!)
+inline bool win_group_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_GROUP", false); } // Opt-in grouped MoE for N=2..16
 
-// Stage 7/8 switches (fused HC prefill, adaptive MTP spec boost, 16GB host-expert prefill staging)
-inline bool hc_prefill_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HC_PF", true); }     // Fused prefill HC4 (bit-exact norm+rot/act+rot in EXACT; zero-u/zero-hn FP16 TC in FAST)
+// Stage 7/8 switches (fused HC prefill, adaptive MTP spec boost, partial-VRAM host-expert prefill staging)
+inline bool hc_prefill_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HC_PF", true); }     // Fused prefill HC4 (bit-exact norm+rot/act+rot in EXACT; zero-u/zero-hn FP16 TC in FAST on sm_80+)
 inline bool spec_boost_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_SPEC_BOOST", false) && !sub_lossless_on(dev, "STRATA_BW_Q4_FIXED_SPEC", false); } // Opt-in adaptive MTP K=4 (default OFF: K=2 is faster & 100% IDENTICAL)
-inline bool host_stage_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HOST_STAGE", true); } // H2D DMA staging of host-overflow MoE experts during prefill (16GB cards, bitwise identical)
+inline bool host_stage_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_HOST_STAGE", true); } // H2D DMA staging of host-overflow MoE experts during prefill (partial-VRAM cards, bitwise identical)
 
 // Stage 9 switches (1,000+ tok/s C1: native DFlash2, m=16 Hybrid Tree verify, m16n8k32 verify dense/MoE, Zero-Doorbell WHILE graph)
-inline bool df2_on(int dev = -1)        { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2", true); }        // Native DFlash2 sm_120 drafter reusing q4_vhead_bw
+inline bool df2_on(int dev = -1) {
+    const auto& p = device_profile(dev);
+    const bool arch_ok = (p.cc_major > 7) || (p.cc_major == 7 && p.cc_minor >= 5);   // sm_75+ Turing/Ampere/Ada/Hopper/Blackwell
+    return arch_ok && sub_lossless_on(dev, "STRATA_BW_Q4_DF2", true);
+}
 inline bool tree16_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_TREE16", false); }    // Opt-in m=16 Hybrid Tree (default off, matching Engine A; --tree 16 or STRATA_BW_Q4_TREE16=1 enables)
 inline bool adapt_tree_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_ADAPT_TREE", true); } // Adaptive Tree width (N=8 uncertain prose vs N=16 chained/suffix)
-inline bool win_tc_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_WIN_TC", true); }     // m16n8k32 INT8 TC N=2..16 verify (dense trunk + expert-dedup MoE)
+inline bool win_tc_on(int dev = -1)     { return device_profile(dev).has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_WIN_TC", true); }     // m16n8k32 INT8 TC N=2..16 verify (sm_80+: dense trunk + expert-dedup MoE)
 inline bool cond_loop_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_COND_LOOP", false); } // Opt-in fixed-N Zero-Doorbell WHILE loop (default off to allow adaptive N=8/16!)
 inline bool df2_chain_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2_CHAIN", false); } // Opt-in 2-block chained DFlash2 (default off: avoids unconditional 2nd block cost)
-inline bool wide_win_on(int dev = -1)   { return sub_lossless_on(dev, "STRATA_BW_Q4_WIDE_WIN", true) && device_profile(dev).vram_bytes >= 24ULL * kGiB; } // Wide-32/64 linear suffix verify (24+ GiB cards; 0 extra VRAM on 16 GB RTX 5080)
+inline bool wide_win_on(int dev = -1)   {
+    const auto& p = device_profile(dev);
+    return p.has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_WIDE_WIN", true) && p.vram_bytes >= 22ULL * kGiB;
+} // Wide-32/64 linear suffix verify (>=24 GB sm_80+ cards when VRAM headroom >= 512 MiB; 0 extra VRAM on 16 GB cards)
 inline int  win_tc_ns(int dev = -1) {
     const int ov = env_int_val("STRATA_BW_Q4_WIN_NS", 0);
     if (ov >= 1 && ov <= 3) return ov;

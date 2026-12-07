@@ -690,12 +690,13 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.lru.init(*m_, opt.device, 384ULL << 20, lerr);
     }
     if (I.lru.active() && N <= 4) I.lru.sync_residency(*m_, I.s);
-    // Stage 8: Lazily allocate double-buffered ping-pong GDDR7 stager on dedicated copy stream for 16GB partial-VRAM prefill
+    // Stage 8: Lazily allocate double-buffered ping-pong VRAM stager on dedicated copy stream for partial-VRAM prefill
     if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
         I.pf_stage_tried = true;
         size_t freeb = 0, totb = 0;
-        if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (320ULL << 20)) {
-            const size_t avail = freeb - (256ULL << 20);
+        // Keep >= 384 MiB free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM on 12-24 GB cards
+        if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (448ULL << 20)) {
+            const size_t avail = freeb - (384ULL << 20);
             const size_t nsl = static_cast<size_t>(c.n_layers) * static_cast<size_t>(c.n_exp);
             int want_nbuf = (avail >= (256ULL << 20)) ? 2 : 1;
             size_t cap = (want_nbuf == 2) ? (std::min<size_t>(256ULL << 20, avail / 2) & ~size_t(255))
@@ -715,7 +716,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 I.pf_stage_nbuf = want_nbuf;
                 I.pf_stage_cap = cap;
                 I.pf_slabs_n = nsl;
-                std::fprintf(stderr, "q4lite bw: async prefill host-expert DMA stager ready (%d x %.0f MiB GDDR7)\n", want_nbuf, cap / 1048576.0);
+                std::fprintf(stderr, "q4lite nv: async prefill host-expert DMA stager ready (%d x %.0f MiB VRAM)\n", want_nbuf, cap / 1048576.0);
             } else {
                 (void)cudaGetLastError();
                 if (I.s_copy) { cudaStreamDestroy(I.s_copy); I.s_copy = nullptr; }
@@ -782,6 +783,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
     };
     if (pf_stage_active) {
+        // Ensure prior multi-chunk forward()'s non-blocking compute stream has finished reading both staging buffers
+        // and d_pf_stage_slabs before s_copy overwrites them for layer 0 of this chunk!
+        cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[0], 0);
+        cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[1], 0);
         cudaMemcpy(I.h_pf_slabs_cur, m_->d_slab_ptrs, I.pf_slabs_n * sizeof(const uint8_t*), cudaMemcpyDeviceToHost);
         cudaMemcpyAsync(I.d_pf_stage_slabs, m_->d_slab_ptrs, I.pf_slabs_n * sizeof(const uint8_t*), cudaMemcpyDeviceToDevice, I.s_copy);
         enqueue_stage_layer(0, 0);   // overlap layer 0 DMA with embed + ple + hc_attn + gdn/attn + hc_mlp!
@@ -868,6 +873,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             bool fast_hc_done = false;
 #if !defined(STRATA_USE_HIP)
             if (!no_fuse && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
+                bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
                 hw.down.p && hw.down.code == 8 && hw.up.p && hw.up.code == 8 && (!hw.inject.p || hw.inject.code == 8)) {
                 gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);

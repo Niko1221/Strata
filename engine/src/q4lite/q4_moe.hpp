@@ -40,6 +40,8 @@ using Q8Blk = strata::ling32::gpu::Q8Blk;   // 64-wide Q8_1 block: int8 qs[64], 
 bool moe_init(int device = -1);
 // Replace the built-in E8P codebook by the file's sq.e8p_tables (2048 bytes on the host) for the current device; the two are identical in the shipped files.
 bool moe_set_e8p_table(const uint8_t* host_2048);
+// Device pointer to the 2048-byte (512 x u32) E8P codebook on `device` (initialises lazily if needed).
+const uint32_t* moe_e8p_table_dev(int device = -1);
 
 // y = x @ H128 per 128-block (the float-activation form of the experts' input).  x, y: [M, K] float, K % 128 == 0.
 void fwht128(const float* x, float* y, int M, int K, cudaStream_t s);
