@@ -355,7 +355,14 @@ class OwnFiles(unittest.TestCase):
             self.assertEqual({p["source"] for p in slots["shard1"]["pins"]}, {"Hugging Face ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF"})
             self.assertEqual(slots["shard1"]["pins"][0]["name"], F.GGUF_QUANTS[b]["shard1"][0])
         ud = {sl["role"]: sl for sl in sets[(F.FAMILY, "UD-IQ4_XS")]["slots"]}
-        self.assertEqual(len(ud["shard2"]["pins"]), 1)
+        # an Unsloth build takes its own table first, then the other two Unsloth publishes (IQ4_NL, Q5_1, Q8_0 go with any quant: qwen4_family.GGUF_PLE_SHARDS, same
+        # names, sizes and hashes as the pins the install checks); a GSQ-RCO build keeps only its own and the BF16 one (above)
+        published = [("Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 11_520_258_240), ("Qwen4-35B-A3B-UD-Q5_K_XL-00002-of-00002.gguf", 15_360_344_256),
+                     ("Qwen4-35B-A3B-UD-Q6_K_XL-00002-of-00002.gguf", 21_760_487_616)]
+        pins = ud["shard2"]["pins"]
+        self.assertEqual(pins[0]["name"], F.gguf_files("UD-IQ4_XS")["shard2"][0], "its own table first: it is what a missing table is downloaded as")
+        self.assertEqual(sorted((p["name"], p["size"]) for p in pins), sorted(published))
+        self.assertEqual({p["name"]: p["sha"] for p in pins}, {v[0]: v[2] for v in F.GGUF_PLE_SHARDS.values()})
         self.assertEqual({p["source"] for p in ud["shard1"]["pins"]}, {"Hugging Face " + F.GGUF_REPO})
 
     def test_the_scan_reports_no_gsq_set_where_the_install_would_refuse_it(self):

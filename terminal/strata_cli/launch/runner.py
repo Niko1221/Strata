@@ -763,7 +763,22 @@ def apply_user_defaults(cfg: dict, base: dict, defaults: dict) -> dict:
     return applied
 
 
-def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False) -> None:
+#: Where a launch copy records the thinking level its installed (base) config had when it was derived: a base config whose level has changed since (the Settings of
+#: the desktop app write the level into the installed config, #8146) is the newer choice, and the previous start's level is not carried over it.
+EFFORT_BASE_KEY = "ui_effort_base"
+
+
+def _effort_of(cfg: dict) -> dict:
+    return {k: cfg[k] for k in EFFORT_KEYS if k in cfg}
+
+
+def effort_moved(prev: dict | None, base: dict | None) -> bool:
+    """Has the installed config's thinking level been changed since `prev` (the last launch copy) was derived from it? False when `prev` has no record of it (an older launch copy)."""
+    stamp = (prev or {}).get(EFFORT_BASE_KEY)
+    return isinstance(stamp, dict) and isinstance(base, dict) and _effort_of(base) != stamp
+
+
+def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False, base: dict | None = None) -> None:
     """The Settings-view values a person saved in this launch's config since its last start (the web page writes into
     the very file `strata launch` wrote): their standing choices, kept in the rebuilt config like a hand-edit. A value the user
     defaults file put there last time (and nobody changed since) is not carried: the defaults file as it is now decides it (#5858)."""
@@ -780,7 +795,7 @@ def carry_settings(cfg: dict, prev: dict | None, effort_asked: bool = False) -> 
         if key == "lazy_load" and prev[key] and cfg.get("vision"):
             continue                                         # lazy loading is text-only; the page itself refuses it for a picture model
         cfg[key] = prev[key]
-    if not effort_asked:                                     # this launch says nothing about the thinking level: the one the last start ran with stays
+    if not effort_asked and not effort_moved(prev, base):    # this launch says nothing about the thinking level: the one the last start ran with stays (unless the installed config's level was changed since, #8146)
         for key in EFFORT_KEYS:
             if key in prev and not untouched_default(key):
                 cfg[key] = prev[key]
@@ -999,7 +1014,12 @@ def derive_config(base: dict, s: S.LaunchSettings, *, bool_flags: frozenset[str]
     from strata_control import draft_layer
     draft_layer.apply(cfg)                                   # "mtp": false (from the installed config too) never sits beside --mtp in the saved args (B10)
     apply_user_defaults(cfg, base, defaults or {})            # #5858: the user's run-defaults.json, below everything else
-    carry_settings(cfg, prev, effort_asked=bool(getattr(s, "effort", None) or getattr(s, "thinking", None)))      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name one)
+    carry_settings(cfg, prev, effort_asked=bool(getattr(s, "effort", None) or getattr(s, "thinking", None)), base=base)      # what the Settings view saved since the last start survives this launch (the thinking level too, unless --effort / --thinking name one)
+    stamp = _effort_of(base)
+    if stamp:
+        cfg[EFFORT_BASE_KEY] = stamp                            # what the installed config said when this copy was made (effort_moved)
+    else:
+        cfg.pop(EFFORT_BASE_KEY, None)
     for key, value in server_set.items():                    # an explicit value from this command line beats what an earlier start saved
         if value is None:
             cfg.pop(key, None)
