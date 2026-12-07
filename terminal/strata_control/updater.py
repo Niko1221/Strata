@@ -314,6 +314,18 @@ def _amd_card_names() -> list[str]:
         return []
 
 
+def _installed_model_cuda_devices(environ=None) -> list[int] | None:
+    """The NVIDIA cards (nvidia-smi numbers) the run config of an installed model names: the same config the update's test start uses (discover_run_config).  None when there is none or it
+    names no card; best effort, never raises."""
+    try:
+        path = discover_run_config(environ)
+        if path is None:
+            return None
+        return ec.cuda_devices_of_config(json.loads(Path(path).read_text(encoding="utf-8")))
+    except Exception:                                       # noqa: BLE001 - a card list that cannot be read leaves every card counted
+        return None
+
+
 def detect_hardware(environ=None) -> dict:
     """What the package choice depends on. Read-only probes of tools that are already installed (nvidia-smi, rocminfo, sysfs);
     ``STRATA_ENGINE_BACKEND`` overrides the backend like it does for a start. Anything unreadable is left empty, which the
@@ -331,6 +343,11 @@ def detect_hardware(environ=None) -> dict:
     if backend == "cuda":
         hw["nvidia_driver"] = ec.nvidia_driver_version()
         hw["cuda_archs"] = ec.cuda_archs_present()
+        if len(hw["cuda_archs"]) > 1:                          # several cards: the cards an installed model runs on decide the build (#8520), else every card counts
+            devices = _installed_model_cuda_devices(environ)
+            if devices:
+                hw["cuda_devices"] = devices
+                hw["cuda_archs"] = ec.narrow_archs(hw["cuda_archs"], devices)
     elif backend == "hip":
         hw["gfx"] = _gfx_names()
         hw["gpu_names"] = _amd_card_names()
