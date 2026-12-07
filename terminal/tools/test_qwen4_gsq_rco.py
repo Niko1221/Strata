@@ -403,5 +403,83 @@ class Notices(unittest.TestCase):
             self.assertFalse(any("not offered" in n.text for n in S._check_qwen4_gguf(s, vram_gb=24.0, ram_gb=64.0, vendor="nvidia")))
 
 
+class RunEnv(unittest.TestCase):
+    """STRATA_SPEC_COST=1 (the engine's cost-aware MTP window) is written into the run config of the three GSQ-RCO builds ONLY (row key "run_env"): the Unsloth builds and the .strata builds get nothing."""
+
+    def test_only_the_gsq_rows_carry_it(self):
+        for b in GSQ:
+            self.assertEqual(F.gguf_run_env(b), {"STRATA_SPEC_COST": "1"}, b)
+        for b in UD + F.BUILDS + (None, "no-such-build"):
+            self.assertEqual(F.gguf_run_env(b), {}, b)
+        self.assertEqual({b for b, row in F.GGUF_QUANTS.items() if row.get("run_env")}, set(GSQ))
+        self.assertEqual(F.RUN_ENV_KEYS, frozenset({"STRATA_SPEC_COST"}))
+
+    def test_a_copy_not_the_row_is_returned(self):
+        F.gguf_run_env("GSQ-RCO-IQ2_S")["STRATA_SPEC_COST"] = "0"
+        self.assertEqual(F.gguf_run_env("GSQ-RCO-IQ2_S"), {"STRATA_SPEC_COST": "1"})
+
+    def test_adopt_writes_it_for_a_gsq_build_and_nothing_for_an_unsloth_build(self):
+        from strata_cli.launch import adopt
+        for b in UD + GSQ:
+            with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
+                td = Path(td)
+                folder = td / "models" / F.FAMILY
+                folder.mkdir(parents=True)
+                for name in (F.gguf_trunk_view(b), F.gguf_files(b)["shard2"][0], F.GGUF_FILES["mmproj"][0]):
+                    (folder / name).write_bytes(b"x")
+                (folder / F.gguf_mtp_rt_name(b)).mkdir()
+                tag = F.model_key(b)
+                tok = td / "packs" / tag / "tokenizer"
+                tok.mkdir(parents=True)
+                (tok / "tokenizer.json").write_text("{}", encoding="utf-8")
+                cfg, problems = adopt.plan(family=F.FAMILY, model=b, model_dir=folder, data_dir=td, src=td, context=32768, kv=None, model_name=tag, family_def={}, log=td / "x.log",
+                                           backend="cuda", pack_name=tag)
+                self.assertEqual(problems, [])
+                if b in GSQ:
+                    self.assertEqual(cfg["env"], {"STRATA_SPEC_COST": "1"})
+                else:
+                    self.assertNotIn("env", cfg)
+
+    def test_the_install_step_writes_it_into_the_config_it_writes(self):
+        text = Path(setup.__file__).read_text(encoding="utf-8")
+        gguf = text[text.index("def install_qwen4_gguf("):text.index("def install_qwen4(")]
+        self.assertIn("run_env = qwen4_family.gguf_run_env(model)", gguf)
+        self.assertIn('cfg["env"] = {**(cfg.get("env") or {}), **run_env}', gguf)
+        self.assertLess(gguf.index("run_env = qwen4_family.gguf_run_env(model)"), gguf.index("write_setup_config(cfg_path, cfg"))
+
+    def test_a_setup_run_again_keeps_the_persons_own_value(self):
+        new = {"model_name": "qwen4-35b-a3b-gsq-rco-iq2_s", "env": {"STRATA_SPEC_COST": "1"}}
+        old = {"env": {"STRATA_SPEC_COST": "0", "STRATA_PERSONS_OWN": "5"}}
+        kept = setup.carry_over(old, new)
+        self.assertEqual(new["env"], {"STRATA_SPEC_COST": "0", "STRATA_PERSONS_OWN": "5"})                     # the person's 0 wins over the 1 this run generated, their own entry stays
+        self.assertIn("env STRATA_SPEC_COST", kept)
+        new = {"model_name": "qwen4-35b-a3b-gsq-rco-iq2_s", "env": {"STRATA_SPEC_COST": "1"}}
+        setup.carry_over({"env": {"STRATA_SPEC_COST": "1"}}, new)                                              # the value setup wrote itself: nothing to keep
+        self.assertEqual(new["env"], {"STRATA_SPEC_COST": "1"})
+        new = {"model_name": "qwen4-35b-a3b-gsq-rco-iq2_s", "env": {"STRATA_SPEC_COST": "1"}}
+        setup.carry_over({}, new)                                                                              # a config without an env section: the generated one stands
+        self.assertEqual(new["env"], {"STRATA_SPEC_COST": "1"})
+
+    def test_a_setup_run_for_an_unsloth_build_adds_nothing_and_keeps_the_persons_entry(self):
+        new = {"model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
+        setup.carry_over({}, new)
+        self.assertNotIn("env", new)
+        new = {"model_name": "qwen4-35b-a3b-ud-q4_k_xl"}
+        setup.carry_over({"env": {"STRATA_SPEC_COST": "0"}}, new)                                              # a person's own entry in an Unsloth config is theirs, as any other
+        self.assertEqual(new["env"], {"STRATA_SPEC_COST": "0"})
+
+    def test_serve_puts_the_config_env_over_the_process_environment_and_takes_an_existing_section(self):
+        import os
+        from serve import server
+        with mock.patch.dict(os.environ, {"STRATA_SPEC_COST": "0"}):
+            self.assertEqual(server.child_env({"env": {"STRATA_SPEC_COST": "1", "STRATA_OTHER": "2"}})["STRATA_SPEC_COST"], "1")     # the config's env is applied with `env[k] = v`: it overrides
+            self.assertEqual(server.child_env({})["STRATA_SPEC_COST"], "0")                                                          # no section: the process environment stays
+            self.assertEqual(server.child_env({"env": None})["STRATA_SPEC_COST"], "0")                                               # an empty / null section does not break the start
+
+    def test_the_register_knows_the_setting_already(self):
+        reg = (HERE.parent / "data" / "settings-register.json").read_text(encoding="utf-8")
+        self.assertEqual(reg.count('"name": "STRATA_SPEC_COST"'), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
