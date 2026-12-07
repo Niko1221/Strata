@@ -86,9 +86,15 @@ serves_json=false
 [ "$serves" = "1" ] && serves_json=true
 echo "{\"version\": \"$ver\", \"source\": \"tools/packaging/build_sycl_port_linux.sh\", \"backend\": \"sycl\", \"sycl\": \"oneAPI DPC++ $iccver ($code)\", \"portable\": false, \"port\": true, \"serves\": $serves_json}" > "$stage/BUILD.json"
 
-"$py" tools/packaging/collect_libs.py --binary "$b_strata/strata" --binary "$b_port/strata-q4-lite" \
-    --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" \
+"$py" tools/packaging/collect_libs.py --binary "$b_strata/strata" \
+    --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" --search "$oneapi/tbb/latest/lib" \
     --also 'libur_adapter_level_zero*.so*' --also 'libur_adapter_opencl*.so*' --bundle-system 'libz.so.1' --out "$stage"
+"$py" tools/packaging/collect_libs.py --binary "$b_port/strata-q4-lite" \
+    --search "$oneapi/compiler/latest/lib" --search "$oneapi/mkl/latest/lib" --search "$oneapi/tbb/latest/lib" \
+    --bundle-system 'libz.so.1' --out "$stage"
+
+pkg_sym="strata-q4-lite-$ver-linux-x86_64-sycl${variant:+-$variant}"
+symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-q4-lite"
 
 for f in "$stage/strata" "$stage/strata-q4-lite" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"
@@ -96,9 +102,10 @@ done
 for f in "$stage/strata" "$stage/strata-q4-lite" "$stage"/*.so "$stage"/*.so.*; do
   [ -f "$f" ] && [ ! -L "$f" ] && { readelf -d "$f" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || { echo "build_sycl_port_linux.sh: $(basename "$f") has no RUNPATH \$ORIGIN" >&2; exit 1; }; }
 done
+if [ -n "${SYMBOLS_DIR:-}" ] && [ -f "$SYMBOLS_DIR/$pkg_sym/symbols.json" ]; then
+  "$py" -c 'import hashlib, json, pathlib, sys; sj = pathlib.Path(sys.argv[1]); st = pathlib.Path(sys.argv[2]); d = json.loads(sj.read_text(encoding="utf-8")); [r.__setitem__("sha256", hashlib.sha256((st / r["file"]).read_bytes()).hexdigest()) for r in (d if isinstance(d, list) else d.get("files", [])) if (st / r.get("file", "")).is_file()]; sj.write_text(json.dumps(d, indent=2) + "\n", encoding="utf-8")' "$SYMBOLS_DIR/$pkg_sym/symbols.json" "$stage"
+fi
 
-pkg_sym="strata-q4-lite-$ver-linux-x86_64-sycl${variant:+-$variant}"
-symbols_keep elf "$repo" "$pkg_sym" "$stage/strata" "$stage/strata-q4-lite"
 shape_check "$stage/strata"
 
 if [ -n "$aot" ] && [ "$aot" != "spir64" ]; then
