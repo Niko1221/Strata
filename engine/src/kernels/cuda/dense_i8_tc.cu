@@ -2611,10 +2611,14 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
         }();
 #if STRATA_VERIFY_MAX_T > 8
         static const bool wide_sm80_ok = [] {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+            return false;   // the wide kernel's body is compiled out on HIP (and hip_compat maps no cudaFuncGetAttributes)
+#else
             cudaFuncAttributes fa{};
             const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_decode_wide_kernel<kTypeQ6_K, 64, 2>) == cudaSuccess && fa.binaryVersion >= 80;
             if (!ok) (void) cudaGetLastError();
             return ok;
+#endif
         }();
         if (T > 32) {
             if constexpr (GT != kTypeIQ3_S) {
