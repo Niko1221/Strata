@@ -21,6 +21,8 @@ import { NativeResetDialog } from './NativeReset';
 import { plainFailureText } from '../lib/plain-errors';
 import { api } from '../lib/client';
 import { go, setSettingsSection, selectRemoteModel, pushToast } from '../lib/store';
+import { useLocation } from '../lib/router';
+import { versionForParam } from '../lib/models-param';
 import { installedListPending, nativeAction, useNative, type NativeJob } from '../lib/native';
 import { tuneEffective } from '../lib/native-tune';
 import { tunedFields } from '../lib/tune-values';
@@ -56,6 +58,14 @@ export function NativeModels({ onOtherModels, onReady, onImport, onConnectEngine
     const presetPending = useRef(false), visionPicks = useRef(new Map<string, string>());   // Read pictures per version: what the person set, or what the version opened with; later reports of the host never overwrite it
     const [deleting, setDeleting] = useState<string | null>(null), [resetting, setResetting] = useState<string | null>(null);
     const families = nativeCatalogModels(native?.catalog?.families ?? [], native?.installed?.models);
+    // #7014: opened from a picker row (#/models/<id>): that version is selected once per link, never again over what the person picks afterwards.
+    const location = useLocation(), openedFor = useRef('');
+    useEffect(() => {
+        const wanted = location.route === 'models' ? versionForParam(families, location.param) : null;
+        if (!wanted || openedFor.current === wanted.id) return;
+        openedFor.current = wanted.id;
+        setFamily(wanted.family); setSize(wanted.id);
+    }, [location.route, location.param, families.length]);
     const selectedFamily = families.find(f => f.family === family || f.sizes.some(size => size.sourceFamily === family)) ?? families[0], selectedSize = selectedFamily?.sizes.find(s => s.id === size) ?? selectedFamily?.sizes[0];
     const isHy4Selected = isNativeStrataFamily(selectedFamily?.family);        // Hy4-Flash, Inkling-2-Mini or Ling-3.2-Air: a native program, none of the Flash-Next options
     const isLingSelected = selectedFamily?.family === LING_FAMILY, ling = isLingSelected ? selectedSize?.ling32 ?? null : null;
