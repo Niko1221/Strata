@@ -446,9 +446,8 @@ struct InkVulkanRunner {
         p_relpos_gqa_splitk_red = cx->pipeline(lib_ops, "ink_relpos_gqa_splitk_reduce");
         p_relpos_tree_gqa_splitk = cx->pipeline(lib_ops, "ink_relpos_tree_gqa_splitk");
         if (kv_is_fp8) {
-            std::string why;
-            lib_ops_fp8 = cx->compile_try({}, std::string("#define INK_KV_FP8_PATH 1\n") + ops_src_text, false, &why);
-            if (lib_ops_fp8 < 0) { err = "ops MSL (fp8 kv): " + why; return false; }
+            // fp8 relpos variants compiled from shaders/inkling2/fp8/ in
+            // compile_shaders (lib_ops_fp8) - runtime-branch-free .spv.
             p_relpos_gqa_fp8             = cx->pipeline(lib_ops_fp8, "ink_relpos_sink_gqa");
             p_relpos_gqa_splitk_fp8      = cx->pipeline(lib_ops_fp8, "ink_relpos_gqa_splitk");
             p_relpos_tree_gqa_splitk_fp8 = cx->pipeline(lib_ops_fp8, "ink_relpos_tree_gqa_splitk");

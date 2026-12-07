@@ -76,7 +76,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         "ink_sconv4_tree", "ink_sconv4_attn_res_tree", "ink_sconv4_mlp_add_tree",
         "ink_sconv4_tree_commit", "ink_kv_store_tree_f16", "ink_kv_tree_commit_f16",
         "ink_relpos_tree_gqa_splitk", "ink_logits_top128_part",
-        "ink_logits_top128_reduce",
+        "ink_logits_top128_reduce", "ink_kv_norm_store_fp8",
+        "ink_kv_tree_commit_fp8",
     };
     // Codecs family (queried from lib_codecs).
     static const char* kCodecs[] = {
@@ -127,8 +128,17 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
     lib_dspark = build(kDspark, (int)(sizeof(kDspark) / sizeof(kDspark[0])), common_src);
     if (lib_dspark < 0) fprintf(stderr, "[ink_vk] dspark GLSL: %s\n", err.c_str());
+    // fp8 KV variants live under fp8/ (same stems, INK_KV_FP8_PATH resolved
+    // to `if 1`) - the runtime branch must stay OUT of lib_ops' .spv: RADV
+    // codegen regresses ~20x when it's compiled in (Metal measured 7%).
+    static const char* kOpsFp8[] = {
+        "fp8/ink_relpos_sink_gqa", "fp8/ink_relpos_gqa_splitk",
+        "fp8/ink_relpos_tree_gqa_splitk",
+    };
+    lib_ops_fp8 = build(kOpsFp8, (int)(sizeof(kOpsFp8) / sizeof(kOpsFp8[0])), common_src);
+    if (lib_ops_fp8 < 0) fprintf(stderr, "[ink_vk] ops_fp8 GLSL: %s\n", err.c_str());
     // vision / dflash2 / mpp families not ported yet - gated off everywhere.
-    lib_vis = lib_dflash2 = lib_mpp = lib_ops_fp8 = -1;
+    lib_vis = lib_dflash2 = lib_mpp = -1;
     ops_src_text.clear();
     return true;
 }
