@@ -68,6 +68,9 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/router_top10.hpp"
 #endif
 #include "strata/kernels/native_moe.hpp"
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+#include "strata/kernels/dense_i8_tc.hpp"
+#endif
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
@@ -2299,10 +2302,34 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (cudaEventRecord(mjoin_, side_) != cudaSuccess) { err = "verify: the GDN gates' branch could not join"; return false; }
                 }
                 if (!q8_attn) quant_in(xm, (int) N);
+                bool gdn_qkvz_fused = false;
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                static const bool dense_fuse_env = [] {
+                    const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+                    return !(e != nullptr && e[0] == '0');
+                }();
+                static const int dense_fuse_min_t = [] {
+                    const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+                    return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+                }();
 #ifdef STRATA_WITH_LOOP
-                if (gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                const bool gdn_can_fuse_qkvz = dense_fuse_env && !has_gdn_l && !batch_rec_ && !tree_rec_ &&
+                                               n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
+                                               wqkv->native_type == 8 && wg->native_type == 8 &&
+                                               dense_i8_tc_decode_enabled();
 #else
-                if (side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+                const bool gdn_can_fuse_qkvz = dense_fuse_env && !batch_rec_ && !tree_rec_ &&
+                                               n >= dense_fuse_min_t && n <= 8 && (N % 512 == 0) &&
+                                               wqkv->native_type == 8 && wg->native_type == 8 &&
+                                               dense_i8_tc_decode_enabled();
+#endif
+#else
+                const bool gdn_can_fuse_qkvz = false;
+#endif
+#ifdef STRATA_WITH_LOOP
+                if (!gdn_can_fuse_qkvz && gdn_side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
+#else
+                if (!gdn_can_fuse_qkvz && side_proj) {   // the gate projection (compute-bound for i-quants) beside qkv and the conv
 #endif
                     // the branch reads F4's interleaved copy too (written on cs before the fork; bitwise native_mmvq's
                     // output), and qkv is recorded before the branch's launch, so its grid is dispatched first and the
@@ -2328,10 +2355,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     gdn_ab_multi(xm, (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
                                  (int) HV, n, df_side_[0]);
-                    fork(1);
-                    native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
-                                df_side_[1]);
+                    if (!gdn_can_fuse_qkvz) {
+                        fork(1);
+                        native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n,
+                                    df_side_[1]);
+                    }
                 }
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                if (gdn_can_fuse_qkvz) {
+                    const strata::kernels::DenseI8TcQ8Out outs[2] = {
+                        {wqkv->native_data, qkv + (size_t) tb * C, (int) C},
+                        {wg->native_data, z_ + (size_t) tb * ZV, (int) ZV},
+                    };
+                    gdn_qkvz_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(xq_, (int) N, n, outs, 2, cs);
+                    if (!gdn_qkvz_fused) {
+                        mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);
+                        mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                        gdn_qkvz_fused = true;
+                    }
+                }
+#endif
 #ifdef STRATA_WITH_LOOP
                 const bool fuse_ab = fuse_convab_on() && !gdn_br && !batch_rec_ && !tree_rec_ && !prof_on_ && !gdn_sidem && !has_ab_l;
                 strata::dispatch::notef("gdn layer: side_gates=%ld side_proj=%ld df_branch=%ld", (long) gdn_sidem, (long) gdn_side_proj, (long) gdn_br);
@@ -2341,10 +2384,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
                 strata::dispatch::notef("gdn layer: conv+ab fused=%ld batch_rows=%ld", (long) fuse_ab, (long) batch_rec_);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!gdn_side_proj && !gdn_qkvz_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
                 if (has_gdn_l) loop_lora_add(xm, (int) N, qkv + (size_t) tb * C, (int) C, pass, l, LoopTarget::kGdnQkv, n, cs);
 #else
-                if (!side_proj) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
+                if (!side_proj && !gdn_qkvz_fused) mm(wqkv, qkv + (size_t) tb * C, (int) N, (int) C);   // with side_proj: above, first
 #endif
                 stamp(l, 2, grp);
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
@@ -2396,7 +2439,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (br) {   // gate, beta and z, before the recurrence reads them
 #endif
                     join(0);
-                    join(1);
+                    if (!gdn_qkvz_fused) join(1);
                 } else {
 #ifdef STRATA_WITH_LOOP
                 if (has_ab_l) {
@@ -2416,16 +2459,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              n, cs);
                 stamp(l, 4, grp);
 #ifdef STRATA_WITH_LOOP
-                if (!gdn_side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!gdn_side_proj && !gdn_qkvz_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
                 if (has_gdn_l) loop_lora_add(xm, (int) N, z_ + (size_t) tb * ZV, (int) ZV, pass, l, LoopTarget::kGdnZ, n, cs);
 #else
-                if (!side_proj) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
+                if (!side_proj && !gdn_qkvz_fused) mm(wg, z_ + (size_t) tb * ZV, (int) N, (int) ZV);
 #endif
                 stamp(l, 5, grp);
 #ifdef STRATA_WITH_LOOP
-                if (gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (!gdn_qkvz_fused && gdn_side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
 #else
-                if (side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
+                if (!gdn_qkvz_fused && side_proj && cudaStreamWaitEvent(cs, pjoin_, 0) != cudaSuccess) {
 #endif
                     err = "verify: the gate projection's branch could not join";
                     return false;
@@ -2608,18 +2651,60 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
                 const bool qbr = br && qb;
 #endif
+                bool qsa_qkv_fused = false;
                 if (qbr) {
-                    fork(0);
-                    native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
-                                (int) (NH * 2 * HD), n, df_side_[0]);
-                    copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
-                                      df_side_[0]);
-                    norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
-                    if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
-                    fork(1);
-                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
-                                              IQ * ID, N, IQ * ID, n, df_side_[1]);
-                    norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                    static const bool qsa_fuse_env = [] {
+                        const char* e = std::getenv("STRATA_DENSE_I8_TC_FUSE");
+                        return !(e != nullptr && e[0] == '0');
+                    }();
+                    static const int qsa_fuse_min_t = [] {
+                        const char* e = std::getenv("STRATA_DENSE_I8_TC_MIN_T");
+                        return (e != nullptr && e[0] != '\0') ? std::max(1, std::atoi(e)) : 9;
+                    }();
+                    const bool qsa_can_fuse_qkv = qsa_fuse_env && !batch_rec_ && !tree_rec_ && !side_proj &&
+                                                  n >= qsa_fuse_min_t && n <= 8 && (N % 512 == 0) &&
+                                                  wq->native_type == 8 && wk->native_type == 8 && wv->native_type == 8 &&
+                                                  dense_i8_tc_decode_enabled();
+#else
+                    const bool qsa_can_fuse_qkv = false;
+#endif
+                    if (qsa_can_fuse_qkv) {
+                        fork(1);
+                        bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                  IQ * ID, N, IQ * ID, n, df_side_[1]);
+                        norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+#if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP)
+                        const strata::kernels::DenseI8TcQ8Out outs[3] = {
+                            {wq->native_data, qfull_ + tb * NH * 2 * HD, (int) (NH * 2 * HD)},
+                            {wk->native_data, kcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                            {wv->native_data, vcur_ + tb * NKV * HD, (int) (NKV * HD)},
+                        };
+                        qsa_qkv_fused = strata::kernels::dense_i8_tc_q8_multi_mmvq(xq_, (int) N, n, outs, 3, cs);
+#endif
+                        if (qsa_qkv_fused) {
+                            fork(0);
+                            copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
+                                              df_side_[0]);
+                            norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
+                            if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);
+                        }
+                    }
+                    if (!qsa_qkv_fused) {
+                        fork(0);
+                        native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
+                                    (int) (NH * 2 * HD), n, df_side_[0]);
+                        copy_rows_strided(qcur_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, (int64_t) n * NH, HD, 2 * HD,
+                                          df_side_[0]);
+                        norm_rope_on(qcur_ + tb * NH * HD, wqn, (int) (n * NH), (int) HD, pos_ + tb * NH, df_side_[0]);
+                        if (st.kv_rot) fwht256_inplace_cuda(qcur_ + tb * NH * HD, (int64_t) n * NH, df_side_[0]);   // <Hq, Hk> = <q, k>
+                        if (!qsa_can_fuse_qkv) {
+                            fork(1);
+                            bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                                      IQ * ID, N, IQ * ID, n, df_side_[1]);
+                            norm_rope_on(qidx_ + tb * IQ * ID, wiqn, (int) (n * IQ), (int) ID, pos_i + tb * IQ, df_side_[1]);
+                        }
+                    }
                 }
                 // STRATA_SIDE_MIXER=1 / =2 (fork Eddoursul 34a35db + b063c13): the indexer's key projection,
                 // the tail's snapshot, its keys appended, its query projection, norm and RoPE, the block scores and the
@@ -2931,8 +3016,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 if (!sidem) idx_key(cs);
                 stamp(l, 7, grp);
-                mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
-                mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                if (!qsa_qkv_fused) {
+                    mm(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                    mm(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD));
+                }
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l) {
                     loop_lora_add(xm, (int) N, kcur_ + (size_t) tb * NKV * HD, (int) (NKV * HD), pass, l,
@@ -3058,6 +3145,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!sidem) idx_query(cs);
                 }
                 stamp(l, 10, grp);
+                bool qsa_gated_q8_done = false;
                 if (stream_opt_ok) {
                     if (!sidem) idx_select(cs);
                     else if (cudaStreamWaitEvent(cs, mjoin_, 0) != cudaSuccess) {
@@ -3234,12 +3322,26 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 12, grp);
                 if (qbr) join(0);   // the query, for attention
                 const QsaAttnPools pools = qsa_attn_pools(st);
-                // STRATA_QSA_SPLIT_ATTN=1: the split tensor-core attention where it applies (int8 KV, sm_80+)
+                // STRATA_QSA_SPLIT_ATTN=1|2: split tensor-core attention where it applies (int8 KV, sm_80+);
+                // fuse output gate + Q8_1 quantization directly into merge when no post-attn FWHT or QSA LoRA runs.
                 static const bool split_attn = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN"); return v != nullptr && std::atoi(v) != 0; }();
-                if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
-                                                          attn_step, cap_, s,
-                                                          attn_scratch_ + (size_t) tb * attn_scratch_floats_,
-                                                          (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
+                static const bool split_fuse_q8_env = [] { const char* v = std::getenv("STRATA_QSA_SPLIT_FUSE_Q8"); return !v || v[0] != '0'; }();
+#ifdef STRATA_WITH_LOOP
+                const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid && !has_qsa_l;
+#else
+                const bool can_fuse_qsa_q8 = split_attn && split_fuse_q8_env && !st.kv_rot && !st.kv_hybrid;
+#endif
+                if (can_fuse_qsa_q8 && qsa_decode_attn_split_gated_q8(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                                      attn_step, cap_, s,
+                                                                      attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                                      (uint64_t) n * (uint64_t) attn_scratch_floats_,
+                                                                      qfull_ + tb * NH * 2 * HD, xq_, n, cs)) {
+                    qsa_gated_q8_done = true;
+                    il_ready = false;
+                } else if (!(split_attn && qsa_decode_attn_split(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                                 attn_step, cap_, s,
+                                                                 attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                                 (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs)))
                 {
                 strata::dispatch::notef("qsa layer: decode attention batch kernels (split tensor-core attention off or declined) kv_rot=%ld", (long) st.kv_rot);
                 qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_,
@@ -3247,19 +3349,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 }
                 stamp(l, 13, grp);
-                if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
-                if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
-                                              (int) (n * NH), (int) HD, cs);
-                else
-                for (int t = tb; t < te; ++t) {
-                    if (native_qsa_enabled())
-                        native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
-                                              (int) NH, (int) HD, cs);
+                if (!qsa_gated_q8_done) {
+                    if (st.kv_rot || st.kv_hybrid) fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);   // back: H^-1 = H
+                    if (qb) native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD, attn32_ + tb * NH * HD,
+                                                  (int) (n * NH), (int) HD, cs);
                     else
-                        qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    for (int t = tb; t < te; ++t) {
+                        if (native_qsa_enabled())
+                            native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD,
+                                                  (int) NH, (int) HD, cs);
+                        else
+                            qsa_gate_apply_f32(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, s, attn32_ + t * NH * HD, cs);
+                    }
                 }
                 stamp(l, 14, grp);
-                quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                if (!qsa_gated_q8_done) quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
                 mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_qsa_l)

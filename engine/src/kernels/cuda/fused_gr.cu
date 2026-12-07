@@ -4018,7 +4018,10 @@ gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
         for (int w = 0; w < WARPS; ++w) s += red[w][t];
         ssg[t * Q8_NKC + kc] = s;
     }
-    if (nrows == 0) return;
+    if (nrows == 0) {
+        pdl_trigger();
+        return;
+    }
 
 #pragma unroll 1
     for (int r = 0; r < RPW; ++r) {
@@ -4059,6 +4062,7 @@ gr_down_q8_q4_kernel(GrMulti m, float* __restrict__ part, float* __restrict__ ss
                 acc[k] = fmaf(w.z, x.z, acc[k]); acc[k] = fmaf(w.w, x.w, acc[k]);
             }
         }
+        if (r + 1 == nrows) pdl_trigger();
         const int prow = inj ? LR + warp : row0 + r;
         const float v = tsum<P>(acc, lane);
         if (owner) part[((size_t) tk * Q8_NKC + kc) * PR + prow] = v;
@@ -4423,7 +4427,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_fast_kernel(GrMulti m,
         cp_async_commit();
     }
 
-    if constexpr (FROM_MID) pdl_wait();
+    pdl_wait();
 
     // 2. Load mid_* (or compute for T<=2) in parallel with in-flight cp.async weight DMA.
     if constexpr (FROM_MID) {
@@ -4589,6 +4593,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_fast_kernel(GrMulti m,
     }
 
     // 5. Q8_1 epilogue: 4-CTA DSM cluster (zero __threadfence, zero atomics, zero DRAM readback).
+    // Trigger next kernel (router or dense proj) AFTER weight DMA + INT8 TC MMAs finish, overlapping
+    // its launch + weight prefetch with our DSM cluster sync & Q8_1 store.
+    pdl_trigger();
     if constexpr (CLUSTER_Q8) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
         gr_cl_arrive();
@@ -4672,12 +4679,10 @@ static void launch_gr_up_q4_fast(const GrMulti& m, const float* part, const floa
         at[n_attr].val.clusterDim.y = 1;
         at[n_attr].val.clusterDim.z = 1;
         ++n_attr;
-        if constexpr (FROM_MID) {
-            if (pdl_scope() && pdl_launch_ok((const void*) gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>, st)) {
-                at[n_attr].id = cudaLaunchAttributeProgrammaticStreamSerialization;
-                at[n_attr].val.programmaticStreamSerializationAllowed = 1;
-                ++n_attr;
-            }
+        if (pdl_scope() && pdl_launch_ok((const void*) gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>, st)) {
+            at[n_attr].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            at[n_attr].val.programmaticStreamSerializationAllowed = 1;
+            ++n_attr;
         }
         cfg.gridDim = dim3(UP8_BLOCKS, 1, 1);
         cfg.blockDim = dim3(THREADS, 1, 1);
@@ -4688,11 +4693,7 @@ static void launch_gr_up_q4_fast(const GrMulti& m, const float* part, const floa
         (void) cudaLaunchKernelEx(&cfg, gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>, m, part, ssg);
         return;
     }
-    if constexpr (FROM_MID) {
-        launch_pdl(gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, false>, dim3(UP8_BLOCKS), dim3(THREADS), 0, st, m, part, ssg);
-    } else {
-        gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, false><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
-    }
+    launch_pdl(gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, false>, dim3(UP8_BLOCKS), dim3(THREADS), 0, st, m, part, ssg);
 }
 #endif
 #endif
