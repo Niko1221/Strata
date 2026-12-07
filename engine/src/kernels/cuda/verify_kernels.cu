@@ -97,6 +97,15 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3 + 2] = seq[2];
 }
 
+// `fast` of gdn_ab_body: bit 0 = STRATA_SMALL_UNR bit 1 (gdn_ab_fast).  The q4_lite 2048-wide read (STRATA_Q4_OPT) takes it on CUDA, as before.  A
+// HIP q4_lite build compiles it only for the STRATA_RDNA23 cards: there it also needs bit 1 (2), which gdn_ab_fast sets when q4_opt_enabled(), so
+// every other AMD card reads a 2048-wide row as a build without the macro did.
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#define STRATA_GDN_AB_Q4W(fast) (((fast) & 2) != 0)
+#else
+#define STRATA_GDN_AB_Q4W(fast) ((fast) != 0)
+#endif
+
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
 __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
@@ -112,7 +121,7 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
 #pragma unroll
     for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width (2048, eight passes), the same FMAs in the same order as the loop below
-    if (fast != 0 && n == 2048) {
+    if (STRATA_GDN_AB_Q4W(fast) && n == 2048) {
 #pragma unroll
         for (int jj = 0; jj < 8; ++jj) {
             const int j = lane + 32 * jj;
@@ -1284,10 +1293,12 @@ bool gdn_commit_layers(float* state, int64_t state_stride, int64_t conv_off, con
 static int gdn_ab_fast() {
     static int per_dev[64];   // 0 unknown, else bit + 1
     const char* e = std::getenv("STRATA_SMALL_UNR");
-    if (e != nullptr) return (std::atoi(e) >> 1) & 1;
 #if defined(__HIPCC__)
-    return 0;
+    // HIP: bit 1 (STRATA_GDN_AB_Q4W) only with bit 0 and where q4_opt_enabled() (the STRATA_RDNA23 cards; a constant false without STRATA_Q4_OPT)
+    const int b = e != nullptr ? (std::atoi(e) >> 1) & 1 : 0;
+    return b != 0 && strata::core::q4_opt_enabled() ? 3 : b;
 #else
+    if (e != nullptr) return (std::atoi(e) >> 1) & 1;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
     if (!per_dev[dev]) {
