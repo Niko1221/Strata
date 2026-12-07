@@ -77,6 +77,7 @@ def main(argv=None) -> int:
     ap.add_argument("--packed", action="append", type=Path, default=[])
     ap.add_argument("--app-dir", type=Path, default=None)
     ap.add_argument("--tauri-pub", type=Path, default=None)
+    ap.add_argument("--app-url-base", default=None, help="TEST runs only: the base url latest.json gives the installers (for example http://127.0.0.1:19080/); default the GitHub latest-download address")
     ap.add_argument("--retain-dir", type=Path, default=None, help="folder holding the files of the plan's held_install_lines (the archive of a platform this release ships no Control for); each is copied into UPLOAD after its size and sha256 are checked against the line")
     ap.add_argument("--expires-days", type=int, default=None, help="feed expiry (default: 60 for a test run, none with --real)")
     ap.add_argument("--real", action="store_true", help="sign with the RELEASE key: the key folder must hold the plan's release_key_id")
@@ -187,6 +188,10 @@ def main(argv=None) -> int:
     have_app = False
     names = rp.installer_names(plan)
     latest = "https://github.com/%s/releases/latest/download/" % plan["repo"]
+    if a.app_url_base:
+        if a.real:
+            sys.exit("--app-url-base is for a local TEST feed only (never with --real)")
+        latest = a.app_url_base.rstrip("/") + "/"       # a local test feed: latest.json names the installers on the local server (QA's sandbox update)
     if a.app_dir and "installers" not in plan["without"]:
         pub = a.tauri_pub.read_text(encoding="utf-8").strip() if a.tauri_pub else None
         targets = {"windows-x86_64": names["windows"]}
