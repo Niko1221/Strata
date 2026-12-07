@@ -63331,6 +63331,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q6K_HIP_PARITY",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/q6k_hip.hpp",
+     "line": 88,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:916"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Enable HIP-style activation quantization and reduction for Q6_K expert projections on supported x86-64 CPUs.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "194761f1fe",
+   "first_date": "2026-12-06",
+   "last_commit": "194761f1fe",
+   "last_date": "2026-12-06"
+  },
+  {
    "name": "STRATA_Q6P_GRID",
    "backends": [
     "cuda-hip",
