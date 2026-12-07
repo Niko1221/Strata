@@ -67,9 +67,9 @@ def is_ling32_exe(exe) -> bool:
 
 
 def is_ling32_model_path(path) -> bool:
-    """True when a model path names a Ling-3.2-Air `.strata` file (even if the run config's arch/exe was miswritten)."""
+    """True when a model path names a Ling-3.2-Air `.strata` file or a WebBrain-LingLoop (`bailingmoe3_loop`) `.gguf` file."""
     name = _base(path)
-    return name.startswith("ling-3.2-air") and name.endswith(".strata")
+    return (name.startswith("ling-3.2-air") and name.endswith(".strata")) or (("lingloop" in name or "bailingmoe3" in name) and name.endswith(".gguf"))
 
 
 def thinking_default(cfg: dict | None) -> str:

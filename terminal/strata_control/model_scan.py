@@ -33,7 +33,7 @@ SCHEMA = 1
 EXTENSIONS = (".gguf", ".strata", ".safetensors")
 MAX_FILES = 5000
 SHARD = re.compile(r"^(?P<base>.+)-(?P<no>\d{5})-of-(?P<count>\d{5})\.gguf$", re.I)
-KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3"}
+KNOWN_ARCHS = {"qwen4exp", "qwen35moe", "hy_v4_flash", "inkling2", "inkling2_loop", "qwen3vl_moe", "qwen3moe", "bailing_moe_v3", "bailingmoe3", "bailingmoe3_loop"}
 PLE_TENSOR = re.compile(r"per_layer_token_embd|ple_embd|ngram", re.I)
 MTP_TENSOR = re.compile(r"(^|\.)mtp\.|nextn|eh_proj", re.I)
 
@@ -230,10 +230,11 @@ def build_sets(setup=None) -> list[dict]:
                              {"what": "expert table", "name": q4.GGUF_PROFILE_FILE, "bytes": 81_944}]})
     except Exception:                                     # noqa: BLE001
         pass
-    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("inkling_family", "FAMILY")):
+    for modname, fam_attr in (("hy4_gguf", "FAMILY"), ("ling32_family", "FAMILY"), ("lingloop_family", "FAMILY"), ("inkling_family", "FAMILY")):
         try:
             mod = __import__(f"strata_control.{modname}", fromlist=["x"])
             fam = getattr(mod, fam_attr, None) or modname
+            src_label = "Strata files"
             if modname == "hy4_gguf":
                 from strata_control import hy4_family
                 fam = hy4_family.FAMILY
@@ -242,6 +243,10 @@ def build_sets(setup=None) -> list[dict]:
             elif modname == "ling32_family":
                 builds = [mod.BUILD]
                 names_of = lambda b: mod.files_of(b)
+            elif modname == "lingloop_family":
+                builds = list(mod.BUILDS)
+                names_of = lambda b: mod.files_of(b)
+                src_label = f"Hugging Face {mod.GGUF_REPO}"
             else:
                 builds = [b for b in mod.BUILD_ABOUT if mod.is_offered(b)] or list(mod.BUILD_ABOUT)
                 names_of = lambda b: mod.files_of(b, True)
@@ -252,7 +257,7 @@ def build_sets(setup=None) -> list[dict]:
                     low = n.lower()
                     role = "vision" if ("vision" in low or "mmproj" in low) else "mtp" if re.search(r"[-_.]mtp[-_.]", low) else "model"
                     slots.append({"role": role, "optional": role != "model",
-                                  "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", "Strata files")]})
+                                  "pins": [_pin(n, size, mod.sha256_of(n), fam, b, role, role != "model", src_label)]})
                 if slots:
                     sets.append({"family": fam, "model": b, "title": f"{fam} {b}", "slots": slots, "prepared": []})
         except Exception:                                 # noqa: BLE001

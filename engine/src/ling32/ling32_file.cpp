@@ -1,10 +1,12 @@
 // src/ling32/ling32_file.cpp - see include/strata/ling32/ling32_file.hpp
 #include "strata/ling32/ling32_file.hpp"
 
+#include "ling32_gguf.hpp"
 #include "strata/quant/sk_codecs.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 
 namespace strata::ling32 {
@@ -26,8 +28,45 @@ float f16_to_f32(uint16_t h) {
 }
 }  // namespace
 
+Ling32File::Ling32File() = default;
+Ling32File::~Ling32File() = default;
+
+void Ling32File::close() {
+    rd_.close();
+    gguf_.reset();
+    man_ = Manifest{};
+    path_.clear();
+}
+
+uint64_t Ling32File::section_offset(int id) const {
+    if (gguf_) return 0;
+    return rd_.header().sections[id].file_offset;
+}
+
+uint64_t Ling32File::section_bytes(int id) const {
+    if (gguf_) return id == 4 ? gguf_->sec4_bytes : 0;
+    return rd_.header().sections[id].byte_length;
+}
+
+const std::vector<artifact::StrataExpertEntry>& Ling32File::expert_directory() const noexcept {
+    return gguf_ ? gguf_->expert_dir : rd_.expert_directory();
+}
+
 bool Ling32File::open(const std::string& path, std::string& err, bool keep_text) {
     close();
+    {
+        std::FILE* fp = std::fopen(path.c_str(), "rb");
+        uint32_t magic = 0;
+        const bool is_gguf_magic = fp && std::fread(&magic, 1, 4, fp) == 4 && magic == 0x46554747u;
+        if (fp) std::fclose(fp);
+        if (is_gguf_magic) {
+            auto g = std::make_unique<GgufSource>();
+            if (!g->open(path, man_, err, keep_text)) return false;
+            gguf_ = std::move(g);
+            path_ = path;
+            return true;
+        }
+    }
     if (!rd_.open(path, err)) return false;
     path_ = path;
     if (rd_.header().layout != artifact::StrataLayout::Page16K) {
@@ -54,9 +93,24 @@ bool Ling32File::read_tensor(const TensorInfo& t, int section, std::vector<uint8
 
 bool Ling32File::read_tensor(const TensorInfo& t, int section, void* dst, std::string& err) const {
     if (section != 1 && section != 2) { err = "tensor section must be 1 or 2"; return false; }
+    if (gguf_) {
+        if (section != 1) { err = "GGUF model has no Section 2 tensor " + t.name; return false; }
+        return gguf_->read_trunk_tensor(t, dst, err);
+    }
     const auto& s = rd_.header().sections[section];
     if (t.off + t.bytes > s.byte_length) { err = "tensor " + t.name + " runs past its section"; return false; }
     return rd_.read_at(s.file_offset + t.off, dst, static_cast<size_t>(t.bytes), err);
+}
+
+bool Ling32File::read_expert_slab(int il, int eid, void* dst, std::string& err) const {
+    if (gguf_) return gguf_->read_expert_slab(man_.cfg, il, eid, dst, err);
+    const auto& e = expert(il, eid);
+    return rd_.read_at(section_offset(4) + e.body_offset, dst, e.body_bytes, err);
+}
+
+bool Ling32File::transcode_all_experts(void* dst, size_t dst_bytes, std::string& err) const {
+    if (!gguf_) { err = "transcode_all_experts is only for GGUF sources"; return false; }
+    return gguf_->transcode_all_experts(man_.cfg, dst, dst_bytes, err);
 }
 
 bool Ling32File::read_float(const TensorInfo& t, int section, std::vector<float>& out, std::string& err) const {
@@ -91,7 +145,7 @@ bool Ling32File::read_float(const TensorInfo& t, int section, std::vector<float>
 
 bool Ling32File::validate_directory(std::string& err) const {
     const Cfg& c = man_.cfg;
-    const auto& dir = rd_.expert_directory();
+    const auto& dir = expert_directory();
     const size_t want = static_cast<size_t>(man_.n_moe) * man_.n_experts_per_layer;
     if (dir.size() != want) { err = "Section 3 holds " + std::to_string(dir.size()) + " entries, the manifest says " + std::to_string(want); return false; }
     const uint64_t sec4 = section_bytes(4);
@@ -130,6 +184,17 @@ bool Ling32File::validate_directory(std::string& err) const {
 }
 
 bool Ling32File::load_rank_map(std::vector<uint16_t>& r2e, std::vector<uint16_t>& e2r, std::string& err) const {
+    if (gguf_) {
+        const size_t n = static_cast<size_t>(man_.n_moe) * man_.n_experts_per_layer;
+        r2e.resize(n);
+        e2r.resize(n);
+        for (int m = 0; m < man_.n_moe; ++m)
+            for (int e = 0; e < man_.n_experts_per_layer; ++e) {
+                r2e[static_cast<size_t>(m) * man_.n_experts_per_layer + e] = static_cast<uint16_t>(e);
+                e2r[static_cast<size_t>(m) * man_.n_experts_per_layer + e] = static_cast<uint16_t>(e);
+            }
+        return true;
+    }
     const TensorInfo* a = man_.find2("sq.rank_map.rank_to_eid");
     const TensorInfo* b = man_.find2("sq.rank_map.eid_to_rank");
     if (!a || !b) { err = "Section 2 has no sq.rank_map tensors"; return false; }

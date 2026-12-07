@@ -41,17 +41,31 @@ struct Cfg {
     int n_layers = 42, first_k_dense = 2, layer_group_size = 6;
     int D = 2560, I_dense = 6144, I_moe = 768, I_shared = 768, V = 157184;
     int H = 32, hd = 128;                                   // KDA heads and head dim (also the MLA head count)
+    int q_lora = 0;                                         // MLA query LoRA rank (0 = direct q_proj, 256 for Ling-3.0-tiny / LingLoop)
     int kv_lora = 512, nope = 128, rope = 64, vhead = 128;  // MLA
     int n_exp = 512, top_k = 8, n_group = 8, topk_group = 4;
     int conv_k = 4;
     float routed_scale = 2.5f, eps = 1e-6f, kda_lower_bound = -5.0f;
     double rope_theta = 6.0e6;
     std::vector<float> expert_lim, share_lim;               // per layer; 0 = no clamp
+    std::vector<uint8_t> mla_layers;                        // optional explicit per-layer MLA mask (GGUF head_count_kv); empty = (il + 1) % layer_group_size == 0
     int eos_id = 156895, pad_id = 156892;
     bool kda_safe_gate = true;
+    // Bailing looped core (WebBrain-LingLoop-8B-A1.3B: core [4, 20), 2 passes, gate_rank 64; defaults = unlooped)
+    int loop_start = 0, loop_end = 0, loop_passes = 1, loop_gate_rank = 0;
 
-    bool is_mla(int il) const { return (il + 1) % layer_group_size == 0; }
+    bool is_mla(int il) const {
+        if (!mla_layers.empty() && il >= 0 && il < (int)mla_layers.size()) return mla_layers[il] != 0;
+        return (il + 1) % layer_group_size == 0;
+    }
     bool is_moe(int il) const { return il >= first_k_dense; }
+    bool is_looped() const { return loop_passes > 1 && loop_end > loop_start && loop_end <= n_layers && loop_gate_rank > 0; }
+    int loop_core_len() const { return is_looped() ? (loop_end - loop_start) : 0; }
+    int n_slots() const { return n_layers + (is_looped() ? (loop_passes - 1) * loop_core_len() : 0); }
+    int slot_phys(int slot) const { return slot < n_layers ? slot : loop_start + (slot - n_layers) % loop_core_len(); }
+    bool slot_is_mla(int slot) const { return is_mla(slot_phys(slot)); }
+    int n_kda_slots() const { int n = 0; for (int s = 0; s < n_slots(); ++s) if (!slot_is_mla(s)) ++n; return n; }
+    int n_mla_slots() const { int n = 0; for (int s = 0; s < n_slots(); ++s) if (slot_is_mla(s)) ++n; return n; }
     int n_moe() const { return n_layers - first_k_dense; }
     int kda_channels() const { return H * hd; }
     int mla_q_dim() const { return H * (nope + rope); }
@@ -119,10 +133,15 @@ inline bool parse_manifest(const std::string& text, Manifest& m, std::string& er
         c.V = detail::geti(*tc, "vocab_size", c.V);
         c.H = detail::geti(*tc, "num_attention_heads", c.H);
         c.hd = detail::geti(*tc, "head_dim", c.hd);
+        c.q_lora = detail::geti(*tc, "q_lora_rank", c.q_lora);
         c.kv_lora = detail::geti(*tc, "kv_lora_rank", c.kv_lora);
         c.nope = detail::geti(*tc, "qk_nope_head_dim", c.nope);
         c.rope = detail::geti(*tc, "qk_rope_head_dim", c.rope);
         c.vhead = detail::geti(*tc, "v_head_dim", c.vhead);
+        c.loop_start = detail::geti(*tc, "loop_core_start", c.loop_start);
+        c.loop_end = detail::geti(*tc, "loop_core_end", c.loop_end);
+        c.loop_passes = detail::geti(*tc, "loop_num_passes", c.loop_passes);
+        c.loop_gate_rank = detail::geti(*tc, "loop_gate_rank", c.loop_gate_rank);
         c.n_exp = detail::geti(*tc, "num_experts", c.n_exp);
         c.top_k = detail::geti(*tc, "num_experts_per_tok", c.top_k);
         c.n_group = detail::geti(*tc, "n_group", c.n_group);

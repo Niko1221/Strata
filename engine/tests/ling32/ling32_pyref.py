@@ -207,11 +207,14 @@ FIXTURE_CFG = dict(
 FIXTURE_CFG_WIDE = dict(FIXTURE_CFG, num_attention_heads=2, head_dim=128, kv_lora_rank=512, qk_nope_head_dim=128, v_head_dim=128)
 
 
-def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> None:
+def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False, loop: bool = False) -> None:
     rng = np.random.default_rng(seed)
-    c = FIXTURE_CFG_WIDE if wide else FIXTURE_CFG
+    c = dict(FIXTURE_CFG_WIDE if wide else FIXTURE_CFG)
+    if loop:
+        c.update(q_lora_rank=256, loop_core_start=1, loop_core_end=5, loop_num_passes=2, loop_gate_rank=32)
     D, I_d, I_m, V = c["hidden_size"], c["intermediate_size"], c["moe_intermediate_size"], c["vocab_size"]
     H, hd = c["num_attention_heads"], c["head_dim"]
+    QL = c.get("q_lora_rank", 0)
     KL, NOPE, ROPE, VH = c["kv_lora_rank"], c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"]
     NL, FK, NE = c["num_hidden_layers"], c["first_k_dense_replace"], c["num_experts"]
     n_moe = NL - FK
@@ -247,7 +250,12 @@ def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> No
         add1(f"{p}.input_layernorm.weight", "F32", norm_w(D))
         add1(f"{p}.post_attention_layernorm.weight", "F32", norm_w(D))
         if (il + 1) % c["layer_group_size"] == 0:
-            add1(f"{pa}.q_proj.weight", "S8_K", rn(H * (NOPE + ROPE), D, s=0.08))
+            if QL > 0:
+                add1(f"{pa}.q_a_proj.weight", "S8_K", rn(QL, D, s=0.08))
+                add1(f"{pa}.q_a_layernorm.weight", "F32", norm_w(QL))
+                add1(f"{pa}.q_b_proj.weight", "S8_K", rn(H * (NOPE + ROPE), QL, s=0.08))
+            else:
+                add1(f"{pa}.q_proj.weight", "S8_K", rn(H * (NOPE + ROPE), D, s=0.08))
             add1(f"{pa}.kv_a_proj_with_mqa.weight", "S8_K", rn(KL + ROPE, D, s=0.08))
             add1(f"{pa}.kv_a_layernorm.weight", "F32", norm_w(KL))
             add1(f"{pa}.kv_b_proj.weight", "BF16", rn(H * (NOPE + VH), KL, s=0.12))
@@ -274,6 +282,15 @@ def build_fixture(out_path: str, seed: int = 20261130, wide: bool = False) -> No
             add1(f"{p}.mlp.shared_experts.gate_proj.weight", "S8_K", rn(I_m, D, s=sh_s))
             add1(f"{p}.mlp.shared_experts.up_proj.weight", "S8_K", rn(I_m, D, s=sh_s))
             add1(f"{p}.mlp.shared_experts.down_proj.weight", "S8_K", rn(D, I_m, s=0.08))
+        if loop and c["loop_core_start"] <= il < c["loop_core_end"]:
+            lp, rk = f"{p}.loop_adapter", c["loop_gate_rank"]
+            add1(f"{lp}.msg_query.weight", "F32", rn(2, D, s=0.15))
+            add1(f"{lp}.attn_ctrl_down.weight", "F32", rn(rk, 2 * D, s=0.08))
+            add1(f"{lp}.attn_ctrl_gain.weight", "F32", rn(D, rk, s=0.08))
+            add1(f"{lp}.attn_ctrl_forget.weight", "F32", rn(D, rk, s=0.08))
+            add1(f"{lp}.ffn_ctrl_down.weight", "F32", rn(rk, 2 * D, s=0.08))
+            add1(f"{lp}.ffn_ctrl_gain.weight", "F32", rn(D, rk, s=0.08))
+            add1(f"{lp}.ffn_ctrl_forget.weight", "F32", rn(D, rk, s=0.08))
     sec1_b = pad16k(bytes(sec1))
 
     # Section 3 + 4: slabs in (rank r, moe layer) order, rank_to_eid a random permutation per layer
@@ -544,25 +561,102 @@ class Ling32Ref:
             dump["embed"] = x.astype(np.float32)
         st = {}
         x_in_all = []
-        for il in range(getattr(self, 'max_layers', None) or self.NL):
-            x_in_all.append(x.copy())
-            if dump is not None:
-                dump[f"x_in_{il}"] = x.astype(np.float32)
-            p, pa = f"model.layers.{il}", f"model.layers.{il}.attention"
-            h = rms(x, self.T(f"{p}.input_layernorm.weight"), eps)
-            if self.is_mla(il):
-                y = self._mla(il, h, pa)
-            else:
-                y = self._kda(il, h, pa)
-            x = x + y
-            cur = rms(x, self.T(f"{p}.post_attention_layernorm.weight"), eps)
-            if il < c["first_k_dense_replace"]:
-                f = swiglu(cur @ self.T(f"{p}.mlp.gate_proj.weight").T, cur @ self.T(f"{p}.mlp.up_proj.weight").T, 0, self.clamp_order)
-                x = x + f @ self.T(f"{p}.mlp.down_proj.weight").T
-            else:
-                x = x + self._moe(il, cur, p, dump)
-            if dump is not None:
-                dump[f"x_out_{il}"] = x.astype(np.float32)
+        loop_passes = int(c.get("loop_num_passes", 1))
+        loop_start = int(c.get("loop_core_start", 0))
+        loop_end = int(c.get("loop_core_end", 0))
+        is_looped = loop_passes > 1 and 0 <= loop_start < loop_end <= self.NL
+        if not is_looped:
+            for il in range(getattr(self, 'max_layers', None) or self.NL):
+                x_in_all.append(x.copy())
+                if dump is not None:
+                    dump[f"x_in_{il}"] = x.astype(np.float32)
+                p, pa = f"model.layers.{il}", f"model.layers.{il}.attention"
+                h = rms(x, self.T(f"{p}.input_layernorm.weight"), eps)
+                if self.is_mla(il):
+                    y = self._mla(il, h, pa)
+                else:
+                    y = self._kda(il, h, pa)
+                x = x + y
+                cur = rms(x, self.T(f"{p}.post_attention_layernorm.weight"), eps)
+                if il < c["first_k_dense_replace"]:
+                    f = swiglu(cur @ self.T(f"{p}.mlp.gate_proj.weight").T, cur @ self.T(f"{p}.mlp.up_proj.weight").T, 0, self.clamp_order)
+                    x = x + f @ self.T(f"{p}.mlp.down_proj.weight").T
+                else:
+                    x = x + self._moe(il, cur, p, dump)
+                if dump is not None:
+                    dump[f"x_out_{il}"] = x.astype(np.float32)
+        else:
+            step = 0
+            def run_plain(il, x_cur):
+                nonlocal step
+                p, pa = f"model.layers.{il}", f"model.layers.{il}.attention"
+                if dump is not None:
+                    dump[f"x_in_{step}"] = x_cur.astype(np.float32)
+                h = rms(x_cur, self.T(f"{p}.input_layernorm.weight"), eps)
+                y = self._mla(il, h, pa) if self.is_mla(il) else self._kda(il, h, pa)
+                x_cur = x_cur + y
+                cur = rms(x_cur, self.T(f"{p}.post_attention_layernorm.weight"), eps)
+                if il < c["first_k_dense_replace"]:
+                    f = swiglu(cur @ self.T(f"{p}.mlp.gate_proj.weight").T, cur @ self.T(f"{p}.mlp.up_proj.weight").T, 0, self.clamp_order)
+                    x_cur = x_cur + f @ self.T(f"{p}.mlp.down_proj.weight").T
+                else:
+                    x_cur = x_cur + self._moe(il, cur, p, dump, step_id=step)
+                if dump is not None:
+                    dump[f"x_out_{step}"] = x_cur.astype(np.float32)
+                step += 1
+                return x_cur
+
+            def loop_gate(x_cur, msg, lp, site_name):
+                cat = np.concatenate([rms(x_cur, None, 1e-6), rms(msg, None, 1e-6)], axis=-1)
+                z = cat @ self.T(f"{lp}.{site_name}_ctrl_down.weight").T
+                g = np.tanh(z @ self.T(f"{lp}.{site_name}_ctrl_gain.weight").T)
+                f = np.tanh(z @ self.T(f"{lp}.{site_name}_ctrl_forget.weight").T)
+                return (x_cur - f * x_cur) + g * msg
+
+            for il in range(loop_start):
+                x = run_plain(il, x)
+            prelude = x.copy()
+            prev_states = None
+            for p_idx in range(loop_passes):
+                x = prelude.copy()
+                if p_idx > 0:
+                    keys = rms(prev_states, None, 1e-6)  # [core_len, T, D]
+                cur_states = []
+                for il in range(loop_start, loop_end):
+                    if p_idx == 0:
+                        x = run_plain(il, x)
+                    else:
+                        p, pa, lp = f"model.layers.{il}", f"model.layers.{il}.attention", f"model.layers.{il}.loop_adapter"
+                        if dump is not None:
+                            dump[f"x_in_{step}"] = x.astype(np.float32)
+                        q = self.T(f"{lp}.msg_query.weight")  # [2, D]
+                        msgs = []
+                        for site in (0, 1):
+                            sc = np.einsum("std,d->ts", keys, q[site]) * (D ** -0.5)
+                            sc = sc - sc.max(axis=-1, keepdims=True)
+                            w = np.exp(sc)
+                            w /= w.sum(axis=-1, keepdims=True)
+                            msgs.append(np.einsum("ts,std->td", w, prev_states))
+                        gated_a = loop_gate(x, msgs[0], lp, "attn")
+                        h = rms(gated_a, self.T(f"{p}.input_layernorm.weight"), eps)
+                        y = self._mla(il, h, pa) if self.is_mla(il) else self._kda(il, h, pa)
+                        x = x + y
+                        gated_m = loop_gate(x, msgs[1], lp, "ffn")
+                        cur = rms(gated_m, self.T(f"{p}.post_attention_layernorm.weight"), eps)
+                        if il < c["first_k_dense_replace"]:
+                            f = swiglu(cur @ self.T(f"{p}.mlp.gate_proj.weight").T, cur @ self.T(f"{p}.mlp.up_proj.weight").T, 0, self.clamp_order)
+                            x = x + f @ self.T(f"{p}.mlp.down_proj.weight").T
+                        else:
+                            x = x + self._moe(il, cur, p, dump, step_id=step)
+                        if dump is not None:
+                            dump[f"x_out_{step}"] = x.astype(np.float32)
+                        step += 1
+                    if p_idx + 1 < loop_passes:
+                        cur_states.append(x.copy())
+                if cur_states:
+                    prev_states = np.stack(cur_states, axis=0)
+            for il in range(loop_end, self.NL):
+                x = run_plain(il, x)
         if getattr(self, 'max_layers', None):
             return x
         hN = rms(x, self.T("model.norm.weight"), eps)
@@ -609,7 +703,11 @@ class Ling32Ref:
         c, H, eps = self.c, self.H, self.eps
         NOPE, ROPE, VH, KL = c["qk_nope_head_dim"], c["qk_rope_head_dim"], c["v_head_dim"], c["kv_lora_rank"]
         T = h.shape[0]
-        q = (h @ self.T(f"{pa}.q_proj.weight").T).reshape(T, H, NOPE + ROPE)
+        if c.get("q_lora_rank", 0) > 0:
+            ql = rms(h @ self.T(f"{pa}.q_a_proj.weight").T, self.T(f"{pa}.q_a_layernorm.weight"), eps)
+            q = (ql @ self.T(f"{pa}.q_b_proj.weight").T).reshape(T, H, NOPE + ROPE)
+        else:
+            q = (h @ self.T(f"{pa}.q_proj.weight").T).reshape(T, H, NOPE + ROPE)
         ckv = h @ self.T(f"{pa}.kv_a_proj_with_mqa.weight").T
         lat = rms(ckv[:, :KL], self.T(f"{pa}.kv_a_layernorm.weight"), eps)
         kv = (lat @ self.T(f"{pa}.kv_b_proj.weight").T).reshape(T, H, NOPE + VH)
@@ -631,7 +729,7 @@ class Ling32Ref:
         return out.reshape(T, H * VH) @ self.T(f"{pa}.dense.weight").T
 
     # ---- MoE (ALF-LB router, FWHT-128 routed experts, S8_K shared expert)
-    def _moe(self, il, cur, p, dump):
+    def _moe(self, il, cur, p, dump, step_id=None):
         c = self.c
         T, D, I = cur.shape[0], self.D, c["moe_intermediate_size"]
         wg, eb = self.T(f"{p}.mlp.gate.weight"), self.T(f"{p}.mlp.gate.expert_bias")
@@ -657,7 +755,8 @@ class Ling32Ref:
         sd = self.T(f"{p}.mlp.shared_experts.down_proj.weight")
         y += swiglu(cur @ sg.T, cur @ su.T, slim, self.clamp_order) @ sd.T
         if dump is not None:
-            dump[f"route_idx_{il}"], dump[f"route_w_{il}"] = ridx, rw
+            k_id = il if step_id is None else step_id
+            dump[f"route_idx_{k_id}"], dump[f"route_w_{k_id}"] = ridx, rw
         return y
 
     # ---- lookahead router (Section 2): ranked expert ids for layer il predicted from x_in[max(0, il-k)]
@@ -676,7 +775,7 @@ class Ling32Ref:
 def main():
     ap = argparse.ArgumentParser()
     sp = ap.add_subparsers(dest="cmd", required=True)
-    a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130); a.add_argument("--wide", action="store_true")
+    a = sp.add_parser("make-fixture"); a.add_argument("out"); a.add_argument("--seed", type=int, default=20261130); a.add_argument("--wide", action="store_true"); a.add_argument("--loop", action="store_true")
     b = sp.add_parser("ref"); b.add_argument("file"); b.add_argument("--ids", required=True); b.add_argument("--out", required=True)
     b.add_argument("--clamp-order", default="silu_first"); b.add_argument("--max-layers", type=int, default=0)
     m = sp.add_parser("make-mtp-fixture"); m.add_argument("out"); m.add_argument("--seed", type=int, default=20261201); m.add_argument("--wide", action="store_true")
@@ -686,7 +785,7 @@ def main():
     if args.cmd == "make-mtp-fixture":
         build_mtp_fixture(args.out, args.seed, args.wide)
     elif args.cmd == "make-fixture":
-        build_fixture(args.out, args.seed, args.wide)
+        build_fixture(args.out, args.seed, args.wide, args.loop)
     elif args.cmd == "info":
         s = StrataV11(args.file)
         print(json.dumps({"sections": [{k: (v.hex()[:16] if k == "sha" else v) for k, v in x.items()} for x in s.sec],
@@ -708,7 +807,7 @@ def main():
         dump = {}
         m.forward(ids, dump)
         c = m.c
-        for il in range(c['first_k_dense_replace'], 0 if args.max_layers else m.NL):          # the Section 2 lookahead predictions, ranked, top 32 (engine: lookahead_rank)
+        for il in range(c['first_k_dense_replace'], 0 if (args.max_layers or not m.x_in_all) else m.NL):          # the Section 2 lookahead predictions, ranked, top 32 (engine: lookahead_rank)
             for k in (2, 4):
                 s_ = max(0, il - k)
                 dump[f'pred_k{k}_{il}'] = np.stack([m.lookahead_rank(il, k, m.x_in_all[s_][t])[:32] for t in range(len(ids))]).astype(np.int32)

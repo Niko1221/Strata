@@ -26,8 +26,11 @@ inline ModelFamily model_family_from_arch(const std::string& arch) {
     if (arch == "qwen35moe") return ModelFamily::Qwen35Moe;
     if (arch == "hy_v4_flash") return ModelFamily::Hy4Flash;
     if (arch == "inkling2" || arch == "inkling2_loop" || arch == "inkling2_loop_text") return ModelFamily::Inkling2Loop;
-    // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3
-    if (arch == "bailing_moe_v3" || arch == "bailing_moe_v3_vl" || arch == "bailing_moe_v3_vision" || arch == "ling_3_2_air") return ModelFamily::Ling32Air;
+    // Ling-3.2-Air's Section 0 names no top-level "arch": config.model_type is bailing_moe_v3_vl and strata_family bailing_moe_v3.
+    // WebBrain LingLoop (bailingmoe3_loop) and BailingMoE-v3 GGUFs share the strata-ling32 engine.
+    if (arch == "bailing_moe_v3" || arch == "bailing_moe_v3_vl" || arch == "bailing_moe_v3_vision" || arch == "ling_3_2_air" ||
+        arch == "bailingmoe3" || arch == "bailingmoe3_loop" || arch == "bailing_moe_v3_loop" || arch == "lingloop")
+        return ModelFamily::Ling32Air;
     return ModelFamily::Unknown;
 }
 

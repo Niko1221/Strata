@@ -5015,7 +5015,7 @@ class Service:
         if not self.strict_model:
             if any(n.startswith(asked_l + "-") for n in loaded_l):
                 return None
-            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l == "ling-3.2-air"):
+            if (self.hy4 and asked_l == "hy4-flash") or (self.inkling and asked_l == "inkling-2-mini") or (getattr(self, "ling32", False) and asked_l in ("ling-3.2-air", "lingloop", "webbrain-lingloop-8b-a1.3b")):
                 return None
         is_strata_id = self.is_strata_model_id(asked_l)
         if not self.strict_model and not is_strata_id:
@@ -9615,7 +9615,13 @@ def start_split(cfg: dict, spec: dict, exe: str, effort_end: list[str], lazy: bo
 
 
 def arch_from_tokenizer(arch, pre):
-    return arch or ("hy4-flash" if pre == "hy_v4" else None)
+    if arch:
+        return arch
+    if pre == "hy_v4":
+        return "hy4-flash"
+    if pre in ("ling32", "bailingmoe", "bailingmoe2", "bailingmoe3"):
+        return "ling32"
+    return None
 
 
 #: AMD (HIP): the rule works there (the HIP reader starts on the first picture, +5.4 s on an R9700, and stops when idle) but is OFF by default: with no shrinking
@@ -9776,10 +9782,18 @@ def _ensure_shape_tokenizer(cfg: dict, tpath: Path) -> bool:
         tok_mod = __import__("hy4_tokenizer" if is_hy4 else "ling32_tokenizer" if is_ling else "inkling_tokenizer")
     except Exception:                                   # noqa: BLE001
         return False
-    # 1. Direct Python Section 0 read from `.strata`
+    # 1. Direct Python Section 0 read from `.strata` (or embedded tokenizer read from a LingLoop `.gguf`)
     if model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".strata":
         try:
             tok_mod.convert_manifest(tok_mod.read_manifest(model_path), tpath)
+            if (tpath / "vocab.json").exists():
+                print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
+                return True
+        except Exception:                               # noqa: BLE001
+            pass
+    if is_ling and model_path is not None and model_path.is_file() and model_path.suffix.lower() == ".gguf":
+        try:
+            tok_mod.convert_gguf(model_path, tpath)
             if (tpath / "vocab.json").exists():
                 print(f"[strata] generated missing tokenizer from {model_path.name} -> {tpath}", flush=True)
                 return True

@@ -72,4 +72,85 @@ inline uint16_t f32_to_f16_bits(float f) noexcept {
     return static_cast<uint16_t>(sign | h);
 }
 
+// Encode one 256-weight superblock (4 x 64-weight subgroups) into S4_K, S5_K, S6_K or S8_K wire bytes.
+// Matches ling32_pyref.py encode_sk() / decode_sk() and all CUDA / HIP / SYCL / Metal S_K kernels.
+inline void encode_sk_superblock(const float* w, int code, uint8_t* dst) noexcept {
+    float amax_sub[4];
+    float amax_sb = 0.0f;
+    for (int g = 0; g < 4; ++g) {
+        const float* wg = w + g * 64;
+        float a = 0.0f;
+        for (int j = 0; j < 64; ++j) {
+            const float v = std::fabs(wg[j]);
+            if (v > a) a = v;
+        }
+        amax_sub[g] = a;
+        if (a > amax_sb) amax_sb = a;
+    }
+    const float half = code == 8 ? 127.0f : static_cast<float>((1 << code) - 1) * 0.5f;
+    const uint16_t d16 = f32_to_f16_bits(amax_sb / half);
+    const float d_eff = f16_bits_to_f32(d16);
+    std::memcpy(dst, &d16, 2);
+    const float denom = amax_sb > 0.0f ? amax_sb : 1.0f;
+    uint8_t u[4];
+    float inv[4];
+    for (int g = 0; g < 4; ++g) {
+        int q = static_cast<int>(std::nearbyintf(amax_sub[g] / denom * 255.0f));
+        if (q < 0) q = 0;
+        if (q > 255) q = 255;
+        if (amax_sub[g] > 0.0f && q == 0) q = 1;
+        u[g] = static_cast<uint8_t>(q);
+        const float eff = d_eff * (static_cast<float>(q) / 255.0f);
+        inv[g] = eff > 0.0f ? (1.0f / eff) : 0.0f;
+    }
+    std::memcpy(dst + 2, u, 4);
+    uint8_t* pl = dst + 6;
+    if (code == 8) {
+        for (int g = 0; g < 4; ++g) {
+            const float* wg = w + g * 64;
+            const float iv = inv[g];
+            int8_t* out = reinterpret_cast<int8_t*>(pl + g * 64);
+            for (int j = 0; j < 64; ++j) {
+                int q = static_cast<int>(std::nearbyintf(wg[j] * iv));
+                if (q < -127) q = -127;
+                if (q > 127) q = 127;
+                out[j] = static_cast<int8_t>(q);
+            }
+        }
+        return;
+    }
+    const int levels = 1 << code;
+    uint8_t qu[256];
+    for (int g = 0; g < 4; ++g) {
+        const float* wg = w + g * 64;
+        const float iv = inv[g];
+        for (int j = 0; j < 64; ++j) {
+            int q = static_cast<int>(std::floor(wg[j] * iv + half + 0.5f));
+            if (q < 0) q = 0;
+            if (q >= levels) q = levels - 1;
+            qu[g * 64 + j] = static_cast<uint8_t>(q);
+        }
+    }
+    for (int i = 0; i < 128; ++i) pl[i] = static_cast<uint8_t>((qu[2 * i] & 0x0Fu) | ((qu[2 * i + 1] & 0x0Fu) << 4));
+    if (code == 5) {
+        uint8_t* hi = pl + 128;
+        for (int i = 0; i < 32; ++i) {
+            uint8_t b = 0;
+            for (int j = 0; j < 8; ++j) b |= static_cast<uint8_t>(((qu[8 * i + j] >> 4) & 1u) << j);
+            hi[i] = b;
+        }
+    } else if (code == 6) {
+        uint8_t* hi = pl + 128;
+        for (int i = 0; i < 64; ++i) {
+            hi[i] = static_cast<uint8_t>(((qu[4 * i] >> 4) & 3u) | (((qu[4 * i + 1] >> 4) & 3u) << 2) |
+                                         (((qu[4 * i + 2] >> 4) & 3u) << 4) | (((qu[4 * i + 3] >> 4) & 3u) << 6));
+        }
+    }
+}
+
+inline void encode_sk_row(const float* w, int code, uint8_t* dst, size_t n) noexcept {
+    const size_t sb = quant::sk::superblock_bytes(static_cast<quant::sk::SkCode>(code));
+    for (size_t i = 0; i < n; i += 256) encode_sk_superblock(w + i, code, dst + (i / 256) * sb);
+}
+
 }  // namespace strata::ling32

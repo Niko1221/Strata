@@ -37,6 +37,7 @@ MAX_CONFIGS = 128
 MAX_IMPORT_SHARDS = 128
 SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})\.gguf\Z", re.I)
 INKLING_ARCHS = frozenset({"inkling2", "inkling2_loop"})
+LINGLOOP_ARCHS = frozenset({"bailingmoe3_loop", "bailingmoe3"})
 STRATA_MAGIC = b"STRATA\x00\x01"
 SUPPORTED_SELECTIONS = frozenset({"qwen/Q2_0", "qwen/IQ2_XS", "qwen/IQ3_XXS", "qwen/IQ3_S",
                                    "swift/IQ2_XS", "swift/IQ3_XXS", "swift/IQ3_S", "coder/IQ1_M",
@@ -364,6 +365,23 @@ def _inkling_build_for_bytes(total_bytes: int, name: str = "") -> str:
     if total_bytes >= 12_000_000_000:
         return "SQ-15"
     return "SQ-10"
+
+
+def _lingloop_candidate(shards: list[Path], total_bytes: int, observed_experts: set[str],
+                        observed_tensor_count: int, model_dir: Path) -> dict:
+    """A WebBrain-LingLoop-8B-A1.3B (`bailingmoe3_loop` / `bailingmoe3`) GGUF file set (direct loader on strata-ling32)."""
+    from strata_control import lingloop_family
+    build = lingloop_family.build_of_file(shards[0].name, total_bytes)
+    target = str(shards[0]) if len(shards) == 1 else str(model_dir)
+    return {"family": lingloop_family.FAMILY, "model": build, "basis": "lingloop_gguf",
+            "expected_expert_types": sorted(observed_experts),
+            "expected_tensor_count": observed_tensor_count,
+            "setup_args_hint": ["--family", lingloop_family.FAMILY, "--model", build, "--gguf-dir", target]}
+
+
+def _official_lingloop_gguf(name: str, total_bytes: int) -> bool:
+    from strata_control import lingloop_family
+    return lingloop_family.size_of(name) == total_bytes
 
 
 def _inkling_candidate(shards: list[Path], total_bytes: int, observed_experts: set[str],
@@ -1073,10 +1091,11 @@ def plan_import(raw_path: str) -> dict:
             observed_experts.update(inspected["expert_tensor_types"])
             observed_tensor_count += inspected["tensor_count_scanned"]
             observed_payload += int(inspected.get("payload_bytes_required") or 0)
-            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS):
+            if inspected["architecture"] is not None and inspected["architecture"] not in ("qwen4exp", "qwen35moe", "hy_v4_flash", *INKLING_ARCHS, *LINGLOOP_ARCHS):
                 issues.append(f"{item.name}: unsupported_architecture")
     q36_candidate = None
     inkling_candidate = None
+    lingloop_candidate = None
     total_bytes = sum(item["bytes"] for item in files)
     model_dir = shards[0].parent
     if metadata is not None:
@@ -1085,6 +1104,8 @@ def plan_import(raw_path: str) -> dict:
             q36_candidate = _qwen36_candidate(shards, issues, notes)       # #5869: Qwen3.6-35B-A3B, the files its engine loads
         elif arch in INKLING_ARCHS and not issues:
             inkling_candidate = _inkling_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir, notes)
+        elif arch in LINGLOOP_ARCHS and not issues:
+            lingloop_candidate = _lingloop_candidate(shards, total_bytes, observed_experts, observed_tensor_count, model_dir)
         elif arch not in ("qwen4exp", "hy_v4_flash"):
             issues.append("unsupported_or_missing_architecture")
         if arch in INKLING_ARCHS:
@@ -1118,7 +1139,7 @@ def plan_import(raw_path: str) -> dict:
         messages.append(UNSUPPORTED_MODEL_TYPE)
     elif projectors:
         messages.extend(p["plain"] for p in projectors)
-    candidate = q36_candidate or inkling_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS)) else None)
+    candidate = q36_candidate or inkling_candidate or lingloop_candidate or (_candidate_selection(shards) if not (metadata and metadata["architecture"] in ("qwen35moe", *INKLING_ARCHS, *LINGLOOP_ARCHS)) else None)
     if metadata is not None and metadata["architecture"] == "hy_v4_flash":
         candidate = None
         if observed_experts and observed_experts <= {"Q4_K", "Q6_K", "Q8_0", "BF16"} and "Q4_K" in observed_experts:
@@ -1154,14 +1175,15 @@ def plan_import(raw_path: str) -> dict:
         candidate = None                                  # nothing is chosen for the person
     if candidate is None and not {"multiple_model_groups", "incomplete_or_invalid_shard_set", "hy4_flash_gguf_needs_nvidia", "hy4_flash_gguf_needs_cuda13"} & set(issues):
         issues.append("unrecognized_or_unsupported_model_variant")
-    elif candidate is not None and metadata is not None and candidate.get("basis") != "inkling2_gguf":
+    elif candidate is not None and metadata is not None and candidate.get("basis") not in ("inkling2_gguf", "lingloop_gguf"):
         expected = set(candidate["expected_expert_types"])
         if not observed_experts or observed_experts - expected:
             issues.append("missing_or_unexpected_expert_quantization")
     if candidate is not None:
         basis = candidate.get("basis")
         official = basis in ("known_shard_names_only", "header_size_and_tensors", "published_file_name") or \
-            (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes))
+            (basis == "inkling2_gguf" and len(shards) == 1 and _official_inkling_gguf(shards[0].name, total_bytes)) or \
+            (basis == "lingloop_gguf" and len(shards) == 1 and _official_lingloop_gguf(shards[0].name, total_bytes))
         stem = SHARD.sub(lambda m: m.group(1) + ".gguf", shards[0].name)
         _custom_candidate_info(candidate, official=official, kind="gguf",
                                suggestion=gguf_preflight.general_name(shards[0]) or re.sub(r"(?i)\.gguf\Z", "", stem))

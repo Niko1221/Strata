@@ -39,12 +39,21 @@ struct KdaLayer {
 };
 
 struct MlaLayer {
-    DevMat q, kva, dense;              // q [H*(nope+rope), D], kv_a_proj_with_mqa [kv_lora+rope, D], dense [D, H*v]
+    DevMat q, q_a, q_b, kva, dense;    // q [H*(nope+rope), D] (or q_a [q_lora, D] + q_b [H*(nope+rope), q_lora] when cfg.q_lora > 0), kv_a_proj_with_mqa [kv_lora+rope, D], dense [D, H*v]
+    const float *q_a_ln = nullptr;     // [q_lora] when cfg.q_lora > 0
     const float *kva_ln = nullptr;     // [kv_lora]
     const float *g_proj = nullptr;     // [H, D]  head-wise sigmoid gate
     const uint16_t *wk_b = nullptr;    // BF16 [H, nope, kv_lora]
     const uint16_t *wv_b = nullptr;    // BF16 [H, v, kv_lora]
     const uint16_t *wk16 = nullptr, *wv16 = nullptr;   // fp16 x 256 copies of wk_b / wv_b for the expanded-form prefill (build_mla_expanded)
+};
+
+// Per core-layer Bailing Loop Adapter weights (allocated only when cfg.is_looped()).
+struct LoopLayer {
+    const float* msg_query = nullptr;      // [2, D] (row 0 = attn, row 1 = ffn)
+    const float* ctrl_down[2] = {nullptr, nullptr};    // [rank, 2*D]
+    const float* ctrl_gain[2] = {nullptr, nullptr};    // [D, rank]
+    const float* ctrl_forget[2] = {nullptr, nullptr};  // [D, rank]
 };
 
 struct DenseMlp { DevMat gate, up, down; };
@@ -126,6 +135,7 @@ public:
 
     Cfg cfg;
     std::vector<Layer> layers;
+    std::vector<LoopLayer> loop_layers;   // [loop_core_len()] when cfg.is_looped(), empty otherwise
     DevMat embed, head;                // S8_K [V, D]
     const float* final_norm = nullptr; // [D]
     const uint8_t* d_sec4 = nullptr;   // all routed-expert slabs

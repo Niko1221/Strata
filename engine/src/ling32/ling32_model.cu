@@ -72,6 +72,33 @@ struct LoaderImpl {
     // read a whole tensor from the file straight to the arena in staged chunks
     bool upload_raw(const TensorInfo& t, int section, size_t at) {
         if (dry) return true;
+        if (f.is_gguf()) {
+            if (t.bytes <= kStage) {
+                if (!f.read_tensor(t, section, stage, err)) return false;
+                cudaError_t e = cudaMemcpy(m.arena_ + at, stage, static_cast<size_t>(t.bytes), cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D"); return false; }
+                if (opt.verify_upload) {
+                    std::vector<uint8_t> back(static_cast<size_t>(t.bytes));
+                    cudaMemcpy(back.data(), m.arena_ + at, back.size(), cudaMemcpyDeviceToHost);
+                    if (std::memcmp(back.data(), stage, back.size()) != 0) ++verify_fail;
+                }
+                return true;
+            }
+            std::vector<uint8_t> buf(static_cast<size_t>(t.bytes));
+            if (!f.read_tensor(t, section, buf.data(), err)) return false;
+            for (uint64_t done = 0; done < t.bytes; done += kStage) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, t.bytes - done));
+                std::memcpy(stage, buf.data() + done, n);
+                cudaError_t e = cudaMemcpy(m.arena_ + at + done, stage, n, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D"); return false; }
+                if (opt.verify_upload) {
+                    std::vector<uint8_t> back(n);
+                    cudaMemcpy(back.data(), m.arena_ + at + done, n, cudaMemcpyDeviceToHost);
+                    if (std::memcmp(back.data(), stage, n) != 0) ++verify_fail;
+                }
+            }
+            return true;
+        }
         const uint64_t base = f.section_offset(section) + t.off;
         for (uint64_t done = 0; done < t.bytes; done += kStage) {
             const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, t.bytes - done));
@@ -247,7 +274,14 @@ struct LoaderImpl {
             if (!f32(p + ".input_layernorm.weight", D, L.in_ln) || !f32(p + ".post_attention_layernorm.weight", D, L.post_ln)) return false;
             if (L.is_mla) {
                 MlaLayer& a = L.mla;
-                if (!mat(pa + ".q_proj.weight", c.mla_q_dim(), D, a.q) || !mat(pa + ".kv_a_proj_with_mqa.weight", c.mla_latent_vals(), D, a.kva) ||
+                if (c.q_lora > 0) {
+                    if (!mat(pa + ".q_a_proj.weight", c.q_lora, D, a.q_a) || !f32(pa + ".q_a_layernorm.weight", c.q_lora, a.q_a_ln) ||
+                        !mat(pa + ".q_b_proj.weight", c.mla_q_dim(), c.q_lora, a.q_b))
+                        return false;
+                } else {
+                    if (!mat(pa + ".q_proj.weight", c.mla_q_dim(), D, a.q)) return false;
+                }
+                if (!mat(pa + ".kv_a_proj_with_mqa.weight", c.mla_latent_vals(), D, a.kva) ||
                     !f32(pa + ".kv_a_layernorm.weight", c.kv_lora, a.kva_ln) || !f32(pa + ".g_proj.weight", int64_t(c.H) * D, a.g_proj) ||
                     !mla_split(pa + ".kv_b_proj.weight", a) || !mat(pa + ".dense.weight", D, c.H * c.vhead, a.dense))
                     return false;
@@ -267,6 +301,22 @@ struct LoaderImpl {
                 if (!f32(p + ".mlp.gate.weight", int64_t(c.n_exp) * D, e.gate_w) || !f32(p + ".mlp.gate.expert_bias", c.n_exp, e.gate_bias) ||
                     !mat(p + ".mlp.shared_experts.gate_proj.weight", c.I_shared, D, e.sh_gate) || !mat(p + ".mlp.shared_experts.up_proj.weight", c.I_shared, D, e.sh_up) ||
                     !mat(p + ".mlp.shared_experts.down_proj.weight", D, c.I_shared, e.sh_down))
+                    return false;
+            }
+        }
+        if (c.is_looped()) {
+            const int core_len = c.loop_core_len(), r = c.loop_gate_rank;
+            m.loop_layers.assign(static_cast<size_t>(core_len), LoopLayer{});
+            for (int ci = 0; ci < core_len; ++ci) {
+                const std::string lp = "model.layers." + std::to_string(c.loop_start + ci) + ".loop_adapter.";
+                LoopLayer& lw = m.loop_layers[static_cast<size_t>(ci)];
+                if (!f32(lp + "msg_query.weight", int64_t(2) * D, lw.msg_query) ||
+                    !f32(lp + "attn_ctrl_down.weight", int64_t(r) * 2 * D, lw.ctrl_down[0]) ||
+                    !f32(lp + "attn_ctrl_gain.weight", int64_t(D) * r, lw.ctrl_gain[0]) ||
+                    !f32(lp + "attn_ctrl_forget.weight", int64_t(D) * r, lw.ctrl_forget[0]) ||
+                    !f32(lp + "ffn_ctrl_down.weight", int64_t(r) * 2 * D, lw.ctrl_down[1]) ||
+                    !f32(lp + "ffn_ctrl_gain.weight", int64_t(D) * r, lw.ctrl_gain[1]) ||
+                    !f32(lp + "ffn_ctrl_forget.weight", int64_t(D) * r, lw.ctrl_forget[1]))
                     return false;
             }
         }
@@ -482,7 +532,7 @@ struct LoaderImpl {
         m.seg_tab_host_ = std::move(tab);
         m.experts_segmented = true;
         std::fprintf(stderr, "ling32: all slabs uploaded, verifying\n");
-        if (opt.verify_upload) {
+        if (opt.verify_upload && !f.is_gguf()) {
             std::vector<uint8_t> a, b;
             for (size_t k = 0; k < nexp; k += std::max<size_t>(1, nexp / 7)) {
                 const ExpertDesc& d = m.experts[k];
@@ -499,7 +549,10 @@ struct LoaderImpl {
     }
 
     bool experts() {
-        if (opt.map_experts) return map_experts();
+        if (opt.map_experts) {
+            if (f.is_gguf()) { err = "map_experts is only supported for .strata files; GGUF experts are transcoded into GPU memory"; return false; }
+            return map_experts();
+        }
         const uint64_t total = f.section_bytes(4);
         bool seg = opt.segmented_experts;
         if (const char* sv = std::getenv("STRATA_L32_SEGMENTED"); sv && sv[0] == '1') seg = true;
@@ -514,6 +567,34 @@ struct LoaderImpl {
                 std::fprintf(stderr, "ling32: one allocation of %.2f GiB failed (%s): routed experts go into chunks (device memory first, then pinned host memory)\n", total / 1073741824.0, cudaGetErrorString(e));
                 seg = true;
             }
+        }
+        if (f.is_gguf()) {
+            std::vector<uint8_t> gguf_sec4(static_cast<size_t>(total));
+            if (!f.transcode_all_experts(gguf_sec4.data(), total, err)) return false;
+            std::fprintf(stderr, "ling32: GGUF routed experts transcoded (FWHT-128 + S_K), %.2f GiB\n", total / 1073741824.0);
+            uint8_t* pin = nullptr;
+            if ((e = cudaMallocHost(reinterpret_cast<void**>(&pin), kStage)) != cudaSuccess) { err = cuda_err(e, "cudaMallocHost"); return false; }
+            auto rd_mem = [&](uint64_t off, size_t n, uint8_t* dst, bool& good, std::string& er) {
+                (void)er;
+                good = true;
+                std::memcpy(dst, gguf_sec4.data() + off, n);
+            };
+            if (seg) {
+                const bool sok = upload_segmented(rd_mem, pin, total);
+                cudaFreeHost(pin);
+                if (!sok) return false;
+                m.expert_bytes = total;
+                return true;
+            }
+            for (uint64_t done = 0; done < total; done += kStage) {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(kStage, total - done));
+                std::memcpy(pin, gguf_sec4.data() + done, n);
+                e = cudaMemcpy(m.sec4_ + done, pin, n, cudaMemcpyHostToDevice);
+                if (e != cudaSuccess) { cudaFreeHost(pin); err = cuda_err(e, "cudaMemcpy H2D (GGUF experts)"); return false; }
+            }
+            cudaFreeHost(pin);
+            m.expert_bytes = total;
+            return true;
         }
         uint8_t* pin[2] = {nullptr, nullptr};
         l32::trace("experts: cudaMallocHost 2 x %.0f MiB staging", kStage / 1048576.0);
@@ -639,7 +720,7 @@ bool GpuModel::load(const Ling32File& f, const LoadOptions& opt, std::string& er
     l32::trace("loader: start (device %d)", opt.device);
 
     // expert directory -> descriptors
-    const auto& dir = f.reader().expert_directory();
+    const auto& dir = f.expert_directory();
     l32::trace("loader: validating the expert directory (%zu entries)", dir.size());
     if (!f.validate_directory(err)) return false;
     l32::trace("loader: expert directory valid");
@@ -751,7 +832,7 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     add(head);
     for (auto& L : layers) {
         add(L.kda.qkvfg); add(L.kda.o);
-        add(L.mla.q); add(L.mla.kva); add(L.mla.dense);
+        add(L.mla.q); add(L.mla.q_a); add(L.mla.q_b); add(L.mla.kva); add(L.mla.dense);
         add(L.dense.gate); add(L.dense.up); add(L.dense.down);
         add(L.moe.sh_gate); add(L.moe.sh_up); add(L.moe.sh_down);
     }
@@ -1021,6 +1102,7 @@ void GpuModel::release() {
     arena_ = nullptr; sec4_ = nullptr; d_experts = nullptr; d_sec4 = nullptr;
     arena_used_ = arena_size_ = 0;
     layers.clear();
+    loop_layers.clear();
     experts.clear();
     embed = head = DevMat{};
     final_norm = nullptr;

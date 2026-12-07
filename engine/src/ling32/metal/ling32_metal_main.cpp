@@ -70,7 +70,8 @@ struct Mat {
     int code = 0, rows = 0, cols = 0;
 };
 struct KdaW { Mat qkvfg, o; size_t qconv = 0, kconv = 0, vconv = 0, b_proj = 0, A_log = 0, dt_bias = 0, o_norm = 0; };
-struct MlaW { Mat q, kva, dense; size_t kva_ln = 0, g_proj = 0, wk_b = 0, wv_b = 0; };
+struct MlaW { Mat q, q_a, q_b, kva, dense; size_t q_a_ln = 0, kva_ln = 0, g_proj = 0, wk_b = 0, wv_b = 0; };
+struct LoopW { size_t msg_query = 0; size_t ctrl_down[2] = {}, ctrl_gain[2] = {}, ctrl_forget[2] = {}; };
 struct LayerW {
     bool is_mla = false, is_moe = false;
     size_t in_ln = 0, post_ln = 0;
@@ -86,13 +87,14 @@ struct Model {
     Cfg c;
     mtl::Buffer arena;     // trunk
     size_t arena_bytes = 0;
-    mtl::Buffer sec4;      // Section 4 (routed experts), no-copy over the mmap
+    mtl::Buffer sec4;      // Section 4 (routed experts), no-copy over the mmap (.strata) or transcoded buffer (.gguf)
     void* sec4_map = nullptr;
     size_t sec4_len = 0;
     mtl::Buffer desc;      // ExpertDescH [(il - first_k) * E + eid]
     Mat embed, head;
     size_t final_norm = 0;
     std::vector<LayerW> L;
+    std::vector<LoopW> loop_w;
     int max_code = 4;
 };
 
@@ -206,7 +208,14 @@ struct Loader {
             if (!f32(p + ".input_layernorm.weight", D, L.in_ln) || !f32(p + ".post_attention_layernorm.weight", D, L.post_ln)) return false;
             if (L.is_mla) {
                 MlaW& a = L.mla;
-                if (!mat(pa + ".q_proj.weight", c.mla_q_dim(), D, a.q) || !mat(pa + ".kv_a_proj_with_mqa.weight", c.mla_latent_vals(), D, a.kva) ||
+                if (c.q_lora > 0) {
+                    if (!mat(pa + ".q_a_proj.weight", c.q_lora, D, a.q_a) || !f32(pa + ".q_a_layernorm.weight", c.q_lora, a.q_a_ln) ||
+                        !mat(pa + ".q_b_proj.weight", c.mla_q_dim(), c.q_lora, a.q_b))
+                        return false;
+                } else {
+                    if (!mat(pa + ".q_proj.weight", c.mla_q_dim(), D, a.q)) return false;
+                }
+                if (!mat(pa + ".kv_a_proj_with_mqa.weight", c.mla_latent_vals(), D, a.kva) ||
                     !f32(pa + ".kv_a_layernorm.weight", c.kv_lora, a.kva_ln) || !f32(pa + ".g_proj.weight", int64_t(c.H) * D, a.g_proj) || !mla_split(pa + ".kv_b_proj.weight", a) ||
                     !mat(pa + ".dense.weight", D, c.H * c.vhead, a.dense))
                     return false;
@@ -224,6 +233,22 @@ struct Loader {
                 if (!f32(p + ".mlp.gate.weight", int64_t(c.n_exp) * D, L.gate_w) || !f32(p + ".mlp.gate.expert_bias", c.n_exp, L.gate_bias) ||
                     !mat(p + ".mlp.shared_experts.gate_proj.weight", c.I_shared, D, L.sg) || !mat(p + ".mlp.shared_experts.up_proj.weight", c.I_shared, D, L.su) ||
                     !mat(p + ".mlp.shared_experts.down_proj.weight", D, c.I_shared, L.sd))
+                    return false;
+            }
+        }
+        if (c.is_looped()) {
+            const int core_len = c.loop_core_len(), r = c.loop_gate_rank;
+            m.loop_w.assign(core_len, LoopW{});
+            for (int ci = 0; ci < core_len; ++ci) {
+                const std::string lp = "model.layers." + std::to_string(c.loop_start + ci) + ".loop_adapter.";
+                LoopW& lw = m.loop_w[ci];
+                if (!f32(lp + "msg_query.weight", int64_t(2) * D, lw.msg_query) ||
+                    !f32(lp + "attn_ctrl_down.weight", int64_t(r) * 2 * D, lw.ctrl_down[0]) ||
+                    !f32(lp + "attn_ctrl_gain.weight", int64_t(D) * r, lw.ctrl_gain[0]) ||
+                    !f32(lp + "attn_ctrl_forget.weight", int64_t(D) * r, lw.ctrl_forget[0]) ||
+                    !f32(lp + "ffn_ctrl_down.weight", int64_t(r) * 2 * D, lw.ctrl_down[1]) ||
+                    !f32(lp + "ffn_ctrl_gain.weight", int64_t(D) * r, lw.ctrl_gain[1]) ||
+                    !f32(lp + "ffn_ctrl_forget.weight", int64_t(D) * r, lw.ctrl_forget[1]))
                     return false;
             }
         }
@@ -271,19 +296,27 @@ static bool load_model(mtl::Context& cx, Ling32File& f, Model& m, bool prefault_
     L.dry = false;
     if (!L.trunk()) { err = L.err; return false; }
     std::fprintf(stderr, "ling32-metal: trunk %.2f GiB in the arena (%.1f s, rss %.1f GiB)\n", m.arena_bytes / 1073741824.0, now_s() - t0, rss_gib());
-    // Section 4: one no-copy buffer over a read-only private mapping of the file
-    const uint64_t off4 = f.section_offset(4), len4 = f.section_bytes(4);
-    if (off4 % 16384 || len4 % 16384) { err = "Section 4 is not 16 KiB aligned"; return false; }
-    const int fd = open(f.path().c_str(), O_RDONLY);
-    if (fd < 0) { err = "open " + f.path(); return false; }
-    m.sec4_map = mmap(nullptr, len4, PROT_READ, MAP_PRIVATE, fd, off4);
-    close(fd);
-    if (m.sec4_map == MAP_FAILED) { err = "mmap of Section 4 failed"; return false; }
-    m.sec4_len = len4;
-    if (prefault_on) prefault(static_cast<const uint8_t*>(m.sec4_map), len4, 8);
-    std::fprintf(stderr, "ling32-metal: Section 4 mapped, %.2f GiB (%.1f s, rss %.1f GiB)\n", len4 / 1073741824.0, now_s() - t0, rss_gib());
-    m.sec4 = cx.wrap(m.sec4_map, len4);
-    const auto& dir = f.reader().expert_directory();
+    const uint64_t len4 = f.section_bytes(4);
+    if (f.is_gguf()) {
+        m.sec4 = cx.alloc(len4);
+        m.sec4_len = len4;
+        if (!f.transcode_all_experts(m.sec4.ptr, len4, err)) return false;
+        std::fprintf(stderr, "ling32-metal: GGUF routed experts transcoded (FWHT-128 + S_K), %.2f GiB (%.1f s, rss %.1f GiB)\n", len4 / 1073741824.0, now_s() - t0, rss_gib());
+    } else {
+        // Section 4: one no-copy buffer over a read-only private mapping of the file
+        const uint64_t off4 = f.section_offset(4);
+        if (off4 % 16384 || len4 % 16384) { err = "Section 4 is not 16 KiB aligned"; return false; }
+        const int fd = open(f.path().c_str(), O_RDONLY);
+        if (fd < 0) { err = "open " + f.path(); return false; }
+        m.sec4_map = mmap(nullptr, len4, PROT_READ, MAP_PRIVATE, fd, off4);
+        close(fd);
+        if (m.sec4_map == MAP_FAILED) { err = "mmap of Section 4 failed"; return false; }
+        m.sec4_len = len4;
+        if (prefault_on) prefault(static_cast<const uint8_t*>(m.sec4_map), len4, 8);
+        std::fprintf(stderr, "ling32-metal: Section 4 mapped, %.2f GiB (%.1f s, rss %.1f GiB)\n", len4 / 1073741824.0, now_s() - t0, rss_gib());
+        m.sec4 = cx.wrap(m.sec4_map, len4);
+    }
+    const auto& dir = f.expert_directory();
     std::vector<ExpertDescH> d(dir.size());
     int mx = 4;
     for (size_t i = 0; i < dir.size(); ++i) {
@@ -336,8 +369,10 @@ struct Engine {
     int mla_kc = 256;   // keys per split of the decode attention (0: the single-pass kernel)
     std::map<std::string, mtl::Pipeline> pipes;
     // work buffers
-    mtl::Buffer ids, pos, rope, dlt, x, h, cur, fa, proj, qn, kn, vc, ko, beta, q, ckv, qabs, ctx, av, gate, g, u, a, rlog, ridx, rw, gu, actp, ye, logits, kscr, layer_out;
-    std::vector<mtl::Buffer> cache;     // per layer (MLA only)
+    mtl::Buffer ids, pos, rope, dlt, x, h, cur, fa, proj, qn, kn, vc, ko, beta, q, q_lat, q_lat_n, ckv, qabs, ctx, av, gate, g, u, a, rlog, ridx, rw, gu, actp, ye, logits, kscr, layer_out;
+    // Bailing Loop Adapter scratch buffers (allocated only when c.is_looped())
+    mtl::Buffer h_prelude, loop_states[2], loop_keys, loop_msg_a, loop_msg_m, loop_cat, loop_z, loop_gain, loop_forget, loop_gated;
+    std::vector<mtl::Buffer> cache;     // per state slot (MLA only)
     std::vector<mtl::Buffer> cacheh;    // the same rows as halves: hi rows then lo rows, row stride 576 (the matrix-unit prefill attention)
     mtl::Buffer qhb, qlb;               // query halves of a chunk
     bool mla_mpp = true;                // prefill attention on the matrix unit (hi / lo halves)
@@ -396,12 +431,28 @@ struct Engine {
         lib = cx.compile({"ling32_core.metal", "ling32_decode.metal", "ling32_attn.metal", "ling32_mtp.metal", "ling32_mpp.metal"}, prelude_for(c));
         const size_t N = Nmax + 128;   // rows padded: the matmul tiles read and write whole 64-row tiles
         ids = cx.alloc(N * 4); dlt = cx.alloc(N * D * 4);
-        { const size_t Kmax = std::max<size_t>({size_t(D), size_t(C), size_t(c.I_dense), size_t(c.I_shared), size_t(c.H) * c.vhead}); xh = cx.alloc(N * Kmax * 2); xl = cx.alloc(N * Kmax * 2); }
+        { const size_t Kmax = std::max<size_t>({size_t(D), size_t(C), size_t(c.I_dense), size_t(c.I_shared), size_t(c.H) * c.vhead, size_t(c.q_lora)}); xh = cx.alloc(N * Kmax * 2); xl = cx.alloc(N * Kmax * 2); }
         pos = cx.alloc(16);
         x = cx.alloc(N * D * 4); h = cx.alloc(N * D * 4); cur = cx.alloc(N * D * 4); fa = cx.alloc(N * D * 4);
         proj = cx.alloc(N * 5 * C * 4); qn = cx.alloc(N * C * 4); kn = cx.alloc(N * C * 4); vc = cx.alloc(N * C * 4); ko = cx.alloc(N * C * 4);
         beta = cx.alloc(N * c.H * 4);
         q = cx.alloc(N * c.mla_q_dim() * 4); ckv = cx.alloc(N * c.mla_latent_vals() * 4);
+        if (c.q_lora > 0) { q_lat = cx.alloc(N * c.q_lora * 4); q_lat_n = cx.alloc(N * c.q_lora * 4); }
+        if (c.is_looped()) {
+            const int core_len = c.loop_core_len();
+            if (core_len > 64) { err = "loop core length exceeds Metal kernel limit (64)"; return false; }
+            h_prelude = cx.alloc(N * D * 4);
+            loop_states[0] = cx.alloc(size_t(core_len) * N * D * 4);
+            if (c.loop_passes > 2) loop_states[1] = cx.alloc(size_t(core_len) * N * D * 4);
+            loop_keys = cx.alloc(size_t(core_len) * N * D * 4);
+            loop_msg_a = cx.alloc(N * D * 4);
+            loop_msg_m = cx.alloc(N * D * 4);
+            loop_cat = cx.alloc(N * 2 * D * 4);
+            loop_z = cx.alloc(N * c.loop_gate_rank * 4);
+            loop_gain = cx.alloc(N * D * 4);
+            loop_forget = cx.alloc(N * D * 4);
+            loop_gated = cx.alloc(N * D * 4);
+        }
         qabs = cx.alloc(N * c.H * c.kv_lora * 4); ctx = cx.alloc(N * c.H * c.kv_lora * 4); av = cx.alloc(N * c.H * c.vhead * 4); gate = cx.alloc(N * c.H * 4);
         const int Ig = std::max(c.I_dense, c.I_shared);
         g = cx.alloc(N * Ig * 4); u = cx.alloc(N * Ig * 4); a = cx.alloc(N * Ig * 4);
@@ -419,7 +470,8 @@ struct Engine {
         }
         const size_t kscr_per = 3 * 8 * c.hd + 2 * 8 * 8 + 8 + c.hd;
         kscr = cx.alloc(((N + 7) / 8) * c.H * kscr_per * 4);
-        layer_out = cx.alloc(size_t(c.n_layers) * D * 4);
+        const int ns = c.n_slots();
+        layer_out = cx.alloc(size_t(ns) * D * 4);
         if (mla_kc > 0) mpart = cx.alloc(size_t(16) * c.H * ((max_ctx + std::min({mla_kc, mla_kch, mla_kcm}) - 1) / std::min({mla_kc, mla_kch, mla_kcm})) * (c.kv_lora + 2) * 4);
         // RoPE table [pos][rope/2] (cos, sin), angles in double like the CUDA kernel's
         rope = cx.alloc(size_t(max_ctx) * (c.rope / 2) * 8);
@@ -436,14 +488,13 @@ struct Engine {
         }
         S_sz = size_t(c.H) * c.hd * c.hd;
         hist_sz = size_t(3) * C * 3;
-        int nk = 0;
-        for (int il = 0; il < c.n_layers; ++il) if (!c.is_mla(il)) ++nk;
+        const int nk = c.n_kda_slots();
         n_kda = nk;
         S_pool = cx.alloc(S_sz * nk * 4); hist_pool = cx.alloc(hist_sz * nk * 4);
         S_ck = cx.alloc(S_sz * nk * 4); hist_ck = cx.alloc(hist_sz * nk * 4);
-        s_off.assign(c.n_layers, 0); h_off.assign(c.n_layers, 0);
-        cache.assign(c.n_layers, mtl::Buffer{});
-        cacheh.assign(c.n_layers, mtl::Buffer{});
+        s_off.assign(ns, 0); h_off.assign(ns, 0);
+        cache.assign(ns, mtl::Buffer{});
+        cacheh.assign(ns, mtl::Buffer{});
         exp_cap = 0;
         if (mla_exp && mla_mpp && c.H == 32 && c.nope == 128 && c.vhead == 128 && c.rope == 64 && c.kv_lora == 512) {
             exp_cap = std::min(exp_cap_opt, int(cache_rows()) - 64) / 64 * 64;   // the projection reads cache rows up to cap + 63
@@ -455,9 +506,9 @@ struct Engine {
         }
         if (mla_mpp) { qhb = cx.alloc(size_t(N) * c.H * c.mla_latent_vals() * 2); qlb = cx.alloc(size_t(N) * c.H * c.mla_latent_vals() * 2); }
         int k = 0;
-        for (int il = 0; il < c.n_layers; ++il) {
-            if (c.is_mla(il)) { cache[il] = cx.alloc(cache_rows() * c.mla_latent_vals() * 4); cacheh[il] = cx.alloc(cache_rows() * c.mla_latent_vals() * 4); }   // halves: 2 x rows x W x 2 bytes
-            else { s_off[il] = size_t(k) * S_sz * 4; h_off[il] = size_t(k) * hist_sz * 4; ++k; }
+        for (int s = 0; s < ns; ++s) {
+            if (c.slot_is_mla(s)) { cache[s] = cx.alloc(cache_rows() * c.mla_latent_vals() * 4); cacheh[s] = cx.alloc(cache_rows() * c.mla_latent_vals() * 4); }   // halves: 2 x rows x W x 2 bytes
+            else { s_off[s] = size_t(k) * S_sz * 4; h_off[s] = size_t(k) * hist_sz * 4; ++k; }
         }
         (void)err;
         return true;
@@ -474,6 +525,7 @@ struct Engine {
         }
         for (int tm : {16, 32}) { names.push_back(fmt("moe_mm_gu_%d_2", tm)); names.push_back(fmt("moe_mm_dn_%d_2", tm)); }
         names.push_back("moe_mm_gu_big_2"); names.push_back("moe_mm_dn_big_2");
+        if (c.is_looped()) for (const char* n : {"vec_add", "loop_rms_stack", "loop_depth_read", "loop_gate_prep", "loop_gate_apply"}) names.push_back(n);
         if (with_mtp) for (const char* n : {"gemv_sk_2_1", "gemv_sk_3_1", "mtp_cat", "argmax_rows", "topc_stage1", "topc_pick", "kda_rollback_s", "kda_rollback_h"}) names.push_back(n);
         const double t0 = now_s();
         for (auto& n : names) P(n);
@@ -548,23 +600,26 @@ struct Engine {
         if (N > 16 && fast_f32) { t.add("gemv_f32_nt", {B(ar(W)), B(in), B(out), I(rows), I(K), I(N)}, (rows + 3) / 4, (N + 15) / 16, 1, 128); return; }   // batches: the plain kernel (decode keeps the error-free one)
         t.add("gemv_f32", {B(ar(W)), B(in), B(out), I(rows), I(K), I(N)}, (rows + 3) / 4, N, 1, 128);
     }
+    void rmsnorm_w(Tape& t, Ref in, size_t gamma, Ref out, int N, int width) {
+        t.add("rmsnorm", {B(in), B(ar(gamma)), B(out), I(width), I(gamma ? 1 : 0)}, N, 1, 1, 256);
+    }
     void rmsnorm(Tape& t, Ref in, size_t gamma, Ref out, int N) {
-        t.add("rmsnorm", {B(in), B(ar(gamma)), B(out), I(D), I(gamma ? 1 : 0)}, N, 1, 1, 256);
+        rmsnorm_w(t, in, gamma, out, N, D);
     }
     void swiglu(Tape& t, Ref gg, Ref uu, Ref out, int N, int Iw, float lim) {
         t.add("swiglu_k", {B(gg), B(uu), B(out), I(Iw), Fl(lim)}, (Iw + 255) / 256, N, 1, 256);
     }
 
-    void kda_layer(Tape& t, int il, int N) {
-        const KdaW& K = m.L[il].kda;
+    void kda_layer(Tape& t, int phys, int slot, int N) {
+        const KdaW& K = m.L[phys].kda;
         const int H = c.H;
         gemv(t, K.qkvfg, R(h), N, R(proj), 5 * C, false);
         NB(t, N);
         gemv_f32(t, K.b_proj, H, D, R(h), N, R(beta));
-        const Ref S = R(S_pool, s_off[il]), hist = R(hist_pool, h_off[il]);
+        const Ref S = R(S_pool, s_off[slot]), hist = R(hist_pool, h_off[slot]);
         if (N <= 16) {
             const bool sn = snap_active && N > 1;   // speculative verify: per-token snapshots of S and the raw conv inputs for the rollback
-            const Ref snr = sn ? R(snapS, s_off[il] * size_t(snap_slots)) : R(dummy), exr = sn ? R(snapH, h_off[il] / (hist_sz * 4) * size_t(3) * C * size_t(ext_len) * 4) : R(dummy);
+            const Ref snr = sn ? R(snapS, s_off[slot] * size_t(snap_slots)) : R(dummy), exr = sn ? R(snapH, h_off[slot] / (hist_sz * 4) * size_t(3) * C * size_t(ext_len) * 4) : R(dummy);
             t.add("kda_step_fused", {B(S), B(R(proj)), B(ar(K.qconv)), B(ar(K.kconv)), B(ar(K.vconv)), B(hist), B(R(beta)), B(ar(K.A_log)), B(ar(K.dt_bias)), B(ar(K.o_norm)), B(R(ko)), I(N), I(5 * C), B(snr), B(exr), I(sn ? ext_len : 0)}, H, 1, 1, c.hd);
         } else {
             t.add("kda_prep", {B(R(proj)), B(ar(K.qconv)), B(ar(K.kconv)), B(ar(K.vconv)), B(hist), B(R(qn)), B(R(kn)), B(R(vc)), I(5 * C)}, N, H, 1, c.hd);
@@ -576,6 +631,7 @@ struct Engine {
         }
         gemv(t, K.o, R(ko), N, R(dlt), D, false);
     }
+    void kda_layer(Tape& t, int il, int N) { kda_layer(t, il, il, N); }
     // the bf16 projection weights of one MLA layer as fp16 x 256 (exact), once
     void convert_mla_exp(const MlaW& M) {
         if (exp_cap <= 0 || exp_w.count(M.wk_b)) return;
@@ -594,7 +650,13 @@ struct Engine {
         if (use_exp) convert_mla_exp(M);
         const int absmin = use_exp ? exp_cap : -1;   // the absorbed kernels exit when pos0 + N <= absmin (the expanded ones handle that regime)
         const Ref posref = posr.b ? posr : R(pos);
-        gemv(t, M.q, R(h), N, R(q), c.mla_q_dim(), false);
+        if (c.q_lora > 0) {
+            gemv(t, M.q_a, R(h), N, R(q_lat), c.q_lora, false);
+            rmsnorm_w(t, R(q_lat), M.q_a_ln, R(q_lat_n), N, c.q_lora);
+            gemv(t, M.q_b, R(q_lat_n), N, R(q), c.mla_q_dim(), false);
+        } else {
+            gemv(t, M.q, R(h), N, R(q), c.mla_q_dim(), false);
+        }
         NB(t, N);
         gemv(t, M.kva, R(h), N, R(ckv), W, false);
         NB(t, N);
@@ -653,6 +715,15 @@ struct Engine {
         // x += down, and the next layer's input norm (a dense layer is never the last one)
         t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(m.L[il + 1].in_ln)), B(R(h)), I(1)}, N, 1, 1, 256);
     }
+    void dense_ffn_nofuse(Tape& t, int il, int N) {
+        const LayerW& L = m.L[il];
+        gemv(t, L.dg, R(cur), N, R(g), c.I_dense, false);
+        NB(t, N);
+        gemv(t, L.du, R(cur), N, R(u), c.I_dense, false);
+        swiglu(t, R(g), R(u), R(a), N, c.I_dense, 0.0f);
+        gemv(t, L.dd, R(a), N, R(dlt), D, false);
+        t.add("vec_add", {B(R(x)), B(R(dlt)), I(N * D)}, uint32_t((size_t(N) * D + 255) / 256), 1, 1, 256);
+    }
     void moe_block(Tape& t, const LayerW& L, int il, int N, const mtl::Buffer& sec4b, const mtl::Buffer& descb, int base, float limR, float limS, size_t next_ln, bool has_next) {
         gemv_f32(t, L.gate_w, c.n_exp, D, R(cur), N, R(rlog));
         if (trace_row >= 0) {   // debugging: router input and logits of one token
@@ -671,7 +742,8 @@ struct Engine {
         if (N > 16 && fast_f32 && route_tol > 0.0f) t.add("alflb_route2x", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw)), B(ar(L.gate_w)), B(R(cur)), Fl(route_tol)}, N, 1, 1, 256);   // near ties: exact logits
         else {
             static const bool route_w = !std::getenv("L32_ROUTE_W") || std::atoi(std::getenv("L32_ROUTE_W")) != 0;   // decode / verify rows (<= 4): 1024 threads per token, same selection; L32_ROUTE_W=0: the plain kernel
-            if (route_w && N <= 4) t.add("alflb_route2w", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 1024);
+            const bool route_w_ok = (c.topk_group * (c.n_exp / c.n_group)) == 256;
+            if (route_w && route_w_ok && N <= 4) t.add("alflb_route2w", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 1024);
             else t.add("alflb_route2", {B(R(rlog)), B(ar(L.gate_bias)), B(R(ridx)), B(R(rw))}, N, 1, 1, 256);
         }
         if (trace_row >= 0) {
@@ -709,6 +781,17 @@ struct Engine {
         const bool has_next = il + 1 < c.n_layers;
         moe_block(t, m.L[il], il, N, m.sec4, m.desc, (il - c.first_k_dense) * c.n_exp, c.routed_limit(il), c.shared_limit(il), has_next ? m.L[il + 1].in_ln : 0, has_next);
     }
+    void moe_ffn_nofuse(Tape& t, int il, int N) {
+        moe_block(t, m.L[il], il, N, m.sec4, m.desc, (il - c.first_k_dense) * c.n_exp, c.routed_limit(il), c.shared_limit(il), 0, false);
+    }
+    void loop_control(Tape& t, const LoopW& lw, int site, Ref msg, size_t ln_off, Ref norm_out, int N) {
+        t.add("loop_gate_prep", {B(R(x)), B(msg), B(R(loop_cat))}, uint32_t(N), 2, 1, 256);
+        gemv_f32(t, lw.ctrl_down[site], c.loop_gate_rank, 2 * D, R(loop_cat), N, R(loop_z));
+        gemv_f32(t, lw.ctrl_gain[site], D, c.loop_gate_rank, R(loop_z), N, R(loop_gain));
+        gemv_f32(t, lw.ctrl_forget[site], D, c.loop_gate_rank, R(loop_z), N, R(loop_forget));
+        t.add("loop_gate_apply", {B(R(x)), B(msg), B(R(loop_gain)), B(R(loop_forget)), B(R(loop_gated)), I(N * D)}, uint32_t((size_t(N) * D + 255) / 256), 1, 1, 256);
+        rmsnorm(t, R(loop_gated), ln_off, norm_out, N);
+    }
     void build(std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         Tape t{v, *this};
         build_body(t, v, N, n_logits);
@@ -716,25 +799,87 @@ struct Engine {
     void build_body(Tape& t, std::vector<mtl::Dispatch>& v, int N, int n_logits) {
         t.add("embed_s8k", {B(ar(m.embed.off)), B(R(ids)), B(R(x))}, N, 1, 1, 256);
         if (mm_mode & 2) t.add("embed_override", {B(R(mm_emb)), B(R(mm_flag)), B(R(x))}, N, 1, 1, 256);   // pictures: the rows with a flag take the picture embedding
-        // capture_all (dump mode): cap = [embed N*D][x_out of every layer N*D][route_idx of every layer N*8][route_w N*8], all 4-byte words
+        // capture_all (dump mode): cap = [embed N*D][x_out of every step N*D][route_idx of every step N*8][route_w N*8], all 4-byte words
         auto cap_copy = [&](Ref src, size_t word_off, int words) { t.add("copy_u32", {B(src), B(R(cap, word_off * 4)), I(words)}, (words + 255) / 256, 1, 1, 256); };
-        const size_t ND = size_t(N) * D, cap_route = size_t(c.n_layers + 1) * ND;
+        const int NS = c.n_slots();
+        const size_t ND = size_t(N) * D, cap_route = size_t(NS + 1) * ND;
         if (capture_all) cap_copy(R(x), 0, int(ND));
-        for (int il = 0; il < c.n_layers; ++il) {
-            { auto& lb = lbeg[&v]; lb.resize(size_t(il) + 1, 0); lb[il] = v.size(); }
-            const LayerW& L = m.L[il];
-            if (il == 0) t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(L.in_ln)), B(R(h)), I(0)}, N, 1, 1, 256);   // h = RMSNorm(embedding); later layers get h from the previous layer's last kernel
-            if (L.is_mla) mla_block(t, L.mla, cache[il], cacheh[il], N); else kda_layer(t, il, N);
-            t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(L.post_ln)), B(R(cur)), I(1)}, N, 1, 1, 256);   // x += attention output; cur = post-attention norm
-            if (L.is_moe) moe_ffn(t, il, N); else dense_ffn(t, il, N);
-            if (capture_all) {
-                cap_copy(R(x), size_t(il + 1) * ND, int(ND));
-                if (L.is_moe) {
-                    cap_copy(R(ridx), cap_route + size_t(il) * N * 8, N * 8);
-                    cap_copy(R(rw), cap_route + size_t(c.n_layers + il) * N * 8, N * 8);
+        if (!c.is_looped()) {
+            for (int il = 0; il < c.n_layers; ++il) {
+                { auto& lb = lbeg[&v]; lb.resize(size_t(il) + 1, 0); lb[il] = v.size(); }
+                const LayerW& L = m.L[il];
+                if (il == 0) t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(L.in_ln)), B(R(h)), I(0)}, N, 1, 1, 256);   // h = RMSNorm(embedding); later layers get h from the previous layer's last kernel
+                if (L.is_mla) mla_block(t, L.mla, cache[il], cacheh[il], N); else kda_layer(t, il, N);
+                t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(L.post_ln)), B(R(cur)), I(1)}, N, 1, 1, 256);   // x += attention output; cur = post-attention norm
+                if (L.is_moe) moe_ffn(t, il, N); else dense_ffn(t, il, N);
+                if (capture_all) {
+                    cap_copy(R(x), size_t(il + 1) * ND, int(ND));
+                    if (L.is_moe) {
+                        cap_copy(R(ridx), cap_route + size_t(il) * N * 8, N * 8);
+                        cap_copy(R(rw), cap_route + size_t(NS + il) * N * 8, N * 8);
+                    }
                 }
+                if (capture_layers) t.add("copy_row_k", {B(R(x, size_t(N - 1) * D * 4)), B(R(layer_out, size_t(il) * D * 4)), I(D)}, (D + 255) / 256, 1, 1, 256);
             }
-            if (capture_layers) t.add("copy_row_k", {B(R(x, size_t(N - 1) * D * 4)), B(R(layer_out, size_t(il) * D * 4)), I(D)}, (D + 255) / 256, 1, 1, 256);
+        } else {
+            // Looped schedule (LingLoop): prelude [0..loop_start) -> loop_passes passes over [loop_start..loop_end) -> coda [loop_end..n_layers)
+            const uint32_t gnd = uint32_t((ND + 255) / 256);
+            int step = 0;
+            auto record_step = [&](const LayerW& L) {
+                if (capture_all) {
+                    cap_copy(R(x), size_t(step + 1) * ND, int(ND));
+                    if (L.is_moe) {
+                        cap_copy(R(ridx), cap_route + size_t(step) * N * 8, N * 8);
+                        cap_copy(R(rw), cap_route + size_t(NS + step) * N * 8, N * 8);
+                    }
+                }
+                if (capture_layers) t.add("copy_row_k", {B(R(x, size_t(N - 1) * D * 4)), B(R(layer_out, size_t(step) * D * 4)), I(D)}, (D + 255) / 256, 1, 1, 256);
+                ++step;
+            };
+            auto run_plain = [&](int il, int slot) {
+                { auto& lb = lbeg[&v]; lb.resize(size_t(step) + 1, 0); lb[step] = v.size(); }
+                const LayerW& L = m.L[il];
+                rmsnorm(t, R(x), L.in_ln, R(h), N);
+                if (L.is_mla) mla_block(t, L.mla, cache[slot], cacheh[slot], N); else kda_layer(t, il, slot, N);
+                t.add("add_rmsnorm", {B(R(x)), B(R(dlt)), B(ar(L.post_ln)), B(R(cur)), I(1)}, N, 1, 1, 256);
+                if (L.is_moe) moe_ffn_nofuse(t, il, N); else dense_ffn_nofuse(t, il, N);
+                record_step(L);
+            };
+            // Prelude
+            for (int il = 0; il < c.loop_start; ++il) run_plain(il, il);
+            t.add("copy_u32", {B(R(x)), B(R(h_prelude)), I(int(ND))}, gnd, 1, 1, 256);
+            // Core passes
+            const int core_len = c.loop_core_len();
+            int prev_buf = 0, cur_buf = 0;
+            for (int p = 0; p < c.loop_passes; ++p) {
+                if (p > 0) {
+                    t.add("loop_rms_stack", {B(R(loop_states[prev_buf])), B(R(loop_keys))}, uint32_t(core_len * N), 1, 1, 256);
+                    t.add("copy_u32", {B(R(h_prelude)), B(R(x)), I(int(ND))}, gnd, 1, 1, 256);
+                }
+                for (int ci = 0; ci < core_len; ++ci) {
+                    const int il = c.loop_start + ci;
+                    const int slot = (p == 0) ? il : (c.n_layers + (p - 1) * core_len + ci);
+                    if (p == 0) {
+                        run_plain(il, slot);
+                    } else {
+                        { auto& lb = lbeg[&v]; lb.resize(size_t(step) + 1, 0); lb[step] = v.size(); }
+                        const LayerW& L = m.L[il];
+                        const LoopW& lw = m.loop_w[ci];
+                        t.add("loop_depth_read", {B(R(loop_states[prev_buf])), B(R(loop_keys)), B(ar(lw.msg_query)), B(R(loop_msg_a)), B(R(loop_msg_m)), I(core_len), I(N)}, uint32_t(N), 2, 1, 256);
+                        loop_control(t, lw, 0, R(loop_msg_a), L.in_ln, R(h), N);
+                        if (L.is_mla) mla_block(t, L.mla, cache[slot], cacheh[slot], N); else kda_layer(t, il, slot, N);
+                        t.add("vec_add", {B(R(x)), B(R(dlt)), I(int(ND))}, gnd, 1, 1, 256);
+                        loop_control(t, lw, 1, R(loop_msg_m), L.post_ln, R(cur), N);
+                        if (L.is_moe) moe_ffn_nofuse(t, il, N); else dense_ffn_nofuse(t, il, N);
+                        record_step(L);
+                    }
+                    if (p + 1 < c.loop_passes)
+                        t.add("copy_u32", {B(R(x)), B(R(loop_states[cur_buf], size_t(ci) * ND * 4)), I(int(ND))}, gnd, 1, 1, 256);
+                }
+                if (p + 1 < c.loop_passes) { prev_buf = cur_buf; cur_buf ^= 1; }
+            }
+            // Coda
+            for (int il = c.loop_end; il < c.n_layers; ++il) run_plain(il, il);
         }
         if (n_logits > 0) {
             rmsnorm(t, R(x, size_t(N - n_logits) * D * 4), m.final_norm, R(h), n_logits);
@@ -1202,11 +1347,13 @@ static int cmd_info(const std::string& file, bool kv) {
     }
     int mla = 0;
     for (int il = 0; il < c.n_layers; ++il) mla += c.is_mla(il);
-    std::printf("Ling-3.2-Air  %s\n", file.c_str());
+    std::printf("%s  %s%s\n", c.is_looped() ? "LingLoop (BailingMoE-v3 Looped)" : "Ling-3.2-Air", file.c_str(), f.is_gguf() ? "  [GGUF]" : "");
     std::printf("  layers %d (%d KDA + %d MLA), %d dense + %d MoE, hidden %d, vocab %d, heads %d x %d\n", c.n_layers, c.n_layers - mla, mla, c.first_k_dense, c.n_moe(), c.D, c.V, c.H, c.hd);
-    std::printf("  MoE: %d experts, top-%d of %d groups x %d, inter %d, shared %d, scale %.2f; MLA: kv_lora %d nope %d rope %d v %d theta %.0f\n", c.n_exp, c.top_k, c.n_group, c.n_exp / c.n_group,
-                c.I_moe, c.I_shared, c.routed_scale, c.kv_lora, c.nope, c.rope, c.vhead, c.rope_theta);
-    std::printf("  backend metal, Mode A (experts in one mapped buffer), MTP speculative decoding with --mtp FILE --spec mtp\n");
+    std::printf("  MoE: %d experts, top-%d of %d groups x %d, inter %d, shared %d, scale %.2f; MLA: q_lora %d kv_lora %d nope %d rope %d v %d theta %.0f\n", c.n_exp, c.top_k, c.n_group, c.n_exp / c.n_group,
+                c.I_moe, c.I_shared, c.routed_scale, c.q_lora, c.kv_lora, c.nope, c.rope, c.vhead, c.rope_theta);
+    if (c.is_looped())
+        std::printf("  Loop: core [%d..%d) x %d passes, gate_rank %d, state slots %d (%d KDA + %d MLA)\n", c.loop_start, c.loop_end, c.loop_passes, c.loop_gate_rank, c.n_slots(), c.n_kda_slots(), c.n_mla_slots());
+    std::printf("  backend metal, Mode A (experts in one %s), MTP speculative decoding with --mtp FILE --spec mtp\n", f.is_gguf() ? "transcoded buffer" : "mapped buffer");
     return 0;
 }
 
@@ -1631,23 +1778,30 @@ int main(int argc, char** argv) {
         while (std::getline(ss, tk, ',')) prompt.push_back(std::atoi(tk.c_str()));
         for (int i = 0; i < o.bench_prompt; ++i) prompt.push_back(int((uint64_t(i) * 7919u + 13u) % uint64_t(E.c.V - 1000)) + 500);   // a synthetic prompt (speed runs)
         E.reset();
-        const int V = E.c.V, D = E.D, NL = E.c.n_layers;
-        if (!o.dump.empty()) {   // the whole prompt in ONE forward, every layer's output / routing and all logits written as raw float32 / int32 files (the names of ling32_pyref.py ref)
+        const int V = E.c.V, D = E.D, NS = E.c.n_slots();
+        if (!o.dump.empty()) {   // the whole prompt in ONE forward, every step's output / routing and all logits written as raw float32 / int32 files (the names of ling32_pyref.py ref)
             const int N = int(prompt.size());
             if (N > E.Nmax) { std::fprintf(stderr, "--chunk must be >= the prompt length for --dump\n"); return 1; }
             E.capture_all = true;
-            E.cap = cx.alloc((size_t(NL + 1) * N * D + size_t(2) * NL * N * 8) * 4);
+            E.cap = cx.alloc((size_t(NS + 1) * N * D + size_t(2) * NS * N * 8) * 4);
             if (!E.forward(prompt.data(), N, N, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
             std::filesystem::create_directories(o.dump);
             auto wr = [&](const std::string& name, const void* p, size_t bytes) { std::ofstream(std::filesystem::path(o.dump) / name, std::ios::binary).write((const char*)p, std::streamsize(bytes)); };
             const uint32_t* cw = E.cap.as<uint32_t>();
-            const size_t ND = size_t(N) * D, cap_route = size_t(NL + 1) * ND;
+            const size_t ND = size_t(N) * D, cap_route = size_t(NS + 1) * ND;
             wr("embed.f32", cw, ND * 4);
-            for (int il = 0; il < NL; ++il) {
-                wr(fmt("x_out_%d.f32", il), cw + size_t(il + 1) * ND, ND * 4);
-                if (E.m.L[il].is_moe) {
-                    wr(fmt("route_idx_%d.i32", il), cw + cap_route + size_t(il) * N * 8, size_t(N) * 8 * 4);
-                    wr(fmt("route_w_%d.f32", il), cw + cap_route + size_t(NL + il) * N * 8, size_t(N) * 8 * 4);
+            auto step_phys = [&](int st) {
+                if (!E.c.is_looped()) return st;
+                const int core_len = E.c.loop_core_len();
+                if (st < E.c.loop_start) return st;
+                if (st < E.c.loop_start + E.c.loop_passes * core_len) return E.c.loop_start + (st - E.c.loop_start) % core_len;
+                return E.c.loop_end + (st - E.c.loop_start - E.c.loop_passes * core_len);
+            };
+            for (int st = 0; st < NS; ++st) {
+                wr(fmt("x_out_%d.f32", st), cw + size_t(st + 1) * ND, ND * 4);
+                if (E.m.L[step_phys(st)].is_moe) {
+                    wr(fmt("route_idx_%d.i32", st), cw + cap_route + size_t(st) * N * 8, size_t(N) * 8 * 4);
+                    wr(fmt("route_w_%d.f32", st), cw + cap_route + size_t(NS + st) * N * 8, size_t(N) * 8 * 4);
                 }
             }
             {   // only the last rows (a full [N][V] matrix is hundreds of MB and the link to the PC is slow)

@@ -599,4 +599,98 @@ void rmsnorm(const float* x, const float* gamma, float eps, float* y, int N, int
 
 void embed_s8k(const uint8_t* W, int D, const int* ids, int N, float* x, cudaStream_t s) { embed_s8k_kernel<<<N, 256, 0, s>>>(W, D, ids, x); }
 
+namespace {
+__device__ inline float loop_block_sum256(float v) {
+    __shared__ float sm[8];
+    const int tid = threadIdx.x;
+#pragma unroll
+    for (int off = 16; off >= 1; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+    if ((tid & 31) == 0) sm[tid >> 5] = v;
+    __syncthreads();
+    float tot = 0.0f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) tot += sm[w];
+    __syncthreads();
+    return tot;
+}
+
+__global__ void loop_rms_stack_kernel(const float* __restrict__ src, float* __restrict__ dst, int D) {
+    const int r = blockIdx.x, tid = threadIdx.x;
+    const float* xr = src + static_cast<size_t>(r) * D;
+    float* yr = dst + static_cast<size_t>(r) * D;
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += 256) ss += xr[i] * xr[i];
+    ss = loop_block_sum256(ss);
+    const float inv = rsqrtf(ss / static_cast<float>(D) + 1e-6f);
+    for (int i = tid; i < D; i += 256) yr[i] = xr[i] * inv;
+}
+
+__global__ void loop_depth_read_kernel(const float* __restrict__ prev_states, const float* __restrict__ key_stack,
+                                       const float* __restrict__ msg_query, float* __restrict__ out_attn,
+                                       float* __restrict__ out_ffn, int core_len, int N, int D) {
+    __shared__ float wts[64];
+    const int t = blockIdx.x, site = blockIdx.y, tid = threadIdx.x;
+    const float* q = msg_query + static_cast<size_t>(site) * D;
+    const float scale = rsqrtf(static_cast<float>(D));
+    for (int s = 0; s < core_len; ++s) {
+        const float* ks = key_stack + (static_cast<size_t>(s) * N + t) * D;
+        float dot = 0.0f;
+        for (int i = tid; i < D; i += 256) dot += ks[i] * q[i];
+        dot = loop_block_sum256(dot);
+        if (tid == 0) wts[s] = dot * scale;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float mx = wts[0];
+        for (int s = 1; s < core_len; ++s) mx = fmaxf(mx, wts[s]);
+        float sum = 0.0f;
+        for (int s = 0; s < core_len; ++s) { wts[s] = expf(wts[s] - mx); sum += wts[s]; }
+        const float inv = 1.0f / sum;
+        for (int s = 0; s < core_len; ++s) wts[s] *= inv;
+    }
+    __syncthreads();
+    float* dst = (site == 0 ? out_attn : out_ffn) + static_cast<size_t>(t) * D;
+    for (int i = tid; i < D; i += 256) {
+        float acc = 0.0f;
+        for (int s = 0; s < core_len; ++s) acc += wts[s] * prev_states[(static_cast<size_t>(s) * N + t) * D + i];
+        dst[i] = acc;
+    }
+}
+
+__global__ void loop_gate_prep_kernel(const float* __restrict__ x, const float* __restrict__ msg, float* __restrict__ cat, int D) {
+    const int t = blockIdx.x, which = blockIdx.y, tid = threadIdx.x;
+    const float* xr = (which == 0 ? x : msg) + static_cast<size_t>(t) * D;
+    float* yr = cat + static_cast<size_t>(t) * (2 * D) + static_cast<size_t>(which) * D;
+    float ss = 0.0f;
+    for (int i = tid; i < D; i += 256) ss += xr[i] * xr[i];
+    ss = loop_block_sum256(ss);
+    const float inv = rsqrtf(ss / static_cast<float>(D) + 1e-6f);
+    for (int i = tid; i < D; i += 256) yr[i] = xr[i] * inv;
+}
+
+__global__ void loop_gate_apply_kernel(const float* __restrict__ x, const float* __restrict__ msg,
+                                       const float* __restrict__ gain_pre, const float* __restrict__ forget_pre,
+                                       float* __restrict__ out, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float xv = x[i];
+    const float g = tanhf(gain_pre[i]);
+    const float f = tanhf(forget_pre[i]);
+    out[i] = (xv - f * xv) + g * msg[i];
+}
+}  // namespace
+
+void loop_rms_stack(const float* src, float* dst, int rows, int D, cudaStream_t s) {
+    if (rows > 0) loop_rms_stack_kernel<<<rows, 256, 0, s>>>(src, dst, D);
+}
+void loop_depth_read(const float* prev_states, const float* key_stack, const float* msg_query, float* out_attn, float* out_ffn, int core_len, int N, int D, cudaStream_t s) {
+    if (N > 0 && core_len > 0) loop_depth_read_kernel<<<dim3(N, 2), 256, 0, s>>>(prev_states, key_stack, msg_query, out_attn, out_ffn, core_len, N, D);
+}
+void loop_gate_prep(const float* x, const float* msg, float* cat, int N, int D, cudaStream_t s) {
+    if (N > 0) loop_gate_prep_kernel<<<dim3(N, 2), 256, 0, s>>>(x, msg, cat, D);
+}
+void loop_gate_apply(const float* x, const float* msg, const float* gain_pre, const float* forget_pre, float* out, int n, cudaStream_t s) {
+    if (n > 0) loop_gate_apply_kernel<<<(n + 255) / 256, 256, 0, s>>>(x, msg, gain_pre, forget_pre, out, n);
+}
+
 }  // namespace strata::ling32::gpu

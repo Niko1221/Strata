@@ -62,8 +62,11 @@ endif()
 add_library(ling32_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp
   ${engine_root}/src/quant/sk_codecs.cpp
+  ${engine_root}/src/quant/dequant.cpp
+  ${engine_root}/src/quant/types.cpp
   ${engine_root}/src/platform/direct_file.cpp
   ling32_file.cpp
+  ling32_gguf.cpp
   ling32_selfcheck.cpp
   ling32_cpu_expert.cpp
   ling32_vision.cpp)
@@ -82,9 +85,12 @@ enable_testing()
 find_package(Python3 COMPONENTS Interpreter)
 set(_tests_dir "${engine_root}/tests/ling32")
 set(_fixture "${CMAKE_BINARY_DIR}/ling32_fixture.strata")
+set(_loop_fixture "${CMAKE_BINARY_DIR}/ling32_loop_fixture.strata")
 if(Python3_FOUND)
   add_test(NAME ling32_make_fixture COMMAND ${Python3_EXECUTABLE} -I ${_tests_dir}/ling32_pyref.py make-fixture ${_fixture})
   set_tests_properties(ling32_make_fixture PROPERTIES FIXTURES_SETUP ling32_fixture)
+  add_test(NAME ling32_make_loop_fixture COMMAND ${Python3_EXECUTABLE} -I ${_tests_dir}/ling32_pyref.py make-fixture ${_loop_fixture} --loop)
+  set_tests_properties(ling32_make_loop_fixture PROPERTIES FIXTURES_SETUP ling32_loop_fixture)
   add_test(NAME ling32_make_codec_vectors COMMAND ${Python3_EXECUTABLE} -I ${_tests_dir}/ling32_pyref.py codec-vectors ${CMAKE_BINARY_DIR}/codec_vectors)
   set_tests_properties(ling32_make_codec_vectors PROPERTIES FIXTURES_SETUP ling32_codec_vectors)
 endif()
@@ -104,8 +110,10 @@ target_link_libraries(ling32_vision_cpu_test PRIVATE ling32_core)
 target_include_directories(ling32_vision_cpu_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 ling32_cpu_test(ling32_tier_planner_test ${_fixture})
+ling32_cpu_test(ling32_lingloop_test ${_loop_fixture} ${CMAKE_BINARY_DIR}/ling32_lingloop_synth.gguf)
 if(Python3_FOUND)
   set_tests_properties(ling32_reader_test ling32_tier_planner_test PROPERTIES FIXTURES_REQUIRED ling32_fixture)
+  set_tests_properties(ling32_lingloop_test PROPERTIES FIXTURES_REQUIRED ling32_loop_fixture)
   set_tests_properties(ling32_codec_test PROPERTIES FIXTURES_REQUIRED "ling32_fixture;ling32_codec_vectors")
 endif()
 

@@ -254,6 +254,16 @@ void moe_combine(float* x, const float* ye, const float* w, int N, int top_k, in
 
 void argmax_rows(const float* logits, int N, int V, int* out, cudaStream_t s);
 
+// ---- Bailing Loop Adapter (LingLoop)
+// Weightless FP32 RMSNorm (eps = 1e-6) over `rows` rows of length D.
+void loop_rms_stack(const float* src, float* dst, int rows, int D, cudaStream_t s);
+// Depth attention reader over prev_states [core_len, N, D] and key_stack [core_len, N, D] with msg_query [2, D].
+void loop_depth_read(const float* prev_states, const float* key_stack, const float* msg_query, float* out_attn, float* out_ffn, int core_len, int N, int D, cudaStream_t s);
+// Cross-pass gate input concatenation: cat[t] = [rms_norm(x[t], 1e-6), rms_norm(msg[t], 1e-6)] of shape [N, 2*D].
+void loop_gate_prep(const float* x, const float* msg, float* cat, int N, int D, cudaStream_t s);
+// Cross-pass gate application: out[i] = (x[i] - tanh(forget_pre[i]) * x[i]) + tanh(gain_pre[i]) * msg[i].
+void loop_gate_apply(const float* x, const float* msg, const float* gain_pre, const float* forget_pre, float* out, int n, cudaStream_t s);
+
 #if defined(STRATA_USE_HIP)
 // AMD WMMA paths: the activations are split into fp16 hi / lo (/ mid) rows first (scratch per stream).  Returns the hi array; lo = hi + *dl, mid = hi + *dm (halves).
 const void* w2_split_acts(const float* x, size_t rows_n, int K, int mode, cudaStream_t s, size_t* dl, size_t* dm);

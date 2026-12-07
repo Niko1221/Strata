@@ -90,7 +90,11 @@ struct Ling32Engine::StageCtx {
     // activations
     float *x = nullptr, *h = nullptr, *cur = nullptr;
     float *proj = nullptr, *qn = nullptr, *kn = nullptr, *vc = nullptr, *ko = nullptr, *beta = nullptr;
-    float *q = nullptr, *ckv = nullptr, *qabs = nullptr, *ctx = nullptr, *av = nullptr, *gate = nullptr;
+    float *q = nullptr, *q_lat = nullptr, *q_lat_n = nullptr, *ckv = nullptr, *qabs = nullptr, *ctx = nullptr, *av = nullptr, *gate = nullptr;
+    // Bailing Loop Adapter scratch (allocated only when c.is_looped())
+    float *h_prelude = nullptr, *loop_states[2] = {nullptr, nullptr}, *loop_keys = nullptr;
+    float *loop_msg_a = nullptr, *loop_msg_m = nullptr, *loop_cat = nullptr, *loop_z = nullptr;
+    float *loop_gain = nullptr, *loop_forget = nullptr, *loop_gated = nullptr;
     float *g = nullptr, *u = nullptr, *a = nullptr;
     float *rlog = nullptr, *rw = nullptr, *gu = nullptr, *ye = nullptr, *logits = nullptr;
     int lrows = 0;                                // rows of `logits` (EngineOptions::logits_rows)
@@ -411,10 +415,11 @@ struct Ling32Engine::StageCtx {
     // ---- scratch regrow (EngineOptions::scratch_regrow, tier B / C with lazy KV).  Every buffer whose size follows the number of rows lives in a ScratchSet.  The `dec` set (decode_rows rows) is always resident;
     // the `big` set (rows of the prompt chunk, up to max_tokens) exists only while a prompt is prefilled: a decode-sized forward frees it and the store regrows its dynamic pool into the memory
     // (trim_scratch), the next prompt allocates it again (ensure_rows; a failed allocation makes the store release pool chunks, see alloc_bytes).  The members x, h, ... always mirror the ACTIVE set (scr_bind).
-#define L32_SCR_PTRS(X) X(x) X(h) X(cur) X(proj) X(qn) X(kn) X(vc) X(ko) X(beta) X(q) X(ckv) X(qabs) X(ctx) X(av) X(gate) X(g) X(u) X(a) X(rlog) X(rw) X(gu) X(ye) X(logits) X(ysh) X(kscr) \
+#define L32_SCR_PTRS(X) X(x) X(h) X(cur) X(proj) X(qn) X(kn) X(vc) X(ko) X(beta) X(q) X(q_lat) X(q_lat_n) X(ckv) X(qabs) X(ctx) X(av) X(gate) X(g) X(u) X(a) X(rlog) X(rw) X(gu) X(ye) X(logits) X(ysh) X(kscr) \
+    X(h_prelude) X(loop_states[0]) X(loop_states[1]) X(loop_keys) X(loop_msg_a) X(loop_msg_m) X(loop_cat) X(loop_z) X(loop_gain) X(loop_forget) X(loop_gated) \
     X(ridx) X(ids) X(actp) X(q8[0]) X(q8[1]) X(fa[0]) X(fa[1]) X(mla_ws) X(mla_exp_ws) X(hx_ws) X(la_u) X(la_logits) X(la_f) X(la_q8) X(snap[0]) X(snap[1]) X(snap[2]) X(snap[3]) X(snap[4]) X(snap[5])
     struct ScratchSet {
-        void* p[48] = {};
+        void* p[64] = {};
         int rows = 0, lrows = 0;
         size_t kscr_floats = 0, mla_ws_bytes = 0, mla_exp_ws_bytes = 0, hx_ws_bytes = 0;
         gpu::MoeTcWork tcw;
@@ -531,6 +536,19 @@ struct Ling32Engine::StageCtx {
                   alloc(rlog, N * c.n_exp, err) && alloc(ridx, N * c.top_k, err) && alloc(rw, N * c.top_k, err) && alloc(gu, N * c.top_k * 2 * c.I_moe, err) &&
                   alloc(ye, N * c.top_k * D, err) && alloc(logits, static_cast<size_t>(lrows) * c.V, err) && alloc(ids, N, err);
         if (!ok) return false;
+        if (c.q_lora > 0) {
+            if (!alloc(q_lat, N * c.q_lora, err) || !alloc(q_lat_n, N * c.q_lora, err)) return false;
+        }
+        if (c.is_looped()) {
+            const int core_len = c.loop_core_len();
+            if (core_len > 64) { err = "loop core length exceeds kernel limit (64)"; return false; }
+            if (!alloc(h_prelude, N * D, err) || !alloc(loop_states[0], static_cast<size_t>(core_len) * N * D, err) ||
+                (c.loop_passes > 2 && !alloc(loop_states[1], static_cast<size_t>(core_len) * N * D, err)) ||
+                !alloc(loop_keys, static_cast<size_t>(core_len) * N * D, err) || !alloc(loop_msg_a, N * D, err) ||
+                !alloc(loop_msg_m, N * D, err) || !alloc(loop_cat, N * 2 * D, err) || !alloc(loop_z, N * c.loop_gate_rank, err) ||
+                !alloc(loop_gain, N * D, err) || !alloc(loop_forget, N * D, err) || !alloc(loop_gated, N * D, err))
+                return false;
+        }
         if (o.kda_par && o.kda_chunked && static_cast<int>(N) > o.kda_seq_max_n) {
             kscr_floats = gpu::kda_chunk_scratch_floats(static_cast<int>(N), c.H, c.hd);
             if (!alloc_bytes(reinterpret_cast<void**>(&kscr), kscr_floats * sizeof(float), "cudaMalloc (KDA chunk scratch)", err)) return false;
@@ -578,10 +596,23 @@ struct Ling32Engine::StageCtx {
         lrows_full = o.logits_rows > 0 ? std::min<int>(o.logits_rows, Nmax) : Nmax;
         D = c.D;
         C = c.kda_channels();
-        Kmax = std::max({D, C, c.I_dense, c.I_shared, c.H * c.vhead});
+        Kmax = std::max({D, C, c.I_dense, c.I_shared, c.H * c.vhead, c.q_lora});
         if (!cu(cudaMalloc(reinterpret_cast<void**>(&ecnt), 32 * sizeof(int)), "cudaMalloc", err) || !cu(cudaMemset(ecnt, 0, 32 * sizeof(int)), "cudaMemset", err)) return false;
         bool ok = cu(cudaMalloc(reinterpret_cast<void**>(&rcnt), 16 * sizeof(unsigned int)), "cudaMalloc", err) && cu(cudaMemset(rcnt, 0, 16 * sizeof(unsigned int)), "cudaMemset", err);
         if (!ok) return false;
+        if (c.q_lora > 0) {
+            if (!alloc(q_lat, N * c.q_lora, err) || !alloc(q_lat_n, N * c.q_lora, err)) return false;
+        }
+        if (c.is_looped()) {
+            const int core_len = c.loop_core_len();
+            if (core_len > 64) { err = "loop core length exceeds kernel limit (64)"; return false; }
+            if (!alloc(h_prelude, N * D, err) || !alloc(loop_states[0], static_cast<size_t>(core_len) * N * D, err) ||
+                (c.loop_passes > 2 && !alloc(loop_states[1], static_cast<size_t>(core_len) * N * D, err)) ||
+                !alloc(loop_keys, static_cast<size_t>(core_len) * N * D, err) || !alloc(loop_msg_a, N * D, err) ||
+                !alloc(loop_msg_m, N * D, err) || !alloc(loop_cat, N * 2 * D, err) || !alloc(loop_z, N * c.loop_gate_rank, err) ||
+                !alloc(loop_gain, N * D, err) || !alloc(loop_forget, N * D, err) || !alloc(loop_gated, N * D, err))
+                return false;
+        }
         if ((o.latent == LatentFmt::Q8 || o.latent == LatentFmt::F16X2) && o.mla_kernel <= 0) { err = "the Q8 / f16x2 latent caches need the shared MLA kernel (--mla-kernel simt|tc), not the original attention kernel"; return false; }
 #if !defined(STRATA_USE_HIP)
         if (o.latent == LatentFmt::F16X2) { err = "--latent f16x2 is the AMD WMMA kernel's cache format (gfx11 / gfx12 builds only)"; return false; }
@@ -615,28 +646,46 @@ struct Ling32Engine::StageCtx {
         // state
         S_sz = static_cast<size_t>(c.H) * c.hd * c.hd;
         hist_sz = static_cast<size_t>(3) * C * 3;
-        S.assign(c.n_layers, nullptr);
-        hist.assign(c.n_layers, nullptr);
-        cache.assign(c.n_layers, nullptr);
-        for (int il = layer_first; il < layer_last; ++il) n_kda += c.is_mla(il) ? 0 : 1;
+        const int ns = c.is_looped() ? c.n_slots() : c.n_layers;
+        S.assign(static_cast<size_t>(ns), nullptr);
+        hist.assign(static_cast<size_t>(ns), nullptr);
+        cache.assign(static_cast<size_t>(ns), nullptr);
+        if (c.is_looped()) {
+            n_kda = c.n_kda_slots();
+        } else {
+            for (int il = layer_first; il < layer_last; ++il) n_kda += c.is_mla(il) ? 0 : 1;
+        }
         if (!alloc(S_pool, S_sz * n_kda, err) || !alloc(hist_pool, hist_sz * n_kda, err)) return false;
         const int kv0 = (o.kv_init_ctx > 0 && o.kv_init_ctx < o.max_ctx && o.age_recent == 0) ? o.kv_init_ctx : o.max_ctx;   // lazy latent KV (tier B / C): the initial rows
-        kv_cap_l.assign(c.n_layers + 1, 0);
+        kv_cap_l.assign(static_cast<size_t>(ns) + 1, 0);
         int k = 0;
-        for (int il = layer_first; il < layer_last; ++il) {
-            if (c.is_mla(il)) {
-                if (!cu(cudaMalloc(&cache[il], latent_layer_bytes(o.latent, kv0, c.kv_lora, c.rope)), "cudaMalloc (latent cache)", err)) return false;
-                kv_cap_l[il] = kv0;
-            } else {
-                S[il] = S_pool + S_sz * k;
-                hist[il] = hist_pool + hist_sz * k;
-                ++k;
+        if (c.is_looped()) {
+            for (int s = 0; s < ns; ++s) {
+                if (c.slot_is_mla(s)) {
+                    if (!cu(cudaMalloc(&cache[static_cast<size_t>(s)], latent_layer_bytes(o.latent, kv0, c.kv_lora, c.rope)), "cudaMalloc (latent cache)", err)) return false;
+                    kv_cap_l[static_cast<size_t>(s)] = kv0;
+                } else {
+                    S[static_cast<size_t>(s)] = S_pool + S_sz * k;
+                    hist[static_cast<size_t>(s)] = hist_pool + hist_sz * k;
+                    ++k;
+                }
+            }
+        } else {
+            for (int il = layer_first; il < layer_last; ++il) {
+                if (c.is_mla(il)) {
+                    if (!cu(cudaMalloc(&cache[il], latent_layer_bytes(o.latent, kv0, c.kv_lora, c.rope)), "cudaMalloc (latent cache)", err)) return false;
+                    kv_cap_l[il] = kv0;
+                } else {
+                    S[il] = S_pool + S_sz * k;
+                    hist[il] = hist_pool + hist_sz * k;
+                    ++k;
+                }
             }
         }
         if (m.mtp.loaded && layer_last == c.n_layers) {   // the MTP layer's own latent cache (cache[n_layers]); its buffers come with spec_init(mtp)
-            cache.resize(c.n_layers + 1, nullptr);
-            if (!cu(cudaMalloc(&cache[c.n_layers], latent_layer_bytes(o.latent, kv0, c.kv_lora, c.rope)), "cudaMalloc (MTP latent cache)", err)) return false;
-            kv_cap_l[c.n_layers] = kv0;
+            cache.resize(static_cast<size_t>(ns) + 1, nullptr);
+            if (!cu(cudaMalloc(&cache[static_cast<size_t>(ns)], latent_layer_bytes(o.latent, kv0, c.kv_lora, c.rope)), "cudaMalloc (MTP latent cache)", err)) return false;
+            kv_cap_l[static_cast<size_t>(ns)] = kv0;
         }
         kv_cap = o.max_ctx;
         for (size_t il = 0; il < cache.size(); ++il) if (cache[il] && kv_cap_l[il] < kv_cap) kv_cap = kv_cap_l[il];
@@ -757,7 +806,8 @@ struct Ling32Engine::StageCtx {
         if (big_valid) { scr_bind(dec_set); scr_free(big_set); big_valid = false; }   // scratch regrow: the members below are the small set again
         f(mla_ws);
         for (auto*& p : snap) f(p);
-        f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
+        f(x); f(h); f(cur); f(proj); f(qn); f(kn); f(vc); f(ko); f(beta); f(q); f(q_lat); f(q_lat_n); f(ckv); f(qabs); f(ctx); f(av); f(gate); f(g); f(u); f(a); f(rlog); f(rw); f(gu); f(ye); f(logits);
+        f(h_prelude); f(loop_states[0]); f(loop_states[1]); f(loop_keys); f(loop_msg_a); f(loop_msg_m); f(loop_cat); f(loop_z); f(loop_gain); f(loop_forget); f(loop_gated);
         f(mla_exp_ws); f(ridx); f(rcnt); f(ecnt); f(kscr); f(ids); f(actp); f(q8[0]); f(q8[1]); f(fa[0]); f(fa[1]); f(S_pool); f(hist_pool); f(S_ck); f(hist_ck); f(la_u); f(la_logits); f(la_f); f(la_q8);
         for (auto*& p : cache) if (p) { cudaFree(p); p = nullptr; }
         for (auto*& p : cache2) if (p) { cudaFree(p); p = nullptr; }
@@ -811,7 +861,7 @@ struct Ling32Engine::StageCtx {
         if (W.qp && N == 1 && !ac.q8) { gpu::gemv_s8p1(W.qp, W.ep, W.rows, W.cols, static_cast<const float*>(ac.p), out, acc, st); return; }
         gpu::gemv_sk(W.p, W.code, W.rows, W.cols, ac.p, ac.q8, N, out, out_stride, acc, st); }
 
-    void kda_layer(int il, int N) {
+    void kda_layer(int il, int slot, int N) {
         const Layer& L = m.layers[il];
         const KdaLayer& K = L.kda;
         const int H = c.H, hd = c.hd;
@@ -822,37 +872,45 @@ struct Ling32Engine::StageCtx {
         mark(L_KDA_PROJ);
         float *sn = nullptr, *he = nullptr;
         if (snap_active && N > 1) {   // speculative verify: per-token snapshots (the sequential recurrence, the one a single decode step runs)
-            const size_t k = static_cast<size_t>(S[il] - S_pool) / S_sz;
+            const size_t k = static_cast<size_t>(S[slot] - S_pool) / S_sz;
             sn = snapS + k * snap_slots * S_sz;
             he = snapH + k * 3 * C * ext_len;
         }
         if (!(E.opt.kda_chunked && N > E.opt.kda_seq_max_n) && E.opt.fuse_kda) {
-            gpu::kda_step_fused(S[il], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st, sn, he, ext_len, fbeta ? K.b_proj : nullptr, h, D);
+            gpu::kda_step_fused(S[slot], proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[slot], beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, st, sn, he, ext_len, fbeta ? K.b_proj : nullptr, h, D);
         } else {
-            gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[il], qn, kn, vc, N, H, hd, st, he, ext_len);
-            gpu::kda_step(S[il], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st, sn, kscr, kscr_floats);
+            gpu::kda_prep(proj, 5 * C, K.qconv, K.kconv, K.vconv, hist[slot], qn, kn, vc, N, H, hd, st, he, ext_len);
+            gpu::kda_step(S[slot], qn, kn, vc, proj + 3 * C, 5 * C, proj + 4 * C, 5 * C, beta, K.A_log, K.dt_bias, K.o_norm, c.kda_lower_bound, c.eps, ko, N, H, hd, E.opt.kda_chunked && N > E.opt.kda_seq_max_n, st, sn, kscr, kscr_floats);
         }
         mark(L_KDA_REC);
         Act o = make_act(ko, N, C, false, 0);
         gemv(K.o, o, N, x, D, true);
         mark(L_KDA_OUT);
     }
+    void kda_layer(int il, int N) { kda_layer(il, il, N); }
 
-    void mla_layer(int il, int N, int pos0) {
+    void mla_layer(int il, int slot, int N, int pos0) {
         const MlaLayer& M = LY(il).mla;
         const int H = c.H, W = c.mla_latent_vals();
         Act a = make_act(h, N, D, false, 0);
-        gemv(M.q, a, N, q, c.mla_q_dim(), false);
+        if (c.q_lora > 0) {
+            gemv(M.q_a, a, N, q_lat, c.q_lora, false);
+            gpu::rmsnorm(q_lat, M.q_a_ln, c.eps, q_lat_n, N, c.q_lora, st);
+            Act aq = make_act(q_lat_n, N, c.q_lora, false, 1);
+            gemv(M.q_b, aq, N, q, c.mla_q_dim(), false);
+        } else {
+            gemv(M.q, a, N, q, c.mla_q_dim(), false);
+        }
         gemv(M.kva, a, N, ckv, W, false);
         gpu::gemv_f32(M.g_proj, H, D, h, N, gate, st);
         mark(L_MLA_PROJ);
-        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[il], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent, E.opt.max_ctx, E.opt.age_recent > 0 ? 0 : E.opt.emul_lat, E.opt.age_recent > 0 ? 0 : E.opt.emul_pe, E.opt.rope_fp32, st,
+        gpu::mla_prep(q, ckv, W, M.kva_ln, cache[slot], d_pos, N, H, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.latent, E.opt.max_ctx, E.opt.age_recent > 0 ? 0 : E.opt.emul_lat, E.opt.age_recent > 0 ? 0 : E.opt.emul_pe, E.opt.rope_fp32, st,
                       mm_mpos_on ? d_mpos : nullptr, d_rdelta);
         if (E.opt.age_recent > 0)
-            gpu::mla_prep_old(ckv, W, M.kva_ln, cache2[il], d_pos, N, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st, mm_mpos_on ? d_mpos : nullptr, d_rdelta);
+            gpu::mla_prep_old(ckv, W, M.kva_ln, cache2[slot], d_pos, N, c.nope, c.rope, c.kv_lora, c.rope_theta, c.eps, E.opt.max_ctx, E.opt.emul_lat, E.opt.emul_pe, E.opt.rope_fp32, st, mm_mpos_on ? d_mpos : nullptr, d_rdelta);
 #if defined(STRATA_USE_HIP)
         if (hx_ws && N > E.opt.kda_seq_max_n && il <= c.n_layers && hx_wk[il] && (E.opt.latent == LatentFmt::F32 || E.opt.latent == LatentFmt::F16X2) && E.opt.age_recent == 0 && !mm_mpos_on) {   // expanded-form WMMA kernel: replaces qabs, the attention kernel and mla_out
-            gpu::mla_exph_prefill(q, cache[il], E.opt.latent == LatentFmt::F16X2 ? 2 * W : W, E.opt.latent == LatentFmt::F16X2 ? 3 : 0, hx_wk[il], hx_wv[il], gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), hx_ws, hx_ws_bytes, E.opt.mla_hipx_slab, st);
+            gpu::mla_exph_prefill(q, cache[slot], E.opt.latent == LatentFmt::F16X2 ? 2 * W : W, E.opt.latent == LatentFmt::F16X2 ? 3 : 0, hx_wk[il], hx_wv[il], gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), hx_ws, hx_ws_bytes, E.opt.mla_hipx_slab, st);
             mark(L_MLA_ATT);
             Act o = make_act(av, N, H * c.vhead, false, 0);
             gemv(M.dense, o, N, x, D, true);
@@ -861,7 +919,7 @@ struct Ling32Engine::StageCtx {
         }
 #else
         if (mla_exp_ws && M.wk16 && N > E.opt.kda_seq_max_n && N > E.opt.graph_max_n && N >= E.opt.mla_exp_min_n && E.opt.age_recent == 0 && !mm_mpos_on) {   // the expanded form: replaces qabs, the attention kernel and mla_out
-            gpu::mla_exp_prefill(q, static_cast<const float*>(cache[il]), W, M.wk16, M.wv16, gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), mla_exp_ws, mla_exp_ws_bytes,
+            gpu::mla_exp_prefill(q, static_cast<const float*>(cache[slot]), W, M.wk16, M.wv16, gate, av, N, H, pos0, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), mla_exp_ws, mla_exp_ws_bytes,
                                  E.opt.mla_exp_slab, st);
             mark(L_MLA_ATT);
             Act o = make_act(av, N, H * c.vhead, false, 0);
@@ -872,17 +930,18 @@ struct Ling32Engine::StageCtx {
 #endif
         gpu::mla_qabs(q, M.wk_b, qabs, N, H, c.nope, c.rope, c.kv_lora, st);
         if (E.opt.mla_kernel > 0)
-            gpu::mla_attn_fast(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent, E.opt.max_ctx,
+            gpu::mla_attn_fast(qabs, q, cache[slot], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent, E.opt.max_ctx,
                                (E.opt.mla_prefill_kernel > 0 && N > E.opt.kda_seq_max_n) ? E.opt.mla_prefill_kernel : E.opt.mla_kernel, mla_ws, mla_ws_bytes, st,
-                               E.opt.age_recent > 0 ? cache2[il] : nullptr, E.opt.age_recent);
+                               E.opt.age_recent > 0 ? cache2[slot] : nullptr, E.opt.age_recent);
         else
-            gpu::mla_attn(qabs, q, cache[il], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent == LatentFmt::F32, st);
+            gpu::mla_attn(qabs, q, cache[slot], d_pos, ctx, N, H, c.nope, c.rope, c.kv_lora, 1.0f / std::sqrt(static_cast<float>(c.nope + c.rope)), E.opt.latent == LatentFmt::F32, st);
         mark(L_MLA_ATT);
         gpu::mla_out(ctx, M.wv_b, gate, av, N, H, c.vhead, c.kv_lora, st);
         Act o = make_act(av, N, H * c.vhead, false, 0);
         gemv(M.dense, o, N, x, D, true);
         mark(L_MLA_OUT);
     }
+    void mla_layer(int il, int N, int pos0) { mla_layer(il, il, N, pos0); }
 
     // gate / up / swiglu in one kernel when both are S8_K, the activation is float and the batch is small (decode, verify)
     bool fused_gu(const DevMat& G, const DevMat& U, const Act& ac, int N, float lim, float* outp, int ostride) {
@@ -904,7 +963,7 @@ struct Ling32Engine::StageCtx {
         mark(L_DENSE);
     }
 
-    void moe_ffn(int il, int N, bool fr = false) {
+    void moe_ffn(int il, int N, bool fr = false, bool allow_fuse_next = true) {
         const MoeLayer& M = LY(il).moe;
         const EngineOptions& o = E.opt;
         const bool dual = o.dual_stream && !o.profile;
@@ -1038,7 +1097,7 @@ struct Ling32Engine::StageCtx {
         }
         if (cpux) E.provider_->cpu_before_combine(st);
         if (dual) cudaStreamWaitEvent(st, ev_sh, 0);
-        if (E.opt.fuse_router && il + 1 < layer_last && D <= 4096) {   // the next layer's input rmsnorm rides on the combine (same numbers)
+        if (allow_fuse_next && E.opt.fuse_router && il + 1 < layer_last && D <= 4096) {   // the next layer's input rmsnorm rides on the combine (same numbers)
             gpu::moe_combine_norm(x, ye, rw, N, c.top_k, D, st, dual ? ysh : nullptr, m.layers[il + 1].in_ln, c.eps, h);
             h_ready = true;
         } else {
@@ -1104,17 +1163,79 @@ struct Ling32Engine::StageCtx {
         if (timed) { g_la_cpu_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - lt0).count(); ++g_la_calls; }
     }
 
-    // the whole step after the ids are on the device: embedding, 42 layers, final norm, lm_head
+    void loop_control(const LoopLayer& lw, int site, const float* msg, const float* ln_w, float* norm_out, int N) {
+        gpu::loop_gate_prep(x, msg, loop_cat, N, D, st);
+        gpu::gemv_f32(lw.ctrl_down[site], c.loop_gate_rank, 2 * D, loop_cat, N, loop_z, st);
+        gpu::gemv_f32(lw.ctrl_gain[site], D, c.loop_gate_rank, loop_z, N, loop_gain, st);
+        gpu::gemv_f32(lw.ctrl_forget[site], D, c.loop_gate_rank, loop_z, N, loop_forget, st);
+        gpu::loop_gate_apply(x, msg, loop_gain, loop_forget, loop_gated, N * D, st);
+        gpu::rmsnorm(loop_gated, ln_w, c.eps, norm_out, N, D, st);
+    }
+
+    // the whole step after the ids are on the device: embedding, layers (plain or looped), final norm, lm_head
     void enqueue_body(int N, int n_logits, int pos0) {
         h_ready = false;
         mark(L_EMBED);
         if (has_embed) gpu::embed_s8k(m.embed.p, c.D, ids, N, x, st);
         if (has_embed && mm_embed_on) gpu::embed_override(x, mm_emb, mm_flag, N, c.D, st);
         mark(L_EMBED);
-        for (int il = layer_first; il < layer_last; ++il) {
-            if (E.opt.capture) capture_in(il, N);
-            layer(il, N, pos0);
-            if (E.opt.capture) capture_out(il, N);
+        if (!c.is_looped()) {
+            for (int il = layer_first; il < layer_last; ++il) {
+                if (E.opt.capture) capture_in(il, N);
+                layer(il, N, pos0);
+                if (E.opt.capture) capture_out(il, N);
+            }
+        } else {
+            const size_t nd_bytes = static_cast<size_t>(N) * D * sizeof(float);
+            int step = 0;
+            auto run_plain = [&](int il, int slot) {
+                if (E.opt.capture) capture_in(step, N);
+                const Layer& L = LY(il);
+                gpu::rmsnorm(x, L.in_ln, c.eps, h, N, D, st);
+                if (L.is_mla) mla_layer(il, slot, N, pos0); else kda_layer(il, slot, N);
+                const bool fr = L.is_moe && N <= 16 && E.opt.fuse_router && gpu::router_fused_ok(D, c.n_exp, c.n_group, c.top_k, c.topk_group);
+                if (!fr) gpu::rmsnorm(x, L.post_ln, c.eps, cur, N, D, st);
+                if (L.is_moe) moe_ffn(il, N, fr, false); else dense_ffn(il, N);
+                h_ready = false;
+                if (E.opt.capture) capture_out_step(step, il, N);
+                ++step;
+            };
+            // Prelude
+            for (int il = 0; il < c.loop_start; ++il) run_plain(il, il);
+            cudaMemcpyAsync(h_prelude, x, nd_bytes, cudaMemcpyDeviceToDevice, st);
+            // Core passes
+            const int core_len = c.loop_core_len();
+            int prev_buf = 0, cur_buf = 0;
+            for (int p = 0; p < c.loop_passes; ++p) {
+                if (p > 0) {
+                    gpu::loop_rms_stack(loop_states[prev_buf], loop_keys, core_len * N, D, st);
+                    cudaMemcpyAsync(x, h_prelude, nd_bytes, cudaMemcpyDeviceToDevice, st);
+                }
+                for (int ci = 0; ci < core_len; ++ci) {
+                    const int il = c.loop_start + ci;
+                    const int slot = (p == 0) ? il : (c.n_layers + (p - 1) * core_len + ci);
+                    if (p == 0) {
+                        run_plain(il, slot);
+                    } else {
+                        if (E.opt.capture) capture_in(step, N);
+                        const Layer& L = LY(il);
+                        const LoopLayer& lw = m.loop_layers[static_cast<size_t>(ci)];
+                        gpu::loop_depth_read(loop_states[prev_buf], loop_keys, lw.msg_query, loop_msg_a, loop_msg_m, core_len, N, D, st);
+                        loop_control(lw, 0, loop_msg_a, L.in_ln, h, N);
+                        if (L.is_mla) mla_layer(il, slot, N, pos0); else kda_layer(il, slot, N);
+                        loop_control(lw, 1, loop_msg_m, L.post_ln, cur, N);
+                        if (L.is_moe) moe_ffn(il, N, false, false); else dense_ffn(il, N);
+                        h_ready = false;
+                        if (E.opt.capture) capture_out_step(step, il, N);
+                        ++step;
+                    }
+                    if (p + 1 < c.loop_passes)
+                        cudaMemcpyAsync(loop_states[cur_buf] + static_cast<size_t>(ci) * N * D, x, nd_bytes, cudaMemcpyDeviceToDevice, st);
+                }
+                if (p + 1 < c.loop_passes) { prev_buf = cur_buf; cur_buf ^= 1; }
+            }
+            // Coda
+            for (int il = c.loop_end; il < c.n_layers; ++il) run_plain(il, il);
         }
         if (has_head && n_logits > 0) {
             float* xl = x + static_cast<size_t>(N - n_logits) * c.D;
@@ -1236,8 +1357,8 @@ struct Ling32Engine::StageCtx {
         cudaMemcpyAsync(cp.x_in.data(), x, cp.x_in.size() * 4, cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
     }
-    void capture_out(int il, int N) {
-        auto& cp = E.cap_[il];
+    void capture_out_step(int step, int il, int N) {
+        auto& cp = E.cap_[static_cast<size_t>(step)];
         cp.x_out.resize(static_cast<size_t>(N) * D);
         cudaMemcpyAsync(cp.x_out.data(), x, cp.x_out.size() * 4, cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
@@ -1246,6 +1367,7 @@ struct Ling32Engine::StageCtx {
             cp.route_w.assign(h_rw[il], h_rw[il] + static_cast<size_t>(N) * c.top_k);
         }
     }
+    void capture_out(int il, int N) { capture_out_step(il, il, N); }
 
     void finish_lookahead(int N) {
         cudaStreamSynchronize(la);
@@ -1332,7 +1454,7 @@ bool Ling32Engine::init(GpuModel& model, const EngineOptions& o, std::string& er
     if (opt.tc_min_n > 0 || opt.tc_moe_min_n > 0)
         for (auto& sp : p_->stages) { gpu::w2_reserve(sp->st); gpu::w2_reserve(sp->st2); }   // the WMMA paths split the activations in scratch memory; a graph capture must not allocate it
 #endif
-    cap_.assign(model.cfg.n_layers, LayerCapture{});
+    cap_.assign(static_cast<size_t>(model.cfg.n_slots()), LayerCapture{});
     pos_ = ckpt_pos_ = 0;
     return true;
 }
@@ -1474,7 +1596,7 @@ bool Ling32Engine::forward_span(const int* ids, int N, int n_logits, std::vector
     if (n_logits > N) n_logits = N;
     if (n_logits > p_->stages.front()->lrows_full) { err = "forward_span: " + std::to_string(n_logits) + " logits rows asked for, the buffer holds " + std::to_string(p_->stages.front()->lrows_full) + " (EngineOptions::logits_rows)"; return false; }
     const int sub = opt.max_tokens;
-    const bool carry = (!spec_on_ || span_spec_) && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
+    const bool carry = !m_->cfg.is_looped() && (!spec_on_ || span_spec_) && !opt.capture && n_logits <= sub && (N > sub || (provider_ && N >= 128));   // one chunk with a tier store also runs layer-major: the next-layer hint then applies
     if (!carry) {   // the chunk loop of the caller
         for (int t0 = 0; t0 < N; t0 += sub) {
             const int n = std::min(sub, N - t0);

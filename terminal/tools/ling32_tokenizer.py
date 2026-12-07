@@ -188,6 +188,46 @@ def convert_files(hf_json_path, template_path, out_dir, *, bos: int | None = Non
     return convert(Path(hf_json_path).read_text(encoding="utf-8"), Path(template_path).read_text(encoding="utf-8"), out_dir, bos=bos, eos=eos, pad=pad)
 
 
+def convert_gguf(gguf_path, out_dir) -> dict:
+    """Extract a Ling-3.2 / WebBrain-LingLoop GGUF's embedded tokenizer (`bailingmoe` / `bailingmoe2` / `bailingmoe3`) and chat template directly into `out_dir`."""
+    import strata_tokenizer as st
+    from gguf_reader import GGUFFile
+
+    gp = Path(gguf_path)
+    tk = st.Tokenizer.from_gguf(gp)
+    if st.pre_tokenizer_kind(tk.pre) != PRE:
+        raise NotLing32Tokenizer(f"GGUF pre-tokenizer {tk.pre!r} is not a Ling-3.2 / BailingMoE-v3 tokenizer")
+    md = GGUFFile(gp).metadata
+    special: dict[str, int] = {}
+    for key, short in (("tokenizer.ggml.bos_token_id", "bos"), ("tokenizer.ggml.eos_token_id", "eos"), ("tokenizer.ggml.padding_token_id", "pad")):
+        if key in tk.special_ids:
+            special[short] = int(tk.special_ids[key])
+    special.setdefault("eos", EOS_IDS[0])
+    special.setdefault("pad", PAD_ID)
+    cfg = {
+        "model": "gpt2",
+        "pre": tk.pre,
+        "normalizer": NORMALIZER if tk.nfc else None,
+        "vocab_size": len(tk.tokens),
+        "n_merges": len(tk.ranks),
+        "special_ids": special,
+        "add_bos_token": False,
+        "source": f"LingLoop GGUF ({gp.name})",
+    }
+    if cfg["normalizer"] is None:
+        cfg.pop("normalizer")
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
+    (out / "merges.txt").write_text("\n".join(f"{a} {b}" for (a, b), _ in sorted(tk.ranks.items(), key=lambda kv: kv[1])), encoding="utf-8")
+    (out / "token_type.json").write_text(json.dumps(tk.token_types), encoding="utf-8")
+    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    tpl = md.get("tokenizer.chat_template")
+    if isinstance(tpl, str) and tpl:
+        (out / "chat_template.jinja").write_text(tpl, encoding="utf-8", newline="\n")
+    return cfg
+
+
 def main(argv=None) -> int:
     import argparse
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])

@@ -978,3 +978,83 @@ kernel void embed_override(device const float* emb [[buffer(0)]], device const u
     if (flag[t] == 0) return;
     for (int i = int(tid); i < L32_D; i += 256) x[(ulong)t * L32_D + i] = emb[(ulong)t * L32_D + i];
 }
+
+// ============================================================================================ Bailing Loop Adapter (LingLoop)
+// x[i] += dlt[i].  grid ceil(n / 256), 256 threads
+kernel void vec_add(device float* x [[buffer(0)]], device const float* dlt [[buffer(1)]], constant int& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    if (int(i) < n) x[i] += dlt[i];
+}
+
+// Weightless FP32 RMSNorm (eps = 1e-6) over `rows` rows of length L32_D: key_stack = rms_norm(prev_states, 1e-6).  grid rows, 256 threads
+kernel void loop_rms_stack(device const float* src [[buffer(0)]], device float* dst [[buffer(1)]],
+                           uint r [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[32];
+    device const float* xr = src + (ulong)r * L32_D;
+    device float* yr = dst + (ulong)r * L32_D;
+    float ss = 0.0f;
+    for (int i = int(tid); i < L32_D; i += 256) ss += xr[i] * xr[i];
+    ss = tg_sum(ss, sm, tid, 256);
+    const float inv = 1.0f / sqrt(ss / float(L32_D) + 1e-6f);
+    for (int i = int(tid); i < L32_D; i += 256) yr[i] = xr[i] * inv;
+}
+
+// Depth attention reader: reads previous-pass states [core_len, N, L32_D] with normalized keys [core_len, N, L32_D]
+// and queries [2, L32_D] (row 0 = attn, row 1 = ffn).  grid (N, 2), 256 threads
+kernel void loop_depth_read(device const float* prev_states [[buffer(0)]], device const float* key_stack [[buffer(1)]],
+                            device const float* msg_query [[buffer(2)]], device float* out_attn [[buffer(3)]],
+                            device float* out_ffn [[buffer(4)]], constant int& core_len [[buffer(5)]], constant int& N [[buffer(6)]],
+                            uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[32];
+    threadgroup float wts[64];
+    const int t = int(gid.x), site = int(gid.y);
+    device const float* q = msg_query + (ulong)site * L32_D;
+    const float scale = 1.0f / sqrt(float(L32_D));
+    for (int s = 0; s < core_len; ++s) {
+        device const float* ks = key_stack + ((ulong)s * N + t) * L32_D;
+        float dot = 0.0f;
+        for (int i = int(tid); i < L32_D; i += 256) dot += ks[i] * q[i];
+        dot = tg_sum(dot, sm, tid, 256);
+        if (tid == 0) wts[s] = dot * scale;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        float mx = wts[0];
+        for (int s = 1; s < core_len; ++s) mx = max(mx, wts[s]);
+        float sum = 0.0f;
+        for (int s = 0; s < core_len; ++s) { wts[s] = exp(wts[s] - mx); sum += wts[s]; }
+        const float inv = 1.0f / sum;
+        for (int s = 0; s < core_len; ++s) wts[s] *= inv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    device float* dst = (site == 0 ? out_attn : out_ffn) + (ulong)t * L32_D;
+    for (int i = int(tid); i < L32_D; i += 256) {
+        float acc = 0.0f;
+        for (int s = 0; s < core_len; ++s) acc += wts[s] * prev_states[((ulong)s * N + t) * L32_D + i];
+        dst[i] = acc;
+    }
+}
+
+// Cross-pass gate input: cat[t] = [rms_norm(x[t], 1e-6), rms_norm(msg[t], 1e-6)] of shape [N, 2 * L32_D].  grid (N, 2), 256 threads
+kernel void loop_gate_prep(device const float* x [[buffer(0)]], device const float* msg [[buffer(1)]], device float* cat [[buffer(2)]],
+                           uint2 gid [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float sm[32];
+    const int t = int(gid.x), which = int(gid.y);
+    device const float* xr = (which == 0 ? x : msg) + (ulong)t * L32_D;
+    device float* yr = cat + (ulong)t * (2 * L32_D) + (ulong)which * L32_D;
+    float ss = 0.0f;
+    for (int i = int(tid); i < L32_D; i += 256) ss += xr[i] * xr[i];
+    ss = tg_sum(ss, sm, tid, 256);
+    const float inv = 1.0f / sqrt(ss / float(L32_D) + 1e-6f);
+    for (int i = int(tid); i < L32_D; i += 256) yr[i] = xr[i] * inv;
+}
+
+// Cross-pass gate output: out[i] = x[i] - tanh(forget[i]) * x[i] + tanh(gain[i]) * msg[i].  grid ceil(n / 256), 256 threads
+kernel void loop_gate_apply(device const float* x [[buffer(0)]], device const float* msg [[buffer(1)]],
+                            device const float* gain_pre [[buffer(2)]], device const float* forget_pre [[buffer(3)]],
+                            device float* out [[buffer(4)]], constant int& n [[buffer(5)]], uint i [[thread_position_in_grid]]) {
+    if (int(i) >= n) return;
+    const float xv = x[i];
+    const float g = tanh(gain_pre[i]);
+    const float f = tanh(forget_pre[i]);
+    out[i] = (xv - f * xv) + g * msg[i];
+}

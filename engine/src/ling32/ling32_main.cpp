@@ -69,15 +69,19 @@ int cmd_info(const std::string& file) {
     const Cfg& c = f.cfg();
     int mla = 0;
     for (int il = 0; il < c.n_layers; ++il) mla += c.is_mla(il);
-    std::printf("Ling-3.2-Air  %s\n", file.c_str());
+    std::printf("%s  %s%s\n", c.is_looped() ? "LingLoop (BailingMoE-v3 Looped)" : "Ling-3.2-Air", file.c_str(), f.is_gguf() ? "  [GGUF]" : "");
     std::printf("  layers %d (%d KDA + %d MLA), %d dense + %d MoE, hidden %d, vocab %d, heads %d x %d\n", c.n_layers, c.n_layers - mla, mla, c.first_k_dense, c.n_moe(), c.D, c.V, c.H, c.hd);
-    std::printf("  MoE: %d experts, top-%d of %d groups x %d, inter %d, shared %d, scale %.2f; MLA: kv_lora %d nope %d rope %d v %d theta %.0f\n", c.n_exp, c.top_k, c.n_group, c.n_exp / c.n_group,
-                c.I_moe, c.I_shared, c.routed_scale, c.kv_lora, c.nope, c.rope, c.vhead, c.rope_theta);
-    for (int i = 0; i < 6; ++i) {
-        const auto& s = f.reader().header().sections[i];
-        std::printf("  section %d: offset %llu, %llu B\n", i, static_cast<unsigned long long>(s.file_offset), static_cast<unsigned long long>(s.byte_length));
+    std::printf("  MoE: %d experts, top-%d of %d groups x %d, inter %d, shared %d, scale %.2f; MLA: q_lora %d kv_lora %d nope %d rope %d v %d theta %.0f\n", c.n_exp, c.top_k, c.n_group, c.n_exp / c.n_group,
+                c.I_moe, c.I_shared, c.routed_scale, c.q_lora, c.kv_lora, c.nope, c.rope, c.vhead, c.rope_theta);
+    if (c.is_looped())
+        std::printf("  Loop: core [%d..%d) x %d passes, gate_rank %d, state slots %d (%d KDA + %d MLA)\n", c.loop_start, c.loop_end, c.loop_passes, c.loop_gate_rank, c.n_slots(), c.n_kda_slots(), c.n_mla_slots());
+    if (!f.is_gguf()) {
+        for (int i = 0; i < 6; ++i) {
+            const auto& s = f.reader().header().sections[i];
+            std::printf("  section %d: offset %llu, %llu B\n", i, static_cast<unsigned long long>(s.file_offset), static_cast<unsigned long long>(s.byte_length));
+        }
     }
-    std::printf("  trunk tensors %zu, Section 2 tensors %zu, expert slabs %zu\n", f.man().trunk.size(), f.man().sec2.size(), f.reader().expert_directory().size());
+    std::printf("  trunk tensors %zu, Section 2 tensors %zu, expert slabs %zu\n", f.man().trunk.size(), f.man().sec2.size(), f.expert_directory().size());
     std::string derr;
     std::printf("  Section 3 directory vs manifest: %s\n", f.validate_directory(derr) ? "ok" : derr.c_str());
     return 0;
@@ -255,6 +259,7 @@ std::vector<int> parse_ids(const std::string& s) {
 
 // ------------------------------------------------------------------------------------------------ the memory-tier plan
 // ---- device defaults (the same rule for every backend; each flag stays an override)
+#ifdef LING32_HAVE_CUDA
 // MLA kernel of prefill chunks: the tensor-core kernel (mma.sync, hi/lo split) exists for NVIDIA sm_80+ only; on AMD (and on older cards) the scalar fp32 kernel serves.
 int default_mla_prefill_kernel(int device) {
 #if defined(STRATA_USE_HIP)
@@ -287,6 +292,10 @@ int default_prefill_chunk(int device) {
 #endif
     return chunk;
 }
+#else
+int default_mla_prefill_kernel(int) { return 1; }
+int default_prefill_chunk(int) { return 1024; }
+#endif
 
 uint64_t host_ram_available() {
 #if defined(_WIN32)
@@ -306,6 +315,7 @@ uint64_t host_ram_available() {
 #endif
 }
 
+#ifdef LING32_HAVE_CUDA
 // Windows (HIP) integrated GPU: a process can allocate only part of the memory the runtime reports (about 63 GiB of 108 on Strix Halo), and hipMalloc and hipHostMalloc draw from the SAME cap.
 // Probe it: 1 GiB pieces until the allocation fails (a few seconds at most), everything freed again.  Pageable pages registered with the driver (hipHostRegister) are not counted.
 uint64_t probe_gpu_alloc_cap(int device) {
@@ -342,6 +352,7 @@ uint64_t probe_gpu_alloc_cap(int device) {
     }
     return static_cast<uint64_t>(v.size()) * kGiB;
 }
+#endif
 
 constexpr double kGiB = 1073741824.0;
 
@@ -406,9 +417,8 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
     sz.trunk_bytes = trunk + 56ull * 1048576ull;
     if (o.mla_hipx) sz.trunk_bytes += 256ull * 1048576ull;   // the expanded-form MLA (--mla-hipx): fp16 copies of wk_b / wv_b (7 layers) and the slab / query / state workspace
     sz.lookahead_bytes = static_cast<uint64_t>(51.25 * 1048576.0);
-    {   // the latent cache of every MLA layer (7 in Ling-3.2-Air; the MTP layer adds one when the drafter is loaded) at the chosen precision
-        int n_mla = 0;
-        for (int il = 0; il < f.cfg().n_layers; ++il) n_mla += f.cfg().is_mla(il) ? 1 : 0;
+    {   // the latent cache of every MLA state slot (7 in Ling-3.2-Air; 10 in LingLoop 2x loop; the MTP layer adds one when the drafter is loaded) at the chosen precision
+        int n_mla = f.cfg().n_mla_slots();
         if (o.spec_mtp || !o.mtp_file.empty()) ++n_mla;
         sz.latent_bytes = static_cast<uint64_t>(n_mla) * latent_layer_bytes(o.latent, o.kv_plan_rows > 0 ? o.kv_plan_rows : o.ctx, f.cfg().kv_lora, f.cfg().rope);
     }
@@ -420,7 +430,7 @@ TierSizes make_sizes(const Ling32File& f, const RunOpts& o) {
 }
 
 bool make_plan(const Ling32File& f, const RunOpts& o, uint64_t vram_free, uint64_t ram_avail, TierPlan& plan, RankTable& rt, std::string& err) {
-    const auto& dir = f.reader().expert_directory();
+    const auto& dir = f.expert_directory();
     if (!build_rank_table(dir.data(), dir.size(), f.cfg().n_exp, rt, err)) return false;
     TierHardware hw;
     hw.vram_bytes = vram_free;
@@ -462,7 +472,7 @@ int cmd_plan(const RunOpts& o) {
     std::string err;
     Ling32File f;
     if (!f.open(o.model, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    const auto& dir = f.reader().expert_directory();
+    const auto& dir = f.expert_directory();
     RankTable rt;
     if (!build_rank_table(dir.data(), dir.size(), f.cfg().n_exp, rt, err)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
     std::printf("Section 4: %.2f GiB, %d ranks x %d layers, slab %.2f..%.2f MiB; ranks are %.1f..%.1f MiB per layer-set (rank 0 %.1f, rank 511 %.1f)\n", rt.total / kGiB, rt.n_exp, rt.n_moe,
@@ -735,7 +745,7 @@ int cmd_run(const RunOpts& o_in) {
     std::string err;
     Ling32File f;
     if (!f.open(o.model, err, false)) { std::fprintf(stderr, "strata-ling32: %s\n", err.c_str()); return 1; }
-    if (o.selfcheck) {
+    if (o.selfcheck && !f.is_gguf()) {
         const SelfcheckResult r = verify_section5_selfcheck(f);
         std::printf("Section 5 self-check: %s (max relative error %.2e)\n", r.ok ? "PASS" : "FAIL", r.max_rel_err);
         if (!r.ok) { std::fprintf(stderr, "strata-ling32: %s\n", r.error.c_str()); return 1; }
@@ -878,6 +888,10 @@ int cmd_run(const RunOpts& o_in) {
         }
     }
     l32::trace("main: plan done, loading the model (%s)", tiered ? "tiered" : "tier A");
+    if (f.is_gguf() && tiered) {
+        std::fprintf(stderr, "strata-ling32: direct GGUF loading requires Mode A (resident GPU memory); this device does not have enough free VRAM for all transcoded experts\n");
+        return 1;
+    }
     GpuModel M;
     LoadOptions lo;
     lo.load_lookahead = o.lookahead || o.coverage || (tiered && plan.prefetch);
@@ -892,7 +906,7 @@ int cmd_run(const RunOpts& o_in) {
     // the card must hold the trunk and this reserve; with scratch regrow in a tiered run the always-resident scratch is decode_rows rows, a prompt takes pool slots for the big chunk scratch only while it is prefilled
     // (a card of 8 GB could not start at chunk 2048: the logits buffer of the chunk alone is 1.3 GiB)
     const int reserve_rows = (tiered && plan.kv_rows > 0 && o.regrow()) ? std::min(o.chunk, o.decode_rows_opt) : o.chunk;
-    lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * 7 + static_cast<uint64_t>(reserve_rows) * 157184 * 4 + (700ull << 20);
+    lo.reserve_bytes = (1ull << 30) + static_cast<uint64_t>(o.ctx) * 576 * 2 * static_cast<uint64_t>(f.cfg().n_mla_slots()) + static_cast<uint64_t>(reserve_rows) * static_cast<uint64_t>(f.cfg().V) * 4 + (700ull << 20);
     if (!o.vis.file.empty() && (o.vis.backend == "gpu" || (o.vis.backend == "auto" && vision_default_backend(vision_gpu_total_bytes(o.device))[0] == 'g')))
         lo.reserve_bytes += 1600ull << 20;   // the GPU picture encoder: ~830 MiB of weights plus the activations of one picture
     const double t0 = now_s();
@@ -1697,11 +1711,16 @@ int main(int argc, char** argv) {
     if (argc >= 2 && !std::strcmp(argv[1], "--version")) { std::printf("strata-ling32 %s\n", LING32_VERSION); return 0; }   // no GPU, no model: the engine installer probes this
     if (argc >= 4 && !std::strcmp(argv[1], "--info") && !std::strcmp(argv[3], "--kv")) return cmd_info_kv(argv[2]);
     if (argc >= 2 && !std::strcmp(argv[1], "--probe-cap")) {   // one line for launchers: the GPU allocation cap of this process in GiB (and what the runtime reports)
+#ifdef LING32_HAVE_CUDA
         const uint64_t cap = probe_gpu_alloc_cap(0);
         size_t fr = 0, tot = 0;
         cudaMemGetInfo(&fr, &tot);
         std::printf("gpu_alloc_cap_gib=%.1f runtime_total_gib=%.1f\n", cap / 1073741824.0, tot / 1073741824.0);
         return 0;
+#else
+        std::fprintf(stderr, "strata-ling32: --probe-cap needs a GPU build\n");
+        return 1;
+#endif
     }
     if (argc >= 3 && !std::strcmp(argv[1], "--info")) return cmd_info(argv[2]);
     if (argc >= 3 && !std::strcmp(argv[1], "--selfcheck")) return cmd_selfcheck(argv[2]);
@@ -1736,7 +1755,14 @@ int main(int argc, char** argv) {
         else if (a == "--graph") o.graph = true;
         else if (a == "--no-graph") o.graph = false;
         else if (a == "--no-fuse-router") o.fuse_router = false;
-        else if (a == "--kda-chunk") gpu::g_kda_chunk_force = std::atoi(nx().c_str());   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
+        else if (a == "--kda-chunk") {
+            const int kc = std::atoi(nx().c_str());
+#ifdef LING32_HAVE_CUDA
+            gpu::g_kda_chunk_force = kc;   // 16 or 32: the chunk length of the chunk-parallel KDA (default: by the device shared memory)
+#else
+            (void)kc;
+#endif
+        }
         else if (a == "--no-kda-par") o.kda_par = false;
         else if (a == "--fuse-experts") o.fuse_experts = true;
         else if (a == "--pdl") o.pdl = true;

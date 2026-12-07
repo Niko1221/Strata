@@ -61,4 +61,94 @@ void prune_experts(int* ridx, float* rw, int N, int top_k, float tau, cudaStream
     });
 }
 
+void loop_rms_stack(const float* src, float* dst, int rows, int D, cudaStream_t s) {
+    if (rows <= 0) return;
+    sy::launch(s, rows, 256, 8 * sizeof(float), [=](sy::Blk b, char* smem) {
+        float* sm = reinterpret_cast<float*>(smem);
+        const float* xr = src + static_cast<size_t>(b.bid()) * D;
+        float* yr = dst + static_cast<size_t>(b.bid()) * D;
+        float ss = 0.0f;
+        for (int i = b.tid(); i < D; i += 256) ss += xr[i] * xr[i];
+        for (int o = 16; o >= 1; o >>= 1) ss += b.shfl_xor(ss, o);
+        if (b.lane() == 0) sm[b.warp()] = ss;
+        b.sync();
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sm[w];
+        const float inv = sycl::rsqrt(tot / static_cast<float>(D) + 1e-6f);
+        for (int i = b.tid(); i < D; i += 256) yr[i] = xr[i] * inv;
+    });
+}
+
+void loop_depth_read(const float* prev_states, const float* key_stack, const float* msg_query,
+                     float* out_attn, float* out_ffn, int core_len, int N, int D, cudaStream_t s) {
+    if (N <= 0 || core_len <= 0) return;
+    sy::launch(s, N * 2, 256, (8 + 64) * sizeof(float), [=](sy::Blk b, char* smem) {
+        float* sm = reinterpret_cast<float*>(smem);
+        float* wts = sm + 8;
+        const int t = b.bid() % N, site = b.bid() / N, tid = b.tid();
+        const float* q = msg_query + static_cast<size_t>(site) * D;
+        const float scale = sycl::rsqrt(static_cast<float>(D));
+        for (int s_idx = 0; s_idx < core_len; ++s_idx) {
+            const float* ks = key_stack + (static_cast<size_t>(s_idx) * N + t) * D;
+            float dot = 0.0f;
+            for (int i = tid; i < D; i += 256) dot += ks[i] * q[i];
+            for (int o = 16; o >= 1; o >>= 1) dot += b.shfl_xor(dot, o);
+            if (b.lane() == 0) sm[b.warp()] = dot;
+            b.sync();
+            if (tid == 0) {
+                float tot = 0.0f;
+                for (int w = 0; w < 8; ++w) tot += sm[w];
+                wts[s_idx] = tot * scale;
+            }
+            b.sync();
+        }
+        if (tid == 0) {
+            float mx = wts[0];
+            for (int s_idx = 1; s_idx < core_len; ++s_idx) mx = sycl::fmax(mx, wts[s_idx]);
+            float sum = 0.0f;
+            for (int s_idx = 0; s_idx < core_len; ++s_idx) { wts[s_idx] = sycl::exp(wts[s_idx] - mx); sum += wts[s_idx]; }
+            const float inv = 1.0f / sum;
+            for (int s_idx = 0; s_idx < core_len; ++s_idx) wts[s_idx] *= inv;
+        }
+        b.sync();
+        float* dst = (site == 0 ? out_attn : out_ffn) + static_cast<size_t>(t) * D;
+        for (int i = tid; i < D; i += 256) {
+            float acc = 0.0f;
+            for (int s_idx = 0; s_idx < core_len; ++s_idx) acc += wts[s_idx] * prev_states[(static_cast<size_t>(s_idx) * N + t) * D + i];
+            dst[i] = acc;
+        }
+    });
+}
+
+void loop_gate_prep(const float* x, const float* msg, float* cat, int N, int D, cudaStream_t s) {
+    if (N <= 0) return;
+    sy::launch(s, N * 2, 256, 8 * sizeof(float), [=](sy::Blk b, char* smem) {
+        float* sm = reinterpret_cast<float*>(smem);
+        const int t = b.bid() % N, which = b.bid() / N;
+        const float* xr = (which == 0 ? x : msg) + static_cast<size_t>(t) * D;
+        float* yr = cat + static_cast<size_t>(t) * (2 * D) + static_cast<size_t>(which) * D;
+        float ss = 0.0f;
+        for (int i = b.tid(); i < D; i += 256) ss += xr[i] * xr[i];
+        for (int o = 16; o >= 1; o >>= 1) ss += b.shfl_xor(ss, o);
+        if (b.lane() == 0) sm[b.warp()] = ss;
+        b.sync();
+        float tot = 0.0f;
+        for (int w = 0; w < 8; ++w) tot += sm[w];
+        const float inv = sycl::rsqrt(tot / static_cast<float>(D) + 1e-6f);
+        for (int i = b.tid(); i < D; i += 256) yr[i] = xr[i] * inv;
+    });
+}
+
+void loop_gate_apply(const float* x, const float* msg, const float* gain_pre, const float* forget_pre, float* out, int n, cudaStream_t s) {
+    if (n <= 0) return;
+    sy::launch(s, (n + 255) / 256, 256, 0, [=](sy::Blk b, char*) {
+        const int i = b.bid() * b.bdim() + b.tid();
+        if (i >= n) return;
+        const float xv = x[i];
+        const float g = sycl::tanh(gain_pre[i]);
+        const float f = sycl::tanh(forget_pre[i]);
+        out[i] = (xv - f * xv) + g * msg[i];
+    });
+}
+
 }  // namespace strata::ling32::gpu

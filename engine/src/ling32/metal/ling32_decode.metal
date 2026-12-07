@@ -334,6 +334,7 @@ kernel void alflb_route2(device const float* logits [[buffer(0)]], device const 
 
 // The same router with 1024 threads per token (decode / verify rows): the group selection by rank (8 threads instead of one serial loop: the same groups in the same order, ties to the lower index), and the candidate ranks counted by four
 // threads each over a quarter of the candidates (integer counts: any order is exact).  Requires NCAND = 256.  Same results as alflb_route2.
+#if (L32_TOPKG * (L32_E / L32_NGROUP)) == 256
 kernel void alflb_route2w(device const float* logits [[buffer(0)]], device const float* sel_bias [[buffer(1)]], device int* out_idx [[buffer(2)]], device float* out_w [[buffer(3)]],
                           uint t [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     constexpr int E = L32_E, per = L32_E / L32_NGROUP, top_n = L32_TOPK, NCAND = L32_TOPKG * (L32_E / L32_NGROUP);
@@ -407,6 +408,7 @@ kernel void alflb_route2w(device const float* logits [[buffer(0)]], device const
         out_w[(ulong)t * top_n + tid] = sig[chosen[tid]] * (L32_SCALE / (tot + 1e-20f));
     }
 }
+#endif
 
 // split-K attention for FOUR heads per threadgroup: every cache row is read once for the four queries (the rows are the same for all heads).  grid (N, H / 4, S), 256 threads, kc <= 256
 kernel void mla_attn_part4(device const float* qabs [[buffer(0)]], device const float* q [[buffer(1)]], device const float* cache [[buffer(2)]], device const int* d_pos0 [[buffer(3)]],
