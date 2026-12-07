@@ -3,7 +3,7 @@
 //
 //   STRATA_HALO_Q4=1                         fast form (lossy items allowed; each one is listed in HANDOFF.md)
 //   STRATA_HALO_Q4=1 STRATA_HALO_Q4_EXACT=1  exact form (greedy output identical to the switch off)
-//   STRATA_HALO_Q4_<SUB>=0|1                 per-feature sub-switches (halo_q4_sub), only read while the master switch is on
+//   STRATA_HALO_Q4_<SUB>=0|1                 per-feature sub-switches (halo_q4_env_sub), only read while the master switch is on
 //
 // The card guard is per device: gcnArchName is exactly gfx1151, 40 compute units and hipDeviceAttributeIntegrated == 1.
 // Any other card (gfx1100 desktop RDNA3, gfx1201, CUDA, a 32-CU 8050S) refuses with one line on stderr and runs the old
@@ -19,17 +19,18 @@
 #if defined(STRATA_USE_HIP)
 #include "strata/kernels/gfx_arch.hpp"
 #endif
+#include "strata/core/halo_env.hpp"
 
 namespace strata::q4lite {
 
 namespace halo_detail {
+// a switch value: the rule shared with strata/core/halo_q4.hpp (halo_env.hpp)
+inline bool truthy(const char* e) { return strata::core::halo_env_truthy(e); }
 // the environment, read once: -1 off, 1 exact, 2 fast
 inline int env_mode() {
     static const int m = [] {
-        const char* e = std::getenv("STRATA_HALO_Q4");
-        if (e == nullptr || e[0] == '\0' || e[0] == '0') return -1;
-        const char* x = std::getenv("STRATA_HALO_Q4_EXACT");
-        return (x != nullptr && x[0] != '\0' && x[0] != '0') ? 1 : 2;
+        if (!truthy(std::getenv("STRATA_HALO_Q4"))) return -1;
+        return truthy(std::getenv("STRATA_HALO_Q4_EXACT")) ? 1 : 2;
     }();
     return m;
 }
@@ -83,21 +84,17 @@ inline bool halo_q4_on() { return halo_q4_mode() != 0; }
 inline bool halo_q4_exact() { return halo_q4_mode() == 1; }
 inline bool halo_q4_fast() { return halo_q4_mode() == 2; }
 
-/// A sub-switch of the Halo switch: `name` is the suffix ("PACK" reads STRATA_HALO_Q4_PACK).  Unset / empty: `dflt`;
-/// "0": false; anything else: true.  Read on every call (callers keep the result in a static).  Only meaningful while
-/// halo_q4_on(): callers must test the master switch first.
-inline bool halo_q4_sub(const char* name, bool dflt) {
-    char key[96] = "STRATA_HALO_Q4_";
-    std::strncat(key, name, sizeof(key) - std::strlen(key) - 1);
-    const char* e = std::getenv(key);
+/// A sub-switch of the Halo switch: `name` is the FULL variable name, a string literal ("STRATA_HALO_Q4_PACK"), so that tools/settings_register.py finds
+/// the read by the `_env` in this function's name (REVIEW-STRIX M6).  Unset / empty: `dflt`; "0" / "false" / "off" / "no": false; anything else: true.
+/// Read on every call (callers keep the result in a static).  Only meaningful while halo_q4_on(): callers must test the master switch first.
+inline bool halo_q4_env_sub(const char* name, bool dflt) {
+    const char* e = std::getenv(name);
     if (e == nullptr || e[0] == '\0') return dflt;
-    return e[0] != '0';
+    return halo_detail::truthy(e);
 }
 /// The integer form of a sub-switch (unset / empty: `dflt`).
-inline int halo_q4_sub_int(const char* name, int dflt) {
-    char key[96] = "STRATA_HALO_Q4_";
-    std::strncat(key, name, sizeof(key) - std::strlen(key) - 1);
-    const char* e = std::getenv(key);
+inline int halo_q4_env_sub_int(const char* name, int dflt) {
+    const char* e = std::getenv(name);
     return (e == nullptr || e[0] == '\0') ? dflt : std::atoi(e);
 }
 

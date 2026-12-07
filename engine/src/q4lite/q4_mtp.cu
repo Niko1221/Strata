@@ -7,6 +7,7 @@
 #include "q4_moe.hpp"
 #include "q4_spec.hpp"
 #include "q4_halo.hpp"
+#include "q4_mtp_q4math.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -287,7 +288,7 @@ __global__ void __launch_bounds__(128) k_mtp_q4_gemv_q8(const uint32_t* __restri
                 const int x1 = *reinterpret_cast<const int*>(xb.qs + l8 + 4);
                 int isum = mtp_dp4a(static_cast<int>(u0), x0, 0);
                 isum = mtp_dp4a(static_cast<int>(u1), x1, isum);
-                acc[t] = fmaf(eff, fmaf(xb.d, static_cast<float>(isum), -xb.s), acc[t]);
+                acc[t] = fmaf(eff, mtp_q4_lane_dot(xb.d, isum, xb.s), acc[t]);   // q4_mtp_q4math.hpp: 8 lanes x (-s) = the group's -8 * s
             }
         }
     }
@@ -506,6 +507,72 @@ void gemv_mtp(const MtpMat& m, int rows, int K, const float* x, int N, float* ou
 
 }  // namespace
 
+// --mtp-q4-selftest (REVIEW-STRIX M1): the Q4_G64 GEMV with Q8_1 activations (launch_mtp_q4_q8, the draft head's kernel) against the float-activation kernel (launch_mtp_q4) and a host reference over the
+// dequantized weights.  The Q8_1 activations are ~0.4 % off in the last place of the int8 grid, so the comparison is relative to the norm of the output row set; a wrong bias term (7 * eff * s per group) is
+// several 100 % off.  No weights file: random weights and activations, N = 1, 3, 8, 16, rows 192, K = 512 and 2048 (nsb 2 and 8: WPR 1), 3072 (WPR 2) and 4096 (WPR 4).
+bool mtp_q4_selftest(int device, std::string& report) {
+    if (cudaSetDevice(device) != cudaSuccess) { report = "cudaSetDevice failed"; return false; }
+    std::mt19937 rng(11);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    bool all_ok = true;
+    char buf[256];
+    const int Ks[] = {512, 2048, 3072, 4096}, Ns[] = {1, 3, 8, 16};
+    const int rows = 192;
+    for (int K : Ks)
+        for (int N : Ns) {
+            std::vector<float> w(static_cast<size_t>(rows) * K), x(static_cast<size_t>(N) * K);
+            for (float& v : w) v = nd(rng) * 0.05f;
+            for (float& v : x) v = nd(rng);
+            std::vector<uint32_t> q4(static_cast<size_t>(rows) * (K >> 3));
+            std::vector<float> sc(static_cast<size_t>(rows) * (K >> 6));
+            quantize_mtp_q4_host(w.data(), rows, K, q4.data(), sc.data());
+            std::vector<double> ref(static_cast<size_t>(N) * rows, 0.0);   // dot over the dequantized weights
+            for (int n = 0; n < N; ++n)
+                for (int r = 0; r < rows; ++r) {
+                    double a = 0;
+                    for (int g = 0; g < (K >> 6); ++g) {
+                        double gs = 0;
+                        for (int i = 0; i < 64; ++i) {
+                            const int widx = g * 64 + i, wd = widx / 8, wj = widx % 8;
+                            const uint32_t wv = q4[static_cast<size_t>(r) * (K >> 3) + (widx >> 3)];
+                            const int nib = static_cast<int>((wj < 4 ? (wv >> (8 * wj)) : (wv >> (8 * (wj - 4) + 4))) & 0xFu) - 8;
+                            (void) wd;
+                            gs += static_cast<double>(nib) * x[static_cast<size_t>(n) * K + widx];
+                        }
+                        a += gs * sc[static_cast<size_t>(r) * (K >> 6) + g];
+                    }
+                    ref[static_cast<size_t>(n) * rows + r] = a;
+                }
+            uint32_t* dq4 = nullptr; float *dsc = nullptr, *dx = nullptr, *do_f = nullptr, *do_q = nullptr; gpu::Q8Blk* dq8 = nullptr;
+            const bool alloc = cudaMalloc(&dq4, q4.size() * 4) == cudaSuccess && cudaMalloc(&dsc, sc.size() * 4) == cudaSuccess && cudaMalloc(&dx, x.size() * 4) == cudaSuccess &&
+                               cudaMalloc(&do_f, ref.size() * 4) == cudaSuccess && cudaMalloc(&do_q, ref.size() * 4) == cudaSuccess &&
+                               cudaMalloc(&dq8, static_cast<size_t>(N) * (K >> 6) * sizeof(gpu::Q8Blk)) == cudaSuccess;
+            if (!alloc) { report = "cudaMalloc failed"; return false; }
+            cudaMemcpy(dq4, q4.data(), q4.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dsc, sc.data(), sc.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
+            gpu::quant_q8(dx, dq8, N, K, false, nullptr);
+            if (N == 1) { launch_mtp_q4<1>(dq4, dsc, rows, K, dx, N, do_f, nullptr); launch_mtp_q4_q8<1>(dq4, dsc, rows, K, dq8, N, do_q, nullptr); }
+            else if (N <= 4) { launch_mtp_q4<4>(dq4, dsc, rows, K, dx, N, do_f, nullptr); launch_mtp_q4_q8<4>(dq4, dsc, rows, K, dq8, N, do_q, nullptr); }
+            else if (N <= 8) { launch_mtp_q4<8>(dq4, dsc, rows, K, dx, N, do_f, nullptr); launch_mtp_q4_q8<8>(dq4, dsc, rows, K, dq8, N, do_q, nullptr); }
+            else { launch_mtp_q4<16>(dq4, dsc, rows, K, dx, N, do_f, nullptr); launch_mtp_q4_q8<16>(dq4, dsc, rows, K, dq8, N, do_q, nullptr); }
+            std::vector<float> of(ref.size()), oq(ref.size());
+            const bool ran = cudaDeviceSynchronize() == cudaSuccess;
+            cudaMemcpy(of.data(), do_f, of.size() * 4, cudaMemcpyDeviceToHost);
+            cudaMemcpy(oq.data(), do_q, oq.size() * 4, cudaMemcpyDeviceToHost);
+            cudaFree(dq4); cudaFree(dsc); cudaFree(dx); cudaFree(do_f); cudaFree(do_q); cudaFree(dq8);
+            double nrm = 0, ef = 0, eq = 0;
+            for (size_t i = 0; i < ref.size(); ++i) { nrm += ref[i] * ref[i]; ef += (of[i] - ref[i]) * (of[i] - ref[i]); eq += (oq[i] - ref[i]) * (oq[i] - ref[i]); }
+            nrm = std::sqrt(nrm / ref.size()) + 1e-12;
+            const double rf = std::sqrt(ef / ref.size()) / nrm, rq = std::sqrt(eq / ref.size()) / nrm;
+            const bool ok = ran && rf < 1e-4 && rq < 0.02;
+            all_ok = all_ok && ok;
+            std::snprintf(buf, sizeof buf, "K=%d N=%d float-act rms rel err %.3g, Q8_1-act %.3g -> %s\n", K, N, rf, rq, ok ? "ok" : "FAIL");
+            report += buf;
+        }
+    return all_ok;
+}
+
 struct Q4Mtp::Impl {
     struct Hc { const float* norm = nullptr; MtpMat down, up, inject; };
     Q4Cfg c;
@@ -645,7 +712,7 @@ bool Q4Mtp::load(const Q4File& f, int device, std::string& err) {
     I.halo = halo_q4_mode(device);
     I.mtp_bits = 32;
     if (I.halo) {
-        const int req = halo_q4_sub_int("MTP_BITS", 8);
+        const int req = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_BITS", 8);
         I.mtp_bits = (req == 4) ? 4 : (req == 32 ? 32 : 8);
     }
     const Q4Cfg& c = I.c;
@@ -869,14 +936,14 @@ bool Q4Mtp::init(const GpuModel& target, const EngineOptions& eo, cudaStream_t s
         int* ip = static_cast<int*>(take(128 * 4));
         I.d_dr = ip; I.d_pn = ip + 8; I.d_pos = ip + 16; I.d_report = ip + 24; I.d_aux = ip + 64; I.d_conf = reinterpret_cast<float*>(ip + 72); I.d_dr2 = ip + 88;
     }
-    if (I.halo == 2 && halo_q4_sub("ACTQ8", true)) {
+    if (I.halo == 2 && halo_q4_env_sub("STRATA_HALO_Q4_ACTQ8", true)) {
         const int qm = std::min<int>(I.M, 16);
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8x), static_cast<size_t>(qm) * (D / 64) * sizeof(gpu::Q8Blk)), "MTP q8x", err) ||
             !cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8a), static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64) * sizeof(gpu::Q8Blk)), "MTP q8a", err))
             return false;
         I.q8_max = qm;
     }
-    if (I.halo && halo_q4_sub("MTP_Q8", true)) {
+    if (I.halo && halo_q4_env_sub("STRATA_HALO_Q4_MTP_Q8", true)) {
         const size_t max_k = static_cast<size_t>(std::max<int>(c.hcD(), 8192));
         if (!cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.q8tmp), static_cast<size_t>(16) * (max_k / 64) * sizeof(gpu::Q8Blk)), "MTP q8tmp", err)) return false;
     }
@@ -1111,9 +1178,9 @@ void Q4Mtp::Impl::build_head_q4(int rows) {
     if (head_q4_sc) { cudaFree(head_q4_sc); head_q4_sc = nullptr; }
     head_q4 = MtpMat{};
     if (!halo || !tgt || !tgt->head.p || tgt->head.code != 8 || (tgt->head.cols & 255) != 0) return;
-    if (!halo_q4_sub("MTP_HEAD_Q4", true)) return;
+    if (!halo_q4_env_sub("STRATA_HALO_Q4_MTP_HEAD_Q4", true)) return;
     int eff = rows > 0 ? std::min<int>(rows, c.V) : c.V;
-    const int ov = halo_q4_sub_int("MTP_VOCAB", 0);
+    const int ov = halo_q4_env_sub_int("STRATA_HALO_Q4_MTP_VOCAB", 0);
     if (ov > 0) eff = std::min<int>(ov, c.V);
     if (eff <= 0 || eff > tgt->head.rows) return;
     const int K = tgt->head.cols;
@@ -1152,7 +1219,7 @@ bool Q4Mtp::load_screen(const Q4File& f, std::string& err) {
     int rows = full_rows;
     if (I.halo) {
         // STRATA_HALO_Q4: slice top-K rows (default 16384 = 17.6 MiB inside 32 MB MALL; 0 or 65536 = full 64K)
-        const int cap_rows = halo_q4_sub_int("SCREEN_ROWS", 16384);
+        const int cap_rows = halo_q4_env_sub_int("STRATA_HALO_Q4_SCREEN_ROWS", 16384);
         if (cap_rows > 0 && cap_rows < rows) rows = cap_rows;
     }
     std::vector<uint8_t> raw;
@@ -1394,7 +1461,7 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
-    if (eng_.halo_mode() != 0 && halo_q4_sub("PLD", false)) {
+    if (eng_.halo_mode() != 0 && halo_q4_env_sub("STRATA_HALO_Q4_PLD", false)) {
         const size_t cap = static_cast<size_t>(std::max<int>(eng_.opt.max_ctx, 8192)) + 4096;
         halo_pld_.reset(new strata::spec::SuffixDrafter(3, 64, cap));
     }

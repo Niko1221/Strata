@@ -133,7 +133,7 @@ void set_keep(GdnScratch& sc, int n, cudaStream_t st) { set_keep_kernel<<<1, 1, 
 }  // namespace
 
 bool gdn_bf16_enabled() {
-    static const bool sub = halo_q4_sub("GDN_BF16", true);
+    static const bool sub = halo_q4_env_sub("STRATA_HALO_Q4_GDN_BF16", true);
     return sub && halo_q4_fast();
 }
 
@@ -309,7 +309,7 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
                          cudaStream_t stream, std::string& err) {
     y16_out = nullptr;
 #if defined(STRATA_USE_HIP)
-    static const bool h16_on = halo_q4_sub("GDN_H16", true);
+    static const bool h16_on = halo_q4_env_sub("STRATA_HALO_Q4_GDN_H16", true);
     static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
     if (!h16_on || !tc_scan || !halo_q4_fast() || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
     if (s.hk != 16 || s.hv != 32 || s.S != 128 || s.conv_k != 4) return false;

@@ -4,6 +4,7 @@
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/halo_env.hpp"
 #include "strata/core/gfx12_platform_defaults.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -2289,9 +2290,9 @@ std::atomic<bool> g_wmma_failed{false};
 int pa_halo_mode(int dev) {
     static const int env = [] {
         const char* e = std::getenv("STRATA_HALO_Q4");
-        if (e == nullptr || e[0] == '\0' || e[0] == '0') return 0;
+        if (!strata::core::halo_env_truthy(e)) return 0;
         const char* x = std::getenv("STRATA_HALO_Q4_EXACT");
-        return (x != nullptr && x[0] != '\0' && x[0] != '0') ? 1 : 2;
+        return strata::core::halo_env_truthy(x) ? 1 : 2;
     }();
     if (env == 0 || dev < 0 || dev >= 64) return 0;
     static int ok[64] = {};   // per device: 0 unknown, 1 Strix Halo, 2 not

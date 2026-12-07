@@ -47,7 +47,7 @@ public:
     // Choose KV format when STRATA_HALO_Q4 fast mode is active and S * max_ctx would exceed UMA memory.
     // Exact mode (EXACT=1) and switch-off NEVER alter the requested kv_format.
     static int pick_kv_format_for_budget(const AttnShape& as, int n_attn, int S, int max_ctx, int req_fmt, int dev) {
-        if (!halo_q4_fast(dev) || !halo_q4_sub("KV_AUTO", true) || S < 2) return req_fmt;
+        if (!halo_q4_fast(dev) || !halo_q4_env_sub("STRATA_HALO_Q4_KV_AUTO", true) || S < 2) return req_fmt;
         size_t fr = 0, tot = 0;
         if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) { (void) cudaGetLastError(); return req_fmt; }
         const uint64_t total_tok = static_cast<uint64_t>(S) * static_cast<uint64_t>(max_ctx);
@@ -102,7 +102,7 @@ public:
         const uint64_t avail = (fr > non_kv_bytes + keep) ? (fr - non_kv_bytes - keep) : (fr > non_kv_bytes ? (fr - non_kv_bytes) * 3 / 4 : 0);
         const uint64_t max_logical_mp = static_cast<uint64_t>(n_slots_) * (static_cast<uint64_t>(max_ctx_) / kTokensPerPage);
         uint64_t phys_mp = macro_bytes_all > 0 ? (avail / macro_bytes_all) : 0;
-        const uint64_t cap_mp = halo_q4_sub_int("RADIX_MAX_MP", 0);
+        const uint64_t cap_mp = halo_q4_env_sub_int("STRATA_HALO_Q4_RADIX_MAX_MP", 0);
         if (cap_mp > 0 && phys_mp > cap_mp) phys_mp = cap_mp;
         phys_mp = std::min(max_logical_mp, phys_mp);
         // Must hold at least 1 macro-page per slot (64 tokens/slot minimum)

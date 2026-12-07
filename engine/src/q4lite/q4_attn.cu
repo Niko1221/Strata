@@ -70,16 +70,16 @@ K::QsaShapes qshapes(const AttnShape& s) {
 // with fewer launches (STRATA_HALO_Q4_ATTN_BATCH overrides, 32..1024).
 int attn_batch_of(int max_n) {
     if (!halo_q4_on()) return 32;
-    const int want = std::max(32, std::min(1024, halo_q4_sub_int("ATTN_BATCH", 256)));
+    const int want = std::max(32, std::min(1024, halo_q4_env_sub_int("STRATA_HALO_Q4_ATTN_BATCH", 256)));
     return std::max(32, std::min(want, max_n));
 }
 
 bool halo_two_pass_on() {
-    static const bool sub = halo_q4_sub("TWO_PASS", true);
+    static const bool sub = halo_q4_env_sub("STRATA_HALO_Q4_TWO_PASS", true);
     return sub && halo_q4_fast();
 }
 int halo_two_pass_sb() {
-    static const int sb = halo_q4_sub_int("TWO_PASS_SB", halo_qsa::kCandSbDefault);
+    static const int sb = halo_q4_env_sub_int("STRATA_HALO_Q4_TWO_PASS_SB", halo_qsa::kCandSbDefault);
     return sb;
 }
 size_t halo_ix_extra_bytes(size_t pages) {

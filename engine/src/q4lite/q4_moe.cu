@@ -1076,7 +1076,7 @@ void grouped_gu(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
 #if defined(STRATA_USE_HIP)
-    static const bool bucket_moe = halo_q4_sub("BUCKET_MOE", true);
+    static const bool bucket_moe = halo_q4_env_sub("STRATA_HALO_Q4_BUCKET_MOE", true);
     if (bucket_moe && halo_q4_fast()) {
         if (Q8Blk* q8 = halo_q8_quant(x, static_cast<size_t>(P / top_k), D, s)) {
             k_halo_bucketed_moe_vdot4<false, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT, top_k, 2 * I, D, I, q8, gu, e8p_dev());
@@ -1092,7 +1092,7 @@ void grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc,
     const int max_tiles = std::min(w.max_tiles, P / kGNT + w.n_exp + 1);
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
 #if defined(STRATA_USE_HIP)
-    static const bool bucket_moe = halo_q4_sub("BUCKET_MOE", true);
+    static const bool bucket_moe = halo_q4_env_sub("STRATA_HALO_Q4_BUCKET_MOE", true);
     if (bucket_moe && halo_q4_fast()) {
         if (Q8Blk* q8 = halo_q8_quant(act, static_cast<size_t>(P), I, s)) {
             k_halo_bucketed_moe_vdot4<true, false><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT, top_k, D, I, I, q8, ye, e8p_dev());
@@ -1496,7 +1496,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
     if (code != 4 && code != 5 && code != 6 && code != 8) return false;
     if (!tc8_available(dev)) return false;
     if (split_mode >= 2 && halo_m == 0) return false;
-    static const int halo_ns = halo_q4_sub_int("PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
+    static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
     const int i8 = (halo_m == 2 && (halo_ns == 1 || halo_ns == 2)) ? halo_ns : tc8_ns(g_pf_i8_dense);
     DenseWsH* ws;
     {
@@ -1560,7 +1560,7 @@ static bool dense_gemm_hip_impl(const uint8_t* W, int code, int rows, int K, con
             stride_d = rows;
             zstride_d = static_cast<size_t>(N) * rows;
         }
-        static const bool halo_wire = halo_q4_sub("DIR_WIRE", true);
+        static const bool halo_wire = halo_q4_env_sub("STRATA_HALO_Q4_DIR_WIRE", true);
         if (halo_m != 0 && halo_wire) {
             if (i8 >= 2) halo_dir_wire_code<2>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);
             else halo_dir_wire_code<1>(code, nq, W, rows, K, N, ws->g, dst_d, stride_d, zstride_d, z, s);

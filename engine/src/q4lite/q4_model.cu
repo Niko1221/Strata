@@ -263,7 +263,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         d_slab_ptrs = slab_tab_;
     }
     // STRATA_HALO_Q4 fast form: allow S8_K gdn.qkv and gdn.z (Ultra) to run on gemv_s8f instead of 1-warp gemv_sk (EXACT mode and switch-off keep s8f_skip unchanged)
-    const bool halo_s8f_gdn = halo_q4_fast(device_) && halo_q4_sub("S8F_GDN", true);
+    const bool halo_s8f_gdn = halo_q4_fast(device_) && halo_q4_env_sub("STRATA_HALO_Q4_S8F_GDN", true);
     for (const Layer& Ly : layers)   // the S8_K matrices that never had a packed copy (build_packed_s8 skips them): the file-form decode GEMV is no better than Ling's generic one there (Ultra GDN in-projections: 0.975), so S8F leaves them alone
         for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up})
             if (dm->p && !(halo_s8f_gdn && (dm == &Ly.gdn.qkv || dm == &Ly.gdn.z))) s8f_skip().insert(dm->p);

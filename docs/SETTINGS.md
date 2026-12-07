@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (483)
+## Switches you can turn on (497)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -98,6 +98,20 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_GR_RDNA` | on / off | NVIDIA and AMD | - |
 | `STRATA_GR_SPLIT` | on / off | AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_GR_V70` | number | NVIDIA and AMD | [NVIDIA_V100.md](NVIDIA_V100.md) |
+| `STRATA_HALO_Q4` | on / off | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_EXACT` | text | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_MTP_VOCAB` | on / off | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_PACK` | text | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_PA_FAST` | on / off | AMD | - |
+| `STRATA_HALO_Q4_PF_I8_NS` | on / off | AMD | - |
+| `STRATA_HALO_Q4_PLD` | text | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_PLE_SEED` | on / off | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_RADIX_MAX_MP` | on / off | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_SCORES_MIN` | number | AMD | - |
+| `STRATA_HALO_Q4_SCREEN` | on / off | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_SCREEN_ROWS` | on / off | NVIDIA and AMD | - |
+| `STRATA_HALO_Q4_SELECT_WMMA` | text | AMD | - |
+| `STRATA_HALO_Q4_TWO_PASS_SB` | text | NVIDIA and AMD | - |
 | `STRATA_HALO_SF4_TRUNK` | text | AMD | - |
 | `STRATA_HANDOFF_PIPE` | number | NVIDIA and AMD | [BATCHING.md](BATCHING.md) |
 | `STRATA_HC_PERSIST` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/README.md), [README.md](bench-results/2026-10-12-hc-persist-gfx1030/README.md) |
@@ -500,7 +514,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (218)
+## Switches that go back to earlier behaviour (242)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -532,6 +546,30 @@ version made it the default.
 | `STRATA_GR_DOWN_RPW` | number | NVIDIA and AMD | v0.2.28 | - |
 | `STRATA_GR_V3` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [README.md](bench-results/2026-10-03-community-rx7900xtx-rocm102-nightly/README.md), [README.md](bench-results/2026-10-04-community-rx7900xtx-hipblaslt-100500/README.md) |
 | `STRATA_GU_NT512` | on / off | NVIDIA and AMD | v0.2.28 | - |
+| `STRATA_HALO_Q4_ACTQ8` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_ATTN_BATCH` | text | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_ATTN_GRAPH` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_BATCH_MIXERS` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_BUCKET_MOE` | on / off | AMD | - | - |
+| `STRATA_HALO_Q4_CHUNK4K` | on / off | AMD | - | - |
+| `STRATA_HALO_Q4_DENSE_Q8` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_DIRX` | on / off | AMD | - | - |
+| `STRATA_HALO_Q4_DIR_WIRE` | on / off | AMD | - | - |
+| `STRATA_HALO_Q4_GDN_BF16` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_GDN_H16` | text | AMD | - | - |
+| `STRATA_HALO_Q4_GRAPH` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_HC_PF` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_HC_Q8` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_KV_AUTO` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_MTP_BITS` | text | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_MTP_HEAD_Q4` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_MTP_Q8` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_MTP_TAIL` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_PAGED_KV` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_S6_Q8` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_S8F_GDN` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_TWO_PASS` | on / off | NVIDIA and AMD | - | - |
+| `STRATA_HALO_Q4_WIN_GRP` | on / off | NVIDIA and AMD | - | - |
 | `STRATA_HC_Q8_ALL_STAGES` | on / off | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_HIPBLASLT` | number | AMD | v0.2.19 | - |
 | `STRATA_HIP_CPU_SPLIT` | on / off | AMD | v0.2.21 | - |
@@ -679,7 +717,7 @@ version made it the default.
 | `STRATA_Q4_NOFUSE` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_NO_CHUNK` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_NO_PACK` | on / off | NVIDIA and AMD, Intel Arc | v0.2.26 | - |
-| `STRATA_Q4_ONE_STREAM` | on / off | NVIDIA and AMD | v0.2.26 | - |
+| `STRATA_Q4_ONE_STREAM` | text | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_OPT` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_PF_I8_DIR` | number | AMD | v0.2.28 | - |
 | `STRATA_Q4_PF_I8_DIRX` | number | AMD | v0.2.28 | - |

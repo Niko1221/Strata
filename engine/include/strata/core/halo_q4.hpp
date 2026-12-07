@@ -15,6 +15,8 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "strata/core/halo_env.hpp"
+
 #if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
 #include <cuda_runtime.h>   // the HIP build's compat header (include/strata/hip_compat)
 #include "strata/kernels/gfx_arch.hpp"
@@ -22,11 +24,8 @@
 
 namespace strata::core {
 
-/// STRATA_HALO_Q4 / STRATA_HALO_Q4_EXACT as written ("1" = on; unset, "0" or anything else = off)
-inline bool halo_q4_env(const char* name) {
-    const char* v = std::getenv(name);
-    return v != nullptr && v[0] == '1' && v[1] == '\0';
-}
+/// STRATA_HALO_Q4 / STRATA_HALO_Q4_EXACT as written: off when unset, empty, "0", "false", "off" or "no"; anything else is on (halo_env.hpp, the rule of every reader)
+inline bool halo_q4_env(const char* name) { return halo_env_truthy(std::getenv(name)); }
 
 /// Was the switch asked for (STRATA_HALO_Q4=1)?  Says nothing about the card.
 inline bool halo_q4_requested() {

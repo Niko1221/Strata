@@ -53,9 +53,9 @@ public:
         slot_ = 0;
         base_ = 0;
         use_halo_ = halo_q4_on(opt.device);
-        use_batched_ = use_halo_ && halo_q4_sub("BATCH_MIXERS", true);
+        use_batched_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_BATCH_MIXERS", true);
         use_gdn_bf16_ = (S_ >= 2) && gdn_bf16_enabled();
-        use_radix_ = use_halo_ && halo_q4_sub("PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
+        use_radix_ = use_halo_ && halo_q4_env_sub("STRATA_HALO_Q4_PAGED_KV", true) && S_ >= 2 && opt.kv_elastic == nullptr;
         int n_g = 0, n_a = 0;
         for (int il = 0; il < nl; ++il) (c.is_full[il] ? n_a : n_g)++;
         int kv_fmt = opt.kv_format;

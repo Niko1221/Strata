@@ -140,4 +140,7 @@ private:
     std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
 };
 
+// the Q4_G64 draft-head GEMV (Q8_1 activations) against the float-activation kernel and a host reference; random weights, no file (--mtp-q4-selftest)
+bool mtp_q4_selftest(int device, std::string& report);
+
 }  // namespace strata::q4lite

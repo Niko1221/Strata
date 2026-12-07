@@ -37,7 +37,7 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
         const GroupWork& wd = *a.w;
         const int max_tiles_d = std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
         const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
-        static const bool halo_dx = halo_q4_sub("DIRX", true);
+        static const bool halo_dx = halo_q4_env_sub("STRATA_HALO_Q4_DIRX", true);
         if (halo_dx && halo_q4_on()) {
             k_i8_dirx_halo<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
                                                                         reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev(), min_nt);
@@ -91,14 +91,14 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     const int K = dn ? I : D;
     const size_t n_rows = dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k);
 #if defined(STRATA_USE_HIP)
-    static const int halo_ns = halo_q4_sub_int("PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
+    static const int halo_ns = halo_q4_env_sub_int("STRATA_HALO_Q4_PF_I8_NS", 1);   // FAST default: 1-slice INT8 WMMA (36/36 golden PASS; =2 restores 2-slice)
     if ((halo_ns == 1 || halo_ns == 2) && halo_q4_fast()) ns = halo_ns;
     // STRATA_HALO_Q4 (fast form): hybrid bucketed MoE for sparse TN=16 batches (C64 decode & C32/C64 MTP windows):
     //   cnt in 1..7  -> k_halo_bucketed_moe_vdot4 (Wave32 v_dot4, 0 WMMA padding waste, 1 launch for all codes)
     //   cnt in 8..16 -> k_i8_dirx_halo(..., min_nt=8) (Wave32 INT8 WMMA on dense experts only)
-    static const bool bucket_moe = halo_q4_sub("BUCKET_MOE", true);
+    static const bool bucket_moe = halo_q4_env_sub("STRATA_HALO_Q4_BUCKET_MOE", true);
     static const int use_dx_b = std::getenv("STRATA_Q4_PF_I8_DIRX") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIRX")) : 1;
-    static const bool halo_dx_b = halo_q4_sub("DIRX", true);
+    static const bool halo_dx_b = halo_q4_env_sub("STRATA_HALO_Q4_DIRX", true);
     if (bucket_moe && use_dx_b && halo_dx_b && halo_q4_fast() && w.tn == 16 && P <= 2048) {
         if (Q8Blk* q8 = halo_q8_quant(x, n_rows, K, s)) {
             if (!tc8_split(w, x, n_rows, K, ns, s)) return false;
