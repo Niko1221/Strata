@@ -6394,7 +6394,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         }
                         bool cpu_maybe = pool_hold.held && !stream_all && m.src != nullptr && !m.cpu_dead &&
                                          lay.native && (!m.pp || pf_peer_cpu()) && !lay.fmt.empty();
-                        if (strata::core::rdna23_exact()) {
+                        if (strata::core::rdna23_exact() && strata::core::rdna23_cpu_active()) {   // (EXACT alone, a refused card or a CUDA build: the default share)
                             bool exact_i8_pair = false;
 #if defined(__x86_64__) || defined(_M_X64)
                             static const bool no_i8_cpu_exact = [] {

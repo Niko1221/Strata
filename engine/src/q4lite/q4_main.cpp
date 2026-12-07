@@ -31,6 +31,7 @@
 #include "q4_mtp_reserve.hpp"
 #include "q4_rdna23.hpp"
 #include "q4_moe_cpu_rdna23.hpp"
+#include "strata/core/rdna23_opt.hpp"
 
 #ifdef _WIN32
 #include <io.h>
@@ -302,7 +303,7 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
-    if (o.rdna23_selftest || (std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {
+    if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
         const bool ok = cpu::rdna23_cpu_moe_selftest(rep);
         std::printf("%s\n", rep.c_str());
@@ -316,6 +317,8 @@ int main(int argc, char** argv) {
         const uint64_t df2_res = q4_dflash2_reserve_mib(o.max_tokens, std::max(1, o.parallel));
         if (o.vram_reserve_mb < df2_res) o.vram_reserve_mb = df2_res;
     }
+    // the CPU side of STRATA_RDNA23 in the shared code (ngram.cpp's row dedup reads strata::core::rdna23_cpu_active) follows this card's guard, as generate.cpp does it for strata
+    if (gpu::rdna23_master_enabled() && !gpu::rdna23_check_device(o.device).active) strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
     if (o.mtp.empty() && !o.vram_reserve_set && gpu::rdna23_check_device(o.device).active) {
         const uint64_t want_mb = (!o.jobs.empty() || o.capture) ? 1200 : (o.max_tokens >= 512 ? 960 : 640);
         if (o.vram_reserve_mb < want_mb) o.vram_reserve_mb = want_mb;
