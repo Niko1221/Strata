@@ -75,6 +75,18 @@ __global__ void kv_append_q8_kernel(int8_t* __restrict__ k_q, int8_t* __restrict
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    } else if (host.slabs != nullptr) {
+        const long long blk = pos / page_size;
+        const KvHostSlab hs = host.slabs[blk >> host.slab_blocks_shift];
+        const long long lb = blk & host.slab_blocks_mask;
+        const long long row = (lb * kv_heads + h) * page_size + (pos % page_size);
+        if (host.slab_hybrid_half == 1) {
+            ((int8_t*) hs.p[0])[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) ((uint16_t*) hs.p[1])[row * groups + g] = sbits;
+        } else {
+            ((int8_t*) hs.p[is_v ? 1 : 0])[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) ((uint16_t*) hs.p[is_v ? 3 : 2])[row * groups + g] = sbits;
+        }
     }
 }
 #else
@@ -115,6 +127,18 @@ __device__ __forceinline__ void kv_append_q8_body(int8_t* __restrict__ k_q, int8
         const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
         (is_v ? host.v_q : host.k_q)[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
         if (t == 0) (is_v ? host.v_scale : host.k_scale)[row * groups + g] = sbits;
+    } else if (host.slabs != nullptr) {
+        const long long blk = pos / page_size;
+        const KvHostSlab hs = host.slabs[blk >> host.slab_blocks_shift];
+        const long long lb = blk & host.slab_blocks_mask;
+        const long long row = (lb * kv_heads + h) * page_size + (pos % page_size);
+        if (host.slab_hybrid_half == 1) {
+            ((int8_t*) hs.p[0])[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) ((uint16_t*) hs.p[1])[row * groups + g] = sbits;
+        } else {
+            ((int8_t*) hs.p[is_v ? 1 : 0])[row * head_dim + g * KV_Q8_GROUP + t] = (int8_t) q;
+            if (t == 0) ((uint16_t*) hs.p[is_v ? 3 : 2])[row * groups + g] = sbits;
+        }
     }
 }
 
