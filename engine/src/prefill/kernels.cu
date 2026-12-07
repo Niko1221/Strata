@@ -2054,7 +2054,11 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         cudaGetDevice(&dev);
         if (dev >= 0 && dev < 64 && !attrs[ai][dev]) {
             if (split) cudaFuncSetAttribute(gdn_tc_scan_kernel<false, true, 3, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplit);
-            if (split) cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemSplit<4>);
+            if (split) {
+                cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemSplit<4>);
+                cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemSplit<4>);
+                cudaFuncSetAttribute(gdn_tc_scan_8c_kernel<4, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScan8cSmemSplit<4>);
+            }
             if (ai == 2) {
                 cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
                 cudaFuncSetAttribute(gdn_tc_scan_kernel<true, true, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kTcScanSmemSplitNorm);
@@ -2079,12 +2083,16 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         }
         if (bin80_ok[dev] < 0) return cudaErrorNotSupported;
     }
-    const bool use_8c4 = tiles == 4 && split && !nm && np == 3 && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
+    const bool use_8c4 = tiles == 4 && split && !nm && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
         const int nch = (int) ((std::min<int64_t>(GSB, T - t0) + GCH - 1) / GCH);
-        gdn_tc_prep_kernel<<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        if (np == 1) gdn_tc_prep_kernel<1><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        else if (np == 2) gdn_tc_prep_kernel<2><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
+        else gdn_tc_prep_kernel<3><<<dim3((unsigned) nch, HK), 256, kTcPrepSmem, s>>>(h, gate, beta, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, t0, T);
         if (use_8c4) {   // 4 x HV blocks of GTC_CW8 / 4 = 4 warps (128 threads, 8 cols/warp): 512 active TC pipes on 128 SMs
-            gdn_tc_scan_8c_kernel<4><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            if (np == 2) gdn_tc_scan_8c_kernel<4, 2><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else if (np == 1) gdn_tc_scan_8c_kernel<4, 1><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+            else gdn_tc_scan_8c_kernel<4, 3><<<HV * 4, (GTC_CW8 / 4) * 32, kTcScan8cSmemSplit<4>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (tiles == 2 && split && !nm && np == 3) {
             gdn_tc_scan_kernel<false, true, 3, 2><<<HV * 2, GTC_CW * 16, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         } else if (nm && split) {
