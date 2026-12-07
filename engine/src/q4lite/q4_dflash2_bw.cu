@@ -7,7 +7,9 @@
 #include "ling32_kernels.hpp"
 #include "strata/kernels/dflash2.hpp"
 
+#if !defined(STRATA_USE_HIP)   // ROCm has no cuda_bf16.h; the HIP build gets the stubs at the end of this file (REVIEW-NV B1)
 #include <cuda_bf16.h>
+#endif
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -20,6 +22,7 @@
 #include <sstream>
 #include <stdexcept>
 
+#if !defined(STRATA_USE_HIP)
 namespace strata::q4lite {
 namespace {
 
@@ -1456,3 +1459,32 @@ bool Q4Dflash2Runner::decode_greedy(Q4Engine& eng, Q4Dflash2& df2, int first_tok
 }
 
 }  // namespace strata::q4lite
+
+#else   // STRATA_USE_HIP: DFlash2 for .strata models is NVIDIA-only (bw::df2_on is off on HIP); --draft-model fails at load with a message
+namespace strata::q4lite {
+
+static const char* const kDf2HipMsg = "DFlash2 for .strata models (--draft-model / --dflash2) is NVIDIA-only; this is an AMD (HIP) build of strata-q4-lite";
+
+bool Q4Dflash2::load(const std::string&, int, std::string& err) { err = kDf2HipMsg; return false; }
+bool Q4Dflash2::init(const GpuModel&, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
+void Q4Dflash2::destroy() {}
+void Q4Dflash2::reset(cudaStream_t) {}
+bool Q4Dflash2::ingest_taps(const float*, int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
+bool Q4Dflash2::draft_initial(int, int, cudaStream_t, std::string& err) { err = kDf2HipMsg; return false; }
+bool Q4Dflash2::record_round_dev(const float*, const int32_t*, const int32_t*, const int32_t*, int, cudaStream_t, std::string& err) {
+    err = kDf2HipMsg;
+    return false;
+}
+std::vector<int> Q4Dflash2::capture_layers(int) const { return {}; }
+std::string Q4Dflash2::report() const { return kDf2HipMsg; }
+
+bool Q4Dflash2Runner::init(Q4Engine&, Q4Dflash2&, std::string& err) { err = kDf2HipMsg; return false; }
+void Q4Dflash2Runner::destroy() {}
+bool Q4Dflash2Runner::prefill(Q4Engine&, Q4Dflash2&, const int*, int, int&, double&, std::string& err) { err = kDf2HipMsg; return false; }
+bool Q4Dflash2Runner::decode_greedy(Q4Engine&, Q4Dflash2&, int, int, const std::vector<int>&, int, float, std::vector<int>&, Stats&, std::string& err) {
+    err = kDf2HipMsg;
+    return false;
+}
+
+}  // namespace strata::q4lite
+#endif  // STRATA_USE_HIP

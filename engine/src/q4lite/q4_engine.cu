@@ -261,7 +261,7 @@ struct Q4Engine::Impl {
     uint8_t* pf_stage_buf[2] = {nullptr, nullptr};
     int pf_stage_nbuf = 0;
     size_t pf_stage_cap = 0;
-    bool pf_stage_tried = false;
+    bool bw_pf_stage_tried = false;   // the NVIDIA host-expert stager (bw::host_stage_on); pf_stage_tried below is the RDNA23 one
     const uint8_t** d_pf_stage_slabs = nullptr;
     const uint8_t** h_pf_slabs_cur = nullptr;
     const uint8_t** h_pf_slabs_staged = nullptr;
@@ -612,7 +612,7 @@ void Q4Engine::destroy() {
     if (I.h_pf_slabs_staged) { cudaFreeHost(I.h_pf_slabs_staged); I.h_pf_slabs_staged = nullptr; }
     I.pf_stage_nbuf = 0;
     I.pf_stage_cap = 0;
-    I.pf_stage_tried = false;
+    I.bw_pf_stage_tried = false;
     I.pf_slabs_n = 0;
     I.slots.clear();
     I.nslots = 1;
@@ -777,8 +777,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     }
     if (I.lru.active() && N <= 4) I.lru.sync_residency(*m_, I.s);
     // Stage 8: Lazily allocate double-buffered ping-pong VRAM stager on dedicated copy stream for partial-VRAM prefill
-    if (!I.pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
-        I.pf_stage_tried = true;
+    if (!I.bw_pf_stage_tried && N >= 64 && !I.batch && !I.win_req && m_->experts_host > 0 && !m_->stager && m_->d_slab_ptrs && bw::host_stage_on(opt.device)) {
+        I.bw_pf_stage_tried = true;
         size_t freeb = 0, totb = 0;
         // Keep >= 384 MiB free headroom so subsequent decode/verify CUDA graphs & cuBLASLt scratch never OOM on 12-24 GB cards
         if (cudaMemGetInfo(&freeb, &totb) == cudaSuccess && freeb > (448ULL << 20)) {

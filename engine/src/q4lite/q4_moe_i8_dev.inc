@@ -10,6 +10,10 @@
 // CUDA below sm_80: not launched.  HIP (gfx11 / gfx12 wave32): the same tile on v_wmma_i32_16x16x16_iu8 (tc8_body, HIP branch below): one 16 x 16 x 16 step a k16 slice of the group, int32 accumulators
 // (accumulator element i of a lane = row dk::wmma_row_of(i, lane), token lane & 15), the activation slices as int8 tiles in LDS, the weights decoded straight from global memory like the fp16 HIP tile.
 constexpr int kI8Ld = 80;   // bytes per row of the int8 weight / activation tiles (64 values + 16 pad: ldmatrix rows 80 B apart are bank-conflict free)
+// Q4I8_NST is the default template argument of the CUDA and the HIP k_tc8 / k_tc8_dense (only the CUDA tile reads it), so it is defined for both builds.
+#ifndef Q4I8_NST
+#define Q4I8_NST 1   // staging buffers of the weight superblock: 1 = single (the S8_K dense tile 50 -> 33 KB, so 3 resident blocks an SM on a 100 KB card instead of 2; the experts 3-4 instead of 2-3), 2 = double buffered (the next superblock's cp.async overlaps the tile).  Bit-identical results; Ultra, 5090: +14 % prompt speed with 1
+#endif
 
 #if !defined(STRATA_USE_HIP)
 __device__ __forceinline__ void mma16832_s8(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -96,9 +100,6 @@ __device__ __forceinline__ const uint8_t* tc8_stage_row(const uint8_t* stage, co
     if constexpr (CP16) return stage + r * Tc8Stage<C, true>::kN16Stride * 16 + (ua & 15);
     return stage + r * Tc8Stage<C, false>::kNw * 4 + (ua & 3);
 }
-#ifndef Q4I8_NST
-#define Q4I8_NST 1   // staging buffers of the weight superblock: 1 = single (the S8_K dense tile 50 -> 33 KB, so 3 resident blocks an SM on a 100 KB card instead of 2; the experts 3-4 instead of 2-3), 2 = double buffered (the next superblock's cp.async overlaps the tile).  Bit-identical results; Ultra, 5090: +14 % prompt speed with 1
-#endif
 template <int C, int NST = Q4I8_NST, bool CP16 = false>
 constexpr size_t tc8_smem_bytes(int ns, int tn) {
     return NST * Tc8Stage<C, CP16>::kBytes + kTcM * kI8Ld + static_cast<size_t>(ns) * tn * kI8Ld + ((C == 1 || C == 7) ? 2048 : 0) + tn * 4;
