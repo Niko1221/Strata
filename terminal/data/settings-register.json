@@ -15086,10 +15086,14 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:393",
+    "docs/QWEN4_35B.md:397",
+    "docs/QWEN4_35B.md:399"
+   ],
    "status": "opt-in",
    "owner": "gpu-strixhalo-q4",
-   "note": "Opt-in (any value but 0/false/off/no) for the Strix Halo (Radeon 8060S, gfx1151, 40 CUs / 20 WGPs, integrated) Qwen4 speed paths of strata-q4-lite and strata (HIP only). Off by default; refused with one stderr line on every other card (a 32-CU 8050S included) and on any machine where another GPU is visible to strata. Fast form (without STRATA_HALO_Q4_EXACT): faster prompt and decode with lossy int8 / Q8_1 parts; see docs/STRIX_HALO.md for the golden numbers per build.",
+   "note": "Opt-in (any value but 0/false/off/no) for the Strix Halo (Radeon 8060S, gfx1151, 40 CUs / 20 WGPs, integrated) Qwen4 speed paths of strata-q4-lite and strata (HIP only). Off by default; refused with one stderr line on every other card (a 32-CU 8050S included) and on any machine where another GPU is visible to strata. Fast form (without STRATA_HALO_Q4_EXACT): faster prompt and decode with lossy int8 / Q8_1 parts; see docs/STRIX_HALO.md for the golden numbers per build. The Control sets it (with STRATA_HALO_Q4_EXACT=1) in the engine environment of a .strata build (Compact / Balanced / Ultra) on a matched Strix Halo, engine 0.1.76 or newer; STRATA_HALO_Q4=0 in the run config env or the environment turns that off (docs/QWEN4_35B.md section 15).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -15421,10 +15425,13 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/QWEN4_35B.md:393",
+    "docs/QWEN4_35B.md:397"
+   ],
    "status": "opt-in",
    "owner": "gpu-strixhalo-q4",
-   "note": "With STRATA_HALO_Q4=1: the lossless parts only. Same greedy answers as the switch off (checked: golden KL 0.000000 over 36 probes per build, identical greedy ids for short, 8K, 32K and 64K prompts, plain and MTP); NOT shown bitwise on the logits. Parts that are on in this form and swap a kernel for one with the same sums: file-form S8 GEMV / HC read in place of the packed S8 copies, grouped MoE for verify windows of 4+ rows (STRATA_HALO_Q4_WIN_GRP), the register-direct int8 expert kernel (DIRX, DIR_WIRE), dense_gemm_reuse for N >= 16, batched GDN / QSA mixers, 1-graph verify and MTP rounds, the MTP drafter at 8 / 4 bits (drafts only; the target verifies), unlocked PLE mmap on small-RAM Windows, zero-copy GTT experts. Bisect with STRATA_HALO_Q4_<SUB>=0. --spec 4 to 8 exists only with the Strix Halo switch (the stock engine caps K at 3): there MTP output is not guaranteed token-identical to plain decode (Ultra at --spec 4: first difference at token 364, with or without STRATA_HALO_Q4_WIN_GRP=0), as the verify batch takes other kernels than single-token decode; EXACT is checked against the switch off at the same arguments (--spec 2).",
+   "note": "With STRATA_HALO_Q4=1: the lossless parts only. Same greedy answers as the switch off (checked: golden KL 0.000000 over 36 probes per build, identical greedy ids for short, 8K, 32K and 64K prompts, plain and MTP); NOT shown bitwise on the logits. Parts that are on in this form and swap a kernel for one with the same sums: file-form S8 GEMV / HC read in place of the packed S8 copies, grouped MoE for verify windows of 4+ rows (STRATA_HALO_Q4_WIN_GRP), the register-direct int8 expert kernel (DIRX, DIR_WIRE), dense_gemm_reuse for N >= 16, batched GDN / QSA mixers, 1-graph verify and MTP rounds, the MTP drafter at 8 / 4 bits (drafts only; the target verifies), unlocked PLE mmap on small-RAM Windows, zero-copy GTT experts. Bisect with STRATA_HALO_Q4_<SUB>=0. --spec 4 to 8 exists only with the Strix Halo switch (the stock engine caps K at 3): there MTP output is not guaranteed token-identical to plain decode (Ultra at --spec 4: first difference at token 364, with or without STRATA_HALO_Q4_WIN_GRP=0), as the verify batch takes other kernels than single-token decode; EXACT is checked against the switch off at the same arguments (--spec 2). Set by the Control together with STRATA_HALO_Q4=1 for a .strata build on a matched Strix Halo (a value of your own for either name keeps the pair out).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64210,7 +64217,9 @@
     "docs/AMD_HIP.md:607",
     "docs/AMD_HIP.md:619",
     "docs/AMD_HIP.md:621",
-    "docs/AMD_HIP.md:646"
+    "docs/AMD_HIP.md:646",
+    "docs/QWEN4_35B.md:394",
+    "docs/QWEN4_35B.md:399"
    ],
    "first_commit": "556a2d9808",
    "first_date": "2026-12-06",
@@ -64219,7 +64228,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "hip",
-   "note": "=1 (exactly) turns on the RX 7900 XT (gfx1100) / RX 6700 XT (gfx1031) speed path, strata and strata-q4-lite; any other card prints one refusal line and runs the default paths. Changes answers in the last bits; docs/AMD_HIP.md",
+   "note": "=1 (exactly) turns on the RX 7900 XT (gfx1100) / RX 6700 XT (gfx1031) speed path, strata and strata-q4-lite; any other card prints one refusal line and runs the default paths. Changes answers in the last bits; docs/AMD_HIP.md The Control sets it (with STRATA_RDNA23_EXACT=1) in the engine environment of a .strata build on a discrete gfx1100 (RX 7900 XT / XTX / GRE), engine 0.1.76 or newer; the engine's card guard takes the RX 7900 XT. STRATA_RDNA23=0 in the run config env or the environment turns that off (docs/QWEN4_35B.md section 15).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -64286,7 +64295,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:607"
+    "docs/AMD_HIP.md:607",
+    "docs/QWEN4_35B.md:394"
    ],
    "first_commit": "556a2d9808",
    "first_date": "2026-12-06",
@@ -64295,7 +64305,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "hip",
-   "note": "with STRATA_RDNA23=1: only the parts meant to keep the switch-off bits. Same greedy answers and golden top-1 / KL inside the band, NOT bit for bit: the strata CPU prompt share uses C expf where the GPU uses __expf; FUSE_HITS, ONE_TOKEN_COMMIT, QFUSE_HC, I8_DEFER, GU_NT512, PF_SHARE_OWN, KQ_SPLIT and the K-quant tile-8 int8 kernels are claimed exact and not gated (no identity gate yet). Under EXACT no ADAPT_OVERLAP, no q4lite CPU expert where the switch-off path takes the tensor-core route, no drafter vocabulary subset; docs/AMD_HIP.md",
+   "note": "with STRATA_RDNA23=1: only the parts meant to keep the switch-off bits. Same greedy answers and golden top-1 / KL inside the band, NOT bit for bit: the strata CPU prompt share uses C expf where the GPU uses __expf; FUSE_HITS, ONE_TOKEN_COMMIT, QFUSE_HC, I8_DEFER, GU_NT512, PF_SHARE_OWN, KQ_SPLIT and the K-quant tile-8 int8 kernels are claimed exact and not gated (no identity gate yet). Under EXACT no ADAPT_OVERLAP, no q4lite CPU expert where the switch-off path takes the tensor-core route, no drafter vocabulary subset; docs/AMD_HIP.md Set by the Control together with STRATA_RDNA23=1 for a .strata build on a gfx1100 (a value of your own for either name keeps the pair out).",
    "retire_after": "",
    "retired_in": ""
   },

@@ -333,5 +333,98 @@ class HaloQ4CardGuardMatchesTheEngineTests(unittest.TestCase):
             F.halo_cache_clear()
 
 
+class ExactDefaultEnvTests(unittest.TestCase):
+    """The .strata builds run the engine's EXACT form by default on a matched Strix Halo and on a gfx1100 (owner 2026-12-07): the Control puts the switches into the engine's environment,
+    only with an engine >= 0.1.76, only for HIP, and a name of the person's (process or config, =0 too) leaves the pair alone."""
+
+    STRATA_CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ultra", "backend": "hip",
+                  "args": ["--model", "/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "/m/ple.gguf", "--max-ctx", "32768"]}
+
+    def _env(self, archs, *, cards_ok=True, version="0.1.76", backend="hip", have=None):
+        F.halo_cache_clear()
+        with (mock.patch.object(EC, "hip_archs_present", return_value=list(archs)),
+              mock.patch.object(EC, "hip_archs_from_pci", return_value=list(archs)),
+              mock.patch.object(F, "installed_engine_version", return_value=version),
+              mock.patch.object(F, "_strix_halo_cards_ok", return_value=cards_ok)):
+            return F.exact_default_env(backend, env=have if have is not None else {})
+
+    def test_card_to_env_mapping(self):
+        halo, rdna = F.HALO_EXACT_ENV, F.RDNA23_EXACT_ENV
+        self.assertEqual(halo, {"STRATA_HALO_Q4": "1", "STRATA_HALO_Q4_EXACT": "1"})
+        self.assertEqual(rdna, {"STRATA_RDNA23": "1", "STRATA_RDNA23_EXACT": "1"})
+        self.assertEqual(self._env(["gfx1151"]), halo)                       # a matched Strix Halo (8060S)
+        self.assertEqual(self._env(["gfx1100"]), rdna)                       # RX 7900 XT / XTX / GRE
+        for arch in ("gfx1101", "gfx1102", "gfx1103", "gfx1031", "gfx1030", "gfx1200", "gfx1201", "gfx1150"):
+            with self.subTest(arch=arch):
+                self.assertEqual(self._env([arch]), {})                        # RX 7800 / 7700 / 7600, RDNA2, RDNA4, other APUs: unmeasured
+        self.assertEqual(self._env(["gfx1151"], cards_ok=False), {})         # an 8050S / 8040S, or a card the Control cannot read
+        self.assertEqual(self._env(["gfx1100", "gfx1201"]), {})            # a mixed set of cards
+        self.assertEqual(self._env(["gfx1151", "gfx1100"]), {})
+        self.assertEqual(self._env([]), {})
+        for backend in ("cuda", "metal", "sycl", None, ""):
+            with self.subTest(backend=backend):
+                self.assertEqual(self._env(["gfx1151"], backend=backend), {})
+
+    def test_only_with_an_engine_of_0_1_76_or_newer(self):
+        for version in (None, "0.1.74", "0.1.75", "0.1.75.2"):
+            with self.subTest(version=version):
+                self.assertEqual(self._env(["gfx1151"], version=version), {})
+                self.assertEqual(self._env(["gfx1100"], version=version), {})
+        for version in ("0.1.76", "0.1.76.1", "0.1.77"):
+            with self.subTest(version=version):
+                self.assertEqual(self._env(["gfx1100"], version=version), F.RDNA23_EXACT_ENV)
+
+    def test_a_value_of_the_persons_wins_including_zero(self):
+        for have in ({"STRATA_HALO_Q4": "0"}, {"STRATA_HALO_Q4": "1"}, {"STRATA_HALO_Q4_EXACT": "0"}, {"STRATA_HALO_Q4": ""}):
+            with self.subTest(have=have):
+                self.assertEqual(self._env(["gfx1151"], have=have), {})      # "STRATA_HALO_Q4=1" alone is the FAST form on purpose: no EXACT is added to it
+        for have in ({"STRATA_RDNA23": "0"}, {"STRATA_RDNA23": "1"}, {"STRATA_RDNA23_EXACT": "0"}):
+            with self.subTest(have=have):
+                self.assertEqual(self._env(["gfx1100"], have=have), {})
+        self.assertEqual(self._env(["gfx1100"], have={"STRATA_HALO_Q4": "0"}), F.RDNA23_EXACT_ENV)   # the other card's names do not count
+
+    def _child_env(self, cfg, archs, *, process_env=None, version="0.1.76"):
+        F.halo_cache_clear()
+        clean = {k: v for k, v in os.environ.items() if not k.startswith(("STRATA_HALO", "STRATA_RDNA23"))}
+        clean.update(process_env or {})
+        with (mock.patch.dict(os.environ, clean, clear=True),
+              mock.patch.object(EC, "hip_archs_present", return_value=list(archs)),
+              mock.patch.object(EC, "hip_archs_from_pci", return_value=list(archs)),
+              mock.patch.object(F, "installed_engine_version", return_value=version),
+              mock.patch.object(F, "_strix_halo_cards_ok", return_value=True)):
+            return S.child_env(cfg)
+
+    def test_a_strata_build_start_carries_the_env(self):
+        env = self._child_env(dict(self.STRATA_CFG), ["gfx1151"])
+        self.assertEqual((env.get("STRATA_HALO_Q4"), env.get("STRATA_HALO_Q4_EXACT")), ("1", "1"))
+        self.assertNotIn("STRATA_RDNA23", env)
+        env = self._child_env(dict(self.STRATA_CFG), ["gfx1100"])
+        self.assertEqual((env.get("STRATA_RDNA23"), env.get("STRATA_RDNA23_EXACT")), ("1", "1"))
+        self.assertNotIn("STRATA_HALO_Q4", env)
+        for archs in (["gfx1101"], ["gfx1031"], ["gfx1201"]):
+            env = self._child_env(dict(self.STRATA_CFG), archs)
+            self.assertFalse([k for k in env if k.startswith(("STRATA_HALO_Q4", "STRATA_RDNA23"))], archs)
+        self.assertNotIn("STRATA_HALO_Q4", self._child_env(dict(self.STRATA_CFG), ["gfx1151"], version="0.1.75"))
+
+    def test_the_persons_value_in_the_config_or_the_shell_wins(self):
+        cfg = dict(self.STRATA_CFG, env={"STRATA_HALO_Q4": "0"})
+        env = self._child_env(cfg, ["gfx1151"])
+        self.assertEqual(env["STRATA_HALO_Q4"], "0")
+        self.assertNotIn("STRATA_HALO_Q4_EXACT", env)
+        env = self._child_env(dict(self.STRATA_CFG), ["gfx1151"], process_env={"STRATA_HALO_Q4": "0"})
+        self.assertEqual(env["STRATA_HALO_Q4"], "0")
+        self.assertNotIn("STRATA_HALO_Q4_EXACT", env)
+        env = self._child_env(dict(self.STRATA_CFG), ["gfx1100"], process_env={"STRATA_RDNA23": "0"})
+        self.assertEqual(env["STRATA_RDNA23"], "0")
+        self.assertNotIn("STRATA_RDNA23_EXACT", env)
+
+    def test_the_gguf_build_gets_nothing(self):
+        gguf = {"exe": "component:strata-q4-lite", "arch": F.ARCH, "model_name": "qwen4-35b-a3b-ud-q4_k_xl", "backend": "hip",
+                "args": ["--model", "/m/trunk40-UD-Q4_K_XL.gguf", "--ple-gguf", "/m/shard2.gguf"]}
+        for archs in (["gfx1151"], ["gfx1100"]):
+            env = self._child_env(dict(gguf), archs)
+            self.assertFalse([k for k in env if k.startswith(("STRATA_HALO_Q4", "STRATA_RDNA23"))], archs)
+
+
 if __name__ == "__main__":
     unittest.main()

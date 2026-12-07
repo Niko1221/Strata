@@ -388,6 +388,24 @@ def with_ram_keep_env(cfg: dict, args: list, env: dict, *, ram_gib: float | None
     return env
 
 
+def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool = True) -> dict:
+    """env with the EXACT switches of the card for a .strata build (Compact / Balanced / Ultra on strata-q4-lite, HIP, engine >= 0.1.76): STRATA_HALO_Q4=1 + STRATA_HALO_Q4_EXACT=1 on a matched Strix Halo,
+    STRATA_RDNA23=1 + STRATA_RDNA23_EXACT=1 on a gfx1100 (qwen4_family.exact_default_env).  Called after the config's own env entries went into env: a name of either pair in env, from the person's shell or the
+    config (STRATA_HALO_Q4=0 included), leaves the pair alone.  Nothing for the GGUF build, another backend or another card."""
+    if not is_strata_build(cfg):
+        return env
+    from strata_control import qwen4_family
+    add = qwen4_family.exact_default_env(cfg.get("backend"), env=env, archs=archs)
+    if add:
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {EXACT_DEFAULT_NOTE.format(names=' '.join(sorted(add)))}", flush=True)
+        env.update(add)
+    return env
+
+
+EXACT_DEFAULT_NOTE = "this card runs the engine's EXACT form by default ({names}); set STRATA_HALO_Q4=0 or STRATA_RDNA23=0 in the config's env (or the environment) to turn it off"
+
+
 def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> list:
     """`--conversation-cache-min-free-mib N` (N = the RAM kept free, in MiB) for the same start, so the parked conversations never eat into the RAM the system keeps: the engine's own floor is 2560 MiB.
     Only when the start sets none, and `takes_flag(flag)` (the engine program has the option) does not say no."""
