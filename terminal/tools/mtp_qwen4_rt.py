@@ -40,9 +40,82 @@ from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 Q = gguf.GGMLQuantizationType
 
+QWEN4_NUL_TOKEN_ID = 188
+_IQ4_NL_LUT = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)
+_IQ4_NL_MIDS = 0.5 * (_IQ4_NL_LUT[:-1] + _IQ4_NL_LUT[1:])
+
 
 def q8_0(values: np.ndarray) -> bytes:
     return gguf.quants.quantize(np.ascontiguousarray(values, dtype=np.float32).reshape(-1), Q.Q8_0).tobytes()
+
+
+def q4_0(values: np.ndarray) -> bytes:
+    return gguf.quants.quantize(np.ascontiguousarray(values, dtype=np.float32).reshape(-1), Q.Q4_0).tobytes()
+
+
+def iq4_nl(values: np.ndarray) -> bytes:
+    """Quantize float32 values (multiple of 32) to GGML IQ4_NL (type 20, 18 B / 32 elems)."""
+    x = np.ascontiguousarray(values, dtype=np.float32).reshape(-1, 32)
+    n = x.shape[0]
+    idx = np.argmax(np.abs(x), axis=1)
+    amax = x[np.arange(n), idx]
+    d = np.where(amax != 0.0, amax / np.float32(-127.0), np.float32(0.0)).astype(np.float32)
+    inv_d = np.divide(np.float32(1.0), d, out=np.zeros_like(d), where=d != 0.0)
+    q = np.searchsorted(_IQ4_NL_MIDS, x * inv_d[:, None]).astype(np.uint8)
+    # One-step least-squares scale refinement (mirrors ggml quantize_row_iq4_nl_ref)
+    w = _IQ4_NL_LUT[q]
+    ww = np.sum(w * w, axis=1)
+    xw = np.sum(x * w, axis=1)
+    d = np.divide(xw, ww, out=d.copy(), where=ww > 0.0).astype(np.float32)
+    d16 = d.astype("<f2")
+    df = d16.astype(np.float32)
+    inv_d = np.divide(np.float32(1.0), df, out=np.zeros_like(df), where=df != 0.0)
+    q = np.searchsorted(_IQ4_NL_MIDS, x * inv_d[:, None]).astype(np.uint8)
+    qs = (q[:, :16] | (q[:, 16:] << np.uint8(4))).astype(np.uint8)
+    out = np.empty((n, 18), dtype=np.uint8)
+    out[:, :2] = d16.view(np.uint8).reshape(n, 2)
+    out[:, 2:] = qs
+    return out.tobytes()
+
+
+def build_draft_vocab(n_vocab: int, k: int, freq_path: Path | None = None) -> np.ndarray:
+    """Build int32 sparse draft vocab of size <= k, always excluding Qwen4 NUL byte token 188."""
+    target = max(0, min(int(k), max(0, int(n_vocab) - 1)))
+    ids: list[int] = []
+    seen: set[int] = {QWEN4_NUL_TOKEN_ID}
+    if freq_path is not None:
+        raw = freq_path.read_bytes()
+        if freq_path.suffix.lower() == ".bin" and len(raw) >= 4 and len(raw) % 4 == 0:
+            src = np.frombuffer(raw, dtype="<i4").tolist()
+        else:
+            src = [int(tok) for tok in raw.decode("utf-8", errors="ignore").split() if tok.lstrip("-").isdigit()]
+        for tid in src:
+            if 0 <= tid < n_vocab and tid not in seen:
+                seen.add(tid)
+                ids.append(tid)
+                if len(ids) >= target:
+                    break
+    if len(ids) < target:
+        # BPE merge-order fallback: lower token IDs correspond to highest-frequency merges.
+        for tid in range(n_vocab):
+            if tid not in seen:
+                seen.add(tid)
+                ids.append(tid)
+                if len(ids) >= target:
+                    break
+    return np.asarray(ids, dtype="<i4")
+
+
+def resolve_mall_options(a: argparse.Namespace) -> argparse.Namespace:
+    if getattr(a, "halo_mall", False):
+        a.strip_unused_embd = True
+        if a.experts is None:
+            a.experts = "iq4_nl"
+        if a.draft_vocab_k <= 0:
+            a.draft_vocab_k = 32768
+    if a.experts is None:
+        a.experts = "q8_0"
+    return a
 
 
 def bf16(values: np.ndarray) -> bytes:
@@ -81,7 +154,17 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--plus-one-norms", action="store_true",
                     help="GemmaRMSNorm weights are stored as w-1: add 1 before writing (the Flash-Next checkpoint's convention)")
-    a = ap.parse_args()
+    ap.add_argument("--strip-unused-embd", action="store_true",
+                    help="Omit unused token_embd.weight and output.weight from dense.bin (saves ~1,037 MiB VRAM/MALL)")
+    ap.add_argument("--experts", choices=("q8_0", "q4_0", "iq4_nl"), default=None,
+                    help="Native expert quantization format for experts.bin (default: q8_0)")
+    ap.add_argument("--draft-vocab-k", type=int, default=0,
+                    help="Emit draft_vocab.bin of K token IDs excluding Qwen4 NUL token 188 (0 = disabled)")
+    ap.add_argument("--vocab-freq", type=Path, default=None,
+                    help="Optional frequency-sorted token ID file (.bin int32 or whitespace text) for --draft-vocab-k")
+    ap.add_argument("--halo-mall", action="store_true",
+                    help="Strix Halo MALL preset (--strip-unused-embd --experts iq4_nl --draft-vocab-k 32768)")
+    a = resolve_mall_options(ap.parse_args())
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     r = gguf.GGUFReader(a.gguf)
@@ -165,42 +248,68 @@ def main() -> int:
     sg = vals("blk.40.ffn_gate_inp_shexp.weight")
     o.add("mlp.shared_expert_gate.weight", "bf16", 1, sg.size, bf16(sg))
 
-    # ---- embedding / head
-    for src in ("token_embd.weight", "output.weight"):
-        t = T[src]
-        o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
+    # ---- embedding / head (omitted when --strip-unused-embd: core/mtp.cpp reads both from the main model)
+    n_vocab = int(T["output.weight"].shape[1]) if "output.weight" in T else int(T["token_embd.weight"].shape[1])
+    if not a.strip_unused_embd:
+        for src in ("token_embd.weight", "output.weight"):
+            t = T[src]
+            o.add(src, "q8_0", int(t.shape[1]), int(t.shape[0]), raw_bytes(src))
 
     dense_bytes = o.close()
 
-    # ---- routed experts: Q8_0 gate/up/down per expert -> the native [gate | up | down] blob
+    if a.draft_vocab_k > 0:
+        dv = build_draft_vocab(n_vocab, a.draft_vocab_k, a.vocab_freq)
+        (out / "draft_vocab.bin").write_bytes(dv.tobytes())
+
+    # ---- routed experts: Q8_0 (pass-through) or Q4_0 / IQ4_NL requantized native [gate | up | down] blobs
     gt, ut, dt = T["blk.40.ffn_gate_exps.weight"], T["blk.40.ffn_up_exps.weight"], T["blk.40.ffn_down_exps.weight"]
     for t, name in ((gt, "gate"), (ut, "up"), (dt, "down")):
         if int(t.tensor_type) != int(Q.Q8_0):
             raise SystemExit(f"{name} experts are {t.tensor_type}, not Q8_0")
     ne = int(gt.shape[2])
     h, ff = int(gt.shape[0]), int(gt.shape[1])
-    gu_row = (h // 32) * 34
-    d_row = (ff // 32) * 34
-    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, gu_row)
-    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, gu_row)
-    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, d_row)
-    blob = 2 * ff * gu_row + h * d_row
-    with open(out / "experts.bin", "wb") as f:
-        for e in range(ne):
-            f.write(gbytes[e].tobytes())
-            f.write(ubytes[e].tobytes())
-            f.write(dbytes[e].tobytes())
+    q8_gu_row = (h // 32) * 34
+    q8_d_row = (ff // 32) * 34
+    gbytes = np.ascontiguousarray(gt.data).reshape(ne, ff, q8_gu_row)
+    ubytes = np.ascontiguousarray(ut.data).reshape(ne, ff, q8_gu_row)
+    dbytes = np.ascontiguousarray(dt.data).reshape(ne, h, q8_d_row)
+    if a.experts == "q8_0":
+        exp_qtype = int(Q.Q8_0)
+        exp_name = "Q8_0"
+        gu_row, d_row = q8_gu_row, q8_d_row
+        blob = 2 * ff * gu_row + h * d_row
+        with open(out / "experts.bin", "wb") as f:
+            for e in range(ne):
+                f.write(gbytes[e].tobytes())
+                f.write(ubytes[e].tobytes())
+                f.write(dbytes[e].tobytes())
+    else:
+        qfn = iq4_nl if a.experts == "iq4_nl" else q4_0
+        exp_qtype = int(Q.IQ4_NL) if a.experts == "iq4_nl" else int(Q.Q4_0)
+        exp_name = "IQ4_NL" if a.experts == "iq4_nl" else "Q4_0"
+        gu_row = (h // 32) * 18
+        d_row = (ff // 32) * 18
+        blob = 2 * ff * gu_row + h * d_row
+        with open(out / "experts.bin", "wb") as f:
+            for e in range(ne):
+                gf = gguf.quants.dequantize(gbytes[e].reshape(-1), Q.Q8_0).astype(np.float32)
+                uf = gguf.quants.dequantize(ubytes[e].reshape(-1), Q.Q8_0).astype(np.float32)
+                df = gguf.quants.dequantize(dbytes[e].reshape(-1), Q.Q8_0).astype(np.float32)
+                f.write(qfn(gf))
+                f.write(qfn(uf))
+                f.write(qfn(df))
     (out / "experts.txt").write_text(
         "format native\n"
-        f"gu_type {int(Q.Q8_0)}\n"
-        f"d_type {int(Q.Q8_0)}\n"
+        f"gu_type {exp_qtype}\n"
+        f"d_type {exp_qtype}\n"
         f"n_expert {ne}\n"
         f"n_embd {h}\n"
         f"n_ff {ff}\n"
         f"blob_bytes {blob}\n",
         encoding="utf-8")
+    vocab_note = f", draft_vocab.bin {a.draft_vocab_k} ids" if a.draft_vocab_k > 0 else ""
     print(f"wrote {out}: dense.bin {dense_bytes} B ({len(o.lines)} tensors), experts.bin {ne * blob} B "
-          f"({ne} x {blob} B Q8_0)")
+          f"({ne} x {blob} B {exp_name}){vocab_note}")
     return 0
 
 

@@ -334,7 +334,7 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
             return None, problems
         places = [folder, Path(data_dir) / "models" / qwen4_family.FAMILY]
         mmproj = next((p for p in (d / qwen4_family.GGUF_FILES["mmproj"][0] for d in places) if p.is_file()), None)
-        mtp_rt = next((p for p in (d / qwen4_family.GGUF_MTP_RT for d in places) if p.exists()), None)
+        mtp_rt = next((p for p in (d / qwen4_family.gguf_mtp_rt_name(model) for d in places) if p.exists()), None)
         pack = Path(data_dir) / 'packs' / tag
         profile = folder / qwen4_family.GGUF_PROFILE_FILE
         if not profile.is_file():
@@ -347,6 +347,8 @@ def plan(*, family: str, model: str, model_dir: Path, data_dir: Path, src: Path,
         cfg = {"exe": qwen4_family.exe_reference(model), "args": args, "cwd": str(src), "tokenizer": str(tokenizer),
                "model_name": model_name, "arch": qwen4_family.ARCH, "log": str(log), "lib_dirs": [], "port": 8080,
                "drafting": "off", **qwen4_family.effort_keys(qwen4_family.DEFAULT_EFFORT)}
+        if qwen4_family.gguf_run_env(model):                 # a GSQ-RCO build's own env (STRATA_SPEC_COST=1), as setup writes it; nothing for an Unsloth build
+            cfg["env"] = qwen4_family.gguf_run_env(model)
         if mtp_rt is not None:                               # the sidecar's rt folder is a config key like the other builds' (serve adds `--mtp <rt> --spec 4` at the start)
             cfg[qwen4_family.MTP_CONFIG_KEY] = str(mtp_rt)
             cfg[qwen4_family.MTP_MODE_KEY] = qwen4_family.DEFAULT_MTP_MODE
