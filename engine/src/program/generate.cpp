@@ -8574,8 +8574,8 @@ int main(int argc, char** argv) {
                    ? (int) strata::kernels::kVerifyNarrowT : rows;
     };
     auto pm_drafter_rows = [&]() -> int {
-        return piped_mtp && pm_read_wide && o.batch_groups > 1 ? std::max<int>(o.spec, strata::kernels::kVerifyNarrowT)
-                                                               : o.spec;
+        return strata::program::batch_groups::slot_drafter_rows(o.spec, piped_mtp && pm_read_wide && o.batch_groups > 1,
+                                                                strata::kernels::kVerifyNarrowT);
     };
     // The verifiers' window: the solo path's drafts (--spec rows), the plain batch windows (the slots) and, with
     // STRATA_PIPED_MTP, a group's rows: its slots, each its token and its proposals ((slots) * (1 + proposals), one slot

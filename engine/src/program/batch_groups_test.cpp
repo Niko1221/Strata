@@ -38,6 +38,8 @@ int main() {
           "pipeline request respects explicit self-commit");
     check(bg::mtp_fallback_rows(16, 2, 8, 16) == 16 && bg::mtp_fallback_rows(32, 2, 8, 16) == 16 &&
           bg::mtp_fallback_rows(4, 1, 8, 16) == 8, "fallback verifier capacity");
+    check(bg::slot_drafter_rows(4, false, 8) == 4 && bg::slot_drafter_rows(8, false, 8) == 8 && bg::slot_drafter_rows(16, false, 8) == 8 &&
+          bg::slot_drafter_rows(4, true, 8) == 8 && bg::slot_drafter_rows(16, true, 8) == 8, "slot drafter rows: never above the narrow window");
     int rows[16]; int64_t pos[16] = {};
     for (int i = 0; i < 16; ++i) rows[i] = i;
     const int fallback = bg::mtp_fallback_rows(16, 2, 8, 16);
