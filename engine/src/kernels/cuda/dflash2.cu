@@ -1155,10 +1155,11 @@ __global__ void __launch_bounds__(128) gemm_wmma_gfx11_kernel(Df2Segs segs, cons
                                                               const float* __restrict__ xd, int n_in, int ncols) {
 #if STRATA_DF2_WMMA_GFX11
     constexpr int XS = 520;   // 512 + 8 _Float16 pad (16B aligned, bank-conflict-free)
-    __shared__ alignas(16) union {
+    union alignas(16) Df2WmmaSmem {
         _Float16 x[8][XS];    // 8,320 B
         float out[4][16][8];  // 2,048 B
-    } smem;
+    };
+    __shared__ Df2WmmaSmem smem;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
