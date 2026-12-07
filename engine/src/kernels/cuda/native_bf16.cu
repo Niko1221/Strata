@@ -49,6 +49,16 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
     return value;
 }
 
+// `fast`: bit 0 = STRATA_SMALL_UNR bit 0, 2 = that plus STRATA_MMVF_CHECK (mmvf_fast).  The q4_lite 2048-wide reads (STRATA_Q4_OPT) take any
+// non-zero `fast` on CUDA, as before.  A HIP q4_lite build compiles them only for the STRATA_RDNA23 cards: there they also need bit 2 (4), which
+// mmvf_fast sets when q4_opt_enabled(), so every other AMD card reads a 2048-wide row as a build without the macro did.
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+#define STRATA_MMVF_Q4W(fast) (((fast) & 4) != 0)
+#else
+#define STRATA_MMVF_Q4W(fast) ((fast) != 0)
+#endif
+#define STRATA_MMVF_CHK(fast) (((fast) & 3) == 2)
+
 // STRATA_MMVF_CHECK=1 (diagnostic): the constant-trip fast path also runs the plain loop with volatile loads (so the loads happen again, later) and
 // compares each thread's accumulator bit for bit: g_mmvf_chk[0] checks, [1] differing accumulators, [2..4] block / thread / n_in of the first one.
 // A difference means the activations or weights changed between the early and the late loads (no arithmetic differs between the two loops).
@@ -73,7 +83,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     __syncthreads();
     float acc = 0.0f;
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width (2048 inputs, 256 threads: four passes of one weight pair), the same FMAs in the same order as the loop below
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+    if (BLOCK_SIZE == 256 && STRATA_MMVF_Q4W(fast) && n_in == 2048) {
         uint32_t wv[4];
         float2 xv[4];
 #pragma unroll
@@ -97,7 +107,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
             acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
             acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
         }
-        if (fast == 2) {
+        if (STRATA_MMVF_CHK(fast)) {
             float acc2 = 0.0f;
             for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
                 const uint32_t weight = *(const volatile uint32_t*) (weights2 + pair);
@@ -160,7 +170,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
     bool ran_fast = false;
     if constexpr (!GRID_T && BLOCK_SIZE == 256 && NT <= 8) {
 #ifdef STRATA_Q4_OPT   // qwen4-opt: the q4_lite width, as in bf16_f32_mmvf_kernel
-    if (fast != 0 && n_in == 2048) {
+    if (STRATA_MMVF_Q4W(fast) && n_in == 2048) {
         ran_fast = true;
         float2 xin[NT][4];
 #pragma unroll
@@ -209,7 +219,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
                 }
             }
         }
-        if (fast == 2) {
+        if (STRATA_MMVF_CHK(fast)) {
 #pragma unroll
             for (int k = 0; k < NT; ++k) {
                 if (EXACT_T || k < n_tok) {
@@ -415,7 +425,12 @@ int mmvf_fast() {
         if (on) std::atexit(mmvf_chk_report);
         return on;
     }();
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+    // the q4_lite 2048-wide read (STRATA_MMVF_Q4W): only where q4_opt_enabled() (the STRATA_RDNA23 cards; a constant false without STRATA_Q4_OPT)
+    return (chk ? 2 : b) | (strata::core::q4_opt_enabled() ? 4 : 0);
+#else
     return chk ? 2 : b;
+#endif
 }
 int mmvf_block_size(int64_t n_in) {
     int best = 32;
@@ -449,7 +464,7 @@ __global__ void bf16_f32_mmvf_aux1_kernel(const float* __restrict__ x, const uin
     constexpr int NWARPS = BLOCK_SIZE / 32;
     __shared__ float partials[NWARPS];
     float acc = 0.0f;
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+    if (BLOCK_SIZE == 256 && STRATA_MMVF_Q4W(fast) && n_in == 2048) {
         uint32_t wv[4];
         float2 xv[4];
 #pragma unroll
@@ -493,7 +508,7 @@ __global__ void bf16_f32_mmvf_multi_aux_cta_kernel(const float* __restrict__ x, 
     float acc[NT];
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
-    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2048) {
+    if (BLOCK_SIZE == 256 && STRATA_MMVF_Q4W(fast) && n_in == 2048) {
         if constexpr (NT <= 4) {
             float2 xin[NT][4];
 #pragma unroll
