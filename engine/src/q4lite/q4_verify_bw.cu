@@ -1013,7 +1013,7 @@ bool bw_verify_dense_prequant(const float* x, int N, int K, int device, cudaStre
     return false;
 #else
     if (device < 0 || device >= 64) return false;
-    if (N < 2 || N > kVerMaxN || K < 256 || K > kVerMaxK || (K & 255) != 0) return false;
+    if (N < bw::win_tc_min_n(device) || N > kVerMaxN || K < 256 || K > kVerMaxK || (K & 255) != 0) return false;
     if (!bw::win_tc_on(device)) return false;
     const BwVerifyWs& ws = g_ws[device];
     if (!ws.inited) return false;
@@ -1037,8 +1037,9 @@ bool bw_verify_dense_use_x(const uint8_t* W, int code, int rows, int K,
     return false;
 #else
     if (device < 0 || device >= 64) return false;
-    if (N < 2 || N > kVerMaxN || rows < 1 || rows > kVerMaxRow || K < 256 || K > kVerMaxK || (K & 255) != 0) return false;
+    if (N < bw::win_tc_min_n(device) || N > kVerMaxN || rows < 1 || rows > kVerMaxRow || K < 256 || K > kVerMaxK || (K & 255) != 0) return false;
     if (code != 2 && code != 3 && code != 4 && code != 5 && code != 6 && code != 8) return false;
+    if (code == 2 && bw::exact_mode(device)) return false;
     if (!bw::win_tc_on(device)) return false;
     const BwVerifyWs& ws = g_ws[device];
     if (!ws.inited) return false;
@@ -1144,9 +1145,13 @@ bool bw_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_base,
         return true;
     }
     const int P = N * top_k;
-    if (N < 2 || N > kVerMaxN || P > kVerMaxP || n_exp > kVerMaxExp || D > 2048 || I_moe > 2048) return false;
+    if (N < bw::win_tc_min_n(device) || N > kVerMaxN || P > kVerMaxP || n_exp > kVerMaxExp || D > 2048 || I_moe > 2048) return false;
     if ((D & 255) != 0 || (I_moe & 255) != 0) return false;
     const unsigned dn_mask = (dn_code_mask != 0u) ? dn_code_mask : gu_code_mask;
+    // Compact low-bit mixed-code experts (S1.5/S2_K/S2_E8P): faster on 1-launch k_fused at N < 4 (nt ~= 1),
+    // and skipped in EXACT mode across all archs (incl. sm_120 Wide-64) to keep 0-ULP greedy parity with Plain N=1.
+    constexpr unsigned kCompactLowBit = (1u << 1) | (1u << 2) | (1u << 7);
+    if ((N < 4 || bw::exact_mode(device)) && ((gu_code_mask | dn_mask) & kCompactLowBit) != 0u) return false;
     // Supported fast verify codes: S1.5 (1), S2_K (2), S3_K (3), S4_K (4), S5_K (5), S6_K (6), S2_E8P (7), S8_K (8).
     constexpr unsigned kSupported = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8);
     if (gu_code_mask == 0u || ((gu_code_mask | dn_mask) & ~kSupported) != 0u) return false;

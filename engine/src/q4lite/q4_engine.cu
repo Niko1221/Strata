@@ -118,7 +118,7 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
     if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
-    } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
+    } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
         gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
         gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
@@ -415,7 +415,10 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
     }
     if (!dalloc(&I.d_argmax, static_cast<size_t>(std::max(opt.logits_rows, 64)), "argmax", err) || !dalloc(&I.d_keep, 8, "keep", err) || !dalloc(&I.d_p0, 8, "p0", err)) return false;
 #if !defined(STRATA_USE_HIP)
-    if (bw::act_q8_on(opt.device) || opt.act_q8) {
+    // Volta sm_70 has +8.9% FP16 prompt-attn baseline KL; skip lossy 7-bit Q8Blk MoE activations on sm_70
+    // so Balanced.strata FAST stays inside the +10% Golden KL gate while keeping 2.2x cublasLt prefill.
+    const auto& act_bwp = bw::device_profile(opt.device);
+    if ((bw::act_q8_on(opt.device) && !(act_bwp.cc_major == 7 && act_bwp.cc_minor == 0)) || opt.act_q8) {
         const size_t q8_m = std::min<size_t>(M, 64);
         if (!dalloc(&I.xr_q8, q8_m * (D / 64), "bw xr_q8", err) || !dalloc(&I.act_q8, q8_m * c.top_k * (c.I_moe / 64), "bw act_q8", err)) return false;
     }
@@ -859,7 +862,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
-        const bool use_win_tc = I.win_mode && N >= 2 && N <= 16 && bw::win_tc_on(opt.device) && c.hc == 4 && D == 2048 && c.hc_rank == 256;
+        const bool use_win_tc = I.win_mode && N >= bw::win_tc_min_n(opt.device) && N <= 16 && bw::win_tc_on(opt.device) && c.hc == 4 && D == 2048 && c.hc_rank == 256;
         if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
@@ -934,7 +937,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #endif
         bool sh_win_tc = false;
 #if !defined(STRATA_USE_HIP)
-        if (I.win_mode && N >= 2 && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
+        if (I.win_mode && N >= bw::win_tc_min_n(opt.device) && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
             sh_win_tc = true;
             for (int off = 0; off < N && sh_win_tc; off += 16) {
                 const int nb = std::min(16, N - off);
@@ -991,7 +994,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
         bool moe_win_tc_done = false;
 #if !defined(STRATA_USE_HIP)
-        if (I.win_mode && N >= 2 && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
+        if (I.win_mode && m_->experts_host == 0 && N >= bw::win_tc_min_n(opt.device) && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
             unsigned gu_mask = (il < 64) ? I.layer_gu_mask[il] : 0u;
             unsigned dn_mask = (il < 64) ? I.layer_dn_mask[il] : 0u;
             if (gu_mask == 0u) {
@@ -1005,7 +1008,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
 #endif
         if (!moe_win_tc_done) {
-            const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && N <= 16) ? 0 : opt.moe_tc_min_n);
+            const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && (N <= 16 || bw::exact_mode(opt.device))) ? 0 : opt.moe_tc_min_n);
             moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);
         }
 #if !defined(STRATA_USE_HIP)

@@ -447,7 +447,19 @@ int main(int argc, char** argv) {
         total0 = static_cast<uint64_t>(o.vram_cap_mib) << 20;
         std::printf("vram cap: the card is held to %d MiB (ballast %llu MiB)\n", o.vram_cap_mib, static_cast<unsigned long long>(hold >> 20));
     }
-    lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && total0 < (20ull << 30));   // 12 GB cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
+    bool auto_embed_host = (total0 < (20ull << 30));
+    if (auto_embed_host) {
+        // Keep embed_tokens on GPU on 12-16 GB cards when --dflash2 is requested (DFlash2 requires GPU-resident
+        // embed_tokens and reserves VRAM via q4_dflash2_reserve_mib) or when STRATA_NV_Q4/STRATA_BW_Q4 is active
+        // and the entire model fits in VRAM with >= 1.5 GiB headroom (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080).
+        std::error_code ef_ec;
+        const std::uintmax_t ef_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, ef_ec);
+        if ((want_df2 && free0 >= (4ull << 30)) ||
+            (bw::enabled(o.device) && !ef_ec && ef_b > 0 && free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20))) {
+            auto_embed_host = false;
+        }
+    }
+    lo.embed_on_host = o.embed_host == 1 || (o.embed_host < 0 && auto_embed_host);   // 12 GB partial-VRAM cards: the 520 MB embedding table stays in pinned host memory (one row copy per token)
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
 
     strata::kernels::PleTable ple;

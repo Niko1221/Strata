@@ -635,7 +635,7 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
 #if !defined(STRATA_USE_HIP)
-        if (n >= 2 && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
+        if (n >= bw::win_tc_min_n(device_) && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
             for (int off = 0; off < n; off += 16) {
                 const int nb = std::min(16, n - off);
                 const float* xr_sub = xr + static_cast<size_t>(off) * D_;
@@ -683,7 +683,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         (void) x;
 #if !defined(STRATA_USE_HIP)
-        if (n >= 2 && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
+        if (n >= bw::win_tc_min_n(device_) && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
             for (int off = 0; off < n; off += 16) {
                 const int nb = std::min(16, n - off);
                 const float* xr_sub = xr + static_cast<size_t>(off) * D_;
@@ -751,7 +751,7 @@ public:
         const GdnLayer& W = m_->layers[il].gdn;
         const Q4Cfg& c = m_->cfg;
 #if !defined(STRATA_USE_HIP)
-        if (n >= 2 && n <= 16 && bw::win_tc_on(device_) && gpu::bw_verify_dense_prequant(xr, n, D_, device_, s)) {
+        if (n >= bw::win_tc_min_n(device_) && n <= 16 && bw::win_tc_on(device_) && gpu::bw_verify_dense_prequant(xr, n, D_, device_, s)) {
             if (!gpu::bw_verify_dense_use_x(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, n, pj_qkv_, c.conv_dim(), device_, s))
                 gemv_dense(W.qkv, xr, n, pj_qkv_, c.conv_dim(), s);
             if (!gpu::bw_verify_dense_use_x(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, n, pj_z_, c.val_dim(), device_, s))
@@ -778,7 +778,7 @@ public:
         const Q4Cfg& c = m_->cfg;
         (void) x;
 #if !defined(STRATA_USE_HIP)
-        if (n >= 2 && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
+        if (n >= bw::win_tc_min_n(device_) && (n <= 16 || bw::exact_mode(device_)) && bw::win_tc_on(device_)) {
             for (int off = 0; off < n; off += 16) {
                 const int nb = std::min(16, n - off);
                 const float* xr_sub = xr + static_cast<size_t>(off) * D_;

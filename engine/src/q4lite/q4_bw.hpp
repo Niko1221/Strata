@@ -478,12 +478,27 @@ inline bool df2_on(int dev = -1) {
 }
 inline bool tree16_on(int dev = -1)     { return sub_lossless_on(dev, "STRATA_BW_Q4_TREE16", false); }    // Opt-in m=16 Hybrid Tree (default off, matching Engine A; --tree 16 or STRATA_BW_Q4_TREE16=1 enables)
 inline bool adapt_tree_on(int dev = -1) { return sub_lossless_on(dev, "STRATA_BW_Q4_ADAPT_TREE", true); } // Adaptive Tree width (N=8 uncertain prose vs N=16 chained/suffix)
-inline bool win_tc_on(int dev = -1)     { return device_profile(dev).has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_WIN_TC", true); }     // m16n8k32 INT8 TC N=2..16 verify (sm_80+: dense trunk + expert-dedup MoE)
+inline bool win_tc_on(int dev = -1)     {
+    const auto& p = device_profile(dev);
+    if (!p.has_tc_sm80) return false;
+    // On Blackwell sm_120 (Ultra.strata), NS=3 m16n8k32 verify stays ON in both EXACT and FAST.
+    // On pre-Blackwell sm_80/86/89/90, keep m16n8k32 verify in FAST mode only so EXACT stays
+    // 0.0-ULP bit-identical to Plain N=1 across Compact (S1.5/S2_E8P), Balanced, and Ultra!
+    return (p.cc_major >= 12) ? sub_lossless_on(dev, "STRATA_BW_Q4_WIN_TC", true)
+                              : sub_fast_on(dev, "STRATA_BW_Q4_WIN_TC", true);
+}
+inline int  win_tc_min_n(int dev = -1)  {
+    // On sm_80/86/89/90, N=2..3 (MTP K=2) is faster on 1-launch gemv_sk + k_fused than 16-col TC verify;
+    // N >= 4 (DFlash2 N=8, Tree16, Wide-32/64) uses m16n8k32 verify. Blackwell sm_120 keeps N >= 2.
+    return (device_profile(dev).cc_major >= 12) ? 2 : 4;
+}
 inline bool cond_loop_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_COND_LOOP", false); } // Opt-in fixed-N Zero-Doorbell WHILE loop (default off to allow adaptive N=8/16!)
 inline bool df2_chain_on(int dev = -1)  { return sub_lossless_on(dev, "STRATA_BW_Q4_DF2_CHAIN", false); } // Opt-in 2-block chained DFlash2 (default off: avoids unconditional 2nd block cost)
 inline bool wide_win_on(int dev = -1)   {
     const auto& p = device_profile(dev);
-    return p.has_tc_sm80 && sub_lossless_on(dev, "STRATA_BW_Q4_WIDE_WIN", true) && p.vram_bytes >= 22ULL * kGiB;
+    if (!p.has_tc_sm80 || p.vram_bytes < 22ULL * kGiB) return false;
+    return (p.cc_major >= 12) ? sub_lossless_on(dev, "STRATA_BW_Q4_WIDE_WIN", true)
+                              : sub_fast_on(dev, "STRATA_BW_Q4_WIDE_WIN", true);
 } // Wide-32/64 linear suffix verify (>=24 GB sm_80+ cards when VRAM headroom >= 512 MiB; 0 extra VRAM on 16 GB cards)
 inline int  win_tc_ns(int dev = -1) {
     const int ov = env_int_val("STRATA_BW_Q4_WIN_NS", 0);
