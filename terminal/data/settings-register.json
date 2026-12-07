@@ -50619,7 +50619,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "prefill",
-   "note": "[reviewed] Places HC read scratch (xn16/lo/lo16/gated) in the shared attention/MoE region (~63 KiB/tok less, bit-exact); default ON on CUDA sm_80+, =0 disables.",
+   "note": "[reviewed] Places the HC read scratch (xn16/lo/lo16/gated) in the shared attention/MoE prompt region (~63 KiB/tok less, bit-exact). Unset: on for CUDA compute capability 8.0+ on a card of the #8211 table (engine/include/strata/core/nv8211.hpp; STRATA_SM86_PERF=0 / STRATA_SM89_PERF=0 / STRATA_NV8211=0 turn it off with the rest); 0 off, 1 on. REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
