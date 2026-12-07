@@ -129,7 +129,8 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
     return 0;
 }
 
-static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark) {
+static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark,
+                     bool max_ctx_explicit = false) {
     InkModelFile mf;
     std::string err;
     if (!mf.open(model_path, err, false, bopts.dspark_path)) {
@@ -140,6 +141,15 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
     bo.enable_dspark = use_dspark;
     if (prompt_len + gen_len > bo.max_ctx) {
         bo.max_ctx = prompt_len + gen_len + 16;
+    } else if (!max_ctx_explicit) {
+        // The KV pre-allocates the whole window: benching a 2,048-token
+        // context against the default 131,072-token window reserves 512 MiB
+        // per slot and, on a 16 GiB TB4 eGPU carrying a 13.4 GiB trunk,
+        // spills to host GTT mid-load. A bench never needs more context than
+        // it benches; an explicit --max-context still wins.
+        bo.max_ctx = prompt_len + gen_len + 16;
+        fprintf(stderr, "[bench] max_ctx -> %d (prompt %d + gen %d; pass --max-context to bench a wider window)\n",
+                bo.max_ctx, prompt_len, gen_len);
     }
     auto backend = make_default_backend(force_cpu, &bo);
     if (!backend->init(mf, bo, err)) {
@@ -1070,6 +1080,7 @@ int main(int argc, char** argv) {
     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
     int tkl_chunk = 2048;
     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
+    bool bench_ctx_explicit = false;
     float cli_temp = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
@@ -1138,6 +1149,7 @@ int main(int argc, char** argv) {
             cfg.bopts.vision_idle_s = std::max(0, std::atoi(next().c_str()));
         } else if (a == "--max-context" || a == "--ctx") {
             cfg.bopts.max_ctx = std::atoi(next().c_str());
+            bench_ctx_explicit = true;
         } else if (a == "--parallel" || a == "--batch" || a == "--slots") {
             cfg.bopts.parallel = std::max(1, std::min(kMaxParallelSlots, std::atoi(next().c_str())));
         } else if (a == "--tail-role-token") {
@@ -1418,7 +1430,7 @@ int main(int argc, char** argv) {
         }
         return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
     }
-    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark);
+    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
 
     if (cfg.model_path.empty()) {
         fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");
