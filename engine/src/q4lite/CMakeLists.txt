@@ -27,6 +27,7 @@ message(STATUS "strata-q4-lite version ${Q4LITE_VERSION}")
 
 set(Q4LITE_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
 option(Q4LITE_HIP "Build for AMD (HIP, wave32 RDNA2 / RDNA3 / RDNA4) instead of CUDA" OFF)
+option(Q4LITE_BW_Q4 "NVIDIA multi-gen Engine B paths (STRATA_NV_Q4 / STRATA_BW_Q4, sm_70..sm_120a): OFF = the switch is ignored and every card runs the stock path (q4_bw.hpp)" OFF)
 set(Q4LITE_HIP_ARCH "gfx1201" CACHE STRING "HIP architectures (semicolon list)")
 if(Q4LITE_HIP)
   set(CMAKE_HIP_ARCHITECTURES ${Q4LITE_HIP_ARCH})   # before the first target
@@ -56,6 +57,8 @@ endif()
 # for any weak std::string symbol it happens to define and the executable gets a second main().
 set_source_files_properties(${engine_root}/src/artifact/gguf_reader.cpp PROPERTIES COMPILE_DEFINITIONS STRATA_GGUF_MAIN_DISABLED)
 
+option(Q4LITE_RDNA23_AVX512 "Build AVX-512 hybrid MoE worker for STRATA_RDNA23" ON)
+
 # --- the CPU core: container reader, S_K codecs, manifest, PLE hash and table reader ---
 add_library(q4lite_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp
@@ -70,12 +73,22 @@ add_library(q4lite_core STATIC
   q4_file.cpp
   q4_ple.cpp
   q4_moe_cpu.cpp
+  q4_moe_cpu_rdna23.cpp
   q4_tier.cpp q4_draft.cpp
   ${engine_root}/src/spec/suffix_drafter.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
   set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(Q4LITE_RDNA23_AVX512)
+    # #795: only the kernel file gets the AVX-512 flags (no STL, no shared inline code in it); the pool, the CPU check and the self-test
+    # (q4_moe_cpu_rdna23.cpp) stay on the baseline ISA, because every q4lite build reaches them, CUDA included.
+    target_sources(q4lite_core PRIVATE q4_moe_cpu_rdna23_avx512.cpp)
+    set_source_files_properties(q4_moe_cpu_rdna23_avx512.cpp PROPERTIES
+      COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mavx512vnni;-mfma;-mf16c;-ffp-contract=off"
+      COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+    set_source_files_properties(q4_moe_cpu_rdna23.cpp PROPERTIES COMPILE_DEFINITIONS "Q4LITE_HAVE_RDNA23_AVX512=1")
+  endif()
 endif()
 
 # --- the GPU part ---
@@ -87,7 +100,7 @@ if(Q4LITE_HIP)
   find_package(hip CONFIG REQUIRED)
   set(_hc "${engine_root}/include/strata/hip_compat")
   file(GLOB _q4_cu_files CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cu" "${_ling}/*.cu")
-  set_source_files_properties(${_q4_cu_files} ${engine_root}/src/kernels/cuda/mla_latent_attn.cu PROPERTIES LANGUAGE HIP)
+  set_source_files_properties(${_q4_cu_files} ${engine_root}/src/kernels/cuda/mla_latent_attn.cu ${engine_root}/src/kernels/cuda/dflash2.cu PROPERTIES LANGUAGE HIP)
   add_library(q4lite_hip_rt INTERFACE)
   target_include_directories(q4lite_hip_rt BEFORE INTERFACE "${_hc}" "${engine_root}/include")
   target_compile_definitions(q4lite_hip_rt INTERFACE STRATA_USE_HIP=1 STRATA_WMMA_GFX11=1)
@@ -108,8 +121,11 @@ add_library(q4lite_gpu STATIC
   # Ling's generic kernels (S_K GEMV / GEMM, FWHT, Q8_1, routed experts, grouped experts), compiled unchanged
   ${_ling}/ling32_kernels.cu ${_ling}/ling32_layers.cu ${_ling}/ling32_moe_tc.cu ${_ling}/ling32_mla_exp.cu ${_ling}/ling32_mla_exp_hip.cu ${_ling}/ling32_vision_gpu.cu
   ${engine_root}/src/kernels/cuda/mla_latent_attn.cu
+  ${engine_root}/src/kernels/cuda/dflash2.cu
   # Qwen4
-  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu
+  q4_model.cu q4_glue.cu q4_gemv.cu q4_hc.cu q4_router.cu q4_moe.cu q4_loop.cu q4_engine.cu q4_mtp.cu q4_spec.cu q4_tier.cu q4_rdna23.cu
+  q4_vhead_bw.cu q4_lru_bw.cu q4_prefill_bw.cu q4_qsa_bw.cu q4_qsa_tc_bw.cu q4_sealkv_bw.cu q4_mtp_bw.cu q4_tree_bw.cu q4_batch_bw.cu
+  q4_verify_bw.cu q4_dflash2_bw.cu
   # Q4-ELASTIC: the experts and the KV pools in virtual memory (core/vmm.hpp)
   q4_elastic.cu q4_kv_elastic.cu ${engine_root}/src/core/vmm.cpp)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/q4_mixers_fn.cu")
@@ -144,6 +160,23 @@ else()
 endif()
 target_include_directories(q4lite_gpu PUBLIC ${engine_root}/include ${CMAKE_CURRENT_SOURCE_DIR} ${_ling})
 target_compile_options(q4lite_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr;-lineinfo>)
+if(NOT Q4LITE_HIP AND Q4LITE_BW_Q4)
+  target_compile_definitions(q4lite_gpu PUBLIC Q4LITE_BW_Q4_ENABLED=1)
+  if(CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL "12.8")
+    set(_q4_has_120 OFF)
+    set(_q4_has_120a OFF)
+    foreach(_a IN LISTS Q4LITE_CUDA_ARCH)
+      if(_a MATCHES "^120a")
+        set(_q4_has_120a ON)
+      elseif(_a MATCHES "^120($|-)")
+        set(_q4_has_120 ON)
+      endif()
+    endforeach()
+    if(_q4_has_120 AND NOT _q4_has_120a)
+      target_compile_options(q4lite_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-gencode=arch=compute_120a,code=sm_120a>)
+    endif()
+  endif()
+endif()
 if(NOT Q4LITE_HIP AND "60" IN_LIST Q4LITE_CUDA_ARCH)
   # Pascal GP100 (sm_60) has no dp4a: Ling's dev header calls it unguarded, so a plain-arithmetic __dp4a is force-included for the sm_60 pass (q4_dp4a_compat.cuh)
   target_compile_options(q4lite_gpu PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-include;${CMAKE_CURRENT_SOURCE_DIR}/q4_dp4a_compat.cuh>)
@@ -166,7 +199,21 @@ add_executable(q4_vision_prompt_test ${engine_root}/tests/q4lite/q4_vision_promp
 target_link_libraries(q4_vision_prompt_test PRIVATE q4lite_core)
 add_test(NAME q4_vision_prompt_test COMMAND q4_vision_prompt_test)
 
+# #795: no AVX-512 outside the kernels of q4_moe_cpu_rdna23_avx512.cpp in the CPU core every q4lite build links (tools/check_isa_guard.py, needs binutils)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
+  find_package(Python3 QUIET COMPONENTS Interpreter)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME q4lite_isa_guard_check COMMAND ${Python3_EXECUTABLE} ${engine_root}/../tools/check_isa_guard.py $<TARGET_FILE:q4lite_core>)
+    set_tests_properties(q4lite_isa_guard_check PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+  endif()
+endif()
+
 # the CUDA reserve of a start with the MTP drafter follows the chunk and the context (header only, no GPU)
 add_executable(q4_mtp_reserve_test ${engine_root}/tests/q4lite/q4_mtp_reserve_test.cpp)
 target_include_directories(q4_mtp_reserve_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 add_test(NAME q4_mtp_reserve_test COMMAND q4_mtp_reserve_test)
+
+# the lane term of the Q4_G64 MTP GEMV (header only, no GPU)
+add_executable(q4_mtp_q4math_test ${engine_root}/tests/q4lite/q4_mtp_q4math_test.cpp)
+target_include_directories(q4_mtp_q4math_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+add_test(NAME q4_mtp_q4math_test COMMAND q4_mtp_q4math_test)

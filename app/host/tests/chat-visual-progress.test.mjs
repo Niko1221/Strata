@@ -24,8 +24,18 @@ globalThis.navigator ??= { language: 'en' };
 
 test('AGENT_PROMPT discourages single-tool filler narration and promotes todo_write stages within length cap', () => {
   assert.ok(AGENT_PROMPT.length < 1600, `AGENT_PROMPT must stay <1600 chars, got ${AGENT_PROMPT.length}`);
-  assert.match(AGENT_PROMPT, /Never narrate single tool calls/);
+  assert.match(AGENT_PROMPT, /Do not narrate each single tool call/);
   assert.match(AGENT_PROMPT, /todo_write/);
+});
+
+// #8170 / #8141 / #8109: since 0.2.27 the prompt said "Never narrate single tool calls" and "share only short bullet findings"; after a chain of tool calls the
+// model then often ended the turn with nothing ("assistant stopped without a final reply"). The prompt must ask for a written answer at the end, and must not
+// tell the model to stay silent.
+test('AGENT_PROMPT asks for a final written answer after tool work and never tells the model to say nothing', () => {
+  assert.match(AGENT_PROMPT, /always end with a short written answer/);
+  assert.match(AGENT_PROMPT, /Never end a turn right after a tool result/);
+  assert.doesNotMatch(AGENT_PROMPT, /Never narrate single tool calls/);
+  assert.doesNotMatch(AGENT_PROMPT, /share only short bullet findings/);
 });
 
 test('ActivityGroups maps strata-visual-browser & workspace_search properly and skips todo_write noise', () => {

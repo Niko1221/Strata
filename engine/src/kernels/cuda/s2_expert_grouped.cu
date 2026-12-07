@@ -499,7 +499,8 @@ __global__ void cpu_order_quantize_kernel(const float* x, uint8_t* blocks, float
     const float s = amax > 0.0f ? __fdiv_rn(amax, 127.0f) : 0.0f;
     const float inv = s > 0.0f ? __fdiv_rn(1.0f, s) : 0.0f;
     scales[c] = s;
-    const uint16_t bits = __half_as_ushort(__float2half_rn(s));
+    // Avoid nvcc/ptxas lowering __half_as_ushort(__float2half_rn(s)) + u8 byte store to F2I.U8.F16.TRUNC (see f16_bits.hpp).
+    const uint16_t bits = strata::kernels::f16_from_f32(s);
     out[0] = (uint8_t) bits;
     out[1] = (uint8_t) (bits >> 8);
     int sum = 0;
@@ -1279,17 +1280,35 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
             else
                 gu_grouped_t_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
                                                              gate_up, (int) cap_entries);
-            if constexpr (kWide)
-                if (second)
-                    gu_grouped_t_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
-                                                                    gate_up, (int) cap_entries);
+            if constexpr (kWide) {
+                if (second) gu_grouped_t_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#if STRATA_VERIFY_MAX_T > 16
+                if (max_group > 2 * GMAX) gu_grouped_t_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 3 * GMAX) gu_grouped_t_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#endif
+#if STRATA_VERIFY_MAX_T > 32
+                if (max_group > 4 * GMAX) gu_grouped_t_kernel<4 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 5 * GMAX) gu_grouped_t_kernel<5 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 6 * GMAX) gu_grouped_t_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 7 * GMAX) gu_grouped_t_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#endif
+            }
         } else {
             gu_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up,
                                                        (int) cap_entries);
-            if constexpr (kWide)
-                if (second)
-                    gu_grouped_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales,
-                                                                  gate_up, (int) cap_entries);
+            if constexpr (kWide) {
+                if (second) gu_grouped_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#if STRATA_VERIFY_MAX_T > 16
+                if (max_group > 2 * GMAX) gu_grouped_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 3 * GMAX) gu_grouped_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#endif
+#if STRATA_VERIFY_MAX_T > 32
+                if (max_group > 4 * GMAX) gu_grouped_kernel<4 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 5 * GMAX) gu_grouped_kernel<5 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 6 * GMAX) gu_grouped_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+                if (max_group > 7 * GMAX) gu_grouped_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_tok, x_q8_0, x_scales, gate_up, (int) cap_entries);
+#endif
+            }
         }
         check("moe_grouped_s2/gu", stream);
     }
@@ -1328,12 +1347,34 @@ static void grouped_s2_impl(const unsigned long long* grp_ptr, const int32_t* gr
                 down_grouped_t_kernel<0, 1><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
             else
                 down_grouped_t_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
-            if constexpr (kWide)
+            if constexpr (kWide) {
                 if (second) down_grouped_t_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#if STRATA_VERIFY_MAX_T > 16
+                if (max_group > 2 * GMAX) down_grouped_t_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 3 * GMAX) down_grouped_t_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#endif
+#if STRATA_VERIFY_MAX_T > 32
+                if (max_group > 4 * GMAX) down_grouped_t_kernel<4 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 5 * GMAX) down_grouped_t_kernel<5 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 6 * GMAX) down_grouped_t_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 7 * GMAX) down_grouped_t_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#endif
+            }
         } else {
             down_grouped_kernel<0><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
-            if constexpr (kWide)
+            if constexpr (kWide) {
                 if (second) down_grouped_kernel<GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#if STRATA_VERIFY_MAX_T > 16
+                if (max_group > 2 * GMAX) down_grouped_kernel<2 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 3 * GMAX) down_grouped_kernel<3 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#endif
+#if STRATA_VERIFY_MAX_T > 32
+                if (max_group > 4 * GMAX) down_grouped_kernel<4 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 5 * GMAX) down_grouped_kernel<5 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 6 * GMAX) down_grouped_kernel<6 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+                if (max_group > 7 * GMAX) down_grouped_kernel<7 * GMAX><<<grid, 256, 0, cs>>>(grp_ptr, grp_start, n_groups, ent_dst, h_q8_0, hs, out);
+#endif
+            }
         }
         check("moe_grouped_s2/down", stream);
     }

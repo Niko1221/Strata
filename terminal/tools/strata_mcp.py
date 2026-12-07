@@ -918,8 +918,8 @@ class Strata:
             S = self.setup_module()
             left = sum(S.qwen4_gguf_bytes(r, build) for r in ("shard1", "shard2", "mmproj") if not (folder / gfiles[r][0].rsplit("/", 1)[-1]).is_file())
             mtp = str(mtp_mode).lower() != "off" and not (str(mtp_mode).lower() == "auto" and not qwen4_fit.mtp_auto_on(None if pc["unified"] else pc["vram_gib"], pc["unified"], build, pc["card_name"]))
-            if mtp and not (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
-                left += qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES
+            if mtp and not (folder / qwen4_family.gguf_mtp_rt_name(build) / "dense.bin").is_file():
+                left += qwen4_fit.gguf_mtp_fetch_bytes(build)
             return round((left + (qwen4_fit.LOOP_BYTES if loop and qwen4_family.loop_ready(build, pc["backend"]) else 0)) / 1e9, 1)
         names = qwen4_fit.strata_install_names(build, backend=pc["backend"], vram_gib=pc["vram_gib"], ram_gib=pc["ram_gib"], unified=pc["unified"], ctx=qwen4_family.DEFAULT_CONTEXT, ple=ple,
                                                vision=vision, mtp_mode=mtp_mode, loop=loop, card_name=pc["card_name"])
@@ -1977,6 +1977,9 @@ class Strata:
                 for m in self.sizes_of(models, f):
                     d = self.qwen4_size(f, m)
                     if not d:
+                        continue
+                    from strata_control import qwen4_family as _q4f
+                    if _q4f.gsq_hidden(m, "metal"):                    # ISTA-DASLab's GSQ-RCO builds: the Metal engine has no kernels for their expert types
                         continue
                     tag = (fd.get("tag", "") + m).lower()
                     q4 = self.qwen4_fit_row(m, ram if ram else None, usable)

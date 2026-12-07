@@ -102,6 +102,11 @@ def load_plan(path, manifest=None) -> dict:
     # retained_assets: flat file names an ATTACH to an existing release leaves on it (an attach never deletes): the complete folder may hold them next to the upload; no feed points at them.
     plan.setdefault("retained_assets", [])
     _need(isinstance(plan["retained_assets"], list) and all(isinstance(n, str) and n and "/" not in n for n in plan["retained_assets"]), "plan retained_assets must be a list of flat file names")
+    # held_install_lines: install-manifest.txt lines of the live release kept word for word for a platform this release ships no Control for (0.1.76: no Mac update);
+    # the archive each names must be in retained_assets. check_release.py checks them against the live install-manifest.txt and the file.
+    plan.setdefault("held_install_lines", [])
+    _need(isinstance(plan["held_install_lines"], list) and all(isinstance(ln, str) and len(ln.split()) == 5 and ln == ln.strip() for ln in plan["held_install_lines"]),
+          "plan held_install_lines must be install-manifest lines: platform version file sha256 size")
     plan.setdefault("extra_build_ids", [])
     plan.setdefault("carried_expect", None)
     base = path.parent
