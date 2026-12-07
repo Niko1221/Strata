@@ -13585,6 +13585,38 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GFX1201_SWIGLU_TABLE",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/gfx1201_exp.cpp",
+     "line": 12,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Path to the verified gfx1201 SwiGLU exponent table for CPU experts. Requires HIP-matched Q5_K or Q6_K gate/up and gfx1201 on all visible devices.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "92dbd5eb7a",
+   "first_date": "2026-12-07",
+   "last_commit": "92dbd5eb7a",
+   "last_date": "2026-12-07"
+  },
+  {
    "name": "STRATA_GFX12_CHUNK",
    "backends": [
     "hip"
@@ -63372,7 +63404,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/q6k_hip.hpp",
-     "line": 92,
+     "line": 94,
      "backend": "cpu",
      "fn": "getenv"
     }
