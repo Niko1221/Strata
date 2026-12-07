@@ -403,22 +403,26 @@ class Notices(unittest.TestCase):
             self.assertFalse(any("not offered" in n.text for n in S._check_qwen4_gguf(s, vram_gb=24.0, ram_gb=64.0, vendor="nvidia")))
 
 
-class RunEnv(unittest.TestCase):
-    """STRATA_SPEC_COST=1 (the engine's cost-aware MTP window) is written into the run config of the three GSQ-RCO builds ONLY (row key "run_env"): the Unsloth builds and the .strata builds get nothing."""
+WITH_COST = ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_S")                # the rows with "run_env": STRATA_SPEC_COST=1 was positive on both (R9700 and RTX 5090) and mixed on IQ3_XXS
+WITHOUT_COST = UD + ("GSQ-RCO-IQ3_XXS",)
 
-    def test_only_the_gsq_rows_carry_it(self):
-        for b in GSQ:
+
+class RunEnv(unittest.TestCase):
+    """STRATA_SPEC_COST=1 (the engine's cost-aware MTP window) is written into the run config of GSQ-RCO-IQ2_S and GSQ-RCO-IQ3_S ONLY (row key "run_env"; IQ3_XXS measured mixed, so it has none): the Unsloth builds and the .strata builds get nothing."""
+
+    def test_only_the_iq2_s_and_iq3_s_rows_carry_it(self):
+        for b in WITH_COST:
             self.assertEqual(F.gguf_run_env(b), {"STRATA_SPEC_COST": "1"}, b)
-        for b in UD + F.BUILDS + (None, "no-such-build"):
+        for b in WITHOUT_COST + F.BUILDS + (None, "no-such-build"):
             self.assertEqual(F.gguf_run_env(b), {}, b)
-        self.assertEqual({b for b, row in F.GGUF_QUANTS.items() if row.get("run_env")}, set(GSQ))
+        self.assertEqual({b for b, row in F.GGUF_QUANTS.items() if row.get("run_env")}, set(WITH_COST))
         self.assertEqual(F.RUN_ENV_KEYS, frozenset({"STRATA_SPEC_COST"}))
 
     def test_a_copy_not_the_row_is_returned(self):
         F.gguf_run_env("GSQ-RCO-IQ2_S")["STRATA_SPEC_COST"] = "0"
         self.assertEqual(F.gguf_run_env("GSQ-RCO-IQ2_S"), {"STRATA_SPEC_COST": "1"})
 
-    def test_adopt_writes_it_for_a_gsq_build_and_nothing_for_an_unsloth_build(self):
+    def test_adopt_writes_it_for_the_iq2_s_and_iq3_s_builds_and_nothing_for_the_others(self):
         from strata_cli.launch import adopt
         for b in UD + GSQ:
             with self.subTest(build=b), tempfile.TemporaryDirectory() as td:
@@ -435,7 +439,7 @@ class RunEnv(unittest.TestCase):
                 cfg, problems = adopt.plan(family=F.FAMILY, model=b, model_dir=folder, data_dir=td, src=td, context=32768, kv=None, model_name=tag, family_def={}, log=td / "x.log",
                                            backend="cuda", pack_name=tag)
                 self.assertEqual(problems, [])
-                if b in GSQ:
+                if b in WITH_COST:
                     self.assertEqual(cfg["env"], {"STRATA_SPEC_COST": "1"})
                 else:
                     self.assertNotIn("env", cfg)
