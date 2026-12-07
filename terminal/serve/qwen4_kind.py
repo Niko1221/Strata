@@ -30,6 +30,8 @@ MISSING_MTP_NOTE = "the draft layer is not complete on this computer (a file is 
 MAC_NO_DRAFT_NOTE = "Drafting is not available for this build on a Mac yet; the model runs without it."
 MISSING_MMPROJ_NOTE = "the picture reader's file is missing, so the model runs without picture reading; turn Read pictures on to download it again"
 MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start until it is prepared again (Load the model from the Models page, or run `strata install --model <build>`)"
+LOOP_OFF_NOTE = ("Loop (2 steps) is off for this run config: its model is none of the Qwen4-35B-A3B builds (its model_name and its model file name no build), so the Loop flags are left out. "
+                 "Keep the model_name as qwen4-35b-a3b-<build>, or the model file name setup made")
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
 
 
@@ -182,7 +184,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
@@ -230,7 +232,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
+            gguf = qwen4_family.is_gguf_build(build)
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
@@ -462,8 +464,10 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         i += 1
     if dropped and announce:
         print(f"[strata] Qwen4-35B-A3B: the engine does not take {', '.join(sorted(set(dropped)))}, so they are left out of its start", flush=True)
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = qwen4_family.build_of_config(cfg, out)                      # #8403: a config copied to another model_name runs the same file, so the file says the build
     if not qwen4_family.loop_ready(build, cfg.get("backend")):
+        if announce and (cfg.get(qwen4_family.LOOP_CONFIG_KEY) or any(f in out for f in qwen4_family.ALL_LOOP_FLAGS)):        # never silent: the person asked for Loop and does not get it
+            print(f"[strata] Qwen4-35B-A3B: {LOOP_OFF_NOTE if build is None else qwen4_family.loop_coming_note(build, cfg.get('backend'))}", flush=True)
         out = _without(out, qwen4_family.ALL_LOOP_FLAGS)                # Loop is "coming" for this build and card: the flags never reach the engine
     else:
         loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)                    # Loop ready here: the config's key (setup, `strata launch --loop on`) becomes the engine's two flags, once
@@ -592,7 +596,7 @@ def loop_direct_default(cfg: dict | None) -> bool:
     if not isinstance(cfg, dict) or not is_qwen4(cfg):
         return False
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend"))
+    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend"))
 
 
 REFUSED = {"logprobs": "logprobs: not supported by the Qwen4-35B-A3B engine yet", "logit_bias": "logit_bias: not supported by the Qwen4-35B-A3B engine yet"}

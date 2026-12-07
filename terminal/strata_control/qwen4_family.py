@@ -1146,6 +1146,17 @@ def build_of_model_name(model_name: str | None) -> str | None:
     return None
 
 
+def build_of_config(cfg, args=None) -> str | None:
+    """The build a run config is for: its model_name when that names one, else the model file its arguments name (a .strata build, or a quant's GGUF shard or trunk view), else None.  A config copied to a
+    new model_name ("qwen4-35b-a3b-ultra-loop", a profile of the bench) still runs the same file, so every decision that depends on the build (Loop, the draft layer, pictures) reads it from here (#8403)."""
+    cfg = cfg if isinstance(cfg, dict) else {}
+    named = build_of_model_name(cfg.get("model_name"))
+    if named:
+        return named
+    path = model_arg(args if args is not None else cfg.get("args"))
+    return build_of_file(path) or build_of_gguf_file(path)
+
+
 def build_of_file(path) -> str | None:
     """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
