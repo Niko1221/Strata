@@ -33,6 +33,14 @@ inline int mtp_fallback_rows(int slots, int groups, int narrow, int wide) {
 /// `wide_read` (STRATA_SLOT_READ_WIDE in the pipelined groups): the drafter catches up a whole narrow window.
 inline int slot_drafter_rows(int spec, bool wide_read, int narrow) { return wide_read ? narrow : std::min(spec, narrow); }
 
+/// A request's own windows on a verifier of `rows` rows: --spec, --lookup-max-t and the MTP's width, none above it.
+struct SoloWindows {
+    int spec = 0, lookup_max_t = 0, mtp_max_t = 0;
+};
+inline SoloWindows fit_solo_windows(SoloWindows w, int rows) {
+    return {std::min(w.spec, rows), std::min(w.lookup_max_t, rows), std::min(w.mtp_max_t, rows)};
+}
+
 /// Opt-in wide DFlash2 can fill the whole verifier window; native MTP keeps its existing reservation.
 inline int wide_batch_rows(bool df2, int spec, int slots, int wide) {
     return df2 ? wide : std::min(std::max(spec, 2 * slots), wide);

@@ -40,6 +40,11 @@ int main() {
           bg::mtp_fallback_rows(4, 1, 8, 16) == 8, "fallback verifier capacity");
     check(bg::slot_drafter_rows(4, false, 8) == 4 && bg::slot_drafter_rows(8, false, 8) == 8 && bg::slot_drafter_rows(16, false, 8) == 8 &&
           bg::slot_drafter_rows(4, true, 8) == 8 && bg::slot_drafter_rows(16, true, 8) == 8, "slot drafter rows: never above the narrow window");
+    {
+        const bg::SoloWindows cut = bg::fit_solo_windows({16, 12, 4}, 8), same = bg::fit_solo_windows({6, 0, 4}, 8);
+        check(cut.spec == 8 && cut.lookup_max_t == 8 && cut.mtp_max_t == 4 && same.spec == 6 && same.lookup_max_t == 0 && same.mtp_max_t == 4,
+              "a request's own windows: cut to the verifier's rows, else unchanged");
+    }
     int rows[16]; int64_t pos[16] = {};
     for (int i = 0; i < 16; ++i) rows[i] = i;
     const int fallback = bg::mtp_fallback_rows(16, 2, 8, 16);

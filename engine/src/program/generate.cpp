@@ -14406,6 +14406,13 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata serve: %s\n", err.c_str());
             return 1;
         }
+        // the slots' drafts keep the verifier at kVerifyNarrowT rows (batch_max_t): a wider --lookup-max-t ended the server on its first wide window
+        if (ver.max_t() < o.spec) {
+            std::fprintf(stderr, "strata serve: the batch slots' drafts keep the windows at %d tokens (%d asked for: --spec or --lookup-max-t)\n", ver.max_t(), o.spec);
+            const auto w = strata::program::batch_groups::fit_solo_windows({o.spec, o.lookup_max_t, o.mtp_max_t}, ver.max_t());
+            o.spec = w.spec, o.lookup_max_t = w.lookup_max_t, o.mtp_max_t = w.mtp_max_t;
+            if (!o.lookup_sizes.empty()) o.lookup_sizes += "," + std::to_string(o.spec);   // (the listed sizes may all be wider)
+        }
         if (prefill_head_alias_bound && use_mtp) mtp.set_window_R(ver.final_R_all());
         if (peer.valid()) {
             peer.set_target_flag(ver.h_flag());
