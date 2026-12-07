@@ -553,6 +553,17 @@ class ContractTests(unittest.TestCase):
         self.assertEqual(card_link(old["devices"][0]), "Gen5 x8 of x16")      # an old server: one row, both numbers
         self.assertEqual(old["devices"][0]["power_limit"], 180.0)
 
+    def test_each_card_keeps_its_temperature_limit(self):
+        """The AMD junction limit reaches the Monitor: one per card, and the aggregate fallback for one card."""
+        raw = {"hardware": {"gpus": [{"index": 0, "name": "GPU-0", "temp": 60, "temp_limit": 110},
+                                     {"index": 1, "name": "GPU-1", "temp": 58, "temp_limit": 108}]}}
+        self.assertEqual([row["temp_limit"] for row in normalize_legacy(raw, {})["devices"]], [110.0, 108.0])
+        old = normalize_legacy({"hardware_static": {"gpu_count": 1, "gpu_name": "AMD Radeon RX 9070 XT"},
+                                "hardware": {"gpu_temp": 33, "gpu_temp_limit": 110}}, {})
+        self.assertEqual(old["devices"][0]["temp_limit"], 110.0)
+        self.assertEqual(sanitize_telemetry({"devices": [{"index": 0, "temp": 33, "temp_limit": 110}]})
+                         ["devices"][0]["temp_limit"], 110.0)
+
     def test_wide_serving_scrolls_to_selected_device(self):
         s = four_gpu_snapshot()
         s["devices"] = [{"index": i, "name": f"Card-{i}", "mem_used": 8 * 2**30,

@@ -78,7 +78,8 @@ def _cards(hw: dict, static: dict) -> list[dict]:
     draws exactly what it always drew."""
     raw = hw.get("gpus") if isinstance(hw.get("gpus"), list) else []
     cards = [{"index": c.get("index"), "name": c.get("name"), "util": _num(c.get("util")), "mem_used": _gib(c.get("mem_used")),
-              "mem_total": _gib(c.get("mem_total")), "temp": _num(c.get("temp")), "power": _num(c.get("power")),
+              "mem_total": _gib(c.get("mem_total")), "temp": _num(c.get("temp")),
+              "temp_limit": _num(c.get("temp_limit")), "power": _num(c.get("power")),
               "power_limit": _num(c.get("power_limit")),
               # each card trains its own PCIe link, and can be capped below what the card itself can do: the tile shows
               # the weakest one, the strip names them all
@@ -161,7 +162,8 @@ def build(metrics: dict | None) -> dict | None:
                 "name": static.get("gpu_name"), "util": _num(hw.get("gpu_util")), "util_hist": _series(history, "gpu_util"),
                 "vram_used": _gib(hw.get("gpu_mem_used")), "vram_total": _gib(hw.get("gpu_mem_total")) or
                 (_num(static.get("gpu_vram_total_mib")) / 1024.0 if _num(static.get("gpu_vram_total_mib")) else None),
-                "vram_hist": _series(history, "gpu_mem_used", GIB), "temp": _num(hw.get("gpu_temp")), "temp_hist": _series(history, "gpu_temp"),
+                "vram_hist": _series(history, "gpu_mem_used", GIB), "temp": _num(hw.get("gpu_temp")),
+                "temp_limit": _num(hw.get("gpu_temp_limit")), "temp_hist": _series(history, "gpu_temp"),
                 "power": _num(hw.get("gpu_power")), "power_limit": _num(hw.get("gpu_power_limit")), "power_hist": _series(history, "gpu_power"),
                 "pcie_rx": _num(hw.get("gpu_pcie_rx_mb")), "pcie_hist": _series(history, "gpu_pcie_rx_mb"),
                 "pcie_gen": gen if gen is not None else genmax, "pcie_gen_max": genmax, "pcie_width": width, "pcie_width_max": width_cap,
@@ -318,7 +320,11 @@ def _cards_strip(cards: list[dict], glyphs: str, accent: str, ascii_mode: bool, 
         mem = (f"{fmt(used, 1)} / {fmt(total, 0)} GB" if used is not None and total is not None else
                "shared memory" if shares_memory(c.get("name")) else "-- GB")                     # S8: no "-- GB" for a chip that has no memory of its own
         temp = f"{fmt(c['temp'])} {'C' if ascii_mode else '°C'}"
-        tails.append(f"  {fmt(util):>3} %   {mem:<14}  {temp:>6}   {fmt(c['power']):>4} W")
+        temp_width = 6
+        if c.get("temp_limit") is not None:
+            temp = f"{fmt(c['temp'])}/{fmt(c['temp_limit'])} {'C' if ascii_mode else '°C'}"
+            temp_width = 9
+        tails.append(f"  {fmt(util):>3} %   {mem:<14}  {temp:>{temp_width}}   {fmt(c['power']):>4} W")
     links = ["" if shares_memory(c.get("name")) else card_link(c) for c in shown]          # "" for a card whose link the server does not report (and for a chip whose link means nothing)
     col = max((len(x) for x in links), default=0)  # no column at all when no server reports one: the line stays as it was
     # the strip's line is cropped, never wrapped, so a link too long for the terminal gets cut mid-word ("Gen5 x8 o"):
@@ -432,6 +438,12 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
     unified = shares_memory(g.get("name"))                 # T19: no card of its own: no VRAM figure and no PCIe link to show
     spd, spd_note, spd_hist = model["speed"]
     util_scale = dict(lo=0, hi=100)
+    temp_unit = "C" if ascii_mode else "°C"
+    temp_limit = g.get("temp_limit")
+    temp_note = ((f"hottest card · limit {fmt(temp_limit)} {temp_unit}", f"limit {fmt(temp_limit)} {temp_unit}")
+                 if temp_limit is not None and ncards else
+                 (f"limit {fmt(temp_limit)} {temp_unit}",) if temp_limit is not None else
+                 ("hottest card",) if ncards else ("",))
     tiles1 = [
         _tile("Speed", f"{fmt(spd, 1)} tok/s" if spd is not None else "-- tok/s", spd_note, spark(spd_hist, inner, glyphs), tile_w, accent=accent, box_style=box_style),
         _tile("GPU load", f"{fmt(g['util'])} %", (f"busiest of {ncards} cards", "busiest card") if ncards else
@@ -443,7 +455,7 @@ def render(model: dict, *, width: int, height: int, connection: str, connection_
                (f"all {ncards} cards" if ncards else
                 (f"{int(model['experts']['slots']):,} experts cached", f"{int(model['experts']['slots']):,} experts") if model["experts"]["slots"] is not None else "graphics memory"),
                spark(g["vram_hist"], inner, glyphs, lo=0, hi=g["vram_total"]), tile_w, accent=accent, box_style=box_style)),
-        _tile("GPU temp", f"{fmt(g['temp'])} °C" if not ascii_mode else f"{fmt(g['temp'])} C", "hottest card" if ncards else "",
+        _tile("GPU temp", f"{fmt(g['temp'])} {temp_unit}", temp_note,
               spark(g["temp_hist"], inner, glyphs, lo=20, hi=100), tile_w, accent=plain(AMBER) if color else "default", box_style=box_style),
     ]
     c, d = model["cpu"], model["disk"]
