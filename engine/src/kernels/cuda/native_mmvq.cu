@@ -212,7 +212,7 @@ __device__ __forceinline__ float q5_q8_dot_impl(
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
         const int dot1 = STRATA_DP4A(v0i, u[2 * i], STRATA_DP4A(v1i, u[2 * i + 1], 0));
-        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i], STRATA_DP4A(0x01010101, u[2 * i + 1], 0));
+        const int dot2 = strata_bytesum2(u[2 * i], u[2 * i + 1]);
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -568,7 +568,7 @@ __device__ __forceinline__ float q4_q8_dot_impl(
         const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
         const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
         const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1], STRATA_DP4A(v0i, u[2 * i], 0));
-        const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1], STRATA_DP4A(0x01010101, u[2 * i], 0));
+        const int dot2 = strata_bytesum2(u[2 * i + 1], u[2 * i]);
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -1905,7 +1905,7 @@ struct IlQ4K {
                     const int v0i = (r.v[0] >> (4 * i)) & 0x0f0f0f0f;
                     const int v1i = (r.v[1] >> (4 * i)) & 0x0f0f0f0f;
                     const int dot1 = STRATA_DP4A(v1i, u[2 * i + 1][c], STRATA_DP4A(v0i, u[2 * i][c], 0));
-                    const int dot2 = STRATA_DP4A(0x01010101, u[2 * i + 1][c], STRATA_DP4A(0x01010101, u[2 * i][c], 0));
+                    const int dot2 = strata_bytesum2(u[2 * i + 1][c], u[2 * i][c]);
                     sumf_d += d8[i][c] * i2f_small(dot1 * sc[i] + kI2fMagic);
                     sumf_m += d8[i][c] * i2f_small(dot2 * m[i] + kI2fMagic);
                 }
@@ -2000,7 +2000,7 @@ struct IlQ5K {
                     const int v0i = vl0i | vh0i;
                     const int v1i = vl1i | vh1i;
                     const int dot1 = STRATA_DP4A(v0i, u[2 * i][c], STRATA_DP4A(v1i, u[2 * i + 1][c], 0));
-                    const int dot2 = STRATA_DP4A(0x01010101, u[2 * i][c], STRATA_DP4A(0x01010101, u[2 * i + 1][c], 0));
+                    const int dot2 = strata_bytesum2(u[2 * i][c], u[2 * i + 1][c]);
                     sumf_d += d8[i][c] * i2f_small(dot1 * sc[i] + kI2fMagic);
                     sumf_m += d8[i][c] * i2f_small(dot2 * m[i] + kI2fMagic);
                 }
