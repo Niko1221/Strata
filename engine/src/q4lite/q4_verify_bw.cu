@@ -1101,6 +1101,10 @@ bool bw_verify_dense(const uint8_t* W, int code, int rows, int K,
                      const int8_t* qp, const float* ep,
                      const float* x, int N, float* out, int out_stride,
                      int device, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)   // NVIDIA-only path (bw::device_profile is off on HIP): no kernels, so the caller keeps the stock verify
+    (void)W; (void)code; (void)rows; (void)K; (void)qp; (void)ep; (void)x; (void)N; (void)out; (void)out_stride; (void)device; (void)s;
+    return false;
+#else
     if (N < 2 || N > 64) return false;
     if (N <= kVerMaxN) {
         if (!bw_verify_dense_prequant(x, N, K, device, s)) return false;
@@ -1112,6 +1116,7 @@ bool bw_verify_dense(const uint8_t* W, int code, int rows, int K,
         if (!bw_verify_dense_use_x(W, code, rows, K, qp, ep, nb, out + static_cast<size_t>(off) * out_stride, out_stride, device, s)) return false;
     }
     return true;
+#endif
 }
 
 bool bw_verify_moe(const uint8_t* sec4, const ExpertDesc* desc, int layer_base,

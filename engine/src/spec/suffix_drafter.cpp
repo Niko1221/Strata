@@ -720,12 +720,25 @@ struct SuffixDrafter::ShadowState {
     }
 };
 
+namespace {
+int g_sfx_v2_default = 1;   // set_v2_default (the engines, at start)
+}
+
+void SuffixDrafter::set_v2_default(bool on) { g_sfx_v2_default = on ? 1 : 0; }
+
+bool SuffixDrafter::v2_default() {
+    if (const char* e = std::getenv("STRATA_SUFFIX_V2"); e != nullptr && e[0] != '\0') return e[0] != '0';
+    return g_sfx_v2_default != 0;
+}
+
 SuffixDrafter::SuffixDrafter(int min_match, int max_match, size_t capacity_tokens)
     : min_match_(std::max(3, min_match)), max_match_(std::max(min_match, max_match)) {
+    v2_ = v2_default();
+    ways_ = v2_ ? WAYS : 4;
     size_t cap = 1;
     while (cap < capacity_tokens * 2) cap <<= 1;          // load factor <= 0.5 at the nominal capacity
     table_.assign(cap, Slot{});
-    table6_.assign(cap, Slot{});
+    if (v2_) table6_.assign(cap, Slot{});                 // the released index has no 6-gram table
     mask_ = cap - 1;
     hist_.reserve(capacity_tokens);
 }
@@ -801,12 +814,12 @@ void SuffixDrafter::append(const int32_t* tokens, size_t n) {
         const size_t end = hist_.size() - 1;
         if (end >= 2) {
             if (Slot* s = find_slot(table_, key3_at(end), true)) {
-                for (int w = WAYS - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
+                for (int w = ways_ - 1; w > 0; --w) s->pos[w] = s->pos[w - 1];
                 s->pos[0] = (uint32_t) end;
-                if (s->n < WAYS) ++s->n;
+                if (s->n < ways_) ++s->n;
             }
         }
-        if (end >= 5) {
+        if (v2_ && end >= 5) {
             if (Slot* s6 = find_slot(table6_, key6_at(end), true)) {
                 for (int w = WAYS - 1; w > 0; --w) s6->pos[w] = s6->pos[w - 1];
                 s6->pos[0] = (uint32_t) end;
@@ -832,7 +845,7 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     };
 
     // 1) O(1) sequential cursor hint: if the previous match continued sequentially, evaluate it first!
-    if (has_cursor_ && cur > last_hit_cur_) {
+    if (v2_ && has_cursor_ && cur > last_hit_cur_) {
         const size_t adv = cur - last_hit_cur_;
         if (adv <= 256 && last_hit_end_ + adv < cur) {
             eval_cand(last_hit_end_ + adv);
@@ -840,7 +853,7 @@ int SuffixDrafter::propose_plain(int max_k, int32_t* out) {
     }
 
     // 2) 6-gram index: immune to common 3-token code trigram collisions (indentation, braces, semicolons)!
-    if (cur >= 5 && best_len < max_match_) {
+    if (v2_ && cur >= 5 && best_len < max_match_) {
         if (const Slot* s6 = find_slot(table6_, key6_at(cur), false)) {
             for (int w = 0; w < s6->n; ++w) eval_cand(s6->pos[w]);
         }

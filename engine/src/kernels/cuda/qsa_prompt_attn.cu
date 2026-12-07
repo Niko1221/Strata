@@ -1463,7 +1463,8 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
 // waste of prompt_attn_kernel<0>, keeps zero __syncthreads() in the K/V loop, transposes V in hardware via
 // ldmatrix.m8n8.x4.trans, caches cross-query KV gathers in L1 (cp.async.ca), and fuses the CUDA output gate
 // (qsa_prompt_attn_batch_gated) directly into the FP16 epilogue (eliminating the FP32 attn round-trip).
-// STRATA_QSA_PA_V3: unset or 1 = Ozaki hi+lo (FP32-level accuracy), 2 = single-FP16 (FlashAttention accuracy), 0 = off.
+// STRATA_QSA_PA_V3: 1 = Ozaki hi+lo (FP32-level accuracy), 2 = single-FP16 (FlashAttention accuracy), unset or 0 = off.
+// REVIEW-NV B2c: its bits differ from launch<0>, so it is opt-in on every card (it ran by default with --kv fp16 and n_q >= 256 on sm_80+).
 [[maybe_unused]] constexpr int V3_WARPS = 4;
 [[maybe_unused]] constexpr int V3_THREADS = V3_WARPS * 32;
 [[maybe_unused]] constexpr int V3_BLOCK = 16;
@@ -1861,7 +1862,7 @@ prompt_attn_fp16_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const in
 [[maybe_unused]] inline int pa_v3_mode() {
     static const int mode = [] {
         const char* e = std::getenv("STRATA_QSA_PA_V3");
-        if (e == nullptr || e[0] == '\0') return 1;
+        if (e == nullptr || e[0] == '\0') return 0;   // opt-in (REVIEW-NV B2c)
         return std::atoi(e);
     }();
     return mode;

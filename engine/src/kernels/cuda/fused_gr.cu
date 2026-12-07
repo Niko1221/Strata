@@ -2,6 +2,7 @@
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/q4_opt.hpp"
@@ -2609,7 +2610,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                     r.z = fmaf(b.z, gwk[k], r.z); r.w = fmaf(b.w, gwk[k], r.w);
                 }
                 const float4 g = gn[k];
-                ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
+                ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
                 *reinterpret_cast<float4*>(&xs[k][4 * t]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
             }
         }
@@ -2627,7 +2628,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_fast_kernel(GrMulti m, flo
                 r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
             }
             const float4 g = *reinterpret_cast<const float4*>(a.w_norm + col);
-            ssp[k] = fmaf(r.w, r.w, fmaf(r.z, r.z, fmaf(r.y, r.y, fmaf(r.x, r.x, ssp[k]))));
+            ssp[k] += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;   // the released order (0.1.75.1): the fmaf chain moved RMS by an ulp
             *reinterpret_cast<float4*>(&xs[k][4 * i]) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
         }
     }
@@ -3919,22 +3920,10 @@ static bool hc_q8_sm120_q4_opt() {
         return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env == 0) return false;
-    if (env > 0) return true;
-    if (!strata::sm120_series()) return false;
-    static std::atomic<int> ok[64]{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    int st = ok[dev].load(std::memory_order_relaxed);
-    if (st == 0) {
-        int ma = 0, mi = 0;
-        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                          strata::is_sm120(ma, mi);
-        if (!good) (void) cudaGetLastError();
-        st = good ? 1 : -1;
-        ok[dev].store(st, std::memory_order_relaxed);
-    }
-    return st > 0;
+    // REVIEW-NV B2b: the q4 down kernel (gr_down_q8_q4_kernel) and its 4-CTA cluster up read round differently from the released
+    // gr_down_q8_fast_kernel + gr_up_q8_tc_kernel, so they are opt-in on every card (STRATA_HC_Q8_Q4=1, or STRATA_HC_Q8_FAST=1|2 for the
+    // cluster variant) until a KL run against the current default and the owner's yes.  Unset: the released HC-Q8 read, also on sm_120.
+    return env > 0;
 #endif
 }
 
@@ -6497,7 +6486,7 @@ static int hc_wide_fused_mode() {
         int ma = 0, mi = 0;
         const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::is_sm120(ma, mi) && !strata::qwen_defaults_026();
+                        strata::is_sm120(ma, mi) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);
         if (!ok) (void) cudaGetLastError();
         dev_ok[dev] = ok ? 1 : -1;
     }

@@ -209,6 +209,11 @@
 #endif
 
 #include <cuda_runtime.h>
+#include "strata/core/nv8211.hpp"
+// REVIEW-NV M3: the engine's main card takes the #8211 drafting / batching defaults (a CUDA card of the strata/core/nv8211.hpp table).  Set once at
+// start; false on HIP, Metal and SYCL, which keep the 0.1.75.1 defaults (STRATA_SUFFIX_SHADOW, STRATA_BATCH_WIDE_DF2, STRATA_BATCH_ASYNC_COMMIT,
+// STRATA_SOLO_DF2_DEFER, the pipelined-groups MTP rows and the suffix index; each switch still wins in both directions).
+static bool g_nv8211_main = false;
 #if defined(STRATA_GPU_METAL)
 namespace strata::metal_engine {
 void set_model_shard(const char* shard1);   // metal/src/engine/window.cpp
@@ -4698,6 +4703,7 @@ int main(int argc, char** argv) {
                              "on Windows HIP (RX 7900 XTX: the commit charge jumped ~70 GB, exit code 0xC0000409, "
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
+    strata::spec::SuffixDrafter::set_v2_default(false);   // REVIEW-NV M3: the released suffix index unless the main card takes the #8211 defaults (below)
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -4722,8 +4728,17 @@ int main(int argc, char** argv) {
                     const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
                     const int pd = pv != nullptr ? std::atoi(pv) : 0;
                     cudaDeviceProp mp{};
-                    if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) main_vram = (uint64_t) mp.totalGlobalMem;
-                    else (void) cudaGetLastError();
+                    if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) {
+                        main_vram = (uint64_t) mp.totalGlobalMem;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+                        // REVIEW-NV M4: #8211's sm_120 additions of the table only where strata/core/nv8211.hpp says (opt-in)
+                        strata::core::nv8211_main_card_flag() =
+                            strata::nv8211_card(false, mp.major, mp.minor, mp.name, mp.multiProcessorCount, (double) mp.totalGlobalMem, mp.integrated != 0) ? 1 : 0;
+#endif
+                    } else {
+                        (void) cudaGetLastError();
+                        strata::core::nv8211_main_card_flag() = 0;
+                    }
                 }
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION)
                 strata::core::apply_nv_defaults(m0, n0, main_vram, CUDART_VERSION);
@@ -4753,6 +4768,17 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata: mixed-arch multi-GPU with sm_120: STRATA_SM120_PERF=0 (set STRATA_SM120_PERF=1 to override)\n");
                 }
             }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            // REVIEW-NV M4: ask the #8211 card table (strata/core/nv8211.hpp) for every card now, after the off switches above are set, so no kernel path
+            // reads the device properties for the first time inside a graph capture
+            for (int d = 0; d < nd; ++d) (void) strata::nv8211_device(d);
+            {
+                const char* pv = std::getenv("STRATA_PRIMARY_DEVICE");
+                const int pd = pv != nullptr ? std::atoi(pv) : 0;
+                g_nv8211_main = strata::nv8211_device(pd > 0 && pd < nd ? pd : 0);
+                strata::spec::SuffixDrafter::set_v2_default(g_nv8211_main);
+            }
+#endif
             {   // round 0212: the K-quant MMQ prompt kernels, on by default for compute capability 8.0+ (STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns them off); the lowest compute capability decides
                 int lo_m = m0, lo_n = n0;
                 for (int d = 1; d < nd; ++d) {
@@ -8545,11 +8571,12 @@ int main(int argc, char** argv) {
     auto batch_max_t = [&]() -> int {
         // Wide DFlash2+Suffix batch: allow full kVerifyMaxT rows per batch window (16 or 32) on wide builds!
         const bool wide_df2 = batch_df2_wanted && !piped_mtp && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
-                              ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return !(e != nullptr && e[0] == '0'); }());
+                              ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
         if (wide_df2) return std::max(o.spec, (int) strata::kernels::kVerifyMaxT);
         if (batch_mtp_wide()) return strata::program::batch_groups::wide_batch_rows(batch_df2_wanted, o.spec, o.batch, (int) strata::kernels::kVerifyMaxT);
         if (batch_mtp && !piped_mtp)
-            return strata::program::batch_groups::mtp_fallback_rows(o.batch, o.batch_groups, strata::kernels::kVerifyNarrowT, strata::kernels::kVerifyMaxT);
+            return g_nv8211_main ? strata::program::batch_groups::mtp_fallback_rows(o.batch, o.batch_groups, strata::kernels::kVerifyNarrowT, strata::kernels::kVerifyMaxT)
+                                 : (int) strata::kernels::kVerifyNarrowT;   // 0.1.75.1
         const int plain = std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
         const int group_rows = (piped_mtp && o.batch_groups > 1 && o.batch > 0)
             ? std::min<int>(strata::kernels::kVerifyNarrowT, pm_group_rows()) : 0;
@@ -8941,7 +8968,8 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP)
                         if (!o.draft_conf_set && strata::core::q4_opt_enabled() && !strata::qwen_defaults_026() &&
                             ((strata::sm120_series() && strata::core::dflash2_blackwell_w8(cc_major, cc_minor, card_bytes)) ||
-                             (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series()))) {
+                             (strata::cc_of(cc_major, cc_minor) == 86 && strata::sm86_series())) &&
+                            strata::nv8211_card(false, dp.major, dp.minor, dp.name, dp.multiProcessorCount, (double) dp.totalGlobalMem, dp.integrated != 0)) {
                             o.draft_conf = 0.35;
                         }
 #endif
@@ -9911,7 +9939,16 @@ int main(int argc, char** argv) {
                 if (lb < min_b) min_b = lb;
             }
             const int64_t avg_blob = (int64_t) (sum_b / (uint64_t) g.n_layers);
-            if ((!profile.empty() || o.expert_cache_per_layer || min_b < max_blob) && avg_blob > 0 && avg_blob < max_blob)
+            // REVIEW-NV M5: the mean blob only where the cache really opens with slots of that size: with a profile (0.1.75.1), with
+            // --expert-cache-per-layer, or for a heterogeneous pack without a profile when EVERY expert fits at the per-layer size (the
+            // per-layer switch below then fires).  A partial fit without a profile opens a uniform cache at the largest blob, so pricing it at the
+            // mean asked for about budget x max/avg (1.5-2.5x): on WDDM that allocation spilled into shared memory and the start was slow.
+            bool use_avg = !profile.empty() || o.expert_cache_per_layer;
+            if (!use_avg && g_nv8211_main && min_b < max_blob && avg_blob > 0 && avg_blob < max_blob) {   // M3: HIP / Metal / SYCL keep 0.1.75.1
+                const int64_t late_fit = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+                use_avg = strata::core::auto_cache_slots((int64_t) free_b, reserve, avg_blob, 1, late_fit).slots >= g.n_layers * g.n_expert;
+            }
+            if (use_avg && avg_blob > 0 && avg_blob < max_blob)
                 blob = avg_blob;
         }
         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
@@ -9943,8 +9980,8 @@ int main(int argc, char** argv) {
         }
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
-        if (native_pack && !o.expert_cache_per_layer && g.n_layers > 0 && min_b < max_blob &&
-            o.expert_cache >= g.n_layers * g.n_expert) {
+        if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && g.n_layers > 0 && min_b < max_blob &&
+            o.expert_cache >= g.n_layers * g.n_expert) {   // REVIEW-NV M3: the automatic per-layer slots only where the #8211 defaults apply
             o.expert_cache_per_layer = true;
             std::fprintf(stderr, "strata generate: heterogeneous native pack (%.2f GiB per-layer vs %.2f GiB uniform): "
                                  "enabling per-layer sized slots so all %lld experts fit in VRAM\n",
@@ -10154,7 +10191,7 @@ int main(int argc, char** argv) {
     // blobs, and the quota is however many copies of every layer fit in it.
     std::vector<int64_t> sized_slots;
     uint64_t per_layer_bytes = 0;
-    if (native_pack && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {
+    if (native_pack && g_nv8211_main && !o.expert_cache_per_layer && o.expert_cache >= g.n_layers * g.n_expert && g.n_layers > 0) {   // M3
         const size_t free_b = strata::core::device_free_bytes();
         const size_t free_room = free_b > ((size_t) o.vram_reserve_mib << 20) ? free_b - ((size_t) o.vram_reserve_mib << 20) : 0;
         const uint64_t max_b = (uint64_t) nibble_max_slot_bytes();
@@ -11450,7 +11487,7 @@ int main(int argc, char** argv) {
     strata::spec::PackBpeCodec cli_bpe_codec;
     if (!o.serve && o.spec >= 2 && (o.suffix_draft > 0 || o.lookup_chain > 0) && !o.pack.empty()) {
         const char* se = std::getenv("STRATA_SUFFIX_SHADOW");
-        if (!(se != nullptr && se[0] == '0')) {
+        if (se != nullptr ? se[0] != '0' : g_nv8211_main) {
             std::string bpe_err;
             if (cli_bpe_codec.load(o.pack, bpe_err)) (void) cli_bpe_codec.preload_merges();
         }
@@ -17321,7 +17358,7 @@ int main(int argc, char** argv) {
         static const auto get_shadow_codec = [](const std::string& pack_dir) -> strata::spec::ShadowCodec {
             static const bool shadow_on = [] {
                 const char* e = std::getenv("STRATA_SUFFIX_SHADOW");
-                return !(e != nullptr && e[0] == '0');
+                return e != nullptr ? e[0] != '0' : g_nv8211_main;
             }();
             if (!shadow_on || pack_dir.empty()) return {};
             static strata::spec::PackBpeCodec codec;
@@ -17742,7 +17779,7 @@ int main(int argc, char** argv) {
         const int df2_cap = [] { const char* e = std::getenv("STRATA_BATCH_DF2_MAXX"); return e != nullptr && e[0] != '\0' ? std::max(0, std::atoi(e)) : 99; }();
         const bool batch_df2_defer = [] { const char* e = std::getenv("STRATA_BATCH_DF2_DEFER"); return !(e != nullptr && e[0] == '0'); }();
         const bool batch_wide_df2 = batch_df2 && strata::kernels::kVerifyMaxT > strata::kernels::kVerifyNarrowT &&
-                                    ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return !(e != nullptr && e[0] == '0'); }());
+                                    ([] { const char* e = std::getenv("STRATA_BATCH_WIDE_DF2"); return e != nullptr ? e[0] != '0' : g_nv8211_main; }());
         const bool batch_sfx_on = batch_df2 && o.suffix_draft > 0 &&
                                   ([] { const char* e = std::getenv("STRATA_BATCH_SUFFIX"); return !(e != nullptr && e[0] == '0'); }());
         const int batch_df2_skip_min = [] {
@@ -18398,7 +18435,7 @@ int main(int argc, char** argv) {
                 return false;
 #else
                 const char* v = std::getenv("STRATA_BATCH_ASYNC_COMMIT");
-                return !(v != nullptr && v[0] == '0');
+                return v != nullptr ? v[0] != '0' : g_nv8211_main;
 #endif
             }();
             const bool async_commit_active = batch_mtp && batch_async_commit;
@@ -24062,7 +24099,7 @@ int main(int argc, char** argv) {
                 return false;
 #else
                 const char* e = std::getenv("STRATA_SOLO_DF2_DEFER");
-                return !(e != nullptr && e[0] == '0');
+                return e != nullptr ? e[0] != '0' : g_nv8211_main;
 #endif
             }();
             int64_t solo_dfr_cnt = 0;
@@ -26068,7 +26105,7 @@ int main(int argc, char** argv) {
                 if (cudaGetDevice(&dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                     cudaDeviceGetAttribute(&min, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::sm120_default(maj, min) && !strata::qwen_defaults_026()) {
+                    strata::sm120_default(maj, min) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) {
                     ureq = 1;
                 }
             }

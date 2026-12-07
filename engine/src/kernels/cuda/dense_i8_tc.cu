@@ -16,6 +16,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/defaults_026.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "strata/core/emulate.hpp"
 
 #include <cuda_fp16.h>
@@ -2487,7 +2488,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
             const bool cc_ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                                cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess;
             if (!cc_ok) (void) cudaGetLastError();
-            const bool sm120_pdl = cc_ok && strata::sm120_default(ma, mi) && !strata::qwen_defaults_026() && pdl_supported();
+            const bool sm120_pdl = cc_ok && strata::sm120_default(ma, mi) && !strata::qwen_defaults_026() && pdl_supported() && strata::nv8211_device(dev);
             v = sm120_pdl ? 2 : 1;
         }
         ready[dev].store(v, std::memory_order_release);
@@ -2609,11 +2610,22 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
             return e != nullptr && e[0] == '1';
         }();
 #if STRATA_VERIFY_MAX_T > 8
-        static const bool wide_sm80_ok = [] {
-            cudaFuncAttributes fa{};
-            const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_decode_wide_kernel<kTypeQ6_K, 64, 2>) == cudaSuccess && fa.binaryVersion >= 80;
-            if (!ok) (void) cudaGetLastError();
-            return ok;
+        // REVIEW-NV S9: asked per device (a process-wide answer from the first card left y unwritten on an sm_75 card beside an sm_86 one)
+        const bool wide_sm80_ok = [] {
+#if defined(__HIPCC__) || defined(STRATA_USE_HIP)
+            return false;   // the wide kernel's body is compiled out on HIP (and hip_compat maps no cudaFuncGetAttributes)
+#else
+            static strata::core::PerDeviceFlag<> flag;
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+            return flag.get(dev, [](int) {
+                cudaFuncAttributes fa{};
+                const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_decode_wide_kernel<kTypeQ6_K, 64, 2>) == cudaSuccess &&
+                                fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+                if (!ok) (void) cudaGetLastError();
+                return ok;
+            });
+#endif
         }();
         if (T > 32) {
             if constexpr (GT != kTypeIQ3_S) {

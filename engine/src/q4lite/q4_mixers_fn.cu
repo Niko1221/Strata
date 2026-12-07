@@ -280,11 +280,16 @@ public:
                 cudaMemset(pj_k_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
                 cudaMemset(pj_v_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) max_ver_n_ * as_.ix_width() * 4);
-                std::vector<int> warm_ns = {2, 3, 4, 8, 12, 16};
-                if (max_ver_n_ >= 32) warm_ns.push_back(32);
-                if (max_ver_n_ >= 64) warm_ns.push_back(64);
+                // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card
+                // (DFlash2, Tree16, the TC verify and the wide windows use them).  A failure above 4 turns off only the windows above 4.
+                std::vector<int> warm_ns = {2, 3, 4};
+                if (bw::enabled(device_)) {
+                    for (int n : {8, 12, 16}) warm_ns.push_back(n);
+                    if (max_ver_n_ >= 32) warm_ns.push_back(32);
+                    if (max_ver_n_ >= 64) warm_ns.push_back(64);
+                }
                 for (int n : warm_ns) {
-                    if (!win_ok_) break;
+                    if (!win_ok_ || (n > 4 && !win_wide_ok_)) break;
                     std::string e2;
                     attn_win_set_pos(as_, win_, 8, n, own_);
                     bool ok = attn_window_dev(as_, attn_[first].w, attn_[first].st, asc_, win_, attn_[first].vb, n, pj_q_, pj_k_, pj_v_, pj_ix_, pj_o_, own_, e2);
@@ -296,8 +301,13 @@ public:
                     if (ok) ok = attn_window_commit_dev(as_, attn_[first].w, attn_[first].st, win_, attn_[first].vb, n, gsc_.keep, own_, e2);
                     cudaDeviceSynchronize();
                     if (!ok || cudaGetLastError() != cudaSuccess) {
-                        std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
-                        win_ok_ = false;
+                        if (n > 4) {
+                            std::fprintf(stderr, "q4lite: graph-capturable verify windows above 4 tokens unavailable (n=%d: %s); 2..4 stay\n", n, e2.c_str());
+                            win_wide_ok_ = false;
+                        } else {
+                            std::fprintf(stderr, "q4lite: graph-capturable verify windows unavailable (%s)\n", e2.c_str());
+                            win_ok_ = false;
+                        }
                     }
                 }
             }
@@ -309,6 +319,7 @@ public:
 
     bool dec_ok_ = true;   // the device-position decode attention passed its warm-up
     bool win_ok_ = true;   // the window kernels (n = 2..4) passed their warm-up
+    bool win_wide_ok_ = true;   // the window kernels above 4 tokens passed theirs (warmed only with STRATA_NV_Q4 on)
     void destroy() override {
         if (d_gdn_S_tab_) { cudaFree(d_gdn_S_tab_); d_gdn_S_tab_ = nullptr; }
         if (d_gdn_hist_tab_) { cudaFree(d_gdn_hist_tab_); d_gdn_hist_tab_ = nullptr; }
@@ -616,7 +627,7 @@ public:
     void set_pass(int p) override { pass_ = p; }
 
     // ---- graph-capturable speculative windows (see q4_mixers.hpp)
-    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= max_ver_n_; }
+    bool window_graph_ok(int n) const override { return m_ != nullptr && win_ok_ && n >= 1 && n <= max_ver_n_ && (n <= 4 || win_wide_ok_); }
 
     bool set_window_pos(int pos, int n, cudaStream_t s, std::string& err) override {
         if (!m_ || n < 1 || n > max_ver_n_ || pos < 0 || pos + n > max_ctx_) { err = "set_window_pos: out of range"; return false; }

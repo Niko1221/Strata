@@ -7,6 +7,7 @@
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "s26_tsum.cuh"
 
 #if !defined(__HIPCC__)
@@ -1956,7 +1957,8 @@ bool df2_dev_is_sm80_plus(int dev) {
         }
         if (strata::cc_major_of(major) < 8) return false;
         cudaFuncAttributes fa{};
-        if (cudaFuncGetAttributes(&fa, attn_part_tc_kernel<false>) != cudaSuccess || fa.binaryVersion < 80) {
+        // REVIEW-NV S3: ptxVersion too - a compute_75 PTX JIT-compiled for an sm_80 card reports binaryVersion 80 but holds the (void) stubs
+        if (cudaFuncGetAttributes(&fa, attn_part_tc_kernel<false>) != cudaSuccess || fa.binaryVersion < 80 || fa.ptxVersion < 80) {
             (void) cudaGetLastError();
             return false;
         }
@@ -1982,7 +1984,7 @@ bool df2_dev_is_sm120(int dev) {
             (void) cudaGetLastError();
             return false;
         }
-        return strata::is_sm120(maj, mnr);
+        return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
     });
 }
 #endif

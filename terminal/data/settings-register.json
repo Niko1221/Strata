@@ -2256,15 +2256,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1556"
+   ],
    "first_commit": "d5de391141",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "d5de391141",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "program",
-   "note": "Overlap asynchronous batch commit_slot_prefixes_async on cs_ behind per-slot DFlash2/MTP drafting (0 disables for A/B).",
+   "note": "Asynchronous batch commit (commit_slot_prefixes_async) behind the next drafting: 1 on, 0 off; never on Metal. Unset: off (0.1.75.1) unless, for the engine's main card, the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3239,15 +3241,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1556"
+   ],
    "first_commit": "766c6819d9",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "766c6819d9",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "program",
-   "note": "[reviewed] Allow >8-row verify windows in DFlash2 batch mode on wide builds; set =0 to cap at 8 rows. [engine/src/program/generate.cpp:17409]",
+   "note": "DFlash2 batch windows wider than 8 rows (up to kVerifyMaxT) on wide builds: 1 on, 0 = 8 rows. Unset: off (0.1.75.1) unless, for the engine's main card, the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -3730,15 +3734,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1560"
+   ],
    "first_commit": "d706f598a5",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "cb5333a2d1",
    "last_date": "2026-12-07",
    "status": "opt-in",
-   "owner": "core/bw_q4",
-   "note": "Master opt-in switch (default OFF) for Blackwell sm_120 Qwen4-35B-A3B optimizations (4-bit bit-plane LM head, L2 persistence window, and Blackwell SKU profile).",
+   "owner": "q4lite",
+   "note": "strata-q4-lite: the NVIDIA speed path master switch (STRATA_NV_Q4 is its alias). Needs -DQ4LITE_BW_Q4=ON at build time (CMake default OFF; the CUDA 13 packages set it, the CUDA 12 ones do not); NVIDIA only. Unset / 0: the 0.1.75.1 path. --kv seal4 / seal2 need it on. REVIEW-NV 2026-12-07 M6.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -12607,15 +12613,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1555"
+   ],
    "first_commit": "788911681c",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "788911681c",
    "last_date": "2026-12-07",
-   "status": "default",
-   "owner": "",
-   "note": "",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Pipelined W64 GDN step for windows of 16+ rows (1 / 2 / 4 / 8 warp layouts, 0 off). Unset: off unless a sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp; then 1). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -15360,15 +15368,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1558"
+   ],
    "first_commit": "1c558e76b3",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "1c558e76b3",
    "last_date": "2026-12-07",
-   "status": "default",
-   "owner": "",
-   "note": "Default 1 on sm_120 q4_lite (0-ULP bit-exact PDL gr_mid + DSM cluster cp.async gr_up); 0 disables, 2 forces non-cluster fast path.",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "The q4_lite sm_120 HC-Q8 fast mid/up path: 1 = PDL gr_mid + DSM cluster gr_up, 2 = the non-cluster fast path, 0 = off. Unset: follows STRATA_HC_Q8_Q4 (off unless that is 1). REVIEW-NV 2026-12-07 B2.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -15433,15 +15443,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1558"
+   ],
    "first_commit": "20b2167933",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "20b2167933",
    "last_date": "2026-12-07",
-   "status": "default",
-   "owner": "engine",
-   "note": "on by default on sm_120 CUDA q4_lite (N=2048, HC=4, LR=256) under STRATA_Q4_OPT=1 when STRATA_HC_Q8_TC=1; =0 (or STRATA_Q4_OPT=0) falls back to gr_down_q8_fast_kernel + gr_up_q8_tc_kernel",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "1 = the q4 HC-Q8 down kernel (gr_down_q8_q4) and its 4-CTA cluster up read in a q4_lite CUDA build on sm_120 (STRATA_Q4_OPT on); unset / 0 = the released gr_down_q8_fast + gr_up_q8_tc. They round differently from the released path, so opt-in on every card (they defaulted on sm_120). REVIEW-NV 2026-12-07 B2.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -44301,15 +44313,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1554"
+   ],
    "first_commit": "ddfe4d3414",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "ddfe4d3414",
    "last_date": "2026-12-07",
-   "status": "rollback",
-   "owner": "",
-   "note": "9th-route Q8_0 shared expert folded into q4_lite MoE fused gate/up and down PDL launches (default ON desktop sm_120, 0-ULP exact to shared_expert_multi; =0 disables).",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46739,6 +46753,42 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_NV8211",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 103,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1551",
+    "docs/DETAILS.md:1552"
+   ],
+   "first_commit": "0f83f4f5b9",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "b6e10b4251",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "core/nv8211",
+   "note": "1 = every NVIDIA card takes the speed parts of the community NVIDIA work (PR #8211, 0.1.76): the kernel and drafting / batching parts behind engine/include/strata/core/nv8211.hpp (QSA scorer TC_V2, prompt top-k, router PDL, sm_120 tiles, SH9, W64 pipe, PF_HC_REGION, suffix index v2 and shadow, wide DF2 batch, async commit, solo DF2 defer, per-layer cache slots). 0 = none, whatever else is set. Unset: none (0.1.75.1), unless an architecture switch asks (see STRATA_SM120_PERF). Opt-in since the RTX PRO 6000 gate: +13 % decode, greedy ids not yet shown identical to 0.1.75.1. REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_NVFP4_DEC_SM120",
    "backends": [
     "cuda"
@@ -46979,7 +47029,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1560"
+   ],
    "first_commit": "cb5333a2d1",
    "first_date": "2026-12-07",
    "since": null,
@@ -46987,7 +47039,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "q4lite",
-   "note": "Unified NVIDIA multi-gen (sm_70/75/80/86/89/90/120, strictly non-sm_121 verified SKUs) opt-in master switch for strata-q4-lite (alias of STRATA_BW_Q4=1; default 0 runs exact stock 0.1.75.1 path).",
+   "note": "strata-q4-lite: the NVIDIA speed path (alias of STRATA_BW_Q4=1). Needs a build with -DQ4LITE_BW_Q4=ON (CMake default OFF; the CUDA 13 packages are built with it, the CUDA 12 ones without, where it is ignored with one line); NVIDIA only (ignored on HIP / SYCL). Unset / 0: the 0.1.75.1 path. REVIEW-NV 2026-12-07 M6.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -50566,9 +50618,9 @@
    "since": "v0.2.16",
    "last_commit": "189e5109f7",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "prefill",
-   "note": "[reviewed] Places HC read scratch (xn16/lo/lo16/gated) in the shared attention/MoE region (~63 KiB/tok less, bit-exact); default ON on CUDA sm_80+, =0 disables.",
+   "note": "Places the HC read scratch (xn16/lo/lo16/gated) in the shared attention/MoE prompt region (~63 KiB/tok less, claimed bit-exact): 1 on, 0 off. Unset: off unless a CUDA card of compute capability 8.0+ takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -61990,15 +62042,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1558"
+   ],
    "first_commit": "d35c33bdf5",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "d35c33bdf5",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "qsa-prefill",
-   "note": "CUDA sm_80+ G=8 FP16-KV transposed 1-warp cp.async.ca QSA prompt attention + fused CUDA gate epilogue (1=Ozaki exact default, 2=fast single-FP16, 0=legacy prompt_attn_kernel<0>).",
+   "note": "CUDA sm_80+ G=8 FP16-KV QSA prompt attention v3 with the fused gate epilogue: 1 = Ozaki, 2 = fast single FP16; unset / 0 = the released prompt_attn_kernel. Not bit-exact with fp16 KV, so opt-in on every card (it defaulted to 1). REVIEW-NV 2026-12-07 B2.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -65452,15 +65506,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1557"
+   ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "57dea36944",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "qsa",
-   "note": "QSA block scorer FP16/BF16 Tensor Core mode (sm_80+): =0 forces 3xTF32, =1 FP16, =2 BF16, =3 22-bit Ozaki 3xFP16 (default on desktop sm_120 unless STRATA_SELECT_TC_V2=0; 0 elsewhere).",
+   "note": "QSA block scorer tensor-core mode (sm_80+): unset / 0 = 3xTF32 (0.1.75.1), 1 = FP16, 2 = BF16, 3 = 22-bit Ozaki 3xFP16. 3 is not bit-exact to the released scorer, so it is opt-in on every card (it defaulted on desktop sm_120). REVIEW-NV 2026-12-07 B2.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -65725,15 +65781,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1553"
+   ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "63717d0ae1",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "qsa",
-   "note": "Bit-exact V2 3xTF32 tensor-core QSA block scorer (sm_80+, =0 falls back to block_scores_tc_kernel): early upper-triangle exit, XOR-swizzled sK, 32 KB SMEM (3 CTAs/SM), coalesced stores.",
+   "note": "V2 3xTF32 tensor-core QSA block scorer (sm_80+, claimed bit-exact): 1 on, 0 = block_scores_tc_kernel. Unset: off (0.1.75.1) unless the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66851,6 +66909,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SM120_5070",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 104,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1550"
+   ],
+   "first_commit": "0f83f4f5b9",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "b0a7808306",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "core/nv8211",
+   "note": "1 = the desktop RTX 5070 12 GB (46-50 SMs, 11-13 GiB) takes the #8211 parts (engine/include/strata/core/nv8211.hpp); unset: the released behaviour. STRATA_SM120_PERF=0 or STRATA_NV8211=0 still win. REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SM120_PERF",
    "backends": [
     "cuda"
@@ -66888,6 +66981,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1510",
+    "docs/DETAILS.md:1551",
     "docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md:10",
     "docs/bench-results/2026-12-03-community-rtx-5090-qwen4-35b-a3b/README.md:58"
    ],
@@ -66896,9 +66990,44 @@
    "since": "v0.2.16",
    "last_commit": "632426f71b",
    "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "core/nv8211",
+   "note": "0 = compute capability 12.0 turns off the released sm_120 bundle of nv_defaults (as in 0.1.75.1: this is NOT the 0.1.75.1 path, which keeps the bundle on) and keeps the #8211 parts off. 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on the measured desktop RTX PRO 6000 Blackwell / RTX 5090 / RTX 5080 (other 12.0 cards: STRATA_SM120_5070 / STRATA_SM120_UNMEASURED); =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SM120_UNMEASURED",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 104,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1550"
+   ],
+   "first_commit": "0f83f4f5b9",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "b0a7808306",
+   "last_date": "2026-12-07",
    "status": "opt-in",
-   "owner": "core",
-   "note": "[reviewed] Umbrella for sm_120 bit-exact kernels, +0.3..0.5%; documented. [blackwell/decisions/E21.md:14]",
+   "owner": "core/nv8211",
+   "note": "1 = a compute capability 12.0 card outside the measured desktop SKUs (RTX 50 laptops, 5070 Ti, 5060 / 5060 Ti, RTX PRO 4000/5000; also the 5070 12 GB) takes the #8211 parts; unset: the released behaviour. REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -66932,6 +67061,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1511",
+    "docs/DETAILS.md:1551",
     "docs/DGX_SPARK_LINUX.md:87",
     "docs/DGX_SPARK_LINUX.md:107",
     "docs/DGX_SPARK_LINUX.md:126",
@@ -66942,9 +67072,48 @@
    "since": "v0.2.16",
    "last_commit": "e6c2d002e2",
    "last_date": "2026-11-23",
-   "status": "opt-in",
-   "owner": "kernels/cuda",
-   "note": "[auto] documented for users (docs/DGX_SPARK_LINUX.md:92), 2 more",
+   "status": "rollback",
+   "owner": "core/nv8211",
+   "note": "0 = compute capability 12.1 (GB10, DGX Spark) turns off its released nv_defaults set (docs/DGX_SPARK_LINUX.md). 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 12.1; =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SM60_PERF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 95,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1509",
+    "docs/DETAILS.md:1552",
+    "docs/OLDER_GPUS.md:135",
+    "docs/OLDER_GPUS.md:151",
+    "docs/release-notes-0.2.0.md:55"
+   ],
+   "first_commit": "4058aa782b",
+   "first_date": "2026-11-17",
+   "since": "v0.2.16",
+   "last_commit": "0f83f4f5b9",
+   "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "core/nv8211",
+   "note": "0 = Pascal turns off its released nv_defaults bundle (docs/OLDER_GPUS.md). 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 6.0 / 6.1; =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67058,6 +67227,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1508",
+    "docs/DETAILS.md:1552",
     "docs/NVIDIA_V100.md:55"
    ],
    "first_commit": "534802c8dc",
@@ -67067,7 +67237,7 @@
    "last_date": "2026-11-23",
    "status": "rollback",
    "owner": "core/nv_defaults",
-   "note": "PR #6529: disable Volta sm_70 default tuning switch bundle when set to 0",
+   "note": "PR #6529: 0 = Volta sm_70 turns off its released nv_defaults bundle. 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 7.0; =0 keeps them off even with STRATA_NV8211=1. A V100 4K prompt was 4.8 % slower with them (review S6). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67227,6 +67397,7 @@
    "launch_reads": [],
    "doc_mentions": [
     "docs/DETAILS.md:1507",
+    "docs/DETAILS.md:1552",
     "docs/release-notes-0.2.0.md:55"
    ],
    "first_commit": "4058aa782b",
@@ -67234,9 +67405,44 @@
    "since": "v0.2.16",
    "last_commit": "b75c4e75b2",
    "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "core/nv_defaults",
+   "note": "0 = Ampere sm_86 turns off its released nv_defaults bundle. 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 8.6; =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SM89_PERF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/core/nv8211.hpp",
+     "line": 92,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1551"
+   ],
+   "first_commit": "a2ca43e53b",
+   "first_date": "2026-11-22",
+   "since": "v0.2.19",
+   "last_commit": "0f83f4f5b9",
+   "last_date": "2026-12-07",
    "status": "opt-in",
-   "owner": "core",
-   "note": "Umbrella switch for Ampere sm_86 CUDA defaults (0 turns off).",
+   "owner": "core/nv8211",
+   "note": "Ada (compute capability 8.9, RTX 40): 1 =1 also turns on the #8211 parts (engine/include/strata/core/nv8211.hpp, opt-in) on 8.9; =0 keeps them off even with STRATA_NV8211=1. REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67455,15 +67661,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1556"
+   ],
    "first_commit": "766c6819d9",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "766c6819d9",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "program",
-   "note": "[reviewed] Defer DFlash2 context updates across consecutive solo suffix-draft rounds up to 2000 rows; set =0 to flush every round. [engine/src/program/generate.cpp:23482]",
+   "note": "Defer DFlash2 context updates across consecutive solo suffix-draft rounds (up to 2000 rows): 1 on, 0 = flush every round; never on Metal. Unset: off (0.1.75.1) unless, for the engine's main card, the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -70200,15 +70408,52 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1555"
+   ],
    "first_commit": "50351fc750",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "50351fc750",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "spec",
-   "note": "Lazy JSON-escaped and unified-diff shadow Suffix Automaton proposers in SuffixDrafter (default 1 when pack/tokenizer/vocab.json is present; 0 disables).",
+   "note": "JSON-escaped and unified-diff shadow proposers of the suffix drafter (needs the pack's tokenizer): 1 on, 0 off. Unset: off (0.1.75.1) unless, for the engine's main card, the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). REVIEW-NV 2026-12-07.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_SUFFIX_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 730,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1555"
+   ],
+   "first_commit": "d9afe62258",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "d9afe62258",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "The suffix (prompt lookup) drafter's index: 1 = the #8211 index (8 ways, a 6-gram table, a cursor hint; about 3x the index memory), 0 = the 0.1.75.1 index (4 ways of the trigram table). Unset: off (0.1.75.1) unless, for the engine's main card, the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). strata-q4-lite: on with STRATA_NV_Q4. Tests and tools: on. REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -72543,15 +72788,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1554"
+   ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "63717d0ae1",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "qsa",
-   "note": "Bit-exact 512-thread warp-striped __match_any_sync register top-k for prefill active_blocks <= 4096 (=0 disables).",
+   "note": "512-thread register top-k for prompt active_blocks <= 4096 (claimed bit-exact; M1 race fixed): 1 on, 0 off. Unset: off (0.1.75.1) unless the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -72975,15 +73222,17 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1554"
+   ],
    "first_commit": "63717d0ae1",
    "first_date": "2026-12-07",
    "since": null,
    "last_commit": "63717d0ae1",
    "last_date": "2026-12-07",
-   "status": "default",
+   "status": "opt-in",
    "owner": "qsa",
-   "note": "Minimum active_blocks threshold (default 4096 = 16K cells, =0 disables) for the bit-exact 2-pass coalesced float4 12-bit radix + SMEM candidate-resolve QSA top-k kernel.",
+   "note": "Minimum active_blocks for the 2-pass radix QSA top-k (claimed bit-exact; 0 = off, 1 = 4096). Unset: off (0.1.75.1) unless the #8211 parts are asked for (engine/include/strata/core/nv8211.hpp: STRATA_NV8211=1 on any NVIDIA card, or the card's architecture switch =1: STRATA_SM120_PERF=1 on a desktop RTX PRO 6000 / 5090 / 5080, STRATA_SM120_5070=1, STRATA_SM120_UNMEASURED=1, STRATA_SM121/89/86/70/60_PERF=1; never on HIP, Metal or SYCL). (then 4096). REVIEW-NV 2026-12-07.",
    "retire_after": "",
    "retired_in": ""
   },

@@ -33,6 +33,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/pdl.hpp"
 #include "strata/core/sm120_series.hpp"
+#include "strata/core/nv8211.hpp"
 #include "strata/kernels/q8_1_finite.hpp"
 #include <atomic>
 
@@ -619,7 +620,7 @@ static int mode() {
             (void) cudaGetLastError();
             c = -1;
         } else {
-            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026()) ? 2 : 1;   // Desktop sm_120 default ON; sm_121 Spark opt-in only
+            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ? 2 : 1;   // desktop sm_120, a #8211 part: opt-in (strata/core/nv8211.hpp); sm_121 Spark opt-in only
         }
         cap[dev].store(c, std::memory_order_release);
     }
