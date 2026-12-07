@@ -14142,6 +14142,14 @@ int main(int argc, char** argv) {
 #endif
         const bool pl_overlap = strata::core::pl_overlap_allowed(overlap_asked, pipe, o.pipeline_windows, n_stages,
                                                                  cyc_split, distinct_stage_devs);
+        const bool osp_prefix_branch = pl_overlap && [] {
+            const char* v = std::getenv("STRATA_OSP_PREFIX_BRANCH");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        const bool osp_bonus_undo_skip = pl_overlap && [] {
+            const char* v = std::getenv("STRATA_OSP_BONUS_UNDO_SKIP");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
 #if defined(_WIN32)
         constexpr bool pl_is_windows = true;
 #else
@@ -14422,6 +14430,8 @@ int main(int argc, char** argv) {
                     if (batch_mtp) gs.ver.set_batch_graph_limit(64);
                     // (STRATA_PIPED_MTP: a group's window is its one slot's token and proposals, at most --spec rows,
                     // so the stage keeps the windows it has without --batch-mtp - the solo path's too)
+                    if (pl_overlap && st + 1 == n_stages) gs.ver.set_pl_self_commit(true);
+                    if (osp_prefix_branch && st + 1 < n_stages) gs.ver.set_retain_qsa_kv(true);
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, batch_max_t(), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
@@ -14438,7 +14448,8 @@ int main(int argc, char** argv) {
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "strata serve: layer split: layers %s, one hand-off per window%s\n", plan_s.c_str(),
-                         (overlap || pl_overlap) ? " (overlapped: STRATA_SPLIT_OVERLAP=1)" : "");
+                         pl_overlap ? " (overlapped pipeline: STRATA_SPLIT_OVERLAP=1)"
+                                    : (overlap ? " (overlapped sequential --pipeline-windows 0: STRATA_SPLIT_OVERLAP=1)" : ""));
 #ifdef STRATA_WITH_LOOP
             if (cyc_split)
                 std::fprintf(stderr, "strata serve: layer split: the cut is inside the looped core [%d,%d): each window visits the "
@@ -14534,6 +14545,8 @@ int main(int argc, char** argv) {
                 vs.blob = thits.blob;
                 vs.slot_off = gs.cache.slot_offsets();
                 vs.n_slots = gs.cache.slots();
+                if (pl_overlap && last) gs.ver_b.set_pl_self_commit(true);
+                if (osp_prefix_branch && !last) gs.ver_b.set_retain_qsa_kv(true);
                 if (!gs.ver_b.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err)) {
                     std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA%d (stage %d): %s "
                                          "(raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n",
@@ -14556,6 +14569,7 @@ int main(int argc, char** argv) {
             }
             peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
             if (peer.valid()) ver_b.set_peer(&peer, 1);
+            if (osp_prefix_branch) ver_b.set_retain_qsa_kv(true);
             if (!ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
                 std::fprintf(stderr, "strata serve: --pipeline-windows: the second verifier on CUDA0 (the first card): "
                                      "%s (raise --vram-reserve-mib by ~200, or --pipeline-windows 0)\n", err.c_str());
@@ -14573,6 +14587,7 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (osp_prefix_branch) ver.set_retain_qsa_kv(true);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -23586,6 +23601,7 @@ int main(int argc, char** argv) {
                     bool lk = false;       // its drafts are a lookup's (the suffix drafter's), though it was made as a B
                     bool sfx = false;      // a lookup window (the suffix drafter's drafts)
                     int sfx_match = 0;
+                    int a_keep = -1;       // prefix-branched keep index within predecessor A (-1: whole A)
                 };
                 // front stage `st`'s verifier of w's parity, and the last stage's
                 auto VF = [&](int st, const PW& w) -> strata::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
@@ -23634,6 +23650,13 @@ int main(int argc, char** argv) {
                 PW undo_w;
                 int undo_keep = 0;
                 int32_t undo_ple[2] = {-1, -1};
+                int spec_committed_w_seq[strata::core::kMaxOverlapStages];
+                int spec_committed_keep[strata::core::kMaxOverlapStages];
+                for (int i = 0; i < strata::core::kMaxOverlapStages; ++i) {
+                    spec_committed_w_seq[i] = -1;
+                    spec_committed_keep[i] = 0;
+                }
+                int undo_clobber_from = -1;
                 int chain_kind = 0;      // 1: after an on-path verdict (A's drafts forced); 2: fresh (A's drafts from it)
                 bool early_used = false;
                 bool b_done = false;     // B has been made from the chain in flight
@@ -23687,6 +23710,7 @@ int main(int argc, char** argv) {
                     pl_trace += b;
                 };
                 auto pump0 = [&](PW& w, bool& progressed) -> bool {   // pump every front stage of w currently in flight
+                    if (w.fl_mask == 0u) return true;
                     for (int st = 0; st < pl_nf; ++st) {
                         if ((w.fl_mask & (1u << st)) == 0u) continue;
                         strata::core::Verifier& v = VF(st, w);
@@ -23988,37 +24012,69 @@ int main(int argc, char** argv) {
                         pl_overlap ? strata::core::pl_undoable_stage_mask(doomed_mask, D.fl_mask) : (D.fl_mask == 0u ? doomed_mask : 0u);
                     for (int st = 0; st < pl_nf; ++st) {
                         if ((ready & (1u << st)) == 0u) continue;
+                        const bool bonus_undo_skip =
+#if !defined(STRATA_GPU_METAL)
+                            osp_bonus_undo_skip && st < strata::core::kMaxOverlapStages && undo_keep > 0 &&
+                            undo_w.seq == spec_committed_w_seq[st] && undo_keep == spec_committed_keep[st];
+#else
+                            false;
+#endif
                         PlSnap& sn = pl_snaps[(size_t) st];
                         {
                             const strata::core::OnDevice on(sn.dev);
-                            if (cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
+                            if (pl_snap_overlap && sn.ev[D.seq & 1] != nullptr) {
+                                (void) cudaStreamWaitEvent(pl_stream[(size_t) st], sn.ev[D.seq & 1], 0);
+                            }
+                            if (!bonus_undo_skip &&
+                                cudaMemcpyAsync(sn.state, sn.buf[pl_snap_overlap ? (undo_w.seq & 1) : 0], sn.bytes,
                                                 cudaMemcpyDeviceToDevice, pl_stream[(size_t) st]) != cudaSuccess) {
                                 err = "restoring the GDN snapshot failed";
                                 return false;
                             }
                         }
+                        if (st < strata::core::kMaxOverlapStages) {
+                            spec_committed_w_seq[st] = -1;
+                            spec_committed_keep[st] = 0;
+                        }
                         if (st == 0) {
                             ss.ple_prev[0] = undo_ple[0];
                             ss.ple_prev[1] = undo_ple[1];
                         }
-                        if (undo_keep > 0 && !VF(st, undo_w).pl_commit_async(undo_keep, err)) return false;   // 0: the window was dropped (stop_skip)
+                        if (undo_keep > 0) {
+#if !defined(STRATA_GPU_METAL)
+                            if (bonus_undo_skip) {
+                                if (!VF(st, undo_w).pl_commit_async_qsa_only(undo_keep, err)) return false;
+                            } else
+#endif
+                            if (!VF(st, undo_w).pl_commit_async(undo_keep, err)) return false;   // 0: the window was dropped (stop_skip)
+                        }
+                        if (undo_clobber_from >= 0 && undo_keep > undo_clobber_from &&
+                            !VF(st, undo_w).pl_restore_kv(undo_clobber_from, undo_keep, err))
+                            return false;
                         doomed_mask &= ~(1u << st);
                         progressed = true;
                     }
                     if (doomed_mask == 0u && D.fl_mask == 0u) {
                         doomed = false;
+                        undo_clobber_from = -1;
                         ++pl_undo;
                         progressed = true;
                         tre("U", undo_w.seq, undo_keep);
                     }
                     return true;
                 };
+                auto last_adapt_busy = [&]() -> bool {
+                    if (!ajob || (int) ahomes.size() < n_stages) return false;
+                    const size_t li = (size_t) (n_stages - 1);
+                    return a_back_due[li] != 0 || a_in_due[li] != 0 ||
+                           ((astate == AState::CopyBack || astate == AState::SwapIn) && ahomes[li].used);
+                };
                 auto launch_a_front = [&](bool& progressed) -> bool {
                     while (strata::core::pl_front_can_launch_a_mask(A.ready, A.fl_next, A.fl_mask, pl_nf, pl_overlap,
-                                                                    doomed_mask, D.fl_mask)) {
+                                                                    doomed_mask, D.fl_mask, A.done_mask)) {
                         const int st = A.fl_next;
                         if (st == 0 && A.p + A.T > o.max_context) { ending = true; progressed = true; break; }
-                        if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
+                        if (ajob && (pl_overlap ? true : st == 0)) a_gap(st);
                         if (!snap_take(st, A.seq)) { err = "the GDN snapshot failed"; return false; }
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return false;
                         strata::core::pl_mark_front_launched(A.fl_mask, A.fl_next, st);
@@ -24031,7 +24087,8 @@ int main(int argc, char** argv) {
                 };
                 auto launch_a_last = [&](bool& progressed) -> bool {
                     if (!l1_pending && strata::core::pl_last_stage_can_launch_a(ending, A.fl_next, A.finished, A.s1,
-                                                                               pl_nf, pl_overlap)) {
+                                                                               pl_nf, pl_overlap, A.done_mask,
+                                                                               last_adapt_busy())) {
                         if (A.finished && chain_kind == 1 && !B.ready) ++pl_late;
                         if (ajob) a_gap(n_stages - 1);
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return false;
@@ -24167,6 +24224,19 @@ int main(int argc, char** argv) {
                         bool more = false;   // the chain goes on: another step was asked for
                         if (!b_done && (chain_kind == 1 || early_used)) {
                             const int base = A.T - 1;                    // B's row 0: the guess of A's bonus
+                            int prefix_k = -1;
+                            float prefix_p = 0.0f;
+                            if (osp_prefix_branch && !A.sfx && chain_kind == 1 && pl_agree && A.T >= 2) {
+                                float p_pre = 1.0f;
+                                for (int i = 0; i < A.T - 1 && i < k; ++i) {
+                                    if (oc[i] != A.tok[i + 1]) {
+                                        prefix_k = i;
+                                        prefix_p = p_pre * op[i];
+                                        break;
+                                    }
+                                    p_pre *= op[i];
+                                }
+                            }
                             // the estimate that A is accepted whole (-1: the forced chain disagrees with A's drafts)
                             auto a_whole = [&]() {
                                 float pa = 1.0f;
@@ -24186,21 +24256,23 @@ int main(int argc, char** argv) {
                                 return pa;
                             };
                             const int chain_cap = strata::kernels::kVerifyNarrowT - 1;   // the outputs a chain has graphs for
+                            const int eff_base = prefix_k >= 0 ? prefix_k : base;
                             bool decided = false;
                             if (!lazy) {
-                                decided = r == 1 || k >= base + S_mtp;
-                                if (!decided && k > base + 1 && req_spec_min_p > 0.0)
-                                    for (int j = base + 1; j < k; ++j)
+                                decided = r == 1 || k >= eff_base + S_mtp;
+                                if (!decided && k > eff_base + 1 && req_spec_min_p > 0.0)
+                                    for (int j = eff_base + 1; j < k; ++j)
                                         if (op[j] < (float) req_spec_min_p) { decided = true; break; }
                             } else if (A.sfx) {
                                 decided = true;   // a lookup window's bonus is not the chain's: nothing more to ask of it
-                            } else if (k > base) {
+                            } else if (k > eff_base) {
                                 bool cut = false;   // a draft below spec_min_p ends B (the serial loop's rule)
                                 if (req_spec_min_p > 0.0)
-                                    for (int j = base + 1; j < k; ++j)
+                                    for (int j = eff_base + 1; j < k; ++j)
                                         if (op[j] < (float) req_spec_min_p) { cut = true; break; }
-                                decided = cut || k >= base + S_mtp || k >= chain_cap ||
-                                          !gate_pass(std::max(0.0f, a_whole()) * op[base], false);
+                                const float p_on_est = prefix_k >= 0 ? prefix_p : std::max(0.0f, a_whole()) * op[base];
+                                decided = cut || k >= eff_base + S_mtp || k >= chain_cap ||
+                                          !gate_pass(p_on_est, false);
                             } else if (r == 1) {
                                 // a fresh A that took every draft: B's row 0 is one step on, wanted only while A's own
                                 // chance can still pass the gate
@@ -24214,16 +24286,43 @@ int main(int argc, char** argv) {
                                 idle_progressed = true;
                             }
                             if (decided) {
-                                float pa = a_whole();
-                                if (pa < 0.0f) { pa = 0.0f; ++pl_disagree; }
-                                if (!A.sfx) make_b(oc, op, base, k, pa);   // a lookup window's bonus is not the chain's
+                                if (prefix_k >= 0) {
+                                    B = PW{};
+                                    if (prefix_k < std::min(k, chain_cap)) {
+                                        B.seq = A.seq + 1;
+                                        B.p = A.p + prefix_k + 1;
+                                        B.tok[0] = oc[prefix_k];
+                                        const int avail = std::min(k, chain_cap);
+                                        constexpr int kMaxBranchT = (int) (sizeof(B.tok) / sizeof(B.tok[0]));
+                                        B.T = std::min(t_rule(op, prefix_k + 1, avail), kMaxBranchT);
+                                        for (int i = 1; i < B.T; ++i) {
+                                            B.tok[i] = oc[prefix_k + i];
+                                            B.prob[i - 1] = op[prefix_k + i];
+                                        }
+                                        B.p_on = prefix_p;
+                                        B.row = cal_row(B.p_on, false);
+                                        B.go = gate_pass(B.p_on, false);
+                                        B.a_keep = prefix_k;
+                                        if (force_miss > 0 && ++pl_fm % force_miss == 0) B.tok[0] = B.tok[0] == 0 ? 1 : 0;
+                                        B.ready = true;
+                                        B.made = true;
+                                    }
+                                } else {
+                                    float pa = a_whole();
+                                    if (pa < 0.0f) { pa = 0.0f; ++pl_disagree; }
+                                    if (!A.sfx) make_b(oc, op, base, k, pa);   // a lookup window's bonus is not the chain's
+                                }
                                 // stage B now (its PLE rows from the tokens before it as they will be once A is
-                                // committed whole), so its launch behind A is only the graph launch (never while a
+                                // committed), so its launch behind A is only the graph launch (never while a
                                 // rollback is pending: B's verifier is the one the undo commit reads)
-                                if (B.ready && B.go && pl_prestage && !VF(0, B).in_flight() && !doomed) {
+                                if (B.ready && B.go && pl_prestage && !doomed) {
                                     int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
-                                    for (int i = 0; i < A.T; ++i) { prev[0] = prev[1]; prev[1] = A.tok[i]; }
-                                    if (!VF(0, B).prestage(B.T, B.tok, B.p, prev, err)) return die(err);
+                                    const int a_n = B.a_keep >= 0 ? (B.a_keep + 1) : A.T;
+                                    for (int i = 0; i < a_n; ++i) { prev[0] = prev[1]; prev[1] = A.tok[i]; }
+                                    if (!VF(0, B).in_flight() && !VF(0, B).prestage(B.T, B.tok, B.p, prev, err)) return die(err);
+                                    if (pl_overlap && !l1_pending && !V1(B).in_flight() &&
+                                        !V1(B).prestage(B.T, B.tok, B.p, prev, err))
+                                        return die(err);
                                 }
                                 b_done = true;
                                 idle_progressed = true;
@@ -24256,7 +24355,7 @@ int main(int argc, char** argv) {
                             idle_progressed = true;
                             break;
                         }
-                        if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
+                        if (ajob && (pl_overlap ? true : st == 0)) a_gap(st);
                         PlSnap& sn = pl_snaps[(size_t) st];
                         cudaStream_t cs = pl_stream[(size_t) st];
                         {
@@ -24270,9 +24369,14 @@ int main(int argc, char** argv) {
                             undo_ple[0] = ss.ple_prev[0];
                             undo_ple[1] = ss.ple_prev[1];
                         }
-                        if (!VF(st, A).pl_commit_async(A.T, err, !pl_overlap) || !snap_take(st, B.seq) ||
+                        const int a_commit_n = B.a_keep >= 0 ? (B.a_keep + 1) : A.T;
+                        if (!VF(st, A).pl_commit_async(a_commit_n, err, !pl_overlap) || !snap_take(st, B.seq) ||
                             !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
                             return die(err.empty() ? std::string("the GDN snapshot failed") : err);
+                        if (st < strata::core::kMaxOverlapStages) {
+                            spec_committed_w_seq[st] = A.seq;
+                            spec_committed_keep[st] = a_commit_n;
+                        }
                         A.com |= 1u << st;
                         strata::core::pl_mark_front_launched(B.fl_mask, B.fl_next, st);
                         if (st == 0) {
@@ -24319,6 +24423,7 @@ int main(int argc, char** argv) {
                                 D = B;
                                 undo_w = A;
                                 undo_keep = 0;
+                                undo_clobber_from = -1;
                                 doomed_mask = undo_w.com & strata::core::pl_doomed_stage_mask(D.fl_next);
                             }
                             B = PW{};
@@ -24351,9 +24456,10 @@ int main(int argc, char** argv) {
                     else if (stop_req.load()) finish = "cancel";
                     const bool last = nf || eos || produced_n >= cap_now() || stop_req.load();
                     if (!pl_overlap || last) std::fflush(stdout);
-                    const bool on = !nf && B.launched && a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
+                    const int want_a = B.a_keep >= 0 ? B.a_keep : (A.T - 1);
+                    const bool on = !nf && B.launched && a == want_a && B.tok[0] == outp[(size_t) want_a];
                     if (B.made) {   // the gate's calibration: would B have been on the path, by its estimate p_on
-                        const bool would = a == A.T - 1 && B.tok[0] == outp[(size_t) A.T - 1];
+                        const bool would = a == want_a && B.tok[0] == outp[(size_t) want_a];
                         const int bin = std::min(9, std::max(0, (int) (B.p_on * 10.0f)));
                         cal_n[bin] += 1;
                         cal_on[bin] += would ? 1 : 0;
@@ -24414,7 +24520,8 @@ int main(int argc, char** argv) {
                                 nB.made = true;
                             }
                         }
-                        const bool need_l1 = strata::core::pl_b_ready_for_verdict_l1(pl_overlap, B.s1, B.fl_next, pl_nf);
+                        const bool need_l1 = strata::core::pl_b_ready_for_verdict_l1(
+                            pl_overlap, B.s1, B.fl_next, pl_nf, B.done_mask, last_adapt_busy());
                         auto launch_l1_sync = [&]() -> bool {
                             if (ajob) a_gap(n_stages - 1);
                             if (!V1(B).pl_launch(B.T, B.tok, B.p, err)) return false;
@@ -24430,7 +24537,9 @@ int main(int argc, char** argv) {
                             chain_n = std::min(strata::kernels::kVerifyNarrowT - 1, lazy ? B.T : B.T + S_mtp - 1);
                             ++pl_chains;
                             pl_steps += chain_n;
-                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, B.tok + 1, B.T - 1, chain_n, chain_n, err))
+                            const int32_t* force_tok = (osp_prefix_branch && pl_agree) ? nullptr : (B.tok + 1);
+                            const int force_n = (osp_prefix_branch && pl_agree) ? 0 : (B.T - 1);
+                            if (!mtp.chain_launch(A.T, outp.data(), A.p, a, force_tok, force_n, chain_n, chain_n, err))
                                 return false;
                             chain_kind = 1;
                             prev_chain_ready = 0;
@@ -24454,7 +24563,7 @@ int main(int argc, char** argv) {
                             // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
                             // after it)
                             for (int st = 0; st < pl_nf; ++st)
-                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err)) return die(err);
+                                if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err)) return die(err);
                             A = B;
                             B = nB;
                         } else {
@@ -24479,7 +24588,7 @@ int main(int argc, char** argv) {
                                 const bool ch_ok = launch_chain1();
                                 if (need_l1) std::fflush(stdout);
                                 for (int st = 0; st < pl_nf; ++st)
-                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err, false)) {
+                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err, false)) {
                                         if (l1_pending) settle_l1();
                                         return die(err);
                                     }
@@ -24504,11 +24613,10 @@ int main(int argc, char** argv) {
                                 if (!V1(A).pl_commit_async(a + 1, err, false)) return die(err);
                             }
                             early_used = false;
-                            // A accepted whole: its commit on the front stages B has not reached yet (B, now A, runs there
-                            // after it)
+                            // A accepted on path: commit unreached front stages (with B.a_keep == a, a + 1 == B.a_keep + 1)
                             if (!front_done) {
                                 for (int st = 0; st < pl_nf; ++st)
-                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(A.T, err, false))
+                                    if ((A.com & (1u << st)) == 0 && !VF(st, A).pl_commit_async(a + 1, err, false))
                                         return die(err);
                             }
                             A = B;
@@ -24531,6 +24639,7 @@ int main(int argc, char** argv) {
                             D = B;
                             undo_w = A;
                             undo_keep = a + 1;
+                            undo_clobber_from = (D.a_keep >= 0) ? (D.a_keep + 1) : -1;
                             doomed_mask = undo_w.com & strata::core::pl_doomed_stage_mask(D.fl_next);
                         }
                         // B is D now (or dropped): never pump it twice (whichever copy saw the window complete first
@@ -24577,6 +24686,7 @@ int main(int argc, char** argv) {
                             D = B;
                             undo_w = A;
                             undo_keep = a + 1;
+                            undo_clobber_from = (D.a_keep >= 0) ? (D.a_keep + 1) : -1;
                             doomed_mask = undo_w.com & strata::core::pl_doomed_stage_mask(D.fl_next);
                         }
                         // B is D now (or dropped): never pump it twice

@@ -29,7 +29,8 @@ inline bool pl_overlap_allowed(bool overlap_asked, bool pipe, int pipeline_windo
 }
 
 inline bool pl_front_can_launch_a_mask(bool a_ready, int a_fl_next, uint32_t a_fl_mask, int pl_nf, bool pl_overlap,
-                                       uint32_t doomed_mask, uint32_t d_fl_mask) noexcept {
+                                       uint32_t doomed_mask, uint32_t d_fl_mask,
+                                       uint32_t a_done_mask = ~0u) noexcept {
     if (!a_ready || a_fl_next < 0 || a_fl_next >= pl_nf) return false;
     if (!pl_overlap) return doomed_mask == 0u && d_fl_mask == 0u && a_fl_mask == 0u;
     const uint32_t bit = 1u << a_fl_next;
@@ -37,12 +38,17 @@ inline bool pl_front_can_launch_a_mask(bool a_ready, int a_fl_next, uint32_t a_f
     // Under overlapped hand-off, fresh A (next seq) shares parity with doomed D: stage st writes boundary st->st+1
     // (hflag_out / hand-off buffer), so wait until D is no longer in flight on stage st+1.
     if (a_fl_next + 1 < pl_nf && (d_fl_mask & (1u << (a_fl_next + 1))) != 0u) return false;
+    // 1-stage-ahead sliding launch: stage st >= 2 waits until st-2 has finished so only one stage ahead of the
+    // active stage waits on its hand-off flag, keeping stages 2..N-1 idle for --adapt-async and avoiding multi-stage
+    // wait_handoff PCIe polling.
+    if (a_fl_next >= 2 && (a_done_mask & (1u << (a_fl_next - 2))) == 0u) return false;
     return true;
 }
 
 inline bool pl_front_can_launch_a(bool a_ready, int a_fl_next, uint32_t a_fl_mask, int pl_nf, bool pl_overlap,
-                                  bool doomed) noexcept {
-    return pl_front_can_launch_a_mask(a_ready, a_fl_next, a_fl_mask, pl_nf, pl_overlap, doomed ? ~0u : 0u, 0u);
+                                  bool doomed, uint32_t a_done_mask = ~0u) noexcept {
+    return pl_front_can_launch_a_mask(a_ready, a_fl_next, a_fl_mask, pl_nf, pl_overlap, doomed ? ~0u : 0u, 0u,
+                                      a_done_mask);
 }
 
 inline bool pl_front_can_launch_b_mask(bool b_ready, int b_fl_next, uint32_t b_fl_mask, uint32_t a_done_mask, int pl_nf,
@@ -78,13 +84,17 @@ inline bool pl_stage_stream_high_prio(bool high_prio_on, int st, bool is_hip, bo
 }
 
 inline bool pl_last_stage_can_launch_a(bool ending, int a_fl_next, bool a_finished, bool a_s1, int pl_nf,
-                                       bool pl_overlap) noexcept {
+                                       bool pl_overlap, uint32_t a_done_mask = ~0u,
+                                       bool defer_for_adapt = false) noexcept {
     if (ending || a_s1) return false;
-    return pl_overlap ? (a_fl_next == pl_nf) : a_finished;
+    if (!pl_overlap || defer_for_adapt) return a_finished;
+    return a_fl_next == pl_nf && (pl_nf < 2 || (a_done_mask & (1u << (pl_nf - 2))) != 0u);
 }
 
-inline bool pl_b_ready_for_verdict_l1(bool pl_overlap, bool b_s1, int b_fl_next, int pl_nf) noexcept {
-    return pl_overlap && !b_s1 && b_fl_next == pl_nf;
+inline bool pl_b_ready_for_verdict_l1(bool pl_overlap, bool b_s1, int b_fl_next, int pl_nf,
+                                      uint32_t b_done_mask = ~0u, bool defer_for_adapt = false) noexcept {
+    if (defer_for_adapt) return false;
+    return pl_overlap && !b_s1 && b_fl_next == pl_nf && (pl_nf < 2 || (b_done_mask & (1u << (pl_nf - 2))) != 0u);
 }
 
 inline void pl_mark_front_launched(uint32_t& fl_mask, int& fl_next, int st) noexcept {

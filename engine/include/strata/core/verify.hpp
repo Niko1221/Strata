@@ -450,6 +450,10 @@ public:
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
     bool pl_commit_async(int n_keep, std::string& err, bool flush = true);
+    void set_pl_self_commit(bool on) { pl_self_commit_ = on; }
+    void set_retain_qsa_kv(bool on) { retain_qsa_kv_ = on; }
+    bool pl_commit_async_qsa_only(int n_keep, std::string& err, bool flush = true);
+    bool pl_restore_kv(int from_row, int keep_rows, std::string& err);
     /// Fold another verifier's counters and GPU profile into this one's (the two verifiers of one stage report once).
     void absorb_stats(Verifier& o);
     /// The watchdog's line for a pipelined verifier: in flight, layers served, the GPU's ring and flags, its events.
@@ -648,6 +652,13 @@ private:
     bool pl_R_copy_ = false;
     bool fl_active_ = false, fl_prof_ = false, fl_ple_ = false, commit_live_ = false, pl_prestaged_ = false,
          sentinel_armed_ = false;
+    cudaGraphExec_t nogdn_commit_exec_ = nullptr;
+    float* kcur_L_ = nullptr;
+    float* vcur_L_ = nullptr;
+    int64_t kcur_L_slots_ = 0;
+    bool pl_self_commit_ = false;
+    bool retain_qsa_kv_ = false;
+    bool pl_nogdn_req_ = false;
     int fl_T_ = 0;
     int64_t fl_k_ = 0, fl_total_ = 0;
     double fl_since_ms_ = 0, fl_flush_ms_ = 0, fl_launch_ms_ = 0;

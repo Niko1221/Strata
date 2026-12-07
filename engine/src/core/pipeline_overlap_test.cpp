@@ -58,27 +58,39 @@ void test_4stage_overlapped_order_and_verdict() {
     SimWindow b{};
     a.ready = true;
 
+    // 1-stage-ahead sliding launch: at t=0 only stages 0 and 1 launch; stage 2 waits until st=0 completes.
     std::vector<int> a_order;
-    while (pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false)) {
+    while (pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask)) {
         const int st = a.fl_next;
         a_order.push_back(st);
         pl_mark_front_launched(a.fl_mask, a.fl_next, st);
     }
-    check(a_order == std::vector<int>({0, 1, 2}), "A launches front stages 0->1->2 back-to-back");
-    check(a.fl_mask == 0x7u && a.fl_next == 3, "A tracks all 3 front stages in flight");
-    check(pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true),
-          "V1(A) may launch once st=2 zeroes out hflag");
-    a.s1 = true;
-    check(!pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true), "V1(A) launches once");
+    check(a_order == std::vector<int>({0, 1}), "A launches sliding window stages 0->1 initially");
+    check(a.fl_mask == 0x3u && a.fl_next == 2, "A tracks front stages 0 and 1 in flight");
+    check(!pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask),
+          "st=2 holds until st=0 finishes (1-stage-ahead sliding launch)");
 
     // B becomes ready before A finishes stage 0: B must wait on st=0 until A finishes st=0.
     b.ready = true;
     check(!pl_front_can_launch_b(b.ready, b.fl_next, b.fl_mask, a.done_mask, kFront, 100, true, false, false),
           "B cannot launch st=0 before A completes st=0");
 
-    // A completes front stages 0 and 1, not yet 2.
+    // A completes st=0 -> st=2 unlocks; st=3 (V1) still waits until st=1 finishes.
     check(!pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 0, kFront), "A not finished after st=0");
-    check(!pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 1, kFront), "A not finished after st=1");
+    check(pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask),
+          "st=2 unlocks once st=0 finishes");
+    a_order.push_back(a.fl_next);
+    pl_mark_front_launched(a.fl_mask, a.fl_next, a.fl_next);
+    check(a_order == std::vector<int>({0, 1, 2}) && a.fl_next == 3, "A launches st=2 after st=0 finishes");
+    check(!pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true, a.done_mask),
+          "V1(A) holds while st=1 has not completed yet");
+
+    // A completes st=1 -> V1(A) unlocks even while st=2 is still in flight.
+    check(!pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 1, kFront), "A not finished after st=1 (st=2 in flight)");
+    check(pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true, a.done_mask),
+          "V1(A) may launch once st=1 completes and st=2 zeroes out hflag");
+    a.s1 = true;
+    check(!pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true, a.done_mask), "V1(A) launches once");
 
     // If A's verdict is already ready (a_s1_done == true), B must never pre-launch.
     check(!pl_front_can_launch_b(b.ready, b.fl_next, b.fl_mask, a.done_mask, kFront, 100, true, false, true),
@@ -108,7 +120,7 @@ void test_4stage_overlapped_order_and_verdict() {
 
     check(!pl_mark_front_done(b.fl_mask, b.done_mask, b.fr, 1, kFront), "B not finished after st=1");
     check(b.fl_mask == 0u && a.com == 0x3u, "B clears b_fl_mask after st=1; A speculative commit mask has 0,1");
-    check(!pl_b_ready_for_verdict_l1(true, b.s1, b.fl_next, kFront),
+    check(!pl_b_ready_for_verdict_l1(true, b.s1, b.fl_next, kFront, b.done_mask),
           "V1(B) must NOT launch while B.fl_next < 3 (st=2 hflag not zeroed yet)");
 
     // A completes front stage 2 -> A is finished, now B launches stage 2.
@@ -123,7 +135,9 @@ void test_4stage_overlapped_order_and_verdict() {
     pl_mark_front_launched(b.fl_mask, b.fl_next, 2);
     check(b_order == std::vector<int>({0, 1, 2}), "B launched front stages 0->1->2 sequentially");
     check(b.fl_next == 3 && a.com == 0x7u, "B has launched all 3 front stages");
-    check(pl_b_ready_for_verdict_l1(true, b.s1, b.fl_next, kFront),
+    check(!pl_b_ready_for_verdict_l1(true, b.s1, b.fl_next, kFront, 0x1u),
+          "need_l1 requires B st=1 done before launching V1(B)");
+    check(pl_b_ready_for_verdict_l1(true, b.s1, b.fl_next, kFront, b.done_mask),
           "on-path verdict can now launch V1(B) concurrently with MTP chain");
 }
 
@@ -132,11 +146,14 @@ void test_partial_spec_depth_and_ooo_done() {
     SimWindow a{};
     SimWindow b{};
     a.ready = true;
-    while (pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false))
+    while (pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask))
         pl_mark_front_launched(a.fl_mask, a.fl_next, a.fl_next);
-    // Out-of-order host completion polling: st=2, then st=0, then st=1.
-    check(!pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 2, kFront) && a.fr == 0, "fr holds at 0 until st=0 done");
-    check(!pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 0, kFront) && a.fr == 1, "fr advances to 1");
+    // st=0 completes -> st=2 launches; out-of-order completion st=2 before st=1.
+    check(!pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 0, kFront) && a.fr == 1, "fr advances to 1 after st=0");
+    check(pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask),
+          "st=2 launches after st=0 completes");
+    pl_mark_front_launched(a.fl_mask, a.fl_next, a.fl_next);
+    check(!pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 2, kFront) && a.fr == 1, "fr holds at 1 until st=1 done");
     check(pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 1, kFront) && a.fr == 3, "fr jumps cleanly to 3");
 
     // STRATA_PIPELINE_SPEC_DEPTH=1: B launches st=0 only ahead of A's verdict.
@@ -147,23 +164,26 @@ void test_partial_spec_depth_and_ooo_done() {
         ++launched;
     }
     check(launched == 1 && b.fl_next == 1 && b.fl_mask == 0x1u, "spec_depth=1 limits B to front stage 0");
-    check(!pl_b_ready_for_verdict_l1(true, b.s1, b.fl_next, kFront),
+    check(!pl_b_ready_for_verdict_l1(true, b.s1, b.fl_next, kFront, b.done_mask),
           "need_l1 is false when spec_depth capped B before st=2");
 
-    // Promoted B -> next A launches all remaining front stages 1->2 back-to-back even with st=0 still in flight.
+    // Promoted B -> next A launches st=1 immediately, holds st=2 until st=0 completes, and holds V1 until st=1 completes.
     a = b;
-    check(pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false) && a.fl_next == 1,
+    check(pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask) && a.fl_next == 1,
           "promoted window continues at front stage 1");
-    std::vector<int> rem_order;
-    while (pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false)) {
-        const int st = a.fl_next;
-        rem_order.push_back(st);
-        pl_mark_front_launched(a.fl_mask, a.fl_next, st);
-    }
-    check(rem_order == std::vector<int>({1, 2}), "promoted B->A launches remaining front stages 1->2 back-to-back");
-    check(a.fl_mask == 0x7u && a.fl_next == 3 &&
-              pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true),
-          "V1(promoted B) launches once remaining front stages 1,2 have zeroed flags");
+    pl_mark_front_launched(a.fl_mask, a.fl_next, a.fl_next);
+    check(!pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask),
+          "promoted B->A waits on st=2 until st=0 completes");
+    pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 0, kFront);
+    check(pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront, true, false, a.done_mask),
+          "promoted B->A launches st=2 after st=0 completes");
+    pl_mark_front_launched(a.fl_mask, a.fl_next, a.fl_next);
+    check(!pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true, a.done_mask),
+          "V1(promoted B) waits until st=1 completes");
+    pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 1, kFront);
+    check(a.fl_mask == 0x4u && a.fl_next == 3 &&
+              pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true, a.done_mask),
+          "V1(promoted B) launches once st=1 completes and st=2 has zeroed hflag");
 }
 
 void test_multistage_rollback_and_non_overlap() {
@@ -342,14 +362,23 @@ void test_per_stage_rollback_and_masks() {
         check(doomed_mask == 0u && d_fl_mask == 0u, "doomed cleared after st=2 undo");
 
         std::vector<int> rem;
-        while (pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, true, doomed_mask, d_fl_mask)) {
+        while (pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, true, doomed_mask, d_fl_mask,
+                                          a.done_mask)) {
             const int st = a.fl_next;
             rem.push_back(st);
             pl_mark_front_launched(a.fl_mask, a.fl_next, st);
         }
-        check(rem == std::vector<int>({1, 2}), "A completes remaining front stages 1->2");
-        check(pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true),
-              "V1(A) launches once st=2 launches");
+        check(rem == std::vector<int>({1}), "A launches st=1; st=2 holds while st=0 is still in flight");
+        pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 0, kFront);
+        check(pl_front_can_launch_a_mask(a.ready, a.fl_next, a.fl_mask, kFront, true, doomed_mask, d_fl_mask,
+                                         a.done_mask),
+              "A unlocks st=2 after st=0 completes");
+        pl_mark_front_launched(a.fl_mask, a.fl_next, a.fl_next);
+        check(!pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true, a.done_mask),
+              "V1(A) holds until st=1 completes");
+        pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 1, kFront);
+        check(pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront, true, a.done_mask),
+              "V1(A) launches once st=1 finishes and st=2 zeroed hflag");
     }
 
     // 4-stage rollback with D in flight on stage 1 (d_fl_mask = 0b010, after st=0 undo doomed_mask = 0b010).
@@ -367,6 +396,80 @@ void test_per_stage_rollback_and_masks() {
     }
 }
 
+void test_sliding_launch_and_adapt_defer_invariants() {
+    // 3-stage split (pl_nf = 2): t=0 launches stages 0 & 1; V1 (st=2) waits until st=0 completes.
+    {
+        constexpr int kFront3 = 2;
+        SimWindow a{};
+        a.ready = true;
+        std::vector<int> order;
+        while (pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, kFront3, true, false, a.done_mask)) {
+            order.push_back(a.fl_next);
+            pl_mark_front_launched(a.fl_mask, a.fl_next, a.fl_next);
+        }
+        check(order == std::vector<int>({0, 1}) && a.fl_next == 2, "3-stage A launches st=0,1 at t=0");
+        check(!pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront3, true, a.done_mask, false),
+              "3-stage V1 holds until st=0 completes");
+        pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, 0, kFront3);
+        check(pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, kFront3, true, a.done_mask, false),
+              "3-stage V1 launches as soon as st=0 completes (while st=1 runs)");
+    }
+
+    // a_pl_idle window invariant across 2/3/4 stages: stages >= 2 stay idle while st-2 executes.
+    for (int n_stages : {2, 3, 4}) {
+        const int nf = n_stages - 1;
+        SimWindow a{};
+        a.ready = true;
+        bool saw_idle_before_launch[4] = {true, true, false, false};
+        for (int st = 0; st < nf; ++st) {
+            if (st >= 2) {
+                saw_idle_before_launch[st] = !pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, nf, true, false, a.done_mask);
+            }
+            while (!pl_front_can_launch_a(a.ready, a.fl_next, a.fl_mask, nf, true, false, a.done_mask)) {
+                pl_mark_front_done(a.fl_mask, a.done_mask, a.fr, a.fr, nf);
+            }
+            pl_mark_front_launched(a.fl_mask, a.fl_next, st);
+        }
+        for (int st = 2; st < nf; ++st) {
+            check(saw_idle_before_launch[st], "sliding launch keeps stages >= 2 idle prior to st-2 completion");
+        }
+        if (n_stages >= 3) {
+            check(!pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, nf, true, a.done_mask, false),
+                  "last stage >= 2 waits idle until stage n_stages-3 completes");
+        } else {
+            check(pl_last_stage_can_launch_a(false, a.fl_next, a.finished, a.s1, nf, true, a.done_mask, false),
+                  "2-stage V1 overlaps with stage 0 when adapt is not deferring");
+        }
+    }
+
+    // defer_for_adapt=true defers last-stage A and verdict V1(B) on both 2-stage and 4-stage splits.
+    for (int nf : {1, 3}) {
+        check(!pl_last_stage_can_launch_a(false, nf, false, false, nf, true, ~0u, true),
+              "defer_for_adapt blocks overlapped V1(A) until a_finished=true");
+        check(pl_last_stage_can_launch_a(false, nf, true, false, nf, true, ~0u, true),
+              "defer_for_adapt allows V1(A) once a_finished=true");
+        check(pl_last_stage_can_launch_a(false, nf, false, false, nf, true, ~0u, false),
+              "overlapped V1(A) allowed when defer_for_adapt=false and done_mask ready");
+        check(!pl_b_ready_for_verdict_l1(true, false, nf, nf, ~0u, true),
+              "defer_for_adapt blocks verdict V1(B) launch");
+        check(pl_b_ready_for_verdict_l1(true, false, nf, nf, ~0u, false),
+              "verdict V1(B) allowed when defer_for_adapt=false and done_mask ready");
+    }
+
+    // Strict !pl_overlap isolation: ignore a_done_mask and defer_for_adapt.
+    for (int nf : {1, 2, 3}) {
+        check(pl_front_can_launch_a_mask(true, 0, 0u, nf, false, 0u, 0u, 0u) ==
+                  pl_front_can_launch_a_mask(true, 0, 0u, nf, false, 0u, 0u, ~0u),
+              "!pl_overlap front launch ignores a_done_mask");
+        check(!pl_last_stage_can_launch_a(false, nf, false, false, nf, false, ~0u, false),
+              "!pl_overlap never launches V1 before a_finished");
+        check(pl_last_stage_can_launch_a(false, nf, true, false, nf, false, 0u, true),
+              "!pl_overlap launches V1 on a_finished regardless of done_mask/defer");
+        check(!pl_b_ready_for_verdict_l1(false, false, nf, nf, ~0u, false),
+              "!pl_overlap never pre-launches V1(B)");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -376,6 +479,7 @@ int main() {
     test_multistage_rollback_and_non_overlap();
     test_backend_adaptive_defaults();
     test_per_stage_rollback_and_masks();
+    test_sliding_launch_and_adapt_defer_invariants();
     std::printf("pipeline_overlap_test: %d checks passed\n", g_checks);
     return 0;
 }

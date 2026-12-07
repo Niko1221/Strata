@@ -155,6 +155,10 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
 /// `drop` (mapped, may be null): a test hook - nonzero leaves the flag down, as if the publish were lost.
 void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
                      uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop = nullptr);
+/// Inverse of handoff_publish: unpack [R | bo | inj2] from mapped hand-off memory into three device buffers in one
+/// vectorized launch instead of three separate copy_from_mapped launches.
+void handoff_unpack(float* R, float* bo, float* inj2, const float* hin, int64_t nr, int64_t nb, int64_t ni,
+                    void* stream);
 /// The reading stage's hand-off wait, bounded: spin until *flag >= value, or after timeout_ns (0: no bound) set
 /// *err = 1 (mapped) and return, so the window's graph completes and the host fails the window cleanly.
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream);

@@ -2165,14 +2165,15 @@ __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t valu
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     unsigned sleep_ns = 100u;
 #endif
+    unsigned iter = 0u;
     while (*flag < value) {
 #if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
         __nanosleep(sleep_ns);
-        if (sleep_ns < 1000u) sleep_ns = sleep_ns < 500u ? (sleep_ns << 1) : 1000u;
+        if (sleep_ns < 4000u) sleep_ns = sleep_ns < 2000u ? (sleep_ns << 1) : 4000u;
 #else
         strata_spin_pause();
 #endif
-        if (timeout_ns && strata_now_ns() - t0 > timeout_ns) {
+        if (timeout_ns && (++iter & 255u) == 0u && strata_now_ns() - t0 > timeout_ns) {
             *(volatile uint32_t*) err = 1u;
             __threadfence_system();
             return;
@@ -2203,6 +2204,76 @@ __global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, 
     }
 }
 
+__global__ void handoff_publish_f4_kernel(float* dst, const float4* __restrict__ a4, int64_t na4,
+                                          const float4* __restrict__ b4, int64_t nb4, const float4* __restrict__ c4,
+                                          int64_t nc4, uint32_t* counter, uint32_t* flag,
+                                          const volatile uint32_t* drop) {
+    const int64_t n4 = na4 + nb4 + nc4;
+#if defined(__HIPCC__)
+    typedef float f4_t __attribute__((ext_vector_type(4)));
+    f4_t* __restrict__ dst4 = reinterpret_cast<f4_t*>(dst);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = i < na4 ? a4[i] : i < na4 + nb4 ? b4[i - na4] : c4[i - na4 - nb4];
+        const f4_t vec = {v.x, v.y, v.z, v.w};
+        __builtin_nontemporal_store(vec, dst4 + i);
+    }
+#else
+    float4* __restrict__ out4 = reinterpret_cast<float4*>(dst);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = i < na4 ? a4[i] : i < na4 + nb4 ? b4[i - na4] : c4[i - na4 - nb4];
+        out4[i] = v;
+    }
+#endif
+    __threadfence_system();   // this thread's stores reach host memory before the block counts itself done
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const uint32_t prev = atomicAdd(counter, 1u);
+        if (prev == gridDim.x - 1) {   // every block's payload is out: raise the next stage's flag
+            *(volatile uint32_t*) counter = 0u;
+            __threadfence_system();
+            if (drop == nullptr || *drop == 0u) {   // test hook (STRATA_TEST_HANDOFF_DROP): a lost publish
+                *(volatile uint32_t*) flag = 1u;
+                __threadfence_system();
+            }
+        }
+    }
+}
+
+__global__ void handoff_unpack_f4_kernel(float4* __restrict__ R4, float4* __restrict__ bo4, float4* __restrict__ inj4,
+                                         const float4* __restrict__ hin4, int64_t nr4, int64_t nb4, int64_t ni4) {
+    const int64_t n4 = nr4 + nb4 + ni4;
+#if defined(__HIPCC__)
+    typedef float f4_t __attribute__((ext_vector_type(4)));
+    const f4_t* __restrict__ h4 = reinterpret_cast<const f4_t*>(hin4);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const f4_t lv = __builtin_nontemporal_load(h4 + i);
+        const float4 v = make_float4(lv[0], lv[1], lv[2], lv[3]);
+        if (i < nr4) R4[i] = v;
+        else if (i < nr4 + nb4) bo4[i - nr4] = v;
+        else inj4[i - nr4 - nb4] = v;
+    }
+#else
+    const volatile float4* __restrict__ h4 = reinterpret_cast<const volatile float4*>(hin4);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+        const float4 v = const_cast<const float4*>(h4)[i];
+        if (i < nr4) R4[i] = v;
+        else if (i < nr4 + nb4) bo4[i - nr4] = v;
+        else inj4[i - nr4 - nb4] = v;
+    }
+#endif
+}
+
+__global__ void handoff_unpack_scalar_kernel(float* __restrict__ R, float* __restrict__ bo, float* __restrict__ inj2,
+                                             const volatile float* hin, int64_t nr, int64_t nb, int64_t ni) {
+    const int64_t n = nr + nb + ni;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
+        const float v = hin[i];
+        if (i < nr) R[i] = v;
+        else if (i < nr + nb) bo[i - nr] = v;
+        else inj2[i - nr - nb] = v;
+    }
+}
+
 // wait_flag_ge, with the GPU's clock as it arrives (t_in) and as it leaves (t_out), either may be null
 __global__ void wait_flag_ge_stamped_kernel(const volatile uint32_t* flag, uint32_t value, volatile unsigned long long* t_in,
                                             volatile unsigned long long* t_out) {
@@ -2225,10 +2296,43 @@ void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int
         std::fprintf(stderr, "handoff_publish: invalid arguments\n");
         std::exit(1);
     }
-    const int64_t nb256 = (n + 255) / 256;
-    const int blocks = (int) (nb256 < 64 ? nb256 : 64);
-    handoff_publish_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, a, na, b, nb, c, nc, counter, flag, drop);
+    const bool f4_ok = ((na & 3) == 0 && (nb & 3) == 0 && (nc & 3) == 0) &&
+                       ((((uintptr_t) dst | (uintptr_t) a | (uintptr_t) b | (uintptr_t) c) & 15u) == 0u);
+    if (f4_ok) {
+        const int64_t n4 = n / 4;
+        const int64_t nb256 = (n4 + 255) / 256;
+        const int blocks = (int) (nb256 < 1 ? 1 : (nb256 < 64 ? nb256 : 64));
+        handoff_publish_f4_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            dst, reinterpret_cast<const float4*>(a), na / 4, reinterpret_cast<const float4*>(b), nb / 4,
+            reinterpret_cast<const float4*>(c), nc / 4, counter, flag, drop);
+    } else {
+        const int64_t nb256 = (n + 255) / 256;
+        const int blocks = (int) (nb256 < 1 ? 1 : (nb256 < 64 ? nb256 : 64));
+        handoff_publish_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, a, na, b, nb, c, nc, counter, flag, drop);
+    }
     check("handoff_publish");
+}
+
+void handoff_unpack(float* R, float* bo, float* inj2, const float* hin, int64_t nr, int64_t nb, int64_t ni,
+                    void* stream) {
+    const int64_t n = nr + nb + ni;
+    if (n <= 0 || hin == nullptr) return;
+    const bool f4_ok = ((nr & 3) == 0 && (nb & 3) == 0 && (ni & 3) == 0) &&
+                       ((((uintptr_t) R | (uintptr_t) bo | (uintptr_t) inj2 | (uintptr_t) hin) & 15u) == 0u);
+    if (f4_ok) {
+        const int64_t n4 = n / 4;
+        const int64_t nb256 = (n4 + 255) / 256;
+        const int blocks = (int) (nb256 < 1 ? 1 : (nb256 < 64 ? nb256 : 64));
+        handoff_unpack_f4_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            reinterpret_cast<float4*>(R), reinterpret_cast<float4*>(bo), reinterpret_cast<float4*>(inj2),
+            reinterpret_cast<const float4*>(hin), nr / 4, nb / 4, ni / 4);
+    } else {
+        const int64_t nb256 = (n + 255) / 256;
+        const int blocks = (int) (nb256 < 1 ? 1 : (nb256 < 64 ? nb256 : 64));
+        handoff_unpack_scalar_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            R, bo, inj2, (const volatile float*) hin, nr, nb, ni);
+    }
+    check("handoff_unpack");
 }
 
 namespace {
