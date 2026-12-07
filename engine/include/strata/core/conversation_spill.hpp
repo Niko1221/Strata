@@ -550,9 +550,10 @@ public:
     /// token counts of the deleted entries.
 #ifdef STRATA_WITH_LOOP
     std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs,
-                                        bool cvec, uint64_t loop_key = 0) {
+                                        bool cvec, uint64_t loop_key = 0, const std::vector<ConversationCheckpoint>& checks = {}) {
 #else
-    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) {
+    std::vector<size_t> drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                                        const std::vector<ConversationCheckpoint>& checks = {}) {
 #endif
         SavedConversation image_live;   // (tokens and pictures only)
         image_live.live.ids = ids;
@@ -561,6 +562,7 @@ public:
 #ifdef STRATA_WITH_LOOP
         image_live.loop_key = loop_key;
 #endif
+        image_live.checkpoints = checks;
         std::lock_guard<std::mutex> lk(mu_);
         std::vector<size_t> out;
         for (size_t i = entries_.size(); i-- > 0;)
@@ -608,8 +610,13 @@ private:
     static bool superseded_by(const Entry& e, const SavedConversation& image) {
         const size_t n = e.live.ids.size();
 #ifdef STRATA_WITH_LOOP
+        if (n != 0 && e.cvec == image.cvec && e.loop_key == image.loop_key &&
+            conversation_rewritten_tail_held(e, image.live.ids, image.live.imgs, image.checkpoints))
+            return true;   // the same conversation, its tail re-rendered by the client
         if (n == 0 || e.cvec != image.cvec || e.loop_key != image.loop_key || n > image.live.ids.size() ||
 #else
+        if (n != 0 && e.cvec == image.cvec && conversation_rewritten_tail_held(e, image.live.ids, image.live.imgs, image.checkpoints))
+            return true;   // the same conversation, its tail re-rendered by the client
         if (n == 0 || e.cvec != image.cvec || n > image.live.ids.size() ||
 #endif
             !std::equal(e.live.ids.begin(), e.live.ids.end(), image.live.ids.begin())) return false;
