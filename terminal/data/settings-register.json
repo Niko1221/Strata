@@ -23688,6 +23688,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_I8_MMA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7289,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "CUDA, sm_86 cards, the Qwen4-35B-A3B build (q4_lite). =1 runs the prompt experts that take our int8 kernels on the int8 tensor cores (tile 6, the same bits), for the K-quant and i-quant format pairs of i8t_pair (include/strata/kernels/i8_expert_rule.hpp). Unset or =0: the dp4a tiles.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_I8_MT",
    "backends": [
     "sycl"
