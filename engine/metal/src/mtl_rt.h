@@ -64,6 +64,7 @@ struct Dispatch {
     const Buffer* indirect = nullptr; // grid from a GPU buffer (3 x uint32 threadgroup counts) at ind_off
     size_t ind_off = 0;
     bool barrier = true;              // run_graph: a buffer memory barrier before this dispatch
+    uint64_t bytes = 0;               // dispatch profile only: bytes the dispatch moves (0: not known)
 };
 
 // Zero-heap-allocation flat dispatch representation (opt-in fast path, avoids per-step std::vector mallocs).
@@ -279,6 +280,22 @@ public:
     double run_icb(const std::vector<Dispatch>& ds, int reps, bool barrier_between);
     // Runs `ds` repeatedly for about `seconds` of wall time: lifts the GPU out of its idle clocks before a timing.
     void warm(const std::vector<Dispatch>& ds, double seconds = 0.3);
+
+    // Dispatch profile: while on, run_graph and run_graph_async run every dispatch as its own command buffer on the main
+    // queue, in order, and wait for all of them (async returns a null token); each dispatch's GPU time is appended here.
+    struct DProf { std::string name; uint64_t bytes; double s; };
+    bool dprof = false;
+    std::vector<DProf> dprof_out;
+
+    // Command-buffer timeline: while cbrec is on, every buffer run_graph / run_graph_async commits is appended to cbrec_out
+    // with cb_tag (the host step that preceded the commit) and host-clock times in seconds (the clock GPUStartTime uses):
+    // t_seen = the host's last return from a GPU wait before the encode began, t_enc / t_commit = encode start / commit,
+    // g0 / g1 = GPU start / end (filled when the buffer is waited on).
+    struct CbRec { const char* tag; double t_seen, t_enc, t_commit, g0, g1; const void* cb; };
+    bool cbrec = false;
+    const char* cb_tag = "";
+    std::vector<CbRec> cbrec_out;
+    static double host_now();
 
     std::string ggml_common_path;                // where strata-quant-common.h (formerly ggml-common.h) is read from
     std::string kernel_dir;                      // where relative kernel paths resolve

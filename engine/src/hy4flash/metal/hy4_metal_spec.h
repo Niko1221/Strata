@@ -744,6 +744,7 @@ public:
         int x = sample_host_row0(samp, tok, rng);
         if (limit <= 0 || !push_emit(x)) { made_out = made; return fwd; }
         auto pcal_fn = [this](float c) { return pcal(c); };
+        r.gap_prev_end = 0;
         for (;;) {
             const int a = (int) tok.size() - 1;
             fwd = a;
@@ -753,6 +754,7 @@ public:
             if (a + Kd + 2 >= max_ctx) Kd = max_ctx - a - 3;
             const bool use_plain = plain_left > 0 || Kd < 1 || !d.can_draft(a, Kd);
             if (use_plain) {
+                r.gap_prev_end = 0;
                 if (plain_left > 0) { --plain_left; ++S.plain_mode_iters; if (plain_left == 0) { probing = true; win.clear(); ++S.probes; } }
                 int nx = 0;
                 if (!plain_step(tok, a, nx, err, samp, rng)) { finish = "error"; break; }
@@ -765,6 +767,11 @@ public:
                 continue;
             }
             const double td0 = now_s();
+            if (r.gaps_on) {
+                r.gaps_take(false);  // whatever ran since the last spec iteration
+                r.cx.cbrec = true;
+                r.cx.cb_tag = "draft";
+            }
             TreeSpec tr;
             const float ecut = (cfg.adaptive && cfg.cut < 0 && !cfg.sabotage) ? cfg.early_cut : 0.f;
             if (!d.draft_tree(a, tok[a], Kd, tr, node_conf, node_reach, samp, &tok, rng, prob_mode ? &node_qdist : nullptr, ecut, cfg.tree && !cfg.sabotage, pcal_fn)) {
@@ -805,6 +812,7 @@ public:
                 tp = tp > 0 ? 0.8 * tp + 0.2 * dtp : dtp;
                 S.t_plain += dtp;
                 ++S.plain_after_draft;
+                if (r.gaps_on) { r.gaps_take(false); r.cx.cbrec = false; }
                 fwd = a + 1;
                 ++S.hist[0];
                 note_iter((now_s() - ti0) * 1000.0, 1, true);
@@ -818,6 +826,12 @@ public:
                 if (tr.parent[i] != i - 1) { is_branched = true; break; }
             if (is_branched) ++S.tree_steps;
             const double tv0 = now_s(), g0 = r.gpu_total, e0 = r.t_engram_wait;
+            const bool kp = r.kprof_n > 0 && S.spec_iters % r.kprof_n == 0;
+            if (kp) {
+                r.run_all();
+                r.cx.dprof_out.clear();
+                r.cx.dprof = true;
+            }
             if (!is_branched) {
                 for (int i = 1; i < T; ++i) tok.push_back(tr.tok[i]);
                 if (!r.forward_chunk(tok.data(), a, T, err, -1, 0, nullptr)) { finish = "error"; break; }
@@ -825,6 +839,7 @@ public:
                 if (!r.forward_chunk(tok.data(), a, T, err, -1, 0, &tr)) { finish = "error"; break; }
             }
             r.head(T, 0);
+            r.cx.cb_tag = r.route_tag();
             int path[9] = {};
             int n = 0, u = 0, nxt = 0;
             double tver_ms = 0.0;
@@ -833,6 +848,10 @@ public:
                 { static int pc = 0; if (cfg.debug && T == 4 && ++pc == 5) r.kernel_profile(10); }
                 r.run_all();
                 tver_ms = (now_s() - tv0) * 1000.0;
+                if (kp) {
+                    r.cx.dprof = false;
+                    r.kprof_take(T);
+                }
                 const int* h_arg = (const int*) r.d_argmax.ptr;
                 path[0] = 0;
                 for (;;) {
@@ -851,6 +870,10 @@ public:
                 ++S.prob_iters;
                 r.run_all();
                 tver_ms = (now_s() - tv0) * 1000.0;
+                if (kp) {
+                    r.cx.dprof = false;
+                    r.kprof_take(T);
+                }
                 const float* vlogits = (const float*) r.logits.ptr;
                 std::vector<int32_t> cur_hist(tok.begin(), tok.begin() + (size_t) a + 1);
                 std::uniform_real_distribution<double> u01(0.0, 1.0);
@@ -945,6 +968,10 @@ public:
             if (alive) alive = push_emit(nxt);
             fwd = std::min(fwd, (int) tok.size());
             const double itms = (now_s() - ti0) * 1000.0;
+            if (r.gaps_on) {
+                r.gaps_take(!kp);
+                r.cx.cbrec = false;
+            }
             S.t_spec_total += itms;
             if (!det_seed) note_iter(itms, n + 1, true);
             if (!alive) break;

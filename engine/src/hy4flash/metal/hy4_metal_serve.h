@@ -524,6 +524,8 @@ static int hy4_serve_main(Model& g, mtl::Context& cx, const ServeOpts& o, const 
             acc0 = spec->S.accepted - a_before;
             off0 = spec->S.verified_slots - o_before;
             spec->report(stderr, (now_s() - t1) * 1000.0);
+            spec->r.kprof_report(stderr);
+            spec->r.gaps_report(stderr);
         }
         while (!spec_path && made < limit) {
             int next = 0;

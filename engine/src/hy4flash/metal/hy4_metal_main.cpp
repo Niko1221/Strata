@@ -352,6 +352,113 @@ public:
     int pair_max = 4;  // MoE pair path (per-pair GEMV) up to this many tokens
     std::map<std::string, std::pair<double, int>> pacc;
     double gpu_total = 0;
+    // STRATA_HY4_KPROF=N: every Nth verify step runs each dispatch as its own command buffer; per-kernel GPU time and bytes
+    // are summed per kernel name and printed with the request's [spec] report (the profiled steps run serialized: slower).
+    int kprof_n = getenv("STRATA_HY4_KPROF") ? atoi(getenv("STRATA_HY4_KPROF")) : 0;
+    struct KAcc { double s = 0; uint64_t bytes = 0; long calls = 0; };
+    std::map<std::string, KAcc> kacc;
+    long kp_steps = 0, kp_slots = 0;
+    int cur_il = 0;
+    void kprof_take(int T) {
+        for (const auto& d : cx.dprof_out) {
+            auto& a = kacc[d.name];
+            a.s += d.s;
+            a.bytes += d.bytes;
+            ++a.calls;
+        }
+        cx.dprof_out.clear();
+        ++kp_steps;
+        kp_slots += T;
+    }
+    double read_bw = 0;  // GB/s of a plain streaming read kernel (STRATA_HY4_KPROF), the roofline the table compares to
+    void kprof_report(FILE* f) {
+        if (kp_steps == 0) return;
+        std::vector<std::pair<double, std::string>> v;
+        double tot = 0;
+        for (auto& kv : kacc) { v.push_back({kv.second.s, kv.first}); tot += kv.second.s; }
+        std::sort(v.rbegin(), v.rend());
+        fprintf(f, "[kprof] %ld verify steps, %.2f slots/step, each dispatch alone: %.2f ms/step, %.2f ms/slot; read roofline %.0f GB/s\n", kp_steps,
+                (double) kp_slots / kp_steps, tot / kp_steps * 1e3, tot / kp_slots * 1e3, read_bw);
+        for (auto& p : v) {
+            const KAcc& a = kacc[p.second];
+            const double gbs = a.bytes ? a.bytes / a.s / 1e9 : 0.0;
+            fprintf(f, "[kprof] %-28s %7.1f calls/step %8.3f ms/step %8.2f us/call %8.2f MB/step %7.1f GB/s %5.1f%% roof\n", p.second.c_str(), (double) a.calls / kp_steps,
+                    a.s / kp_steps * 1e3, a.s / a.calls * 1e6, a.bytes / 1e6 / kp_steps, gbs, read_bw > 0 && gbs > 0 ? 100.0 * gbs / read_bw : 0.0);
+        }
+        kacc.clear();
+        kp_steps = kp_slots = 0;
+    }
+    // STRATA_HY4_GAPS=1: every spec iteration records its command buffers (mtl Context cbrec); the GPU-idle time before each
+    // buffer (its GPU start minus the latest GPU end before it) is attributed to the host step that preceded its commit (the
+    // buffer's tag) and split into wake (the GPU end until the host returned from its wait), host (until the encode began),
+    // encode and submit (commit until GPU start). Printed with the request's [spec] report.
+    bool gaps_on = getenv("STRATA_HY4_GAPS") && atoi(getenv("STRATA_HY4_GAPS")) > 0;
+    struct GapAcc { double idle = 0, wake = 0, host = 0, enc = 0, sub = 0; long n = 0; };
+    std::map<std::string, GapAcc> gacc;
+    long g_iters = 0, g_cbs = 0;
+    double g_busy = 0, g_idle = 0, gap_prev_end = 0;
+    bool fwd_first = false, prev_miss = false, eng_since = false;
+    const char* route_tag() {
+        const char* t = fwd_first ? "verify-start" : eng_since ? "engram" : prev_miss ? "after-reads" : "route";
+        fwd_first = eng_since = false;
+        return t;
+    }
+    void gaps_take(bool count) {
+        auto& v = cx.cbrec_out;
+        std::sort(v.begin(), v.end(), [](const mtl::Context::CbRec& a, const mtl::Context::CbRec& b) { return a.g0 < b.g0; });
+        double end = gap_prev_end;
+        for (size_t i = 0; i < v.size(); ++i) {
+            const auto& rc = v[i];
+            if (rc.g1 <= 0) continue;
+            if (count && end > 0) {
+                const double idle = std::max(0.0, rc.g0 - end);
+                auto cl = [&](double t, double lo) { return std::min(rc.g0, std::max(lo, t)); };
+                const double s = cl(rc.t_seen, end), e = cl(rc.t_enc, s), c = cl(rc.t_commit, e);
+                GapAcc& a = gacc[i == 0 ? "iter-boundary" : rc.tag];
+                ++a.n;
+                a.idle += idle;
+                if (idle > 0) { a.wake += s - end; a.host += e - s; a.enc += c - e; a.sub += rc.g0 - c; }
+                g_idle += idle;
+            }
+            if (count) g_busy += std::max(0.0, rc.g1 - std::max(rc.g0, end));
+            end = std::max(end, rc.g1);
+        }
+        if (count) { ++g_iters; g_cbs += (long) v.size(); }
+        gap_prev_end = end;
+        v.clear();
+    }
+    void gaps_report(FILE* f) {
+        if (g_iters == 0) return;
+        const double k = 1e3 / g_iters;
+        fprintf(f, "[gaps] %ld spec iterations: %.1f command buffers/iter, GPU busy %.2f ms/iter, GPU idle %.2f ms/iter (%.0f%% busy)\n", g_iters, (double) g_cbs / g_iters,
+                g_busy * k, g_idle * k, 100.0 * g_busy / std::max(1e-12, g_busy + g_idle));
+        std::vector<std::pair<double, std::string>> v;
+        for (auto& kv : gacc) v.push_back({kv.second.idle, kv.first});
+        std::sort(v.rbegin(), v.rend());
+        for (auto& p : v) {
+            const GapAcc& a = gacc[p.second];
+            fprintf(f, "[gaps] %-14s %5.1f cbs/iter  idle %6.3f ms/iter (%6.1f us/cb): wake %6.3f host %6.3f encode %6.3f submit %6.3f ms/iter\n", p.second.c_str(),
+                    (double) a.n / g_iters, a.idle * k, a.n ? a.idle / a.n * 1e6 : 0.0, a.wake * k, a.host * k, a.enc * k, a.sub * k);
+        }
+        gacc.clear();
+        g_iters = g_cbs = 0;
+        g_busy = g_idle = 0;
+    }
+    void measure_read_bw() {  // 512 MiB streamed by bw_read, best of 5
+        const size_t n = (size_t) 1 << 29;
+        Buffer src = cx.alloc(n), dst = cx.alloc(1 << 20);
+        Dispatch d;
+        d.p = &P("bw_read");
+        d.args = {B(src), B(dst), U((uint32_t) (n / 16))};
+        d.grid[0] = 1024 * 8;
+        d.tg[0] = 256;
+        double best = 1e9;
+        for (int i = 0; i < 6; ++i) best = std::min(best, cx.run({d}));
+        read_bw = n / best / 1e9;
+        cx.free(src);
+        cx.free(dst);
+        fprintf(stderr, "[kprof] streaming read %.1f GB/s (512 MiB, best of 6)\n", read_bw);
+    }
 
     // buffers
     Buffer d_ids, x, pre, post, cur_h, cur_f, F1, F2, F3, F4, sub, H1, qr_h, qa_h, ctx_h, o_h, z_f, z_h, zout_f, moe_idx, moe_w, moe_h2, moe_y, moe_cnt, moe_off, moe_pairs, hfin, logits, d_argmax, er_h, kv_f;
@@ -660,15 +767,17 @@ public:
                 add("linear_skr_" + f + "_" + std::to_string(M) + "_" + std::to_string(R), (N + 8 * R - 1) / (8 * R), 1, 256, a);
             } else add(std::string("linear_sk_") + f + (M == 1 ? "_1" : "_8"), (N + 7) / 8, 1, 256, a);
         }
+        ds.back().bytes = t.bytes;
     }
     void lin_f32(const std::string& name, const Buffer& X, const Buffer& Y, int M) {
         const TInfo& t = g.ti(name);
         if (M >= 16) {
             add("linear_f32_mm", ((int) t.rows() + 63) / 64, (M + 31) / 32, 128, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
-            return;
-        }
-        if (f32x && M >= 1 && M <= 8 && (t.cols() % 128) == 0) { add("linear_f32x_" + std::to_string(M), ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)}); return; }
-        add("linear_f32", ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
+        } else if (f32x && M >= 1 && M <= 8 && (t.cols() % 128) == 0)
+            add("linear_f32x_" + std::to_string(M), ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
+        else
+            add("linear_f32", ((int) t.rows() + 7) / 8, 1, 256, {g.tw(name), B(X), B(Y), I((int) t.rows()), I((int) t.cols()), I(M)});
+        ds.back().bytes = t.bytes;
     }
 
     // ---- init
@@ -978,6 +1087,7 @@ public:
             }
             run_all();
             gpu_total = 0;
+            if (kprof_n > 0) measure_read_bw();
             fprintf(stderr, "[runner] kv cache %.2f GB (ctx %d, chunk %d), metal allocated %.2f GB, warmup %.2f s\n", kvbytes / 1e9, max_ctx, Tc, cx.allocated() / 1e9, now_s() - tw0);
         }
         return true;
@@ -1250,17 +1360,34 @@ public:
     }
 
     void moe2_experts(const Buffer& idx, int Pn, const Arg& sec4, const Arg& exl) {
+        uint64_t gu_b = 0, dn_b = 0;
+        if (cx.dprof && g.cold_experts) {  // the routing is on the host here (moe2_cold ran the graph first)
+            const int* ix = (const int*) idx.ptr;
+            const ExpertDev* ed = (const ExpertDev*) d_experts.ptr + (size_t) (cur_il - 1) * 512;
+            bool seen[512] = {};
+            for (int i = 0; i < Pn; ++i) {
+                const int e = ix[i];
+                if (e < 0 || e >= 512 || seen[e]) continue;
+                seen[e] = true;
+                const int c = ed[e].dn_code;
+                gu_b += ed[e].dn_off;
+                dn_b += (uint64_t) 6 * (c == 2 ? 70 : c == 3 ? 102 : c == 4 ? 134 : c == 5 ? 166 : c == 6 ? 198 : 262) * 1536;
+            }
+        }
         add("moe2_plan", 1, 1, 512, {B(idx), I(Pn), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta)});
         add("moe2_gu", 1, 1, 256, {sec4, exl, B(z_h), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2)});
         ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+        ds.back().bytes = gu_b;
         add("moe2_dn", 1, 1, 256, {sec4, exl, B(moe_w), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2), B(moe_y)});
         ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+        ds.back().bytes = dn_b;
     }
 
     // The moe2 experts of layer il with cold experts (dispatches appended to ds, ending before moe_reduce_h). With misses
     // and moe_overlap, the resident experts and the shared expert's down projection run while the misses are read;
     // returns true when that down projection was issued here.
     bool moe2_cold(int il, int T, const Arg& sec4, const Arg& exl, const std::string& pm) {
+        cx.cb_tag = route_tag();
         run_all();
         const double t0 = now_s();
         const int Pn = T * 16;
@@ -1288,6 +1415,7 @@ public:
             lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
             relax();
             shared_dn = true;
+            cx.cb_tag = "miss-plan";
             void* tk = cx.run_graph_async(ds);  // second queue; waited below, before anything else is committed
             ds.clear();
             const double tr = read_cold_experts(loads);
@@ -1302,6 +1430,7 @@ public:
             moe2_experts(m2_idx_miss, Pn, sec4, exl);
         }
         t_cold_io += now_s() - t0;
+        prev_miss = !loads.empty();
         return shared_dn;
     }
 
@@ -1475,6 +1604,7 @@ public:
 
     void mlp_layer(int il, int T) {
         const std::string pm = L(il) + ".mlp";
+        cur_il = il;
         hc_pre_norm(L(il) + ".hc_mlp_layer", L(il) + ".post_attention_layernorm.weight", T, true);
         op("hc");
         if (il == 0) {
@@ -1672,6 +1802,7 @@ public:
         ensure_kv(p0 + T);
         std::memcpy(d_ids.ptr, is_tree ? tree->tok : (tok_all + p0), (size_t) T * 4);
         seg_mode = prof || seg_force;
+        fwd_first = true;
         allow_nb = relax_ok && !(mpp_ok && T >= std::min(mpp_min, moe_mm_min));
         bool eng_prepped = false;
         add("embed_hc", T, 1, 256, {g.tw("model.embed_tokens.weight"), B(d_ids), B(x), I(T)});
@@ -1691,6 +1822,7 @@ public:
                         if (!ok) return false;
                     } else {
                         if (!engram_prep(tok_all, p0, T, err, tree)) return false;
+                        eng_since = true;
                     }
                     eng_prepped = true;
                     if (next_T > 0) prefetch_engram(tok_all, next_p0, next_T);

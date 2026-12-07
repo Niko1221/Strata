@@ -540,6 +540,14 @@ kernel void router_topk(device const float* logits [[buffer(0)]], device const f
 }
 
 // argmax over logits [V] (one row) -> token id; 1 threadgroup of 1024
+// streaming-read bandwidth probe (STRATA_HY4_KPROF): grid-stride sum of n16 float4, one partial per thread
+kernel void bw_read(device const float4* src [[buffer(0)]], device float* dst [[buffer(1)]], constant uint& n16 [[buffer(2)]], uint gid [[thread_position_in_grid]],
+                    uint nth [[threads_per_grid]]) {
+    float4 a = 0.f;
+    for (uint i = gid; i < n16; i += nth) a += src[i];
+    dst[gid & 262143u] = a.x + a.y + a.z + a.w;
+}
+
 kernel void argmax_row(device const float* logits [[buffer(0)]], constant int& V [[buffer(1)]], device int* out [[buffer(2)]], uint tid [[thread_index_in_threadgroup]],
                        uint nthr [[threads_per_threadgroup]]) {
     threadgroup float sv[32];

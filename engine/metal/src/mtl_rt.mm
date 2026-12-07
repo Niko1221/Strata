@@ -654,11 +654,47 @@ static void spin_until_done(id<MTLCommandBuffer> cb) {
            std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
 }
 
+static double g_last_seen = 0.0;  // cbrec: the host's last return from a GPU wait
+double Context::host_now() { return (double) clock_gettime_nsec_np(CLOCK_UPTIME_RAW) * 1e-9; }
+
+static double run_profiled(id<MTLCommandQueue> q, const std::vector<Dispatch>& ds, size_t nd, std::vector<Context::DProf>& out) {
+    double tot = 0;
+    @autoreleasepool {
+        std::vector<id<MTLCommandBuffer>> cbs;
+        cbs.reserve(nd);
+        for (size_t i = 0; i < nd; ++i) {
+            id<MTLCommandBuffer> cb = [q commandBufferWithUnretainedReferences];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
+            encode(enc, ds[i]);
+            [enc endEncoding];
+            [cb commit];
+            cbs.push_back(cb);
+        }
+        for (size_t i = 0; i < nd; ++i) {
+            id<MTLCommandBuffer> cb = cbs[i];
+            [cb waitUntilCompleted];
+            if (cb.status != MTLCommandBufferStatusCompleted) {
+                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
+                std::exit(5);
+            }
+            const double t = cb.GPUEndTime - cb.GPUStartTime;
+            out.push_back({ds[i].p->name, ds[i].bytes, t});
+            tot += t;
+        }
+    }
+    return tot;
+}
+
 double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     seg_tm_.n_dis_plain += ds.size();
     static const bool spin = spin_wait_on();
+    if (dprof) {
+        impl_->touch();
+        return run_profiled(impl_->q, ds, std::min(count, ds.size()), dprof_out);
+    }
     impl_->commit_residency_if_dirty();
     @autoreleasepool {
+        const double t_enc = cbrec ? host_now() : 0.0;
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
         const size_t nd = std::min(count, ds.size());
@@ -668,6 +704,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         }
         [enc endEncoding];
         [cb commit];
+        const double t_commit = cbrec ? host_now() : 0.0;
         impl_->touch();
         if (spin) spin_until_done(cb);
         if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
@@ -675,13 +712,23 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
         }
+        if (cbrec) {
+            cbrec_out.push_back({cb_tag, g_last_seen, t_enc, t_commit, cb.GPUStartTime, cb.GPUEndTime, nullptr});
+            g_last_seen = host_now();
+        }
         return cb.GPUEndTime - cb.GPUStartTime;
     }
 }
 
 void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
     seg_tm_.n_dis_plain += ds.size();
+    if (dprof) {
+        impl_->touch();
+        run_profiled(impl_->q, ds, ds.size(), dprof_out);
+        return nullptr;
+    }
     @autoreleasepool {
+        const double t_enc = cbrec ? host_now() : 0.0;
         if (impl_->q2 == nil) impl_->q2 = [impl_->dev newCommandQueue];
         id<MTLCommandBuffer> cb = [impl_->q2 commandBufferWithUnretainedReferences];
         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
@@ -692,6 +739,7 @@ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
         [enc endEncoding];
         [cb commit];
         impl_->touch();
+        if (cbrec) cbrec_out.push_back({cb_tag, g_last_seen, t_enc, host_now(), 0.0, 0.0, (__bridge const void*) cb});
         return (__bridge_retained void*) cb;
     }
 }
@@ -705,6 +753,16 @@ double Context::wait_async(void* token, bool spin) {
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
             std::exit(5);
+        }
+        if (cbrec) {
+            for (size_t i = cbrec_out.size(); i-- > 0;)
+                if (cbrec_out[i].cb == (__bridge const void*) cb) {
+                    cbrec_out[i].g0 = cb.GPUStartTime;
+                    cbrec_out[i].g1 = cb.GPUEndTime;
+                    cbrec_out[i].cb = nullptr;
+                    break;
+                }
+            g_last_seen = host_now();
         }
         return cb.GPUEndTime - cb.GPUStartTime;
     }
