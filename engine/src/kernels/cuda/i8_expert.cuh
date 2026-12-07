@@ -1153,7 +1153,10 @@ i8b_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
 
 #if !defined(__HIPCC__)
 #include "i8h_volta.cuh"   // TUNE-0216: the Volta tensor-core form (tile code 5)
-#include "i8t_ampere.cuh"   // the sm_80+ int8 tensor-core form (tile code 6)
+#ifdef STRATA_Q4_OPT   // the q4_lite build only
+#define I8T_BUILT 1
+#include "i8t_ampere.cuh"   // the sm_86 int8 tensor-core form (tile code 6)
+#endif
 #endif
 
 // ---------------------------------------------------------------- host side
@@ -1232,6 +1235,8 @@ template <int T>
 size_t i8_sm(int tm, bool gg = false) {
 #if !defined(__HIPCC__)
     if (tm == 5) return I8HSmem<T>::bytes;
+#endif
+#ifdef I8T_BUILT
     if (tm == 6) return I8TSmem<T>::bytes;
 #endif
     if (gg && i8_gg_type(T) && tm != 8) return tm <= 2 ? I8Smem<T, 2, true>::bytes : tm == 3 ? I8Smem<T, 3, true>::bytes : I8Smem<T, 4, true>::bytes;
@@ -1291,11 +1296,11 @@ void i8h_launch(const I8Args& a, cudaStream_t s) {
     i8_note_launch(GU, 5, smem);
 }
 #endif
-#if !defined(__HIPCC__)
+#ifdef I8T_BUILT
 template <int T, bool GU>
 void i8t_launch(const I8Args& a, cudaStream_t s) {
     constexpr size_t smem = I8TSmem<T>::bytes;
-    if (smem > 48 * 1024) cudaFuncSetAttribute(i8t_kernel<T, GU>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+    static_assert(smem <= 48 * 1024);   // (no opt-in to more shared memory needed)
     const dim3 grid((unsigned) a.tiles_ub, (unsigned) (GU ? a.L.n_ff / 32 : a.L.n_embd / 64));
     if constexpr (GU)
         i8t_kernel<T, true><<<grid, I8_NT, smem, s>>>(a.grp_ptr, a.grp_start, a.n_groups, a.tile_off, a.ent_tok, a.x, a.hq, a.out, a.L);
@@ -1310,10 +1315,10 @@ void i8_launch(int tm, const I8Args& a, cudaStream_t s) {
     if constexpr (i8h_type(T)) {
         if (tm == 5) { i8h_launch<T, GU>(a, s); return; }   // the Volta tensor-core form (native_expert_i8 takes tile 5 only on a compute capability 7.0 card)
     }
-#if defined(STRATA_Q4_OPT)   // i8t_allowed: the q4_lite build only
+#ifdef I8T_BUILT
     if constexpr (strata::kernels::i8t_built(T, GU)) {
         static_assert(i8t_type(T));
-        if (tm == 6) { i8t_launch<T, GU>(a, s); return; }   // the sm_80+ int8 tensor-core form (native_expert_i8 takes tile 6 only where i8t_allowed says so)
+        if (tm == 6) { i8t_launch<T, GU>(a, s); return; }   // the sm_86 int8 tensor-core form (native_expert_i8 takes tile 6 only where i8t_allowed says so)
     }
 #endif
 #endif

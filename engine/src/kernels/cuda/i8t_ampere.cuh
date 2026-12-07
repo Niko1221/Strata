@@ -1,22 +1,21 @@
-// src/kernels/cuda/i8t_ampere.cuh - the sm_80+ int8 tensor-core form of the int8 expert kernels (tile code 6): the same products as i8_kernel, on mma.sync
+// src/kernels/cuda/i8t_ampere.cuh - the sm_86 int8 tensor-core form of the int8 expert kernels (tile code 6): the same products as i8_kernel, on mma.sync
 // m16n8k32 s8.  Included by i8_expert.cuh (inside iq_kernels.cu's anonymous namespace) after i8h_volta.cuh; it uses the tile kernels' decode (i8_load /
-// i8_pack / i8_convert), their activation image and their tile tables.  CUDA only; the device code is sm_80+'s, every other architecture compiles a trap.
+// i8_pack / i8_convert), their activation image and their tile tables.  CUDA only; the device code is built for sm_80 to sm_86, every other architecture compiles a trap.
 //
 // Why.  Layers whose formats the fused kernels of moe_fused_iq.cu do not take (the K-quant packs of Qwen4-35B-A3B) run their prompt experts on the dp4a tile
 // kernels, which leave an RTX 30 card's tensor pipe idle.
 //
 // Exact, by construction (the argument of i8h_volta.cuh, with integer products).  The weights' int8 codes and the activations' int8 codes go to the int8
 // mma, which sums each 32-value sub-block exactly in int32 (a fresh accumulator per sub-block).  The accumulator starts at 0x4B400000 (the bits of 1.5 * 2^23)
-// and every sub-block sum s satisfies |s| <= 32 * 127 * 127 < 2^22, so as_float(D) - 1.5 * 2^23 is s, exactly, with one float subtraction (no int-to-float
-// conversion, a quarter-rate pipe).  The epilogue then does what the dp4a kernels do with their integer sums, in the same order: t = s m (or s), acc =
+// and every sub-block sum s satisfies |s| <= 32 * 127 * 127 < 2^22, so as_float(D) is 1.5 * 2^23 + s exactly, and
+// fma(as_float(D), m, -1.5 * 2^23 * m) is s * m, rounded once.  The epilogue then does what the dp4a kernels do with their integer sums, in the same order: t = s m, acc =
 // fmaf(t, base * d_x, acc), and for the formats with a minimum acc = fmaf(min, d_x * sum(a), acc), sub-block after sub-block.  t is an integer below 2^24 (the
 // dp4a kernels' own bound: IQ4_XS 516,128 x 32 < 2^24), so the float product s * m is the same number as the dp4a kernels' int product: the output is
-// bit-identical to i8_kernel's.  Q6_K has two scales per sub-block: its 16-value
-// halves run on an m16n8k16 mma each, and the two integer products are summed as the dp4a kernels do.  The other two-scale formats keep the other tiles.
+// bit-identical to i8_kernel's.  Q6_K has two scales per sub-block: its 16-value halves run on an m16n8k16 mma each, and the two integer products are summed as the dp4a kernels do.  The other two-scale formats keep the other tiles.
 //
 // Shape (as i8h_volta.cuh).  A block of 256 threads (8 warps) owns 64 weight rows (gate/up: 32 gate + the same 32 up features) x 64 entries of one expert, K in
 // stages of 128 values (4 sub-blocks).  Warp w: rows 16 (w % 4) .. +16 (one m16 tile), entries 32 (w / 4) .. +32 (four n8 tiles).  int8 operands in shared
-// memory, K-contiguous rows of 32 + 4 words (conflict-free 32-bit fragment loads); one buffer, the next stage's raw bytes held in registers meanwhile.
+// memory, K-contiguous rows of 32 + 4 words (ldmatrix loads); one buffer, the next stage's raw bytes held in registers meanwhile.
 //
 // The m16n8k32 fragments (PTX ISA, mma.m16n8k32 .row.col, s8 inputs, s32 accumulators), g = lane / 4, q = lane % 4: A a0 = row g, k 4q..4q+3; a1 = row g + 8,
 // the same k; a2 / a3 = the same rows, k + 16.  B b0 = column (entry) g, k 4q..4q+3; b1 = k + 16.  D d0, d1 = row g, columns 2q, 2q + 1; d2, d3 = row g + 8.
@@ -28,13 +27,12 @@ constexpr int I8T_RS = 20;    // words per row of the scale records: 4 sub-block
                               // epilogue's 8 rows of a warp then fall on 8 different 4-bank groups: no conflict on its uint4 loads)
 constexpr int I8T_DS = 72;    // floats per sub-block row of the activation scales: 64 entries + 8 (store_a's 4 sub-blocks of a lane group
                               // fall on different banks)
-// formats of the sm_80+ form: the one-scale decodes (the minimum formats included), and Q6_K (14), whose two 16-value halves of a sub-block each have
-// their own integer scale: it runs each half on an m16n8k16 mma and sums the two integer products as the dp4a kernels do
-__host__ __device__ constexpr bool i8t_type(int t) { return (!i8_two_scales(t) || t == 14) && (i8_gu_type(t) || i8_d_type(t)); }
+// the formats this file has a decode path for (those of kI8tPairs)
+__host__ __device__ constexpr bool i8t_type(int t) { return t == 12 || t == 13 || t == 14 || t == 21 || t == 23; }
 
 template <int T>
 struct I8TSmem {
-    static constexpr int GW = i8_gg_type(T) ? 0 : (i8_grid_words(T) + 3) / 4 * 4;   // a big grid is read from global memory (as I8Smem's GG)
+    static constexpr int GW = (i8_grid_words(T) + 3) / 4 * 4;
     static constexpr int SG = i8_sign_type(T) ? 512 : 0;
     static constexpr int SZ_W = 64 * I8T_LD, SZ_A = I8T_BM * I8T_LD;                 // words
     static constexpr int SZ_R = 64 * I8T_RS, SZ_D = I8T_DS * 4, SZ_S = i8_min_type(T) ? I8T_DS * 4 : 0;
@@ -44,7 +42,7 @@ struct I8TSmem {
     static_assert(64 * 65 <= SZ_W + SZ_A, "i8t: the gate/up epilogue's 64 x 65 floats must fit the operand buffers");
 };
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ <= 860   // what an sm_86 card can load
 // four 8 x 16-byte matrices from shared memory (each lane gives one row address): lane (g, q) gets row g, bytes 4q..4q+3 of each, which is the
 // m16n8k32 s8 fragment layout (A: rows g / g + 8 x k halves; B: entries g x k halves), so it replaces 4 scalar fragment loads with one instruction
 __device__ __forceinline__ void i8t_ldm4(uint32_t (&r)[4], const uint32_t* p) {
@@ -71,7 +69,7 @@ __global__ void __launch_bounds__(I8_NT, 2)
 i8t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start, const int32_t* __restrict__ n_groups,
            const int32_t* __restrict__ tile_off, const int32_t* __restrict__ ent_idx, const block_q8_1* __restrict__ A,
            block_q8_1* __restrict__ hq, float* __restrict__ out, NativeExpertLayout L) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800 && __CUDA_ARCH__ <= 860   // what an sm_86 card can load
     using SM = I8TSmem<T>;
     extern __shared__ uint4 i8_dyn[];
     uint32_t* const smem = (uint32_t*) i8_dyn;
@@ -83,7 +81,6 @@ i8t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     float* const s_ad = (float*) (smem + SM::o_d);
     float* const s_as = (float*) (smem + SM::o_s);   // the minimum formats only: d_x * the sum of the 32 activation codes, per (sub-block, entry)
     int* const s_src = (int*) (smem + SM::o_src);
-    const uint32_t* const grid_rd = i8_gg_type(T) ? i8_grid_src<T>() : s_grid;
 
     const int ng = *n_groups;
     const int ti = blockIdx.x;
@@ -103,24 +100,22 @@ i8t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
     const int ns = K / I8_KS;
     const size_t wrb = GU ? L.gu_row : L.d_row;
 
-    if constexpr (i8_grid_words(T) > 4 && !i8_gg_type(T)) {
+    if constexpr (i8_grid_words(T) > 4) {
         const uint32_t* src = i8_grid_src<T>();
         for (int i = tid; i < i8_grid_words(T); i += I8_NT) s_grid[i] = src[i];
     }
-    if constexpr (i8_sign_type(T)) {   // as i8_kernel's table
-        const uint32_t b = (uint32_t) tid;
-        uint32_t sb = b;
-        if constexpr (T != 21 && T != 22) sb = (b & 127u) | (((uint32_t) __popc(b & 127u) & 1u) << 7);
+    if constexpr (i8_sign_type(T)) {   // IQ3_S: as i8_kernel's table
+        const uint32_t sb = (uint32_t) tid;
         uint32_t mlo = 0, mhi = 0;
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             mlo |= ((sb >> k) & 1u) ? (0xFFu << (8 * k)) : 0u;
             mhi |= ((sb >> (4 + k)) & 1u) ? (0xFFu << (8 * k)) : 0u;
         }
-        *(uint2*) (s_sg + 2 * b) = make_uint2(mlo, mhi);
+        *(uint2*) (s_sg + 2 * sb) = make_uint2(mlo, mhi);
     }
     uint32_t kv[4] = {0, 0, 0, 0};
-    if constexpr (T == 20 || T == 23) {
+    if constexpr (T == 23) {
         const uint32_t* t = (const uint32_t*) kvalues_iq4nl;
 #pragma unroll
         for (int i = 0; i < 4; ++i) kv[i] = t[i];
@@ -146,13 +141,11 @@ i8t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
         float base, minv = 0.0f;
         const int ibs = (st * 4 + wp) & 7;
         i8_pack<T>(r, ibs, w);
-        i8_convert<T>(w, grid_rd, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
+        i8_convert<T>(w, s_grid, (const uint2*) s_sg, kv, q, m0, m1, base, ibs, &minv);
         uint4* dst = (uint4*) (s_w + wr * I8T_LD + wp * 8);
         dst[0] = make_uint4(q[0], q[1], q[2], q[3]);
         dst[1] = make_uint4(q[4], q[5], q[6], q[7]);
-        // m0 as a float and -1.5 * 2^23 * m0, so the epilogue removes the accumulator's offset and applies m0 in one FFMA (m1: one-scale
-        // formats only here).  Both are exact because m0 is a small integer: |m0| <= 64 in the one-scale formats of i8t_pair (Q5_K as Q4_K, IQ3_S below both; IQ4_XS ls - 32 in
-        // [-32, 31], Q4_K's 6-bit scales 0..63); exact needs |m0| < 2^22, so a format with wider integer scales must recheck this.
+        // {m0, -1.5 * 2^23 * m0} for the epilogue's one FFMA: exact for |m0| < 2^22 (here |m0| <= 64)
         if constexpr (i8_two_scales(T)) {   // Q6_K: the two integer scales, as the dp4a kernels' record (their epilogue is integer)
             *(uint4*) (s_r + wr * I8T_RS + wp * 4) = make_uint4((uint32_t) m0, (uint32_t) m1, __float_as_uint(base), __float_as_uint(minv));
         } else {
@@ -247,15 +240,10 @@ i8t_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __rest
                 for (int i = 0; i < 4; ++i) {
                     const uint4 rc = i < 2 ? rc0 : rc1;
                     const float ax = (i & 1) ? ad2.y : ad2.x;
-                    // Explicit round-to-nearest intrinsics: no compiler contraction can fold these into another FFMA, so the
-                    // sequence is the dp4a kernels' (FMUL rc.z * ax, FFMA t, FFMA min) and the result bits are theirs.
-                    // t = the sub-block sum s times m0, rounded once.  The accumulator holds 1.5 * 2^23 + s as a float, so
-                    // fma(acc, m0, -1.5 * 2^23 * m0) rounds the exact value s * m0 once: the bits of fsub (exact) then fmul,
-                    // in one instruction.  The dp4a kernels' int product is that value, exactly (an integer below 2^24).
+                    // _rn intrinsics: no contraction, so the operations are the dp4a kernels' (proof: top of the file)
                     float t;
                     if constexpr (i8_two_scales(T))   // the dp4a kernels' integer t = s1 m1 + s0 m0 (|s m| < 2^23: exact), converted once
                         t = (float) (__mul24(d1[n][i], (int) rc.y) + __mul24(d[n][i], (int) rc.x));
-                    else if constexpr (i8_unit_scale(T)) t = __fsub_rn(__int_as_float(d[n][i]), 12582912.0f);   // the exact sub-block sum
                     else t = __fmaf_rn(__int_as_float(d[n][i]), __uint_as_float(rc.x), __uint_as_float(rc.y));
                     acc[n][i] = __fmaf_rn(t, __fmul_rn(__uint_as_float(rc.z), ax), acc[n][i]);
                     if constexpr (i8_min_type(T)) acc[n][i] = __fmaf_rn(__uint_as_float(rc.w), (i & 1) ? as2.y : as2.x, acc[n][i]);
