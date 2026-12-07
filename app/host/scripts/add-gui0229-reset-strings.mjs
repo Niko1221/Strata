@@ -8,7 +8,7 @@ const words = {
   en: ['Reset settings', "Reset this model's settings?", 'Keep my settings', 'Reset and prepare again', 'Checking what a reset changes…', 'Your model files stay on this computer.'],
   de: ['Einstellungen zurücksetzen', 'Einstellungen dieses Modells zurücksetzen?', 'Meine Einstellungen behalten', 'Zurücksetzen und neu vorbereiten', 'Es wird geprüft, was ein Zurücksetzen ändert…', 'Ihre Modelldateien bleiben auf diesem Computer.'],
   es: ['Restablecer ajustes', '¿Restablecer los ajustes de este modelo?', 'Conservar mis ajustes', 'Restablecer y preparar de nuevo', 'Comprobando qué cambia un restablecimiento…', 'Los archivos de tu modelo se quedan en este equipo.'],
-  fr: ['Réinitialiser les réglages', 'Réinitialiser les réglages de ce modèle ?', 'Garder mes réglages', 'Réinitialiser et préparer à nouveau', 'Vérification de ce que change une réinitialisation…', 'Les fichiers de votre modèle restent sur cet ordinateur.'],
+  fr: ['Réinitialiser les réglages', 'Réinitialiser les réglages de ce modèle ?', 'Garder mes réglages', 'Réinitialiser et préparer à nouveau', 'Vérification de ce que change une réinitialisation…', 'Les fichiers de votre modèle restent sur cet ordinateur.'],
   pt: ['Redefinir configurações', 'Redefinir as configurações deste modelo?', 'Manter minhas configurações', 'Redefinir e preparar de novo', 'Verificando o que uma redefinição altera…', 'Os arquivos do seu modelo permanecem neste computador.'],
   ru: ['Сбросить настройки', 'Сбросить настройки этой модели?', 'Оставить мои настройки', 'Сбросить и подготовить заново', 'Проверяем, что изменит сброс…', 'Файлы вашей модели остаются на этом компьютере.'],
   zh: ['重置设置', '重置此模型的设置？', '保留我的设置', '重置并重新准备', '正在检查重置会更改什么…', '您的模型文件会保留在这台电脑上。'],
