@@ -656,9 +656,9 @@ int main(int argc, char** argv) {
     for (int gu : {16, 17, 22})
         for (int dt : {16, 17, 22}) check(gu, dt, 2048, 512, s, rng);
     // ISTA-DASLab's GSQ-RCO Qwen4-35B-A3B GGUFs at their shape (n_embd 2048, expert FF 512): every gate/up type they use
-    // (IQ1_M, which their IQ1_S layers become in tools/qwen4_split_gguf.py; IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S) with every IQ
-    // down type (IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S).  Last, so the checks above keep their random data.
-    for (int gu : {29, 16, 17, 22, 18, 21})
+    // (IQ1_S and IQ1_M, IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S) with every IQ down type (IQ2_XXS IQ2_XS IQ2_S IQ3_XXS IQ3_S).
+    // Last, so the checks above keep their random data.
+    for (int gu : {19, 29, 16, 17, 22, 18, 21})
         for (int dt : {16, 17, 22, 18, 21}) check(gu, dt, 2048, 512, s, rng);
     }
 #if defined(STRATA_Q4_OPT) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
