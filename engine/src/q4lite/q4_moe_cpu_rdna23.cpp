@@ -216,7 +216,7 @@ struct Rdna23CpuMoePool::Impl {
             const float* xpt[16];
             for (int k = 0; k < g.n_pairs; ++k) xpt[k] = xr_t.aligned + static_cast<size_t>(tok_to_xslot[g.tok_ids[k]]) * D_cur;
             float* gu_dst = gu_buf.aligned + static_cast<size_t>(g.pair_base) * gu_rows;
-            r23_avx512_dot_rows(g.slab.gu_code, g.slab.body + 2 * I_cur, r0, r1, nsb_d, xpt, g.n_pairs, tab, e8p, gu_dst, gu_rows);
+            r23_avx512_dot_rows(g.slab.gu_code, g.slab.body + 2 * I_cur, r0, r1, nsb_d, xpt, g.n_pairs, tab, e8p, gu_dst, gu_rows, 0);
         }
         if (n_threads > 1) {
             phase_done[0].fetch_add(1, std::memory_order_acq_rel);
