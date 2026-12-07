@@ -310,7 +310,7 @@ void launch_q8_soa(const void* blocks, int64_t row0, int64_t rows, int64_t cols,
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const auto* base = static_cast<const uint8_t*>(blocks);
     dpct::queue_ptr st = strata::q_of(stream);
-    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->parallel_for<DequantQ8SoaKernel<T>>(
+    strata::kprof::kp(st, __FILE__, __func__, __LINE__)->template parallel_for<DequantQ8SoaKernel<T>>(
         sycl::nd_range<1>((size_t) grid * 256, 256),
         [=](sycl::nd_item<1> it) {
             const int64_t g = (int64_t) it.get_global_id(0);
