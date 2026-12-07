@@ -284,9 +284,14 @@ CALIBRATED_PROFILE_FILE = Path(__file__).resolve().parents[1] / "data" / "qwen4_
 HALO_STRATA_SERVE_FLAGS = {"--ple-io": 1, "--mtp-screen": 0}
 
 
+def halo_env_truthy(value) -> bool:
+    """The engine's rule for STRATA_HALO_Q4 (include/strata/core/halo_env.hpp): unset, empty, 0, false, off and no (any case) are off, anything else is on."""
+    return value is not None and str(value).strip().lower() not in ("", "0", "false", "off", "no")
+
+
 def halo_q4_env_on(env: dict | None = None) -> bool:
     """Is the opt-in Strix Halo Qwen4 switch (`STRATA_HALO_Q4=1`) enabled in the Control process environment?"""
-    return (os.environ if env is None else env).get(HALO_Q4_ENV) == "1"
+    return halo_env_truthy((os.environ if env is None else env).get(HALO_Q4_ENV))
 
 
 def _hip_archs_detected(archs=None) -> list[str]:
@@ -316,7 +321,37 @@ def is_strix_halo(backend=None, *, env: dict | None = None, archs=None) -> bool:
         except Exception:                                    # noqa: BLE001
             return False
     detected = _hip_archs_detected(archs)
-    return bool(detected) and all(a == STRIX_HALO_ARCH for a in detected)
+    return bool(detected) and all(a == STRIX_HALO_ARCH for a in detected) and _strix_halo_cards_ok()
+
+
+#: the engine's card guard (q4lite/q4_halo.hpp): gfx1151, integrated, 40 CUs (Linux) / 20 WGPs (Windows).  The 8050S (32 CUs / 16 WGPs) and the 8040S are gfx1151 too and get nothing.
+STRIX_HALO_CARD_CUS = (20, 40)
+
+
+def _on_windows() -> bool:
+    return os.name == "nt"
+
+
+def _strix_halo_cards_ok() -> bool:
+    """Is every gfx1151 card of this PC one the engine's guard accepts (Radeon 8060S, 40 CUs)?  Windows: the adapter's name says 8060S (the PCI ID 0x1586 is shared with the 8050S / 8040S).
+    Linux: the kernel driver's topology gives 40 (or 20) CUs.  False when it cannot be read: the Control then adds nothing and the engine decides alone.  Never raises."""
+    try:
+        from strata_control import engine_component as ec
+        if _on_windows():
+            adapters = [a for a in ec.windows_display_adapters() if a.get("vendor") == "1002" and ec.WIN_AMD_UMA_IDS.get(a.get("device")) == STRIX_HALO_ARCH]
+            return bool(adapters) and all("8060s" in str(a.get("name") or "").lower() for a in adapters)
+        cards = [c for c in ec.hip_cards_present() if str(c.get("arch") or "").lower().split(":", 1)[0] == STRIX_HALO_ARCH]
+        return bool(cards) and all(c.get("cus") in STRIX_HALO_CARD_CUS for c in cards)
+    except Exception:                                        # noqa: BLE001
+        return False
+
+
+_HALO_ACTIVE_CACHE: dict = {}
+
+
+def halo_cache_clear() -> None:
+    """Forget the cached hardware answer of halo_q4_active() (tests; the hardware does not change within a process)."""
+    _HALO_ACTIVE_CACHE.clear()
 
 
 def halo_q4_active(backend=None, *, env: dict | None = None, archs=None) -> bool:
@@ -324,6 +359,11 @@ def halo_q4_active(backend=None, *, env: dict | None = None, archs=None) -> bool
     Off by default: returns False immediately when the env var is unset (no hardware probe)."""
     if not halo_q4_env_on(env):
         return False
+    if backend is None and env is None and archs is None:   # the views of STRATA_SERVE_FLAGS ask on every iteration: probe the hardware once
+        key = os.environ.get(HALO_Q4_ENV)
+        if key not in _HALO_ACTIVE_CACHE:
+            _HALO_ACTIVE_CACHE[key] = is_strix_halo()
+        return _HALO_ACTIVE_CACHE[key]
     return is_strix_halo(backend, env=env, archs=archs)
 
 
@@ -425,14 +465,11 @@ def parallel_default(build=None, vram_gib=None, ctx=None) -> int:
 
 def parallel_for(build=None, vram_gib=None, ctx=None, loop_on=False, backend=None, *, env: dict | None = None, archs=None) -> int:
     """The number of requests a start asks for when nobody chose one: 1 when Loop is on (Loop runs one request at a time), for a build that is not on the standalone host or while the engine has no slots; else the rule's
-    (an AMD card is not measured: 1 there, a person can still ask; under `STRATA_HALO_Q4=1` on HIP Strix Halo, uses the rule with the device's memory)."""
+    (an AMD card is not measured: 1 there, a person can still ask, also under `STRATA_HALO_Q4=1` on a Strix Halo)."""
     if loop_on or not parallel_offered(build, backend, env=env, archs=archs):
         return 1
     if str(backend or "cuda").lower() != "cuda":
-        if not halo_q4_active(backend or "cuda", env=env, archs=archs):
-            return 1
-        if vram_gib is None:
-            vram_gib = _strix_halo_vram_gib()
+        return 1   # an AMD card keeps the released one request, also under STRATA_HALO_Q4=1 (REVIEW-STRIX M8: a 128K multi-slot start was never shown; --parallel N is still honoured when a person asks)
     return parallel_default(build, vram_gib, ctx)
 
 

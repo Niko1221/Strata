@@ -50,11 +50,13 @@ def _on_strix_halo(env_val: str | None = "1", *, vram_gb: float = 96.0):
         mock.patch.object(EC, "detect_backend", return_value=("hip", "test")),
         mock.patch.object(EC, "hip_archs_present", return_value=["gfx1151"]),
         mock.patch.object(F, "_strix_halo_vram_gib", return_value=vram_gb),
+        mock.patch.object(F, "_strix_halo_cards_ok", return_value=True),   # an 8060S (the 8050S case is tested below)
         mock.patch.object(F, "installed_engine_version", return_value="0.1.74"),
     )
 
 
 def _enter_all(patches):
+    F.halo_cache_clear()
     for p in patches:
         p.start()
 
@@ -62,6 +64,7 @@ def _enter_all(patches):
 def _exit_all(patches):
     for p in reversed(patches):
         p.stop()
+    F.halo_cache_clear()
 
 
 class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
@@ -72,6 +75,7 @@ class HaloQ4OffAndNonStrixIdenticalTests(unittest.TestCase):
         if env_val is not None:
             clean_env[F.HALO_Q4_ENV] = env_val
         det_be = (backend or "cuda")
+        F.halo_cache_clear()
         with (
             mock.patch.dict(os.environ, clean_env, clear=True),
             mock.patch.object(EC, "detect_backend", return_value=(det_be, "test")),
@@ -208,11 +212,10 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
             self.assertFalse(F.parallel_offered(gguf, "hip"), gguf)
             self.assertEqual(F.parallel_for(gguf, 96.0, 32768, False, backend="hip"), 1, gguf)
 
-        # Measured rule applies on Strix Halo HIP; explicit vram_gib or auto-detected 96 GiB -> 16 (cap)
-        self.assertEqual(F.parallel_for("Ultra", 96.0, 32768, False, backend="hip"), 16)
-        self.assertEqual(F.parallel_for("Ultra", None, 32768, False, backend="hip"), 16)
-        self.assertEqual(F.parallel_for("Compact", 16.0, 32768, False, backend="hip"), F.parallel_default("Compact", 16.0, 32768))
-        self.assertEqual(F.parallel_for("Ultra", 16.0, 32768, False, backend="hip"), 1)
+        # REVIEW-STRIX M8: the released one request on an AMD card, also with the switch on (a 128K multi-slot start was never shown); a person's --parallel N below still goes through
+        for vram in (96.0, None, 16.0):
+            self.assertEqual(F.parallel_for("Ultra", vram, 32768, False, backend="hip"), 1)
+        self.assertEqual(F.parallel_for("Compact", 96.0, 32768, False, backend="hip"), 1)
         self.assertEqual(F.parallel_for("Ultra", 96.0, 32768, True, backend="hip"), 1)   # Loop on = 1 slot
 
         self.assertEqual(F.parallel_args(32, "Ultra", "hip"), ["--parallel", "32"])
@@ -242,10 +245,10 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
         self.assertIn("--parallel", out)
         self.assertEqual(out[out.index("--parallel") + 1], "64")
 
-        # Without explicit --parallel, _with_parallel picks the Strix Halo default (16 for 96 GiB Ultra @ 32K)
+        # Without explicit --parallel the start asks for the released one request (no --parallel flag at all)
         cfg_auto = dict(cfg, args=["--model", "/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "/m/ple.gguf", "--max-ctx", "32768"])
         out_auto = K.strata_engine_args(cfg_auto, announce=False)
-        self.assertEqual(out_auto[out_auto.index("--parallel") + 1], "16")
+        self.assertTrue("--parallel" not in out_auto or out_auto[out_auto.index("--parallel") + 1] == "1")
 
     def test_gguf_run_args_uses_prefill_auto_on_hip_strix_halo_only(self):
         self.assertEqual(F.GGUF_RUN_ARGS[F.GGUF_RUN_ARGS.index("--prefill") + 1], "4096")   # constant untouched
@@ -261,6 +264,73 @@ class HaloQ4ActiveOnStrixHaloTests(unittest.TestCase):
             env = S.child_env({"backend": "hip", "args": []})
         self.assertEqual(env.get("STRATA_HALO_Q4"), "1")
         self.assertEqual(env.get("STRATA_HALO_Q4_EXACT"), "1")
+
+
+class HaloQ4CardGuardMatchesTheEngineTests(unittest.TestCase):
+    """REVIEW-STRIX M8: the Control's guard accepts what the engine accepts (Radeon 8060S, 40 CUs / 20 WGPs) and nothing else: an 8050S (gfx1151, 32 CUs / 16 WGPs) gets no Halo argv."""
+
+    def _probe(self, *, adapters=None, cards=None, nt=True):
+        clean_env = {k: v for k, v in os.environ.items() if k != F.HALO_Q4_ENV}
+        clean_env[F.HALO_Q4_ENV] = "1"
+        F.halo_cache_clear()
+        return (
+            mock.patch.dict(os.environ, clean_env, clear=True),
+            mock.patch.object(EC, "detect_backend", return_value=("hip", "test")),
+            mock.patch.object(EC, "hip_archs_present", return_value=["gfx1151"]),
+            mock.patch.object(EC, "windows_display_adapters", return_value=adapters or []),
+            mock.patch.object(EC, "hip_cards_present", return_value=cards or []),
+            mock.patch.object(F, "_on_windows", return_value=nt),
+            mock.patch.object(F, "installed_engine_version", return_value="0.1.74"),
+        )
+
+    def _active(self, **kw):
+        ps = self._probe(**kw)
+        for p in ps:
+            p.start()
+        try:
+            return F.halo_q4_active(), F.is_strix_halo(), F.strata_parallel_ready("hip"), F.gguf_run_args("hip")
+        finally:
+            for p in reversed(ps):
+                p.stop()
+            F.halo_cache_clear()
+
+    def test_windows_8060s_matches_and_8050s_8040s_get_nothing(self):
+        a8060 = [{"vendor": "1002", "device": 0x1586, "name": "AMD Radeon(TM) 8060S Graphics", "vram_gb": 96.0}]
+        act, strix, ready, run_args = self._active(adapters=a8060)
+        self.assertTrue(act and strix and ready)
+        self.assertEqual(run_args, F.HALO_GGUF_RUN_ARGS)
+        for name in ("AMD Radeon(TM) 8050S Graphics", "AMD Radeon(TM) 8040S Graphics", ""):
+            with self.subTest(name=name):
+                act, strix, ready, run_args = self._active(adapters=[{"vendor": "1002", "device": 0x1586, "name": name, "vram_gb": 32.0}])
+                self.assertFalse(act or strix or ready)
+                self.assertEqual(run_args, F.GGUF_RUN_ARGS)
+
+    def test_linux_cu_count_decides(self):
+        for cus, want in ((40, True), (20, True), (32, False), (16, False), (0, False)):
+            with self.subTest(cus=cus):
+                act, strix, ready, run_args = self._active(nt=False, cards=[{"index": 0, "arch": "gfx1151", "vram_gb": 64.0, "cus": cus}])
+                self.assertEqual((act, strix, ready), (want, want, want))
+                self.assertEqual(run_args, F.HALO_GGUF_RUN_ARGS if want else F.GGUF_RUN_ARGS)
+
+    def test_the_engines_truthiness_rule(self):
+        for v, want in (("1", True), ("true", True), ("TRUE", True), ("on", True), ("2", True), ("0", False), ("false", False), ("Off", False), ("no", False), ("", False), (None, False)):
+            with self.subTest(value=v):
+                self.assertEqual(F.halo_q4_env_on({} if v is None else {F.HALO_Q4_ENV: v}), want)
+
+    def test_active_answer_is_cached_per_value_of_the_variable(self):
+        calls = []
+        ps = self._probe(adapters=[{"vendor": "1002", "device": 0x1586, "name": "AMD Radeon(TM) 8060S Graphics", "vram_gb": 96.0}])
+        for p in ps:
+            p.start()
+        try:
+            with mock.patch.object(F, "is_strix_halo", side_effect=lambda *a, **k: calls.append(1) or True):
+                for _ in range(20):
+                    self.assertTrue(F.halo_q4_active())
+            self.assertEqual(len(calls), 1)
+        finally:
+            for p in reversed(ps):
+                p.stop()
+            F.halo_cache_clear()
 
 
 if __name__ == "__main__":
