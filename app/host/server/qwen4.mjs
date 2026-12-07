@@ -86,7 +86,7 @@ export const qwen4LoopSource = build => isQwen4GgufBuild(build) ? 'gguf' : 'stra
 export const qwen4LoopReady = (build, backend, table = QWEN4_LOOP_READY) => (['compact', 'balanced', 'ultra'].includes(String(build ?? '').toLowerCase()) || isQwen4GgufBuild(build)) && table[`${qwen4LoopSource(build)}/${String(backend || 'cuda').toLowerCase()}`] === true;
 /** The build name of a saved run config: from its model name (qwen4-35b-a3b-<build>), else from the model file it names (Qwen4-35B-A3B-<Build>.strata, or a .gguf trunk = UD-Q4_K_XL), else null. */
 export function qwen4BuildOfConfig(config) {
-  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|gsq-rco-iq2_s|gsq-rco-iq3_xxs)$/i.exec(String(config?.model_name ?? ''));
+  const named = /^qwen4-35b-a3b-(compact|balanced|ultra|ud-q4_k_xl|ud-iq4_xs|ud-iq3_xxs|ud-q5_k_xl|ud-q6_k_xl|ud-q8_k_xl|gsq-rco-iq2_s|gsq-rco-iq3_xxs|gsq-rco-iq3_s)$/i.exec(String(config?.model_name ?? ''));
   if (named) return { compact: 'Compact', balanced: 'Balanced', ultra: 'Ultra' }[named[1].toLowerCase()] ?? qwen4GgufBuildOf(named[1]);
   const file = String(qwen4ModelArg(config) ?? ''), strata = /Qwen4-35B-A3B-(Compact|Balanced|Ultra)\.strata$/i.exec(file);
   if (strata) return strata[1][0].toUpperCase() + strata[1].slice(1).toLowerCase();
