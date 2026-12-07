@@ -69,3 +69,20 @@ Chunked allocation is the clean universal fix: `alloc_device` halves to a
 64 MiB floor on rejection (this PR), and `wrap()` stages host memory in
 bounded chunks. Both keep working unchanged when a bigger aperture or GTT
 cap shows up on some other host.
+
+## RADV GFX1201 import is broken (measured 2026-12-07)
+
+A standalone probe on the RX 9070 (RADV, kernel 7.3.0-6-1-egpu-ARCH) shows:
+
+- Plain GTT HOST_VISIBLE allocations succeed at 64/128/256/384/512/528 MiB
+  in a clean process, with 16 GiB of VRAM deliberately held allocated.
+- `VK_EXT_external_memory_host` import reports IMPORTABLE in the
+  capability query, then fails `VK_ERROR_INVALID_EXTERNAL_HANDLE` at every
+  size (64 MiB up to 512 MiB) with correct 4 KiB alignment.
+
+Consequence: any fallback that needs host-pointer import never runs on this
+stack, and a process that oversubscribes VRAM can fail even plain GTT
+allocations that a clean process makes. The engine must keep VRAM
+under-subscribed (a weights-streaming watermark) and must not rely on the
+import fallback; the chunk-halving paths in `alloc_device` and `alloc()`
+carry the load instead.
