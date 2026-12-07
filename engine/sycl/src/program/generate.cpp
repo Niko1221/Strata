@@ -759,6 +759,10 @@ struct Options {
     /// Off by default (a per-process folder, removed at the end).
     bool conversation_spill_persist = false;
     int64_t conversation_spill_mib = -1;  // -1: the disk's free space decides; 0: no SSD tier
+    /// --conversation-spill-peer PATH (repeatable): the --conversation-spill-dir of another replica of this model.  Its
+    /// stable folder is read beside this engine's own, so a conversation one replica parked is restored by the other;
+    /// nothing in it is written, evicted or deleted.  Needs --conversation-spill-persist.
+    std::vector<std::string> conversation_spill_peers;
     /// --serve SAVE: disk space a session file must leave free where it is written (MiB; 0 = no check)
     int64_t session_min_free_mib = 4096;
     /// --serve: also keep a checkpoint every N freshly read prompt tokens (0 = only at the last turn boundary)
@@ -913,6 +917,10 @@ void usage() {
                  "                       <root>/fp-<model fingerprint>, adopting matching entries at start\n"
                  "  --conversation-spill-mib N  --serve: the SSD tier's budget (default: from the disk's free space;\n"
                  "                       0 = no SSD tier)\n"
+                 "  --conversation-spill-peer PATH  --serve (opt-in, repeatable, needs --conversation-spill-persist):\n"
+                 "                       also read the SSD tier folder of another replica of this model (its\n"
+                 "                       --conversation-spill-dir): a conversation one replica parked is restored by\n"
+                 "                       either.  Nothing in that folder is written, evicted or deleted.\n"
                  "  --session-min-free-mib N  --serve: disk space a SAVE must leave free (default 4096; 0 = no check)\n"
                  "  --vram-elastic       --serve (#533, opt-in, NVIDIA): the expert cache in segments (--vram-segment-mib,\n"
                  "                       default 512), so the command `VRAM <reserve_mib>` (the server's POST /v1/vram) can\n"
@@ -2127,6 +2135,7 @@ int main(int argc, char **argv) try {
         else if (a == "--prompt-cache-tail") o.prompt_cache_tail = true;
         else if (a == "--conversation-spill-persist") o.conversation_spill_persist = true;
         else if (a == "--conversation-spill-dir") o.conversation_spill_dir = next("--conversation-spill-dir");
+        else if (a == "--conversation-spill-peer") o.conversation_spill_peers.push_back(next("--conversation-spill-peer"));
         else if (a == "--conversation-spill-mib") {
             const long long n = std::atoll(next("--conversation-spill-mib"));
             if (n < 0) {
@@ -8309,6 +8318,8 @@ int main(int argc, char **argv) try {
             }
             size_t cleaned = 0;
             size_t adopted = 0;
+            if (!o.conversation_spill_peers.empty() && !o.conversation_spill_persist)
+                std::fprintf(stderr, "strata serve: conversation cache: --conversation-spill-peer needs --conversation-spill-persist; ignored\n");
             std::optional<strata::core::SessionFileIdentity> persist_id;
             if (cap > 0 && o.conversation_spill_persist) {   // the stable folder is named by the model's fingerprint: known before the first spill
                 try {
@@ -8319,7 +8330,10 @@ int main(int argc, char **argv) try {
                                               "a folder of this process is used\n", e.c_str());
                 } catch (...) {}
             }
-            if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted)) cap = 0;
+            std::vector<std::filesystem::path> peers;
+            if (o.conversation_spill_persist)
+                for (const auto& p : o.conversation_spill_peers) peers.push_back(std::filesystem::path(p));
+            if (cap > 0 && !spill.open(root, cap, why, &cleaned, persist_id ? &*persist_id : nullptr, &adopted, peers)) cap = 0;
             if (cap > 0) {
                 std::fprintf(stderr, "strata serve: conversation cache: SSD tier in %s, up to %llu MiB%s%s\n",
                              spill.dir().string().c_str(), (unsigned long long) (cap >> 20),
@@ -8328,6 +8342,9 @@ int main(int argc, char **argv) try {
                              spill.persistent() ? (", kept across restarts: " + std::to_string(adopted) + " conversation" +
                                                    (adopted == 1 ? "" : "s") + " adopted from the last run, " +
                                                    std::to_string(spill.bytes() >> 20) + " MiB").c_str() : "");
+                if (spill.peer_folders() > 0)
+                    std::fprintf(stderr, "strata serve: conversation cache: also reading %zu other replica folder%s of this model\n",
+                                 spill.peer_folders(), spill.peer_folders() == 1 ? "" : "s");
             } else {
                 std::fprintf(stderr, "strata serve: conversation cache: no SSD tier: %s\n", why.c_str());
             }
@@ -10893,7 +10910,7 @@ int main(int argc, char **argv) try {
             // The SSD tier: a conversation the RAM tier no longer holds, when it gives this prompt more than anything else
             // here does.  Read with the same limits a session file gets, so an entry this build cannot restore is refused
             // rather than loaded short.
-            if (!incoming && spill.enabled() && spill.size() > 0 && stages.empty() && spill_id) {
+            if (!incoming && spill.enabled() && stages.empty() && spill_id) {
                 const auto sp = spill.best(ids, req_imgs, want_cvec);
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max(resume, slot_tokens)) {
