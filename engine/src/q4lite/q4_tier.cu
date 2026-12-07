@@ -138,7 +138,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
             }
         }
 #endif
-        e = cudaErrorUnknown;
+        e = cudaErrorMemoryAllocation;   // "not allocated yet" for the fallback below
         if (zc) {
             unsigned int flags = hipHostMallocPortable | hipHostMallocMapped;
 #ifdef hipHostMallocCoherent
