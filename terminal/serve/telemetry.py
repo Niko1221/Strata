@@ -1264,10 +1264,16 @@ class _Intel:
     def _stat(self):
         try:
             import json
-            with open(self._stat_path or self.STAT) as f:
+            with open(getattr(self, "_stat_path", None) or self.STAT) as f:
                 st = json.load(f)
-            return st if time.time() - float(st.get("ts", 0)) < 15 else None
-        except (OSError, ValueError, TypeError):
+            if time.time() - float(st.get("ts", 0)) >= 15:
+                return None
+            pci = getattr(self, "pci", "") or (os.path.basename(self.dev) if getattr(self, "dev", None) else "")
+            cards = st.get("cards")
+            if isinstance(cards, dict):
+                return cards.get(pci) if pci else st
+            return st if (not pci or st.get("pci") in (None, pci)) else None
+        except (OSError, ValueError, TypeError, AttributeError):
             return None
 
     def name(self):
@@ -1416,22 +1422,38 @@ class _Intel:
 
 class _IntelWin:
     """An Intel Arc card's live VRAM readings on Windows 10/11 via DXGI IDXGIAdapter3::QueryVideoMemoryInfo (pure ctypes,
-    no third-party DLLs). Matches discrete Intel adapters (VendorId == 0x8086, DedicatedVideoMemory >= 4 GiB) in DXGI order."""
+    no third-party DLLs). Matches discrete Intel adapters (VendorId == 0x8086, DedicatedVideoMemory >= 4 GiB) first, and
+    falls back to unified-memory Intel Arc iGPUs (DedicatedVideoMemory < 1 GiB, SharedSystemMemory >= 2 GiB, #4712)."""
 
     def __init__(self, index=0):
         self.display_name = None
         self.mem_total = None
         self._luid = None
+        self.unified = False
         self._ok = False
         if os.name != "nt" or sys.platform != "win32":
             return
         try:
             cards = self._query_cards()
             if 0 <= index < len(cards):
-                self.display_name, self.mem_total, self._luid, _used = cards[index]
+                self.display_name, self.mem_total, self._luid, _used, self.unified = cards[index]
                 self._ok = True
         except Exception:  # noqa: BLE001
             self._ok = False
+
+    @staticmethod
+    def _classify_adapter(vendor_id: int, device_id: int, flags: int, desc_name: str,
+                          dedicated_bytes: int, shared_bytes: int):
+        """Returns (total_bytes, unified) or None if not a supported Intel GPU adapter."""
+        if vendor_id != 0x8086 or (flags & 2):
+            return None
+        if dedicated_bytes >= (4 << 30):
+            return int(dedicated_bytes), False
+        if dedicated_bytes < (1 << 30) and shared_bytes >= (2 << 30):
+            did = f"{device_id:04x}"
+            if did in ARC_NAMES or "arc" in desc_name.lower() or (0x6400 <= device_id <= 0x64FF) or device_id == 0x7D51:
+                return int(shared_bytes), True
+        return None
 
     @staticmethod
     def _query_cards():
@@ -1478,7 +1500,7 @@ class _IntelWin:
 
         release_fac = vtbl_fn(fac, 2, ctypes.c_ulong)
         enum_ad1 = vtbl_fn(fac, 12, ctypes.c_long, ctypes.c_uint, ctypes.POINTER(ctypes.c_void_p))
-        out = []
+        discrete, integrated = [], []
         try:
             idx = 0
             while idx < 32:
@@ -1492,25 +1514,34 @@ class _IntelWin:
                     get_desc1 = vtbl_fn(ad1, 10, ctypes.c_long, ctypes.POINTER(DXGI_ADAPTER_DESC1))
                     if get_desc1(ad1, ctypes.byref(desc)) < 0:
                         continue
-                    if desc.VendorId != 0x8086 or (desc.Flags & 2) or desc.DedicatedVideoMemory < (4 << 30):
+                    desc_name = str(desc.Description).strip() or "Intel Arc GPU"
+                    cls = _IntelWin._classify_adapter(int(desc.VendorId), int(desc.DeviceId), int(desc.Flags),
+                                                      desc_name, int(desc.DedicatedVideoMemory), int(desc.SharedSystemMemory))
+                    if cls is None:
                         continue
+                    total_bytes, is_unified = cls
                     used = None
                     ad3 = ctypes.c_void_p()
                     qi = vtbl_fn(ad1, 0, ctypes.c_long, ctypes.POINTER(GUID), ctypes.POINTER(ctypes.c_void_p))
                     if qi(ad1, ctypes.byref(iid_ad3), ctypes.byref(ad3)) >= 0 and ad3.value:
                         try:
-                            info = DXGI_QUERY_VIDEO_MEMORY_INFO()
                             qmem = vtbl_fn(ad3, 14, ctypes.c_long, ctypes.c_uint, ctypes.c_int, ctypes.POINTER(DXGI_QUERY_VIDEO_MEMORY_INFO))
-                            if qmem(ad3, 0, 0, ctypes.byref(info)) >= 0:
-                                used = int(info.CurrentUsage)
+                            info0 = DXGI_QUERY_VIDEO_MEMORY_INFO()
+                            if qmem(ad3, 0, 0, ctypes.byref(info0)) >= 0:
+                                used = int(info0.CurrentUsage)
+                            if is_unified:
+                                info1 = DXGI_QUERY_VIDEO_MEMORY_INFO()
+                                if qmem(ad3, 0, 1, ctypes.byref(info1)) >= 0:
+                                    used = max(used or 0, int(info1.CurrentUsage))
                         finally:
                             vtbl_fn(ad3, 2, ctypes.c_ulong)(ad3)
-                    out.append((str(desc.Description).strip() or "Intel Arc GPU", int(desc.DedicatedVideoMemory), (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart), used))
+                    entry = (desc_name, total_bytes, (desc.AdapterLuid.LowPart, desc.AdapterLuid.HighPart), used, is_unified)
+                    (integrated if is_unified else discrete).append(entry)
                 finally:
                     release_ad1(ad1)
         finally:
             release_fac(fac)
-        return out
+        return discrete if discrete else integrated
 
     def ok(self):
         return self._ok
@@ -1520,13 +1551,17 @@ class _IntelWin:
 
     def read(self):
         out = {"util": None, "mem_used": None, "mem_total": self.mem_total, "temp": None, "power": None, "power_limit": None}
+        if self.unified:
+            out["unified"] = True
         if not self._ok:
             return out
         try:
-            for _nm, total, luid, used in self._query_cards():
+            for _nm, total, luid, used, is_unified in self._query_cards():
                 if luid == self._luid:
                     out["mem_total"] = total
                     out["mem_used"] = used
+                    if is_unified:
+                        out["unified"] = True
                     break
         except Exception:  # noqa: BLE001
             pass
