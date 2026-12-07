@@ -10,7 +10,7 @@ import { bytesLabel, downloadAction, ROLE_LABEL, startDownload, useDownloads, VE
 
 interface VerifyStatus { id: string; state: 'running' | 'done' | 'error' | 'cancelled'; name: string | null; percent: number; result: ScanResult | null; error: string | null }
 const QWEN4 = 'qwen4-35b-a3b';
-const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && /^UD-/.test(b.model);
+const isQwen4Gguf = (b: ScanBuild) => b.family === QWEN4 && /^(UD|GSQ-RCO)-/.test(b.model);
 
 /**
  * "Use model files I have": pick a folder or one file, see what Strata found in it (by content, not by name), what is missing and where it would go, then
