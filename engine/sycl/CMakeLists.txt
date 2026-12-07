@@ -303,7 +303,8 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the
 endif()
 strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
-list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp)   # port-only: the int8 DPAS (ESIMD) prompt attention
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
 add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
@@ -347,25 +348,57 @@ else()
 endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
-# Optional TLA data movement for exact FP32 sparse prompt attention on B70.
-# A caller-provided header checkout avoids adding a download to default builds.
-option(STRATA_SYCL_TLA_ATTN "Build opt-in TLA FP32 prompt attention for B70" OFF)
+# AUTO checks the build target and the local headers on every configure.
+# STRATA_SYCL_TLA_DIR overrides the local sycl-tla directory when present.
+# At run time, TLA prompt attention remains strictly opt-in behind STRATA_SYCL_TLA_ATTN=1.
+get_property(_tla_attn_type CACHE STRATA_SYCL_TLA_ATTN PROPERTY TYPE)
+if(_tla_attn_type STREQUAL "BOOL")
+  get_property(_tla_attn_help CACHE STRATA_SYCL_TLA_ATTN PROPERTY HELPSTRING)
+  if(STRATA_SYCL_TLA_ATTN)
+    set(_tla_attn_value ON)
+  elseif(_tla_attn_help STREQUAL "Build opt-in TLA FP32 prompt attention for B70")
+    set(_tla_attn_value AUTO)
+  else()
+    set(_tla_attn_value OFF)
+  endif()
+  set(STRATA_SYCL_TLA_ATTN "${_tla_attn_value}" CACHE STRING "Battlemage FP32 TLA prompt attention: AUTO, ON or OFF" FORCE)
+endif()
+set(STRATA_SYCL_TLA_ATTN "AUTO" CACHE STRING "Battlemage FP32 TLA prompt attention: AUTO, ON or OFF")
+set_property(CACHE STRATA_SYCL_TLA_ATTN PROPERTY STRINGS AUTO ON OFF)
+set(_tla_default_dir "${STRATA_ROOT}/third_party/sycl-tla")
 set(STRATA_SYCL_TLA_DIR "" CACHE PATH "sycl-tla checkout containing include/cute/tensor.hpp")
-if(STRATA_SYCL_TLA_ATTN)
-  if(NOT STRATA_SYCL_AOT STREQUAL "bmg-g31")
-    message(FATAL_ERROR "STRATA_SYCL_TLA_ATTN requires STRATA_SYCL_AOT=bmg-g31")
+set(_tla_attn_dir "${STRATA_SYCL_TLA_DIR}")
+if(NOT _tla_attn_dir)
+  set(_tla_attn_dir "${_tla_default_dir}")
+endif()
+if(NOT STRATA_SYCL_TLA_ATTN MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR "STRATA_SYCL_TLA_ATTN must be AUTO, ON or OFF")
+endif()
+set(_tla_attn_enabled OFF)
+if(NOT STRATA_SYCL_TLA_ATTN STREQUAL "OFF")
+  set(_tla_missing "")
+  foreach(_header IN ITEMS cute/tensor.hpp cute/atom/copy_traits_xe_2d.hpp)
+    if(NOT _tla_attn_dir OR NOT EXISTS "${_tla_attn_dir}/include/${_header}")
+      list(APPEND _tla_missing "${_header} under STRATA_SYCL_TLA_DIR/include")
+    endif()
+  endforeach()
+  if(_tla_missing)
+    list(JOIN _tla_missing ", " _tla_reason)
+    if(STRATA_SYCL_TLA_ATTN STREQUAL "ON")
+      message(FATAL_ERROR "Cannot enable TLA prompt attention: missing ${_tla_reason}")
+    endif()
+  elseif(NOT STRATA_SYCL_AOT OR STRATA_SYCL_AOT MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$")
+    set(_tla_attn_enabled ON)
+  elseif(STRATA_SYCL_TLA_ATTN STREQUAL "ON")
+    message(FATAL_ERROR "TLA prompt attention requires a portable or Battlemage build")
   endif()
-  if(NOT EXISTS "${STRATA_SYCL_TLA_DIR}/include/cute/tensor.hpp" OR
-     NOT EXISTS "${STRATA_SYCL_TLA_DIR}/include/cute/atom/copy_traits_xe_2d.hpp")
-    message(FATAL_ERROR "STRATA_SYCL_TLA_DIR must name a sycl-tla header checkout")
-  endif()
-  if(NOT STRATA_ZE_LOADER)
-    message(FATAL_ERROR "STRATA_SYCL_TLA_ATTN requires Level Zero")
-  endif()
+endif()
+message(STATUS "Strata SYCL: Battlemage TLA prompt attention: ${_tla_attn_enabled}")
+if(_tla_attn_enabled)
   set(_tla_attn ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_tla.dp.cpp)
   target_sources(strata_kernels PRIVATE ${_tla_attn})
   set_property(SOURCE ${_tla_attn} APPEND PROPERTY COMPILE_OPTIONS
-    "-isystem" "${STRATA_SYCL_TLA_DIR}/include")
+    "-isystem" "${_tla_attn_dir}/include")
   set_property(SOURCE ${_tla_attn} APPEND PROPERTY COMPILE_DEFINITIONS
     CUTLASS_ENABLE_SYCL SYCL_INTEL_TARGET CUTLASS_ENABLE_HEADERS_ONLY)
   target_compile_definitions(strata_prefill PRIVATE STRATA_SYCL_TLA_ATTN=1)
@@ -629,6 +662,27 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(qsa_prompt_attn_parity ${_src})
   target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels)
   add_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 8192 512 2)
+  if(_tla_attn_enabled)
+    target_compile_definitions(qsa_prompt_attn_parity PRIVATE STRATA_SYCL_TLA_ATTN=1)
+    add_test(NAME qsa_bmg_default_prefill_parity COMMAND ${CMAKE_COMMAND} -E env
+      STRATA_SYCL_TLA_ATTN=1 --unset=STRATA_PROMPT_ATTN_ESIMD --unset=STRATA_PROMPT_ATTN_XMX
+      $<TARGET_FILE:qsa_prompt_attn_parity> 8192 65 1 --bmg-default)
+    target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_prefill)
+    add_test(NAME qsa_bmg_tla_pipeline_parity COMMAND ${CMAKE_COMMAND} -E env
+      STRATA_SYCL_TLA_ATTN=1 --unset=STRATA_PROMPT_ATTN_ESIMD --unset=STRATA_PROMPT_ATTN_XMX
+      $<TARGET_FILE:qsa_prompt_attn_parity> 4099 257 1 --bmg-pipeline)
+    add_test(NAME qsa_bmg_tla_prefix_parity COMMAND ${CMAKE_COMMAND} -E env
+      STRATA_SYCL_TLA_ATTN=1 --unset=STRATA_PROMPT_ATTN_ESIMD --unset=STRATA_PROMPT_ATTN_XMX
+      $<TARGET_FILE:qsa_prompt_attn_parity> 1021 257 1 --bmg-pipeline)
+    set_tests_properties(qsa_bmg_default_prefill_parity qsa_bmg_tla_pipeline_parity
+                         qsa_bmg_tla_prefix_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  # port-only: the union-tile XMX prompt attention (STRATA_PROMPT_ATTN_UNION=1) against the FP32 kernel and FP64, then
+  # the time of both; skipped (77) on a card other than Battlemage
+  add_executable(qsa_prompt_attn_union_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/qsa_prompt_attn_union_parity.cpp)
+  target_link_libraries(qsa_prompt_attn_union_parity PRIVATE strata_kernels)
+  add_test(NAME qsa_prompt_attn_union_parity COMMAND qsa_prompt_attn_union_parity --selftest)
+  set_tests_properties(qsa_prompt_attn_union_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the hybrid K8V4 KV test (upstream 0.1.27) passes its appends, gathers and attention here and fails only its
   # last step, the same tensor-core prompt kernel. Built, not registered, until that kernel is ported.
   strata_resolve(_src src/kernels/kv_hybrid_parity.cpp)
@@ -637,6 +691,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(kv_hybrid_parity PRIVATE strata_kernels)
   add_executable(dequant_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/dequant_bench.cpp)   # prompt-path expert dequant timing + output hash
   target_link_libraries(dequant_bench PRIVATE strata_kernels)
+  # prompt QSA selection per stage (block scores: the warp kernel and the opt-in STRATA_SELECT_XMX=1 XMX one, then top-k)
+  add_executable(qsa_select_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/qsa_select_bench.cpp)
+  target_link_libraries(qsa_select_bench PRIVATE strata_kernels)
   add_executable(iq2xxs_fused_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/iq2xxs_fused_parity.cpp)
   target_link_libraries(iq2xxs_fused_parity PRIVATE strata_kernels)
   add_test(NAME iq2xxs_fused_parity COMMAND ${CMAKE_COMMAND} -E env
