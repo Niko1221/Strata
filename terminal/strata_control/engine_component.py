@@ -930,6 +930,37 @@ def cuda_archs_present(environ=None) -> list[str]:
     return found
 
 
+def narrow_archs(archs: list[str], devices) -> list[str]:
+    """The architectures of the cards a model runs on: `archs` is every NVIDIA card in nvidia-smi order (cuda_archs_present), `devices` their numbers as nvidia-smi gives them.
+    No devices named, or none of them is a card of this PC: every card (nothing is judged from a list that cannot be read)."""
+    picked = [archs[i] for i in (devices or []) if isinstance(i, int) and 0 <= i < len(archs)]
+    return picked or list(archs)
+
+
+def cuda_devices_of_config(cfg) -> list[int] | None:
+    """The NVIDIA cards (numbers as nvidia-smi gives them) a run config runs its model on: its "gpu" (one card or a layer split), else its saved card roles (Main / Helper; Off cards left out).
+    None when it names none: the engine then takes its own default card, which is not known here (#8520)."""
+    if not isinstance(cfg, dict):
+        return None
+    try:
+        from strata_control import gpu_roles
+        roles, _ = gpu_roles.saved_roles(cfg)
+        raw = cfg.get("gpu")
+        items = raw if isinstance(raw, (list, tuple)) else ([] if raw is None or raw == "" else str(raw).split(","))
+        named = [int(str(x).strip()) for x in items if str(x).strip() != ""]
+        if roles is not None and not named:
+            named = gpu_roles.engine_order(roles)
+        return named or None
+    except (ValueError, TypeError, ImportError):
+        return None
+
+
+def arch_covers_every(archs, present: list[str]) -> bool:
+    """Whether a build with `archs` holds code for EVERY card of `present` (a card it has no code for cannot start the model: "no kernel image is available").  True when the cards are not known."""
+    cards = [item for item in present if item.startswith("sm_") and item[3:].isdigit()]
+    return not cards or all(arch_covers(archs, [card]) for card in cards)
+
+
 def hip_archs_present(kfd_root: str | None = None) -> list[str]:
     """``gfxNNNN`` for each AMD GPU the Linux kernel driver lists (``gfx_target_version`` is MMmmss: gfx1201 = 120001,
     gfx1103 = 110003, gfx90a = 90010); Windows: from the display adapters' PCI ids (integrated Radeons left out); empty when
@@ -1171,7 +1202,7 @@ def hip_covers_main(archs, main: str) -> int:
 
 
 def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
-    """Linux: ``[{"index", "arch", "vram_gb"}]`` for each AMD GPU of the kernel driver's topology, numbered as the HIP runtime numbers them
+    """Linux: ``[{"index", "arch", "vram_gb", "cus"}]`` for each AMD GPU of the kernel driver's topology, numbered as the HIP runtime numbers them
     (GPU nodes in node order). ``vram_gb`` is 0.0 when the memory banks cannot be read. Empty when there is no topology."""
     root = Path(kfd_root or "/sys/class/kfd/kfd/topology/nodes")
     try:
@@ -1183,6 +1214,7 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
         try:
             props = dict(line.split(None, 1) for line in (node / "properties").read_text(encoding="utf-8").splitlines() if len(line.split(None, 1)) == 2)
             version, simd = int(props.get("gfx_target_version", "0")), int(props.get("simd_count", "0"))
+            simd_per_cu = int(props.get("simd_per_cu", "0"))
         except (OSError, ValueError):
             continue
         if version <= 0 or simd <= 0:
@@ -1195,7 +1227,8 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
                     vram += int(str(text.get("size_in_bytes", "0")).strip() or 0)
         except (OSError, ValueError):
             pass
-        cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30})
+        cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30,
+                      "cus": simd // simd_per_cu if simd_per_cu > 0 else 0})   # 0 when the topology does not say
     return cards
 
 
@@ -1242,9 +1275,11 @@ def wrong_make_notice(built: str, archs: tuple[str, ...], here: str) -> str:
 
 
 def resolve(root: Path | None = None, *, backend: str | None = None, target: str | None = None,
-            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID) -> EngineComponent:
+            full: bool = False, runtime: str | None = None, component_id: str = COMPONENT_ID, cuda_devices=None) -> EngineComponent:
     """The engine to start on this machine, or `EngineMissing` / `EngineIntegrityError`. Never downloads, never creates
-    the folder. `full=True` hashes every file (a start does); the default is the quick check the listings use."""
+    the folder. `full=True` hashes every file (a start does); the default is the quick check the listings use.
+    `cuda_devices`: the NVIDIA cards (nvidia-smi numbers) the model will run on, when the run config names them: the build must hold code for them, and of two builds that do the
+    one for the newer driver wins; without them every card of the PC counts and a build with code for all of them goes first (#8520)."""
     base = root or components_dir()
     target = target or host_platform()
     found, problems = scan(base, component_id)
@@ -1259,7 +1294,7 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
         wanted = "cpu"
     usable, reasons, broken = [], [], []
     compatible, driver_blocked, arch_blocked = 0, [], []
-    archs_here = cuda_archs_present() if wanted == "cuda" else []
+    archs_here = narrow_archs(cuda_archs_present(), cuda_devices) if wanted == "cuda" else []
     driver_here = nvidia_driver_version() if wanted == "cuda" else None
     hip_here = hip_archs_present() if wanted == "hip" else []
     if wanted == "hip" and not hip_here and os.name != "nt":
@@ -1336,7 +1371,8 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
         raise EngineMissing(f"the only engine for this PC is a local build you haven't chosen ({names}): `strata components use {chosen_only[0].root.name}` uses it",
                             base, problems=problems)
     # newest version first; with equal versions the build for the newer driver (the CUDA 13 build beside the CUDA 12 one)
-    return max(usable, key=lambda item: (_version_key(item.version), _version_key(item.min_driver.get("nvidia", "0")),
+    return max(usable, key=lambda item: (_version_key(item.version), arch_covers_every(item.cuda_archs, archs_here) if item.cuda_archs else True,
+                                         _version_key(item.min_driver.get("nvidia", "0")),
                                          hip_covers_main(item.hip_archs, hip_main), hip_preference(item.hip_archs),
                                          arch_native(item.cuda_archs, archs_here)))
 
@@ -1406,7 +1442,7 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
         if shape is None:
             raise EngineMissing(f"the run config names an unknown component {name!r}", root or components_dir())
         try:                                              # the engine of a model shape: its own folder, never the Strata engine's
-            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name)
+            found = resolve(shape_engine.root(shape, root), backend=backend if backend in BACKEND_MATRIX else None, full=full, component_id=name, cuda_devices=cuda_devices_of_config(cfg))
         except EngineIntegrityError:
             raise
         except EngineMissing as exc:
@@ -1420,7 +1456,7 @@ def expand(value: str, cfg: dict | None = None, *, root: Path | None = None, ful
                                               title=(cfg or {}).get("shape_title"), plain=shape_engine.needs_newer_words(shape, (cfg or {}).get("shape_title")))
     if program:
         raise EngineMissing(f"the run config names a program {program!r} of the component {name or COMPONENT_ID!r}, which has only its own", root or components_dir())
-    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full).exe)
+    return str(resolve(root, backend=backend if backend in BACKEND_MATRIX else None, full=full, cuda_devices=cuda_devices_of_config(cfg)).exe)
 
 
 def status(root: Path | None = None, *, backend: str | None = None, full: bool = False) -> dict:
