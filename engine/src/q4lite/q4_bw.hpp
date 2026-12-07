@@ -116,6 +116,16 @@ inline const BwDeviceProfile& device_profile(int dev) {
 #if defined(STRATA_USE_HIP)
     (void)dev;
     return kOff;
+#elif !defined(Q4LITE_BW_Q4_ENABLED)
+    // REVIEW-NV M6: a build without -DQ4LITE_BW_Q4=ON (the CMake default, and the release packages as of 0.1.76) cannot turn the
+    // NVIDIA paths on: the switch is ignored with one line and every card runs the stock 0.1.75.1 path.
+    (void)dev;
+    static std::once_flag said;
+    std::call_once(said, [] {
+        if (env_flag_set("STRATA_BW_Q4", false) || env_flag_set("STRATA_NV_Q4", false))
+            std::fprintf(stderr, "q4lite nv: STRATA_NV_Q4/STRATA_BW_Q4 ignored: this strata-q4-lite was built without -DQ4LITE_BW_Q4=ON; running stock path\n");
+    });
+    return kOff;
 #else
     if (dev < 0) {
         if (cudaGetDevice(&dev) != cudaSuccess) return kOff;
@@ -123,7 +133,7 @@ inline const BwDeviceProfile& device_profile(int dev) {
     if (dev < 0 || dev >= 64) return kOff;
 
     static std::mutex mu;
-    static bool inited[64] = {};
+    static std::atomic<bool> inited[64] = {};   // atomic: the unlocked first check of the double-checked init (REVIEW-NV S8)
     static BwDeviceProfile profiles[64];
 
     if (!inited[dev]) {

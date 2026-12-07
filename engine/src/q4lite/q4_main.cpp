@@ -311,6 +311,11 @@ int main(int argc, char** argv) {
     // the MTP drafter (203 MiB weights, 254 MiB experts, 147 MiB scratch + KV) and the graphs of its verify window are allocated AFTER the experts took the card: they come out of the reserve.
     // Measured on a 12 GB RTX 3060: 640 MiB ends with "spec: window graph instantiate: out of memory", 900 MiB runs.
     if (!o.mtp.empty() && o.vram_reserve_mb < 1000) o.vram_reserve_mb = 1000;
+    // REVIEW-NV M6b: Seal4 / Seal2 is a lossy KV codec of the NVIDIA FAST mode: only with STRATA_NV_Q4=1 (not EXACT) on a card it accepts
+    if ((o.kv_format == 5 || o.kv_format == 6) && !bw::sealkv_on(o.device)) {
+        std::fprintf(stderr, "--kv seal4 / seal2 needs STRATA_NV_Q4=1 (FAST mode, a build with -DQ4LITE_BW_Q4=ON) on a supported NVIDIA card; use fp16, int8, fp8, k8v4 or q4_0\n");
+        return 2;
+    }
     const bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
     if (want_df2 && o.mtp.empty()) {
         const uint64_t df2_res = q4_dflash2_reserve_mib(o.max_tokens, std::max(1, o.parallel));

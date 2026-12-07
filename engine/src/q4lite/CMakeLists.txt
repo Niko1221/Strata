@@ -27,7 +27,7 @@ message(STATUS "strata-q4-lite version ${Q4LITE_VERSION}")
 
 set(Q4LITE_CUDA_ARCH "86" CACHE STRING "CUDA architectures (semicolon list)")
 option(Q4LITE_HIP "Build for AMD (HIP, wave32 RDNA2 / RDNA3 / RDNA4) instead of CUDA" OFF)
-option(Q4LITE_BW_Q4 "Enable NVIDIA multi-gen (sm_70..sm_120a) accelerated compile flags for strata-q4-lite (off by default)" OFF)
+option(Q4LITE_BW_Q4 "NVIDIA multi-gen Engine B paths (STRATA_NV_Q4 / STRATA_BW_Q4, sm_70..sm_120a): OFF = the switch is ignored and every card runs the stock path (q4_bw.hpp)" OFF)
 set(Q4LITE_HIP_ARCH "gfx1201" CACHE STRING "HIP architectures (semicolon list)")
 if(Q4LITE_HIP)
   set(CMAKE_HIP_ARCHITECTURES ${Q4LITE_HIP_ARCH})   # before the first target
