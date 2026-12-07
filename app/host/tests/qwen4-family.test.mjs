@@ -278,7 +278,9 @@ test('Loop and the Qwen4 rows are hidden for every other family and for a custom
   assert.equal(nativeFieldShown('port', who(false, false)), true);
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /ownField\(f\.id\)/);
-  assert.match(settings, /!\(native\?\.catalog\?\.families \?\? \[\]\)\.some\(f => f\.sizes\.some\(s => s\.id === model && s\.custom\)\)/, 'a custom build never shows Loop');
+  // the lookup is in the catalog with the custom builds merged in (the raw catalog never lists one, so the old check could not see a custom build: #8588)
+  assert.match(settings, /const withCustom = nativeCatalogModels\(native\?\.catalog\?\.families \?\? \[\], native\?\.installed\?\.models\)/);
+  assert.match(settings, /!withCustom\.some\(f => f\.sizes\.some\(s => s\.id === model && s\.custom\)\)/, 'a custom build never shows Loop');
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4Own = isQ4Selected && !selectedSize\?\.custom/);
   assert.match(models, /q4NoEngine = !!q4 && q4\.engine_exists === false/);
