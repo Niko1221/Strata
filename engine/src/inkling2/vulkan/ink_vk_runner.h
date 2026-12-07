@@ -647,7 +647,7 @@ struct InkVulkanRunner {
         b_argmax    = cx->alloc(MB * 4);
         bd_part_val = cx->alloc(16ul * 16384ul * 4);
         bd_part_idx = cx->alloc(16ul * 16384ul * 4);
-        b_taps4     = cx->alloc_device(4 * MB * D * 4);
+        b_taps4     = cx->alloc(4 * MB * D * 4);
         if (m5.active && m5.use_swa_intrachunk) {
             const size_t pf_kv_b = MB * (size_t)c.n_kv * (size_t)c.head_dim * sizeof(uint16_t);
             b_pf_k_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
