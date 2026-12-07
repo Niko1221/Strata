@@ -558,7 +558,7 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     set_tests_properties(bmg_gate_up_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   foreach(p IN ITEMS dequant_s2 s2_gemv shared_expert gr gdn s2_gemv_q8 sampler rope quantize_act router_top10
-                     s_gemv elementwise bf16_gemv s_gemv_q8k qsa kv_q8 kv_stream kv_q4 cvec)
+                     s_gemv elementwise bf16_gemv s_gemv_q8k qsa kv_q8 kv_stream kv_q4 cvec mmvq_kreg gr_q8 gr_fused)
     strata_resolve(_src src/kernels/${p}_parity.cpp)
     add_executable(${p}_parity ${_src})
     target_include_directories(${p}_parity PRIVATE ${STRATA_ROOT}/src/kernels)   # the oracle .inc fixtures
@@ -638,6 +638,8 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(native_grouped_parity ${_src})
   target_link_libraries(native_grouped_parity PRIVATE strata_kernels)
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
+  # STRATA_IQ_DECODE_FAST: the cheaper IQ decodes in the grouped expert kernels against the current ones, bitwise
+  add_test(NAME native_grouped_parity_iq_decode COMMAND native_grouped_parity --iq)
   # 0.1.40 (#783): the batched verify-window kernels against the ones they replace, bitwise (synthetic, no model)
   foreach(p IN ITEMS verify native_multi kv_steps resident_plan gr_multi)
     strata_resolve(_src src/kernels/${p}_parity.cpp)
@@ -646,6 +648,17 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     target_link_libraries(${p}_parity PRIVATE strata_kernels)
     add_test(NAME ${p}_parity COMMAND ${p}_parity)
   endforeach()
+  # the opt-in decode QSA paths (STRATA_BATCH_QSA_ATTN, STRATA_QSA_TOPK_SCAN, STRATA_QSA_SCORES_TRANSPOSED,
+  # STRATA_ATTN_MERGE_ACTIVE) against the default ones, bitwise
+  strata_resolve(_src src/kernels/qsa_verify_batch_parity.cpp)
+  add_executable(qsa_verify_batch_parity ${_src})
+  target_link_libraries(qsa_verify_batch_parity PRIVATE strata_kernels)
+  set(_qvb_ref ${CMAKE_CURRENT_BINARY_DIR}/qsa_verify_batch_ref.txt)
+  add_test(NAME qsa_verify_batch_parity COMMAND qsa_verify_batch_parity --selftest --write-ref ${_qvb_ref})
+  set_tests_properties(qsa_verify_batch_parity PROPERTIES FIXTURES_SETUP qsa_verify_batch_ref)
+  add_test(NAME qsa_verify_batch_parity_switches COMMAND qsa_verify_batch_parity --selftest --ref ${_qvb_ref})
+  set_tests_properties(qsa_verify_batch_parity_switches PROPERTIES FIXTURES_REQUIRED qsa_verify_batch_ref
+                       ENVIRONMENT "STRATA_QSA_TOPK_SCAN=1;STRATA_QSA_SCORES_TRANSPOSED=1;STRATA_ATTN_MERGE_ACTIVE=1")
   # not built here: qsa_topk_parity / qsa_topk_active_parity (the sm_90 thread-block-cluster QSA top-k has no SYCL
   # counterpart: the callers take the plain kernels), route_window_parity and fused_gr_bench (no migrated copy yet)
   # (upstream PR #413's gdn_rec_parity is an SM-holding NVIDIA bench - PTX timers, __nanosleep - not built here; the
