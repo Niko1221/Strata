@@ -2697,10 +2697,8 @@ dense_i8_tc_q8_multi_k512_kernel(DenseI8TcQ8MultiArgs args, const uint8_t* __res
     }
     dense_i8_tc_q8_k512_body(w, x_bytes, y, n_in, n_out, T, local_bid * 16);
 }
-#endif
 
 static bool dense_i8_tc_k512_ok() {
-#if !defined(__HIPCC__)
     static const int env_mode = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_K512");
         if (e == nullptr || e[0] == '\0') return -1;
@@ -2709,22 +2707,30 @@ static bool dense_i8_tc_k512_ok() {
     if (env_mode == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    if (env_mode < 0 && !strata::nv8211_device(dev)) return false;
     static std::atomic<int> ready[64];
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
         cudaFuncAttributes fa{};
         const bool ok = cudaFuncGetAttributes(&fa, dense_i8_tc_q8_k512_kernel) == cudaSuccess &&
                         fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
         if (!ok) (void) cudaGetLastError();
+        if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
         v = ok ? 1 : -1;
         ready[dev].store(v, std::memory_order_release);
     }
-    return v > 0;
-#else
-    return false;
-#endif
+    if (v <= 0) return false;
+    if (env_mode < 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        const bool on = strata::nv8211_device(dev);
+        if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+        if (!on) return false;
+    }
+    return true;
 }
+#endif
 
 
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,

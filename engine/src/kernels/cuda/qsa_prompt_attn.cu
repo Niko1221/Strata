@@ -1562,7 +1562,7 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
 #pragma unroll
                 for (int kh = 0; kh < 2; ++kh) {
                     float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
-                    if (HALF_ONLY || row < G)
+                    if (row < G)
                         v = *reinterpret_cast<const float4*>(q + (size_t) row * HD + dim0 + ks * 32 + kh * 16 + tig * 4);
                     x[rh][ks][kh][0] = v.x; x[rh][ks][kh][1] = v.y; x[rh][ks][kh][2] = v.z; x[rh][ks][kh][3] = v.w;
                     mx[rh] = fmaxf(mx[rh], fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
@@ -1621,13 +1621,17 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
         const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
         S.sc[warp][kv][lane] = r >= 0 ? __half2float(__ushort_as_half(__ldg(sc + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
     };
-    long long r_nxt = row_of(cell_of(lane));
-    issue(r_nxt, 0);
-    cp_async_commit();
-    issue(r_nxt, 1);
-    cp_async_commit();
-    r_nxt = row_of(cell_of(CH2 + lane));
-    int cell_nn = cell_of(2 * CH2 + lane);
+    long long r_nxt = -1;
+    int cell_nn = -1;
+    if (n_chunks > 0) {
+        r_nxt = row_of(cell_of(lane));
+        issue(r_nxt, 0);
+        cp_async_commit();
+        issue(r_nxt, 1);
+        cp_async_commit();
+        r_nxt = row_of(cell_of(CH2 + lane));
+        cell_nn = cell_of(2 * CH2 + lane);
+    }
     __syncthreads();
 
     float acc[8][HALF_ONLY ? 2 : 4];
@@ -1665,8 +1669,10 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
             }
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
-            S.part[warp][gid][c] = join2(ch[0], cl[0]) * qinv[0] * s0;
-            S.part[warp][gid][c + 1] = join2(ch[1], cl[1]) * qinv[0] * s1;
+            if (gid < G) {
+                S.part[warp][gid][c] = join2(ch[0], cl[0]) * qinv[0] * s0;
+                S.part[warp][gid][c + 1] = join2(ch[1], cl[1]) * qinv[0] * s1;
+            }
             if constexpr (!HALF_ONLY) {
                 if (gid + 8 < G) {
                     S.part[warp][gid + 8][c] = join2(ch[2], cl[2]) * qinv[1] * s0;
@@ -1726,7 +1732,7 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
                         const int cb = kh * 16 + tig * 4;
 #pragma unroll
                         for (int e = 0; e < 4; ++e) {
-                            a[kh][e] = S.p[gid][cb + e] * S.sc[warp][1][cb + e];
+                            a[kh][e] = gid < G ? S.p[gid][cb + e] * S.sc[warp][1][cb + e] : 0.0f;
                             mx[0] = fmaxf(mx[0], a[kh][e]);
                         }
                     }
@@ -1810,8 +1816,8 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
             __syncwarp();
             if (more) issue(r_nxt, 1);
             cp_async_commit();
-            const float a0 = S.alpha[gid];
-            const float a1 = HALF_ONLY ? 0.0f : S.alpha[gid + 8];
+            const float a0 = gid < G ? S.alpha[gid] : 0.0f;
+            [[maybe_unused]] const float a1 = (!HALF_ONLY && gid + 8 < G) ? S.alpha[gid + 8] : 0.0f;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 int ch[4] = {0, 0, 0, 0};
@@ -1852,15 +1858,17 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
         cell_nn = cell_of((ci + 3) * CH2 + lane);
     }
     __syncthreads();
-    const float l0 = S.lsum[gid];
+    const float l0 = gid < G ? S.lsum[gid] : 0.0f;
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f;
-    const float l1 = (!HALF_ONLY && gid + 8 < G) ? S.lsum[gid + 8] : 0.0f;
-    const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    [[maybe_unused]] const float l1 = (!HALF_ONLY && gid + 8 < G) ? S.lsum[gid + 8] : 0.0f;
+    [[maybe_unused]] const float i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d0 = dim0 + 16 * tig + j, d1 = d0 + 8;
-        attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
-        attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
+        if (gid < G) {
+            attn[(size_t) gid * HD + d0] = acc[j][0] * i0;
+            attn[(size_t) gid * HD + d1] = acc[j][1] * i0;
+        }
         if constexpr (!HALF_ONLY) {
             if (gid + 8 < G) {
                 attn[(size_t) (gid + 8) * HD + d0] = acc[j][2] * i1;
@@ -1873,23 +1881,27 @@ __global__ void __launch_bounds__(THREADS, MIN_BLK) prompt_attn_i8v3_p2_kernel(
 template <bool PV_U8, int MIN_BLK>
 bool launch_i8v3_p2_inst(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                          int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
-    static bool attr[64] = {};
+    static std::atomic<int> attr[64]{};
     int dev = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     const int bytes = (int) sizeof(Smem3);
-    if (dev < 0 || dev >= 64) return false;
     constexpr bool kHalf = (G <= 8);
-    if (!attr[dev]) {
-        if (cudaFuncSetAttribute(prompt_attn_i8v3_p2_kernel<kHalf, PV_U8, MIN_BLK>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess) {
-            cudaGetLastError();
-            return false;
+    int st_dev = attr[dev].load(std::memory_order_acquire);
+    if (st_dev == 0) {
+        cudaFuncAttributes fa{};
+        const bool ok = cudaFuncGetAttributes(&fa, prompt_attn_i8v3_p2_kernel<kHalf, PV_U8, MIN_BLK>) == cudaSuccess &&
+                        fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
+                        cudaFuncSetAttribute(prompt_attn_i8v3_p2_kernel<kHalf, PV_U8, MIN_BLK>,
+                                             cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
+        if (ok) {
+            cudaFuncSetAttribute(prompt_attn_i8v3_p2_kernel<kHalf, PV_U8, MIN_BLK>,
+                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         }
-        cudaFuncSetAttribute(prompt_attn_i8v3_p2_kernel<kHalf, PV_U8, MIN_BLK>,
-                             cudaFuncAttributePreferredSharedMemoryCarveout, 100);
         cudaGetLastError();
-        attr[dev] = true;
+        st_dev = ok ? 1 : -1;
+        attr[dev].store(st_dev, std::memory_order_release);
     }
+    if (st_dev < 0) return false;
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     for (int64_t q0 = 0; q0 < n_q; q0 += 65535) {
         const int64_t nb = n_q - q0 < 65535 ? n_q - q0 : 65535;
@@ -2079,7 +2091,7 @@ prompt_attn_fp16_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const in
             const uint32_t ring_base = (uint32_t) __cvta_generic_to_shared(&S.kv[warp][0][0][0]);
             const int matrix = lane >> 3;
             const int matrix_row = lane & 7;
-            int32_t row_id[4] = {-1, -1, -1, -1};
+            long long row_id[4] = {-1, -1, -1, -1};
             int issued = 0;
 
             auto issue = [&]() {
@@ -2095,13 +2107,13 @@ prompt_attn_fp16_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const in
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             const int c = base_c + i;
-                            int32_t r = -1;
+                            long long r = -1;
                             if (c < n) {
                                 const int cell = __ldg(id_row + c);
                                 if (cell >= 0) {
                                     const int pg_idx = pow2_pg ? (cell >> pg_shift) : (int) ((unsigned) cell / (unsigned) page_size);
                                     const int pg_off = pow2_pg ? (cell & pg_mask) : (int) ((unsigned) cell % (unsigned) page_size);
-                                    const int page = __ldg(p.page_table + pg_idx);
+                                    const long long page = (long long) __ldg(p.page_table + pg_idx);
                                     if (page >= 0) r = (page * n_kv_heads + kvh) * page_size + pg_off;
                                 }
                             }
@@ -2114,7 +2126,7 @@ prompt_attn_fp16_v3_kernel(const float* __restrict__ q, QsaAttnPools p, const in
 #pragma unroll
                     for (int i = 0; i < 4; ++i) {
                         const int row = matrix * 4 + i;
-                        const int32_t r = row_id[i];
+                        const long long r = row_id[i];
                         const bool ok = r >= 0;
                         const uint32_t dst = slot + (uint32_t) (row * (V3_SLICE * 2) + ((matrix_row ^ (row & 7)) << 4));
                         const void* src = pool + (ok ? (size_t) r * HD : (size_t) 0);
@@ -2342,7 +2354,7 @@ bool launch_fp16_v3(const float* q, const QsaAttnPools& pools, const int32_t* id
         if (st_dev == 0) {
             cudaFuncAttributes fa{};
             const bool ok = cudaFuncGetAttributes(&fa, prompt_attn_fp16_v3_kernel<GATE, OZAKI>) == cudaSuccess &&
-                            fa.binaryVersion >= 80;
+                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
             if (ok) {
                 cudaFuncSetAttribute(prompt_attn_fp16_v3_kernel<GATE, OZAKI>,
                                      cudaFuncAttributePreferredSharedMemoryCarveout, OZAKI ? 100 : 50);
@@ -2469,13 +2481,17 @@ prompt_attn_i8v3_p2t_kernel(const float* __restrict__ q, QsaAttnPools p, const i
             const uint16_t* sc = kv == 0 ? p.k_scale : p.v_scale;
             S.sc[warp][kv][lane] = r >= 0 ? __half2float(__ushort_as_half(__ldg(sc + r * (HD / KV_Q8_GROUP) + warp))) : 0.0f;
         };
-        long long r_nxt = row_of(cell_of(lane));
-        issue(r_nxt, 0);
-        cp_async_commit();
-        issue(r_nxt, 1);
-        cp_async_commit();
-        r_nxt = row_of(cell_of(CH2 + lane));
-        int cell_nn = cell_of(2 * CH2 + lane);
+        long long r_nxt = -1;
+        int cell_nn = -1;
+        if (n_chunks > 0) {
+            r_nxt = row_of(cell_of(lane));
+            issue(r_nxt, 0);
+            cp_async_commit();
+            issue(r_nxt, 1);
+            cp_async_commit();
+            r_nxt = row_of(cell_of(CH2 + lane));
+            cell_nn = cell_of(2 * CH2 + lane);
+        }
         __syncthreads();
 
         float acc[8][2];
@@ -2663,7 +2679,7 @@ bool launch_i8_v4(const float* q, const QsaAttnPools& pools, const int32_t* ids,
         if (st_dev == 0) {
             cudaFuncAttributes fa{};
             const bool ok = cudaFuncGetAttributes(&fa, prompt_attn_i8v3_p2t_kernel<GATE>) == cudaSuccess &&
-                            fa.binaryVersion >= 80 &&
+                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
                             cudaFuncSetAttribute(prompt_attn_i8v3_p2t_kernel<GATE>,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
             if (ok) {
@@ -4581,11 +4597,14 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     if (cc[dev] == 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
         int major = 0, minor = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
-        cc[dev] = 10 * major + minor;
+        if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+        cc[dev] = strata::cc_of(major, minor);
     }
     if (cc[dev] < 80) return false;
     static const int split_mode = [] {
@@ -4604,10 +4623,12 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
     int kernel_kind = 0;   // 0 = Smem2 Ozaki, 1 = Smem3 Ozaki G=8, 2 = Smem3 p2t
     if (use_p2t) {
         if (attr_p2t[dev] == 0) {
+            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
             cudaFuncAttributes fa{};
             const int b3 = (int) sizeof(Smem3);
             const bool ok = cudaFuncGetAttributes(&fa, decode_attn_i8_split_p2t_kernel) == cudaSuccess &&
-                            fa.binaryVersion >= 80 &&
+                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
                             cudaFuncSetAttribute(decode_attn_i8_split_p2t_kernel,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, b3) == cudaSuccess;
             if (ok) {
@@ -4615,6 +4636,7 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
                                      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             }
             cudaGetLastError();
+            if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
             attr_p2t[dev] = ok ? 1 : -1;
         }
         if (attr_p2t[dev] > 0) {
@@ -4623,10 +4645,12 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
         }
     } else if (use_oz_g8) {
         if (attr_oz8[dev] == 0) {
+            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
             cudaFuncAttributes fa{};
             const int b3 = (int) sizeof(Smem3);
             const bool ok = cudaFuncGetAttributes(&fa, decode_attn_i8_split_ozaki_g8_kernel) == cudaSuccess &&
-                            fa.binaryVersion >= 80 &&
+                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
                             cudaFuncSetAttribute(decode_attn_i8_split_ozaki_g8_kernel,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, b3) == cudaSuccess;
             if (ok) {
@@ -4634,6 +4658,7 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
                                      cudaFuncAttributePreferredSharedMemoryCarveout, 100);
             }
             cudaGetLastError();
+            if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
             attr_oz8[dev] = ok ? 1 : -1;
         }
         if (attr_oz8[dev] > 0) {
@@ -4643,9 +4668,12 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
     }
     if (kernel_kind == 0) {
         if (attr_oz[dev] == 0) {
+            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
             const bool ok = cudaFuncSetAttribute(decode_attn_i8_split_kernel,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
             cudaGetLastError();
+            if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
             attr_oz[dev] = ok ? 1 : -1;
         }
         if (attr_oz[dev] < 0) return false;

@@ -590,9 +590,9 @@ gdn_tc_scan_kernel(float* __restrict__ state, const float* __restrict__ h, const
         __syncthreads();     // every thread's: chunk ch's buffer complete; every read of the other one done
         if (ch + 1 < nch) stage(ch + 1, b ^ 1, SPLIT ? 1 : 3);
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
-        const uint16_t* bkl = kl + b * GCH * GTC_KP;
+        const uint16_t* bkl = (NP == 1) ? nullptr : (kl + b * GCH * GTC_KP);
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
-        const uint16_t* bql = ql + b * GCH * GTC_KP;
+        const uint16_t* bql = (NP == 1) ? nullptr : (ql + b * GCH * GTC_KP);
         const int bv = SPLIT ? 0 : b;
         const uint16_t* bth = th + bv * GCH * GTC_PP;
         const uint16_t* btl = tl + bv * GCH * GTC_PP;
@@ -963,9 +963,9 @@ gdn_tc_scan_8c_kernel(float* __restrict__ state, const float* __restrict__ h, co
         __syncthreads();
         if (ch + 1 < nch) stage(ch + 1, b ^ 1, 1);
         const uint16_t* bkh = kh + b * GCH * GTC_KP;
-        const uint16_t* bkl = kl + b * GCH * GTC_KP;
+        const uint16_t* bkl = (NP == 1) ? nullptr : (kl + b * GCH * GTC_KP);
         const uint16_t* bqh = qh + b * GCH * GTC_KP;
-        const uint16_t* bql = ql + b * GCH * GTC_KP;
+        const uint16_t* bql = (NP == 1) ? nullptr : (ql + b * GCH * GTC_KP);
         const float4* bsc = sc + b * GCH;
         // (a) X = K . S and QS = Q . S (pair_max matches 16-col warp max bit-for-bit)
         float m4[4] = {};

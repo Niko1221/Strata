@@ -1042,7 +1042,7 @@ template <int WT, bool GU, int WW, int NT = THREADS, bool F16 = false>
 __global__ void __launch_bounds__(NT, NT == THREADS ? 1 : 2)
 native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
               const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
-    constexpr bool DM16 = false;
+    [[maybe_unused]] constexpr bool DM16 = false;
 #include "moe_fused_iq_body.inc"
 }
 
@@ -1051,10 +1051,10 @@ template <int WT, int WW>
 __global__ void __launch_bounds__(THREADS, 1)
 native_kernel_dm16(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                    const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm) {
-    constexpr bool GU = false;
-    constexpr int NT = THREADS;
-    constexpr bool F16 = false;
-    constexpr bool DM16 = true;
+    [[maybe_unused]] constexpr bool GU = false;
+    [[maybe_unused]] constexpr int NT = THREADS;
+    [[maybe_unused]] constexpr bool F16 = false;
+    [[maybe_unused]] constexpr bool DM16 = true;
 #include "moe_fused_iq_body.inc"
 }
 #endif
@@ -2774,14 +2774,22 @@ template <int T, bool GU> bool setup_one(int& occ) { return setup_ww<T, GU, 4>(o
 #if !defined(__HIPCC__)
 template <int T, int WW> bool setup_dm16_ww() {
     cudaFuncAttributes fa{};
-    if (cudaFuncGetAttributes(&fa, native_kernel_dm16<T, WW>) != cudaSuccess || fa.ptxVersion < 75) return false;
+    if (cudaFuncGetAttributes(&fa, native_kernel_dm16<T, WW>) != cudaSuccess || fa.ptxVersion < 75) {
+        (void) cudaGetLastError();
+        return false;
+    }
     const size_t sm = smem_bytes(T, WW, host_astages(), THREADS, false, false);
     int dev = 0, optin = 0;
-    cudaGetDevice(&dev);
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
     if (cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess && sm > (size_t) strata::smem_optin_of(optin)) return false;
-    if (cudaFuncSetAttribute(native_kernel_dm16<T, WW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess) return false;
+    if (cudaFuncSetAttribute(native_kernel_dm16<T, WW>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
     int o = 0;
-    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel_dm16<T, WW>, THREADS, sm) == cudaSuccess && o >= 1;
+    const bool ok = cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o, native_kernel_dm16<T, WW>, THREADS, sm) == cudaSuccess && o >= 1;
+    if (!ok) (void) cudaGetLastError();
+    return ok;
 }
 template <int T> bool setup_dm16() { return setup_dm16_ww<T, 4>() && setup_dm16_ww<T, 2>(); }
 #else
@@ -3337,6 +3345,7 @@ int host_astages() { return ASTAGES; }   // (#2145 defines it for CUDA above; HI
 template <int T, bool GU>
 void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Tables& tb, const void* act,
             const int32_t* src, void* out, float* dm, cudaStream_t s, bool dm16 = false) {
+    (void) dm16;
     const uint8_t* a = (const uint8_t*) act;
     uint8_t* o = (uint8_t*) out;
 #if !defined(__HIPCC__)
@@ -3347,8 +3356,6 @@ void launch(int ww, unsigned grid, const Batch& b, const NativeGeom& g, const Ta
             return;
         }
     }
-#else
-    (void) dm16;
 #endif
     if (ww == 4) native_kernel<T, GU, 4><<<grid, THREADS, smem_bytes(T, 4, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
     else native_kernel<T, GU, 2><<<grid, THREADS, smem_bytes(T, 2, host_astages(), THREADS, false, GU), s>>>(b, g, tb, a, src, o, dm);
@@ -4203,6 +4210,7 @@ bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws;
 
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream) {
+    g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevInfo& d = dev_info();
 #if !defined(__HIPCC__)
