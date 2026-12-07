@@ -3635,6 +3635,13 @@ const DevInfo& dev_info() {
                 d.kq = true;
                 d.occ_kq = o4;
                 if (int o5 = 1 << 20; setup_ww<T_Q8_0, false, 2>(o5)) { d.kq8 = true; d.occ_kq8 = o5; }
+                // Qwen4 UD-Q4_K_XL (kKqDownGeo): its Q5_K / Q6_K downs behind the K-quant gate/up, on the WW 2 instances; STRATA_PF_FUSED_SM75_DN=0 leaves them off
+                if constexpr (kKqDownGeo) {
+                    static const bool kq_dn_off = [] { const char* v = std::getenv("STRATA_PF_FUSED_SM75_DN"); return v != nullptr && v[0] == '0'; }();
+                    if (int o5 = 1 << 20, o6 = 1 << 20; !kq_dn_off && setup_ww<T_Q5_K, false, 2>(o5) && setup_ww<T_Q6_K, false, 2>(o6)) {
+                        d.kqd = true; d.occ_kqd5 = o5; d.occ_kqd6 = o6;
+                    }
+                }
             }
             if (int o6 = 1 << 20; q8d_cuda_requested() && setup_ww<T_Q8_0, false, 2>(o6)) { d.q8d = true; d.occ_kq8 = o6; }
             if (int o7 = 1 << 20, o8 = 1 << 20; q8gu_cuda_requested() && setup_ww<T_Q8_0, true, 2>(o7) && setup_ww<T_Q8_0, false, 2>(o8)) {
@@ -3988,7 +3995,8 @@ bool d_covered_on(int t, const DevInfo& d) {
 // (TUNE-0216: and the K-quant / Q8_0 families dev_info set up on Turing: Q4_K / Q5_K with Q5_1 or Q8_0, Q6_K / Q8_0 gate/up with Q8_0, an i-quant gate/up with Q8_0)
 bool t75_pair_ok(const DevInfo& d, int gu_type, int d_type) {
     if (gu_type == T_Q2_0) return d_type == T_Q2_0;
-    if (gu_type == T_Q4_K || gu_type == T_Q5_K) return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8));
+    if (gu_type == T_Q4_K || gu_type == T_Q5_K)
+        return d.kq && (d_type == T_Q5_1 || (d_type == T_Q8_0 && d.kq8) || (kKqDownGeo && d.kqd && (d_type == T_Q5_K || d_type == T_Q6_K)));
     if (gu_type == T_Q6_K) return d.q6k && d_type == T_Q8_0;
     if (gu_type == T_Q8_0) return d.q8gu && d_type == T_Q8_0;
     if (gu_type == T_IQ4_XS && d_type == T_Q4_K) return kKqDownGeo && d.kqd4 && (d.t75_set & t75_bit(T_IQ4_XS, true)) != 0;   // (UD-IQ3_XXS's last 8 layers)
@@ -4276,6 +4284,7 @@ bool native_supported(int gu_type, int d_type) {
     if constexpr (kKqDownGeo) {   // Qwen4's UD-Q4_K_XL: a Q4_K / Q5_K gate/up with a Q5_K / Q6_K down (STRATA_PF_FUSED_KQD; the minimum's code sums come from the same gate/up epilogue as the Q5_1 down's)
         if ((gu_type == T_Q4_K || gu_type == T_Q5_K) && (d_type == T_Q5_K || d_type == T_Q6_K)) {
             const DevInfo& d = dev_info();
+            if (d.t75) return d.ok && t75_pair_ok(d, gu_type, d_type);   // Turing (STRATA_PF_FUSED_SM75 + STRATA_PF_FUSED_KQ=1): its own set-up (dev_info)
             return d.ok && d.kq && d.kqd && !d.t75 && d.occ_nt <= 0 && !d.ws;
         }
         if (gu_type == T_IQ4_XS && d_type == T_Q4_K) {   // UD-IQ4_XS: the i-quant gate/up writes the code sums the Q4_K down's minimum reads (kKqDownGeo, above); the card class is the K-quant set's (d.kq)
