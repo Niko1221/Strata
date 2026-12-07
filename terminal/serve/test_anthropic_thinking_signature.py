@@ -8,6 +8,7 @@ text. Then the model sees its own chain of thought as an answer after an empty t
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,6 +17,13 @@ if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
 from serve.server_parts.anthropic_api import anthropic_collect  # noqa: E402
+from serve.test_inkling_serve_e2e import _MockServerHarness, _post_json, _post_sse  # noqa: E402
+
+SCRIPT = ("<|message_model|><|content_thinking|>Two plus two is four.<|end_message|>"
+          "<|message_model|><|content_text|>The answer is 4.<|end_message|><|content_model_end_sampling|>")
+MODEL = "inkling-2-mini-sq-20"
+ASK = {"model": MODEL, "max_tokens": 200, "messages": [{"role": "user", "content": "2+2?"}],
+       "thinking": {"type": "enabled", "budget_tokens": 5000}}
 
 
 def message_start():
@@ -49,6 +57,38 @@ class CollectKeepsTheSignature(unittest.TestCase):
         msg = anthropic_collect(events)
         self.assertEqual(msg["content"], [{"type": "thinking", "thinking": "Two plus two is four.", "signature": "abc"},
                                           {"type": "text", "text": "4"}])
+
+
+class TheServerSignsEachThinkingBlock(unittest.TestCase):
+    def run_with(self, fn, replies=1):
+        with tempfile.TemporaryDirectory() as td:
+            with _MockServerHarness(Path(td), [SCRIPT] * replies, parallel=1) as h:
+                return fn(h, f"http://127.0.0.1:{h.port}")
+
+    def test_a_reply_has_a_signature_that_is_not_empty(self):
+        def go(h, base):
+            blocks = _post_json(f"{base}/v1/messages", ASK)["content"]
+            self.assertEqual([b["type"] for b in blocks], ["thinking", "text"])
+            self.assertEqual(blocks[0]["thinking"], "Two plus two is four.")
+            self.assertIsInstance(blocks[0]["signature"], str)
+            self.assertTrue(blocks[0]["signature"].strip())
+        self.run_with(go)
+
+    def test_a_stream_sends_a_signature_delta_before_the_thinking_block_stops(self):
+        def go(h, base):
+            events = _post_sse(f"{base}/v1/messages", ASK)
+            start = next(e for e in events if e["type"] == "content_block_start" and e["content_block"]["type"] == "thinking")
+            self.assertTrue(start["content_block"]["signature"].strip())
+            mine = [e for e in events if e.get("index") == start["index"]]
+            self.assertEqual(mine[-1]["type"], "content_block_stop")
+            last = mine[-2]
+            self.assertEqual(last["type"], "content_block_delta")
+            self.assertEqual(last["delta"]["type"], "signature_delta")
+            self.assertTrue(last["delta"]["signature"].strip())
+            self.assertEqual(sum(1 for e in events if e.get("delta", {}).get("type") == "signature_delta"), 1)
+            self.assertEqual("".join(e["delta"].get("thinking", "") for e in mine if e["type"] == "content_block_delta"),
+                             "Two plus two is four.")
+        self.run_with(go)
 
 
 if __name__ == "__main__":

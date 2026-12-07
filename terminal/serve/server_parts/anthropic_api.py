@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import json
 
+#: #8535: the signature of each thinking block on /v1/messages.  Strata does not check it when a client sends the block
+#: back; it is not empty, so that strict clients (pi-ai) keep the block as thinking and do not send it back as text.
+THINKING_SIGNATURE = "strata"
+
 
 def anthropic_collect(events) -> dict:
     msg, blocks = None, []
