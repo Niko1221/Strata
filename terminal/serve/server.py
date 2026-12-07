@@ -348,6 +348,9 @@ from serve import inkling_dialect  # noqa: E402
 from serve import ling32_kind  # noqa: E402
 from serve import ling32_dialect  # noqa: E402
 from serve import qwen4_kind  # noqa: E402
+
+#: strata-q4-lite: at most this many tokens made after a budget's STOP are kept before the wrap-up (Service._q4s_overrun); more is not a STOP's lag
+Q4S_OVERRUN_MAX = 32
 from serve import qwen4_dialect  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
@@ -6113,6 +6116,24 @@ class Service:
                   f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
         return out
 
+    def _q4s_overrun(self, prompt, seg):
+        """strata-q4-lite: the tokens the engine made after the STOP that cut a thinking at its budget or pass limit (StrataEngine.generate appends them to
+        q4s_resident), when the engine holds exactly `prompt` + `seg` + those tokens - else [].  The next pass's prompt must start with all it holds or the
+        engine reads it again from token 0 (q4_serve.hpp: prefix reuse); the server's cut is a few tokens behind the engine.  Not used when one of them
+        ends the turn or the thinking (a stop id, </think>), or past Q4S_OVERRUN_MAX; drafted tokens the engine fed but never sent cannot be known here."""
+        eng = self.engine
+        if getattr(eng, "q4s_engine", False) is not True:
+            return []
+        held = getattr(eng, "q4s_resident", None)
+        if not held or held[0] is None or held[0] is not getattr(eng, "proc", None):
+            return []
+        ids, p, k = held[1], len(prompt), len(prompt) + len(seg)
+        if len(ids) <= k or len(ids) - k > Q4S_OVERRUN_MAX or ids[:p] != list(prompt) or ids[p:k] != list(seg):
+            return []
+        over = list(ids[k:])
+        ends = set(self.stop_ids or ()) | set(self.tok.encode(getattr(self, "think_end", THINK_END), parse_special=True))
+        return [] if any(t in ends for t in over) else over
+
     def _q4s_splice(self, ids, kwargs, eng, tools=None):
         """-> (ids, why) for _q4s_resume_ids.  (Replicas are not looked at: a prompt put together for one engine and sent to another is only read in full there.)"""
         held = getattr(eng, "q4s_resident", None)
@@ -7120,6 +7141,10 @@ class Service:
                             extra = self.tok.encode(short + (force or ""), parse_special=True)   # (Inkling: a bare <|end_message|> when room is short)
                         if max_new - n - len(extra) < 1:
                             break                       # no room left to answer: "length", as without a budget
+                        # strata-q4-lite cannot pause at a token: the STOP that ended this pass let it make a few more, and it holds them.  They go
+                        # into the next pass's prompt before the wrap-up (never streamed: the client sees the thinking end where it was cut), so
+                        # that prompt extends what the engine holds and it continues instead of reading the whole prompt again (_q4s_overrun).
+                        over = self._q4s_overrun(prompt, seg) if wrap else []
                         if wrap:
                             print(f"[strata] thinking budget reached ({reached} tokens): wrapping up the thinking"
                                   + (" (a thinking turn the model opened again: the answer is opened too)" if opener else ""),
@@ -7135,7 +7160,10 @@ class Service:
                         if stops is not None and stops.hit is not None:
                             finish = "stop"
                             break
-                        prompt = prompt + seg + extra
+                        prompt = list(prompt) + seg + over + extra
+                        if over:
+                            self.engine.q4s_why = (len(prompt), f"the thinking was cut by its limit: the {len(over)} token(s) the engine made after the STOP "
+                                                                "stay before the wrap-up, so it continues")
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
