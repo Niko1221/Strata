@@ -1941,6 +1941,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_ATTN_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_decode_attn.cu",
+     "line": 1122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 shape (q4_lite) on sm_86: the INT8 K/V attention chunk kernel with more K cells a step and more V loads in flight; bitwise the default kernel.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_ATTN_PRE75",
    "backends": [
     "cuda-hip",
@@ -16871,7 +16899,7 @@
     },
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4327,
+     "line": 4328,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -17016,6 +17044,34 @@
    "status": "opt-in",
    "owner": "kernels/cuda",
    "note": "opt-in tensor-core Q8 hidden-combine kernel in engine/src/kernels/cuda/fused_gr.cu:3907",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_HC_Q8_UP32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4790,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 shape (q4_lite) on sm_86, Q8_0 hyper-connection read: the up kernel with 32 columns a block; the same bits as STRATA_HC_Q8_FAST=0. Per device, other cards keep their read.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45071,6 +45127,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MMVQ_IL_86Q",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/native_mmvq.cu",
+     "line": 4370,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/MMVQ_IL_TABLE.md:40",
+    "docs/MMVQ_IL_TABLE.md:51"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Qwen4 shape (q4_lite) on sm_86: interleaved GEMV cells for the UD-IQ4_XS Q5_K projections and the Q6_K head at 2-8 tokens, while STRATA_MMVQ_IL_PF is unset; bitwise.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MMVQ_IL_89",
    "backends": [
     "cuda-hip"
@@ -45913,7 +46000,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07.",
+   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07. =1 on sm_86 (opt-in): also UD-IQ4_XS (IQ4_XS gate/up, Q4_K down).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -63074,7 +63161,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
-     "line": 1694,
+     "line": 1715,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -63097,7 +63184,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Volta (sm_70) only: the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
+   "note": "Volta (sm_70), and sm_86 in q4_lite builds: the dense Q8_0 GEMV of 2-4 columns with its block loop unrolled (n_in a multiple of 1024), bitwise the default kernel; not taken with STRATA_TSUM=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -75656,6 +75743,34 @@
    "status": "default",
    "owner": "spec",
    "note": "Default 1 on desktop sm_120 (opt-in elsewhere; 0 disables): zero-retrain T<=8 UBTree DFlash2 selector + 0-ULP DFS GDN tree verify with piecewise Dinkelbach prefix.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_UC_SWZ",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 3587,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Qwen4 shape (q4_lite) on sm_86, prompt reads: the gated mix takes its column tiles in groups of 8; the same bits.",
    "retire_after": "",
    "retired_in": ""
   },
