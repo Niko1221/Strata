@@ -1252,9 +1252,10 @@ int main(int argc, char** argv) {
                 // STRATA_PF_FUSED_Q2N=1's: skip what this device does not take (--only=NAME still insists)
                 const bool turing_pair = p.gu == GGML_TYPE_Q2_0 && p.d == GGML_TYPE_Q2_0;
                 const bool q50_pair = p.d == GGML_TYPE_Q5_0;   // (STRATA_PF_FUSED_Q50=1 only: off by default on CUDA and gfx12)
-                // the downs the Qwen4 entries add: Turing's IQ3_S / IQ4_XS downs (no sm_80+ instance), and the K-quant downs, which sm_80+ sets up
-                // only where STRATA_PF_FUSED_KQD is on for that card: on sm_80+ skipped where not set up, also under --only (ctest _kq's "K / Q")
-                const bool dn_pair = p.d == GGML_TYPE_IQ3_S || p.d == GGML_TYPE_IQ4_XS || (p.gu == GGML_TYPE_IQ4_XS && p.d == GGML_TYPE_Q4_K) ||
+                // the six Qwen4 entries above (Turing's set; sm_80+ takes them only where its own switches set them up, e.g. STRATA_PF_FUSED_KQD):
+                // on sm_80+ skipped where not set up, also under --only (ctest _kq's "K / Q").  Exactly these pairs, so the other IQ-down entries still fail loudly
+                const bool dn_pair = (p.gu == GGML_TYPE_IQ3_XXS && p.d == GGML_TYPE_IQ3_S) || (p.gu == GGML_TYPE_IQ3_S && p.d == GGML_TYPE_IQ4_XS) ||
+                                     (p.gu == GGML_TYPE_IQ4_XS && p.d == GGML_TYPE_Q4_K) ||
                                      ((p.gu == GGML_TYPE_Q4_K || p.gu == GGML_TYPE_Q5_K) && (p.d == GGML_TYPE_Q5_K || p.d == GGML_TYPE_Q6_K));
                 int major = 0;
                 (void)cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, 0);
