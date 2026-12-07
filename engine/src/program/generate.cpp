@@ -7071,6 +7071,12 @@ int main(int argc, char** argv) {
         }
     }
     strata::core::Verifier::set_commit_async(!multi_gpu);   // see Verifier::set_commit_async
+    if (o.mtp_draft_vocab.empty()) {
+        if (const char* v = std::getenv("STRATA_MTP_DRAFT_VOCAB"); v != nullptr && v[0] != '\0') o.mtp_draft_vocab = v;
+    }
+    if (o.mtp_q4.empty()) {
+        if (const char* v = std::getenv("STRATA_MTP_Q4"); v != nullptr && v[0] != '\0') o.mtp_q4 = v;
+    }
     // --draft-fallback none: the MTP layer is not loaded and every "is there an MTP" test below sees --mtp as absent; DFlash2 drafts alone.  The draft
     // vocabulary file is taken from the --mtp directory first.  Anything DFlash2 cannot do here is an error at start (below), never a silent MTP.
     bool df2_solo = false;
