@@ -59,6 +59,11 @@ struct AttnState {
     uint8_t* v_q4 = nullptr;
     uint8_t* k_q4 = nullptr;           // q4_0: K and V both rotated q4_0 (k_q4, v_q4), queries rotated, output rotated back
     SealKvState seal;                  // --kv seal4 | seal2: Blackwell Block-16 FWHT-128 + Lloyd-Max KV cache
+    // STRATA_HALO_Q4 (fast form): compact INT8 indexer blocks + 16-block upper-bound envelopes (null when switch off / exact)
+    void* ix_i8 = nullptr;
+    void* ix_env = nullptr;
+    // STRATA_HALO_Q4: true when KV pools & page_table are owned by StrixRadixPagedArena (non-identity page table)
+    bool paged = false;
 };
 inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
 enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6 };
@@ -78,6 +83,9 @@ int attn_kv_pool_specs(const AttnShape& s, int max_ctx, KvPoolSpec out[4]);   //
 int attn_kv_pool_specs_ext(const AttnShape& s, int max_ctx, KvPoolSpec out[5], bool elastic_ix);
 bool attn_state_assign_ext(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, AttnState& out);
 bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8_t* const* pools, int n_pools, int init_cells, AttnState& out);
+// STRATA_HALO_Q4: paged-arena metadata only (reuses external shared KV pools + external slot page_table; paged = true)
+size_t attn_state_bytes_paged_meta(const AttnShape& s, int max_ctx);
+bool attn_state_assign_paged(const AttnShape& s, int max_ctx, void* meta_base, uint8_t* const* pools, int n_pools, int32_t* ext_page_table, AttnState& out);
 void attn_state_reset(const AttnShape& s, const AttnState& st, cudaStream_t stream);
 
 // per-call scratch for up to max_n tokens
@@ -93,6 +101,7 @@ struct AttnScratch {
     float* attn = nullptr;             // [max_n][nh*hd]
     float* attn_scratch = nullptr;     // attn_batch x per-query split-K partials
     float* v_rot = nullptr;            // [max_n][nkv*hd] the rotated V of --kv k8v4 / q4_0 (null otherwise)
+    void* tp_buf = nullptr;            // STRATA_HALO_Q4 (fast form): two-pass INT8 QSA scratch (null when switch off / exact / max_n < 16)
     int max_n = 0, max_blocks = 0, cap = 0, sel_batch = 256, attn_batch = 32;
 };
 size_t attn_scratch_bytes(const AttnShape& s, int max_n, int max_ctx);
@@ -150,6 +159,11 @@ bool attn_decode_dev_assign(void* base, AttnDecodeDev& out);
 void attn_decode_set_pos(const AttnShape& s, const AttnDecodeDev& d, int pos, cudaStream_t stream);
 bool attn_decode_dev(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const AttnDecodeDev& d, const float* q_proj, const float* k_proj,
                      const float* v_proj, const float* idx_qk, float* out, cudaStream_t stream, std::string& err);
+// STRATA_HALO_Q4: single-stream batched decode across B <= 64 independent slots (zero OS threads, zero stream forks/joins;
+// exact same arithmetic as per-slot decode in EXACT and FAST modes)
+bool attn_decode_batch_slots(const AttnShape& s, const AttnWeights& w, const AttnState* const* sts, AttnScratch& sc,
+                             const float* q_proj, const float* k_proj, const float* v_proj, const float* idx_qk,
+                             int B, const int* pos_of, float* out, cudaStream_t stream, std::string& err);
 
 // ---- graph-capturable speculative windows of n = 1..16 tokens (the same idea for several tokens): positions / step records of the window in device memory
 // (attn_win_set_pos, one kernel launch outside the graph), attn_window_dev = attn_run with device positions and capacity-sized grids (n is a constant of the capture),

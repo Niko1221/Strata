@@ -1202,7 +1202,7 @@ def hip_covers_main(archs, main: str) -> int:
 
 
 def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
-    """Linux: ``[{"index", "arch", "vram_gb"}]`` for each AMD GPU of the kernel driver's topology, numbered as the HIP runtime numbers them
+    """Linux: ``[{"index", "arch", "vram_gb", "cus"}]`` for each AMD GPU of the kernel driver's topology, numbered as the HIP runtime numbers them
     (GPU nodes in node order). ``vram_gb`` is 0.0 when the memory banks cannot be read. Empty when there is no topology."""
     root = Path(kfd_root or "/sys/class/kfd/kfd/topology/nodes")
     try:
@@ -1214,6 +1214,7 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
         try:
             props = dict(line.split(None, 1) for line in (node / "properties").read_text(encoding="utf-8").splitlines() if len(line.split(None, 1)) == 2)
             version, simd = int(props.get("gfx_target_version", "0")), int(props.get("simd_count", "0"))
+            simd_per_cu = int(props.get("simd_per_cu", "0"))
         except (OSError, ValueError):
             continue
         if version <= 0 or simd <= 0:
@@ -1226,7 +1227,8 @@ def hip_cards_present(kfd_root: str | None = None) -> list[dict]:
                     vram += int(str(text.get("size_in_bytes", "0")).strip() or 0)
         except (OSError, ValueError):
             pass
-        cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30})
+        cards.append({"index": len(cards), "arch": f"gfx{version // 10000}{version // 100 % 100:x}{version % 100:x}", "vram_gb": vram / 2 ** 30,
+                      "cus": simd // simd_per_cu if simd_per_cu > 0 else 0})   # 0 when the topology does not say
     return cards
 
 

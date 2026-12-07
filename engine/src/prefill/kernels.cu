@@ -11,6 +11,7 @@
 #include "strata/core/per_device_flag.hpp"
 #include "strata/core/nv8211.hpp"
 #include "strata/core/device_error_exit.hpp"
+#include "strata/core/halo_q4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -2587,7 +2588,8 @@ bool gdn_rec_wmma(float* state, const float* h, const float* gate, const float* 
     }
     if (!gfx11 && !gfx12) return false;
     if (gfx12 && T < kGdnW12MinT) return false;
-    if (gdn_chunked_env() < 0 && !(gfx12 && gdn_chunked_auto(T))) return false;   // unset: gfx12, long chunks only
+    const bool halo_chunked = gfx11 && strata::core::halo_q4_fast();
+    if (gdn_chunked_env() < 0 && !(gfx12 && gdn_chunked_auto(T)) && !halo_chunked) return false;   // unset: gfx12 long chunks, or Strix Halo STRATA_HALO_Q4=1 fast mode
     const int64_t nch = (T + GW_CK - 1) / GW_CK;
     _Float16* tp = reinterpret_cast<_Float16*>(y);
     if (gfx12) {
