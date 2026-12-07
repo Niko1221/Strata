@@ -49,5 +49,6 @@ test('A19: a tuning measured on an older engine says so and offers the short che
 test('A21: a PC with no engine yet is told the card shows once the engine is downloaded, not that the card is unsupported', () => {
   const card = source('src/components/PcFitCard.tsx'), page = source('src/components/NativeModels.tsx');
   assert.match(card, /engineMissing \? tr\("The graphics card shows here once this model's engine is downloaded\. It comes with the model\."\) : tr\("No supported graphics card reported by this installation\."\)/);
-  assert.match(page, /engineMissing=\{!pcGpu && engineMissingFor\(native, selectedFamily\?\.family\) && !native\?\.engine\?\.wrongMake\}/);
+  // only when the hardware report holds no card at all: a card that is reported but unusable (an old one) keeps the plain "No supported graphics card" line
+  assert.match(page, /engineMissing=\{!\(native\?\.hardware\?\.gpus \?\? \[\]\)\.length && engineMissingFor\(native, selectedFamily\?\.family\) && !native\?\.engine\?\.wrongMake\}/);
 });
