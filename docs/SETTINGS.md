@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (502)
+## Switches you can turn on (514)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -451,6 +451,18 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_QSA_SPLIT_ATTN` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md) |
 | `STRATA_RAM_ADAPT` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [release-notes-0.2.7.md](release-notes-0.2.7.md) |
 | `STRATA_RAM_KEEP_GIB` | number | NVIDIA and AMD | [DETAILS.md](DETAILS.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |
+| `STRATA_RDNA23` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_EXACT` | text | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_FORCE_7900_SHARE` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_LOOKUP` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_MTP_SUB` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_PF_HEADROOM_MB` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_PF_STAGE_MB` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_PLE_QD` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_SELFTEST` | on / off | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_SPEC` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_SPEC_K` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_THREADS` | number | NVIDIA and AMD | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_RDNA2_SGEMM` | number | AMD | [AMD_HIP.md](AMD_HIP.md), [README.md](bench-results/2026-10-04-rdna2-fp16-prompt/README.md) |
 | `STRATA_RDNA_Q6K` | on / off | NVIDIA and AMD | - |
 | `STRATA_RDNA_Q80_WMMA` | on / off | NVIDIA and AMD | - |
@@ -519,7 +531,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_WATCHDOG_S` | text | NVIDIA and AMD, Intel Arc | [DETAILS.md](DETAILS.md) |
 | `STRATA_WDDM_BUDGET` | number | AMD, Intel Arc | [AMD_HIP.md](AMD_HIP.md) |
 
-## Switches that go back to earlier behaviour (224)
+## Switches that go back to earlier behaviour (235)
 
 These behaviours are on by default. Setting the switch returns the earlier behaviour; the notes in the register say which
 version made it the default.
@@ -705,7 +717,7 @@ version made it the default.
 | `STRATA_Q4_NO_CHUNK` | on / off | NVIDIA and AMD | v0.2.26 | - |
 | `STRATA_Q4_NO_PACK` | on / off | NVIDIA and AMD, Intel Arc | v0.2.26 | - |
 | `STRATA_Q4_ONE_STREAM` | on / off | NVIDIA and AMD | v0.2.26 | - |
-| `STRATA_Q4_OPT` | on / off | NVIDIA and AMD | v0.2.26 | - |
+| `STRATA_Q4_OPT` | on / off | NVIDIA and AMD | v0.2.26 | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_Q4_PF_I8_DIR` | number | AMD | v0.2.28 | - |
 | `STRATA_Q4_PF_I8_DIRX` | number | AMD | v0.2.28 | - |
 | `STRATA_Q4_PF_I8_TRUNK` | number | AMD | v0.2.28 | - |
@@ -716,6 +728,17 @@ version made it the default.
 | `STRATA_QFUSE_HC_LOCAL` | text | NVIDIA and AMD | v0.2.16 | - |
 | `STRATA_QSA_EARLY_EXIT` | number | NVIDIA and AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_QSA_FUSE_NR` | on / off | NVIDIA and AMD | v0.2.16 | - |
+| `STRATA_RDNA23_CPU_MOE` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_HC` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_KEEP_PCIE` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_MTP` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_NO_I8_CPU` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_NO_MTP_SUB` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_NO_PF_SHARE` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_NO_PLE_MMAP` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_PF_DIRECT` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_PF_STAGE` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
+| `STRATA_RDNA23_RDNA2_PF` | on / off | NVIDIA and AMD | - | [AMD_HIP.md](AMD_HIP.md) |
 | `STRATA_RDNA_KQ_ALL` | on / off | NVIDIA and AMD | v0.2.19 | - |
 | `STRATA_REMOTE_SPIN` | on / off | NVIDIA, AMD, Intel Arc | v0.2.16 | - |
 | `STRATA_RESIDENT_PIN` | on / off | NVIDIA and AMD, Intel Arc | v0.2.16 | [DETAILS.md](DETAILS.md), [TROUBLESHOOTING.md](TROUBLESHOOTING.md), [UNSLOTH_Q4.md](UNSLOTH_Q4.md) |

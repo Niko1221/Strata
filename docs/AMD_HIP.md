@@ -577,6 +577,57 @@ Other gfx103x and RDNA2-adjacent cards (community reports):
 
 On Windows, setup's ready-made engine runs an RX 6800 beside a 780M iGPU (HIP numbers the RX 6800 as 1).
 
+## RX 7900 XT and RX 6700 XT: the opt-in `STRATA_RDNA23` path
+
+`STRATA_RDNA23=1` turns on a set of speed changes measured on an RX 7900 XT (gfx1100) and an RX 6700 XT (gfx1031) with a Zen 5
+host (AVX-512). It is off by default; unset or `0`, the engine runs as without it. It applies only to those two cards: the card
+must name itself "RX 7900 XT" or "RX 6700 XT" (an XTX, a GRE, an RX 6750 XT or a laptop chip with the same PCI ID is refused; the
+PCI ID counts only when the driver reports no model name). Any other card, NVIDIA included, prints one refusal line and runs the
+default paths. The CPU parts (the AVX-512 expert rows and the q4lite CPU expert pool) run only on a CPU with AVX-512; an AVX2 CPU
+keeps the default CPU code.
+
+It changes the answers in the last bits. `STRATA_RDNA23_EXACT=1` (with `STRATA_RDNA23=1`) keeps the parts that are meant to give
+the same bits as the default kernels and leaves the lossy ones off: on a q4lite (`strata-q4-lite`) prompt the CPU takes no expert
+the GPU would run on its matrix cores, on `strata` the adaptive expert overlap (`STRATA_ADAPT_OVERLAP` / `_RESIDENT`) is not
+turned on, and the drafter's reduced vocabulary is off. EXACT means the same greedy answers and the golden test's top-1 and KL
+inside its band, not bit for bit. What still differs from the switch-off path:
+
+- the `strata` CPU prompt share (the AVX-512 expert rows) uses the C library's `expf` where the GPU expert uses the GPU's `__expf`,
+  so a SiLU can differ in the last bit;
+- these RDNA23 defaults are believed to give the same bits but are not gated by EXACT and have no identity gate yet:
+  `STRATA_FUSE_HITS`, `STRATA_ONE_TOKEN_COMMIT`, `STRATA_QFUSE_HC`, `STRATA_I8_DEFER`, `STRATA_GU_NT512`, `STRATA_PF_SHARE_OWN`,
+  `STRATA_KQ_SPLIT` and the tile-8 int8 kernels for K-quants.
+
+The other switches act only when `STRATA_RDNA23=1` took the card:
+
+| Switch | Engine | Default under `STRATA_RDNA23=1` | Effect |
+| --- | --- | --- | --- |
+| `STRATA_RDNA23_CPU_MOE=0` | strata-q4-lite | on | No hybrid CPU / GPU experts (the AVX-512 CPU pool takes the experts that live in RAM for short chunks) |
+| `STRATA_RDNA23_THREADS=N` | strata-q4-lite | physical cores, at most 16 | Threads of that CPU pool (1 to 64) |
+| `STRATA_RDNA23_HC=0` | strata-q4-lite | on | No fused 8-bit hyper-connection decode read |
+| `STRATA_RDNA23_MTP=0` | strata-q4-lite | on | No RDNA23 drafter settings (eager verify windows, the spec K and lookup below) |
+| `STRATA_RDNA23_SPEC_K=N` | strata-q4-lite | `--spec`, 3 when `--spec 2` and experts live in RAM | Draft length (1 to 8) |
+| `STRATA_RDNA23_LOOKUP=N` | strata-q4-lite | 3 | Lookup draft minimum match when `--lookup` was not given; `0` keeps the `--lookup` default |
+| `STRATA_RDNA23_PF_DIRECT=0` | strata-q4-lite | on (7900 XT) | No direct code-list prompt experts |
+| `STRATA_RDNA23_PF_STAGE=0` | strata-q4-lite | on | No VRAM stage buffer for prompt experts that live in RAM |
+| `STRATA_RDNA23_PF_STAGE_MB=N` | strata-q4-lite | 160 (at least 32) | Size of that stage buffer; it is added to the VRAM reserve unless `--vram-reserve` was given |
+| `STRATA_RDNA23_PF_HEADROOM_MB=N` | strata-q4-lite | 128 (at least 64) | VRAM the stage buffer leaves free when the card is short |
+| `STRATA_RDNA23_RDNA2_PF=0` | strata-q4-lite | on (6700 XT) | No RDNA2 prompt kernels for chunks of 16+ tokens (EXACT already leaves out the lossy ones: the dense matrix-core floor 16 and the 6700 XT expert rows) |
+| `STRATA_RDNA23_NO_PLE_MMAP=1` | strata-q4-lite | the n-gram table is mapped | Read the n-gram table as without the switch |
+| `STRATA_RDNA23_SELFTEST=1` | strata-q4-lite | off | Print the CPU pool's self-test (the AVX-512 pool against the scalar CPU expert, bit for bit; the GPU is not part of it) and exit; also `--rdna23-selftest` |
+| `STRATA_RDNA23_NO_PF_SHARE=1` | strata | the CPU prompt share is armed on the 6700 XT | No CPU share of the prompt experts |
+| `STRATA_RDNA23_FORCE_7900_SHARE=1` | strata | off | Arm that CPU share on the 7900 XT too |
+| `STRATA_RDNA23_NO_I8_CPU=1` | strata | on | No int8 CPU expert pairs in the CPU prompt share (under EXACT they run only for chunks of 1,536 tokens or more) |
+| `STRATA_RDNA23_KEEP_PCIE=1` | strata | `--pcie-frac 0` when not given | Keep the default `--pcie-frac` (missed experts may run on the GPU over PCIe); EXACT keeps it too |
+| `STRATA_RDNA23_SPEC=N` | strata | `--spec` | Draft length with `--mtp` (2 up to the verify width) |
+| `STRATA_RDNA23_MTP_SUB=1` | strata | on, off under EXACT | Take the drafter's reduced vocabulary under EXACT too |
+| `STRATA_RDNA23_NO_MTP_SUB=1` | strata | on | No reduced drafter vocabulary |
+| `STRATA_RDNA23_PLE_QD=N` | strata | 256 when `--ple-inflight` was not given | n-gram table reads in flight (1 to 1024) |
+
+Two existing settings change with it: `STRATA_Q4_OPT` (the qwen4-opt kernels of a HIP q4_lite build run only on these cards with
+`STRATA_RDNA23=1`; `STRATA_Q4_OPT=0` turns them off) and `STRATA_KQ512_MIN` (the token floor of the AVX-512 CPU expert rows is 1
+instead of 8).
+
 ## gfx906 (Instinct MI50 / MI60, Radeon VII): wave64, built from source
 
 gfx906 is wave64 and has no WMMA and no packed byte arithmetic, so the wave32 backend refuses it. A separate opt-in build

@@ -34321,13 +34321,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 663,
+     "line": 721,
      "backend": "cpu",
      "fn": "getenv"
     },
     {
      "file": "engine/src/kernels/cpu/native_expert.cpp",
-     "line": 809,
+     "line": 873,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -34341,6 +34341,7 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
+    "docs/AMD_HIP.md:628",
     "docs/DETAILS.md:1221"
    ],
    "first_commit": "461b94b43a",
@@ -34350,7 +34351,7 @@
    "last_date": "2026-11-19",
    "status": "research",
    "owner": "core",
-   "note": "token floor of the AVX-512 rows (default 8); floors 3 and 4 measured 1-6% slower decode on a Xeon 8352V (RESULTS-BW-E.md)",
+   "note": "token floor of the AVX-512 rows (default 8; 1 under STRATA_RDNA23=1 on an AVX-512 host); floors 3 and 4 measured 1-6% slower decode on a Xeon 8352V (RESULTS-BW-E.md)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -59966,25 +59967,41 @@
   {
    "name": "STRATA_Q4_OPT",
    "backends": [
-    "cuda-hip"
+    "cuda-hip",
+    "hip"
    ],
    "reads": [
     {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7350,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/include/strata/core/q4_opt.hpp",
-     "line": 14,
+     "line": 23,
+     "backend": "hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/include/strata/core/q4_opt.hpp",
+     "line": 28,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": "off",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:627",
+    "docs/AMD_HIP.md:628"
+   ],
    "first_commit": "1a47ed2c80",
    "first_date": "2026-12-04",
    "since": "v0.2.26",
@@ -59992,7 +60009,7 @@
    "last_date": "2026-12-07",
    "status": "rollback",
    "owner": "q4lite",
-   "note": "In a q4_lite CUDA build (Qwen4-35B-A3B, the qwen4exp engine) the qwen4-opt speed-ups of alesha-pro/Strata (fused 256x8 router, lfuse and the one-token self-commit, 2048-wide BF16 reads, Q4_K as the i8 expert down type) are on by default; 0 turns them off at run time. Not compiled into any other build (and not into HIP).",
+   "note": "In a q4_lite build (Qwen4-35B-A3B, the qwen4exp engine) the qwen4-opt speed-ups of alesha-pro/Strata (fused 256x8 router, lfuse and the one-token self-commit, 2048-wide BF16 reads, Q4_K as the i8 expert down type) are compiled in. CUDA: on by default, 0 turns them off at run time. HIP: they run only with STRATA_RDNA23=1 on the RX 7900 XT / RX 6700 XT, and 0 turns them off there; this switch alone turns nothing on (review M2). Not compiled into any other build.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -62587,6 +62604,870 @@
    "status": "opt-in",
    "owner": "program",
    "note": "[reviewed] Documented; app passes it for the work-profile RAM reserve. [docs/DETAILS.md:764]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 57,
+     "backend": "cuda-hip",
+     "fn": "env_is_one"
+    },
+    {
+     "file": "engine/include/strata/core/rdna23_opt.hpp",
+     "line": 41,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:580",
+    "docs/AMD_HIP.md:582",
+    "docs/AMD_HIP.md:589",
+    "docs/AMD_HIP.md:601",
+    "docs/AMD_HIP.md:603",
+    "docs/AMD_HIP.md:628"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "5e3e4cba5c",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "hip",
+   "note": "=1 (exactly) turns on the RX 7900 XT (gfx1100) / RX 6700 XT (gfx1031) speed path, strata and strata-q4-lite; any other card prints one refusal line and runs the default paths. Changes answers in the last bits; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_CPU_MOE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 145,
+     "backend": "cuda-hip",
+     "fn": "env_subknob_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:605"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: =0 turns off the hybrid CPU / GPU experts (AVX-512 pool for the RAM experts of short chunks); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_EXACT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 62,
+     "backend": "cuda-hip",
+     "fn": "env_is_one"
+    },
+    {
+     "file": "engine/include/strata/core/rdna23_opt.hpp",
+     "line": 49,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "string",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:589"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "e7f49e5ec4",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "hip",
+   "note": "with STRATA_RDNA23=1: only the parts meant to keep the switch-off bits. Same greedy answers and golden top-1 / KL inside the band, NOT bit for bit: the strata CPU prompt share uses C expf where the GPU uses __expf; FUSE_HITS, ONE_TOKEN_COMMIT, QFUSE_HC, I8_DEFER, GU_NT512, PF_SHARE_OWN, KQ_SPLIT and the K-quant tile-8 int8 kernels are claimed exact and not gated (no identity gate yet). Under EXACT no ADAPT_OVERLAP, no q4lite CPU expert where the switch-off path takes the tensor-core route, no drafter vocabulary subset; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_FORCE_7900_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 4067,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 4068,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:619"
+   ],
+   "first_commit": "7928ec5d87",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "7928ec5d87",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "hip",
+   "note": "strata HIP, under STRATA_RDNA23=1: =1 arms the CPU prompt share on the RX 7900 XT too; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_HC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 150,
+     "backend": "cuda-hip",
+     "fn": "env_subknob_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:607"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: =0 turns off the fused 8-bit hyper-connection decode read; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_KEEP_PCIE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5166,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:621"
+   ],
+   "first_commit": "bf8c7cc7bb",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "bf8c7cc7bb",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "hip",
+   "note": "strata HIP, under STRATA_RDNA23=1 without EXACT: set (any value) keeps the default --pcie-frac instead of 0; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_LOOKUP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 759,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_mtp.cu",
+     "line": 1142,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "3",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:610"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1 with the drafter and no --lookup: lookup minimum match (default 3); 0 keeps the --lookup default; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_MTP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 155,
+     "backend": "cuda-hip",
+     "fn": "env_subknob_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:608"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: =0 turns off the RDNA23 drafter settings (eager verify windows, SPEC_K, LOOKUP); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_MTP_SUB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 963,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 964,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:623"
+   ],
+   "first_commit": "7928ec5d87",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "7928ec5d87",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "hip",
+   "note": "strata, under STRATA_RDNA23=1: =1 takes the drafter's reduced vocabulary under EXACT too (on by default without EXACT); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_NO_I8_CPU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 6401,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 6796,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:620"
+   ],
+   "first_commit": "31a6e4abf3",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "80a4f9b389",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "hip",
+   "note": "strata, under STRATA_RDNA23=1: =1 turns off the int8 CPU expert pairs of the CPU prompt share (under EXACT they run only for chunks of 1536+ tokens); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_NO_MTP_SUB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 967,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:624"
+   ],
+   "first_commit": "7928ec5d87",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "7928ec5d87",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "hip",
+   "note": "strata, under STRATA_RDNA23=1: set (any value) turns off the drafter's reduced vocabulary; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_NO_PF_SHARE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 4064,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 4065,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:618"
+   ],
+   "first_commit": "31a6e4abf3",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "7928ec5d87",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "hip",
+   "note": "strata HIP, under STRATA_RDNA23=1: =1 does not arm the CPU prompt share on the RX 6700 XT; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_NO_PLE_MMAP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 607,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:616"
+   ],
+   "first_commit": "57e8cf4953",
+   "first_date": "2026-12-07",
+   "since": null,
+   "last_commit": "57e8cf4953",
+   "last_date": "2026-12-07",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: set (any value) reads the n-gram table as without the switch instead of mapping it; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_PF_DIRECT",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 160,
+     "backend": "cuda-hip",
+     "fn": "env_subknob_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:611"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1 on the RX 7900 XT: =0 turns off the direct code-list prompt experts; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_PF_HEADROOM_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 1042,
+     "backend": "cuda-hip",
+     "fn": "env_int"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "128",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:614"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: VRAM the prompt stage buffer leaves free when the card is short (default 128, at least 64); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_PF_STAGE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 166,
+     "backend": "cuda-hip",
+     "fn": "env_subknob_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:612"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: =0 turns off the VRAM stage buffer for prompt experts that live in RAM; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_PF_STAGE_MB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 172,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "160",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:613"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "5e3e4cba5c",
+   "last_date": "2026-12-07",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: size of the prompt stage buffer in MiB (default 160, at least 32); q4_main.cpp adds it to the VRAM reserve unless --vram-reserve was given (review M5); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_PLE_QD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 6741,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:625"
+   ],
+   "first_commit": "bf8c7cc7bb",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "bf8c7cc7bb",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "hip",
+   "note": "strata HIP, under STRATA_RDNA23=1: n-gram table reads in flight (1..1024; default 256 when --ple-inflight was not given); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_RDNA2_PF",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_rdna23.cu",
+     "line": 180,
+     "backend": "cuda-hip",
+     "fn": "env_subknob_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:615"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "rollback",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1 on the RX 6700 XT: =0 turns off the RDNA2 prompt kernels for chunks of 16+ tokens (the lossy parts are off under EXACT); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_SELFTEST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 305,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 305,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:617"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "q4lite: =1 (or --rdna23-selftest) prints the CPU pool self-test (AVX-512 pool against the scalar CPU expert, bit for bit; the GPU is not part of it) and exits; docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_SPEC",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 5436,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:622"
+   ],
+   "first_commit": "bf8c7cc7bb",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "bf8c7cc7bb",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "hip",
+   "note": "strata HIP, under STRATA_RDNA23=1 with --mtp: draft length (2 up to the verify width; default --spec); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_SPEC_K",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_main.cpp",
+     "line": 746,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/q4lite/q4_mtp.cu",
+     "line": 1130,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:609"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1 with the drafter: draft length 1..8 (default --spec, 3 for --spec 2 when experts live in RAM); docs/AMD_HIP.md",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_RDNA23_THREADS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_moe_cpu_rdna23.cpp",
+     "line": 34,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:606"
+   ],
+   "first_commit": "556a2d9808",
+   "first_date": "2026-12-06",
+   "since": null,
+   "last_commit": "556a2d9808",
+   "last_date": "2026-12-06",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "q4lite, under STRATA_RDNA23=1: threads of the AVX-512 CPU expert pool (default physical cores, at most 16; 1..64); docs/AMD_HIP.md",
    "retire_after": "",
    "retired_in": ""
   },
