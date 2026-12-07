@@ -145,7 +145,7 @@ class Fetch(unittest.TestCase):
         with qwen4_switch(True), mock.patch.dict(qwen4_family.FILES, TINY), tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "download", side_effect=fake_download):
             got = setup.qwen4_fetch(ns(), qwen4_family.MTP_FILE, Path(d), False)
             self.assertEqual(got, Path(d) / qwen4_family.MTP_FILE)
-        self.assertEqual(seen, ["https://example.invalid/qwen4/" + qwen4_family.MTP_FILE])
+        self.assertEqual(seen, ["https://example.invalid/qwen4/Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"])        # the 2026-12-07 sidecar has its own name in the repo (qwen4_family.REMOTE_NAMES); the local name is unchanged
 
     def test_one_file_from_a_configured_source_is_downloaded_and_hash_checked(self):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(qwen4_family.FILES, TINY):

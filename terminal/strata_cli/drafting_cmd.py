@@ -286,6 +286,11 @@ def run(a) -> int:
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
                   "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}
+        try:                                               # 2026-12-07: the model's draft layer was made from Qwen's earlier weights (strata_control/drafter_source.py): the app runs the model's installer for the layer once
+            from strata_control import drafter_source
+            result["draft_refresh"] = bool(a.config and drafter_source.refresh_needed(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))))
+        except Exception:                                  # noqa: BLE001 - an added field never breaks the plan
+            result["draft_refresh"] = False
         if result["split"]:                                # the Terminal's words for the same plan (runner.drafting_plan_line)
             from strata_control import split_engine as SE
             result["line"] = SE.split_plan_line(result["mtp_gb"] or None)

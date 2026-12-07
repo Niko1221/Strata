@@ -44,8 +44,23 @@ def old_rt(folder: Path, name="mtp-rt", tool="mtp_rt") -> Path:
     return rt
 
 
+class _Both:
+    def __init__(self, *patches):
+        self.patches = patches
+
+    def __enter__(self):
+        for p in self.patches:
+            p.start()
+
+    def __exit__(self, *exc):
+        for p in reversed(self.patches):
+            p.stop()
+
+
 def quiet():
-    return (mock.patch.object(setup, "say", lambda *a, **k: None), mock.patch.object(setup, "warn", lambda *a, **k: None), mock.patch.object(setup, "ok", lambda *a, **k: None))
+    """say / warn / ok silenced, and no model is loaded (drafter_source.in_use: the test box may have other lanes' leases)."""
+    return (mock.patch.object(setup, "say", lambda *a, **k: None), mock.patch.object(setup, "warn", lambda *a, **k: None),
+            _Both(mock.patch.object(setup, "ok", lambda *a, **k: None), mock.patch.object(DS, "in_use", lambda p: False)))
 
 
 class UnslothDrafter(unittest.TestCase):

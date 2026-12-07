@@ -18,13 +18,15 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import time
 from pathlib import Path
 
 STAMP_NAME = ".strata-drafter-source.json"
 RETRY_NAME = ".strata-drafter-retry.json"
-#: after a rebuild that failed (offline, a source that did not answer, no disk space) the launcher does not try again for this long; setup run by hand always tries
-RETRY_AFTER_S = 6 * 3600
+#: after a rebuild that failed (offline, a source that did not answer) the launcher does not try again for this long (each try costs a few seconds of waiting for a server); a setup run by hand,
+#: `setup.py --update` and any start after this time try again.  Nothing is lost by waiting: the earlier draft layer keeps working.
+RETRY_AFTER_S = 1800
 
 
 def expected(build) -> str | None:
@@ -73,16 +75,21 @@ def state(rt, build) -> str:
     return "current" if have == want else "old"
 
 
+def _retry_path(p) -> Path:
+    p = Path(p)
+    return p / RETRY_NAME if p.is_dir() else p.with_name(p.name + ".retry.json")      # a runtime folder keeps it inside; a sidecar file beside it
+
+
 def mark_failed(rt, why: str, now: float | None = None) -> None:
     try:
-        (Path(rt) / RETRY_NAME).write_text(json.dumps({"at": time.time() if now is None else now, "why": str(why)[:300]}), encoding="utf-8")
+        _retry_path(rt).write_text(json.dumps({"at": time.time() if now is None else now, "why": str(why)[:300]}), encoding="utf-8")
     except OSError:
         pass
 
 
 def clear_failed(rt) -> None:
     try:
-        (Path(rt) / RETRY_NAME).unlink()
+        _retry_path(rt).unlink()
     except OSError:
         pass
 
@@ -90,10 +97,56 @@ def clear_failed(rt) -> None:
 def retry_blocked(rt, now: float | None = None) -> bool:
     """A rebuild failed less than RETRY_AFTER_S ago: the launcher leaves it for later (the old runtime keeps working)."""
     try:
-        at = float(json.loads((Path(rt) / RETRY_NAME).read_text(encoding="utf-8")).get("at"))
+        at = float(json.loads(_retry_path(rt).read_text(encoding="utf-8")).get("at"))
     except (OSError, ValueError, TypeError, AttributeError):
         return False
     return 0 <= (time.time() if now is None else now) - at < RETRY_AFTER_S
+
+
+def sidecar_state(path) -> str:
+    """The MTP sidecar of the .strata tiers (Qwen4-35B-A3B-MTP.strata; the same file for Compact, Balanced and Ultra): "missing", "current" (the pinned 2026-12-07 file), "old" (one of qwen4_family.FILES_EARLIER:
+    the co-trained file of 2026-12-04, same name and size: fetched again once) or "own" (any other file: a person's, left as it is).  By the finish mark's SHA-256 (setup writes it after every checked download),
+    else by hashing the file (375 MB)."""
+    from strata_control import qwen4_family as q4
+    p = Path(path)
+    if not p.is_file():
+        return "missing"
+    size, new = q4.FILES[q4.MTP_FILE]
+    olds = q4.FILES_EARLIER.get(q4.MTP_FILE, ())
+    try:
+        if p.stat().st_size != size:
+            return "own"
+        try:
+            text = p.with_name(p.name + ".done").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return "own"                                           # no finish mark beside it: Strata did not download it (a person's file, a "use my files" folder): never replaced
+        if f"sha256 {new}" in text:
+            return "current"
+        if any(f"sha256 {o}" in text for o in olds):
+            return "old"
+        return "own"
+    except OSError:
+        return "own"
+
+
+def in_use(path) -> bool:
+    """Is a model loaded that reads the draft layer at `path` (a runtime folder or the sidecar file)?  True also when something is serving and it cannot be told which one (a server nobody here started),
+    and when the question cannot be answered: a draft layer is never replaced under a running engine, the switch waits for the next start."""
+    try:
+        from strata_control import engine_update, profiles, qwen4_family as q4
+        mine = os.path.normcase(os.path.abspath(str(path)))
+        for m in engine_update.running_models():
+            if m.kind == "server":
+                return True
+            prof, _rev = profiles.load(m.profile)
+            cfg = json.loads(Path(prof["source_config"]).read_text(encoding="utf-8-sig"))
+            args = [str(a) for a in cfg.get("args") or []]
+            named = [cfg.get(q4.MTP_CONFIG_KEY)] + ([args[args.index("--mtp") + 1]] if "--mtp" in args[:-1] else [])
+            if any(n and os.path.normcase(os.path.abspath(str(n))) == mine for n in named):
+                return True
+        return False
+    except Exception:                                              # noqa: BLE001 - not knowing is a reason to wait, not to swap
+        return True
 
 
 def refresh_needed(cfg, now: float | None = None) -> bool:
@@ -104,9 +157,13 @@ def refresh_needed(cfg, now: float | None = None) -> bool:
         if not isinstance(cfg, dict) or draft_layer.is_off(cfg) or str(cfg.get(q4.MTP_MODE_KEY) or "").lower() == "off":
             return False
         build = q4.build_of_config(cfg)
-        if not q4.is_gguf_build(build) or str(cfg.get("backend") or "").lower() == "metal" or cfg.get("own_gguf_dir"):
-            return False                                           # a .strata tier, a Mac, the person's own files: not ours to rebuild
+        if str(cfg.get("backend") or "").lower() == "metal" or sys.platform == "darwin" or cfg.get("own_gguf_dir"):
+            return False                                           # a Mac (its draft layer is converted from the sidecar into another file), the person's own files: not ours to rebuild
         key = cfg.get(q4.MTP_CONFIG_KEY)
+        if build in q4.BUILDS:                                     # a .strata tier: its draft layer is the sidecar FILE, the same for all three
+            return bool(key) and Path(str(key)).name == q4.MTP_FILE and sidecar_state(key) == "old" and not retry_blocked(key, now)
+        if not q4.is_gguf_build(build):
+            return False
         if not key or Path(str(key)).name != q4.gguf_mtp_rt_name(build):
             return False
         return state(key, build) == "old" and not retry_blocked(key, now)
