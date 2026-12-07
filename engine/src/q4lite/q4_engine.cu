@@ -28,6 +28,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/cvec.hpp"
 
 #include <cuda_fp16.h>
 
@@ -1218,6 +1219,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
+    // the control vector (q4_cvec.hpp): after layer il's FFN write, on every hc stream of the N rows; only layers it steers get a launch (decided at load,
+    // so the captured graphs hold it), and the per-request switch is a device flag the kernel reads
+    const strata::kernels::Cvec& cv = strata::kernels::cvec();
+    auto f_cvec = [&](int il, cudaStream_t st) { if (cv.covers(il)) strata::kernels::cvec_apply(I.h, il, N, HD, nullptr, 0, nullptr, 0, false, st); };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
     auto ensure_cpu_moe = [&]() {
         if (I.cpu_moe_tried) return;
@@ -1879,6 +1884,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     if (!stage_err.empty()) { err = stage_err; return false; }
                     f_inject(st);
                 }
+                f_cvec(il, st);
             }
             f_final(st);
             if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, N, c.V, I.d_argmax, 0, st);
@@ -2054,6 +2060,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (!stage_err.empty()) { err = stage_err; return false; }
                 f_inject(st);
             }
+            f_cvec(il, st);
             return true;
         };
         auto body_verify = [&](cudaStream_t st) -> bool {
@@ -2286,6 +2293,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         f_moe(l, st);
                         f_inject(st);
                     }
+                    f_cvec(l, st);
                 }
                 if (stop_attn < 0 && layers_here.back() + 1 == c.n_layers) f_final(st);
                 return true;
@@ -2363,6 +2371,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     if (!stage_err.empty()) { err = stage_err; return false; }
                     f_inject(st);
                 }
+                f_cvec(il, st);
             }
             f_final(st);
             if (want_am && !use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, st);
@@ -2423,7 +2432,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     sec("embed");
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
     const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run &&
-                             !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256;
+                             !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256 &&
+                             !strata::kernels::cvec_enabled();   // the control vector projects I.h after each FFN write; this path keeps the residual in BF16 and defers that write
     auto f_hc_read_bf16 = [&](const HcWeights& hw, bool scatter_prev, bool want_xr, cudaStream_t st) {
         gpu::hc_scatter_norm_fwht_bf16(I.h_bf16, scatter_prev ? I.y : nullptr, scatter_prev ? I.raw : nullptr,
                                        hw.norm, c.hc, D, c.eps, N, I.hc_rstd, I.rot, st);
@@ -2507,8 +2517,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         if (use_hc_bf16) {
             bf16_pending_scatter = true;
-        } else if (!fuse_pf_mi) {
-            f_inject(s);
+        } else {
+            if (!fuse_pf_mi) f_inject(s);
+            f_cvec(il, s);   // the BF16 residual path is never taken with the vector on (use_hc_bf16), so I.h is current here
         }
         capture(il, "h_out", I.h, HD);
         return true;

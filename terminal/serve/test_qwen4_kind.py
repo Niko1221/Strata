@@ -465,9 +465,9 @@ class StrataServe(unittest.TestCase):
         noisy = {"temperature": 1.0, "logprobs": 3, "logit_bias": {"1": 2}, "strata_checkpoint": False, "strata_prefix": {"tokens": 4},
                  "experimental_speed_projection": True, "strata_img_keys": ["ab"]}
         keys = server.StrataEngine.sampling_keys(noisy, q4s=True)
-        for banned in ("hold", "logprobs", "image", "loop", "pin=", "ckpt", "img_keys", "cvec", "bias"):
+        for banned in ("hold", "logprobs", "image", "loop", "pin=", "ckpt", "img_keys", "bias"):
             self.assertNotIn(banned, keys, banned)
-        self.assertEqual(keys, " temperature=1.0")
+        self.assertEqual(keys, " temperature=1.0 cvec=1")   # cvec: _run passes the request's switch only to an engine whose INFO names a vector (test_qwen4_cvec)
         self.assertEqual(server.StrataEngine.sampling_keys({"loop_passes": 1}, q4s=True), " loop_passes=1")             # the Loop's keys (INT #48; _run sends them only to an engine whose INFO says loop_passes)
         self.assertEqual(server.StrataEngine.sampling_keys({"loop_passes": 2, "loop_cd_omega": 0.5, "loop_cd_thinking": True}, q4s=True), " loop_passes=2 loop_cd_omega=0.5 loop_cd_thinking=1")
         old = server.StrataEngine.sampling_keys({"temperature": 0.7, "min_p": 0.1, "presence_penalty": 1.5})                  # the generic branch is unchanged
