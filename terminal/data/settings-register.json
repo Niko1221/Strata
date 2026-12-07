@@ -63298,6 +63298,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q5K_HIP_PARITY",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/q5k_hip.hpp",
+     "line": 13,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/AMD_HIP.md:926"
+   ],
+   "status": "opt-in",
+   "owner": "kernels/cpu",
+   "note": "Enable HIP-style activation quantization and reduction for Q5_K gate/up projections on supported x86-64 CPUs.",
+   "retire_after": "",
+   "retired_in": "",
+   "first_commit": "2da2810316",
+   "first_date": "2026-12-07",
+   "last_commit": "2da2810316",
+   "last_date": "2026-12-07"
+  },
+  {
    "name": "STRATA_Q6K_CPASYNC",
    "backends": [
     "cuda-hip"
@@ -63338,7 +63372,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cpu/q6k_hip.hpp",
-     "line": 88,
+     "line": 92,
      "backend": "cpu",
      "fn": "getenv"
     }
@@ -63352,7 +63386,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/AMD_HIP.md:916"
+    "docs/AMD_HIP.md:916",
+    "docs/AMD_HIP.md:929"
    ],
    "status": "opt-in",
    "owner": "kernels/cpu",
