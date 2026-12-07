@@ -405,6 +405,7 @@ def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | N
 
 # ---- Windows Radeon RX 9000 (gfx1200 / gfx1201): the first verify window must not be launched from the thread that serves its doorbells (#7915, #7967) ----
 VERIFY_ASYNC_ENV = "STRATA_VERIFY_ASYNC_LAUNCH"
+GFX12_DEFAULTS_ENV = "STRATA_GFX12_DEFAULTS"
 GFX12_ARCHS = ("gfx1200", "gfx1201")
 VERIFY_ASYNC_NOTE = ("Windows Radeon RX 9000: the first verify window is launched from a helper thread (STRATA_VERIFY_ASYNC_LAUNCH=1), which stops the start that hung after "
                      "\"captured the 1-token window\"; STRATA_VERIFY_ASYNC_LAUNCH=0 in this model's environment turns it off")
@@ -424,8 +425,11 @@ def with_verify_async_env(cfg: dict | None, env: dict, *, windows: bool | None =
     """`env` with STRATA_VERIFY_ASYNC_LAUNCH=1 for a Qwen4 start of the HIP engine on a Windows Radeon RX 9000, when nothing names it (the person's own value, 0 included, and the run config's env stay).
     Without it the first verify window's graph is launched from the main thread, which is also the one that must serve the graph's CPU doorbells: on these cards about half the starts hung there
     (#7967: 5 of 10 cold starts hung, 10 of 10 started with the switch; --batch 2 to 4 deadlocked every time, then 6 of 6 ran; 40 to 50 restarts without a hang), and Windows then reset the driver (#7915).
-    The engine already sets this for gfx11 and gfx1151 (engine/src/core/arch_defaults.cpp); an engine that sets it for gfx12 as well (#8008) makes this the same value."""
+    The engine already sets this for gfx11 and gfx1151 (engine/src/core/arch_defaults.cpp) and, with PR #8008, for Windows gfx12; this passes the same value to an engine that does not yet.  Its two off
+    switches are honoured here too: STRATA_VERIFY_ASYNC_LAUNCH=0 (any value of that name stays) and STRATA_GFX12_DEFAULTS=0, in the person's environment or the run config's env."""
     if not is_qwen4(cfg) or VERIFY_ASYNC_ENV in env or str((cfg or {}).get("backend") or "").lower() != "hip":
+        return env
+    if str(env.get(GFX12_DEFAULTS_ENV, "")).strip() == "0":          # the engine's own off switch for its gfx12 defaults (PR #8008): the person turned them off, so none is passed
         return env
     if not (_is_windows() if windows is None else windows) or not (_windows_gfx12(cfg) if gfx12 is None else gfx12):
         return env

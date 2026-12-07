@@ -41,6 +41,21 @@ class VerifyAsync(unittest.TestCase):
         for value in ("0", "1", "", "off"):
             self.assertEqual(self.env(env={"STRATA_VERIFY_ASYNC_LAUNCH": value}), {"STRATA_VERIFY_ASYNC_LAUNCH": value}, value)
 
+    def test_the_engines_gfx12_off_switch_leaves_it_unset(self):
+        """The engine (PR #8008) sets the launch by default on Windows gfx12 and turns all its gfx12 defaults off with STRATA_GFX12_DEFAULTS=0: Strata passes nothing then."""
+        self.assertEqual(self.env(env={"STRATA_GFX12_DEFAULTS": "0"}), {"STRATA_GFX12_DEFAULTS": "0"})
+        self.assertEqual(self.env(env={"STRATA_GFX12_DEFAULTS": " 0 "}), {"STRATA_GFX12_DEFAULTS": " 0 "})
+        self.assertEqual(self.env(env={"STRATA_GFX12_DEFAULTS": "1"}), {"STRATA_GFX12_DEFAULTS": "1", "STRATA_VERIFY_ASYNC_LAUNCH": "1"})     # on, or anything else: as before
+        with mock.patch.object(K, "_is_windows", lambda: True), mock.patch.object(K, "_windows_gfx12", lambda cfg: True), mock.patch.dict("os.environ", {}, clear=False):
+            import os
+            from serve import server
+            os.environ.pop("STRATA_VERIFY_ASYNC_LAUNCH", None)
+            os.environ.pop("STRATA_GFX12_DEFAULTS", None)
+            self.assertNotIn("STRATA_VERIFY_ASYNC_LAUNCH", server.child_env(dict(CFG, env={"STRATA_GFX12_DEFAULTS": "0"})))        # the run config's env
+            os.environ["STRATA_GFX12_DEFAULTS"] = "0"
+            self.assertNotIn("STRATA_VERIFY_ASYNC_LAUNCH", server.child_env(dict(CFG)))                                           # the person's environment
+            self.assertEqual(server.child_env(dict(CFG, env={"STRATA_VERIFY_ASYNC_LAUNCH": "1"})).get("STRATA_VERIFY_ASYNC_LAUNCH"), "1")   # a value named on its own still wins
+
     def test_nothing_else_is_touched(self):
         self.assertEqual(self.env(windows=False), {})                              # Linux
         self.assertEqual(self.env(gfx12=False), {})                                # an older Radeon, an NVIDIA card, a card that cannot be read
