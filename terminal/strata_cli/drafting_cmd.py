@@ -36,6 +36,93 @@ def add_parser(sp) -> None:
             one.add_argument("--throttle", action="store_true",
                              help="a load the person did not ask the drafter for (the app's plain load, a restart, a tuning run): skip the feed for 12 hours after it had nothing, and say nothing when it cannot be reached")
         one.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
+    refresh = d_sp.add_parser("refresh", help="make an installed Qwen4 model's draft layer again when it was built from Qwen's earlier weights (before 2026-12-07); only that layer is fetched")
+    refresh.add_argument("--config", metavar="FILE", required=True, help="the model's run config")
+    refresh.add_argument("--check", action="store_true", help="only say whether a refresh is needed (and not paused after a failed try); nothing is changed or downloaded")
+    refresh.add_argument("--output", choices=("human", "json", "jsonl"), default="human")
+
+
+#: setup.py's own words for the figures of a download ("MTP draft layer:   0.44 / 1.72 GB (25%)"; the sidecar's "name: 0.12 of 0.38 GB (30%)")
+_FIGURES = None
+
+
+def _figures(line: str):
+    """(done, total) in bytes from a download line of setup, else None."""
+    global _FIGURES
+    if _FIGURES is None:
+        import re
+        _FIGURES = re.compile(r"(\d+(?:\.\d+)?)\s*(?:/|of)\s*(\d+(?:\.\d+)?)\s*GB\b")
+    m = _FIGURES.search(line)
+    return (int(float(m.group(1)) * 1e9), int(float(m.group(2)) * 1e9)) if m else None
+
+
+REFRESH_STEP = "Updating the draft layer to Qwen's new version…"
+
+
+def _refresh(a) -> int:
+    """`strata drafting refresh --config FILE [--check]`: the app's way to bring an installed model's draft layer to Qwen's new weights before it loads the model (the Terminal does the same in `strata launch`).
+    --check answers {"refresh": true|false} and touches nothing.  Without it, setup.py --refresh-draft-layer runs (the same code, which keeps the earlier draft layer whenever anything goes wrong or a
+    model is loaded) and its lines are passed on: {"event": "progress", "step", "done", "total"} for the downloads, {"event": "line", "text"} for the rest, then one {"event": "result", "refreshed": bool, "note": ...}.
+    A failed refresh is not an error here: the result says refreshed false and why; the model still loads with the draft layer it has."""
+    import subprocess
+    from strata_control import drafter_source
+    machine = a.output in ("json", "jsonl")
+
+    def emit(obj: dict) -> None:
+        if machine:
+            print(json.dumps({"schema_version": 1, **obj}, ensure_ascii=False), flush=True)
+
+    try:
+        cfg = json.loads(Path(a.config).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        emit({"ok": False, "error": {"code": "bad_config", "message": f"The run config could not be read: {e}"}})
+        if not machine:
+            print(f"strata: {e}", file=sys.stderr)
+        return 2
+    if a.check:
+        need = drafter_source.refresh_needed(cfg)
+        emit({"ok": True, "refresh": need})
+        if not machine:
+            print("refresh needed" if need else "nothing to do")
+        return 0
+    if not drafter_source.refresh_needed(cfg, now=0.0):
+        emit({"ok": True, "event": "result", "refreshed": False, "needed": False, "note": ""})
+        if not machine:
+            print("The draft layer is up to date (or off): nothing to do.")
+        return 0
+    root = Path(__file__).resolve().parents[1]
+    env = dict(__import__("os").environ)
+    env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(Path(a.config).resolve().parent), PYTHONNOUSERSITE="1", PYTHONUNBUFFERED="1", PYTHONUTF8="1")
+    for k in ("STRATA_NEED_ENGINE", "PYTHONHOME", "VIRTUAL_ENV"):
+        env.pop(k, None)
+    env["PYTHONPATH"] = str(root)
+    note = ""
+    try:
+        proc = subprocess.Popen([sys.executable, str(root / "setup.py"), "--refresh-draft-layer", str(a.config)], cwd=str(root), env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
+        for raw in proc.stdout:
+            line = raw.rstrip()
+            if not line.strip():
+                continue
+            got = _figures(line)
+            if got:
+                emit({"event": "progress", "step": REFRESH_STEP, "done": got[0], "total": got[1]})
+            else:
+                emit({"event": "line", "text": line.strip()})
+            if line.lstrip().startswith("[!]"):
+                note = line.lstrip()[3:].strip()
+            if not machine:
+                print(line)
+        proc.wait()
+    except OSError as e:
+        emit({"ok": True, "event": "result", "refreshed": False, "needed": True, "note": f"The draft layer could not be updated ({e.strerror or e}): the earlier one is used."})
+        return 0
+    try:
+        done = not drafter_source.refresh_needed(json.loads(Path(a.config).read_text(encoding="utf-8-sig")), now=0.0)
+    except (OSError, ValueError):
+        done = False
+    emit({"ok": True, "event": "result", "refreshed": done, "needed": True, "note": "" if done else (note or "The draft layer could not be updated now: the earlier one is used.")})
+    return 0
 
 
 def _hardware(engine_backend: str | None = None) -> tuple[str | None, list[str]]:
@@ -236,6 +323,8 @@ def _is_hy4_drafting(a) -> bool:
 def run(a) -> int:
     from strata_control import drafting_fetch      # here, not at the top: it pulls in the network code, which a started engine's command line must not load
     machine = a.output in ("json", "jsonl")
+    if a.drafting_command == "refresh":
+        return _refresh(a)
     if _is_hy4_drafting(a) or _is_inkling_drafting(a):
         is_ink = _is_inkling_drafting(a)
         line = INKLING_DRAFTING_LINE if is_ink else HY4_DRAFTING_LINE
@@ -286,11 +375,6 @@ def run(a) -> int:
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
                   "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}
-        try:                                               # 2026-12-07: the model's draft layer was made from Qwen's earlier weights (strata_control/drafter_source.py): the app runs the model's installer for the layer once
-            from strata_control import drafter_source
-            result["draft_refresh"] = bool(a.config and drafter_source.refresh_needed(json.loads(Path(a.config).read_text(encoding="utf-8-sig"))))
-        except Exception:                                  # noqa: BLE001 - an added field never breaks the plan
-            result["draft_refresh"] = False
         if result["split"]:                                # the Terminal's words for the same plan (runner.drafting_plan_line)
             from strata_control import split_engine as SE
             result["line"] = SE.split_plan_line(result["mtp_gb"] or None)
