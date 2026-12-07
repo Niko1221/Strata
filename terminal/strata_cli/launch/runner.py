@@ -2813,11 +2813,25 @@ class Runner:
             if current.get("source_config") != str(config.resolve()):
                 proposed, rev = profiles.propose_source(name, str(config))
                 profiles.save(name, proposed, expected_revision=rev)
-        # the overrides are replaced as a set: a launch's host/port/parallel are exactly these
+        # the overrides a launch wrote are replaced as a set: its host/port/parallel are exactly these. What a person set by hand
+        # (`strata profile set`, the control app) always wins and is never overwritten (#8489); a launch that would have chosen
+        # something else says so in one line.
         cur, rev = profiles.load(name)
         want = {k: v for k, v in (profiles.parse_assignment(x) for x in sets)}
-        if cur.get("overrides") != want:
-            profiles.save(name, {**cur, "overrides": want}, expected_revision=rev)
+        saved = cur.get("overrides") or {}
+        for key in profiles.hand_set_keys(cur):
+            if want.get(key) != saved[key] and key in ("host", "port", "parallel"):
+                chose = f"{key}={want[key]}" if key in want else f"no {key} setting"
+                self.emit("config", f"Keeping your saved {key}={saved[key]} for profile {name}: this launch would have used {chose}. "
+                                    f"To change it, run: strata profile set {name} {key}=<value>", level="warn")
+            want[key] = saved[key]
+        keep = profiles.hand_set_keys(cur)
+        if saved != want or cur.get("hand_set", []) != keep:
+            proposed = {k: v for k, v in cur.items() if k != "hand_set"}
+            proposed["overrides"] = want
+            if keep:
+                proposed["hand_set"] = keep
+            profiles.save(name, proposed, expected_revision=rev)
 
     @staticmethod
     def draft_layer_present(folder: str) -> bool:
