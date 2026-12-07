@@ -1,5 +1,6 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
+#include "q4_bw.hpp"
 #include "q4_tier.hpp"
 
 #include <algorithm>
@@ -261,8 +262,15 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         if (e != cudaSuccess) { err = cuda_err(e, "expert tables"); cudaFreeHost(st); return false; }
         d_slab_ptrs = slab_tab_;
     }
-    for (const Layer& Ly : layers)   // the S8_K matrices that never had a packed copy (build_packed_s8 skips them): the file-form decode GEMV is no better than Ling's generic one there (Ultra GDN in-projections: 0.975), so S8F leaves them alone
-        for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
+    const bool bw_s8f = bw::s8f_on(device_);
+    for (const Layer& Ly : layers) {   // the S8_K matrices that never had a packed copy (build_packed_s8 skips them): the file-form decode GEMV is no better than Ling's generic one there (Ultra GDN in-projections: 0.975), so S8F leaves them alone
+        if (!bw_s8f) {
+            for (const DevMat* dm : {&Ly.gdn.qkv, &Ly.gdn.z, &Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
+        } else {
+            // Blackwell FAST mode (Defect B2 fix): remove gdn.qkv and gdn.z from s8f_skip; keep sh_gate/sh_up on fused gemv2_swiglu_s8
+            for (const DevMat* dm : {&Ly.moe.sh_gate, &Ly.moe.sh_up}) if (dm->p) s8f_skip().insert(dm->p);
+        }
+    }
     cudaFreeHost(st);
     cudaDeviceSynchronize();
     load_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -275,9 +283,11 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) { mats.push_back(&m); } };
     add(head);
     add(mixer.down); add(mixer.up);
+    const bool bw_pack_gdn = bw::s8f_on(device_) && bw::device_profile(device_).allow_qp_full;
     for (Layer& L : layers) {
         add(L.hc_attn.down); add(L.hc_attn.up); add(L.hc_attn.inject);
         add(L.hc_mlp.down); add(L.hc_mlp.up); add(L.hc_mlp.inject);
+        if (bw_pack_gdn) { add(L.gdn.qkv); add(L.gdn.z); }
         add(L.gdn.out);
         add(L.attn.q); add(L.attn.k); add(L.attn.v); add(L.attn.o); add(L.attn.ix_qk);
         add(L.moe.sh_down);
@@ -305,7 +315,15 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
     return true;
 }
 
+bool GpuModel::build_bw_vhead(uint64_t keep_free, std::string& err) {
+    if (!bw::vhead_on(device_) || !head.p || head.code != 8) return true;
+    // Never steal 242 MiB from MoE experts when any expert overflowed to host (5070 Ti / 5080 / 5090 high-ctx or C64) unless explicitly forced
+    if (!bw::vhead_forced(device_) && experts_host > 0) return true;
+    return gpu::bw_vhead_build(vhead_bp, head.p, head.qp, head.ep, head.rows, head.cols, keep_free, device_, err);
+}
+
 void GpuModel::release() {
+    gpu::bw_vhead_release(vhead_bp);
     for (void* p : packed_bufs_) cudaFree(p);
     packed_bufs_.clear();
     packed_bytes = 0;

@@ -22,6 +22,7 @@ namespace strata::kernels { class PleTable; }
 namespace strata::q4lite {
 
 class KvElastic;   // q4_kv_elastic.hpp
+namespace gpu { struct BwTree16Dev; }   // q4_tree_bw.hpp
 
 struct EngineOptions {
     int max_tokens = 256;        // tokens per forward() call
@@ -46,6 +47,7 @@ struct EngineOptions {
     int moe_tc = -1;             // routed experts of prefill batches on the tensor-core grouped kernels (0 = scalar grouped kernels; -1 = STRATA_Q4_MOE_TC, else the default)
     int moe_tc_min_tokens = -1;  // ... from this many tokens per batch (-1 = STRATA_Q4_MOE_TC_MIN_N, else 64)
     int moe_tc_mode = -1;        // activation split of the expert tensor-core kernels: 0 = hi + lo fp16 (22 bits), 1 = three terms, 4 = fp16 activations (-1 = STRATA_Q4_MOE_TC_MODE, else 0)
+    bool allow_wide_win = true;  // allow 64-token Wide verify arena allocation when bw::wide_win_on(device) is active (false on 24 GB cards with < 512 MiB headroom)
 };
 
 class Mixers;   // q4_mixers.hpp
@@ -107,6 +109,7 @@ public:
     // results stay on the device (spec_dev()): argmax of every row, `keep` = 1 + the accepted drafts, the streams of the window rows.  After the host has read `keep`
     // (one sync per round, done by the caller) it must call spec_finish(keep): positions, the PLE context, the mixers' host trackers.
     bool window_ok(int N) const;
+    int  wide_window_max() const;
     // sample = true: the verify graph WITHOUT the device accept and without the commit (the window logits are left in the device buffer for spec_logits; the host decides the accepted
     // count and calls spec_commit_keep: lossless speculative SAMPLING with the greedy drafts as point-mass proposals, penalties and filters applied on the host)
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
@@ -115,6 +118,26 @@ public:
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
     SpecDev spec_dev() const;
+    // Blackwell Stage 9: DFlash2 block-input tap capture, m<=16 Tree16 single-graph verify+commit, and Zero-Doorbell Conditional WHILE Graph.
+    bool enable_taps(const std::vector<int>& layers, std::string& err);
+    const float* taps_dev() const;
+    float* taps_win_dev() const;
+    int taps_width() const;
+    bool has_ple() const;
+    bool spec_launch_tree(const gpu::BwTree16Dev& tree, int N, const int* h_ids, const int* h_parent,
+                          const std::function<bool(cudaStream_t, std::string&)>& post_commit, std::string& err, int graph_tag = 0);
+    void spec_tree_finish(int keep, const int* accepted_toks);
+    struct CondLoopResult {
+        int n_emitted = 0;
+        int n_rounds = 0;
+        int total_accepted = 0;
+        int next_anchor = 0;
+        bool hit_eos = false;
+    };
+    bool spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_new, int max_iters,
+                            const int* stop_ids, int n_stop,
+                            const std::function<bool(cudaStream_t, std::string&)>& post_commit,
+                            std::vector<int>& out_tokens, CondLoopResult& res, std::string& err);
     // device [rows][hc*D]: the residual streams after layer 39 of the last forward() / forward_spec() (the MTP drafter's input); valid until the next forward
     const float* streams_dev() const;
     cudaStream_t stream() const;

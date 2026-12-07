@@ -42,6 +42,22 @@ void tc8_run(const TcArgs& a) {
         return;
     }
 #endif
+#if !defined(STRATA_USE_HIP)
+    if constexpr (C == 4 || ((C == 1 || C == 3 || C == 7) && TN == 64)) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) == cudaSuccess && bw::pf_i8_bw_on(dev)) {
+            const size_t smem16 = tc8_smem_bytes<C, Q4I8_NST, true>(NS, TN);
+            auto kern16 = k_tc8<C, DN, NS, TN, Q4I8_NST, true>;
+            cudaFuncSetAttribute(kern16, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem16));
+            const GroupWork& w = *a.w;
+            const int max_tiles = std::min(w.max_tiles, a.P / TN + w.n_exp + 1);
+            const dim3 grid((a.rows + kTcM - 1) / kTcM, max_tiles);
+            kern16<<<grid, 128, smem16, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, a.top_k, a.rows, a.K, a.I,
+                                               reinterpret_cast<const int8_t*>(w.xh), reinterpret_cast<const int8_t*>(w.xl), w.xs, a.out, e8p_dev());
+            return;
+        }
+    }
+#endif
     const size_t smem = tc8_smem_bytes<C>(NS, TN);
     auto kern = k_tc8<C, DN, NS, TN>;
 #if !defined(STRATA_USE_HIP)

@@ -34,6 +34,50 @@ __global__ void ple_hist_keep_kernel(const float* __restrict__ gvn, const float*
     const int p = *keep + k - H;
     out[i] = p >= 0 ? gvn[static_cast<size_t>(p) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
 }
+__global__ void ple_conv_only_tree_kernel(float* __restrict__ h, const float* __restrict__ gv, const float* __restrict__ gvn, const float* __restrict__ w,
+                                          const float* __restrict__ hist, const int* __restrict__ d_parent, int N, int ch, int K, int dil) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
+    if (c >= ch || t >= N) return;
+    const int H = (K - 1) * dil;
+    float acc = 0.0f;
+    for (int j = 0; j < K; ++j) {
+        const int steps = (K - 1 - j) * dil;
+        int cur = t;
+        int d = 0;
+        while (d < steps && cur >= 0) {
+            cur = d_parent[cur];
+            ++d;
+        }
+        float x;
+        if (cur >= 0) {
+            x = gvn[static_cast<size_t>(cur) * ch + c];
+        } else {
+            const int neg = -(steps - d + 1);
+            x = (H + neg >= 0) ? hist[static_cast<size_t>(c) * H + (H + neg)] : 0.0f;
+        }
+        acc += w[static_cast<size_t>(c) * K + j] * x;
+    }
+    const size_t at = static_cast<size_t>(t) * ch + c;
+    h[at] += gv[at] + siluf2(acc);
+}
+__global__ void ple_hist_keep_tree_kernel(const float* __restrict__ gvn, const float* __restrict__ hist, float* __restrict__ out,
+                                          const int* __restrict__ d_win_slots, const int* __restrict__ keep, int ch, int H) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= ch * H) return;
+    const int c = i / H, k = i % H;
+    const int p = *keep + k - H;
+    out[i] = p >= 0 ? gvn[static_cast<size_t>(d_win_slots[p]) * ch + c] : hist[static_cast<size_t>(c) * H + (H + p)];
+}
+__global__ void df2_capture_tap_kernel(const float* __restrict__ x, float* __restrict__ taps_out, int N, int D, int n_taps, int tap_slot) {
+    const int row = blockIdx.y;
+    if (row >= N) return;
+    const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    const int d4 = D >> 2;
+    if (i4 >= d4) return;
+    const float4 v = reinterpret_cast<const float4*>(x + static_cast<size_t>(row) * D)[i4];
+    float4* dst = reinterpret_cast<float4*>(taps_out + (static_cast<size_t>(row) * n_taps + tap_slot) * D);
+    dst[i4] = v;
+}
 __global__ void refresh_ids_kernel(const int* __restrict__ win, const int* __restrict__ am, const int* __restrict__ keep, int n, int* __restrict__ out) {
     const int i = threadIdx.x;
     if (i >= n) return;
@@ -110,6 +154,18 @@ void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* k
     const int H = (K - 1) * dil;
     ple_hist_keep_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, keep, ch, H);
     cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+}
+void ple_conv_only_tree(float* h, const float* gv, const float* gvn, const float* w, const float* hist, const int* d_parent, int N, int ch, int K, int dil, cudaStream_t s) {
+    ple_conv_only_tree_kernel<<<dim3((ch + 255) / 256, N), 256, 0, s>>>(h, gv, gvn, w, hist, d_parent, N, ch, K, dil);
+}
+void ple_hist_commit_tree(const float* gvn, float* hist, float* scratch, const int* d_win_slots, const int* keep, int ch, int K, int dil, cudaStream_t s) {
+    const int H = (K - 1) * dil;
+    ple_hist_keep_tree_kernel<<<(ch * H + 255) / 256, 256, 0, s>>>(gvn, hist, scratch, d_win_slots, keep, ch, H);
+    cudaMemcpyAsync(hist, scratch, static_cast<size_t>(ch) * H * sizeof(float), cudaMemcpyDeviceToDevice, s);
+}
+void df2_capture_tap(const float* x, float* taps_out, int N, int D, int n_taps, int tap_slot, cudaStream_t s) {
+    const int d4 = D >> 2;
+    df2_capture_tap_kernel<<<dim3((d4 + 255) / 256, N), 256, 0, s>>>(x, taps_out, N, D, n_taps, tap_slot);
 }
 void build_refresh_ids(const int* win, const int* am, const int* keep, int n, int* out, cudaStream_t s) { refresh_ids_kernel<<<1, 32, 0, s>>>(win, am, keep, n, out); }
 void select_row(const float* R, const int* keep, int n, int HD, float* out, cudaStream_t s) { select_row_kernel<<<(HD + 255) / 256, 256, 0, s>>>(R, keep, n, HD, out); }

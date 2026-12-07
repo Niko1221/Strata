@@ -21,6 +21,7 @@
 namespace strata::q4lite {
 
 constexpr double kMtpWeightsMib = 203.0 + 254.0;   // the drafter's weights and its experts (printed by "MTP: weights 203 MiB, experts 254 MiB")
+constexpr double kMtpWeightsQ8Mib = 54.0 + 254.0 + 52.0; // Q8_G64 MTP trunk (54 MiB) + experts (254 MiB) + BPE Q4_G64 draft head (52 MiB)
 constexpr double kMtpGraphsMib = 350.0;            // verify-window graphs, forward graphs, prefill workspace at chunk 256 (worst measured card: 335)
 constexpr double kMtpGraphsPerTokenMib = 0.07;     // the same, per chunk token above 256 (measured slope 0.5 MiB per token in all, 0.4323 of it the drafter's scratch)
 constexpr double kMtpSlotMib = 300.0;            // per --parallel slot beyond the first, kept free after the experts (RTX 5090 Ultra, chunk 1024: --parallel 3 needs 1450 - 1600 MiB, --parallel 1 runs with 1000: 225 - 300 per slot)
@@ -37,6 +38,23 @@ inline uint64_t q4_mtp_reserve_mib(int chunk, long long ctx, int slots = 1) {
     const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
     const double r = std::ceil(q4_mtp_arena_mib(chunk, ctx) + kMtpWeightsMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
     return static_cast<uint64_t>(std::max(1000.0, r));
+}
+
+// Blackwell Q8_G64 MTP reserve (replaces 203 MiB FP32 trunk with 54 MiB Q8_G64 -> saves 149 MiB!).
+inline uint64_t q4_mtp_reserve_mib_bw(int chunk, long long ctx, int slots, bool q8_trunk) {
+    if (!q8_trunk) return q4_mtp_reserve_mib(chunk, ctx, slots);
+    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
+    const double r = std::ceil(q4_mtp_arena_mib(chunk, ctx) + kMtpWeightsQ8Mib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
+    return static_cast<uint64_t>(std::max(850.0, r));
+}
+
+// Blackwell DFlash2 reserve: pack weights (~145 MiB) + 5-layer KV ring & scratch (~85 MiB) = ~230 MiB
+// (0 MiB extra draft head VRAM because Ultra.strata's q4_vhead_bw S8_K bit-plane head is reused!), plus engine graphs/margin.
+constexpr double kDflash2WeightsAndScratchMib = 230.0;
+inline uint64_t q4_dflash2_reserve_mib(int chunk, int slots = 1) {
+    const double extra_chunk = std::max(0.0, static_cast<double>(chunk) - 256.0) * kMtpGraphsPerTokenMib;
+    const double r = std::ceil(kDflash2WeightsAndScratchMib + kMtpGraphsMib + extra_chunk + kMtpSlotMib * std::max(0, slots - 1) + kMtpMarginMib);
+    return static_cast<uint64_t>(std::max(720.0, r));
 }
 
 // What must stay on the card besides the experts: the dense trunk and the engine's own buffers (measured on a 4090: 3273 MiB + 0.72 MiB per chunk token, about 350 MiB per extra slot) plus the reserve.

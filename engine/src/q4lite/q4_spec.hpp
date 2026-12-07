@@ -12,6 +12,11 @@ void spec_accept(const int* am, const int* ids, int N, int* keep, cudaStream_t s
 void ple_conv_only(float* h, const float* gv, const float* gvn, const float* w, const float* hist, int N, int ch, int K, int dil, cudaStream_t s);
 // hist <- the last (K-1)*dil values of [hist, gvn rows 0 .. *keep - 1]; scratch: ch * (K-1) * dil floats
 void ple_hist_commit(const float* gvn, float* hist, float* scratch, const int* keep, int ch, int K, int dil, cudaStream_t s);
+// Tree16 PLE conv (walks d_parent[16] for ancestor taps) and Tree16 PLE history commit along d_win_slots[0..*keep-1]
+void ple_conv_only_tree(float* h, const float* gv, const float* gvn, const float* w, const float* hist, const int* d_parent, int N, int ch, int K, int dil, cudaStream_t s);
+void ple_hist_commit_tree(const float* gvn, float* hist, float* scratch, const int* d_win_slots, const int* keep, int ch, int K, int dil, cudaStream_t s);
+// Capture block-input tap for layer slot `tap_slot` of `n_taps` from x [N][D] into taps_out [N][n_taps * D] (float4 vectorized)
+void df2_capture_tap(const float* x, float* taps_out, int N, int D, int n_taps, int tap_slot, cudaStream_t s);
 
 // drafter: token ids of the refresh rows of a window: row i < keep - 1 -> win[i + 1] (an accepted draft), row keep - 1 -> am[keep - 1] (the new token), the rest 0
 void build_refresh_ids(const int* win, const int* am, const int* keep, int n, int* out, cudaStream_t s);
