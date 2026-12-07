@@ -599,12 +599,12 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
         first = members[0]
         # A set with a per-layer shard of the person's own is not a catalog build: Start would post an install with an empty family. It is a custom set
         # (the app offers "Use as my own build", which opens Control's import plan, where these shards are accepted).
-        own_ple = any(r["role"] == "ple" for r in members)
+        own_set = any(r["role"] == "ple" for r in members) or not first.get("family")          # (no family: Start would post an install with an empty family, "Family must be one of ... (got '')", #8363)
         build = {"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
-                 "can_start": not missing and not own_ple,
+                 "can_start": not missing and not own_set,
                  "files": [{"role": "ple" if r["role"] == "ple" else "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
                  "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []}
-        if own_ple and not missing:
+        if own_set and not missing:
             build["custom"] = True
         out.append(build)
         used.update(r["path"] for r in members)

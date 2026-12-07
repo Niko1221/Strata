@@ -238,6 +238,17 @@ class OwnSplitSets(Base):
         self.assertEqual(r["builds"], [])
         self.assertIn(str(self.folder / self.second), r["other"])
 
+    def test_a_set_with_no_known_family_never_offers_start(self):
+        """#8363: Start posted an install with family '' ("Family must be one of ... (got '')"); such a set is the person's own build."""
+        for i in (1, 2, 3):
+            self.put(f"mine-{i:05d}-of-00003.gguf", gguf_bytes(arch="llama", split=(i - 1, 3), tensors=(("token_embd.weight", 0),)))
+        r = model_scan.scan(self.folder, registry=scaled_registry({}))
+        b = r["builds"][0]
+        self.assertEqual(b["missing"], [])
+        self.assertFalse(b["can_start"])
+        self.assertTrue(b["custom"])
+        self.assertIsNone(r["use"])
+
     def test_a_published_build_takes_the_other_per_layer_table(self):
         """#8650: Unsloth's Q8_0 table under the UD-Q4_K_XL name (size of the Q6_K_XL table): the Q4_K_XL set is complete, setup is told that file."""
         files = q4.gguf_files("UD-Q4_K_XL")
