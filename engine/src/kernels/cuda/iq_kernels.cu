@@ -6657,7 +6657,7 @@ __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long 
 
 // ---- 7 (down): the group's q8_1 h rows in LDS, the tokens inside the k loop, the R2 row pairs of mode 2 -
 // the same per-(row, entry) sums in the same order: bitwise the mode-2 output.
-template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
+template<int TD, int NT = 256, bool SKIP_HOT = false, bool NV16_SUB8 = false, bool HALO_SUB512 = false, int LDS_NTC = LDS_NT>   // HALO_SUB512: the Strix Halo fast form (STRATA_HALO_Q4) also takes the sub16 rows for 32 / 64 items (a template flag, so no launch of another card changes); NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 down only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6674,6 +6674,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     float* __restrict__ out = out_;   // write-only after pdl_wait(); keeps TD=20 at STACK:0
     using F = Fmt<TD>;
     static_assert(NT == 256 || (NT == 512 && (TD == 8 || TD == 12 || TD == 13 || TD == 14)), "native_down_lds_kernel: NT = 512 is for the K-quant and Q8_0 formats");
+    static_assert(LDS_NTC == 4 || LDS_NTC == 8, "native_down_lds_kernel: chunk must be four or eight entries");
+    static_assert(LDS_NTC == 4 || (TD == 40 && NT == 256 && !SKIP_HOT && NV16_SUB8 && !HALO_SUB512), "native_down_lds_kernel: NTC8 is Qwen4 NVFP4 only");
     constexpr int kWarps = NT / 32;
     constexpr bool kStageSplit = (TD == 16 || TD == 17 || TD == 18 || TD == 21 || TD == 22);
     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
@@ -6712,8 +6714,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                                      (NV16_SUB8 && TD == 40 && n_items == 16));
     const bool use_sub16 = NT == 256 && kCanSub16 && !use_sub8 &&
                            (n_items == 80 || n_items == 16 || n_items == 48 || (HALO_SUB512 && (n_items == 32 || n_items == 64)));
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += LDS_NTC) {
+        const int cn = min(LDS_NTC, e1 - c0);
         __syncthreads();
         {
             const int* src = (const int*) (hq + (size_t) c0 * hb);   // the chunk's entries are contiguous
@@ -6798,11 +6800,24 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass8(std::integral_constant<int, 1>{}); break;
-                    case 2: pass8(std::integral_constant<int, 2>{}); break;
-                    case 3: pass8(std::integral_constant<int, 3>{}); break;
-                    default: pass8(std::integral_constant<int, 4>{}); break;
+                if constexpr (LDS_NTC == 4) {
+                    switch (cn) {
+                        case 1: pass8(std::integral_constant<int, 1>{}); break;
+                        case 2: pass8(std::integral_constant<int, 2>{}); break;
+                        case 3: pass8(std::integral_constant<int, 3>{}); break;
+                        default: pass8(std::integral_constant<int, 4>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass8(std::integral_constant<int, 1>{}); break;
+                        case 2: pass8(std::integral_constant<int, 2>{}); break;
+                        case 3: pass8(std::integral_constant<int, 3>{}); break;
+                        case 4: pass8(std::integral_constant<int, 4>{}); break;
+                        case 5: pass8(std::integral_constant<int, 5>{}); break;
+                        case 6: pass8(std::integral_constant<int, 6>{}); break;
+                        case 7: pass8(std::integral_constant<int, 7>{}); break;
+                        default: pass8(std::integral_constant<int, 8>{}); break;
+                    }
                 }
             }
             continue;
@@ -6907,11 +6922,24 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                     }
                 }
             };
-            switch (cn) {
-                case 1: pass(std::integral_constant<int, 1>{}); break;
-                case 2: pass(std::integral_constant<int, 2>{}); break;
-                case 3: pass(std::integral_constant<int, 3>{}); break;
-                default: pass(std::integral_constant<int, 4>{}); break;
+            if constexpr (LDS_NTC == 4) {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    default: pass(std::integral_constant<int, 4>{}); break;
+                }
+            } else {
+                switch (cn) {
+                    case 1: pass(std::integral_constant<int, 1>{}); break;
+                    case 2: pass(std::integral_constant<int, 2>{}); break;
+                    case 3: pass(std::integral_constant<int, 3>{}); break;
+                    case 4: pass(std::integral_constant<int, 4>{}); break;
+                    case 5: pass(std::integral_constant<int, 5>{}); break;
+                    case 6: pass(std::integral_constant<int, 6>{}); break;
+                    case 7: pass(std::integral_constant<int, 7>{}); break;
+                    default: pass(std::integral_constant<int, 8>{}); break;
+                }
             }
         }
     }
@@ -6952,7 +6980,7 @@ __device__ __forceinline__ float rdna23_swiglu_prod(float gg, float uu) {
 
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation.
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LDS_NTC = LDS_NT>   // NT = 512 (STRATA_GU_NT512, n_embd 2048 K-quant / Q8_0 gate-up only): the same rows over 16 warps, bit-identical
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -6970,11 +6998,13 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
     using F = Fmt<TG>;
     constexpr bool kHasGrid = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
     static_assert(NT == 256 || (NT == 512 && !kHasGrid && TG != 40), "native_gu_fused_kernel: NT = 512 is for the K-quant and Q8_0 formats");
+    static_assert(LDS_NTC == 4 || LDS_NTC == 8, "native_gu_fused_kernel: chunk must be four or eight entries");
+    static_assert(LDS_NTC == 4 || (TG == 40 && NT == 256 && !SKIP_HOT && NV64_SUB16 && !SUB16_64), "native_gu_fused_kernel: NTC8 is Qwen4 NVFP4 only");
     constexpr int kWarps = NT / 32, kPasses = 32 / kWarps;
     // Split-bank u32 grid (IQ2_XXS=512, IQ2_XS=1024, IQ2_S=2048); IQ3_XXS=512, IQ3_S=1024 with staged sign masks.
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
     __shared__ uint32_t sgrid[kGridN];
-    __shared__ float res[LDS_NT][64];
+    __shared__ float res[LDS_NTC][64];
     extern __shared__ int sx_raw[];
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
@@ -7006,8 +7036,8 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         return blob + (i < 32 ? (size_t) 0 : L.up_off) + (size_t) (r0 + (i & 31)) * L.gu_row;
     };
     constexpr bool kStageSplit = (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22);
-    for (int c0 = e0; c0 < e1; c0 += LDS_NT) {
-        const int cn = min(LDS_NT, e1 - c0);
+    for (int c0 = e0; c0 < e1; c0 += LDS_NTC) {
+        const int cn = min(LDS_NTC, e1 - c0);
         __syncthreads();
         for (int j = 0; j < cn; ++j) {
             const int* src = (const int*) (xq + (size_t) ent_tok[c0 + j] * xb);
@@ -7053,11 +7083,24 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         }
                     }
                 };
-                switch (cn) {
-                    case 1: pass16(std::integral_constant<int, 1>{}); break;
-                    case 2: pass16(std::integral_constant<int, 2>{}); break;
-                    case 3: pass16(std::integral_constant<int, 3>{}); break;
-                    default: pass16(std::integral_constant<int, 4>{}); break;
+                if constexpr (LDS_NTC == 4) {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        default: pass16(std::integral_constant<int, 4>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass16(std::integral_constant<int, 1>{}); break;
+                        case 2: pass16(std::integral_constant<int, 2>{}); break;
+                        case 3: pass16(std::integral_constant<int, 3>{}); break;
+                        case 4: pass16(std::integral_constant<int, 4>{}); break;
+                        case 5: pass16(std::integral_constant<int, 5>{}); break;
+                        case 6: pass16(std::integral_constant<int, 6>{}); break;
+                        case 7: pass16(std::integral_constant<int, 7>{}); break;
+                        default: pass16(std::integral_constant<int, 8>{}); break;
+                    }
                 }
             }
         } else {
@@ -7102,11 +7145,24 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
                         if (lane == 0) { res[j][i0] = a; res[j][i1] = b; }
                     }
                 };
-                switch (cn) {
-                    case 1: pass(std::integral_constant<int, 1>{}); break;
-                    case 2: pass(std::integral_constant<int, 2>{}); break;
-                    case 3: pass(std::integral_constant<int, 3>{}); break;
-                    default: pass(std::integral_constant<int, 4>{}); break;
+                if constexpr (LDS_NTC == 4) {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        default: pass(std::integral_constant<int, 4>{}); break;
+                    }
+                } else {
+                    switch (cn) {
+                        case 1: pass(std::integral_constant<int, 1>{}); break;
+                        case 2: pass(std::integral_constant<int, 2>{}); break;
+                        case 3: pass(std::integral_constant<int, 3>{}); break;
+                        case 4: pass(std::integral_constant<int, 4>{}); break;
+                        case 5: pass(std::integral_constant<int, 5>{}); break;
+                        case 6: pass(std::integral_constant<int, 6>{}); break;
+                        case 7: pass(std::integral_constant<int, 7>{}); break;
+                        default: pass(std::integral_constant<int, 8>{}); break;
+                    }
                 }
             }
         }
@@ -7152,6 +7208,20 @@ bool gfx1151_exp8(int dev) {
 #endif
 }
 int g_exp_mode = -1;   // native_expert_set_mode (the bench); -1 = STRATA_EXP_MODE, else the card's default
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+int g_nvfp4_ntc8 = -1;
+int nvfp4_ntc8_mode() {
+    static const int env = [] { const char* v = std::getenv("STRATA_NVFP4_NTC8"); return v ? std::atoi(v) : 0; }();
+    return g_nvfp4_ntc8 >= 0 ? g_nvfp4_ntc8 : env;
+}
+bool nvfp4_ntc8_window_ok(int64_t cap_groups, int64_t cap_entries) {
+    static const int min_t = [] { const char* v = std::getenv("STRATA_NVFP4_NTC8_MIN_T"); return v ? std::max(1, std::atoi(v)) : 1; }();
+    if (min_t <= 1) return true;
+    // The serve verifier passes cap = T * Qwen4's eight routed experts as both
+    // capacities. Other callers stay on NTC4 when a threshold was requested.
+    return cap_groups == cap_entries && cap_groups % 8 == 0 && cap_groups / 8 >= min_t && cap_groups / 8 <= 8;
+}
+#endif
 int exp_mode() {
     static const int m = [] { const char* v = std::getenv("STRATA_EXP_MODE"); return v ? std::atoi(v) : -1; }();
     if (g_exp_mode >= 0) return g_exp_mode;
@@ -7217,6 +7287,14 @@ void native_expert_set_mode(int mode, int phase) {
     (void) mode;
 #endif
     g_exp_phase = phase;
+}
+
+void native_expert_set_nvfp4_ntc8(int mode) {
+#if STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+    g_nvfp4_ntc8 = mode;
+#else
+    (void) mode;
+#endif
 }
 
 namespace {
@@ -7787,7 +7865,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                           L.n_ff % 32 == 0);
     if (fused_gu && g_exp_phase != 2 && !w64_tc_gu_done) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
+        bool ntc8_gu = false;
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        if ((nvfp4_ntc8_mode() == 1 || nvfp4_ntc8_mode() == 2) && nvfp4_ntc8_window_ok(cap_groups, cap_entries) &&
+            L.gu_type == 40 && L.d_type == 40 && L.n_embd == 2048 && L.n_ff == 512) {
+            static const bool sub16_for_wide = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
+            ntc8_gu = sub16_for_wide;
+        }
+#endif
+        const size_t sh = (size_t) (ntc8_gu ? 8 : LDS_NT) * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
 #define STRATA_GU_FUSED_PDL(T) launch_pdl(native_gu_fused_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
 #define STRATA_GU_FUSED_PDL_512(T) launch_pdl(native_gu_fused_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq)
         const bool nt512 = gu_nt512() && L.n_embd == 2048 && (L.gu_type == 8 || (L.gu_type >= 10 && L.gu_type <= 13)
@@ -7864,9 +7950,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
                 static const bool sub16 = [] { const char* v = std::getenv("STRATA_NVFP4_GU_SUB16"); return !v || v[0] != '0'; }();
-                if (sub16 && L.n_embd == 2048 && L.n_ff == 512)
-                    launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
-                else
+                if (sub16 && L.n_embd == 2048 && L.n_ff == 512) {
+                    if (ntc8_gu)
+                        launch_pdl(native_gu_fused_kernel<40, 256, false, true, false, 8>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                    else
+                        launch_pdl(native_gu_fused_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                } else
 #endif
                     STRATA_GU_FUSED_PDL(40);
                 break;
@@ -8008,7 +8097,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                               L.d_type == 42 || L.d_type == 40 || (L.d_type == 20 && !gfx1151_exp8(dev_d)));
     if ((em0d == 7 || em0d == 8) && lds_down_ok) {
         const dim3 gl((unsigned) ((L.n_embd + LDS_RB - 1) / LDS_RB), (unsigned) cap_groups);
-        const size_t sh = (size_t) LDS_NT * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
+        bool ntc8_down = false;
+#if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
+        if (em0d == 8 && (nvfp4_ntc8_mode() == 1 || nvfp4_ntc8_mode() == 3) &&
+            nvfp4_ntc8_window_ok(cap_groups, cap_entries) && L.gu_type == 40 && L.d_type == 40 &&
+            L.n_embd == 2048 && L.n_ff == 512) {
+            static const bool sub8_for_wide = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
+            ntc8_down = sub8_for_wide;
+        }
+#endif
+        const size_t sh = (size_t) (ntc8_down ? 8 : LDS_NT) * (size_t) (L.n_ff / 32) * sizeof(block_q8_1);
 #define STRATA_DOWN_LDS_PDL(T) launch_pdl(native_down_lds_kernel<T>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #define STRATA_DOWN_LDS_PDL_H(T) launch_pdl(native_down_lds_kernel<T, 256, false, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
 #define STRATA_DOWN_LDS_PDL_512(T) launch_pdl(native_down_lds_kernel<T, 512>, gl, dim3(512), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out)
@@ -8061,9 +8159,12 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             case 40: {
 #if !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
                 static const bool sub8 = [] { const char* v = std::getenv("STRATA_NVFP4_DOWN_SUB8"); return !v || v[0] != '0'; }();
-                if (sub8 && L.n_ff == 512)
-                    launch_pdl(native_down_lds_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                else
+                if (sub8 && L.n_ff == 512) {
+                    if (ntc8_down)
+                        launch_pdl(native_down_lds_kernel<40, 256, false, true, false, 8>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                    else
+                        launch_pdl(native_down_lds_kernel<40, 256, false, true>, gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                } else
 #endif
                     STRATA_DOWN_LDS_PDL(40);
                 break;
