@@ -215,15 +215,19 @@ def build_sets(setup=None) -> list[dict]:
                 {"role": "loop", "pins": [pins(q4.LOOP_FILE, "loop", True)], "optional": True}],
                 "prepared": []})
         for build in q4.GGUF_BUILDS:
+            if q4.gsq_hidden(build):                      # a GSQ-RCO build not offered here (the 0.2.28 app, an old engine): a scan never reports a set the install then refuses
+                continue
             files = q4.gguf_files(build)
-            src = f"Hugging Face {q4.GGUF_REPO}"
+            src = f"Hugging Face {q4.gguf_source(build)[0]}"
             def gp(role, opt=False, _f=files, _b=build, _s=src):
                 n, size, sha = _f[role]
                 return _pin(n, size, sha, fam, _b, role, opt, _s)
             quant = q4.GGUF_QUANTS[build]
+            # a GSQ-RCO build also reads ISTA-DASLab's BF16 table (its model card's recommended one): a second pin of the same slot
+            ple_pins = [gp("shard2")] + [_pin(n, size, sha, fam, build, "shard2", False, src) for n, size, sha in q4.gguf_ple_files_of(build)[1:]]
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
-                {"role": "shard2", "pins": [gp("shard2")], "optional": False},
+                {"role": "shard2", "pins": ple_pins, "optional": False},
                 {"role": "mmproj", "pins": [gp("mmproj", True)], "optional": True},
                 {"role": "mtp", "pins": [gp("mtp", True)], "optional": True, "built": True}],
                 "prepared": [{"what": "model view for the engine", "name": q4.gguf_trunk_view(build), "bytes": int(quant.get("trunk_view") or 0)},

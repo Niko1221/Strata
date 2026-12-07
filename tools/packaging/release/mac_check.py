@@ -116,8 +116,8 @@ def check_control(plan, control, terminal, log=print):
         bad.append("Control signature check failed")
     ver = (ctl.get("VERSION") or {}).get("data", b"").decode("utf-8", "replace").strip()
     com = (ctl.get("COMMIT") or {}).get("data", b"").decode("utf-8", "replace").strip()
-    if ver != plan["control_version"] or com != plan["commit"]:
-        bad.append("Control VERSION/COMMIT %s/%s != %s/%s" % (ver, com, plan["control_version"], plan["commit"]))
+    if ver != plan["control_version"] or com != rp.mac_commit(plan):
+        bad.append("Control VERSION/COMMIT %s/%s != %s/%s" % (ver, com, plan["control_version"], rp.mac_commit(plan)))
     return bad
 
 

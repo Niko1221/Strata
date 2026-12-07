@@ -94,7 +94,7 @@ class UnslothQuants(unittest.TestCase):
                     files = F.gguf_files(build)
                     expect = setup.qwen4_gguf_bytes("shard1", build) + setup.qwen4_gguf_bytes("shard2", build) + setup.qwen4_gguf_bytes("mmproj", build)
                     mtp_on = qwen4_fit.mtp_auto_on(vram, False, build, card)
-                    expect += qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES if mtp_on else 0
+                    expect += qwen4_fit.gguf_mtp_fetch_bytes(build) if mtp_on else 0          # (0 for a GSQ-RCO build: its draft layer is in its file)
                     want = round(expect / 1e9, 1)
                     s = M.Strata(Path(d), HERE.parent)
                     hw = hardware(vram, ram, card)

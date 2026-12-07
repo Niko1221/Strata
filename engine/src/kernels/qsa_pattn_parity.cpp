@@ -4,10 +4,8 @@
 // The reference is what the prompt path reads on sm_6x today: the chunk pass of attn_chunk_kernel_pre75 (the Daily's
 // chunk kernel, qsa_decode_attn_chunks_only with daily_chunk 1, which runs on any card) and attn_merge_kernel
 // (qsa_decode_attn_merge_only, v2 0).  The candidate is qsa_pattn_batch_any_arch (no compute-capability test), so the
-// same bytes can be checked on an Ampere card too: the two paths do the same operations in the same order, and a
-// pass there shows the indexing, masking and merge are right.  The last word is a run on a Pascal card (P100): there
-// the checked entry qsa_pattn_batch must take the shapes and the production qsa_decode_attn_batch must give the same
-// bytes as the reference.
+// same bytes can be checked on newer cards. The production qsa_decode_attn_batch must also match the reference.
+// The checked entry qsa_pattn_batch must accept these shapes on sm_6x and decline them elsewhere.
 //
 // Data: random int8 K/V codes, fp16 scales in a safe range, normal queries, a shuffled page table with ~3% unresident
 // (-1) pages and one run of 64 unresident pages (so whole chunks are masked and some queries read nothing), selections
@@ -175,28 +173,31 @@ struct Harness {
                         (long long) (first / (NH * D)), (long long) (first / D % NH), (long long) (first % D), a[first],
                         b[first]);
         }
-        if (on_pascal) {   // the checked entry takes the shapes, and the production path is the reference
+        if (on_pascal) {
             ck(cudaMemset(scratch_new, 0xFF, sbytes), "scratch_new refill");
             ck(cudaMemset(attn_new, 0x7F, n * 4), "attn_new refill");
-            if (!k::qsa_pattn_batch(q, pools, ids, steps, cap, s, scratch_new, scratch_floats, attn_new, n_q, nullptr)) {
-                std::printf("FAIL: qsa_pattn_batch declined on a compute capability 6 card (cap %lld n_q %d)\n",
-                            (long long) cap, n_q);
+        }
+        const bool checked = k::qsa_pattn_batch(q, pools, ids, steps, cap, s, scratch_new, scratch_floats, attn_new, n_q, nullptr);
+        if (checked != on_pascal) {
+            std::printf("FAIL: qsa_pattn_batch accepted=%d on sm_6x=%d (cap %lld n_q %d)\n", checked, on_pascal,
+                        (long long) cap, n_q);
+            same = false;
+        } else if (checked) {
+            ck(cudaDeviceSynchronize(), "checked entry");
+            ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "read checked entry");
+            if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
+                std::printf("FAIL: qsa_pattn_batch differs from the reference (cap %lld n_q %d)\n", (long long) cap, n_q);
                 same = false;
-            } else {
-                ck(cudaDeviceSynchronize(), "checked entry");
-                ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "read checked entry");
-                if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
-                    std::printf("FAIL: qsa_pattn_batch differs from the reference (cap %lld n_q %d)\n", (long long) cap, n_q);
-                    same = false;
-                }
             }
-            ck(cudaMemset(scratch_new, 0xFF, sbytes), "scratch_new refill");
+        }
+        if (on_pascal) {
+            ck(cudaMemset(scratch_new, 0xFF, sbytes), "production scratch fill");
+            ck(cudaMemset(attn_new, 0x7F, n * 4), "production output fill");
             k::qsa_decode_attn_batch(q, pools, ids, steps, cap, s, scratch_new, attn_new, n_q, nullptr);
             ck(cudaDeviceSynchronize(), "production");
             ck(cudaMemcpy(b.data(), attn_new, n * 4, cudaMemcpyDeviceToHost), "read production");
             if (std::memcmp(a.data(), b.data(), n * 4) != 0) {
-                std::printf("FAIL: qsa_decode_attn_batch differs from the reference (cap %lld n_q %d)\n", (long long) cap,
-                            n_q);
+                std::printf("FAIL: qsa_decode_attn_batch differs from the reference (cap %lld n_q %d)\n", (long long) cap, n_q);
                 same = false;
             }
         }
@@ -223,11 +224,15 @@ int main(int argc, char** argv) {
     cudaDeviceProp prop{};
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
     const bool on_pascal = prop.major == 6;
-    std::printf("qsa_pattn_parity on device %d (%s, %d.%d)%s\n", device, prop.name, prop.major, prop.minor,
-                on_pascal ? ": the checked entry and the production path are compared too" : "");
-
     std::mt19937 rng(20261026u);
     Harness hx;
+    const auto group = hx.s.n_head / hx.s.n_head_kv;
+    std::printf("qsa_pattn_parity on device %d (%s, %d.%d), %s G=%lld HD=%lld\n", device, prop.name, prop.major,
+                prop.minor, strata::core::kGeometryName, (long long) group, (long long) hx.s.head_dim);
+    if (group != 8 && group != 12) {
+        std::puts("SKIP: qsa_pattn supports 8 or 12 query heads per KV head");
+        return 77;
+    }
     hx.init(rng, 40, 2112);
 
     const int32_t base_widths[] = {0, 1, 63, 64, 65, 1023, 1024, 1025, 2051, 2112};
@@ -244,8 +249,14 @@ int main(int argc, char** argv) {
                     long long nz = 0;
                     const int r = hx.run(cap, n_q, scr_q, widths, rng, on_pascal, nz);
                     if (r < 0) {
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__)
+                        std::printf("FAIL: qsa_pattn_batch_any_arch declined cap %lld n_q %d scratch %d\n",
+                                    (long long) cap, n_q, scr_q);
+                        return 1;
+#else
                         std::puts("SKIP: this build has no sm_6x kernels (CUDA with STRATA_EXPERIMENTAL_SM60)");
                         return 77;
+#endif
                     }
                     nonzero_total += nz;
                     ++cases;

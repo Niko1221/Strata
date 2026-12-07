@@ -355,10 +355,10 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     const VisionCfg& c = cfg_;
     if (c.head_dim() != AHD || c.hidden % 4 || c.ffn % 4 || img.gh % c.merge || img.gw % c.merge || img.pix.empty()) { err = "vision gpu: unsupported geometry"; return false; }
     if (!cuok(cudaSetDevice(device_), "cudaSetDevice", err)) return false;
-    const int S = img.gh * img.gw, D = c.hidden, F = c.ffn, H = c.heads, PV = c.patch_vals(), T = S / (c.merge * c.merge), MD = c.merged_dim(), O = c.out_dim;
+    const int S = img.gh * img.gw, D = c.hidden, F = c.ffn, H = c.heads, PV = c.patch_vals(), T = S / (c.merge * c.merge), MD = c.merged_dim(), O = c.out_dim, MID = c.mid();
     // activations for this picture
-    const size_t n_x = static_cast<size_t>(S) * D, n_qkv = static_cast<size_t>(S) * 3 * D, n_mlp = static_cast<size_t>(S) * F, n_pix = static_cast<size_t>(S) * PV, n_p0 = static_cast<size_t>(T) * O;
-    const size_t total_f = n_x * 3 + n_qkv + n_mlp + n_pix + n_p0 * 2;   // x, h, att, qkv, mlp, pix, p0, out
+    const size_t n_x = static_cast<size_t>(S) * D, n_qkv = static_cast<size_t>(S) * 3 * D, n_mlp = static_cast<size_t>(S) * F, n_pix = static_cast<size_t>(S) * PV, n_p0 = static_cast<size_t>(T) * MID, n_out = static_cast<size_t>(T) * O;
+    const size_t total_f = n_x * 3 + n_qkv + n_mlp + n_pix + n_p0 + n_out;   // x, h, att, qkv, mlp, pix, p0, out
     float* buf = nullptr;
     int* ipos = nullptr;
     if (!cuok(cudaMalloc(reinterpret_cast<void**>(&buf), total_f * 4), "cudaMalloc (vision activations)", err)) return false;
@@ -404,11 +404,11 @@ bool VisionGpu::encode(const PreparedImage& img, std::vector<float>& out, std::s
     }
     layernorm_kernel<<<ln_blocks, 256, 0, s>>>(x, W.merger_w, W.merger_b, h, S, D, c.eps);
     if (ck) fetch(ck->merged, h, n_x);
-    gemm(T, O, MD, h, MD, W.lp0_w, true, MD, W.lp0_b, p0, O, false, s);
+    gemm(T, MID, MD, h, MD, W.lp0_w, true, MD, W.lp0_b, p0, MID, false, s);
     gelu_erf_kernel<<<1024, 256, 0, s>>>(p0, n_p0);
-    gemm(T, O, O, p0, O, W.lp2_w, true, O, W.lp2_b, dout, O, false, s);
-    out.resize(n_p0);
-    cudaMemcpy(out.data(), dout, n_p0 * 4, cudaMemcpyDeviceToHost);
+    gemm(T, O, MID, p0, MID, W.lp2_w, true, MID, W.lp2_b, dout, O, false, s);
+    out.resize(n_out);
+    cudaMemcpy(out.data(), dout, n_out * 4, cudaMemcpyDeviceToHost);
     const cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) { err = std::string("vision gpu: ") + cudaGetErrorString(e); return false; }
     if (const cudaError_t e2 = cudaGetLastError(); e2 != cudaSuccess) { err = std::string("vision gpu: ") + cudaGetErrorString(e2); return false; }

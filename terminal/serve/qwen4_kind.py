@@ -12,6 +12,7 @@ The engine's flags are PROVISIONAL until Q4-CORE's CORE-API.md: they are read fr
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -29,6 +30,8 @@ MISSING_MTP_NOTE = "the draft layer is not complete on this computer (a file is 
 MAC_NO_DRAFT_NOTE = "Drafting is not available for this build on a Mac yet; the model runs without it."
 MISSING_MMPROJ_NOTE = "the picture reader's file is missing, so the model runs without picture reading; turn Read pictures on to download it again"
 MISSING_REQUIRED_NOTE = "a prepared file ({}) is missing: the model cannot start until it is prepared again (Load the model from the Models page, or run `strata install --model <build>`)"
+LOOP_OFF_NOTE = ("Loop (2 steps) is off for this run config: its model is none of the Qwen4-35B-A3B builds (its model_name and its model file name no build), so the Loop flags are left out. "
+                 "Keep the model_name as qwen4-35b-a3b-<build>, or the model file name setup made")
 NO_MTP_NOTE = "Qwen4-35B-A3B: this engine does not take the MTP sidecar (mtp=0 in its --info --kv line), so it starts without it"
 
 
@@ -47,6 +50,51 @@ def parse_info(text: str) -> dict:
         if line.startswith("arch="):
             return dict(p.split("=", 1) for p in line.split() if "=" in p)
     return {}
+
+
+NO_IMAGES_REPLY = ("this Qwen4-35B-A3B engine does not read images; send the text of the picture, or update Strata (an engine that reads images says images=1 at its start)")
+_FEATURES: dict = {}
+
+
+def parse_features(text: str) -> dict:
+    """The `key=value` words of the engine's `--features` line (`features vision=1 mtp=1 ...`); {} when there is none."""
+    for line in str(text or "").splitlines():
+        if line.startswith("features "):
+            return dict(p.split("=", 1) for p in line.split()[1:] if "=" in p)
+    return {}
+
+
+def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) -> dict | None:
+    """What the standalone engine says it can do: `exe --features` (no model, no card).  None when it cannot be asked: an engine older than the question exits 2 (unknown option) and a failure
+    of any kind is the same answer, so the caller starts without the feature and never refuses a load.  Asked once per program file."""
+    import subprocess
+    if not exe or not Path(str(exe)).is_file():
+        return None
+    try:
+        st = Path(str(exe)).stat()
+        key = (str(exe), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    if key in _FEATURES:
+        return _FEATURES[key]
+    from strata_control.childenv import quiet_crash_env
+    env = quiet_crash_env(dict(os.environ))
+    dirs = [d for d in ((cfg or {}).get("lib_dirs") or []) if Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if os.name == "nt" else ("DYLD_LIBRARY_PATH" if sys.platform == "darwin" else "LD_LIBRARY_PATH")
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    try:
+        done = subprocess.run([str(exe), "--features"], capture_output=True, text=True, errors="replace", timeout=timeout, env=env, cwd=str(Path(str(exe)).parent))
+        found = parse_features(done.stdout) if done.returncode == 0 else None
+    except (OSError, subprocess.SubprocessError):
+        found = None
+    _FEATURES[key] = found or None
+    return _FEATURES[key]
+
+
+def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
+    """The standalone engine says it reads pictures (`--features`: vision=1).  An older engine (no such flag) and an engine that cannot be asked: False."""
+    return str((features(exe, cfg) or {}).get("vision")) == "1"
 
 
 def _model_of(args: list) -> str | None:
@@ -136,7 +184,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     from strata_control import qwen4_family
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
     be = str(cfg.get("backend") or "cuda").lower()
     metal = qwen4_family.uses_metal_converter(build, be)                   # a .strata tier on a Mac: the converted GGUF on `strata` (--mtp <rt> with the --spec 2 already in the arguments)
     on_strata = not qwen4_family.uses_standalone_host(build or qwen4_family.build_of_file(qwen4_family.model_arg(args)), be)        # the program `strata` (the GGUF builds of any quant name, and every build on a Mac): `--vision` is a bare switch there and the reader is the config's "vision" section
@@ -148,7 +196,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         cfg = {**cfg, "vision": None}
     block = on_strata and has_vision_block(cfg)                           # a valid reader (exe + mmproj) keeps the switch whatever the quant is called (Q8_0, a custom name); the engine's own answer below still decides
-    if "--vision" in args and ((not qwen4_family.vision_ready(build, be) and not block) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
+    if "--vision" in args and ((not qwen4_family.vision_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), be) and not block) or (info is not None and info.get("images") != "1")):          # a .strata build: the engine takes no --vision yet (it would exit 2); an engine that cannot be asked (the Metal `strata` has no --info: probe gives None) keeps it
         args = _without(args, ("--vision", "--vision-device", "--vision-max-pixels"))
         if announce:
             print(f"[strata] {NO_IMAGES_NOTE}", flush=True)
@@ -184,7 +232,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
             if announce:
                 print(f"[strata] {NO_MTP_NOTE}", flush=True)
         else:
-            gguf = qwen4_family.is_gguf_build(qwen4_family.build_of_model_name(cfg.get("model_name")))
+            gguf = qwen4_family.is_gguf_build(build)
             if gguf:                                                    # the plain start has --spec 2 (a native pack needs >= 2); with the drafter it is --spec K --spec-min-p 0.5
                 args = _without(args, ("--spec", "--spec-min-p"))
             spec_k = cfg.get(qwen4_family.MTP_SPEC_CONFIG_KEY)                      # the K the launcher / setup chose for this card (default 3)
@@ -212,7 +260,205 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args += pair
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
-    return args
+    return with_windows_vram_rule(cfg, args, announce=announce)
+
+
+# ---- a Windows PC and the GGUF build: video memory and RAM the system keeps (#8413) ----
+RESERVE_RAISED_NOTE = ("Windows: {mib} MiB of video memory are kept free for the display and your programs (setup wrote 512, below the point where the display driver pages GPU memory to RAM); "
+                       "`--vram-reserve-mib N` in this model's options sets a number")
+RAM_KEPT_NOTE = "The engine keeps {gib} GiB of RAM free for the system and your programs (STRATA_RAM_KEEP_GIB in this model's environment changes it, 0 turns it off)"
+
+
+def _is_gguf_program(cfg: dict | None) -> bool:
+    """The start runs the GGUF build's engine program `strata` on an NVIDIA or AMD card (not a .strata tier on strata-q4-lite, not a Mac)."""
+    if not is_qwen4(cfg) or is_strata_build(cfg):
+        return False
+    return str((cfg or {}).get("backend") or "cuda").lower() in ("cuda", "hip")
+
+
+def windows_discrete_card(cfg: dict | None) -> bool:
+    """A Windows PC whose card for this start is a discrete one (own video memory): AMD from the display adapters (an integrated Radeon is a shared pool, left out), NVIDIA unless nvidia-smi names a
+    shared-memory chip.  False when it cannot be read: nothing is changed then."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            archs = [str(a).lower() for a in engine_component.hip_archs_present()]
+            return bool(archs) and not any(a in engine_component.HIP_IGPU_ARCHS for a in archs)
+        from strata_control import qwen4_family
+        gpus = (cfg or {}).get("gpu")
+        device = gpus[0] if isinstance(gpus, list) and gpus else None
+        return bool(engine_component._smi_query("name")) and not qwen4_family.card_is_unified(device)
+    except Exception:                                      # noqa: BLE001 - a card that cannot be read changes nothing
+        return False
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _guard_off(cfg: dict) -> bool:
+    from strata_control import qwen4_family
+    return os.environ.get(qwen4_family.NO_MEMORY_GUARD_ENV) == "1" or (cfg or {}).get("memory_guard") is False
+
+
+def _asked_for(cfg: dict) -> bool:
+    """The person asked for the RAM rules on Linux: `"memory_guard": true` in the run config or STRATA_QWEN4_MEMORY_GUARD=1."""
+    return (cfg or {}).get("memory_guard") is True or os.environ.get("STRATA_QWEN4_MEMORY_GUARD") == "1"
+
+
+def memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: bool | None = None) -> bool:
+    """Does this start get the memory rules (the RAM to keep and the conversation cache's floor; the video-memory rule is Windows's own, with_windows_vram_rule): the GGUF build's engine, a
+    discrete card, and the person has not turned them off (`"memory_guard": false` in the run config or STRATA_NO_QWEN4_MEMORY_GUARD=1).  On by default on Windows.  On Linux only when asked for
+    (`"memory_guard": true` or STRATA_QWEN4_MEMORY_GUARD=1): the two Linux freezes reported (#8271: 2x RX 6800, 64 GB, 36 GB in use; #7302: a kernel bug of locked memory under swap) are not RAM
+    running out, the engine's own Linux headroom (4 GiB, cgroup limits, MemAvailable) stays, and a default of 5 to 8 GiB would cost a headless server's expert copy."""
+    if not isinstance(cfg, dict) or _guard_off(cfg) or not _is_gguf_program(cfg):
+        return False
+    if not (_is_windows() if windows is None else windows) and not _asked_for(cfg):
+        return False
+    return windows_discrete_card(cfg) if discrete is None else bool(discrete)
+
+
+def windows_card_gib(cfg: dict | None) -> float | None:
+    """The video memory (GiB) of the discrete card this Windows start uses: NVIDIA from nvidia-smi, AMD from the display adapters' memory size; None when it cannot be read."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    try:
+        from strata_control import engine_component, qwen4_family
+        if backend == "hip":
+            adapters = engine_component.windows_display_adapters()
+            devices = {c.get("device") for c in engine_component.windows_amd_cards(adapters)}
+            sizes = [float(a.get("vram_gb") or 0.0) for a in adapters if a.get("device") in devices]
+            return max(sizes) if sizes and max(sizes) > 0 else None
+        gpus = (cfg or {}).get("gpu")
+        device = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
+        return qwen4_family.card_vram_gib(device)
+    except Exception:                                      # noqa: BLE001 - a card that cannot be read changes nothing
+        return None
+
+
+def with_windows_vram_rule(cfg: dict, args: list, *, windows: bool | None = None, discrete: bool | None = None, vram_gib: float | None = None, announce: bool = True) -> list:
+    """The `--vram-reserve-mib 512` the setup wrote, raised on a Windows PC with a discrete card to the engine's own Windows floor for the card (qwen4_family.wddm_reserve_floor_mib: 1280 MiB on 16 GB):
+    below it the display driver pages GPU memory to RAM, and a number on the command line switches the engine's own rule off.  A number the person set (user_args), any other number and a card of an unknown
+    size stay as they are."""
+    if not (_is_windows() if windows is None else windows) or not memory_guard_on(cfg, windows=windows, discrete=discrete):      # (the video-memory rule is WDDM's: never on Linux, even when the RAM rules are asked for there)
+        return args
+    from strata_control import qwen4_family, user_args
+    if vram_gib is None:
+        vram_gib = windows_card_gib(cfg)
+    out, mib = qwen4_family.raised_default_vram_reserve(args, vram_gib, user_args.capture(cfg))
+    if mib is None:
+        return args
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {RESERVE_RAISED_NOTE.format(mib=mib)}", flush=True)
+    return out
+
+
+def ram_keep_for(cfg: dict, args: list, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> int:
+    """The GiB of RAM this start asks the engine to keep free: the person's own STRATA_RAM_KEEP_GIB (the run config's env, then the environment: a number above 0, or 0 for none), else the Windows rule
+    (qwen4_family.ram_keep_gib of the PC's RAM); 0 when the person sized the RAM by hand (a RAM mode in the arguments), off the Windows GGUF start, or when the RAM cannot be read."""
+    if not memory_guard_on(cfg, windows=windows, discrete=discrete):
+        return 0
+    from strata_control import qwen4_family
+    if any(f in [str(a) for a in args or []] for f in qwen4_family.RAM_OWN_FLAGS):
+        return 0
+    own = (cfg.get("env") or {}).get(qwen4_family.RAM_KEEP_ENV, os.environ.get(qwen4_family.RAM_KEEP_ENV))
+    if own is not None and str(own).strip() != "":
+        try:
+            return max(0, int(float(own)))
+        except ValueError:
+            return 0
+    if ram_gib is None:
+        from strata_control import conversation_cache_size
+        ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+    return qwen4_family.ram_keep_gib(ram_gib)
+
+
+def with_ram_keep_env(cfg: dict, args: list, env: dict, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None, announce: bool = True) -> dict:
+    """`env` with STRATA_RAM_KEEP_GIB for a Windows start of the GGUF build that has none (the engine loads its pinned expert arena only if that much RAM stays free after it, else it keeps the hottest
+    experts in RAM and reads the rest from the drive: slower, never a failed start).  A value already in `env` (the person's, or the app's) is left as it is."""
+    from strata_control import qwen4_family
+    if qwen4_family.RAM_KEEP_ENV in env:
+        return env
+    keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0:
+        return env
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
+    env[qwen4_family.RAM_KEEP_ENV] = str(keep)
+    return env
+
+
+def with_exact_default_env(cfg: dict, env: dict, *, archs=None, announce: bool = True) -> dict:
+    """env with the EXACT switches of the card for a .strata build (Compact / Balanced / Ultra on strata-q4-lite, HIP, engine >= 0.1.76): STRATA_HALO_Q4=1 + STRATA_HALO_Q4_EXACT=1 on a matched Strix Halo,
+    STRATA_RDNA23=1 + STRATA_RDNA23_EXACT=1 on a gfx1100 (qwen4_family.exact_default_env).  Called after the config's own env entries went into env: a name of either pair in env, from the person's shell or the
+    config (STRATA_HALO_Q4=0 included), leaves the pair alone.  Nothing for the GGUF build, another backend or another card."""
+    if not is_strata_build(cfg):
+        return env
+    from strata_control import qwen4_family
+    add = qwen4_family.exact_default_env(cfg.get("backend"), env=env, archs=archs)
+    if add:
+        if announce:
+            print(f"[strata] Qwen4-35B-A3B: {EXACT_DEFAULT_NOTE.format(names=' '.join(sorted(add)))}", flush=True)
+        env.update(add)
+    return env
+
+
+EXACT_DEFAULT_NOTE = "this card runs the engine's EXACT form by default ({names}); set STRATA_HALO_Q4=0 or STRATA_RDNA23=0 in the config's env (or the environment) to turn it off"
+
+
+def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> list:
+    """`--conversation-cache-min-free-mib N` (N = the RAM kept free, in MiB) for the same start, so the parked conversations never eat into the RAM the system keeps: the engine's own floor is 2560 MiB.
+    Only when the start sets none, and `takes_flag(flag)` (the engine program has the option) does not say no."""
+    from strata_control import qwen4_family
+    flag = qwen4_family.RAM_KEEP_FLOOR_FLAG
+    if flag in [str(a) for a in args or []]:
+        return args
+    keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0 or keep * 1024 <= 2560:
+        return args
+    if takes_flag is not None and takes_flag(flag) is False:
+        return args
+    return [*args, flag, str(keep * 1024)]
+
+
+# ---- Windows Radeon RX 9000 (gfx1200 / gfx1201): the first verify window must not be launched from the thread that serves its doorbells (#7915, #7967) ----
+VERIFY_ASYNC_ENV = "STRATA_VERIFY_ASYNC_LAUNCH"
+GFX12_DEFAULTS_ENV = "STRATA_GFX12_DEFAULTS"
+GFX12_ARCHS = ("gfx1200", "gfx1201")
+VERIFY_ASYNC_NOTE = ("Windows Radeon RX 9000: the first verify window is launched from a helper thread (STRATA_VERIFY_ASYNC_LAUNCH=1), which stops the start that hung after "
+                     "\"captured the 1-token window\"; STRATA_VERIFY_ASYNC_LAUNCH=0 in this model's environment turns it off")
+
+
+def _windows_gfx12(cfg: dict | None) -> bool:
+    """A Windows start on a Radeon RX 9000 (gfx1200 / gfx1201), from the display adapters; False when the card cannot be read."""
+    try:
+        from strata_control import engine_component
+        archs = [str(a).lower() for a in engine_component.hip_archs_present()]
+        return bool(archs) and all(a in GFX12_ARCHS for a in archs)
+    except Exception:                                      # noqa: BLE001 - a card that cannot be read changes nothing
+        return False
+
+
+def with_verify_async_env(cfg: dict | None, env: dict, *, windows: bool | None = None, gfx12: bool | None = None, announce: bool = True) -> dict:
+    """`env` with STRATA_VERIFY_ASYNC_LAUNCH=1 for a Qwen4 start of the HIP engine on a Windows Radeon RX 9000, when nothing names it (the person's own value, 0 included, and the run config's env stay).
+    Without it the first verify window's graph is launched from the main thread, which is also the one that must serve the graph's CPU doorbells: on these cards about half the starts hung there
+    (#7967: 5 of 10 cold starts hung, 10 of 10 started with the switch; --batch 2 to 4 deadlocked every time, then 6 of 6 ran; 40 to 50 restarts without a hang), and Windows then reset the driver (#7915).
+    The engine already sets this for gfx11 and gfx1151 (engine/src/core/arch_defaults.cpp) and, with PR #8008, for Windows gfx12; this passes the same value to an engine that does not yet.  Its two off
+    switches are honoured here too: STRATA_VERIFY_ASYNC_LAUNCH=0 (any value of that name stays) and STRATA_GFX12_DEFAULTS=0, in the person's environment or the run config's env."""
+    if not is_qwen4(cfg) or VERIFY_ASYNC_ENV in env or str((cfg or {}).get("backend") or "").lower() != "hip":
+        return env
+    if str(env.get(GFX12_DEFAULTS_ENV, "")).strip() == "0":          # the engine's own off switch for its gfx12 defaults (PR #8008): the person turned them off, so none is passed
+        return env
+    if not (_is_windows() if windows is None else windows) or not (_windows_gfx12(cfg) if gfx12 is None else gfx12):
+        return env
+    env[VERIFY_ASYNC_ENV] = "1"
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {VERIFY_ASYNC_NOTE}", flush=True)
+    return env
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 def is_strata_q4_exe(exe) -> bool:
@@ -242,11 +488,17 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     out, dropped, i = [], [], 0
     build = qwen4_family.build_of_model_name(cfg.get("model_name")) or qwen4_family.build_of_file(qwen4_family.model_arg(args)) or qwen4_family.DEFAULT_BUILD
+    wants_pictures = "--vision" in args
+    pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend")) and engine_reads_pictures(exe, cfg))
+    if wants_pictures and not pictures_ok and announce:
+        print(f"[strata] {NO_IMAGES_NOTE}", flush=True)                 # the model loads and answers text: one line, never a refused start
     known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
              if k not in qwen4_family.STRATA_SERVE_GATED
              or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend")))
              or (k == "--ram-reserve-mib" and qwen4_family.ram_reserve_flag_ready())
-             or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))}      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
+             or (k == qwen4_family.VISION_RESERVE_FLAG and pictures_ok and str(cfg.get("backend") or "cuda").lower() == "cuda" and qwen4_family.engine_has("vision"))      # the person's own value; CUDA only (a Mac never gets it)
+             or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
+             or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
     while i < len(args):
         a = args[i]
         if a in known:
@@ -270,8 +522,10 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
         i += 1
     if dropped and announce:
         print(f"[strata] Qwen4-35B-A3B: the engine does not take {', '.join(sorted(set(dropped)))}, so they are left out of its start", flush=True)
-    build = qwen4_family.build_of_model_name(cfg.get("model_name"))
+    build = qwen4_family.build_of_config(cfg, out)                      # #8403: a config copied to another model_name runs the same file, so the file says the build
     if not qwen4_family.loop_ready(build, cfg.get("backend")):
+        if announce and (cfg.get(qwen4_family.LOOP_CONFIG_KEY) or any(f in out for f in qwen4_family.ALL_LOOP_FLAGS)):        # never silent: the person asked for Loop and does not get it
+            print(f"[strata] Qwen4-35B-A3B: {LOOP_OFF_NOTE if build is None else qwen4_family.loop_coming_note(build, cfg.get('backend'))}", flush=True)
         out = _without(out, qwen4_family.ALL_LOOP_FLAGS)                # Loop is "coming" for this build and card: the flags never reach the engine
     else:
         loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)                    # Loop ready here: the config's key (setup, `strata launch --loop on`) becomes the engine's two flags, once
@@ -301,7 +555,53 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
-    return _with_parallel(out, cfg, build, announce=announce)
+    return _with_parallel(_with_vision_reserve(_with_windows_ram_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce), cfg, build, announce=announce)
+
+
+def _with_windows_ram_reserve(out: list, cfg: dict, build=None, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None, announce: bool = True) -> list:
+    """#8413, the .strata builds: `--ram-reserve-mib N` (the app's "Leave room for my work" rule, a fifth of the RAM) on a Windows PC with a discrete card, for an engine that takes the flag (0.1.75 and newer;
+    its own default is 2 GiB, so the pinned expert RAM may fill all of a 31 GB PC but 2 GiB).  A reserve or RAM budget of the person's stays; nothing on Linux, a Mac, a shared pool."""
+    from strata_control import qwen4_family
+    if not isinstance(cfg, dict) or _guard_off(cfg) or not is_strata_build(cfg) or str(cfg.get("backend") or "cuda").lower() not in ("cuda", "hip"):
+        return out
+    if "--ram-reserve-mib" in out or "--ram-budget-mib" in out or not qwen4_family.ram_reserve_flag_ready():
+        return out
+    if not (_is_windows() if windows is None else windows) or not (windows_discrete_card(cfg) if discrete is None else discrete):
+        return out
+    if ram_gib is None:
+        from strata_control import conversation_cache_size
+        ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+    flags = qwen4_family.ram_reserve_args(build, cfg.get("backend"), qwen4_family.qwen4_ram_reserve_mib("work", ram_gib))
+    if not flags:
+        return out
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: Windows: {int(flags[1]) // 1024} GiB of RAM are kept free for the system and your programs (`--ram-reserve-mib N` in this model's options sets a number)", flush=True)
+    return [*out, *flags]
+
+
+def _with_vision_reserve(out: list, cfg: dict, build, *, announce: bool = True) -> list:
+    """`--vision-reserve-mib 0` where qwen4_fit.VISION_RESERVE_ZERO_BUILDS says so: pictures are in the start (`--vision`), the engine takes the flag (ENGINE_FEATURE_MIN["vision"]), the card is a discrete NVIDIA one
+    (not GB10 and the like) that holds less than the build with the picture reader.  Nothing else changes; the person's own `--vision-reserve-mib` and `--vision-device cpu` stay as they are.  Not on a Mac or AMD."""
+    from strata_control import qwen4_family, qwen4_fit
+    backend = str(cfg.get("backend") or "cuda").lower()
+    if backend != "cuda" or "--vision" not in out or qwen4_family.VISION_RESERVE_FLAG in out or not qwen4_family.engine_has("vision"):
+        return out
+    if "--vision-device" in out[:-1] and out[out.index("--vision-device") + 1] == "cpu":
+        return out
+    device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
+    if qwen4_family.card_is_unified(device):
+        return out
+    try:
+        ctx = int(out[out.index("--max-ctx") + 1]) if "--max-ctx" in out[:-1] else None
+    except (TypeError, ValueError):
+        ctx = None
+    kv = out[out.index("--kv") + 1] if "--kv" in out[:-1] else None
+    vram = qwen4_family.card_vram_gib(device)
+    if qwen4_fit.vision_reserve_zero_why(build, vram, backend, ctx, kv or "fp16", "--mtp" in out) is None:
+        return out
+    if announce:
+        print("[strata] Qwen4-35B-A3B: this card cannot hold the model and the picture reader together, so nothing is kept free for the reader (--vision-reserve-mib 0): it goes to the card at the first picture if it fits, else the CPU reads it", flush=True)
+    return out + [qwen4_family.VISION_RESERVE_FLAG, "0"]
 
 
 def _requested_parallel(out: list, cfg: dict):
@@ -354,7 +654,7 @@ def loop_direct_default(cfg: dict | None) -> bool:
     if not isinstance(cfg, dict) or not is_qwen4(cfg):
         return False
     loop = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
-    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_model_name(cfg.get("model_name")), cfg.get("backend"))
+    return bool(loop) and qwen4_family.loop_ready(qwen4_family.build_of_config(cfg), cfg.get("backend"))
 
 
 REFUSED = {"logprobs": "logprobs: not supported by the Qwen4-35B-A3B engine yet", "logit_bias": "logit_bias: not supported by the Qwen4-35B-A3B engine yet"}
@@ -395,13 +695,48 @@ def serve_blocked(cfg: dict, exe: str | None = None) -> str | None:
     return None if engine_serves(cfg, exe) else qwen4_family.STRATA_SERVE_NOTE
 
 
+def _config_level(cfg: dict) -> str | None:
+    """The level the config's `effort` and `thinking` keys say, as one of qwen4_family.EFFORTS: `effort`, else `thinking` (on = high, off).  The one exception is the person's own `thinking` off (or false)
+    beside an `effort` that is not off: it wins (a leftover `effort: "high"` must not keep a model that was switched off thinking).  It counts as the person's own only when it is not the switch setup
+    wrote (`ui_thinking_written`, qwen4_family.effort_keys): a `thinking: "off"` that setup wrote with `effort: "off"` and that an app saving `effort` alone (0.2.28) left behind is only the level's shadow,
+    and the effort chosen after it wins; so does a config with no `ui_thinking_written` (an install older than this rule: the pair cannot be told from the person's edit, and `effort` was always read first).
+    None when neither key is set."""
+    from strata_control import qwen4_family
+    effort = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY))
+    switch = qwen4_family.effort_of(cfg.get("thinking"))
+    if switch == "off" and effort not in (None, "off") and _thinking_is_the_persons(cfg):
+        return "off"
+    return effort or switch
+
+
+def _thinking_is_the_persons(cfg: dict) -> bool:
+    """`thinking` off differs from the switch setup / `strata launch` wrote (ui_thinking_written was on), so someone changed it since."""
+    from strata_control import qwen4_family
+    written = qwen4_family.effort_of(cfg.get(qwen4_family.THINKING_WRITTEN_KEY))
+    return written is not None and written != "off"
+
+
+def effort_source(cfg: dict) -> str | None:
+    """Where the thinking level of requests that name none comes from, in words for the start line (None when nothing in the config sets it)."""
+    from strata_control import qwen4_family
+    if cfg.get("reasoning_effort") not in (None, ""):
+        return "reasoning_effort in the config"
+    effort_raw, thinking_raw = cfg.get(qwen4_family.EFFORT_CONFIG_KEY), cfg.get("thinking")
+    effort, switch = qwen4_family.effort_of(effort_raw), qwen4_family.effort_of(thinking_raw)
+    if switch == "off" and effort not in (None, "off") and _thinking_is_the_persons(cfg):
+        return f'thinking {json.dumps(thinking_raw)} in the config, which wins over effort {json.dumps(effort_raw)}'
+    if effort:
+        return f'effort {json.dumps(effort_raw)} in the config'
+    return f'thinking {json.dumps(thinking_raw)} in the config' if switch else None
+
+
 def effort_default(cfg: dict) -> str | None:
-    """The thinking level of requests that name none, as the config's `reasoning_effort` words: the config's own `reasoning_effort` when it has one (it wins), else the `effort` key through
-    qwen4_family.EFFORT_TEMPLATE_VALUE (None there = the level word itself; off is "none"), else the plain `thinking` switch (on = high, off = none).  None when nothing is set."""
+    """The thinking level of requests that name none, as the config's `reasoning_effort` words: the config's own `reasoning_effort` when it has one (it wins), else the config's level (`_config_level`: `thinking`
+    off wins, else the `effort` key, else `thinking` on = high) through qwen4_family.EFFORT_TEMPLATE_VALUE (None there = the level word itself; off is "none").  None when nothing is set."""
     from strata_control import qwen4_family
     if cfg.get("reasoning_effort") not in (None, ""):
         return None
-    level = qwen4_family.effort_of(cfg.get(qwen4_family.EFFORT_CONFIG_KEY)) or qwen4_family.effort_of(cfg.get("thinking"))
+    level = _config_level(cfg)
     if level is None:
         return None
     if level == "off":
