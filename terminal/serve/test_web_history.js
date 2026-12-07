@@ -23,11 +23,16 @@ const cases = {
     assert.equal(H.chatTitle({title: "", messages: [user("x".repeat(100))]}).length, H.TITLE_MAX);
     assert.equal(H.chatTitle({title: "", messages: []}), "New chat");
     assert.equal(H.chatTitle({title: "", messages: []}, "Neuer Chat"), "Neuer Chat", "the caller's word for an unnamed chat");
-    const now = Date.UTC(2026, 9, 26, 12), day = 86400000;
-    const keys = [0, 0.4, 1.5, 5, 20, 40].map((d) => H.groupKey(now - d * day, now));
+    const now = new Date(2026, 9, 26, 12).getTime(), day = 86400000;
+    const keys = [0, 0.25, 1, 5, 20, 40].map((d) => H.groupKey(now - d * day, now));
     assert.deepEqual(keys, ["today", "today", "yesterday", "week", "month", "older"]);
     const a = H.newChat(1, 0.5), b = H.newChat(2, 0.5);
     assert.notEqual(a.id, b.id); assert.deepEqual(a.messages, []);
+  },
+  groups_chat_from_before_midnight_as_yesterday() {
+    const today = new Date(2026, 10, 2, 0, 10).getTime();
+    const lateYesterday = new Date(2026, 10, 1, 23, 50).getTime();
+    assert.equal(H.groupKey(lateYesterday, today), "yesterday");
   },
   filter_searches_titles_and_text() {
     const chats = [{id: "a", title: "the garden", time: 3, messages: [user("watering the tomatoes")]},
