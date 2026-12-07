@@ -6,6 +6,17 @@
 // Compiled with hy4.metal (ExpertDev, sk_q8, sk_half, sk_sb_bytes, code_row_bytes).
 
 // grid 1, 512 threads. idx int [P] (P = T*16 <= 128). meta[0] = distinct experts, meta[2..4] = indirect grid {192, u_count, 1}.
+// moe_idx split by residency, as the host's overlap path does: slot_of = the layer's [512] expert slots (-1: not resident).
+// grid 1, 128 threads, P = T*16 <= 128.
+kernel void moe2_split(device const int* idx [[buffer(0)]], constant int& P [[buffer(1)]], device const int* slot_of [[buffer(2)]], device int* ires [[buffer(3)]],
+                       device int* imiss [[buffer(4)]], uint i [[thread_position_in_grid]]) {
+    if ((int) i >= P) return;
+    const int e = idx[i];
+    const bool m = e >= 0 && e < 512 && slot_of[e] < 0;
+    ires[i] = m ? -1 : e;
+    imiss[i] = m ? e : -1;
+}
+
 kernel void moe2_plan(device const int* idx [[buffer(0)]], constant int& P [[buffer(1)]], device int* uexp [[buffer(2)]], device int* ucnt [[buffer(3)]], device int* upair [[buffer(4)]],
                       device uint* meta [[buffer(5)]], uint e [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup int sums[16];

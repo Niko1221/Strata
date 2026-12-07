@@ -472,6 +472,14 @@ public:
     // projection) while the misses are read, then the missing experts once their reads land. Each pair's output does not
     // depend on which other experts share its dispatch, so the result is bit-identical. STRATA_HY4_MOE_OVERLAP=0: off.
     bool moe_overlap = !(getenv("STRATA_HY4_MOE_OVERLAP") && std::string(getenv("STRATA_HY4_MOE_OVERLAP")) == "0");
+    // Event pipeline for the moe2 cold-expert layers (STRATA_HY4_EVPIPE=0: the per-layer round trips). Each layer's
+    // routing is split by residency on the GPU, which signals the shared event (a) and runs the resident experts; the
+    // next command buffer, committed before the host looks at the routing, waits for (b) and runs the missing experts.
+    // The host plans and reads layer il's misses while the GPU runs its resident experts and signals (b): with no misses
+    // the GPU does not stop at all, with misses it waits for the reads only (no encode, no submit in between).
+    bool evpipe = !(getenv("STRATA_HY4_EVPIPE") && std::string(getenv("STRATA_HY4_EVPIPE")) == "0");
+    struct EvPend { int il = -1, Pn = 0; uint64_t a = 0, b = 0; } evp;
+    std::vector<void*> ev_toks;
     Buffer m2_idx_res, m2_idx_miss;  // moe_idx with the missing (resp. resident) experts masked to -1
     // 32 GB Mac tier: bounded LRU GPU expert cache (only allocated when g.cold_experts is true)
     Buffer exp_cache;
@@ -485,7 +493,8 @@ public:
     std::vector<size_t> exp_slot_off;   // [slot] -> byte offset in exp_cache, ascending
     std::vector<uint8_t> exp_slot_cls;  // [slot] -> class
     int exp_n_slots = 0;
-    std::vector<int> exp_slot_of;   // [41*512] -> slot index or -1
+    int* exp_slot_of = nullptr;     // [41*512] -> slot index or -1 (in d_slot_of: the GPU splits the routing by it)
+    Buffer d_slot_of;
     std::vector<int> exp_owner;     // [exp_n_slots] -> global expert id or -1
     std::vector<uint64_t> exp_lru;  // [exp_n_slots] -> last-used tick
     // Eviction is LFU with aging: the victim is the resident expert with the fewest uses, ties to the least recent.
@@ -720,7 +729,52 @@ public:
     }
     bool pipe_enc = true;  // decode / verify graphs: the dispatch list is cut into ~4 command buffers on the async queue so the GPU runs the first while the host encodes the rest (--no-pipe)
     int pipe_segs = 8;
+    void ev_step(uint64_t sig, uint64_t wait) {
+        Dispatch d;
+        d.ev_signal = sig;
+        d.ev_wait = wait;
+        ds.push_back(std::move(d));
+    }
+    // the pending layer: its routing is in moe_idx once the GPU signalled (a); plan and read its misses, then release (b)
+    void ev_handle() {
+        cx.ev_host_wait(evp.a);
+        const double t0 = now_s();
+        const auto loads = plan_cold_experts(evp.il, evp.Pn);
+        if (!loads.empty()) {
+            t_dec_read += read_cold_experts(loads);
+            ++n_dec_split;
+        }
+        prev_miss = !loads.empty();
+        t_cold_io += now_s() - t0;
+        cx.ev_host_signal(evp.b);
+        evp.il = -1;
+    }
+    void ev_drain() {
+        const bool tail = !ds.empty();
+        if (tail) {
+            ev_toks.push_back(cx.run_graph_commit(ds));
+            ds.clear();
+        }
+        if (evp.il >= 0) {
+            ev_handle();
+            if (tail && cx.cbrec) cx.cbrec_out.back().tag = prev_miss ? "head-after-reads" : "head";
+        }
+        double t = 0, end = 0;
+        std::vector<std::pair<double, double>> iv;
+        for (void* tk : ev_toks) {
+            double g0 = 0, g1 = 0;
+            cx.wait_async(tk, true, &g0, &g1);
+            iv.push_back({g0, g1});
+        }
+        ev_toks.clear();
+        std::sort(iv.begin(), iv.end());
+        for (auto& x : iv) {  // union of the buffers' GPU spans (in-order buffers may overlap at a boundary)
+            if (x.second > end) { t += x.second - std::max(x.first, end); end = x.second; }
+        }
+        gpu_total += t;
+    }
     void run_all() {
+        if (evp.il >= 0 || !ev_toks.empty()) { ev_drain(); return; }
         if (ds.empty()) return;
         double t = 0;
         if (pipe_enc && ds.size() >= 400) {
@@ -980,7 +1034,9 @@ public:
             }
             const size_t max_slots = exp_slot_off.size();
             exp_n_slots = (int) max_slots;
-            exp_slot_of.assign(41 * 512, -1);
+            d_slot_of = cx.alloc((size_t) 41 * 512 * 4);
+            exp_slot_of = (int*) d_slot_of.ptr;
+            std::fill(exp_slot_of, exp_slot_of + 41 * 512, -1);
             exp_owner.assign(max_slots, -1);
             exp_lru.assign(max_slots, 0);
             if (kv_elastic) {
@@ -1387,6 +1443,29 @@ public:
     // and moe_overlap, the resident experts and the shared expert's down projection run while the misses are read;
     // returns true when that down projection was issued here.
     bool moe2_cold(int il, int T, const Arg& sec4, const Arg& exl, const std::string& pm) {
+        if (evpipe && moe_overlap && !cx.dprof && !seg_mode && !dump) {
+            const int Pn = T * 16;
+            add("moe2_split", 1, 1, 128, {B(moe_idx), I(Pn), B(d_slot_of, (size_t) (il - 1) * 512 * 4), B(m2_idx_res), B(m2_idx_miss)});
+            const uint64_t a = cx.ev_next(), b = cx.ev_next();
+            ev_step(a, 0);
+            moe2_experts(m2_idx_res, Pn, sec4, exl);
+            lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
+            relax();
+            cx.cb_tag = route_tag();
+            ev_toks.push_back(cx.run_graph_commit(ds));
+            ds.clear();
+            if (evp.il >= 0) {
+                ev_handle();
+                if (cx.cbrec) cx.cbrec_out.back().tag = prev_miss ? "after-reads" : "route";  // this buffer waits for that layer
+            }
+            evp.il = il;
+            evp.Pn = Pn;
+            evp.a = a;
+            evp.b = b;
+            ev_step(0, b);
+            moe2_experts(m2_idx_miss, Pn, sec4, exl);
+            return true;
+        }
         cx.cb_tag = route_tag();
         run_all();
         const double t0 = now_s();
@@ -1799,6 +1878,7 @@ public:
     // tokens [p0, p0+T) (T <= Tc) of the sequence tok_all (host, positions 0..p0+T-1); optional Tree-8 verify when tree != nullptr
     bool forward_chunk(const int32_t* tok_all, int p0, int T, std::string& err, int next_p0 = -1, int next_T = 0, const TreeSpec* tree = nullptr) {
         const bool is_tree = tree != nullptr && tree->M > 0;
+        if (evp.il >= 0 || !ev_toks.empty()) run_all();
         ensure_kv(p0 + T);
         std::memcpy(d_ids.ptr, is_tree ? tree->tok : (tok_all + p0), (size_t) T * 4);
         seg_mode = prof || seg_force;
