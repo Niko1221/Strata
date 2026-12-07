@@ -170,7 +170,6 @@ struct Model {
     std::vector<uint32_t> expert_bytes; // [41*512] body_bytes per expert (for cold_experts pread)
     std::vector<uint64_t> expert_file_off; // [41*512] file offset of each expert body (sec4_off + body_offset)
     std::vector<int> expert_hot_order; // global expert indices (layer*512 + id) in hotness order from directory
-    size_t max_expert_bytes = 0;
     std::vector<uint8_t> seed;
     Buffer dfly_ovr_buf;
     std::unordered_map<std::string, size_t> dfly_ovr_off;
@@ -260,7 +259,6 @@ struct Model {
         expert_file_off.assign(41 * 512, 0);
         expert_hot_order.clear();
         expert_hot_order.reserve(dir.size());
-        max_expert_bytes = 0;
         for (size_t i = 0; i < dir.size(); ++i) {
             const auto& e = dir[i];
             const size_t gid = (i / 512) * 512 + e.expert_id;
@@ -268,7 +266,6 @@ struct Model {
             expert_bytes[gid] = e.body_bytes;
             expert_file_off[gid] = sec4_off + e.body_offset;
             expert_hot_order.push_back((int) gid);
-            if (e.body_bytes > max_expert_bytes) max_expert_bytes = e.body_bytes;
         }
         t_load = now_s() - t0;
         return true;
@@ -366,7 +363,15 @@ public:
     bool moe2 = true;  // distinct-expert decode / verify MoE (hy4_moe2.metal) for T <= 8 (--no-moe2)
     // 32 GB Mac tier: bounded LRU GPU expert cache (only allocated when g.cold_experts is true)
     Buffer exp_cache;
-    size_t exp_slot_bytes = 0;
+    // Size-class slots: experts are quantized to a few body sizes (Hy4-Flash: 256 x 2.24, 176 x 2.83, 80 x 3.71 MB per
+    // layer), and each slot is sized for one class, so the buffer holds ~40% more experts than with every slot at the
+    // largest size. Classes are interleaved in proportion to their expert counts, so every prefix of the slot table (what
+    // the elastic KV leaves free) holds each class in that proportion, within one slot. A miss evicts only within its own
+    // class. exp_n_slots is the usable prefix.
+    std::vector<size_t> exp_cls_bytes;  // [class] -> page-rounded body size
+    std::vector<uint8_t> exp_cls_of;    // [41*512] -> class
+    std::vector<size_t> exp_slot_off;   // [slot] -> byte offset in exp_cache, ascending
+    std::vector<uint8_t> exp_slot_cls;  // [slot] -> class
     int exp_n_slots = 0;
     std::vector<int> exp_slot_of;   // [41*512] -> slot index or -1
     std::vector<int> exp_owner;     // [exp_n_slots] -> global expert id or -1
@@ -471,15 +476,17 @@ public:
             top -= pg_up(sz[i]);
             off[i] = top;
         }
-        const int n_new = (int) (top / exp_slot_bytes);
+        int n_new = 0;
+        while (n_new < (int) exp_slot_off.size() && exp_slot_off[n_new] + exp_cls_bytes[exp_slot_cls[n_new]] <= top) ++n_new;
         const int n_old = exp_n_slots;
         uint8_t* base = (uint8_t*) exp_cache.ptr;
         int moved = 0, dropped = 0;
-        if (n_new < n_old) {
-            std::vector<int> keep(n_new), tail;
-            for (int s = 0; s < n_new; ++s) keep[s] = s;
+        for (size_t cl = 0; n_new < n_old && cl < exp_cls_bytes.size(); ++cl) {
+            std::vector<int> keep, tail;
+            for (int s = 0; s < n_new; ++s)
+                if (exp_slot_cls[s] == cl) keep.push_back(s);
             for (int s = n_new; s < n_old; ++s)
-                if (exp_owner[s] >= 0) tail.push_back(s);
+                if (exp_owner[s] >= 0 && exp_slot_cls[s] == cl) tail.push_back(s);
             auto less_used = [&](int a, int b) {  // free slots first, then fewest uses, then least recent
                 const int oa = exp_owner[a], ob = exp_owner[b];
                 if ((oa < 0) != (ob < 0)) return oa < 0;
@@ -498,11 +505,11 @@ public:
                         exp_slot_of[exp_owner[k]] = -1;
                         ++dropped;
                     }
-                    std::memcpy(base + (size_t) k * exp_slot_bytes, base + (size_t) s * exp_slot_bytes, g.expert_bytes[own]);
+                    std::memcpy(base + exp_slot_off[k], base + exp_slot_off[s], g.expert_bytes[own]);
                     exp_owner[k] = own;
                     exp_slot_of[own] = k;
                     exp_lru[k] = exp_lru[s];
-                    ((ExpertDev*) d_experts.ptr)[own].body_off = (uint64_t) k * exp_slot_bytes;
+                    ((ExpertDev*) d_experts.ptr)[own].body_off = exp_slot_off[k];
                     ++moved;
                 } else {
                     exp_slot_of[own] = -1;
@@ -795,7 +802,22 @@ public:
         }
         // 32 GB Mac tier: bounded LRU GPU expert cache when g.cold_experts is active
         if (g.cold_experts) {
-            exp_slot_bytes = ((g.max_expert_bytes + 4095) / 4096) * 4096;
+            exp_cls_of.assign(41 * 512, 0);
+            exp_cls_bytes.clear();
+            for (uint32_t b : g.expert_bytes) exp_cls_bytes.push_back(pg_up(b));
+            std::sort(exp_cls_bytes.begin(), exp_cls_bytes.end());
+            exp_cls_bytes.erase(std::unique(exp_cls_bytes.begin(), exp_cls_bytes.end()), exp_cls_bytes.end());
+            const size_t n_cls = exp_cls_bytes.size();
+            std::vector<size_t> cls_n(n_cls, 0);
+            size_t all_bytes = 0, layer_bytes = 0, slack = 0;
+            for (int gid = 0; gid < 41 * 512; ++gid) {
+                const size_t b = pg_up(g.expert_bytes[gid]);
+                exp_cls_of[gid] = (uint8_t) (std::lower_bound(exp_cls_bytes.begin(), exp_cls_bytes.end(), b) - exp_cls_bytes.begin());
+                ++cls_n[exp_cls_of[gid]];
+                all_bytes += b;
+                if (gid < 512) layer_bytes += b;
+            }
+            for (size_t b : exp_cls_bytes) slack += b;
             const size_t work_set = cx.recommended_working_set();
             const size_t used_now = cx.allocated();
             // 8 GB left outside the cache for macOS and other apps' working memory: with 4 GB a 64 GB Mac swapped ~10 GB under load
@@ -816,11 +838,28 @@ public:
             // one Metal buffer cannot exceed maxBufferLength
             const size_t max_buf = cx.max_buffer_length();
             budget = std::min(budget, max_buf > ((size_t) 1 << 30) ? max_buf - ((size_t) 1 << 30) : max_buf / 2);
-            budget = std::min(budget, (size_t) 41 * 512 * exp_slot_bytes + kv_full);
-            budget = std::max(budget, (size_t) 512 * exp_slot_bytes + kv_full);  // at least 1 full layer (512 experts) for prefill!
-            exp_n_slots = (int) ((budget - kv_full) / exp_slot_bytes);
-            exp_cache = A(kv_elastic ? budget / 4096 * 4096 : (size_t) exp_n_slots * exp_slot_bytes);
-            const size_t max_slots = exp_cache.bytes / exp_slot_bytes;
+            // every class interleaves to within one slot of its share, hence the one-slot-per-class slack
+            budget = std::min(budget, all_bytes + slack + kv_full);
+            budget = std::max(budget, layer_bytes + slack + kv_full);  // at least 1 full layer (512 experts) for prefill!
+            exp_cache = A((kv_elastic ? budget : budget - kv_full) / 4096 * 4096);
+            exp_slot_off.clear();
+            exp_slot_cls.clear();
+            {
+                std::vector<size_t> placed(n_cls, 0);
+                size_t off = 0;
+                for (;;) {
+                    size_t c = 0;  // the class furthest below its share once this slot is placed
+                    for (size_t k = 1; k < n_cls; ++k)
+                        if ((placed[k] + 1) * cls_n[c] < (placed[c] + 1) * cls_n[k]) c = k;
+                    if (off + exp_cls_bytes[c] > exp_cache.bytes) break;
+                    exp_slot_off.push_back(off);
+                    exp_slot_cls.push_back((uint8_t) c);
+                    off += exp_cls_bytes[c];
+                    ++placed[c];
+                }
+            }
+            const size_t max_slots = exp_slot_off.size();
+            exp_n_slots = (int) max_slots;
             exp_slot_of.assign(41 * 512, -1);
             exp_owner.assign(max_slots, -1);
             exp_lru.assign(max_slots, 0);
@@ -834,19 +873,32 @@ public:
             int preload = std::min(exp_n_slots, (int) g.expert_hot_order.size());
             // Limit startup preload to avoid slow startup if testing cold streaming; load up to min(preload, 512) eagerly, rest on demand
             int eager = std::min(preload, 512);
-            for (int s = 0; s < eager; ++s) {
-                int gid = g.expert_hot_order[s];
-                uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) s * exp_slot_bytes;
+            std::vector<int> next_free(n_cls, 0);
+            for (int i = 0; i < eager; ++i) {
+                int gid = g.expert_hot_order[i];
+                int& s = next_free[exp_cls_of[gid]];
+                while (s < exp_n_slots && (exp_slot_cls[s] != exp_cls_of[gid] || exp_owner[s] >= 0)) ++s;
+                if (s >= exp_n_slots) continue;
+                uint8_t* dst = (uint8_t*) exp_cache.ptr + exp_slot_off[s];
                 ssize_t rd_n = pread(g.fd_model, dst, g.expert_bytes[gid], (off_t) g.expert_file_off[gid]);
                 if (rd_n == (ssize_t) g.expert_bytes[gid]) {
                     exp_slot_of[gid] = s;
                     exp_owner[s] = gid;
                     exp_lru[s] = ++exp_tick;
-                    ((ExpertDev*) d_experts.ptr)[gid].body_off = (uint64_t) s * exp_slot_bytes;
+                    ((ExpertDev*) d_experts.ptr)[gid].body_off = exp_slot_off[s];
                 }
             }
-            fprintf(stderr, "[cold-experts] LFU cache %.2f GB (%d slots x %.2f MB, preloaded %d)%s, buffer %.2f GB\n",
-                    (size_t) exp_n_slots * exp_slot_bytes / 1e9, exp_n_slots, exp_slot_bytes / 1e6, eager,
+            std::vector<int> cls_slots(n_cls, 0);
+            for (int s = 0; s < exp_n_slots; ++s) ++cls_slots[exp_slot_cls[s]];
+            std::string cls_txt;
+            for (size_t k = 0; k < n_cls; ++k) {
+                char t[64];
+                snprintf(t, sizeof t, "%s%d x %.2f MB", k ? " + " : "", cls_slots[k], exp_cls_bytes[k] / 1e6);
+                cls_txt += t;
+            }
+            const size_t used_bytes = exp_n_slots > 0 ? exp_slot_off[exp_n_slots - 1] + exp_cls_bytes[exp_slot_cls[exp_n_slots - 1]] : 0;
+            fprintf(stderr, "[cold-experts] LFU cache %.2f GB (%d slots: %s, preloaded %d)%s, buffer %.2f GB\n",
+                    used_bytes / 1e9, exp_n_slots, cls_txt.c_str(), eager,
                     kv_elastic ? " sharing its buffer with the sparse KV" : "", exp_cache.bytes / 1e9);
         }
         // engram
@@ -1070,7 +1122,7 @@ public:
     // interrupted): the old code ignored the return value and left the slot marked resident with stale bytes, so a
     // later token would silently use another expert's weights. Drop the slot instead.
     uint64_t exp_read_one(int gid, int s) {
-        uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) s * exp_slot_bytes;
+        uint8_t* dst = (uint8_t*) exp_cache.ptr + exp_slot_off[s];
         const size_t want = g.expert_bytes[gid];
         const ssize_t got = pread(g.fd_model, dst, want, (off_t) g.expert_file_off[gid]);
         if (got != (ssize_t) want) {
@@ -1125,7 +1177,9 @@ public:
             int best = -1;
             uint32_t best_uses = UINT32_MAX;
             uint64_t best_tick = UINT64_MAX;
+            const uint8_t cl = exp_cls_of[gid];
             for (int s = 0; s < exp_n_slots; ++s) {
+                if (exp_slot_cls[s] != cl) continue;
                 int own = exp_owner[s];
                 if (own < 0) { best = s; break; }
                 if (own >= base_gid && own < base_gid + 512 && needed[own - base_gid]) continue;
@@ -1136,7 +1190,7 @@ public:
             exp_owner[best] = gid;
             exp_slot_of[gid] = best;
             exp_lru[best] = ++exp_tick;
-            ((ExpertDev*) d_experts.ptr)[gid].body_off = (uint64_t) best * exp_slot_bytes;
+            ((ExpertDev*) d_experts.ptr)[gid].body_off = exp_slot_off[best];
             loads.push_back({gid, best});
         }
         t_cold_alloc += now_s() - ta0;
@@ -1146,7 +1200,6 @@ public:
         const int nth = std::min((int) loads.size(), 8);
         if (nth <= 1) {
             for (auto& kv : loads) {
-                uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) kv.second * exp_slot_bytes;
                 exp_read_one(kv.first, kv.second);
             }
         } else {
@@ -1159,7 +1212,6 @@ public:
                         size_t i = next.fetch_add(1);
                         if (i >= loads.size()) break;
                         auto kv = loads[i];
-                        uint8_t* dst = (uint8_t*) exp_cache.ptr + (size_t) kv.second * exp_slot_bytes;
                         nb[t] += exp_read_one(kv.first, kv.second);
                         ++nr[t];
                     }
