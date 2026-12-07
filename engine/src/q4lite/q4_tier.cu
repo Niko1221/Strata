@@ -156,7 +156,13 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
 
     // ---- tables
     std::vector<const uint8_t*> slabs(n);
-    for (size_t k = 0; k < n; ++k) slabs[k] = expert_in_vram[k] ? sec4_ + pos[k] : h_dev + pos[k];
+    rdna23_host_slabs.resize(n);
+    rdna23_vram_slabs.resize(n);
+    for (size_t k = 0; k < n; ++k) {
+        slabs[k] = expert_in_vram[k] ? sec4_ + pos[k] : h_dev + pos[k];
+        rdna23_host_slabs[k] = expert_in_vram[k] ? nullptr : (h_sec4_ + pos[k]);
+        rdna23_vram_slabs[k] = expert_in_vram[k] ? (sec4_ + pos[k]) : nullptr;
+    }
     e = cudaMalloc(reinterpret_cast<void**>(&d_experts), n * sizeof(ExpertDesc));
     if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
     if (e == cudaSuccess) e = cudaMalloc(reinterpret_cast<void**>(&slab_tab_), n * sizeof(void*));
@@ -169,6 +175,7 @@ bool GpuModel::load_experts(const Q4File& f, const ExpertPlan& plan, std::string
     expert_host_bytes = host_bytes;
     experts_vram = static_cast<int>(std::count(expert_in_vram.begin(), expert_in_vram.end(), 1));
     experts_host = static_cast<int>(n) - experts_vram;
+    if (!sync_rdna23_slab_split(err)) return false;
     cudaDeviceSynchronize();
     load_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;

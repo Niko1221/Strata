@@ -7,12 +7,25 @@
 
 #include <cstdlib>
 
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+#include "strata/core/rdna23_opt.hpp"
+#endif
+
 namespace strata::core {
 
 #ifdef STRATA_Q4_OPT
 inline bool q4_opt_enabled() {
+#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_Q4_OPT");
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
+    return env >= 0 ? (env != 0) : strata::core::rdna23_active();
+#else
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_OPT"); return v == nullptr || v[0] != '0'; }();
     return on;
+#endif
 }
 #else
 constexpr bool q4_opt_enabled() { return false; }

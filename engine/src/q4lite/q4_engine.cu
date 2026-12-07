@@ -16,6 +16,8 @@
 #include "q4_moe.hpp"
 #include "q4_router.hpp"
 #include "q4_spec.hpp"
+#include "q4_rdna23.hpp"
+#include "q4_moe_cpu_rdna23.hpp"
 #include "ling32_kernels.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -147,10 +149,55 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, slabs);
     }
 }
+
+// owner/gpu-rdna23: its moe_routed, unchanged but for the name, for the STRATA_RDNA23 layer path below (rdna23_check_device(dev).active only):
+// the RDNA2 prefill grouping, the code-list TC route and the forced grouped pass for its CPU / staged experts.
+void moe_routed_rdna23(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
+                       const uint8_t* const* slab_ptrs = nullptr, bool rdna2_pf = false, bool tc_code_lists = false, bool force_grouped = false, const int* host_code_ntiles = nullptr,
+                       int host_active_tiles = -1) {
+    const Q4Cfg& c = m.cfg;
+    const int lb = il * c.n_exp;
+    const int P = N * c.top_k;
+    const uint8_t* const* sp = slab_ptrs ? slab_ptrs : m.d_slab_ptrs;
+    static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
+    if (!force_grouped && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+        gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, sp, s);
+    } else if (rdna2_pf && N >= 16 && ms.gw.perm) {
+        gpu::rdna2_grouped_route(ms.gw, d_idx, m.d_experts, lb, sp, P, s);
+        gpu::rdna2_grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s, host_active_tiles);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
+        gpu::rdna2_grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s, host_active_tiles);
+    } else if (ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
+        if (tc_code_lists) {
+            gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, sp, P, s);
+            if (host_code_ntiles) {
+                for (int i = 0; i < 18; ++i) ms.gw.h_code_ntiles[i] = host_code_ntiles[i];
+            }
+        } else {
+            gpu::grouped_tc_route(ms.gw, d_idx, P, s);
+        }
+        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
+        gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
+    } else if ((force_grouped || (grouped_min_n > 0 && N >= grouped_min_n)) && ms.gw.perm) {
+        gpu::grouped_route(ms.gw, d_idx, P, s);
+        gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
+        gpu::grouped_dn(ms.gw, m.d_sec4, m.d_experts, lb, sp, P, c.top_k, c.D, c.I_moe, d_act, d_ye, s);
+    } else {
+        gpu::moe_gu(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_xr, false, d_gu, s, sp);
+        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, sp);
+        gpu::moe_dn(m.d_sec4, m.d_experts, lb, d_idx, N, c.top_k, c.n_exp, c.D, c.I_moe, d_act, false, d_ye, s, sp);
+    }
+}
 // STRATA_Q4_TIMING=1: the host time of the PLE gather of single-token forwards (printed when the engine is destroyed)
 double g_ple_ms = 0;
 long g_ple_calls = 0;
 
+int env_int(const char* name, int dflt) {
+    const char* e = std::getenv(name);
+    return e && e[0] ? std::atoi(e) : dflt;
+}
 }  // namespace
 
 struct Q4Engine::Impl {
@@ -272,6 +319,24 @@ struct Q4Engine::Impl {
     int32_t pre_ctx[2] = {0, 0};
     bool pre_valid = false;
     int V = 0;
+    // STRATA_RDNA23: eager verify-window state, hybrid Zen 5 CPU MoE pool, and async VRAM prefill staging
+    bool spec_verify = false;
+    bool cpu_moe_tried = false, cpu_moe_ready = false;
+    cpu::Rdna23CpuMoePool cpu_pool;
+    int cpu_max_n = 16;
+    int* h_cpu_ridx = nullptr;         // pinned [max_tokens * top_k]
+    float* h_cpu_xr = nullptr;         // pinned [cpu_max_n * D]
+    float* h_cpu_ye = nullptr;         // pinned [cpu_max_n * top_k * D]
+    cudaEvent_t ev_rdna_cpu = nullptr, ev_rdna_h2d = nullptr;
+    std::vector<cpu::ExpertSlab> h_cpu_slabs;
+    std::vector<uint8_t> h_cpu_mask;
+    std::vector<int> h_cpu_missed_pairs;
+    bool pf_stage_tried = false, pf_stage_ready = false;
+    uint8_t* d_pf_stage = nullptr;
+    size_t pf_stage_bytes = 0;
+    const uint8_t** d_stage_slab_ptrs = nullptr;
+    const uint8_t** h_stage_slab_ptrs = nullptr;   // pinned [64 * n_exp]
+    int h_stage_slots = 0;
 };
 
 Q4Engine::Q4Engine() : p_(new Impl) {}
@@ -319,6 +384,7 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         // STRATA_Q4_PF_I8_TRUNK=0 keeps them on Ling's (the shared expert still uses the int8 GEMM)
         if (gpu::g_pf_i8_dense > 0 && gpu::g_dense_tc_min_n == 0 && env_int("STRATA_Q4_PF_I8_TRUNK", 1) != 0) gpu::g_dense_tc_min_n = 16;
 #endif
+        if (gpu::rdna23_rdna2_pf_on(opt.device) && !gpu::rdna23_exact_enabled() && gpu::g_dense_tc_min_n == 0) gpu::g_dense_tc_min_n = 16;
     }
     const Q4Cfg& c = model.cfg;
     if (!cu_ok(cudaSetDevice(opt.device), "cudaSetDevice", err)) return false;
@@ -370,6 +436,9 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(std::max(opt.logits_rows, 64)) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
+    if (!cu_ok(cudaMemset(I.gu, 0, M * c.top_k * 2 * c.I_moe * sizeof(float)), "zero gu", err) ||
+        !cu_ok(cudaMemset(I.act, 0, M * c.top_k * c.I_moe * sizeof(float)), "zero act", err))
+        return false;
     if (model.h_embed) {
         I.embrow_bytes = static_cast<size_t>(D / 256) * 262;
         std::vector<int> iota(M);
@@ -602,6 +671,20 @@ void Q4Engine::destroy() {
     if (I.s2) { cudaStreamDestroy(I.s2); I.s2 = nullptr; }
     if (I.ev_fork) { cudaEventDestroy(I.ev_fork); I.ev_fork = nullptr; }
     if (I.ev_join) { cudaEventDestroy(I.ev_join); I.ev_join = nullptr; }
+    I.cpu_pool.destroy();
+    if (I.h_cpu_ridx) { cudaFreeHost(I.h_cpu_ridx); I.h_cpu_ridx = nullptr; }
+    if (I.h_cpu_xr) { cudaFreeHost(I.h_cpu_xr); I.h_cpu_xr = nullptr; }
+    if (I.h_cpu_ye) { cudaFreeHost(I.h_cpu_ye); I.h_cpu_ye = nullptr; }
+    if (I.ev_rdna_cpu) { cudaEventDestroy(I.ev_rdna_cpu); I.ev_rdna_cpu = nullptr; }
+    if (I.ev_rdna_h2d) { cudaEventDestroy(I.ev_rdna_h2d); I.ev_rdna_h2d = nullptr; }
+    if (I.d_pf_stage) { cudaFree(I.d_pf_stage); I.d_pf_stage = nullptr; }
+    if (I.d_stage_slab_ptrs) { cudaFree(I.d_stage_slab_ptrs); I.d_stage_slab_ptrs = nullptr; }
+    if (I.h_stage_slab_ptrs) { cudaFreeHost(I.h_stage_slab_ptrs); I.h_stage_slab_ptrs = nullptr; }
+    I.cpu_moe_tried = I.cpu_moe_ready = false;
+    I.pf_stage_tried = I.pf_stage_ready = false;
+    I.pf_stage_bytes = 0;
+    I.h_stage_slots = 0;
+    I.spec_verify = false;
     m_ = nullptr;
 }
 
@@ -863,13 +946,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
     auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
         const bool use_win_tc = I.win_mode && N >= bw::win_tc_min_n(opt.device) && N <= 16 && bw::win_tc_on(opt.device) && c.hc == 4 && D == 2048 && c.hc_rank == 256;
-        if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
+        if (!no_fuse && N >= 1 && N <= 16 && gpu::rdna23_hc_on(opt.device) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+            (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
+            gpu::hc_read_fused_f_rdna23(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
+        } else if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
         } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a batched step (prompt chunks keep today's unfused path)
+        } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a verify/batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
@@ -923,15 +1009,99 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     auto f_inject = [&](cudaStream_t st) { gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st); };
     std::string stage_err;   // the SSD tier's failure (f_moe cannot return one)
+    auto ensure_cpu_moe = [&]() {
+        if (I.cpu_moe_tried) return;
+        I.cpu_moe_tried = true;
+        if (!gpu::rdna23_cpu_moe_on(opt.device) || m_->experts_host <= 0 || m_->stager || !m_->d_vram_slab_ptrs || m_->rdna23_host_slabs.empty()) return;
+        if (!cpu::rdna23_avx512_supported()) return;
+        const int max_cn = std::min(128, opt.max_tokens);
+        std::string cerr;
+        if (I.cpu_pool.init(max_cn, c.top_k, D, c.I_moe, nullptr) &&
+            cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_cpu_ridx), static_cast<size_t>(opt.max_tokens) * c.top_k * sizeof(int)), "cpu ridx", cerr) &&
+            cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_cpu_xr), static_cast<size_t>(max_cn) * D * sizeof(float)), "cpu xr", cerr) &&
+            cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_cpu_ye), static_cast<size_t>(max_cn) * c.top_k * D * sizeof(float)), "cpu ye", cerr) &&
+            cu_ok(cudaEventCreateWithFlags(&I.ev_rdna_cpu, cudaEventDisableTiming), "ev_rdna_cpu", cerr) &&
+            cu_ok(cudaEventCreateWithFlags(&I.ev_rdna_h2d, cudaEventDisableTiming), "ev_rdna_h2d", cerr)) {
+            I.cpu_max_n = max_cn;
+            I.h_cpu_slabs.resize(m_->experts.size());
+            for (size_t k = 0; k < m_->experts.size(); ++k) {
+                const ExpertDesc& ed = m_->experts[k];
+                I.h_cpu_slabs[k] = cpu::ExpertSlab{m_->rdna23_host_slabs[k], static_cast<uint8_t>(ed.gu_code), static_cast<uint8_t>(ed.dn_code), static_cast<uint32_t>(ed.dn_off)};
+            }
+            I.h_cpu_mask.resize(c.n_exp);
+            I.h_cpu_missed_pairs.resize(static_cast<size_t>(max_cn) * c.top_k);
+            I.cpu_moe_ready = true;
+        }
+    };
+    auto ensure_pf_stage = [&]() {
+        if (I.pf_stage_tried) return;
+        I.pf_stage_tried = true;
+        if (!gpu::rdna23_pf_stage_on(opt.device) || m_->experts_host <= 0 || m_->stager || !m_->d_vram_slab_ptrs || m_->rdna23_host_slabs.empty()) return;
+        size_t free_b = 0, tot_b = 0;
+        if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return;
+        const size_t headroom_mb = static_cast<size_t>(std::max(64, env_int("STRATA_RDNA23_PF_HEADROOM_MB", 128)));
+        const size_t target_mb = static_cast<size_t>(std::max(32, env_int("STRATA_RDNA23_PF_STAGE_MB", 160)));
+        const size_t headroom = headroom_mb << 20;
+        if (free_b <= headroom + (32ull << 20)) return;
+        const size_t avail_mb = (free_b - headroom) >> 20;
+        const size_t use_mb = std::min(target_mb, avail_mb);
+        if (use_mb < 32) return;
+        const size_t bytes = use_mb << 20;
+        if (cudaMalloc(reinterpret_cast<void**>(&I.d_pf_stage), bytes) != cudaSuccess) {
+            I.d_pf_stage = nullptr;
+            return;
+        }
+        const int slots = 64;
+        if (cudaMalloc(reinterpret_cast<void**>(&I.d_stage_slab_ptrs), m_->experts.size() * sizeof(const uint8_t*)) != cudaSuccess ||
+            cudaMemset(const_cast<const uint8_t**>(I.d_stage_slab_ptrs), 0, m_->experts.size() * sizeof(const uint8_t*)) != cudaSuccess ||
+            cudaMallocHost(reinterpret_cast<void**>(&I.h_stage_slab_ptrs), static_cast<size_t>(slots) * c.n_exp * sizeof(const uint8_t*)) != cudaSuccess) {
+            cudaFree(I.d_pf_stage); I.d_pf_stage = nullptr;
+            cudaFree(I.d_stage_slab_ptrs); I.d_stage_slab_ptrs = nullptr;
+            if (I.h_stage_slab_ptrs) { cudaFreeHost(I.h_stage_slab_ptrs); I.h_stage_slab_ptrs = nullptr; }
+            return;
+        }
+        if (!I.h_cpu_ridx) {
+            if (cudaMallocHost(reinterpret_cast<void**>(&I.h_cpu_ridx), static_cast<size_t>(opt.max_tokens) * c.top_k * sizeof(int)) != cudaSuccess) {
+                cudaFree(I.d_pf_stage); I.d_pf_stage = nullptr;
+                cudaFree(I.d_stage_slab_ptrs); I.d_stage_slab_ptrs = nullptr;
+                cudaFreeHost(I.h_stage_slab_ptrs); I.h_stage_slab_ptrs = nullptr;
+                return;
+            }
+        }
+        if (!I.ev_rdna_h2d) {
+            if (cudaEventCreateWithFlags(&I.ev_rdna_h2d, cudaEventDisableTiming) != cudaSuccess) {
+                cudaFree(I.d_pf_stage); I.d_pf_stage = nullptr;
+                cudaFree(I.d_stage_slab_ptrs); I.d_stage_slab_ptrs = nullptr;
+                cudaFreeHost(I.h_stage_slab_ptrs); I.h_stage_slab_ptrs = nullptr;
+                return;
+            }
+        }
+        I.pf_stage_bytes = bytes;
+        I.h_stage_slots = slots;
+        I.pf_stage_ready = true;
+    };
+    auto copy_cpu_ye_coalesced = [&](int n_missed, cudaStream_t dst_stream) {
+        if (n_missed <= 0) return;
+        std::sort(I.h_cpu_missed_pairs.begin(), I.h_cpu_missed_pairs.begin() + n_missed);
+        for (int idx0 = 0; idx0 < n_missed;) {
+            int idx1 = idx0 + 1;
+            while (idx1 < n_missed && I.h_cpu_missed_pairs[idx1] == I.h_cpu_missed_pairs[idx1 - 1] + 1) ++idx1;
+            const int p0 = I.h_cpu_missed_pairs[idx0];
+            const size_t cnt_elems = static_cast<size_t>(idx1 - idx0) * D;
+            cudaMemcpyAsync(I.ye + static_cast<size_t>(p0) * D, I.h_cpu_ye + static_cast<size_t>(p0) * D, cnt_elems * sizeof(float), cudaMemcpyHostToDevice, dst_stream);
+            idx0 = idx1;
+        }
+    };
     auto f_moe = [&](int il, cudaStream_t st, bool fuse_inject = false) {
         const MoeLayer& e = m_->layers[il].moe;
+        const bool is_verify = I.win_mode || I.spec_verify;
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
         // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
         const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM");
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
 #if defined(STRATA_USE_HIP)
-        const bool sh_min = gpu::g_pf_i8_dense > 0 && N >= 32;   // HIP: only the shared expert uses the int8 WMMA GEMM (the trunk projections stay on Ling's fp16 WMMA GEMM, which is faster there: R9700)
+        const bool sh_min = (gpu::g_pf_i8_dense > 0 && N >= 32) || (N >= 16 && !is_verify && !gpu::rdna23_exact_enabled() && gpu::rdna23_rdna2_pf_on(opt.device));
 #else
         const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
 #endif
@@ -954,7 +1124,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
         gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
         const bool fused_router_wide = I.win_mode && N > 16 && N <= 64 && bw::exact_mode(opt.device) && !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, 16);
-        const bool fused_router = fused_router_wide || (!std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16)));
+        const bool fused_router = fused_router_wide || (!std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16) || I.spec_verify));   // (spec_verify: only STRATA_RDNA23 MTP windows set it)
         if (!fused_router) L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, s2);   // BF16 tensors are plain (unrotated x)
         if (two) cudaEventRecord(I.ev_join, s2);
         if (fused_router_wide) {
@@ -973,53 +1143,225 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device
         if (opt.profile) sec("router_shared");
         if (m_->stager && !m_->stager->stage(il, N * c.top_k, I.ridx, st, stage_err) && stage_err.empty()) stage_err = "expert staging failed";   // the SSD tier: the selected experts become addressable
-        const uint8_t* const* eff_slabs = (I.lru.active() && !m_->stager && N <= 4) ? I.lru.admit_and_fill(il, N * c.top_k, I.ridx, m_->d_slab_ptrs, m_->d_experts, st) : nullptr;
+        if (gpu::rdna23_check_device(opt.device).active) {
+            // owner/gpu-rdna23 (STRATA_RDNA23=1 on an RX 7900 XT / RX 6700 XT that passed its device guard): its layer path as it had it,
+            // the Zen 5 CPU / VRAM hybrid, the staged prefill experts and moe_routed_rdna23. Every other device takes the path below.
+            const int lb = il * c.n_exp;
+            const int P = N * c.top_k;
+            const bool rdna2_pf = (N >= 16) && !is_verify && gpu::rdna23_rdna2_pf_on(opt.device);
+            const bool tc_code_lists = (N >= 16) && !is_verify && gpu::rdna23_pf_direct_on(opt.device);
+            const int grp_min = I.win_mode ? 0 : (is_verify && gpu::rdna23_mtp_on(opt.device) ? 2 : opt.moe_tc_min_n);
+
+            // Regime 1: concurrent GPU (VRAM experts) + 12-core Zen 5 AVX-512 CPU (host-spilled experts) for N <= 16 (decode & MTP verify) or small tail chunks when pf_stage is off.
+            const bool want_cpu_hybrid = (N <= 16) && (N < 16 || is_verify || !gpu::rdna23_pf_stage_on(opt.device)) &&
+                                         !I.graphs && !I.win_mode && !m_->stager && m_->experts_host > 0 &&
+                                         m_->d_vram_slab_ptrs && !m_->rdna23_host_slabs.empty() && gpu::rdna23_cpu_moe_on(opt.device);
+            // Regime 2: async VRAM staging buffer for prefill (N >= 16) when experts_host > 0.
+            const bool want_pf_stage = (N >= 16) && !is_verify && !I.graphs && !I.win_mode && !m_->stager &&
+                                       m_->experts_host > 0 && m_->d_vram_slab_ptrs && !m_->rdna23_host_slabs.empty() && gpu::rdna23_pf_stage_on(opt.device);
+
+            bool handled = false;
+            if (want_cpu_hybrid) {
+                ensure_cpu_moe();
+                if (I.cpu_moe_ready && N <= I.cpu_max_n) {
+                    handled = true;
+                    for (int eid = 0; eid < c.n_exp; ++eid) I.h_cpu_slabs[lb + eid].body = m_->rdna23_host_slabs[lb + eid];
+                    cudaMemcpyAsync(I.h_cpu_ridx, I.ridx, static_cast<size_t>(P) * sizeof(int), cudaMemcpyDeviceToHost, st);
+                    cudaMemcpyAsync(I.h_cpu_xr, I.xr, static_cast<size_t>(N) * D * sizeof(float), cudaMemcpyDeviceToHost, st);
+                    cudaEventRecord(I.ev_rdna_cpu, st);
+                    // Launch VRAM experts concurrently on st (skipping host experts via d_vram_slab_ptrs)
+                    moe_routed_rdna23(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, m_->d_vram_slab_ptrs, false, false, false);
+                    while (cudaEventQuery(I.ev_rdna_cpu) == cudaErrorNotReady) {}
+                    const int n_missed = I.cpu_pool.run_layer(I.h_cpu_slabs.data() + lb, c.n_exp, I.h_cpu_ridx, N, c.top_k, D, c.I_moe,
+                                                              I.h_cpu_xr, I.h_cpu_ye, I.h_cpu_missed_pairs.data(), nullptr, 0.0f, false);
+                    if (n_missed > 0) {
+                        copy_cpu_ye_coalesced(n_missed, s2);
+                        if (two) {
+                            cudaEventRecord(I.ev_rdna_h2d, s2);
+                            cudaStreamWaitEvent(st, I.ev_rdna_h2d, 0);
+                        }
+                    }
+                }
+            } else if (want_pf_stage) {
+                if (N < 128 && gpu::rdna23_cpu_moe_on(opt.device)) ensure_cpu_moe();
+                ensure_pf_stage();
+                if (I.pf_stage_ready) {
+                    handled = true;
+                    cudaMemcpyAsync(I.h_cpu_ridx, I.ridx, static_cast<size_t>(P) * sizeof(int), cudaMemcpyDeviceToHost, st);
+                    cudaStreamSynchronize(st);
+
+                    int exp_cnt_h[256] = {};
+                    for (int p = 0; p < P; ++p) {
+                        const int eid = I.h_cpu_ridx[p];
+                        if (eid >= 0 && eid < c.n_exp) ++exp_cnt_h[eid];
+                    }
+                    int vram_hits = 0, cold_cpu_cnt = 0;
+                    std::vector<int> stage_list;
+                    stage_list.reserve(c.n_exp);
+                    if (static_cast<int>(I.h_cpu_mask.size()) < c.n_exp) I.h_cpu_mask.resize(c.n_exp);
+                    for (int eid = 0; eid < c.n_exp; ++eid) {
+                        I.h_cpu_mask[eid] = 0;
+                        if (exp_cnt_h[eid] == 0) continue;
+                        if (m_->rdna23_vram_slabs[lb + eid]) {
+                            ++vram_hits;
+                        } else if (m_->rdna23_host_slabs[lb + eid]) {
+                            if (I.cpu_moe_ready && N < 128 && exp_cnt_h[eid] <= 3) {
+                                I.h_cpu_mask[eid] = 1;
+                                ++cold_cpu_cnt;
+                            } else {
+                                stage_list.push_back(eid);
+                            }
+                        }
+                    }
+
+                    // Partition stage_list into chunks fitting within I.pf_stage_bytes.
+                    struct StageChunk {
+                        int slot = 0;
+                        int active_tiles = -1;
+                        int h_cnt[18]{};
+                        std::vector<int> exps;
+                        std::vector<size_t> offs;
+                    };
+                    std::vector<StageChunk> chunks;
+                    for (size_t idx_s = 0; idx_s < stage_list.size();) {
+                        StageChunk ch;
+                        ch.slot = static_cast<int>(chunks.size()) % I.h_stage_slots;
+                        size_t used = 0;
+                        while (idx_s < stage_list.size()) {
+                            const int eid = stage_list[idx_s];
+                            const size_t b = (static_cast<size_t>(m_->experts[lb + eid].body_bytes) + 255) & ~size_t(255);
+                            if (used + b > I.pf_stage_bytes && !ch.exps.empty()) break;
+                            if (b > I.pf_stage_bytes) {
+                                // Single slab somehow larger than staging buffer: fall back to cold CPU or host pointer directly
+                                if (I.cpu_moe_ready && N <= I.cpu_max_n) { I.h_cpu_mask[eid] = 1; ++cold_cpu_cnt; }
+                                ++idx_s;
+                                continue;
+                            }
+                            ch.exps.push_back(eid);
+                            ch.offs.push_back(used);
+                            used += b;
+                            ++idx_s;
+                        }
+                        if (!ch.exps.empty()) chunks.push_back(std::move(ch));
+                    }
+
+                    // Precompute w.tn to match grouped_tc_route_rdna23 / rdna2_grouped_route (tn = 32) so we can supply exact host_code_ntiles & active tile count.
+                    static const int force_tc_tn = std::getenv("STRATA_Q4_TC_TN") ? std::atoi(std::getenv("STRATA_Q4_TC_TN")) : 0;
+                    const int avg_p = P / std::max(1, c.n_exp);
+                    const int pred_tn = rdna2_pf ? 32 : ((force_tc_tn == 16 || force_tc_tn == 32 || force_tc_tn == 64) ? force_tc_tn : avg_p >= 40 ? 64 : avg_p >= 12 ? 32 : 16);
+                    auto fill_cnt = [&](const uint8_t* const* sp_arr, int out_c[18]) -> int {
+                        for (int i = 0; i < 18; ++i) out_c[i] = 0;
+                        int tot_tiles = 0;
+                        for (int eid = 0; eid < c.n_exp; ++eid) {
+                            if (exp_cnt_h[eid] == 0 || !sp_arr[eid]) continue;
+                            const int tiles = (exp_cnt_h[eid] + pred_tn - 1) / pred_tn;
+                            tot_tiles += tiles;
+                            const ExpertDesc& ed = m_->experts[lb + eid];
+                            if (ed.gu_code >= 1 && ed.gu_code <= 8) out_c[ed.gu_code] += tiles;
+                            if (ed.dn_code >= 1 && ed.dn_code <= 8) out_c[9 + ed.dn_code] += tiles;
+                        }
+                        return tot_tiles;
+                    };
+
+                    // If host-side staging slots overflowed (impossible with 64 slots unless huge slabs), serialize safely on st.
+                    const bool use_tc_lists = tc_code_lists && I.moe.tc && N >= I.moe.tc_min_n && tc_codes_ok(*m_, I.moe);
+                    const bool want_cnt = use_tc_lists || rdna2_pf;
+                    if (cold_cpu_cnt > 0) {
+                        for (int eid = 0; eid < c.n_exp; ++eid) I.h_cpu_slabs[lb + eid].body = m_->rdna23_host_slabs[lb + eid];
+                        cudaMemcpyAsync(I.h_cpu_xr, I.xr, static_cast<size_t>(N) * D * sizeof(float), cudaMemcpyDeviceToHost, s2);
+                        cudaEventRecord(I.ev_rdna_cpu, s2);
+                    }
+
+                    if (vram_hits > 0) {
+                        int pass0_cnt[18];
+                        const int pass0_active = want_cnt ? fill_cnt(m_->rdna23_vram_slabs.data() + lb, pass0_cnt) : -1;
+                        moe_routed_rdna23(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, m_->d_vram_slab_ptrs, rdna2_pf, use_tc_lists, true,
+                                   use_tc_lists ? pass0_cnt : nullptr, pass0_active);
+                    }
+
+                    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+                        StageChunk& ch = chunks[ci];
+                        const uint8_t** h_tab = I.h_stage_slab_ptrs + static_cast<size_t>(ch.slot) * c.n_exp;
+                        std::memset(h_tab, 0, static_cast<size_t>(c.n_exp) * sizeof(const uint8_t*));
+                        for (size_t k = 0; k < ch.exps.size(); ++k) h_tab[ch.exps[k]] = I.d_pf_stage + ch.offs[k];
+                        if (want_cnt) ch.active_tiles = fill_cnt(h_tab, ch.h_cnt);
+
+                        const cudaStream_t dma_s = (ci == 0 && two && chunks.size() <= static_cast<size_t>(I.h_stage_slots)) ? s2 : st;
+                        for (size_t k = 0; k < ch.exps.size(); ++k) {
+                            const int eid = ch.exps[k];
+                            cudaMemcpyAsync(I.d_pf_stage + ch.offs[k], m_->rdna23_host_slabs[lb + eid], static_cast<size_t>(m_->experts[lb + eid].body_bytes),
+                                            cudaMemcpyHostToDevice, dma_s);
+                        }
+                        cudaMemcpyAsync(const_cast<const uint8_t**>(I.d_stage_slab_ptrs + lb), h_tab, static_cast<size_t>(c.n_exp) * sizeof(const uint8_t*),
+                                        cudaMemcpyHostToDevice, dma_s);
+                        if (dma_s != st) {
+                            cudaEventRecord(I.ev_rdna_h2d, dma_s);
+                            cudaStreamWaitEvent(st, I.ev_rdna_h2d, 0);
+                        }
+                        moe_routed_rdna23(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, I.d_stage_slab_ptrs, rdna2_pf, use_tc_lists, true,
+                                   use_tc_lists ? ch.h_cnt : nullptr, ch.active_tiles);
+                    }
+
+                    if (cold_cpu_cnt > 0) {
+                        while (cudaEventQuery(I.ev_rdna_cpu) == cudaErrorNotReady) {}
+                        const int n_missed = I.cpu_pool.run_layer(I.h_cpu_slabs.data() + lb, c.n_exp, I.h_cpu_ridx, N, c.top_k, D, c.I_moe,
+                                                                  I.h_cpu_xr, I.h_cpu_ye, I.h_cpu_missed_pairs.data(), I.h_cpu_mask.data(), 0.0f, false);
+                        copy_cpu_ye_coalesced(n_missed, st);
+                    }
+                }
+            }
+            if (!handled) {
+                moe_routed_rdna23(*m_, I.moe, grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, nullptr, rdna2_pf, tc_code_lists, false, nullptr);
+            }
+        } else {
+            const uint8_t* const* eff_slabs = (I.lru.active() && !m_->stager && N <= 4) ? I.lru.admit_and_fill(il, N * c.top_k, I.ridx, m_->d_slab_ptrs, m_->d_experts, st) : nullptr;
 #if !defined(STRATA_USE_HIP)
-        int pf_slot = 0;
-        if (pf_stage_active && !eff_slabs) {
-            pf_slot = (I.pf_stage_nbuf == 2) ? (il & 1) : 0;
-            if (pf_layer_staged[il]) {
-                cudaStreamWaitEvent(st, I.ev_stage_done[pf_slot], 0);
-                eff_slabs = I.d_pf_stage_slabs;
+            int pf_slot = 0;
+            if (pf_stage_active && !eff_slabs) {
+                pf_slot = (I.pf_stage_nbuf == 2) ? (il & 1) : 0;
+                if (pf_layer_staged[il]) {
+                    cudaStreamWaitEvent(st, I.ev_stage_done[pf_slot], 0);
+                    eff_slabs = I.d_pf_stage_slabs;
+                }
+                // Overlap layer il+1 PCIe DMA on s_copy with layer il's k_tc8 + layer il+1's hc/gdn/attn!
+                if (I.pf_stage_nbuf == 2 && il + 1 < c.n_layers) {
+                    const int next_slot = (il + 1) & 1;
+                    if (il >= 1) cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[next_slot], 0);
+                    enqueue_stage_layer(il + 1, next_slot);
+                }
             }
-            // Overlap layer il+1 PCIe DMA on s_copy with layer il's k_tc8 + layer il+1's hc/gdn/attn!
-            if (I.pf_stage_nbuf == 2 && il + 1 < c.n_layers) {
-                const int next_slot = (il + 1) & 1;
-                if (il >= 1) cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[next_slot], 0);
-                enqueue_stage_layer(il + 1, next_slot);
-            }
-        }
 #endif
-        gpu::Q8Blk* q8_in = (I.xr_q8 && N <= 64) ? I.xr_q8 : nullptr;
-        gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
-        bool moe_win_tc_done = false;
+            gpu::Q8Blk* q8_in = (I.xr_q8 && N <= 64) ? I.xr_q8 : nullptr;
+            gpu::Q8Blk* q8_act = (I.act_q8 && N <= 64) ? I.act_q8 : nullptr;
+            bool moe_win_tc_done = false;
 #if !defined(STRATA_USE_HIP)
-        if (I.win_mode && m_->experts_host == 0 && N >= bw::win_tc_min_n(opt.device) && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
-            unsigned gu_mask = (il < 64) ? I.layer_gu_mask[il] : 0u;
-            unsigned dn_mask = (il < 64) ? I.layer_dn_mask[il] : 0u;
-            if (gu_mask == 0u) {
-                for (int ci = 0; ci < 16; ++ci) if (m_->has_code[ci]) gu_mask |= (1u << ci);
-                dn_mask = gu_mask;
+            if (I.win_mode && m_->experts_host == 0 && N >= bw::win_tc_min_n(opt.device) && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
+                unsigned gu_mask = (il < 64) ? I.layer_gu_mask[il] : 0u;
+                unsigned dn_mask = (il < 64) ? I.layer_dn_mask[il] : 0u;
+                if (gu_mask == 0u) {
+                    for (int ci = 0; ci < 16; ++ci) if (m_->has_code[ci]) gu_mask |= (1u << ci);
+                    dn_mask = gu_mask;
+                }
+                const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
+                moe_win_tc_done = gpu::bw_verify_moe(m_->d_sec4, m_->d_experts, il * c.n_exp, sp, I.ridx,
+                                                     N, c.top_k, c.n_exp, D, c.I_moe, gu_mask,
+                                                     I.xr, I.gu, I.act, I.ye, opt.device, st, dn_mask);
             }
-            const uint8_t* const* sp = eff_slabs ? eff_slabs : m_->d_slab_ptrs;
-            moe_win_tc_done = gpu::bw_verify_moe(m_->d_sec4, m_->d_experts, il * c.n_exp, sp, I.ridx,
-                                                 N, c.top_k, c.n_exp, D, c.I_moe, gu_mask,
-                                                 I.xr, I.gu, I.act, I.ye, opt.device, st, dn_mask);
-        }
 #endif
-        if (!moe_win_tc_done) {
-            const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && (N <= 16 || bw::exact_mode(opt.device))) ? 0 : opt.moe_tc_min_n);
-            moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);
-        }
+            if (!moe_win_tc_done) {
+                const int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && (N <= 16 || bw::exact_mode(opt.device))) ? 0 : opt.moe_tc_min_n);
+                moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act);
+            }
 #if !defined(STRATA_USE_HIP)
-        if (pf_stage_active) {
-            cudaEventRecord(I.ev_moe_done[pf_slot], st);
-            if (I.pf_stage_nbuf == 1 && il + 1 < c.n_layers) {
-                cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[0], 0);
-                enqueue_stage_layer(il + 1, 0);
+            if (pf_stage_active) {
+                cudaEventRecord(I.ev_moe_done[pf_slot], st);
+                if (I.pf_stage_nbuf == 1 && il + 1 < c.n_layers) {
+                    cudaStreamWaitEvent(I.s_copy, I.ev_moe_done[0], 0);
+                    enqueue_stage_layer(il + 1, 0);
+                }
             }
-        }
 #endif
+        }
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
         if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
@@ -1990,7 +2332,15 @@ bool Q4Engine::spec_run_cond_loop(const gpu::BwTree16Dev& tree, int N, int max_n
 const float* Q4Engine::streams_dev() const { return p_->h; }
 cudaStream_t Q4Engine::stream() const { return p_->s; }
 
+bool Q4Engine::eager_spec_ok(int N) const {
+    return m_ && p_->mix && p_->cur == 0 && !p_->graphs && N >= 2 && N <= 16 && N <= opt.max_tokens && N <= opt.logits_rows;
+}
+
 bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string& err) {
+    return forward_spec_logits(ids, N, nullptr, argmax_out, err);
+}
+
+bool Q4Engine::forward_spec_logits(const int* ids, int N, std::vector<float>* logits, int* argmax_out, std::string& err) {
     Impl& I = *p_;
     if (N < 2 || N > 16 || N > opt.max_tokens || N > opt.logits_rows) { err = "forward_spec: N must be 2..16 and within max_tokens / logits_rows"; return false; }
     if (I.spec_open) { err = "forward_spec: the previous window was not committed"; return false; }
@@ -2003,7 +2353,16 @@ bool Q4Engine::forward_spec(const int* ids, int N, int* argmax_out, std::string&
     const size_t hist_bytes = I.ple_hist ? sizeof(float) * static_cast<size_t>(m_->cfg.hcD()) * (m_->cfg.ple_conv_k - 1) * m_->cfg.ngram : 0;
     if (hist_bytes && !cu_ok(cudaMemcpyAsync(I.ple_snap, I.ple_hist, hist_bytes, cudaMemcpyDeviceToDevice, I.s), "ple snapshot", err)) return false;
     I.mix->checkpoint();
-    if (!forward(ids, N, N, nullptr, err, argmax_out)) return false;
+    const bool use_spec_fast = gpu::rdna23_mtp_on(opt.device);
+    const bool saved_win_gemv = g_win_gemv;
+    if (use_spec_fast) {
+        I.spec_verify = true;
+        g_win_gemv = true;
+    }
+    const bool ok = forward(ids, N, N, logits, err, argmax_out);
+    I.spec_verify = false;
+    g_win_gemv = saved_win_gemv;
+    if (!ok) return false;
     I.spec_open = true;
     return true;
 }
@@ -2014,7 +2373,12 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     if (!I.spec_open) { err = "spec_commit: no open window"; return false; }
     if (n_keep < 1 || n_keep > I.spec_n) { err = "spec_commit: n_keep out of range"; return false; }
     I.spec_open = false;
-    if (!I.mix->rollback(I.spec_pos0, n_keep, err)) return false;
+    const bool stream_ord = gpu::rdna23_mtp_on(opt.device);
+    if (stream_ord) {
+        if (!I.mix->rollback_on_stream(I.spec_pos0, n_keep, I.s, err)) return false;
+    } else {
+        if (!I.mix->rollback(I.spec_pos0, n_keep, err)) return false;
+    }
     if (n_keep < I.spec_n) {
         // PLE: the conv history back to before the window, then advanced by the kept tokens' normed gates (still in ple_gvn from the window); the context = the last two tokens
         if (I.ple_hist) {
@@ -2025,7 +2389,7 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
                     gpu::ple_conv_add(I.hn, I.ple_gv, I.ple_gvn, Ly.ple.conv, I.ple_hist, I.ple_tmp, n_keep, c.hcD(), c.ple_conv_k, c.ngram, I.s);   // h = scratch (hn): only the history matters
                     break;
                 }
-            if (!cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
+            if (!stream_ord && !cu_ok(cudaStreamSynchronize(I.s), "spec_commit", err)) return false;
         }
         I.ple_ctx[0] = I.ple_ctx_save[0];
         I.ple_ctx[1] = I.ple_ctx_save[1];
@@ -2036,4 +2400,8 @@ bool Q4Engine::spec_commit(int n_keep, std::string& err) {
     return true;
 }
 
+int env_int(const char* name, int dflt) {
+    const char* e = std::getenv(name);
+    return e && e[0] ? std::atoi(e) : dflt;
+}
 }  // namespace strata::q4lite

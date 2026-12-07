@@ -38,4 +38,8 @@ void hc_prefill_norm_rot_inj_f16(const float* h, const float* norm_w, const int8
 void hc_prefill_up_mix_tc_f16(const void* trot_f16, const int8_t* q_up, const float* e_up, const uint8_t* w_up,
                               const float* h, const float* norm_w, const float* rstd, int hc, int D, int N, float* x_out, cudaStream_t s);
 
+// STRATA_RDNA23: N = 1..16 tokens over the FILE form of the three S8_K matrices (4 positions/block up-mix, multi-token weight reuse, 0 extra VRAM)
+void hc_read_fused_f_rdna23(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* hn, float* rot,
+                            float* t, float* raw, float* x, cudaStream_t s);
+
 }  // namespace strata::q4lite::gpu

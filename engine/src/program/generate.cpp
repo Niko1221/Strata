@@ -35,6 +35,7 @@
 #endif
 #include "strata/core/page_cache_drop.hpp"
 #include "strata/core/gfx11_extra.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
 #include "strata/core/nv_defaults.hpp"
@@ -835,6 +836,7 @@ struct Options {
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
+    bool ple_inflight_explicit = false;
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
@@ -4097,7 +4099,7 @@ int main(int argc, char** argv) {
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
         else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
-        else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
+        else if (a == "--ple-inflight") { o.ple_inflight = std::atoi(next("--ple-inflight")); o.ple_inflight_explicit = true; }
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
@@ -4514,6 +4516,54 @@ int main(int argc, char** argv) {
         if (o.ram_keep > 0 && !(hv != nullptr && std::atof(hv) >= 0.0) && o.resident_headroom < o.ram_keep)
             o.resident_headroom = o.ram_keep;
     }
+    struct Rdna23UserEnv {
+        bool attn_lanecell = false;
+        bool verify_device_plan = false;
+        bool verify_device_hits = false;
+        bool b6_mmvq_rows = false;
+        bool mtp_hip_prio = false;
+        bool fuse_wait = false;
+        bool fuse_hits = false;
+        bool one_token_commit = false;
+        bool qfuse_hc = false;
+        bool hc_upmix = false;
+        bool pf_hcdown = false;
+        bool rdna2_sgemm = false;
+        bool gr_rdna = false;
+        bool q8_packed = false;
+        bool expdec = false;
+        bool mmq_tier_sort = false;
+        bool pf_batch = false;
+        bool gu_nt512 = false;
+        bool hc_req8 = false;
+        bool gr_fused = false;
+        bool gdn_chunked = false;
+    } rdna23_user_env;
+    {
+        auto has = [](const char* k) { return std::getenv(k) != nullptr; };
+        rdna23_user_env.attn_lanecell = has("STRATA_ATTN_LANECELL");
+        rdna23_user_env.verify_device_plan = has("STRATA_VERIFY_DEVICE_PLAN");
+        rdna23_user_env.verify_device_hits = has("STRATA_VERIFY_DEVICE_HITS");
+        rdna23_user_env.b6_mmvq_rows = has("STRATA_B6_MMVQ_ROWS");
+        rdna23_user_env.mtp_hip_prio = has("STRATA_MTP_HIP_PRIO");
+        rdna23_user_env.fuse_wait = has("STRATA_FUSE_WAIT");
+        rdna23_user_env.fuse_hits = has("STRATA_FUSE_HITS");
+        rdna23_user_env.one_token_commit = has("STRATA_ONE_TOKEN_COMMIT");
+        rdna23_user_env.qfuse_hc = has("STRATA_QFUSE_HC");
+        rdna23_user_env.hc_upmix = has("STRATA_HC_UPMIX");
+        rdna23_user_env.pf_hcdown = has("STRATA_PF_HCDOWN");
+        rdna23_user_env.rdna2_sgemm = has("STRATA_RDNA2_SGEMM");
+        rdna23_user_env.gr_rdna = has("STRATA_GR_RDNA");
+        rdna23_user_env.q8_packed = has("STRATA_Q8_PACKED");
+        rdna23_user_env.expdec = has("STRATA_EXPDEC");
+        rdna23_user_env.mmq_tier_sort = has("STRATA_MMQ_TIER_SORT");
+        rdna23_user_env.pf_batch = has("STRATA_PF_BATCH");
+        rdna23_user_env.gu_nt512 = has("STRATA_GU_NT512");
+        rdna23_user_env.hc_req8 = has("STRATA_HC_REQ8");
+        rdna23_user_env.gr_fused = has("STRATA_GR_FUSED");
+        rdna23_user_env.gdn_chunked = has("STRATA_GDN_CHUNKED");
+    }
+    (void) rdna23_user_env;
 #if defined(STRATA_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
@@ -5005,6 +5055,96 @@ int main(int argc, char** argv) {
         return n > 0 ? n : 0;
     }();
     strata::core::set_primary_device(primary_device);
+    if (strata::core::rdna23_enabled()) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const strata::core::Rdna23Card card = strata::core::rdna23_device_card(primary_device);
+        if (card == strata::core::Rdna23Card::None) {
+            strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
+        } else {
+            auto set_default_env = [](const char* name, const char* val) {
+                if (std::getenv(name) != nullptr) return;
+#if defined(_WIN32)
+                _putenv_s(name, val);
+#else
+                setenv(name, val, 0);
+#endif
+            };
+            auto set_rdna23_env = [](const char* name, const char* val, bool user_was_set) {
+                if (user_was_set) return;
+#if defined(_WIN32)
+                _putenv_s(name, val);
+#else
+                setenv(name, val, 1);
+#endif
+            };
+            // Give back model file page cache during/after arena fill (page_cache_drop.hpp; Linux only, honors STRATA_NO_ARENA_CACHE_DROP=1).
+            strata::core::arena_cache_drop_flag().store(true, std::memory_order_relaxed);
+            // Bitwise-exact decode/prefill/verify defaults for both RX 7900 XT (gfx1100) and RX 6700 XT (gfx1031).
+            set_rdna23_env("STRATA_ATTN_LANECELL", "0", rdna23_user_env.attn_lanecell);
+            set_rdna23_env("STRATA_VERIFY_DEVICE_PLAN", "0", rdna23_user_env.verify_device_plan);
+            set_rdna23_env("STRATA_VERIFY_DEVICE_HITS", "0", rdna23_user_env.verify_device_hits);
+            set_rdna23_env("STRATA_B6_MMVQ_ROWS", "1", rdna23_user_env.b6_mmvq_rows);
+            set_rdna23_env("STRATA_MTP_HIP_PRIO", "1", rdna23_user_env.mtp_hip_prio);
+            set_rdna23_env("STRATA_FUSE_WAIT", "1", rdna23_user_env.fuse_wait);
+            set_rdna23_env("STRATA_FUSE_HITS", "1", rdna23_user_env.fuse_hits);
+            set_rdna23_env("STRATA_ONE_TOKEN_COMMIT", "1", rdna23_user_env.one_token_commit);
+            set_rdna23_env("STRATA_QFUSE_HC", "1", rdna23_user_env.qfuse_hc);
+            set_rdna23_env("STRATA_GU_NT512", "1", rdna23_user_env.gu_nt512);
+            set_default_env("STRATA_I8_DEFER", "1");
+            set_default_env("STRATA_VERIFY_ASYNC_LAUNCH", "1");
+#if !defined(_WIN32)
+            set_default_env("STRATA_ADAPT_OVERLAP", "1");
+#endif
+            set_default_env("STRATA_ADAPT_OVERLAP_RESIDENT", "1");
+            set_default_env("STRATA_PF_SHARE_OWN", "1");
+            set_default_env("STRATA_Q80_ROWS1", "1");
+            if (card == strata::core::Rdna23Card::Rx6700Xt) {
+                const bool gdn_split_unset = std::getenv("STRATA_GDN_SPLIT") == nullptr;
+                static const char* const kRx6700XtExact[][2] = {
+                    {"STRATA_HC_SPLIT", "1"},
+                    {"STRATA_ATTN_MERGE_V2", "1"},
+                    {"STRATA_EXPERT_V2", "1"},
+                    {"STRATA_LFUSE", "1"},
+                    {"STRATA_GDN_SPLIT", "1"},
+                    {"STRATA_QFUSE", "1"},
+                    {"STRATA_SMALL_UNR", "3"},
+                    {"STRATA_GR_Q32_G", "2"},
+                    {"STRATA_GR_Q8_PFS", "1"},
+                    {"STRATA_GDN_HEAD", "1"},
+                    {"STRATA_GDN_PP", "2"},
+                    {"STRATA_GDN_CONVL2", "1"},
+                    {"STRATA_GDN_NOY", "1"},
+                    {"STRATA_CVEC_FUSE", "1"},
+                    {"STRATA_PF_PAD", "1"},
+                };
+                for (const auto& kv : kRx6700XtExact) set_default_env(kv[0], kv[1]);
+                if (gdn_split_unset && std::getenv("STRATA_GDN_SPLIT") != nullptr)
+                    strata::core::gdn_split_default_flag() = true;
+                if (!strata::core::rdna23_exact()) {
+                    set_rdna23_env("STRATA_MMQ_TIER_SORT", "1", rdna23_user_env.mmq_tier_sort);
+                    set_default_env("STRATA_PLE_BATCH", "1");
+                    set_default_env("STRATA_MMVF_ROWS", "1");
+                    set_default_env("STRATA_HEAD_MIX_MULTI", "1");
+                    set_default_env("STRATA_TSUM", "1");
+                    set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
+                    set_rdna23_env("STRATA_RDNA2_SGEMM", "1", rdna23_user_env.rdna2_sgemm);
+                    set_rdna23_env("STRATA_GR_RDNA", "1", rdna23_user_env.gr_rdna);
+                    set_rdna23_env("STRATA_HC_REQ8", "1", rdna23_user_env.hc_req8);
+                }
+            } else if (card == strata::core::Rdna23Card::Rx7900Xt) {
+                set_rdna23_env("STRATA_HC_UPMIX", "1", rdna23_user_env.hc_upmix);
+                if (!strata::core::rdna23_exact()) {
+                    set_rdna23_env("STRATA_PF_HCDOWN", "1", rdna23_user_env.pf_hcdown);
+                    set_rdna23_env("STRATA_GR_FUSED", "1", rdna23_user_env.gr_fused);
+                    set_rdna23_env("STRATA_GDN_CHUNKED", "1", rdna23_user_env.gdn_chunked);
+                }
+            }
+        }
+#else
+        strata::core::rdna23_warn_non_amd(primary_device);
+        strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
+#endif
+    }
     // parking with --layer-split saves every stage (SavedConversation::stage_images)
     // Layer split (multi-GPU): the later stages run layers [K_i, K_i+1) on their own GPUs (--split-device, default
     // the next visible ones); "auto" places the K from each GPU's free VRAM once the weights are in (below).  KV
@@ -5017,6 +5157,12 @@ int main(int argc, char** argv) {
         if (o.pcie_frac < 0.0) o.pcie_frac = 1.0;
         else if (o.pcie_frac < 1.0) std::fprintf(stderr, "strata: deterministic mode: --pcie-frac %.2f is kept, so a missed expert may still run on the CPU and the answers may not repeat exactly\n", o.pcie_frac);
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::rdna23_active_for(primary_device) && !strata::core::rdna23_exact() &&
+        o.pcie_frac < 0.0 && !g_deterministic && std::getenv("STRATA_RDNA23_KEEP_PCIE") == nullptr) {
+        o.pcie_frac = 0.0;
+    }
+#endif
     const bool pcie_given = o.pcie_frac >= 0.0;
     std::vector<int64_t> split_at;
     std::vector<int> split_devs;
@@ -5281,6 +5427,18 @@ int main(int argc, char** argv) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+    if (strata::core::rdna23_active_for(primary_device) && !o.mtp.empty()) {
+        if (const char* sp = std::getenv("STRATA_RDNA23_SPEC"); sp != nullptr && sp[0] != '\0') {
+            const int sv = std::atoi(sp);
+            const int cap8 = std::min<int>((int) strata::kernels::kVerifyNarrowT, (int) strata::kernels::kVerifyMaxT);
+            if (sv >= 2) {
+                o.spec = std::min<int>(sv, cap8);
+                o.spec_min_p = std::min<double>(o.spec_min_p, 0.20);
+            }
+        }
+    }
+#endif
     if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
         o.mtp_max_t = o.spec;
         o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
@@ -6574,6 +6732,16 @@ int main(int argc, char** argv) {
         pio.lock = o.ple_io == "ram";
         const auto tpl = Clock::now();
         pio.max_inflight = (uint32_t) o.ple_inflight;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        if (strata::core::rdna23_active_for(primary_device)) {
+            if (const char* qd = std::getenv("STRATA_RDNA23_PLE_QD"); qd != nullptr && qd[0] != '\0') {
+                const int v = std::atoi(qd);
+                if (v >= 1 && v <= 1024) pio.max_inflight = (uint32_t) v;
+            } else if (!o.ple_inflight_explicit && pio.max_inflight <= 16) {
+                pio.max_inflight = 256;
+            }
+        }
+#endif
         pio.cache_rows = (uint64_t) o.ple_row_cache;
         pio.io_thread = !o.ple_sync_submit;
         // Keep the SSD awake while rows are being asked for (PleReader::set_keepalive): some SSDs stall the first
@@ -6638,7 +6806,43 @@ int main(int argc, char** argv) {
                 }
             }
 #endif
-            if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+            const bool rdna23_ram_guard = strata::core::rdna23_active_for(primary_device);
+#else
+            constexpr bool rdna23_ram_guard = false;
+#endif
+            if (rdna23_ram_guard && allowed && need > 0 && available.has_value() && *available < (72ull << 30) &&
+                need + experts_ram + (20ull << 30) > *available) {
+                if (need + experts_ram + (14ull << 30) > *available) {
+                    std::fprintf(stderr, "strata generate: --ple-io direct kept under STRATA_RDNA23=1 "
+                                         "(table %.1f GiB + experts %.1f GiB + 14.0 GiB headroom > %.1f GiB available; "
+                                         "preserves >= 14 GiB MemAvailable)\n",
+                                 (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                 (double) *available / (1ull << 30));
+                } else {
+                    ple_table.close();
+                    pio.mode = strata::kernels::PleIo::Mmap;
+                    pio.lock = false;
+                    pio.keepalive_ms = 0;
+                    std::string ram_err;
+                    if (ple_table.open(o.ple_gguf, ram_err, pio)) {
+                        ple_auto_ram = true;
+                        ple_lock_by_policy = ple_table.locked();
+                        std::fprintf(stderr, "strata generate: --ple-io mmap (unlocked) chosen for 60 GiB host under STRATA_RDNA23=1 "
+                                             "(table %.1f GiB + experts %.1f GiB <= %.1f GiB available - 14.0 GiB; avoids mlock/swap pressure)\n",
+                                     (double) need / (1ull << 30), (double) experts_ram / (1ull << 30),
+                                     (double) *available / (1ull << 30));
+                    } else {
+                        std::fprintf(stderr, "strata generate: unlocked mmap PLE table failed (%s); keeping direct reads\n",
+                                     ram_err.c_str());
+                        pio = direct_pio;
+                        if (!ple_table.open(o.ple_gguf, err, pio)) {
+                            std::fprintf(stderr, "strata generate: %s\n", err.c_str());
+                            return 1;
+                        }
+                    }
+                }
+            } else if (allowed && need > 0 && strata::core::ple_resident_admit(available, need, experts_ram, 8ull << 30)) {
                 ple_table.close();
                 pio.mode = strata::kernels::PleIo::Mmap;
                 pio.lock = true;
@@ -15727,12 +15931,19 @@ int main(int argc, char** argv) {
             split_drive_b.pcie_num[0] = drive.d.pcie_num;
         };
         // the serial windows of one GPU, where the pool can admit (expert_pool_dispatch_multi's fetch_on)
-        const char* fetch_off = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
+        const char* no_pcie_block = d_res == nullptr ? "no residency table" : xcache.slots() <= 0 ? "0-slot expert cache" : o.spec_split ? "--spec-split"
                               : multi_gpu || !stages.empty() ? "a layer split" : peer.valid() ? "--peer-device"
                               : remote_opt || drive.d.remote_count > 0 ? "helper GPUs" : o.adapt_async ? "--adapt-async"
-                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch"
-                              : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
-        if (fetch_off == nullptr && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
+                              : o.pipeline_windows > 0 ? "--pipeline-windows" : o.batch > 0 ? "--batch" : nullptr;
+        const char* fetch_off = no_pcie_block != nullptr ? no_pcie_block : adapt_overlap() ? "STRATA_ADAPT_OVERLAP=1" : nullptr;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        const bool rdna23_no_pcie = strata::core::rdna23_active_for(primary_device);
+#else
+        constexpr bool rdna23_no_pcie = false;
+#endif
+        const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
+                                               : (fetch_off == nullptr);
+        if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);
             if (ver.device_hits_active())
                 std::fprintf(stderr, "strata serve: STRATA_VERIFY_DEVICE_HITS=1: planning VRAM expert hits on-device "

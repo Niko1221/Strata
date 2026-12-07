@@ -34,6 +34,7 @@
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
@@ -1507,11 +1508,32 @@ template<> struct B6X<IQ4XSTraits> {
         return d * sumi;
     }
 };
+template<> struct B6X<SmallTraits<Q80Block, 8>> {
+    static constexpr bool ok = true;
+    struct X { int u0, u1; float dx; };
+    using W = SmallTraits<Q80Block, 8>::W;
+    __device__ static X xload(const Q81Block* x, int iqs) {
+        X r;
+        const int* qs = reinterpret_cast<const int*>(x->qs) + iqs;
+        r.u0 = qs[0];
+        r.u1 = qs[1];
+        r.dx = __low2float(x->ds);
+        return r;
+    }
+    __device__ static W wload(const Q80Block* __restrict__ w, int iqs) {
+        return SmallTraits<Q80Block, 8>::load(w, iqs);
+    }
+    __device__ static float dot(const W& w, const X& x) {
+        int sumi = 0;
+        sumi = STRATA_DP4A(w.v[0], x.u0, sumi);
+        sumi = STRATA_DP4A(w.v[1], x.u1, sumi);
+        return w.d0 * x.dx * float(sumi);
+    }
+};
 
 template<typename F, int NCOLS, int ROWS>
-__launch_bounds__(WARPS * WARP, 1)
-__global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
-                                    float* __restrict__ y, int n_in, int n_out) {
+__device__ __forceinline__ void b6_mmvq_rows_impl(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                                    float* __restrict__ y, int n_in, int n_out) {
     using XB = B6X<F>;
     const int tid = WARP * int(threadIdx.y) + int(threadIdx.x);
     const int row0 = ROWS * int(blockIdx.x);
@@ -1554,6 +1576,22 @@ __global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, con
     }
 }
 
+template<typename F, int NCOLS, int ROWS>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void b6_mmvq_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                    float* __restrict__ y, int n_in, int n_out) {
+    b6_mmvq_rows_impl<F, NCOLS, ROWS>(w, x, y, n_in, n_out);
+}
+
+#if defined(__HIPCC__)
+template<typename F, int NCOLS, int ROWS>
+__launch_bounds__(WARPS * WARP, 4)
+__global__ void b6_mmvq_rows_hip_occ_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                            float* __restrict__ y, int n_in, int n_out) {
+    b6_mmvq_rows_impl<F, NCOLS, ROWS>(w, x, y, n_in, n_out);
+}
+#endif
+
 // the B6 launch for a format that has a B6X: true when it ran.  g_b6_rows: 1 = 2 rows per block (the fastest on both
 // cards in b6_mmvq_bench), else 2 / 4 / 8 rows.
 template<typename F, int NCOLS>
@@ -1561,14 +1599,24 @@ bool b6_launch(const typename F::Block* w, const Q81Block* x, float* y, int n_in
     if constexpr (!B6X<F>::ok) {
         return false;
     } else {
+        if constexpr (std::is_same_v<F, SmallTraits<Q80Block, 8>>) {
+            if (!strata::core::rdna23_active()) return false;
+        }
         // b6_rows_mode() > 0 takes precedence over s26_tsum_on() on B6 formats so STRATA_TSUM=1 stays active on
         // HC Q8 (fused_gr.cu), BF16, and non-B6 MMVQ formats.
         if (b6_rows_mode() <= 0 || !g_multi_exact || n_in / F::DIV < 1) return false;
         const int rows = b6_rows_mode() == 1 ? 2 : b6_rows_mode();
         const dim3 threads(WARP, WARPS);
-        if (rows == 2)
+        if (rows == 2) {
+#if defined(__HIPCC__)
+            if (strata::core::rdna23_active())
+                b6_mmvq_rows_hip_occ_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+            else
+                b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
+#else
             b6_mmvq_rows_kernel<F, NCOLS, 2><<<unsigned((n_out + 1) / 2), threads, 0, s>>>(w, x, y, n_in, n_out);
-        else if (rows == 8)
+#endif
+        } else if (rows == 8)
             b6_mmvq_rows_kernel<F, NCOLS, 8><<<unsigned((n_out + 7) / 8), threads, 0, s>>>(w, x, y, n_in, n_out);
         else
             b6_mmvq_rows_kernel<F, NCOLS, 4><<<unsigned((n_out + 3) / 4), threads, 0, s>>>(w, x, y, n_in, n_out);

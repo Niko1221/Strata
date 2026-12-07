@@ -35,6 +35,20 @@ void tc8_run(const TcArgs& a) {
     static const int use_dx = std::getenv("STRATA_Q4_PF_I8_DIRX") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIRX")) : 1;   // 0: the LDS tile instead of the register-direct kernel
     if (use_dx) {
         const GroupWork& wd = *a.w;
+        const int c_off = DN ? 9 : 0;
+        if (wd.use_code_lists && wd.code_tile_e && wd.code_ntiles) {
+            const int h_cnt = wd.h_code_ntiles[c_off + C];
+            const int max_tiles_d = h_cnt >= 0 ? h_cnt : std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
+            if (max_tiles_d > 0) {
+                const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
+                k_i8_dirx_c<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(
+                    a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm,
+                    wd.code_tile_e + c_off * wd.code_stride, wd.code_tile_j + c_off * wd.code_stride, wd.code_stride,
+                    wd.exp_start, wd.exp_cnt, wd.code_ntiles + c_off, a.top_k, a.rows, a.K, a.I,
+                    reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
+            }
+            return;
+        }
         const int max_tiles_d = std::min(wd.max_tiles, a.P / TN + wd.n_exp + 1);
         const dim3 grid_d((a.rows + 127) / 128, max_tiles_d);
         k_i8_dirx<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
