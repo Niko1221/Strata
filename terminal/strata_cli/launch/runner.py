@@ -2123,7 +2123,7 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - never block a launch over this
             return
         cat = self.catalog
-        self.emit("model", "Updating the draft layer to Qwen's new weights (one time; only that layer is fetched)…", None)
+        self.emit("model", "Updating the draft layer to Qwen's new version (one time; only that layer is fetched)…", 0)
         env = self._env()
         env.update(STRATA_CONTROL_INSTALL="1", STRATA_INSTALL_DIR=str(cat.root), PYTHONNOUSERSITE="1")
         env.pop("STRATA_NEED_ENGINE", None)
@@ -2137,8 +2137,17 @@ class Runner:
                     self._stop_children()
                     raise Cancelled()
                 if line and line.strip():
-                    self.emit("model", line.strip(), None)
+                    found = re.search(r"\((\d{1,3})%\)\s*$", line)       # the download lines (`MTP draft layer: 0.44 / 1.72 GB (25%)`): the bar moves with them
+                    self.emit("model", line.strip(), min(int(found.group(1)), 99) if found else None)
             p.wait()
+            try:
+                from strata_control import drafter_source
+                if not drafter_source.refresh_needed(read_config(path), now=0.0):
+                    self.emit("model", "The draft layer is now Qwen's new version.", 100)
+                else:
+                    self.emit("model", "The draft layer could not be updated now; the earlier one is used and Strata tries again later.", 100, level="warn")
+            except Exception:                                # noqa: BLE001 - words only
+                pass
         except Cancelled:
             raise
         except Exception:                                    # noqa: BLE001 - the model starts with the draft layer it has
