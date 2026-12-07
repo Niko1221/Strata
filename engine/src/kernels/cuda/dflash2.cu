@@ -1984,7 +1984,7 @@ bool df2_dev_is_sm120(int dev) {
             (void) cudaGetLastError();
             return false;
         }
-        return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // the measured desktop SKUs (strata/core/nv8211.hpp)
+        return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
     });
 }
 #endif

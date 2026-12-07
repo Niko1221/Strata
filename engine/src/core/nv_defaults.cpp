@@ -156,7 +156,7 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
         // in the captured verify graph (STRATA_GRAPH_PRIO=1) and launch gate/up separately (STRATA_LFUSE_PAIR=0)
         // so sh_cs_ does not saturate SMs against concurrent MoE kernels; bitwise identical by construction.
         // STRATA_Q4_OPT=0, STRATA_SM120_PERF=0, STRATA_DEFAULTS=026, or explicit env vars override these.
-        if (strata::core::q4_opt_enabled() && nv8211_main_card_flag() != 0) {   // REVIEW-NV M4: the measured desktop SKUs only (strata/core/nv8211.hpp)
+        if (strata::core::q4_opt_enabled() && nv8211_main_card_flag() != 0) {   // REVIEW-NV M4: a #8211 addition, opt-in (strata/core/nv8211.hpp)
             t.push_back({"STRATA_GRAPH_PRIO", "1"});
             t.push_back({"STRATA_LFUSE_PAIR", "0"});
             // Unlock batch mixer overlap (GDN/QSA side streams), multi-slot QSA stream opt, and contiguous slot runs.

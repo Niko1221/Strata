@@ -4731,7 +4731,7 @@ int main(int argc, char** argv) {
                     if (cudaGetDeviceProperties(&mp, pd > 0 && pd < nd ? pd : 0) == cudaSuccess) {
                         main_vram = (uint64_t) mp.totalGlobalMem;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
-                        // REVIEW-NV M4: #8211's sm_120 additions of the table only on the measured desktop SKUs (strata/core/nv8211.hpp)
+                        // REVIEW-NV M4: #8211's sm_120 additions of the table only where strata/core/nv8211.hpp says (opt-in)
                         strata::core::nv8211_main_card_flag() =
                             strata::nv8211_card(false, mp.major, mp.minor, mp.name, mp.multiProcessorCount, (double) mp.totalGlobalMem, mp.integrated != 0) ? 1 : 0;
 #endif

@@ -1031,7 +1031,7 @@ static int bf16_tc_dsm_ks_mode() {
         int maj = 0, mnr = 0;
         const bool ok = cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
                         cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                        strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);   // the measured desktop sm_120 SKUs (strata/core/nv8211.hpp); Spark sm_121 excluded
+                        strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev);   // desktop sm_120, a #8211 part: opt-in (strata/core/nv8211.hpp); Spark sm_121 excluded
         if (!ok) (void) cudaGetLastError();
         s = ok ? 1 : -1;
         is_5090[dev].store(s, std::memory_order_release);

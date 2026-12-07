@@ -1539,25 +1539,26 @@ ceiling 32768 -> 16384 -> 8192 when the RAM available does not cover the extra l
 or `STRATA_DEFAULTS=026` keep 8192 (`STRATA_NV_CHUNK=16` keeps 16384); `--prefill N`, `auto:N` and `STRATA_PREFILL_AUTO_MAX` are
 never changed. `STRATA_ROUTE_PRIOR` raises KL and is an opt-in again in 0.2.8 (0.2.7 set 1.5 by itself on a discrete NVIDIA card of 13 GiB or less, and the owner took that back on 2026-10-29 because of repetition loops and weaker results in long agent sessions, #4402). `STRATA_ROUTE_PRIOR=1.5` on an RTX 3060 12 GB: story +15%, code +37%, 80 tasks with no copy or code errors, but 4.5 of 10 agent tasks against 5.6 with it off.
 
-### The NVIDIA defaults of the community work (PR #8211) and which cards take them
+### The NVIDIA speed parts of the community work (PR #8211): opt-in
 
-The kernel and batching changes of the community NVIDIA work (PR #8211, 0.1.76) are on by default only on the cards of a table
-(`engine/include/strata/core/nv8211.hpp`), and only the parts that give the released output bit for bit. Every other card, and every AMD
-(HIP), Apple (Metal) and Intel (SYCL) build, runs as 0.1.75.1 did.
+The kernel and batching changes of the community NVIDIA work (PR #8211, 0.1.76) are opt-in on every card: with nothing set, every NVIDIA
+card, and every AMD (HIP), Apple (Metal) and Intel (SYCL) build, runs as 0.1.75.1 did. On an RTX PRO 6000 Blackwell they measured +13 %
+decode, but their greedy output was not yet shown identical to 0.1.75.1, so they wait for that gate (or the owner's yes).
 
-- The table: every NVIDIA architecture, except that on compute capability 12.0 only the measured desktop cards take them: RTX PRO 6000
-  Blackwell, RTX 5090 and RTX 5080. RTX 50 laptops, the RTX 5070 / 5070 Ti, the 5060 / 5060 Ti and the RTX PRO 4000 / 5000 keep the
-  released behaviour. `STRATA_SM120_5070=1` adds the desktop RTX 5070 12 GB, `STRATA_SM120_UNMEASURED=1` any other 12.0 card.
-  Volta (V100) and Turing (RTX 20, T4) keep the released behaviour too until they are measured again (a V100 4K prompt was 4.8% slower
-  with them); `STRATA_SM70_PERF=1` or `STRATA_NV8211=1` turns them on there.
-- Off switches: `STRATA_NV8211=0` for every card; per architecture `STRATA_SM120_PERF=0`, `STRATA_SM121_PERF=0`, `STRATA_SM89_PERF=0`,
-  `STRATA_SM86_PERF=0`, `STRATA_SM60_PERF=0`. `STRATA_NV8211=1` takes them on a card the table leaves out.
-- On by default on those cards (each keeps its own switch): the bit-exact QSA scorer (`STRATA_SELECT_TC_V2`) and prompt top-k
-  (`STRATA_TOPK_512`, `STRATA_TOPK_WIDE_V2`), PDL launches of the fused router, the measured sm_120 kernel paths (`STRATA_MOE_SH9`,
-  `STRATA_GDN_W64_PIPE` and the other sm_120 tiles), and the drafting / batching defaults (`STRATA_SUFFIX_V2`, `STRATA_SUFFIX_SHADOW`,
-  `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
-- Opt-in on every card, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer (`STRATA_SELECT_F16=3`),
-  prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`, `STRATA_HC_Q8_FAST`).
+- Turning them on (`engine/include/strata/core/nv8211.hpp`): `STRATA_NV8211=1` on every NVIDIA card; per architecture
+  `STRATA_SM120_PERF=1` (12.0, the measured desktop cards only: RTX PRO 6000 Blackwell, RTX 5090, RTX 5080), `STRATA_SM120_5070=1` (the
+  desktop RTX 5070 12 GB), `STRATA_SM120_UNMEASURED=1` (any other 12.0 card: RTX 50 laptops, 5070 Ti, 5060 / 5060 Ti, RTX PRO 4000 / 5000),
+  `STRATA_SM121_PERF=1`, `STRATA_SM89_PERF=1`, `STRATA_SM86_PERF=1`, `STRATA_SM70_PERF=1` (a V100 4K prompt was 4.8 % slower with
+  them), `STRATA_SM60_PERF=1`. `STRATA_NV8211=0` keeps every card on the released path whatever else is set.
+- The SM*_PERF switches also turn the released per-architecture sets of the table above on and off: `=0` is therefore NOT the 0.1.75.1
+  path (0.1.75.1 itself is slower with `STRATA_SM120_PERF=0`). The released path is: nothing set, or `STRATA_NV8211=0`.
+- What they turn on (each keeps its own switch too): the QSA scorer `STRATA_SELECT_TC_V2` and prompt top-k (`STRATA_TOPK_512`,
+  `STRATA_TOPK_WIDE_V2`), PDL launches of the fused router, the sm_120 kernel paths (`STRATA_MOE_SH9`, `STRATA_GDN_W64_PIPE` and the
+  other sm_120 tiles), the prompt scratch placement `STRATA_PF_HC_REGION`, and the drafting / batching changes (`STRATA_SUFFIX_V2`,
+  `STRATA_SUFFIX_SHADOW`, `STRATA_BATCH_WIDE_DF2`, `STRATA_BATCH_ASYNC_COMMIT`, `STRATA_SOLO_DF2_DEFER`).
+- Opt-in by their own switch, because they round differently from the released kernels: the Ozaki 3xFP16 QSA scorer
+  (`STRATA_SELECT_F16=3`), prompt attention v3 (`STRATA_QSA_PA_V3=1` or `2`) and the q4 HC-Q8 down / cluster up read (`STRATA_HC_Q8_Q4=1`,
+  `STRATA_HC_Q8_FAST`).
 - On everywhere (correctness fixes): DFlash2's causal masking on Qwen4 and the stricter check that a DFlash2 pack matches its target.
 - strata-q4-lite: the NVIDIA speed path (`STRATA_NV_Q4=1` / `STRATA_BW_Q4=1`) exists only in a build with `-DQ4LITE_BW_Q4=ON` (default OFF;
   the release packages do not set it, so there the switch is ignored with one line). `--kv seal4` / `seal2` need it on.

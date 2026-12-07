@@ -128,7 +128,7 @@ bool is_desktop_sm120() {
         int mj = 0, mn = 0;
         const bool good = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
                           cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess &&
-                          strata::cc_of(mj, mn) == 120 && strata::nv8211_device(d);   // the measured desktop SKUs (strata/core/nv8211.hpp)
+                          strata::cc_of(mj, mn) == 120 && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
         cudaGetLastError();
         return good;
     });

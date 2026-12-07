@@ -735,7 +735,7 @@ static int moe_w64_tc_mode(int& sm_cnt_out, bool exp_mode_default_ok) {
             c = -1;
         } else {
             sm_cache[dev].store(sms, std::memory_order_relaxed);
-            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ? 2 : 1;   // the measured desktop sm_120 SKUs (strata/core/nv8211.hpp); sm_121 Spark opt-in only
+            c = (strata::sm120_default(maj, mnr) && !strata::qwen_defaults_026() && strata::nv8211_device(dev)) ? 2 : 1;   // desktop sm_120, a #8211 part: opt-in (strata/core/nv8211.hpp); sm_121 Spark opt-in only
         }
         cap[dev].store(c, std::memory_order_release);
     }
