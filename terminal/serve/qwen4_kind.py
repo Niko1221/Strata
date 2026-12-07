@@ -92,6 +92,11 @@ def features(exe: str | None, cfg: dict | None = None, timeout: float = 15.0) ->
     return _FEATURES[key]
 
 
+def engine_takes_cvec(exe: str | None, cfg: dict | None = None) -> bool:
+    """The standalone engine takes a control vector (`--features`: cvec=1).  An older engine and one that cannot be asked: False (its flags are left out of the start)."""
+    return str((features(exe, cfg) or {}).get("cvec")) == "1"
+
+
 def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
     """The standalone engine says it reads pictures (`--features`: vision=1).  An older engine (no such flag) and an engine that cannot be asked: False."""
     return str((features(_resolve_exe_path(exe, cfg), cfg) or {}).get("vision")) == "1"       # #8834: a "component:..." engine (or none given: the config's) is resolved to its file first
@@ -606,7 +611,8 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
              or (k == qwen4_family.VISION_RESERVE_FLAG and pictures_ok and str(cfg.get("backend") or "cuda").lower() == "cuda" and qwen4_family.engine_has("vision"))      # the person's own value; CUDA only (a Mac never gets it)
              or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
              or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)
-             or (k in qwen4_family.STRATA_DFLASH2_FLAGS and df2_cap is True)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
+             or (k in qwen4_family.STRATA_DFLASH2_FLAGS and df2_cap is True)
+             or (k in qwen4_family.STRATA_CVEC_FLAGS and engine_takes_cvec(exe, cfg))}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
     if str(cfg.get("backend") or "").lower() == "sycl":                  # Intel Arc: the .strata port takes none of the flags it lacks (qwen4_family.INTEL_TIER_WITHHELD_FLAGS)
         known = {k: v for k, v in known.items() if k not in qwen4_family.INTEL_TIER_WITHHELD_FLAGS}
     while i < len(args):
@@ -622,11 +628,16 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                     value = default
                 out.append(value)
                 i += 1
+                for _ in range(known[a] - 1):                   # a flag of more values (--control-vector-layer-range A B)
+                    if i + 1 < len(args):
+                        out.append(args[i + 1])
+                        i += 1
         elif a.startswith("--"):
             if a not in qwen4_family.STRATA_SERVE_IGNORED and not (a == qwen4_family.STRATA_KV_FLAG and not qwen4_family.kv_flag_wanted(cfg.get("backend"))):      # (a stale --kv on a Mac goes quietly)
                 dropped.append(a)
-            if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
-                i += 1
+            for _ in range(max(1, qwen4_family.STRATA_SERVE_FLAGS.get(a, 1))):      # its values go with it (both of --control-vector-layer-range's)
+                if i + 1 < len(args) and not str(args[i + 1]).startswith("--"):
+                    i += 1
         else:
             out.append(a)                                       # a stray value stays where it was
         i += 1
