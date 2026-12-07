@@ -4789,6 +4789,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             if ((N % 128) != 0 || (kFF2 % 128) != 0 || (kFF % 32) != 0) return false;
                             const int gt = ff.gu_type, dt = ff.d_type;
                             if ((gt == 144 || gt == 145) && (dt == 144 || dt == 146)) return true;   // Gyro's trellis experts (rotated above)
+                            if (gt >= 147 && gt <= 149 && dt >= 147 && dt <= 149) return true;       // Gyro-L's pair trellis (dq_tqp)
                             auto ok_xmx = [](int t) {
                                 return t == 2 || t == 3 || t == 6 || t == 7 || t == 8 ||
                                        t == 12 || t == 13 ||

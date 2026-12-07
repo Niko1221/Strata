@@ -4273,7 +4273,8 @@ bool native_mmvq_supported(int ggml_type) noexcept {
            ggml_type == 11 || ggml_type == 12 || ggml_type == 13 || ggml_type == 14 ||
            ggml_type == 16 || ggml_type == 17 || ggml_type == 18 || ggml_type == 19 || ggml_type == 20 ||
            ggml_type == 21 || ggml_type == 22 || ggml_type == 23 || ggml_type == 29 || ggml_type == 40 ||
-           ggml_type == 42 || ggml_type == 144 || ggml_type == 145 || ggml_type == 146;
+           ggml_type == 42 || ggml_type == 144 || ggml_type == 145 || ggml_type == 146 ||
+           ggml_type == 147 || ggml_type == 148 || ggml_type == 149;
 }
 
 std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
@@ -4293,7 +4294,7 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out) {
     case 23: block_elems = 256; block_bytes = 136; break;
     case 40: block_elems = 64; block_bytes = 36; break;
     case 42: block_elems = 64; block_bytes = 18; break;
-    case 144: case 145: case 146:
+    case 144: case 145: case 146: case 147: case 148: case 149:
         block_elems = 128; block_bytes = (int) iq_row_bytes(ggml_type, 128); break;
     case 16: case 17: case 18: case 19: case 21: case 22: case 29:
         block_elems = 256; block_bytes = (int) iq_row_bytes(ggml_type, 256); break;
@@ -4325,7 +4326,7 @@ void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* 
     case 40: iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 42: native_q2_0_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     case 10: case 16: case 17: case 18: case 19: case 21: case 22: case 29:
-    case 144: case 145: case 146:
+    case 144: case 145: case 146: case 147: case 148: case 149:
         iq_mmvq(ggml_type, weights, x_q8_1, y, n_in, n_out, ncols, stream); break;
     default: throw std::invalid_argument("unsupported native MMVQ GGML type");
     }
