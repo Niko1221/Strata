@@ -776,8 +776,11 @@ class GgufBuild(unittest.TestCase):
             self.assertEqual(qwen4_family.build_of_gguf_file("/x/" + qwen4_family.gguf_trunk_view(b)), b)
             self.assertEqual(qwen4_family.model_key(b), "qwen4-35b-a3b-" + b.lower())
             self.assertEqual(qwen4_family.build_of_model_name("qwen4-35b-a3b-" + b.lower()), b)
+            self.assertEqual(qwen4_family.build_of_model_name("qwen4-35b-a3b-abliterated-" + b.lower()), b)
+            self.assertIsNone(qwen4_family.build_of_model_name("other-model-" + b.lower()))
             self.assertTrue(qwen4_family.is_gguf_build(b) and qwen4_family.is_qwen4_model_path(name))
             self.assertEqual(qwen4_family.gguf_files_of(True, build=b)[0], name)
+        self.assertEqual(qwen4_fit.build_of_model_name("qwen4-35b-a3b-abliterated-balanced"), "Balanced")
         self.assertEqual(len({qwen4_family.gguf_trunk_view(b) for b in qwen4_family.GGUF_BUILDS}), 6)
         self.assertEqual(qwen4_family.gguf_trunk_view("UD-Q4_K_XL"), qwen4_family.GGUF_TRUNK_VIEW)          # an earlier install is still found
         self.assertEqual(qwen4_fit.GGUF_QUANT_NAMES, qwen4_family.GGUF_BUILDS)

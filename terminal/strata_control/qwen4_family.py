@@ -990,7 +990,7 @@ def build_of_model_name(model_name: str | None) -> str | None:
     if low == FAMILY:
         return DEFAULT_BUILD
     for b in ALL_BUILDS:
-        if low == TAG + b.lower():
+        if low == TAG + b.lower() or (low.startswith(TAG) and low.endswith("-" + b.lower())):
             return b
     return None
 

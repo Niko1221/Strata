@@ -460,8 +460,10 @@ def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: 
 
 def build_of_model_name(model_name: str | None) -> str | None:
     low = str(model_name or "").lower()
+    tag = f"{FAMILY}-"
     for b in ORDER:
-        if low == f"{FAMILY}-{b.lower()}":
+        bl = b.lower()
+        if low == tag + bl or (low.startswith(tag) and low.endswith("-" + bl)):
             return b
     return ORDER[0] if low == FAMILY else None
 
