@@ -1,0 +1,8 @@
+[strata] card roles: Main GPU 3, Helper GPU 0, Helper GPU 1, Helper GPU 2 (numbers as nvidia-smi gives them)
+[strata] layer split across GPUs [0, 1, 2, 3] (auto)
+[strata] loading the most-used experts into RAM (up to 102 GiB; the rest are read from the model files as needed) and locking part of them for the GPU.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] filling the GPU's expert cache (5632 experts, 27.39 GiB of VRAM) ...
+[strata] almost ready ...
+[strata] note: 1738 MiB of VRAM free with the model loaded. If this AMD card also drives your desktop and the desktop or apps crash after the start (the driver moves the expert cache to RAM and the OOM killer ends the session), keep more VRAM free: ./setup.sh --vram-reserve-mib 3072 (remembered; the expert cache gets 2.3 GB less, a few % of speed)
+ready: http://127.0.0.1:8081/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 262144 tokens, images on)
