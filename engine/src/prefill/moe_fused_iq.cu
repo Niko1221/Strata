@@ -3435,13 +3435,26 @@ bool kq_on() {
     // Round 0215 (STRIX-FIT): on a Strix Halo (gfx1151) under Windows the K-quant experts of UD-Q4_K_XL (Q4_K / Q5_K gate/up, Q5_1 / Q8_0 down)
     // take the fused matrix-core kernels (the F16 ones with STRATA_PF_F16=1, which the gfx1151 prompt set turns on) by default.
     // STRATA_PF_FUSED_KQ=0 or STRATA_GFX1151_DEFAULTS=0 keeps the earlier route.
-    const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
-    if (off != nullptr && off[0] == '0') return false;
+    // kq_on() is asked per layer and prompt chunk: the device answer is read once per device (0 unknown, else 1 + answer), as 0.1.75.1's whole-answer
+    // cache did, and not with a cudaGetDeviceProperties on every call.
+    static const bool gfx1151_off = [] {
+        const char* off = std::getenv("STRATA_GFX1151_DEFAULTS");
+        return off != nullptr && off[0] == '0';
+    }();
+    if (gfx1151_off) return false;
+    static std::atomic<int> per_dev[64] = {};
     int dev = 0;
-    cudaDeviceProp prop;
-    if (cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
-        return strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
-    cudaGetLastError();
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    int cached = per_dev[dev].load(std::memory_order_relaxed);
+    if (cached == 0) {
+        cudaDeviceProp prop;
+        bool is1151 = false;
+        if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) is1151 = strata::kernels::gfx_arch_is_gfx1151(prop.gcnArchName);
+        else cudaGetLastError();
+        cached = 1 + (is1151 ? 1 : 0);
+        per_dev[dev].store(cached, std::memory_order_relaxed);
+    }
+    return cached == 2;
 #endif
 #endif
     return false;
