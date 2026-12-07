@@ -2506,6 +2506,7 @@ static int dense_i8_tc_cpasync_mode(const void* w, const void* xq, int n_in) {
 #endif
 }
 
+#if !defined(__HIPCC__)
 // 512-col double-buffered coalesced cp.async.cg Q8_0 INT8 TC kernel for T <= 8 (n_in % 512 == 0, 16B-aligned w & xq).
 // Eliminates tid<16 stride-rbytes scattered tail loads, uses 4x fewer barriers than k256, and unrolls (b_even, b_odd)
 // with 32-bit aligned SMEM + __funnelshift_r (hits 1,528 GB/s = 96% of RTX 5090 GDDR7 peak!).
@@ -2696,16 +2697,19 @@ dense_i8_tc_q8_multi_k512_kernel(DenseI8TcQ8MultiArgs args, const uint8_t* __res
     }
     dense_i8_tc_q8_k512_body(w, x_bytes, y, n_in, n_out, T, local_bid * 16);
 }
+#endif
 
 static bool dense_i8_tc_k512_ok() {
 #if !defined(__HIPCC__)
-    static const bool env_on = [] {
+    static const int env_mode = [] {
         const char* e = std::getenv("STRATA_DENSE_I8_TC_K512");
-        return !(e != nullptr && e[0] == '0');
+        if (e == nullptr || e[0] == '\0') return -1;
+        return e[0] == '0' ? 0 : 1;
     }();
-    if (!env_on) return false;
+    if (env_mode == 0) return false;
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    if (env_mode < 0 && !strata::nv8211_device(dev)) return false;
     static std::atomic<int> ready[64];
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
@@ -2746,11 +2750,13 @@ bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, fl
         const char* e = std::getenv("STRATA_Q8_SMEM");
         return !(e != nullptr && e[0] == '0');
     }();
+#if !defined(__HIPCC__)
     if (q8_smem && ggml_type == kTypeQ8_0 && T <= 8 && (n_in % 512) == 0 &&
         (((uintptr_t) w & 15u) == 0) && (((uintptr_t) xq & 15u) == 0) && dense_i8_tc_k512_ok()) {
         dense_i8_tc_q8_k512_kernel<<<grid, 256, 0, s>>>(w, reinterpret_cast<const uint8_t*>(xq), y, n_in, n_out, T);
         return cudaGetLastError() == cudaSuccess;
     }
+#endif
     if (q8_smem && ggml_type == kTypeQ8_0 && (n_in % 256) == 0 && (((uintptr_t) w & 15u) == 0)) {
         const int cpmode = dense_i8_tc_cpasync_mode(w, xq, n_in);
         if (cpmode == 2 && (T <= 8 || STRATA_VERIFY_MAX_T > 8)) {
