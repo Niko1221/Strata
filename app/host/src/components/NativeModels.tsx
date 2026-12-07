@@ -372,8 +372,10 @@ export function NativeProgress({ job, label }: {
     const running = job.state === 'running', stoppable = ['install', 'load', 'pictures', 'autotune', 'recheck'].includes(job.kind);
     const kindTitle = job.kind === 'install' ? (label ? tr('Preparing {0}', [label]) : 'Preparing your model') : job.kind === 'load' ? 'Loading model' : job.kind === 'pictures' ? 'Downloading the picture files' : job.kind === 'autotune' || job.kind === 'recheck' ? 'Tuning your model' : 'Engine operation';
     const step = job.kind === 'install' ? (job.result?.install?.label ?? (download && /^5\//.test(job.result?.install?.step ?? '') ? stageText(installStage(job.result?.install)) : installStepLabel(job.result?.install?.step))) : job.summary;
-    const percent = download && Number.isFinite(download.percent) ? Math.max(0, Math.min(100, Number(download.percent))) : null;
-    const numbers = [percent !== null ? `${Math.round(percent)}%` : '', download && Number.isFinite(download.done_gb) && Number.isFinite(download.total_gb) ? `${download.done_gb!.toFixed(1)} / ${download.total_gb!.toFixed(1)} GB` : '', eta].filter(Boolean).join(' · ');
+    /* #7742: files that are already on this PC (a local GGUF start) never move the figure: a bar at 0% and '0.0 / 12.1 GB' looked like a re-download that hangs. Until bytes or a step are reported the bar is the moving one and no figure is shown. */
+    const noFigure = !download || !(Number(download.done_gb) > 0 || Number(download.percent) > 0);
+    const percent = !noFigure && Number.isFinite(download.percent) ? Math.max(0, Math.min(100, Number(download.percent))) : null;
+    const numbers = noFigure ? '' : [percent !== null ? `${Math.round(percent)}%` : '', download && Number.isFinite(download.done_gb) && Number.isFinite(download.total_gb) ? `${download.done_gb!.toFixed(1)} / ${download.total_gb!.toFixed(1)} GB` : '', eta].filter(Boolean).join(' · ');
     const words = tr(step || kindTitle);
     return <section className="st-card native-progress" aria-live="polite" data-state={job.state}>
         <div className="native-progress__row">
