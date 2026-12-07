@@ -64,11 +64,12 @@ using namespace strata::q4lite;
 namespace {
 struct Opts {
     std::string model, ple, ids_csv, ids_file, jobs, out, capture_dir, mtp, prompts;
-    std::string draft_kind, dflash2, draft_vocab, draft_tap, lookup_sizes;
+    std::string draft_kind, dflash2, draft_vocab, draft_tap, draft_fallback, lookup_sizes;
     float draft_conf = -1.0f;           // --draft-conf F (default 0.35 on sm_120 under STRATA_BW_Q4=1, else 0.0)
     int df2_tree_n = -1;                // --tree 0|1 or window width (-1 = auto 16 when bw::tree16_on else 8)
     int suffix_draft = 4;               // --suffix-draft N
     int draft_cap = 16;                 // --draft-cap N
+    bool draft_cap_set = false, spec_set = false;
     float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
     int mtp_vocab = 65536;
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
@@ -124,6 +125,7 @@ int ignored_flag_arity(const std::string& a) {
     static const struct { const char* f; int n; } tab[] = {
         {"--loop", 1}, {"--loop-file", 1}, {"--loop-adapter", 1}, {"--loop-passes", 1}, {"--loop-coda", 1}, {"--loop-direct-t1", 0},
         {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1},   // (--ple-io is a real flag since strp; --batch is --parallel's alias)
+        {"--draft-mtp-spec", 1}, {"--draft-rule", 1}, {"--draft-mtp-min-p", 1},
         {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0}, {"--no-mmap", 0}, {"--ple-ram", 0}};
     for (const auto& t : tab) if (a == t.f) return t.n;
     return -1;
@@ -190,14 +192,15 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--mtp") o.mtp = next();
         else if (a == "--draft") o.draft_kind = next();
         else if (a == "--draft-model" || a == "--dflash2") o.dflash2 = next();
-        else if (a == "--draft-vocab") o.draft_vocab = next();
+        else if (a == "--draft-vocab" || a == "--mtp-draft-vocab") o.draft_vocab = next();
+        else if (a == "--draft-fallback") o.draft_fallback = next();
         else if (a == "--draft-tap") o.draft_tap = next();
         else if (a == "--draft-conf") o.draft_conf = static_cast<float>(std::atof(next()));
-        else if (a == "--draft-cap") o.draft_cap = std::atoi(next());
+        else if (a == "--draft-cap" || a == "--mtp-max-t") { o.draft_cap = std::atoi(next()); o.draft_cap_set = true; }
         else if (a == "--tree") { const int v = std::atoi(next()); o.df2_tree_n = (v <= 0) ? 8 : (v == 1 ? 16 : std::min(16, std::max(2, v))); }
         else if (a == "--suffix-draft") o.suffix_draft = std::atoi(next());
         else if (a == "--lookup-sizes") o.lookup_sizes = next();
-        else if (a == "--spec") o.spec = std::atoi(next());
+        else if (a == "--spec") { o.spec = std::atoi(next()); o.spec_set = true; }
         else if (a == "--spec-eager") o.spec_eager = true;
         else if (a == "--spec-host") o.spec_host = true;   // the host-accept (sampling) cycle even for temperature 0: the test of the sampling path
         else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
@@ -323,11 +326,6 @@ int main(int argc, char** argv) {
     }
     // REVIEW-NV M3: the #8211 suffix index (8 ways + the 6-gram table) only with the switch on; otherwise the 0.1.75.1 index
     strata::spec::SuffixDrafter::set_v2_default(bw::enabled(o.device));
-    const bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
-    if (want_df2 && o.mtp.empty()) {
-        const uint64_t df2_res = q4_dflash2_reserve_mib(o.max_tokens, std::max(1, o.parallel));
-        if (o.vram_reserve_mb < df2_res) o.vram_reserve_mb = df2_res;
-    }
     // the CPU side of STRATA_RDNA23 in the shared code (ngram.cpp's row dedup reads strata::core::rdna23_cpu_active) follows this card's guard, as generate.cpp does it for strata
     if (gpu::rdna23_master_enabled() && !gpu::rdna23_check_device(o.device).active) strata::core::rdna23_cpu_gate().store(false, std::memory_order_release);
     if (o.mtp.empty() && !o.vram_reserve_set && gpu::rdna23_check_device(o.device).active) {
@@ -350,7 +348,11 @@ int main(int argc, char** argv) {
     }
 #endif
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
+#if defined(STRATA_USE_HIP)
     if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 version=%s\n", Q4LITE_VERSION); return 0; }
+#else
+    if (o.features) { std::printf("features vision=1 mtp=1 loop=1 parallel=1 serve=1 dflash2=1 version=%s\n", Q4LITE_VERSION); return 0; }
+#endif
     if (o.mtp_q4_selftest) { std::string rep; const bool ok = mtp_q4_selftest(o.device, rep); std::printf("%smtp-q4-selftest: %s\n", rep.c_str(), ok ? "PASS" : "FAIL"); return ok ? 0 : 1; }
     if (!o.encode_image.empty()) return encode_image_mode(o);
     if (o.model.empty()) { std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] (--ids ... | --jobs ... --out DIR | --info)\n"); return 2; }
@@ -429,6 +431,19 @@ int main(int argc, char** argv) {
     if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
     const Manifest& man = f.man();
     std::printf("model %s tier %s format %s geometry %s, %zu trunk tensors\n", man.model_name.c_str(), man.tier.c_str(), man.format.c_str(), man.geometry.c_str(), man.trunk.size());
+    bool want_df2 = !o.dflash2.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
+    if (want_df2 && (!o.loop_file.empty() || o.loop_passes >= 2)) {
+        std::fprintf(stderr, "q4lite: --loop: the DFlash2 drafter is off while the Loop runs\n");
+        want_df2 = false;
+    }
+    if (want_df2 && o.parallel > 1) {
+        std::fprintf(stderr, "strata-q4-lite: DFlash2 does not run with --parallel %d yet; falling back to %s\n",
+                     o.parallel, !o.mtp.empty() ? "MTP" : "batched decode");
+        want_df2 = false;
+    }
+    if (want_df2 && o.draft_fallback == "none" && !o.mtp.empty()) {
+        o.mtp.clear();
+    }
     if (!o.mtp.empty()) {   // CUDA and HIP
         // The drafter's scratch + KV, its weights and experts, the verify-window graphs and the engine's prefill workspace are allocated AFTER the experts took the card, so they come out of the VRAM reserve,
         // and the reserve of 1000 MiB above (measured with chunk 256 and a short context on a 12 GB RTX 3060) does not cover them once the chunk is 512 / 1024 or the context is 128K ("MTP init: cudaMalloc (MTP
@@ -453,6 +468,33 @@ int main(int argc, char** argv) {
                 res = std::max<uint64_t>(o.vram_reserve_mb, bw_res);
             }
             o.vram_reserve_mb = res;
+        }
+    }
+    if (want_df2 && !o.info) {
+        std::error_code df_ec;
+        const std::uintmax_t df_b = std::filesystem::file_size(o.dflash2, df_ec);
+        const uint64_t pack_mib = (!df_ec && df_b > 0) ? static_cast<uint64_t>((df_b + (1ull << 20) - 1) >> 20) : kDflash2DefaultPackMib;
+        if (o.mtp.empty()) {
+            uint64_t tot_b = 0;
+            const uint64_t free_b = q4_free_device_bytes(o.device, &tot_b);
+            uint64_t plan_free_mib = free_b >> 20;
+            if (o.vram_cap_mib > 0 && plan_free_mib > static_cast<uint64_t>(o.vram_cap_mib)) {
+                plan_free_mib = static_cast<uint64_t>(o.vram_cap_mib);
+            }
+            std::error_code fec;
+            const std::uintmax_t file_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, fec);
+            const Q4Dflash2Plan plan_d = q4_dflash2_plan(plan_free_mib, fec ? 0 : static_cast<uint64_t>(file_b >> 20),
+                                                         o.max_tokens, o.chunk_set, o.vram_reserve_mb, pack_mib,
+                                                         halo == 2 ? kHaloLazyPerTokenMib : 0.0);
+            for (const std::string& n : plan_d.notes) std::fprintf(stderr, "strata-q4-lite: note: %s\n", n.c_str());
+            o.max_tokens = plan_d.chunk;
+            if (plan_d.drop_df2) want_df2 = false;
+            else o.vram_reserve_mb = plan_d.reserve_mib;
+        } else {
+            const uint64_t extra_mib = q4_dflash2_extra_mib(o.max_tokens, pack_mib);
+            o.vram_reserve_mb += extra_mib;
+            std::fprintf(stderr, "strata-q4-lite: note: VRAM reserve +%llu MiB for DFlash2 beside MTP (now %llu MiB)\n",
+                         static_cast<unsigned long long>(extra_mib), static_cast<unsigned long long>(o.vram_reserve_mb));
         }
     }
     // STRATA_RDNA23's prefill stage buffer (q4_engine.cu ensure_pf_stage) is taken on the first prompt chunk, after the experts filled the card down to the reserve, so it
@@ -509,13 +551,13 @@ int main(int argc, char** argv) {
     }
     bool auto_embed_host = (total0 < (20ull << 30));
     if (auto_embed_host) {
-        // Keep embed_tokens on GPU on 12-16 GB cards when --dflash2 is requested (DFlash2 requires GPU-resident
-        // embed_tokens and reserves VRAM via q4_dflash2_reserve_mib) or when STRATA_NV_Q4/STRATA_BW_Q4 is active
-        // and the entire model fits in VRAM with >= 1.5 GiB headroom (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080).
+        // Keep embed_tokens on GPU on 16 GB cards when the entire model fits in VRAM with >= 1.5 GiB headroom
+        // (e.g. Compact.strata on 16 GB RTX 4080/4060 Ti/5080). On 12 GB or partial-VRAM runs, embed_tokens stays
+        // in pinned host memory (preserving 520 MiB VRAM for hot experts) and Q4Dflash2 reads its rows via UVA.
         std::error_code ef_ec;
         const std::uintmax_t ef_b = o.model.empty() ? 0 : std::filesystem::file_size(o.model, ef_ec);
-        if ((want_df2 && free0 >= (4ull << 30)) ||
-            (bw::enabled(o.device) && !ef_ec && ef_b > 0 && free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20))) {
+        const uint64_t eff_free0 = (o.vram_cap_mib > 0) ? std::min(free0, total0) : free0;
+        if ((want_df2 || bw::enabled(o.device)) && !ef_ec && ef_b > 0 && eff_free0 > static_cast<uint64_t>(ef_b) + (1536ull << 20)) {
             auto_embed_host = false;
         }
     }
@@ -542,6 +584,7 @@ int main(int argc, char** argv) {
     eo.kv_format = o.kv_format;
     eo.device = o.device;
     eo.capture = o.capture;
+    eo.warm_df2_windows = want_df2;
     if (o.serve || (o.jobs.empty() && !o.capture)) eo.logits_rows = 16;   // the serve loop and the generation modes ask for 1 row (a window: <= 16); the teacher-forced jobs keep max_tokens rows (a 256-row logits buffer is 254 MiB of VRAM)
     else if (!o.jobs.empty() && !o.capture && bw::enabled(o.device)) eo.logits_rows = std::min(o.max_tokens, 256);   // teacher-forced jobs use <= 160 rows; cap logits buffer so 2048/4096 chunks don't waste 2-4 GiB VRAM
     // --parallel N: batch slots (one per concurrent sequence); the Loop runs with one slot.  The logits buffer holds one row per slot for a batched decode step.
@@ -698,14 +741,25 @@ int main(int argc, char** argv) {
     }
     Q4Dflash2 df2;
     Q4Dflash2Runner df2_runner;
-    const bool use_df2 = want_df2;
-    const int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : (bw::tree16_on(o.device) ? 16 : 8);
-    const float eff_draft_conf = (o.draft_conf >= 0.0f) ? o.draft_conf : (bw::enabled(o.device) ? 0.35f : 0.0f);
+    bool use_df2 = want_df2;
+    int eff_df2_tree_n = (o.df2_tree_n > 0) ? o.df2_tree_n : (bw::tree16_on(o.device) ? 16 : (o.spec_set ? std::max(2, std::min(16, o.spec)) : 8));
+    if (o.draft_cap_set && o.draft_cap > 0) eff_df2_tree_n = std::max(2, std::min(eff_df2_tree_n, o.draft_cap));
+    const float eff_draft_conf = (o.draft_conf >= 0.0f) ? o.draft_conf : 0.35f;
     if (use_df2) {
-        if (!df2.load(o.dflash2, o.device, err)) { std::fprintf(stderr, "DFlash2 load: %s\n", err.c_str()); return 1; }
-        if (!df2.init(model, eng.stream(), err)) { std::fprintf(stderr, "DFlash2 init: %s\n", err.c_str()); return 1; }
-        if (!o.serve && !df2_runner.init(eng, df2, err)) { std::fprintf(stderr, "DFlash2 runner: %s\n", err.c_str()); return 1; }
-        std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+        bool df2_ok = df2.load(o.dflash2, o.device, err);
+        if (df2_ok && !o.draft_tap.empty()) df2.set_tap_style(o.draft_tap);
+        if (df2_ok) df2_ok = df2.init(model, eng.stream(), err);
+        if (df2_ok) df2_ok = df2_runner.init(eng, df2, err);
+        if (!df2_ok) {
+            std::fprintf(stderr, "strata-q4-lite: DFlash2 unavailable (%s); falling back to %s\n",
+                         err.c_str(), use_mtp ? "MTP" : "plain decode");
+            df2_runner.destroy();
+            df2.destroy();
+            use_df2 = false;
+            err.clear();
+        } else {
+            std::printf("%s (tree_n=%d, draft_conf=%.2f)\n", df2.report().c_str(), eff_df2_tree_n, eff_draft_conf);
+        }
     }
     if (!o.bench_win.empty()) {   // --bench-window N1,N2,..  [--reps R]: the cost of a graph verify window of N tokens (the greedy continuation of the first prompt, all accepted), in ms per window
         std::vector<int> ids = parse_ids(o.ids_csv);
@@ -822,6 +876,7 @@ int main(int argc, char** argv) {
         }
         if (use_df2) {
             sc.dflash2 = &df2;
+            sc.df2_runner = &df2_runner;
             sc.df2_tree_n = eff_df2_tree_n;
             sc.draft_conf = eff_draft_conf;
         }

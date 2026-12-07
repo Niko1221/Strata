@@ -86,7 +86,20 @@ def _installed_dflash2_configs(a) -> list[dict]:
         return []
     try:
         from strata_cli.launch.catalog import Catalog
-        return [c for c in Catalog().installed_configs() if c.get("path") and drafting.supported_model(c.get("model_name"))]
+        out = []
+        for c in Catalog().installed_configs():
+            if not c.get("path"):
+                continue
+            if drafting.supported_model(c.get("model_name")):
+                out.append(c)
+            elif drafting.is_qwen4_model(c.get("model_name")):
+                try:
+                    raw = json.loads(Path(c["path"]).read_text(encoding="utf-8-sig"))
+                    if drafting.normalize(raw.get("drafting")) == "dflash2":
+                        out.append(c)
+                except (OSError, ValueError):
+                    pass
+        return out
     except Exception:                                        # noqa: BLE001 - no answer is the generic fetch
         return []
 
@@ -128,13 +141,23 @@ def _inputs(a) -> dict:
     if str(backend or "").lower() == "cuda" and drafting.request_count(args, parallel) in drafting.SLOT_DRAFT_REQUESTS:     # (the card is only read for a start that could be in the class)
         sig = _signals(a, {"backend": backend, "archs": archs})
         slot_drafts = drafting.slot_drafts_by_default(mode, backend=backend, archs=archs, vram_mib=sig.get("vram_mib"), args=sig.get("args"), slots=parallel)   # the drafter is fetched before the start
+    is_q4 = drafting.is_qwen4_model(model_name, a.family, args=args, cfg=cfg)
+    if is_q4:
+        tier = drafting.is_qwen4_strata_tier(model_name, args=args, cfg=cfg, backend=backend)
+        mtp_here = True if cfg.get("qwen4_mtp") else (False if cfg else None)
+        blocked = (drafting.request_count(args, parallel) > 1) if tier else drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend)
+        eng = drafting.installed_qwen4_engine_exe(model_name, backend)
+    else:
+        mtp_here = drafting.mtp_ready(args) if cfg else None
+        blocked = drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts)
+        eng = None
     return {"mode": mode, "klass": drafting.card_class(archs), "model_name": model_name, "family": a.family, "data_dir": data,
-            "backend": backend, "archs": archs, "mtp_here": drafting.mtp_ready(args) if cfg else None,
+            "backend": backend, "archs": archs, "mtp_here": mtp_here,
             "pack": drafting.custom_pack(cfg), "tap": drafting.custom_tap(cfg),     # the config's own DFlash2 drafter (dflash2.pack / draft_model) and its tap style
-            "blocked": drafting.blocked_by(args, slots=parallel, named=drafting.normalize(mode) == "dflash2", backend=backend, slot_drafts=slot_drafts),
-            "slots_none": drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel),      # (False when the request count is not in the config: today's line)
-            "mtp_dropped": drafting.batch_mtp_dropped(drafting.merged_args(cfg), parallel,
-                                                      len(cfg["gpu"]) if isinstance(cfg.get("gpu"), list) and "--peer-device" not in args else 1)}
+            "blocked": blocked, "engine": eng,
+            "slots_none": False if is_q4 else drafting.slots_draft_nothing(drafting.merged_args(cfg), parallel),      # (False when the request count is not in the config: today's line)
+            "mtp_dropped": False if is_q4 else drafting.batch_mtp_dropped(drafting.merged_args(cfg), parallel,
+                                                                          len(cfg["gpu"]) if isinstance(cfg.get("gpu"), list) and "--peer-device" not in args else 1)}
 
 
 def _signals(a, want: dict) -> dict:
@@ -242,18 +265,26 @@ def run(a) -> int:
     want = _inputs(a)
     folder = want["data_dir"]
     sig = _signals(a, want)
+    is_q4 = drafting.is_qwen4_model(want["model_name"], want["family"], args=sig.get("args"))
     needed = drafting.needs_pack(**want, **sig) or drafting.needs_tuned(**want, **sig)       # (the tuned drafter is a download of its own, where the set and the card use it)
     tuned_needed = drafting.needs_tuned(**want, **sig)
-    mtp_needed = drafting.needs_mtp(**want, **sig) or (not needed and want["mtp_here"] is False and drafting.normalize(want["mode"]) != "off"
-                                                       and not drafting.intel_plain(want["backend"], want["model_name"])
-                                                       and drafting.decide(**want, **sig).drafter == "off")   # the start's safety net (runner.fetch_missing_drafter): never no drafter unless Off was chosen
+    mtp_needed = False if is_q4 else (
+        drafting.needs_mtp(**want, **sig) or (not needed and want["mtp_here"] is False and drafting.normalize(want["mode"]) != "off"
+                                              and not drafting.intel_plain(want["backend"], want["model_name"])
+                                              and drafting.decide(**want, **sig).drafter == "off")
+    )   # the start's safety net (runner.fetch_missing_drafter): never no drafter unless Off was chosen
     if a.drafting_command == "plan":
         decision = drafting.decide(**want, **sig)
-        support = drafting.hardware_support(want["backend"], want["archs"], want["model_name"])
+        if is_q4:
+            support = drafting.qwen4_hardware_support(want["backend"], want["archs"], want["model_name"], engine=want.get("engine"))
+            plan_exe = want.get("engine")
+        else:
+            support = drafting.hardware_support(want["backend"], want["archs"], want["model_name"])
+            plan_exe = drafting.installed_engine_exe(want["backend"])
         # serves: this computer's engine can run DFlash2 (the build has the code and the card is one it is made for); the app offers the choice only then
-        result = {**drafting_fetch.plan(folder, drafting.installed_engine_exe(want["backend"]), model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": MTP_FETCH_GB if mtp_needed else 0.0,
+        result = {**drafting_fetch.plan(folder, plan_exe, model_name=want["model_name"], backend=want["backend"], archs=want["archs"], **sig), "needed": needed, "tuned_needed": tuned_needed, "mtp_here": want["mtp_here"], "mtp_needed": mtp_needed, "mtp_gb": MTP_FETCH_GB if mtp_needed else 0.0,
                   "serves": drafting.ENGINE_SERVES_DFLASH2 and support.can_run, "drafter": decision.drafter,
-                  "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], **sig),
+                  "choice": drafting.choice_of(want["mode"], model_name=want["model_name"], family=want["family"], backend=want["backend"], archs=want["archs"], engine=want.get("engine"), **sig),
                   "split": bool(getattr(a, "_split", False)), "note": decision.note, "line": drafting.summary_line(decision), "support": support.level, "support_line": support.line}
         if result["split"]:                                # the Terminal's words for the same plan (runner.drafting_plan_line)
             from strata_control import split_engine as SE
@@ -293,7 +324,7 @@ def run(a) -> int:
         if out is None:                                    # (a set with a tuned drafter, and nothing answered: an explicit fetch says so)
             offline = drafting_fetch.OfflineError("There is no internet connection, so the DFlash2 drafter can't be downloaded now.")
             offline.files_note = drafting_fetch.offline_files_note(folder, tuned=drafting.tuned_applies(want["backend"], want["model_name"], want["archs"], **sig),
-                                                                  variant=drafting.tuned_variant(want["backend"], want["model_name"]))
+                                                                  variant=drafting.tuned_variant(want["backend"], want["model_name"]), qwen4=is_q4)
             raise offline
     except (drafting_fetch.DraftingError, acquisition.AcquisitionRefused) as exc:
         note = getattr(exc, "files_note", "")                # D1: the exact file(s) to copy in by hand, when offline

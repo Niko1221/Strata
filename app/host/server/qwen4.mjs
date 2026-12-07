@@ -32,10 +32,10 @@ export const QWEN4_MTP_KEY = 'qwen4_mtp';
 export const QWEN4_MTP_MODE_KEY = 'qwen4_mtp_mode';
 export const QWEN4_MTP_MODES = ['auto', 'on', 'off'];
 export const QWEN4_MTP_FILE = 'Qwen4-35B-A3B-MTP.strata';
-/** The Draft layer choice of a saved Qwen4 run config as the menu says it: off (the app's own switch, mtp false), on (forced) or auto. */
-export const qwen4MtpChoice = config => config?.mtp === false ? 'off' : (config?.mtp === true || config?.[QWEN4_MTP_MODE_KEY] === 'on') ? 'on' : 'auto';
-/** What to write into a run config for a choice: off = the app's switch false, on = switch true and mode on, auto = neither (the engine decides). */
-export const qwen4MtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true, [QWEN4_MTP_MODE_KEY]: 'on' } : { mtp: null, [QWEN4_MTP_MODE_KEY]: null };
+/** The Draft layer choice of a saved Qwen4 run config as the menu says it: off (the app's own switch, mtp false), dflash2, on (forced) or auto. */
+export const qwen4MtpChoice = config => config?.mtp === false ? 'off' : String(config?.drafting ?? '').toLowerCase() === 'dflash2' ? 'dflash2' : (config?.mtp === true || config?.[QWEN4_MTP_MODE_KEY] === 'on') ? 'on' : 'auto';
+/** What to write into a run config for a choice: off = the app's switch false, on = switch true and mode on, dflash2 = opt-in DFlash2 drafter, auto = neither (the engine decides). */
+export const qwen4MtpPatch = choice => choice === 'off' ? { mtp: false } : choice === 'on' ? { mtp: true, [QWEN4_MTP_MODE_KEY]: 'on' } : choice === 'dflash2' ? { drafting: 'dflash2', mtp: null, [QWEN4_MTP_MODE_KEY]: null } : { mtp: null, [QWEN4_MTP_MODE_KEY]: null };
 /** Loop (2 steps), OFF by default (owner): the model's recurrent-depth adapter, a 147 MB file (terminal/strata_control/qwen4_family.py LOOP_FILE, LOOP_CONFIG_KEY, ENGINE_FILE_FLAGS["loop"],
  *  ENGINE_LOOP_STEPS_FLAG, ENGINE_LOOP_CODA_FLAG, ENGINE_LOOP_DIRECT_FLAG, LOOP_STEPS). Shown only for Qwen4-35B-A3B with Strata's own quantization. ON = the run config's `qwen4_loop` holds the file's path and
  *  the engine's arguments carry `--loop-adapter FILE --loop-passes 2 --loop-coda universal|compact` (Q4-LOOP's real flags; the coda is compact ONLY for the Compact build); OFF = none of them.

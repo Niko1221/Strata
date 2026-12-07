@@ -97,6 +97,32 @@ def engine_reads_pictures(exe: str | None, cfg: dict | None = None) -> bool:
     return str((features(exe, cfg) or {}).get("vision")) == "1"
 
 
+def _resolve_exe_path(exe: str | None, cfg: dict | None = None) -> str | None:
+    cand = exe or (cfg or {}).get("exe")
+    if not cand:
+        return None
+    text = str(cand)
+    try:
+        from strata_control import engine_component as ec
+        if ec.is_reference(text):
+            resolved = ec.resolve_reference(text)
+            return str(resolved) if resolved and Path(resolved).is_file() else None
+    except Exception:                                       # noqa: BLE001
+        pass
+    return text if Path(text).is_file() else None
+
+
+def engine_reads_dflash2(exe: str | None, cfg: dict | None = None) -> bool | None:
+    """Does the standalone `strata-q4-lite` binary report `dflash2=1` in `--features`?
+    Returns True when reported, False when an existing binary lacks `dflash2=1` (or rejects `--features`),
+    and None when no binary file is present on disk to probe."""
+    resolved = _resolve_exe_path(exe, cfg)
+    if not resolved:
+        return None
+    feats = features(resolved, cfg)
+    return bool(feats and str(feats.get("dflash2")) == "1")
+
+
 def _model_of(args: list) -> str | None:
     from strata_control import qwen4_family
     return qwen4_family.model_arg(args)                  # --model (a .strata build) or --native (the GGUF build's trunk view)
@@ -204,10 +230,17 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         for path in qwen4_family.required_files_missing(args):          # what the model cannot start without: said plainly (the engine would only say "cannot open")
             print(f"[strata] Qwen4-35B-A3B: {MISSING_REQUIRED_NOTE.format(Path(path).name)}", flush=True)
     mtp = cfg.get(qwen4_family.MTP_CONFIG_KEY)
+    df2_active = any(args[i] == "--draft" and i + 1 < len(args) and args[i + 1] == "dflash2" for i in range(len(args)))
     if draft_layer_off(cfg):                                            # the draft layer is OFF (the app's switch "mtp": false, or the mode word): authoritative over a sidecar key or flags an earlier On left behind
         mtp = None
-        if any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
+        if df2_active:
+            from strata_control import drafting
+            args = _without(drafting.strip_draft_flags(args), ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+            df2_active = False
+        elif any(f in args for f in ("--mtp", "--spec-min-p", "--batch-mtp")):
             args = _without(args, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp")) + qwen4_family.GGUF_PLAIN_SPEC
+    if df2_active:
+        mtp = None
     if mtp and str(cfg.get(qwen4_family.MTP_MODE_KEY) or "auto").lower() != "off":
         gone = qwen4_family.mtp_files_missing(mtp, gguf=qwen4_family.is_gguf_build(build), metal=metal or be == "metal")       # the Metal engine reads mtp-q2_0.gguf beside the runtime folder, whatever the build is
         if gone:                                                        # a derived file setup marked done is not there any more (deleted, cleaned, moved): the optional layer is left out, the model starts
@@ -222,7 +255,13 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
         mtp = None
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     if qwen4_family.loop_drops_mtp(build, be, loop_file and Path(str(loop_file)).is_file() and loop_file):       # the GGUF build's Loop is on: no --mtp (Q4-LOOP has not run the drafter with the Loop on this engine yet)
-        had = "--mtp" in args or bool(mtp)
+        had = "--mtp" in args or bool(mtp) or df2_active
+        if df2_active:
+            from strata_control import drafting
+            args = drafting.strip_draft_flags(args)
+            df2_active = False
+            if announce:
+                drafting.remember_note(drafting.NOT_HERE)
         args = _without(args, ("--mtp", "--spec", "--spec-min-p")) + qwen4_family.GGUF_PLAIN_SPEC
         mtp = None
         if had and announce:
@@ -492,13 +531,15 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     pictures_ok = bool(wants_pictures and qwen4_family.vision_ready(build, cfg.get("backend")) and engine_reads_pictures(exe, cfg))
     if wants_pictures and not pictures_ok and announce:
         print(f"[strata] {NO_IMAGES_NOTE}", flush=True)                 # the model loads and answers text: one line, never a refused start
+    df2_cap = engine_reads_dflash2(exe, cfg) if str(cfg.get("backend") or "cuda").lower() == "cuda" else False
     known = {k: v for k, v in qwen4_family.STRATA_SERVE_FLAGS.items()
              if k not in qwen4_family.STRATA_SERVE_GATED
              or (k in qwen4_family.PARALLEL_FLAGS and qwen4_family.parallel_offered(build, cfg.get("backend")))
              or (k == "--ram-reserve-mib" and qwen4_family.ram_reserve_flag_ready())
              or (k == qwen4_family.VISION_RESERVE_FLAG and pictures_ok and str(cfg.get("backend") or "cuda").lower() == "cuda" and qwen4_family.engine_has("vision"))      # the person's own value; CUDA only (a Mac never gets it)
              or (k == qwen4_family.STRATA_KV_FLAG and qwen4_family.strata_kv_flag_ready() and qwen4_family.kv_flag_wanted(cfg.get("backend")))      # --kv only when the host takes it and this is not a Mac (Metal ignores it)
-             or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
+             or (k in qwen4_family.STRATA_VISION_FLAGS and pictures_ok)
+             or (k in qwen4_family.STRATA_DFLASH2_FLAGS and df2_cap is True)}      # --vision FILE only when the table says so AND the engine says vision=1 to `--features` (an older engine exits 2: no pictures, never a failed start)
     while i < len(args):
         a = args[i]
         if a in known:
@@ -535,9 +576,57 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
                 print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
     loop_file = cfg.get(qwen4_family.LOOP_CONFIG_KEY)
     loop_on = qwen4_family.loop_drops_mtp(build, cfg.get("backend"), loop_file and Path(str(loop_file)).is_file() and loop_file)
-    if loop_on and ("--mtp" in out or cfg.get(qwen4_family.MTP_CONFIG_KEY)):      # Loop on: the standalone host turns the draft layer off itself, so the start does not send both
+    want_df2 = str(cfg.get("drafting") or "").strip().lower() == "dflash2" and not draft_layer_off(cfg)
+    df2_on = False
+    if want_df2:
+        from strata_control import drafting
+        out = _without(out, ("--mtp",))
+        if loop_on:
+            out = _without(out, (*qwen4_family.STRATA_DFLASH2_FLAGS, "--spec"))
+            if announce:
+                drafting.remember_note(drafting.NOT_HERE)
+                print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
+        elif df2_cap is False:
+            out = _without(out, qwen4_family.STRATA_DFLASH2_FLAGS)
+            have_mtp = bool(cfg.get(qwen4_family.MTP_CONFIG_KEY) and Path(str(cfg.get(qwen4_family.MTP_CONFIG_KEY))).is_file())
+            be_low = str(cfg.get("backend") or "cuda").lower()
+            why = drafting.NOT_THIS_CARD if be_low != "cuda" else drafting.NOT_SERVED
+            if announce:
+                drafting.remember_note(why)
+                print(f"[strata] {drafting.line('mtp' if have_mtp else 'off', why)}", flush=True)
+        else:
+            backend, archs = drafting.hardware_for(cfg.get("backend"))
+            dev_arg = out[out.index("--device") + 1] if "--device" in out[:-1] else None
+            vram_gib = qwen4_family.card_vram_gib(dev_arg) if backend == "cuda" else None
+            vram_mib = vram_gib * 1024.0 if vram_gib else None
+            explicit_par = _requested_parallel(out, cfg)
+            resolved_exe = _resolve_exe_path(exe, cfg)
+            shaped = {**cfg, "args": out, **({"user_args": mine} if mine else {})}
+            decision = drafting.apply(
+                shaped,
+                data_dir=drafting.data_dir_of(out) or drafting.default_data_dir(),
+                backend=backend,
+                archs=archs,
+                vram_mib=vram_mib,
+                slots=explicit_par if isinstance(explicit_par, int) and explicit_par > 1 else 0,
+                engine=resolved_exe,
+            )
+            out = shaped["args"]
+            df2_on = decision.drafter == "dflash2"
+            if announce:
+                drafting.remember_note(decision.note)
+                if decision.note:
+                    print(f"[strata] {drafting.line(decision.drafter, decision.note)}", flush=True)
+                elif decision.flags:
+                    conf_s = out[out.index("--draft-conf") + 1] if "--draft-conf" in out[:-1] else "-"
+                    print(f"[strata] drafting: DFlash2 alone ({' '.join(decision.flags[:2])}, --draft-conf {conf_s})", flush=True)
+                if decision.vocab:
+                    print(f"[strata] drafting: {decision.vocab}", flush=True)
+    if df2_on:
+        pass
+    elif loop_on and ("--mtp" in out or cfg.get(qwen4_family.MTP_CONFIG_KEY)):      # Loop on: the standalone host turns the draft layer off itself, so the start does not send both
         out = _without(out, ("--mtp", "--spec"))
-        if announce:
+        if announce and not want_df2:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_MTP_NOTE}", flush=True)
     elif not qwen4_family.mtp_ready(build or qwen4_family.DEFAULT_BUILD, cfg.get("backend")):
         out = _without(out, ("--mtp", "--spec"))                        # an engine that does not take the draft layer: the flags never reach it (exit 2)
@@ -549,7 +638,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
             elif announce:
                 print(f"[strata] Qwen4-35B-A3B: the draft layer file {mtp} is not there, so the model starts without it", flush=True)
     if draft_layer_off(cfg):                                            # the draft layer is OFF: authoritative over the sidecar key and any --mtp / --spec an earlier On left in the arguments
-        out = _without(out, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp"))
+        out = _without(out, ("--mtp", "--spec", "--spec-min-p", "--batch-mtp", *qwen4_family.STRATA_DFLASH2_FLAGS))
     if not cfg.get(qwen4_family.LOOP_CONFIG_KEY):                       # Loop is OFF (no key): no Loop flag of either spelling reaches the engine
         out = _without(out, qwen4_family.ALL_LOOP_FLAGS)
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
@@ -636,10 +725,14 @@ def _with_parallel(out: list, cfg: dict, build, *, announce: bool = True) -> lis
     except (TypeError, ValueError):
         ctx = None
     vram = qwen4_family.card_vram_gib(device) if cfg.get("backend") in (None, "cuda") else None
+    df2_active = any(out[i] == "--draft" and i + 1 < len(out) and out[i + 1] == "dflash2" for i in range(len(out)))
     if asked is None:                                                    # nobody chose: the measured rule for this card and context (1 on a card it cannot read, and on AMD: not measured)
-        asked = qwen4_family.parallel_for(build, vram, ctx, False, backend=cfg.get("backend"))
-        if announce and asked > 1:
-            print(f"[strata] Qwen4-35B-A3B: {asked} requests at once (what this card holds at {int(ctx or qwen4_family.qwen4_fit.DEFAULT_CONTEXT) // 1024}K context; Concurrent requests changes it)", flush=True)
+        if df2_active:
+            asked = 1
+        else:
+            asked = qwen4_family.parallel_for(build, vram, ctx, False, backend=cfg.get("backend"))
+            if announce and asked > 1:
+                print(f"[strata] Qwen4-35B-A3B: {asked} requests at once (what this card holds at {int(ctx or qwen4_family.qwen4_fit.DEFAULT_CONTEXT) // 1024}K context; Concurrent requests changes it)", flush=True)
     elif announce:
         note = qwen4_family.parallel_note(build, asked, vram, ctx)
         if note:

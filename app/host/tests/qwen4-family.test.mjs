@@ -766,3 +766,20 @@ test('qwen4 Effort saved from the settings writes the level and the thinking swi
   assert.deepEqual(qwen4EffortPatch(null), { effort: null, thinking: null });
   for (const word of ['off', 'low', 'high', 'xhigh']) assert.equal(qwen4EffortChoice(qwen4EffortPatch(word)), word);
 });
+
+test('qwen4 opt-in DFlash2 choice is gated on dflash2_ready and round-trips cleanly', async () => {
+  const { validateNativeSettings } = await import('../server/native-settings.mjs');
+  assert.equal(qwen4MtpChoice({ drafting: 'dflash2' }), 'dflash2');
+  assert.equal(qwen4MtpChoice({ drafting: 'dflash2', mtp: false }), 'off', 'explicit Off still wins');
+  assert.equal(qwen4MtpChoice({ drafting: 'off' }), 'auto', 'setup default drafting:off still reads as Auto');
+  assert.deepEqual(qwen4MtpPatch('dflash2'), { drafting: 'dflash2', mtp: null, qwen4_mtp_mode: null });
+  assert.deepEqual(validateNativeSettings({ q4_mtp: 'dflash2' }), { q4_mtp: 'dflash2' });
+  assert.throws(() => validateNativeSettings({ q4_mtp: 'unknown' }));
+  const models = src('src/components/NativeModels.tsx');
+  assert.match(models, /q4Dflash2Ready = !!q4 && q4\.dflash2_ready === true/);
+  assert.match(models, /draftLayerChoices = q4Dflash2Ready \? \['auto', 'on', 'dflash2', 'off'\] : \['auto', 'on', 'off'\]/);
+  const settings = src('src/components/NativeSettings.tsx');
+  assert.match(settings, /dflash2Ready=\{q4Size\?\.qwen4\?\.dflash2_ready === true\}/);
+  assert.match(src('src/lib/native.ts'), /dflash2_ready\?:boolean;/);
+  assert.match(src('server/native-control.mjs'), /next\.drafting='off'/, 'switching away from DFlash2 restores setup default');
+});
