@@ -405,6 +405,25 @@ class StrataServe(unittest.TestCase):
         for flag in F.ALL_LOOP_FLAGS:
             self.assertNotIn(flag, off)
 
+    def test_ple_io_reaches_cuda_and_hip_without_changing_the_default(self):
+        for backend in (None, "cuda", "hip"):
+            for mode in ("auto", "direct", "mmap", "ram"):
+                cfg = {**self.CFG, "backend": backend, "args": [*self.CFG["args"], "--ple-io", mode]}
+                with self.subTest(backend=backend, mode=mode):
+                    args = server.engine_args(cfg, "C:/engine/strata-q4-lite.exe", announce=False)
+                    self.assertEqual(args[args.index("--ple-io") + 1], mode)
+        for backend in ("sycl", "metal"):
+            cfg = {**self.CFG, "backend": backend, "args": [*self.CFG["args"], "--ple-io", "mmap"]}
+            with self.subTest(backend=backend):
+                self.assertNotIn("--ple-io", K.strata_engine_args(cfg, "C:/engine/strata-q4-lite.exe", announce=False))
+        self.assertNotIn("--ple-io", server.engine_args(self.CFG, "C:/engine/strata-q4-lite.exe", announce=False))
+
+    def test_ple_io_user_args_override_generated_args(self):
+        cfg = {**self.CFG, "args": [*self.CFG["args"], "--ple-io", "ram"], "user_args": ["--ple-io", "direct"]}
+        args = server.engine_args(cfg, "C:/engine/strata-q4-lite.exe", announce=False)
+        self.assertEqual(args.count("--ple-io"), 1)
+        self.assertEqual(args[args.index("--ple-io") + 1], "direct")
+
     def test_the_sidecar_key_becomes_mtp_and_spec_two(self):
         with tempfile.TemporaryDirectory() as d:
             mtp = Path(d) / F.MTP_FILE
