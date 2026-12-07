@@ -13895,7 +13895,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "gpu-strixhalo-q4",
-   "note": "HIP opt-in for Strix Halo (gfx1151, 40 CUs, integrated APU) Qwen4 optimization stack; off by default and refused on any other GPU.",
+   "note": "Opt-in (any value but 0/false/off/no) for the Strix Halo (Radeon 8060S, gfx1151, 40 CUs / 20 WGPs, integrated) Qwen4 speed paths of strata-q4-lite and strata (HIP only). Off by default; refused with one stderr line on every other card (a 32-CU 8050S included) and on any machine where another GPU is visible to strata. Fast form (without STRATA_HALO_Q4_EXACT): faster prompt and decode with lossy int8 / Q8_1 parts; see docs/STRIX_HALO.md for the golden numbers per build.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -14230,7 +14230,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "gpu-strixhalo-q4",
-   "note": "With STRATA_HALO_Q4=1, keeps only bit-exact / lossless Strix Halo Qwen4 optimizations.",
+   "note": "With STRATA_HALO_Q4=1: the lossless parts only. Same greedy answers as the switch off (checked: golden KL 0.000000 over 36 probes per build, identical greedy ids for short, 8K, 32K and 64K prompts, plain and MTP); NOT shown bitwise on the logits. Parts that are on in this form and swap a kernel for one with the same sums: file-form S8 GEMV / HC read in place of the packed S8 copies, grouped MoE for verify windows of 4+ rows (STRATA_HALO_Q4_WIN_GRP), the register-direct int8 expert kernel (DIRX, DIR_WIRE), dense_gemm_reuse for N >= 16, batched GDN / QSA mixers, 1-graph verify and MTP rounds, the MTP drafter at 8 / 4 bits (drafts only; the target verifies), unlocked PLE mmap on small-RAM Windows, zero-copy GTT experts. Bisect with STRATA_HALO_Q4_<SUB>=0.",
    "retire_after": "",
    "retired_in": ""
   },
