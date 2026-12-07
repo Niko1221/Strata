@@ -2480,8 +2480,8 @@ __global__ void __launch_bounds__(32) route_and_plan_256x8_t1_kernel(
     const int32_t* res_, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob,
     int32_t* pl_, long long capx, volatile uint32_t* plan_err) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();   // after the wait (REVIEW-NV S4): a successor's pre-wait part never overlaps the GEMV two launches back
     const float* STRATA_PDL_RESTRICT logits = logits_;
     int32_t* STRATA_PDL_RESTRICT ids = ids_;
     float* STRATA_PDL_RESTRICT weights = weights_;
@@ -2525,8 +2525,8 @@ __global__ void __launch_bounds__(128) route_and_plan_256x8_m4_kernel(
     const int32_t* res_, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob,
     int32_t* pl_, long long capx, volatile uint32_t* plan_err) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();   // after the wait (REVIEW-NV S4): a successor's pre-wait part never overlaps the GEMV two launches back
     const float* STRATA_PDL_RESTRICT logits = logits_;
     int32_t* STRATA_PDL_RESTRICT ids = ids_;
     float* STRATA_PDL_RESTRICT weights = weights_;
@@ -2606,8 +2606,8 @@ __global__ void __launch_bounds__(256) route_and_plan_256x8_m8_kernel(
     const int32_t* res_, const uint8_t* cache_base,
     const unsigned long long* slot_off, long long blob,
     int32_t* pl_, long long capx, volatile uint32_t* plan_err) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();   // after the wait (REVIEW-NV S4): a successor's pre-wait part never overlaps the GEMV two launches back
     const float* STRATA_PDL_RESTRICT logits = logits_;
     int32_t* STRATA_PDL_RESTRICT ids = ids_;
     float* STRATA_PDL_RESTRICT weights = weights_;
@@ -3539,23 +3539,30 @@ bool route_and_plan_256x8_supported() {
     if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess) return false;
     return major >= 7;   // __match_any_sync: Volta and newer (Pascal and HIP keep the two-launch path)
 }
+// #8211 launches the fused router/plan kernels with the PDL attribute; a card outside the #8211 table (strata/core/nv8211.hpp: STRATA_NV8211=0, the
+// architecture's off switch, an unmeasured sm_120 SKU) keeps the released plain launch (REVIEW-NV M4)
+template <class Kern, class... Args>
+static void launch_router_plan(Kern kernel, dim3 grid, dim3 block, cudaStream_t st, Args... args) {
+    if (strata::nv8211_current()) launch_pdl(kernel, grid, block, 0, st, args...);
+    else kernel<<<grid, block, 0, st>>>(args...);
+}
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
                           const unsigned long long* slot_off, long long blob, int32_t* plan,
                           long long capx, void* stream, uint32_t* plan_err) {
     cudaStream_t st = (cudaStream_t) stream;
     if (n_tok == 1) {
-        launch_pdl(route_and_plan_256x8_t1_kernel, dim3(1), dim3(32), 0, st,
+        launch_router_plan(route_and_plan_256x8_t1_kernel, dim3(1), dim3(32), st,
                    logits, ids, weights, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     } else if (n_tok <= 4) {
-        launch_pdl(route_and_plan_256x8_m4_kernel, dim3(1), dim3(32, n_tok), 0, st,
+        launch_router_plan(route_and_plan_256x8_m4_kernel, dim3(1), dim3(32, n_tok), st,
                    logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
     } else if (n_tok <= 8) {
-        launch_pdl(route_and_plan_256x8_m8_kernel, dim3(1), dim3(32, n_tok), 0, st,
+        launch_router_plan(route_and_plan_256x8_m8_kernel, dim3(1), dim3(32, n_tok), st,
                    logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #if STRATA_VERIFY_MAX_T >= 16
     } else {
-        launch_pdl(route_and_plan_256x8_w64_kernel, dim3(1), dim3(32, 16), 0, st,
+        launch_router_plan(route_and_plan_256x8_w64_kernel, dim3(1), dim3(32, 16), st,
                    logits, ids, weights, n_tok, res_layer, cache_base, slot_off, blob, plan, capx, (volatile uint32_t*) plan_err);
 #endif
     }
