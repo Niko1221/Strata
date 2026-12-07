@@ -25,7 +25,7 @@ const listing = root => { const out = {}; const walk = dir => { for (const e of 
  * layout 'normal'   everything under <data>/models/<tag>, <data>/packs, <data>/mtp (what the app's own download makes)
  * layout 'local'    a model added with "Use a local GGUF": files in the person's folder, pack and draft layer in a Strata data folder of that day
  */
-function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = null, mmprojFile = false, engineRoot = null } = {}) {
+function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = null, mmprojFile = false, engineRoot = null, epoch = undefined } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-lp-test-'));
   const install = join(root, 'install'), data = join(root, 'host-data'), home = join(root, 'home'), modelsDir = join(home, 'models');
   for (const d of [install, data, modelsDir]) mkdirSync(d, { recursive: true });
@@ -85,7 +85,7 @@ function fixture({ layout = 'own', vision = null, arch = undefined, onFetch = nu
       else if (message.method === 'tools/list') result = { tools: ['strata_models', 'strata_status', 'strata_install', 'strata_remove', 'strata_reset_model'].map(name => ({ name })) };
       else if (message.params.name === 'strata_reset_model') result = { structuredContent: message.params.arguments?.confirm ? { summary: 'Reset done' } : { summary: 'Plan: the run config goes back to the defaults; the files stay. Nothing was done yet.', plan: { keep: ['model files'] } } };
       else if (message.params.name === 'strata_models') result = { structuredContent: catalog };
-      else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: null, running: [], summary: 'x' } };
+      else if (message.params.name === 'strata_status') result = { structuredContent: { hardware, recommendation: catalog.recommendation, install: null, running: [], summary: 'x', ...(epoch === undefined ? {} : { installed: { models: [{ model: 'iq3_s', disk_gb: 1, ...(epoch === null ? {} : { settings_epoch: epoch }) }] } }) } };
       else if (Object.keys(message.params.arguments ?? {}).length === 0) result = { structuredContent: { summary: 'Install finished', install: { running: false, exit_code: 0 } } };
       else if (message.params.arguments?.confirm) result = { structuredContent: { summary: 'Install started', plan: {}, install: { running: true, step: '1/7 checking your PC' } } };
       else result = { structuredContent: { summary: 'Plan', plan: { title: 'Qwen3.8-Flash-Next IQ3_S', download_gb: 0, disk_short: null } } };
@@ -421,6 +421,22 @@ test('every sentence the Load of the picture files can say is in the catalog in 
     assert.equal(slots(t), slots(text), `${id} slots in ${l}`);
     if (l !== 'en' && text.length > 25) assert.notEqual(t, text, `${id} is translated in ${l}`);
   }
+});
+
+// A14: Control's settings_epoch (strata_status installed.models[], strata_mcp.py describe_config) reaches the page's installed row; no answer, no key (the button stays Load model)
+test('settings_epoch: a Control answer with stale and refresh arrives in the installed row; no answer means no key', async () => {
+  let f = fixture({ epoch: { stale: true, refresh: true, why: 'its engine options were planned by an older Strata' } });
+  try {
+    const row = (await f.native.refresh(true)).installed.models[0];
+    assert.deepEqual(row.settings_epoch, { stale: true, refresh: true, why: 'its engine options were planned by an older Strata' });
+    assert.deepEqual(f.native.state().installed.models[0].settings_epoch, row.settings_epoch, 'the same row is what /api/native serves');
+  } finally { await f.native.close(); f.cleanup(); }
+  f = fixture({ epoch: { stale: false, refresh: false, why: null } });
+  try { assert.deepEqual((await f.native.refresh(true)).installed.models[0].settings_epoch, { stale: false, refresh: false, why: null }); } finally { await f.native.close(); f.cleanup(); }
+  f = fixture({ epoch: null });          // an older Control: the installed row has no settings_epoch
+  try { assert.equal('settings_epoch' in (await f.native.refresh(true)).installed.models[0], false); } finally { await f.native.close(); f.cleanup(); }
+  f = fixture();                          // no installed list at all
+  try { assert.equal('settings_epoch' in (await f.native.refresh(true)).installed.models[0], false); } finally { await f.native.close(); f.cleanup(); }
 });
 
 // A20: the "Download source" setting is the file Control reads (tools/download_source.py: download-source.json beside the settings file, {"download_source": word}); nothing saved is Automatic
