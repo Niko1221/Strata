@@ -14,6 +14,17 @@ test('A14: a model whose settings an older Strata planned (settings_epoch.refres
   assert.ok(Object.values(en).includes('Prepare again & load'));
 });
 
+test('A20: Settings has a Download source choice that talks to the host route; its words are in the catalogs', () => {
+  const settings = source('src/screens/Settings.tsx'), part = source('src/components/DownloadSourceSetting.tsx'), index = source('server/index.mjs');
+  assert.match(settings, /label: 'Download source', hint: '[^']+', aliases: '[^']*modelscope[^']*', control: <DownloadSourceSetting \/>/);
+  assert.match(part, /api\.get<DownloadSourceState>\('\/api\/native\/download-source'\)/);
+  assert.match(part, /api\.post<DownloadSourceState>\('\/api\/native\/download-source', \{ source \}\)/);
+  assert.match(index, /path==='\/api\/native\/download-source'&&method==='POST'\)return json\(res,200,native\.saveDownloadSource\(/);
+  const en = Object.values(JSON.parse(source('src/locales/gtui-en.json')));
+  for (const text of ['Download source', 'Automatic (the faster source)']) assert.ok(en.includes(text), text);
+  assert.ok(en.some(t => t.startsWith('Where model files come from when Hugging Face and ModelScope hold the same file.')));
+});
+
 test('A9: the Models page offers Reset settings for a prepared model; the dialog reads the plan first and only then starts the reset job', () => {
   const page = source('src/components/NativeModels.tsx'), dialog = source('src/components/NativeReset.tsx'), index = source('server/index.mjs');
   assert.match(page, /installed\?\.ready && !selectedSize\?\.custom \? <Btn variant="ghost"[^>]*setResetting\(selectedSize!\.id\)/);

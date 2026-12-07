@@ -423,6 +423,24 @@ test('every sentence the Load of the picture files can say is in the catalog in 
   }
 });
 
+// A20: the "Download source" setting is the file Control reads (tools/download_source.py: download-source.json beside the settings file, {"download_source": word}); nothing saved is Automatic
+test('download source: Automatic until chosen; the choice is written where Control reads it, in its words; anything else is refused', async () => {
+  const f = fixture();
+  try {
+    const file = join(join(f.settingsFile, '..'), 'download-source.json');
+    assert.equal(existsSync(file), false);
+    assert.deepEqual(f.native.downloadSource(), { source: 'auto', choices: ['auto', 'huggingface', 'modelscope'] });
+    assert.equal(f.native.saveDownloadSource('modelscope').source, 'modelscope');
+    assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')), { download_source: 'modelscope' });
+    assert.equal(f.native.downloadSource().source, 'modelscope');
+    assert.equal(f.native.saveDownloadSource('HF').source, 'huggingface');
+    assert.throws(() => f.native.saveDownloadSource('mirror'), /Choose Automatic, Hugging Face or ModelScope/);
+    assert.equal(f.native.downloadSource().source, 'huggingface', 'a refused word changes nothing');
+    writeFileSync(file, '{ not json');
+    assert.equal(f.native.downloadSource().source, 'auto', 'an unreadable file is Automatic, as Control reads it');
+  } finally { await f.native.close(); f.cleanup(); }
+});
+
 // A9: "Reset this model's settings": the plan is read first (nothing is done), the reset job resets through Control and then prepares the model again with the page's own choices
 test('reset: the plan text comes first and changes nothing; the job resets the model, then runs the install for it', async () => {
   const f = fixture();

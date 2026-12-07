@@ -110,5 +110,8 @@
  "q451": "Meine Einstellungen behalten",
  "q452": "Zurücksetzen und neu vorbereiten",
  "q453": "Es wird geprüft, was ein Zurücksetzen ändert…",
- "q454": "Ihre Modelldateien bleiben auf diesem Computer."
+ "q454": "Ihre Modelldateien bleiben auf diesem Computer.",
+ "q455": "Download-Quelle",
+ "q456": "Woher Modelldateien kommen, wenn Hugging Face und ModelScope dieselbe Datei haben. Automatisch misst beide einige Sekunden lang und nimmt die schnellere. Jede Datei wird gegen dieselbe SHA-256-Prüfsumme geprüft, egal von welcher Seite sie stammt. Gilt für den nächsten Download.",
+ "q457": "Automatisch (die schnellere Quelle)"
 }

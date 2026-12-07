@@ -110,5 +110,8 @@
  "q451": "Garder mes réglages",
  "q452": "Réinitialiser et préparer à nouveau",
  "q453": "Vérification de ce que change une réinitialisation…",
- "q454": "Les fichiers de votre modèle restent sur cet ordinateur."
+ "q454": "Les fichiers de votre modèle restent sur cet ordinateur.",
+ "q455": "Source de téléchargement",
+ "q456": "D’où viennent les fichiers de modèle quand Hugging Face et ModelScope ont le même fichier. Automatique mesure les deux pendant quelques secondes et prend le plus rapide. Chaque fichier est vérifié avec le même SHA-256, quel que soit le site. S’applique au prochain téléchargement.",
+ "q457": "Automatique (la source la plus rapide)"
 }

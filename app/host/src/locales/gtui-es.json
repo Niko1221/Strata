@@ -110,5 +110,8 @@
  "q451": "Conservar mis ajustes",
  "q452": "Restablecer y preparar de nuevo",
  "q453": "Comprobando qué cambia un restablecimiento…",
- "q454": "Los archivos de tu modelo se quedan en este equipo."
+ "q454": "Los archivos de tu modelo se quedan en este equipo.",
+ "q455": "Fuente de descarga",
+ "q456": "De dónde vienen los archivos de modelo cuando Hugging Face y ModelScope tienen el mismo archivo. Automático mide ambos durante unos segundos y usa el más rápido. Cada archivo se comprueba con el mismo SHA-256, venga del sitio que venga. Se aplica a la próxima descarga.",
+ "q457": "Automática (la fuente más rápida)"
 }
