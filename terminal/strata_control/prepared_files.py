@@ -15,8 +15,8 @@ import time
 from pathlib import Path
 
 STAMP_NAME = ".strata-prepared.json"
-CURRENT = {"iq_pack": 1, "qwen4_split_gguf": 1, "mtp_rt": 1}
-REQUIRED = {"iq_pack": 0, "qwen4_split_gguf": 0, "mtp_rt": 0}
+CURRENT = {"iq_pack": 1, "qwen4_split_gguf": 1, "mtp_rt": 1, "qwen4_mtp_rt": 1}
+REQUIRED = {"iq_pack": 0, "qwen4_split_gguf": 0, "mtp_rt": 0, "qwen4_mtp_rt": 0}
 
 
 def stamp_path(path: Path) -> Path:
