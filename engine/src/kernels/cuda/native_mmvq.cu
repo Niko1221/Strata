@@ -2457,12 +2457,17 @@ int il_pf_env() {
 }
 int il_pf_table(int type, int ncols, int n_out);   // per-arch table below: pf << 4 | rows, 0 = today's kernel and table
 bool il_pf_default_on(int type, int ncols);
+int il_pf_86_q4(int type, int ncols, int n_out);   // the sm_86 Qwen4 cells below (STRATA_MMVQ_IL_86Q=1)
 // the variant of one launch (g_il_pf, else STRATA_MMVQ_IL_PF: 0 today's kernel, 1 the measured table, 2-6 that variant
 // for every type and shape; unset takes the card's default table where enabled), and with the table its rows a warp
 int il_pf_for(int type, int ncols, int n_out, int* rows) {
     *rows = 0;
     if (g_il_pf >= 0) return g_il_pf;
     const int env = il_pf_env();
+    if (const int t = il_pf_86_q4(type, ncols, n_out); t != 0) {   // 0 on every other card and shape: the rules below
+        *rows = t & 15;
+        return t >> 4;
+    }
     if (env >= 0) {
         if (env != 1) return env;
     } else if (!il_pf_default_on(type, ncols)) {
@@ -4312,7 +4317,12 @@ int il_cc() {
     }
     return cc[dev];
 }
-int il_rows(int type, int ncols, int n_out) { return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out); }
+int il_rows(int type, int ncols, int n_out) {
+    // the sm_86 Qwen4 cells carry their own rows (a cell may take the interleaved kernel where the rows table has 0,
+    // e.g. the Q6_K head at 2 columns); STRATA_MMVQ_IL_PF set (=0 included) keeps the rows table
+    if (const int t = il_pf_86_q4(type, ncols, n_out); t != 0) return t & 15;
+    return native_mmvq_il_rows_for(il_cc(), type, ncols, n_out);
+}
 int il_pf_table(int type, int ncols, int n_out) {
     const int cc = il_cc();
     if ((cc != 80 && cc != 70 && cc != 1201) || ncols < 2 || ncols > 8) return 0;
@@ -4330,7 +4340,48 @@ int il_pf_table(int type, int ncols, int n_out) {
     }
     return 0;
 }
+// sm_86 (RTX 3090), the Qwen4-35B-A3B UD-IQ4_XS shapes, STRATA_MMVQ_IL_86Q=1 (opt-in; a STRATA_MMVQ_IL_PF or
+// STRATA_MMVQ_IL_ROWS that is set and STRATA_MMVQ_IL_WIDE=0 win): the dense Q5_K ones (attn_gate 2048 -> 4096, class 2; attn_qkv
+// 2048 -> 8192, class 3), back-to-back calls, median of 3 passes, every variant x rows 1/2/4 checked bitwise against today's:
+//   2 columns: variant 4 (pf 0, 5 loads, exact) qkv 19.5 -> 17.0 us, gate 10.6 -> 9.8
+//   3 columns: today's kernel (no variant or rows count beat it)
+//   4 columns: variant 6 (pf 0, 4 loads)          qkv 22.2 -> 20.4 us, gate 13.6 -> 12.3
+// and the verify LM head (Q6_K 2048 -> 248320, class 4), one call each, median of 3: variant 3 at 2 rows a warp,
+//   2 columns 555 -> 483 us (today: b6_mmvq_rows, STRATA_B6_MMVQ_ROWS=1), 3 columns 534 -> 490, 4 columns 561 -> 511
+// (b6 is bitwise the default exact layout, the interleaved kernels bitwise native_mmvq: the same bits throughout)
+constexpr IlPf kIlPf_86_q4[] = {
+    {13, {{0, 0, 0x41, 0x41, 0}, {0, 0, 0, 0, 0}, {0, 0, 0x61, 0x61, 0}}},   // Q5_K
+    {14, {{0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}}},      // Q6_K (the head)
+};
+// 5..8 columns (MTP windows of 5+, lookup windows, and the batch server's windows of 5..8 slots; without these cells
+// native_mmvq_il declines past 4 columns unless STRATA_MMVQ_IL_WIDE, and the call runs b6_mmvq_rows): today's kernel
+// (variant 0) at 2 rows a warp (launch_il_rows maps 4 to 2 past 4 columns; the bench rows 2 / 4 / 8 tie).  RTX 3090 at 350 W, lowt_bench (cold weights), median of 3, b6 rows -> il:
+//   Q5_K 2048 -> 4096  T5 14.9 -> 13.6 us, T6 18.2 -> 16.3, T7 19.8 -> 17.1, T8 24.0 -> 18.8
+//   Q5_K 2048 -> 8192  T5 27.1 -> 23.3,    T6 32.9 -> 28.1, T7 35.9 -> 29.5, T8 44.6 -> 31.8
+//   Q6_K head 248320   T5 987 -> 789,      T6 1145 -> 842,  T7 1240 -> 913,  T8 1475 -> 1021
+// (every hash equal: the interleaved kernels are bitwise native_mmvq, b6 bitwise its default layout)
+constexpr IlPf58 kIlPf58_86_q4[] = {
+    {13, {{0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}, {0, 0, 0x02, 0x02, 0}}},   // Q5_K
+    {14, {{0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}, {0, 0, 0, 0, 0x02}}},              // Q6_K (the head)
+};
 int g_tune_rows = 0;   // native_mmvq_il_tune (tests, benchmarks): rows a warp for every shape (0: the table)
+int il_pf_86_q4(int type, int ncols, int n_out) {
+    if (!strata::core::q4_opt_enabled()) return 0;
+    static const bool env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_86Q"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool wide = il_env_on("STRATA_MMVQ_IL_WIDE");
+    if (!env || g_tune_rows != 0 || il_pf_env() >= 0 || (ncols > 4 && !wide) || ncols < 2 || ncols > 8 || il_cc() != 86) return 0;
+    for (const IlEnvRow& e : il_env_rows())   // a STRATA_MMVQ_IL_ROWS cell wins
+        if (e.type == type && e.ncols == ncols) return 0;
+    const int cls = n_out < 2048 ? 0 : n_out < 4096 ? 1 : n_out < 8192 ? 2 : n_out < 12288 ? 3 : 4;
+    if (ncols > 4) {
+        for (const IlPf58& t : kIlPf58_86_q4)
+            if (t.type == type) return t.v[ncols - 5][cls];
+        return 0;
+    }
+    for (const IlPf& t : kIlPf_86_q4)
+        if (t.type == type) return t.v[ncols - 2][cls];
+    return 0;
+}
 bool il_pf_default_on(int type, int ncols) {
     if (g_tune_rows != 0 || il_cc() != 1201 || strata::qwen_defaults_026() || !strata::sm120_series() || !strata::nv8211_current()) return false;
     static const bool own120 = il_env_on("STRATA_MMVQ_IL_120");
