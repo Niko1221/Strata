@@ -408,9 +408,14 @@ Buffer Context::alloc(size_t bytes) {
         mai.memoryTypeIndex = type;
         ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
         if (ar == VK_SUCCESS) break;
-        // driver refused: treat that heap as full for subsequent picks
+        // driver refused: treat that heap as full for subsequent picks, but only
+        // when the heap genuinely lacks room — a per-allocation cap (a TB4 eGPU's
+        // ~512 MiB GTT limit) rejects big buffers even with heaps of room, and
+        // poisoning the budget here would break every smaller pick after it
         uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
-        if (h < i.heap_budget.size()) i.heap_budget[h] = i.heap_used[h];
+        if (h < i.heap_budget.size() &&
+            req.size > i.heap_budget[h] - i.heap_used[h])
+            i.heap_budget[h] = i.heap_used[h];
     }
     if ((type == UINT32_MAX || ar != VK_SUCCESS) && i.get_mem_host_ptr_props &&
         bytes > (32ull << 20)) {
@@ -420,102 +425,113 @@ Buffer Context::alloc(size_t bytes) {
         // buffer with a contiguous host region and import <=cap-sized chunks.
         // .ptr stays contiguous for callers; bindings resolve through chunks[].
         const uint64_t aln = i.host_import_align ? i.host_import_align : 4096;
-        const uint64_t cap = std::min<uint64_t>(
-            512ull << 20, i.max_storage_range ? i.max_storage_range : ~0ull) & ~(aln - 1);
-        const uint64_t n_chunks = (bytes + cap - 1) / cap;
         void* base = nullptr;
         if (posix_memalign(&base, (size_t)aln, bytes) == 0 && base) {
             std::memset(base, 0, bytes);
-            BufferImpl* top = new BufferImpl;
-            top->size = bytes;
-            top->mapped = base;  // host-owned; free() releases it when mem==null
-            Buffer r2; r2.handle = top; r2.ptr = base; r2.bytes = bytes;
-            r2.chunks = std::make_shared<std::vector<void*>>();
-            r2.stride = cap;
-            bool ok = true;
-            for (uint64_t c = 0; c < n_chunks && ok; ++c) {
-                const uint64_t coff = c * cap;
-                const uint64_t clen = std::min<uint64_t>(bytes - coff, cap);
-                uint8_t* cp = (uint8_t*)base + coff;
-                VkMemoryHostPointerPropertiesEXT hp{
-                    VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
-                VkResult pr = i.get_mem_host_ptr_props(
-                    i.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                    cp, &hp);
-                if (pr != VK_SUCCESS || !hp.memoryTypeBits) {
-                    std::fprintf(stderr, "strata-vk: import-alloc ptrprops=%d mtb=0x%x c=%llu\n",
-                                 (int)pr, (unsigned)hp.memoryTypeBits, (unsigned long long)c);
-                    ok = false; break;
+            // Cap discovery: start at min(512 MiB, max_storage_range). A driver
+            // whose per-allocation cap sits below that (RADV on a TB4 eGPU
+            // rejects >512 MiB GTT placements once alignment slop is counted)
+            // halves the chunk down to a 64 MiB floor and retries, instead of
+            // giving up on import entirely.
+            const uint64_t cap0 = std::min<uint64_t>(
+                512ull << 20, i.max_storage_range ? i.max_storage_range : ~0ull);
+            for (uint64_t cap = cap0 & ~(aln - 1); cap >= (64ull << 20);
+                 cap = (cap >> 1) & ~(aln - 1)) {
+                const uint64_t n_chunks = (bytes + cap - 1) / cap;
+                BufferImpl* top = new BufferImpl;
+                top->size = bytes;
+                top->mapped = base;  // host-owned; free() releases it when mem==null
+                Buffer r2; r2.handle = top; r2.ptr = base; r2.bytes = bytes;
+                r2.chunks = std::make_shared<std::vector<void*>>();
+                r2.stride = cap;
+                bool ok = true;
+                for (uint64_t c = 0; c < n_chunks && ok; ++c) {
+                    const uint64_t coff = c * cap;
+                    const uint64_t clen = std::min<uint64_t>(bytes - coff, cap);
+                    uint8_t* cp = (uint8_t*)base + coff;
+                    VkMemoryHostPointerPropertiesEXT hp{
+                        VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+                    VkResult pr = i.get_mem_host_ptr_props(
+                        i.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                        cp, &hp);
+                    if (pr != VK_SUCCESS || !hp.memoryTypeBits) {
+                        std::fprintf(stderr, "strata-vk: import-alloc ptrprops=%d mtb=0x%x c=%llu\n",
+                                     (int)pr, (unsigned)hp.memoryTypeBits, (unsigned long long)c);
+                        ok = false; break;
+                    }
+                    int32_t mti = (int32_t)pick_mem_type(i, hp.memoryTypeBits, clen);
+                    if (mti < 0) {
+                        std::fprintf(stderr, "strata-vk: import-alloc no type mtb=0x%x clen=%llu cap=%llu\n",
+                                     (unsigned)hp.memoryTypeBits, (unsigned long long)clen,
+                                     (unsigned long long)cap);
+                        ok = false; break;
+                    }
+                    BufferImpl* cb = new BufferImpl;
+                    cb->size = clen;
+                    cb->imported = true;
+                    VkExternalMemoryBufferCreateInfo emb{
+                        VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
+                    emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+                    bci.pNext = &emb;
+                    bci.size = clen;
+                    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+                    if (vkCreateBuffer(i.dev, &bci, nullptr, &cb->buf) != VK_SUCCESS) {
+                        delete cb; ok = false; break;
+                    }
+                    VkImportMemoryHostPointerInfoEXT imp{
+                        VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+                    imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                    imp.pHostPointer = cp;
+                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    mai.pNext = &imp;
+                    mai.allocationSize = clen;
+                    mai.memoryTypeIndex = (uint32_t)mti;
+                    VkResult ir2 = vkAllocateMemory(i.dev, &mai, nullptr, &cb->mem);
+                    if (ir2 != VK_SUCCESS ||
+                        vkBindBufferMemory(i.dev, cb->buf, cb->mem, 0) != VK_SUCCESS) {
+                        std::fprintf(stderr, "strata-vk: import-alloc c=%llu clen=%llu cap=%llu type=%d -> %d\n",
+                                     (unsigned long long)c, (unsigned long long)clen,
+                                     (unsigned long long)cap, (int)mti, (int)ir2);
+                        vkDestroyBuffer(i.dev, cb->buf, nullptr);
+                        delete cb; ok = false; break;
+                    }
+                    cb->mapped = cp;
+                    cb->alloc_size = clen;
+                    cb->mem_type = (uint32_t)mti;
+                    {
+                        uint32_t h = i.mem_props.memoryTypes[mti].heapIndex;
+                        if (h < i.heap_used.size()) i.heap_used[h] += clen;
+                    }
+                    top->subs.push_back(cb);
+                    impl_->bufs.push_back(cb);
+                    r2.chunks->push_back(cb);
                 }
-                int32_t mti = (int32_t)pick_mem_type(i, hp.memoryTypeBits, clen);
-                if (mti < 0) {
-                    std::fprintf(stderr, "strata-vk: import-alloc no type mtb=0x%x clen=%llu\n",
-                                 (unsigned)hp.memoryTypeBits, (unsigned long long)clen);
-                    ok = false; break;
+                if (ok && r2.chunks->size() == (size_t)n_chunks) {
+                    std::fprintf(stderr, "strata-vk: import-alloc %llu bytes in %llu chunks of %llu ok\n",
+                                 (unsigned long long)bytes, (unsigned long long)n_chunks,
+                                 (unsigned long long)cap);
+                    std::fflush(stderr);
+                    allocated_ += bytes;
+                    return r2;
                 }
-                BufferImpl* cb = new BufferImpl;
-                cb->size = clen;
-                cb->imported = true;
-                VkExternalMemoryBufferCreateInfo emb{
-                    VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
-                emb.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-                VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-                bci.pNext = &emb;
-                bci.size = clen;
-                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
-                if (vkCreateBuffer(i.dev, &bci, nullptr, &cb->buf) != VK_SUCCESS) {
-                    delete cb; ok = false; break;
+                // partial or failed attempt: drop the chunks and halve the cap
+                for (BufferImpl* sb : top->subs) {
+                    if (sb->buf) vkDestroyBuffer(i.dev, sb->buf, nullptr);
+                    if (sb->mem) vkFreeMemory(i.dev, sb->mem, nullptr);
+                    if (sb->mem_type != UINT32_MAX) {
+                        uint32_t h = i.mem_props.memoryTypes[sb->mem_type].heapIndex;
+                        if (h < i.heap_used.size())
+                            i.heap_used[h] =
+                                (i.heap_used[h] > sb->alloc_size) ? i.heap_used[h] - sb->alloc_size : 0;
+                    }
+                    auto it = std::find(i.bufs.begin(), i.bufs.end(), sb);
+                    if (it != i.bufs.end()) i.bufs.erase(it);
+                    delete sb;
                 }
-                VkImportMemoryHostPointerInfoEXT imp{
-                    VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
-                imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-                imp.pHostPointer = cp;
-                VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                mai.pNext = &imp;
-                mai.allocationSize = clen;
-                mai.memoryTypeIndex = (uint32_t)mti;
-                VkResult ir2 = vkAllocateMemory(i.dev, &mai, nullptr, &cb->mem);
-                if (ir2 != VK_SUCCESS ||
-                    vkBindBufferMemory(i.dev, cb->buf, cb->mem, 0) != VK_SUCCESS) {
-                    std::fprintf(stderr, "strata-vk: import-alloc c=%llu clen=%llu type=%d -> %d\n",
-                                 (unsigned long long)c, (unsigned long long)clen,
-                                 (int)mti, (int)ir2);
-                    vkDestroyBuffer(i.dev, cb->buf, nullptr);
-                    delete cb; ok = false; break;
-                }
-                cb->mapped = cp;
-                cb->alloc_size = clen;
-                cb->mem_type = (uint32_t)mti;
-                {
-                    uint32_t h = i.mem_props.memoryTypes[mti].heapIndex;
-                    if (h < i.heap_used.size()) i.heap_used[h] += clen;
-                }
-                top->subs.push_back(cb);
-                impl_->bufs.push_back(cb);
-                r2.chunks->push_back(cb);
+                delete top;
             }
-            if (ok && r2.chunks->size() == (size_t)n_chunks) {
-                std::fprintf(stderr, "strata-vk: import-alloc %llu bytes in %llu chunks ok\n",
-                             (unsigned long long)bytes, (unsigned long long)n_chunks);
-                std::fflush(stderr);
-                allocated_ += bytes;
-                return r2;
-            }
-            for (BufferImpl* sb : top->subs) {
-                if (sb->buf) vkDestroyBuffer(i.dev, sb->buf, nullptr);
-                if (sb->mem) vkFreeMemory(i.dev, sb->mem, nullptr);
-                if (sb->mem_type != UINT32_MAX) {
-                    uint32_t h = i.mem_props.memoryTypes[sb->mem_type].heapIndex;
-                    if (h < i.heap_used.size())
-                        i.heap_used[h] =
-                            (i.heap_used[h] > sb->alloc_size) ? i.heap_used[h] - sb->alloc_size : 0;
-                }
-                auto it = std::find(i.bufs.begin(), i.bufs.end(), sb);
-                if (it != i.bufs.end()) i.bufs.erase(it);
-                delete sb;
-            }
-            delete top;
             ::free(base);
         }
     }
@@ -580,8 +596,12 @@ Buffer Context::alloc_device(size_t bytes) {
         mai.memoryTypeIndex = type;
         ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
         if (ar == VK_SUCCESS) break;
+        // poison only on true exhaustion; a per-allocation cap rejection must
+        // not blind every later pick to the heap's real headroom
         uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
-        if (hidx < i.heap_budget.size()) i.heap_budget[hidx] = i.heap_used[hidx];
+        if (hidx < i.heap_budget.size() &&
+            req.size > i.heap_budget[hidx] - i.heap_used[hidx])
+            i.heap_budget[hidx] = i.heap_used[hidx];
     }
     // GTT per-allocation caps (e.g. the 512 MiB per-buffer GTT limit a TB4
     // eGPU's amdgpu imposes) reject big single vkAllocateMemory calls even
@@ -629,7 +649,9 @@ Buffer Context::alloc_device(size_t bytes) {
                     for (auto m : pieces)
                         if (m) vkFreeMemory(i.dev, m, nullptr);
                     uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
-                    if (hidx < i.heap_budget.size()) i.heap_budget[hidx] = i.heap_used[hidx];
+                    if (hidx < i.heap_budget.size() &&
+                        chunk > i.heap_budget[hidx] - i.heap_used[hidx])
+                        i.heap_budget[hidx] = i.heap_used[hidx];
                 }
             }
             if (!chunks.empty()) break;
