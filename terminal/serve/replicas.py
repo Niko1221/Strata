@@ -49,6 +49,7 @@ BLOCK = 64                          # tokens per hashed block of a prompt
 LOAD_TOKENS = 3000                  # the cost of one request already running on a replica, in prompt tokens
 INDEX_MAX = 262144                  # block hashes kept (about 17M tokens of prompts)
 HEAL_COOLDOWN_S = 60.0              # a replica that died is started again at most this often
+SPEED_SKEW = 1.15                   # replicas this much faster than the slowest stop prefix stickiness and route by speed
 
 
 class ReplicaConfigError(ValueError):
@@ -545,8 +546,8 @@ class ReplicaEngine:
             dec = [self.decode_ewma[k] for k in alive]
             pf_known = all(v is not None for v in pf)
             dec_known = all(v is not None for v in dec)
-            pf_skew = pf_known and max(pf) > 1.05 * min(pf)
-            dec_skew = dec_known and max(dec) > 1.05 * min(dec)
+            pf_skew = pf_known and max(pf) > SPEED_SKEW * min(pf)
+            dec_skew = dec_known and max(dec) > SPEED_SKEW * min(dec)
             opened = [k for k in alive if self.inflight[k] < caps[k]]
             # Equal-capacity, equal-speed replicas keep their original routing, including prefix affinity.
             heterogeneous = len(set(caps.values())) > 1 or pf_skew or dec_skew

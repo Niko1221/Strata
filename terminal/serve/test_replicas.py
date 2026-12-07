@@ -227,7 +227,7 @@ class RouteChoice(unittest.TestCase):
         self.assertEqual(e.route(ids), 1)
 
     def test_equal_and_partial_speeds_preserve_original_order(self):
-        for speeds in ([None, None], [2000, None], [2000, 2000], [2000, 2050]):
+        for speeds in ([None, None], [2000, None], [2000, 2000], [2000, 2050], [2000, 2200]):
             e = ReplicaEngine([FakeEngine(), FakeEngine()])
             e.prefill_ewma = speeds
             e.routed = [5, 0]
