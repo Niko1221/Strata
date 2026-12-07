@@ -1,0 +1,104 @@
+// dspark_beam4_select.comp - port of ink_metal_dspark.metal:dspark_beam4_select
+// grid (1,1,1), 256 threads. Top-2 per beam + pool append + state permutation.
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PartV { float pv[]; };
+layout(set=0, binding=1) readonly buffer PartI { int pi[]; };
+layout(set=0, binding=2) readonly buffer StOut { float so[]; };
+layout(set=0, binding=3) buffer StIn { float si[]; };
+layout(set=0, binding=4) buffer BToks { int bt[]; };
+layout(set=0, binding=5) buffer BLogp { float bl[]; };
+layout(set=0, binding=6) buffer BPidx { int bp[]; };
+struct DspPoolNode { int tok; int parent_pool; int depth; float logp; };
+layout(set=0, binding=7) buffer Pool { DspPoolNode pool[]; };
+layout(push_constant) uniform PC { int step_s; int nparts; } pc;
+
+shared float sh_v[256 * 2];
+shared int sh_i[256 * 2];
+shared int win_src[4];
+shared int win_tok[4];
+shared float win_lp[4];
+shared int win_pidx[4];
+
+void top2_insert(inout float tv[2], inout int ti[2], float v, int idx) {
+    if (v > tv[1] || (v == tv[1] && idx < ti[1])) {
+        if (v > tv[0] || (v == tv[0] && idx < ti[0])) {
+            tv[1] = tv[0]; ti[1] = ti[0];
+            tv[0] = v; ti[0] = idx;
+        } else {
+            tv[1] = v; ti[1] = idx;
+        }
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint b = tid >> 6;      // 0..3
+    const uint lt = tid & 63u;    // 0..63
+    float tv[2] = float[2](-1e30, -1e30);
+    int ti[2] = int[2](0, 0);
+    const uint pbase = b * uint(pc.nparts) * 2u;
+    for (int p = int(lt); p < pc.nparts; p += 64) {
+        top2_insert(tv, ti, pv[pbase + uint(p) * 2u + 0], pi[pbase + uint(p) * 2u + 0]);
+        top2_insert(tv, ti, pv[pbase + uint(p) * 2u + 1], pi[pbase + uint(p) * 2u + 1]);
+    }
+    sh_v[tid * 2 + 0] = tv[0]; sh_i[tid * 2 + 0] = ti[0];
+    sh_v[tid * 2 + 1] = tv[1]; sh_i[tid * 2 + 1] = ti[1];
+    barrier();
+    for (uint s = 32; s > 0; s >>= 1) {
+        if (lt < s) {
+            float bv[2] = float[2](sh_v[tid * 2 + 0], sh_v[tid * 2 + 1]);
+            int bi[2] = int[2](sh_i[tid * 2 + 0], sh_i[tid * 2 + 1]);
+            const uint o = (tid + s) * 2;
+            top2_insert(bv, bi, sh_v[o + 0], sh_i[o + 0]);
+            top2_insert(bv, bi, sh_v[o + 1], sh_i[o + 1]);
+            sh_v[tid * 2 + 0] = bv[0]; sh_i[tid * 2 + 0] = bi[0];
+            sh_v[tid * 2 + 1] = bv[1]; sh_i[tid * 2 + 1] = bi[1];
+        }
+        barrier();
+    }
+
+    if (tid == 0) {
+        const int pool_base = 4 + (pc.step_s - 2) * 8;
+        float clp[8];
+        int ctok[8], csrc[8], cpidx[8];
+        for (int bi2 = 0; bi2 < 4; ++bi2) {
+            const uint idx = uint(bi2) * 64u * 2u;
+            const float v0 = sh_v[idx + 0], v1 = sh_v[idx + 1];
+            const int i0 = sh_i[idx + 0], i1 = sh_i[idx + 1];
+            const float e1 = exp(max(-20.0, v1 - v0));
+            const float z = 1.0 + e1 + 0.06 + 1.2 * e1;
+            const float blp = bl[bi2];
+            const float lp0 = blp - log(z);
+            const float lp1 = (i1 != i0) ? (blp + log(max(1e-9, e1)) - log(z)) : -30.0;
+            const int p0 = pool_base + bi2 * 2 + 0;
+            const int p1 = pool_base + bi2 * 2 + 1;
+            const int par = bp[bi2];
+            pool[p0].tok = i0; pool[p0].parent_pool = par; pool[p0].depth = pc.step_s; pool[p0].logp = lp0;
+            pool[p1].tok = i1; pool[p1].parent_pool = par; pool[p1].depth = pc.step_s; pool[p1].logp = lp1;
+            clp[bi2 * 2 + 0] = lp0; ctok[bi2 * 2 + 0] = i0; csrc[bi2 * 2 + 0] = bi2; cpidx[bi2 * 2 + 0] = p0;
+            clp[bi2 * 2 + 1] = lp1; ctok[bi2 * 2 + 1] = i1; csrc[bi2 * 2 + 1] = bi2; cpidx[bi2 * 2 + 1] = p1;
+        }
+        bool used[8] = bool[8](false, false, false, false, false, false, false, false);
+        for (int k = 0; k < 4; ++k) {
+            int best = 0; float best_lp = -1e30;
+            for (int c = 0; c < 8; ++c) {
+                if (!used[c] && clp[c] > best_lp) { best_lp = clp[c]; best = c; }
+            }
+            used[best] = true;
+            win_src[k]  = csrc[best];
+            win_tok[k]  = ctok[best];
+            win_lp[k]   = clp[best];
+            win_pidx[k] = cpidx[best];
+        }
+    }
+    barrier();
+
+    for (int k = 0; k < 4; ++k) {
+        si[k * 256 + tid] = so[win_src[k] * 256 + tid];
+    }
+    if (tid < 4u) {
+        bt[tid] = win_tok[tid];
+        bl[tid] = win_lp[tid];
+        bp[tid] = win_pidx[tid];
+    }
+}

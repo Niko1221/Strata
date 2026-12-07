@@ -1,0 +1,65 @@
+// ink_logits_top128_reduce.comp - port of ink_metal_ops.metal:ink_logits_top128_reduce
+// grid (M,1,1), 256 threads. Merge 512 cands -> exact top-K (K<=128).
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer PId { int pid[]; };
+layout(set=0, binding=1) readonly buffer PVal { float pvl[]; };
+layout(set=0, binding=2) readonly buffer PFin { uint8_t pf[]; };
+layout(set=0, binding=3) writeonly buffer OId { int oid[]; };
+layout(set=0, binding=4) writeonly buffer OVal { float ov[]; };
+layout(set=0, binding=5) writeonly buffer OFin { uint8_t of_[]; };
+layout(push_constant) uniform PC { int K; } pc;
+
+shared float sh_v[512];
+shared int sh_i[512];
+shared float red_v[8];
+shared int red_p[8];
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint m = gl_WorkGroupID.x;
+    sh_i[tid] = pid[m * 512u + tid];       sh_v[tid] = pvl[m * 512u + tid];
+    sh_i[256 + tid] = pid[m * 512u + 256u + tid]; sh_v[256 + tid] = pvl[m * 512u + 256u + tid];
+    barrier();
+
+    const uint sg = tid >> 5, lane = tid & 31u;
+    const uint ob = m * uint(pc.K);
+
+    for (int k = 0; k < pc.K; ++k) {
+        float lv = sh_v[tid]; int li = sh_i[tid]; int lp = int(tid);
+        const float lv2 = sh_v[256 + tid]; const int li2 = sh_i[256 + tid];
+        if (lv2 > lv || (lv2 == lv && li2 >= 0 && (li < 0 || li2 < li))) {
+            lv = lv2; li = li2; lp = 256 + int(tid);
+        }
+        for (uint off = 16; off > 0; off >>= 1) {
+            const float xv = subgroupShuffleXor(lv, off);
+            const int   xi = subgroupShuffleXor(li, off);
+            const int   xp = subgroupShuffleXor(lp, off);
+            if (xv > lv || (xv == lv && xi >= 0 && (li < 0 || xi < li))) {
+                lv = xv; li = xi; lp = xp;
+            }
+        }
+        if (lane == 0u) { red_v[sg] = lv; red_p[sg] = lp; }
+        barrier();
+        if (tid == 0u) {
+            float bv = -1e30; int bp = 0, bi = -1;
+            for (int s = 0; s < 8; ++s) {
+                const int sp = red_p[s];
+                const float sv = red_v[s];
+                const int si = sh_i[sp];
+                if (sv > bv || (sv == bv && si >= 0 && (bi < 0 || si < bi))) {
+                    bv = sv; bp = sp; bi = si;
+                }
+            }
+            oid[ob + uint(k)] = bi;
+            ov[ob + uint(k)] = bv;
+            sh_v[bp] = -1e30;
+            sh_i[bp] = -1;
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        uint8_t fin = uint8_t(1);
+        for (int p = 0; p < 16; ++p) if (pf[m * 16u + uint(p)] == uint8_t(0)) fin = uint8_t(0);
+        of_[m] = fin;
+    }
+}

@@ -1,0 +1,36 @@
+// dspark_mix_taps.comp - port of ink_metal_dspark.metal:dspark_mix_taps
+// grid (M, 1, 1), 256 threads
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer Taps { float taps[]; };
+layout(set=0, binding=1) readonly buffer FuseW { float fw[]; };
+layout(set=0, binding=2) readonly buffer NormW { float nw[]; };
+layout(set=0, binding=3) buffer OutB { float ob[]; };
+layout(push_constant) uniform PC { int row; int M_stride; } pc;
+
+shared float fws[4];
+
+void main() {
+    const uint m = gl_WorkGroupID.x, tid = gl_LocalInvocationIndex;
+    if (tid == 0) {
+        float w0 = fw[pc.row * 4 + 0], w1 = fw[pc.row * 4 + 1];
+        float w2 = fw[pc.row * 4 + 2], w3 = fw[pc.row * 4 + 3];
+        const float mx = max(max(w0, w1), max(w2, w3));
+        w0 = exp(w0 - mx); w1 = exp(w1 - mx); w2 = exp(w2 - mx); w3 = exp(w3 - mx);
+        const float isum = 1.0 / (w0 + w1 + w2 + w3);
+        fws[0] = w0 * isum; fws[1] = w1 * isum; fws[2] = w2 * isum; fws[3] = w3 * isum;
+    }
+    barrier();
+    const uint ms = uint(pc.M_stride);
+    const uint d0 = m * INK_D;
+    float ss = 0.0;
+    for (uint d = tid; d < INK_D; d += 256) {
+        const float v = fws[0] * taps[(0u * ms + m) * INK_D + d]
+                      + fws[1] * taps[(1u * ms + m) * INK_D + d]
+                      + fws[2] * taps[(2u * ms + m) * INK_D + d]
+                      + fws[3] * taps[(3u * ms + m) * INK_D + d];
+        ob[d0 + d] = v;
+        ss += v * v;
+    }
+    const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+    for (uint d = tid; d < INK_D; d += 256) ob[d0 + d] = ob[d0 + d] * inv * nw[d];
+}

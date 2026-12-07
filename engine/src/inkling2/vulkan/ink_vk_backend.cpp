@@ -73,6 +73,10 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         "ink_relpos_sink_gqa", "ink_rms_norm", "ink_router_topk8", "ink_router_topk8_plan_m1",
         "ink_sconv4_attn_res", "ink_sconv4_multi", "ink_sconv4_prefill_commit",
         "ink_sconv4_prefill_single", "ink_softcap_f32",
+        "ink_sconv4_tree", "ink_sconv4_attn_res_tree", "ink_sconv4_mlp_add_tree",
+        "ink_sconv4_tree_commit", "ink_kv_store_tree_f16", "ink_kv_tree_commit_f16",
+        "ink_relpos_tree_gqa_splitk", "ink_logits_top128_part",
+        "ink_logits_top128_reduce",
     };
     // Codecs family (queried from lib_codecs).
     static const char* kCodecs[] = {
@@ -82,9 +86,29 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
         "ink_linear_sk_mv_5", "ink_linear_sk_mv_6", "ink_linear_sk_mv_8",
         "ink_moe_plan", "ink_moe_reduce8", "ink_unembed_argmax_bf16",
         "ink_unembed_argmax_q8row", "ink_unembed_argmax_sk6",
+        "ink_unembed_argmax_m_bf16", "ink_unembed_argmax_m_q8row",
+        "ink_unembed_argmax_m_sk6", "ink_argmax_part_reduce_m",
     };
     // sec4-array MoE pair (needs ink_moe_common prelude).
     static const char* kMoe[] = { "ink_moe_gu_situ", "ink_moe_dn" };
+    // DSpark greedy-draft set (tree/beam4/comb/top512 variants unported - gated off).
+    static const char* kDspark[] = {
+        "dspark_mix_taps", "dspark_ctx_kv_store", "dspark_init_block_bf16",
+        "dspark_init_block_q8row", "dspark_qk_norm_rope", "dspark_block_attn",
+        "dspark_swiglu", "dspark_markov_joint_bf16", "dspark_markov_joint_q8row",
+        "dspark_markov_rnn_update", "dspark_add_bias", "dspark_add_bias_7",
+        "dspark_build_meff_q8", "dspark_meff_argmax_q8",
+        "dspark_ctx_kv_store_tree", "dspark_ctx_kv_tree_commit",
+        "dspark_markov_joint_tree_bf16", "dspark_markov_joint_tree_q8row",
+        "dspark_markov_rnn_update_tree", "dspark_meff_top3_q8",
+        "dspark_top3_reduce", "dspark_meff_top4_q8", "dspark_beam4_init_s1",
+        "dspark_markov_joint_beam4_bf16", "dspark_markov_joint_beam4_q8row",
+        "dspark_markov_rnn_update_beam4", "dspark_meff_beam4_top2_q8",
+        "dspark_beam4_select", "dspark_combine_argmax_s1",
+        "dspark_combine_argmax_s2", "dspark_top512_shortlist",
+        "dspark_score_512_bf16", "dspark_score_512_q8row",
+        "dspark_score_512_sk6", "dspark_score_512_reduce",
+    };
 
     auto build = [&](const char* const* names, int n, const std::string& prelude) -> int {
         std::vector<std::string> files;
@@ -100,8 +124,11 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     if (lib_codecs < 0) { err = "codecs GLSL: " + err; return false; }
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + "\n" + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
-    // Drafter / vision / MPP families not ported yet - gated off everywhere.
-    lib_dspark = lib_vis = lib_dflash2 = lib_mpp = lib_ops_fp8 = -1;
+    // DSpark greedy draft set (optional - runner gates on lib_dspark >= 0).
+    lib_dspark = build(kDspark, (int)(sizeof(kDspark) / sizeof(kDspark[0])), common_src);
+    if (lib_dspark < 0) fprintf(stderr, "[ink_vk] dspark GLSL: %s\n", err.c_str());
+    // vision / dflash2 / mpp families not ported yet - gated off everywhere.
+    lib_vis = lib_dflash2 = lib_mpp = lib_ops_fp8 = -1;
     ops_src_text.clear();
     return true;
 }

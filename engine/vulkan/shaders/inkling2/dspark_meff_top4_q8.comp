@@ -1,0 +1,59 @@
+// dspark_meff_top4_q8.comp - port of ink_metal_dspark.metal:dspark_meff_top4_q8
+// grid (ceil(V/32), 1, 1), 256 threads -> part_v/i[tg*4 + 0..3]
+layout(local_size_x = 256) in;
+layout(set=0, binding=0) readonly buffer BaseR { float br[]; };
+layout(set=0, binding=1) readonly buffer MSC { float msc[]; };
+layout(set=0, binding=2) readonly buffer MQ { int8_t mq[]; };
+layout(set=0, binding=3) readonly buffer Lat { float lat[]; };
+layout(set=0, binding=4) writeonly buffer PartV { float pv[]; };
+layout(set=0, binding=5) writeonly buffer PartI { int pi[]; };
+layout(push_constant) uniform PC { int V; } pc;
+
+shared vec4 sh_lat[64];
+shared float sh_v[32];
+shared int sh_i[32];
+
+void top4_insert(inout float tv[4], inout int ti[4], float v, int idx) {
+    if (v > tv[3] || (v == tv[3] && idx < ti[3])) {
+        int pos = 3;
+        while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && idx < ti[pos - 1]))) {
+            tv[pos] = tv[pos - 1]; ti[pos] = ti[pos - 1]; --pos;
+        }
+        tv[pos] = v; ti[pos] = idx;
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    if (tid < 64u) sh_lat[tid] = vec4(lat[tid * 4u], lat[tid * 4u + 1], lat[tid * 4u + 2], lat[tid * 4u + 3]);
+    barrier();
+
+    const uint sg = tid >> 5, lane = tid & 31;
+    const int v0 = int(gl_WorkGroupID.x) * 32 + int(sg) * 4;
+    float tv[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+    int ti[4] = int[4](0, 0, 0, 0);
+    const int l0 = int(lane) * 2, l1 = l0 + 1;
+    const vec4 x0 = sh_lat[l0], x1 = sh_lat[l1];
+    const int i0 = l0 * 4, i1 = l1 * 4;
+    for (int r = 0; r < 4; ++r) {
+        const int gv = v0 + r;
+        if (gv >= pc.V) break;
+        const uint b = uint(gv) * 256u;
+        const vec4 q0 = vec4(float(mq[b + i0]), float(mq[b + i0 + 1]), float(mq[b + i0 + 2]), float(mq[b + i0 + 3]));
+        const vec4 q1 = vec4(float(mq[b + i1]), float(mq[b + i1 + 1]), float(mq[b + i1 + 2]), float(mq[b + i1 + 3]));
+        const float a = dot(q0, x0) + dot(q1, x1);
+        const float sc = br[gv] + simd_sum(a) * msc[gv];
+        top4_insert(tv, ti, sc, gv);
+    }
+    if (lane == 0) {
+        for (int k = 0; k < 4; ++k) { sh_v[sg * 4 + k] = tv[k]; sh_i[sg * 4 + k] = ti[k]; }
+    }
+    barrier();
+    if (tid == 0) {
+        float bv[4] = float[4](-1e30, -1e30, -1e30, -1e30);
+        int bi[4] = int[4](0, 0, 0, 0);
+        for (int k = 0; k < 32; ++k) top4_insert(bv, bi, sh_v[k], sh_i[k]);
+        const uint tg = gl_WorkGroupID.x;
+        for (int k = 0; k < 4; ++k) { pv[tg * 4 + k] = bv[k]; pi[tg * 4 + k] = bi[k]; }
+    }
+}
