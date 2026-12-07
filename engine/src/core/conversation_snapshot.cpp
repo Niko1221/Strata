@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/kv_pool.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "conversation_checked.hpp"
@@ -112,11 +113,18 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
         return false;
     }
     if (st.kv_mode == 1) {
-        const auto& m = st.map;
-        if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
-            !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {
-            error = "conversation snapshot: invalid streaming map";
-            return false;
+        if (st.kv_pooled) {
+            if (!st.shared_map || !st.page_table || st.kv_owner < 0 || st.kv_layer_idx < 0 || !kv_pool_active()) {
+                error = "conversation snapshot: invalid pooled streaming map";
+                return false;
+            }
+        } else {
+            const auto& m = st.map;
+            if (m.n_blocks != st.n_pages || m.n_slots != st.n_slots || !m.page_table || !m.slot_block ||
+                !m.slot_stamp || !m.slot_ref || !m.ctl || !m.miss_block || !m.miss_slot) {
+                error = "conversation snapshot: invalid streaming map";
+                return false;
+            }
         }
     }
     if (st.kv_mode == 2 && (!st.page_table ||
@@ -443,6 +451,64 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
     const auto src = pools(st);
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
     const std::array<ConversationBuffer*,5> dst = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (st.kv_pooled) {
+        auto* mgr = kv_pool_active();
+        if (!mgr) { error = "conversation snapshot: missing active kv-pool"; return false; }
+        const int64_t n_blocks = l.cells / l.page_size;
+        auto run_for = [&](size_t i) -> int {
+            if (st.kv_hybrid) return i == 0 ? 0 : (i == 1 ? 2 : (i == 2 ? 1 : -1));
+            return (int) i;
+        };
+        image.dev_tag = 0;
+        std::vector<HostCopySpan> host_spans;
+        std::vector<KvPoolManager::HostKvSpan> slab_spans;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t keep = l.cells ? (sizes[i] / size_t(l.cells)) * size_t(whole_cells) : 0;
+            if (keep > dst[i]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+            dst[i]->resize_for_overwrite(sizes[i]);
+            if (sizes[i] <= keep) {
+                if (reused_bytes) *reused_bytes += keep;
+                continue;
+            }
+            slab_spans.clear();
+            if (!mgr->owner_host_kv_spans(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), sizes[i], slab_spans)) {
+                error = "conversation snapshot: pooled host KV save failed";
+                return false;
+            }
+            // Emit direct slab -> ConversationBuffer copy spans covering [keep, sizes[i]).
+            size_t slab_idx = 0, slab_off = 0, cur = 0;
+            while (cur < keep && slab_idx < slab_spans.size()) {
+                const size_t step = std::min(keep - cur, slab_spans[slab_idx].len - slab_off);
+                cur += step;
+                slab_off += step;
+                if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+            }
+            if (!dst[i]->visit(keep, sizes[i] - keep, [&](uint8_t* p, size_t n, size_t /*at*/) {
+                    size_t done = 0;
+                    while (done < n && slab_idx < slab_spans.size()) {
+                        const size_t step = std::min(n - done, slab_spans[slab_idx].len - slab_off);
+                        host_spans.push_back({p + done, slab_spans[slab_idx].ptr + slab_off, step});
+                        done += step;
+                        slab_off += step;
+                        if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+                    }
+                    return done == n;
+                })) {
+                error = "conversation snapshot: pooled host KV span mismatch";
+                return false;
+            }
+            if (reused_bytes) *reused_bytes += keep;
+        }
+        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        const size_t keep4 = index ? size_t(unchanged_tokens / strata::kernels::qsa_real_shapes().idx_block) * g.idx_key_dim * 4 : 0;
+        if (keep4 > dst[4]->size()) { error = "conversation snapshot: missing reusable prefix"; return false; }
+        dst[4]->resize_for_overwrite(sizes[4]);
+        if (sizes[4] > keep4 && !dst[4]->visit(keep4, sizes[4] - keep4, [&](uint8_t* p, size_t n, size_t at) {
+                return transfer(p, static_cast<const uint8_t*>(src[4]) + at, n, error);
+            })) return false;
+        if (reused_bytes) *reused_bytes += keep4;
+        return true;
+    }
     // STRATA_PARK_VRAM_MIB: this layer's parts go into the park's slot under a fresh tag (0: no slot this park)
     image.dev_tag = park_async().slot != nullptr ? vram_kv().next_tag++ : 0;
     const bool fast_host = park_host_memcpy_on() && st.kv_mode != 0;
@@ -559,7 +625,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
         if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
-        if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+        if (sizes[i] && !(st.kv_pooled && i < 4) && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
     return true;
 }
 
@@ -567,7 +633,12 @@ namespace {
 // After the authoritative pools were rewritten: the VRAM slots of a streamed state still hold the outgoing
 // conversation, so resolve must refill them before any attention reads (shared by restore and direct copy).
 bool refresh_residency(const QsaState& st, const ModelGeometry& g, int64_t upto, std::string& error) {
-    if (st.kv_mode == 1) strata::kernels::kv_stream_reset(st.map, nullptr);
+    if (st.kv_mode == 1) {
+        if (st.kv_pooled && st.shared_map != nullptr)
+            strata::kernels::kv_stream_shared_invalidate_owner(*st.shared_map, st.kv_owner, nullptr);
+        else
+            strata::kernels::kv_stream_reset(st.map, nullptr);
+    }
     if (st.kv_mode == 2 && upto > 0) {
         auto shapes = strata::kernels::qsa_real_shapes();
         shapes.n_head_kv = g.n_head_kv; shapes.head_dim = g.head_dim;
@@ -644,6 +715,10 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
     // straight from the source's authoritative pool into the target's (device or mapped host memory), through the
     // private non-blocking stream the other snapshot copies use (complete on return, before the residency refresh).
     // `queued`: the copies are only queued, and a streamed state's refresh waits for them on the device (an event).
+    if (from.kv_pooled || to.kv_pooled) {
+        error = "conversation snapshot: direct K/V copy is not supported on pooled KV states";
+        return false;
+    }
     const auto src = pools(from);
     const auto dst = pools(to);
     const std::array<size_t,5> sizes = {lf.data, lf.value_data, lf.scales, lf.value_scales, lf.pooled};
@@ -676,6 +751,47 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
     const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
     const auto dst = pools(st);
+    if (st.kv_pooled) {
+        auto* mgr = kv_pool_active();
+        if (!mgr) { error = "conversation snapshot: missing active kv-pool"; return false; }
+        if (!mgr->ensure_owner(st.kv_owner, std::max<int64_t>(upto, 1), error)) return false;
+        const int64_t n_blocks = image.cells / image.page_size;
+        auto run_for = [&](size_t i) -> int {
+            if (st.kv_hybrid) return i == 0 ? 0 : (i == 1 ? 2 : (i == 2 ? 1 : -1));
+            return (int) i;
+        };
+        std::vector<HostCopySpan> host_spans;
+        std::vector<KvPoolManager::HostKvSpan> slab_spans;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t sz = src[i]->size();
+            if (sz == 0) continue;
+            slab_spans.clear();
+            if (!mgr->owner_host_kv_spans(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), sz, slab_spans)) {
+                error = "conversation snapshot: pooled host KV restore failed";
+                return false;
+            }
+            size_t slab_idx = 0, slab_off = 0;
+            if (!src[i]->visit(0, sz, [&](const uint8_t* p, size_t n, size_t /*at*/) {
+                    size_t done = 0;
+                    while (done < n && slab_idx < slab_spans.size()) {
+                        const size_t step = std::min(n - done, slab_spans[slab_idx].len - slab_off);
+                        host_spans.push_back({slab_spans[slab_idx].ptr + slab_off, p + done, step});
+                        done += step;
+                        slab_off += step;
+                        if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+                    }
+                    return done == n;
+                })) {
+                error = "conversation snapshot: pooled host KV restore span mismatch";
+                return false;
+            }
+        }
+        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        if (src[4]->size() > 0 && !src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        return refresh_residency(st, g, upto, error);
+    }
     std::array<size_t,5> sizes{}, off{};
     for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
@@ -722,6 +838,47 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] > src[i]->size()) { error = "conversation snapshot: prefix beyond the K/V payload"; return false; }
     const auto dst = pools(st);
+    if (st.kv_pooled) {
+        auto* mgr = kv_pool_active();
+        if (!mgr) { error = "conversation snapshot: missing active kv-pool"; return false; }
+        if (!mgr->ensure_owner(st.kv_owner, std::max<int64_t>(upto, 1), error)) return false;
+        const int64_t n_blocks = l.cells / l.page_size;
+        auto run_for = [&](size_t i) -> int {
+            if (st.kv_hybrid) return i == 0 ? 0 : (i == 1 ? 2 : (i == 2 ? 1 : -1));
+            return (int) i;
+        };
+        std::vector<HostCopySpan> host_spans;
+        std::vector<KvPoolManager::HostKvSpan> slab_spans;
+        for (size_t i = 0; i < 4; ++i) {
+            const size_t sz = sizes[i];
+            if (sz == 0) continue;
+            slab_spans.clear();
+            if (!mgr->owner_host_kv_spans(st.kv_owner, st.kv_layer_idx, n_blocks, run_for(i), sz, slab_spans)) {
+                error = "conversation snapshot: pooled host KV prefix restore failed";
+                return false;
+            }
+            size_t slab_idx = 0, slab_off = 0;
+            if (!src[i]->visit(0, sz, [&](const uint8_t* p, size_t n, size_t /*at*/) {
+                    size_t done = 0;
+                    while (done < n && slab_idx < slab_spans.size()) {
+                        const size_t step = std::min(n - done, slab_spans[slab_idx].len - slab_off);
+                        host_spans.push_back({slab_spans[slab_idx].ptr + slab_off, p + done, step});
+                        done += step;
+                        slab_off += step;
+                        if (slab_off == slab_spans[slab_idx].len) { ++slab_idx; slab_off = 0; }
+                    }
+                    return done == n;
+                })) {
+                error = "conversation snapshot: pooled host KV prefix restore span mismatch";
+                return false;
+            }
+        }
+        if (!host_spans.empty()) parallel_host_memcpy(host_spans);
+        if (sizes[4] > 0 && !src[4]->visit(0, sizes[4], [&](const uint8_t* p, size_t n, size_t at) {
+                return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
+            })) return false;
+        return refresh_residency(st, g, upto, error);
+    }
     // STRATA_PARK_VRAM_MIB: the prefix is the leading bytes of each part in the slot too
     std::array<size_t,5> off{};
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
