@@ -13614,18 +13614,27 @@ int main(int argc, char** argv) {
                     const char* v = std::getenv("STRATA_SPLIT_OWN_BUFFERS");
                     return v == nullptr || v[0] != '0';
                 }();
-                if (pf_parts.size() > 1 && own_ok) {
+                static const bool serve_own_1gpu = [] {
+                    const char* v = std::getenv("STRATA_SERVE_OWN_BUFFERS");
+                    return v != nullptr && v[0] != '\0' && v[0] != '0';
+                }();
+                if ((pf_parts.size() > 1 && own_ok) || (pf_parts.size() == 1 && serve_own_1gpu)) {
                     for (PfPart& p : pf_parts) {
                         const strata::core::OnDevice on(p.dev);
                         size_t fb = 0, tb = 0;
                         if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); continue; }
+                        if (pf_parts.size() == 1 && p.cache->slots() >= (int64_t) g.n_layers * g.n_expert)
+                            strata::prefill::Prefill::set_ring_override(16);
                         const uint64_t need = strata::prefill::Prefill::bytes_needed(g, *p.ses, chunk, srcp != nullptr);
-                        if ((uint64_t) fb >= need + (3ull << 29)) {
+                        const uint64_t headroom = pf_parts.size() == 1 ? (1024ull << 20) : (3ull << 29);
+                        if ((uint64_t) fb >= need + headroom) {
                             std::fprintf(stderr, "strata serve:   CUDA%d keeps its own prompt buffers (%.2f GiB of "
                                                  "%.2f GiB free): no loan\n", p.dev < 0 ? 0 : p.dev,
                                          (double) need / 1073741824.0, (double) fb / 1073741824.0);
                             p.first = -1;
                             p.first_now = -1;
+                        } else if (pf_parts.size() == 1) {
+                            strata::prefill::Prefill::set_ring_override(0);
                         }
                     }
                 }
