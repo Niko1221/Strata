@@ -24715,6 +24715,11 @@ int main(int argc, char** argv) {
                 // from it.  One flag read per window; a request that ends by its cap or EOS never sets the flag.
                 if (stop_skip && stop_req.load() &&
                     strata::core::serve_skip_stopped_window(true, true, merged, first_window, ver.commit_deferred())) {
+                    if (!ver.drop_window(err)) {
+                        exit_if_gpu_fatal(err);
+                        std::printf("ERR %s\n", err.c_str());
+                        return 1;
+                    }
                     finish = "cancel";
                     break;
                 }
