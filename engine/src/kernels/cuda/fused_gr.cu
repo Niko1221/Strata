@@ -3919,22 +3919,10 @@ static bool hc_q8_sm120_q4_opt() {
         return (v && v[0] != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
     }();
     if (env == 0) return false;
-    if (env > 0) return true;
-    if (!strata::sm120_series()) return false;
-    static std::atomic<int> ok[64]{};
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    int st = ok[dev].load(std::memory_order_relaxed);
-    if (st == 0) {
-        int ma = 0, mi = 0;
-        const bool good = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                          cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                          strata::is_sm120(ma, mi);
-        if (!good) (void) cudaGetLastError();
-        st = good ? 1 : -1;
-        ok[dev].store(st, std::memory_order_relaxed);
-    }
-    return st > 0;
+    // REVIEW-NV B2b: the q4 down kernel (gr_down_q8_q4_kernel) and its 4-CTA cluster up read round differently from the released
+    // gr_down_q8_fast_kernel + gr_up_q8_tc_kernel, so they are opt-in on every card (STRATA_HC_Q8_Q4=1, or STRATA_HC_Q8_FAST=1|2 for the
+    // cluster variant) until a KL run against the current default and the owner's yes.  Unset: the released HC-Q8 read, also on sm_120.
+    return env > 0;
 #endif
 }
 

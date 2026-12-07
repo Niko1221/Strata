@@ -1,6 +1,8 @@
 // src/kernels/cuda/qsa_select.cu - see include/strata/kernels/qsa_select.hpp.
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
+#include <cuda_runtime.h>
+#include "strata/core/nv8211.hpp"
 #include "strata/core/geometry.hpp"
 #include <cstdlib>
 #include <cstring>
@@ -3468,17 +3470,21 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         }
     }
     const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
-    static const bool tc_v2_on = [] {
+    // STRATA_SELECT_TC_V2 (#8211's scorer, claimed bitwise the TF32 kernel's): the user's 0 / 1 wins; unset, a card of the #8211 table
+    // (strata/core/nv8211.hpp: STRATA_NV8211=0 or the architecture's STRATA_SM*_PERF=0 give the released block_scores_tc_kernel back)
+    static const int tc_v2_env = [] {
         const char* v = std::getenv("STRATA_SELECT_TC_V2");
-        return v == nullptr || v[0] != '0';
+        return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
+    const bool tc_v2_on = tc_v2_env >= 0 ? (tc_v2_env != 0) : strata::nv8211_device(dev);
     static const int f16_env = [] {
         const char* v = std::getenv("STRATA_SELECT_F16");
         if (v == nullptr || v[0] == '\0') return -1;
         return v[0] == '1' ? 1 : (v[0] == '2' ? 2 : (v[0] == '3' ? 3 : 0));
     }();
-    // Desktop sm_120 (cc == 120, excluding sm_121 Spark) defaults to 22-bit Ozaki 3xFP16 (=3) unless opted out.
-    const int f16_sel = (f16_env >= 0) ? f16_env : ((dev_cc_val == 120 && tc_v2_on) ? 3 : 0);
+    // REVIEW-NV B2b: the Ozaki 3xFP16 scorer (=3) rounds differently from the TF32 scorers (and turns |q| or |k| >= 65520 into NaN in the
+    // ordering), so it is opt-in on every card, as =1 / =2 are: STRATA_SELECT_F16=3.  Unset: 0.
+    const int f16_sel = (f16_env >= 0) ? f16_env : 0;
     const int adev = dev;
     static std::atomic<int> v2_bin_ok[64];
     int bok = v2_bin_ok[adev].load(std::memory_order_acquire);
@@ -4223,15 +4229,22 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             const int n = std::atoi(v);
             if (n > 1) return n;
         }
-        return 4096;   // 2-pass coalesced float4 12-bit radix + SMEM resolve for active reach >= 4096 blocks (16K+ cells)
+        if (v != nullptr && v[0] != '\0') return 4096;
+        return 0;      // unset: decided per card below
     }();
-    static const bool topk_512 = [] {
+    static const int topk_512_env = [] {
         const char* v = std::getenv("STRATA_TOPK_512");
-        return v == nullptr || v[0] != '0';
+        return (v == nullptr || v[0] == '\0') ? -1 : (v[0] != '0' ? 1 : 0);
     }();
+    // #8211's top-k kernels (claimed the same ids): the user's switches win; unset, a card of the #8211 table (strata/core/nv8211.hpp)
+    // takes the wide v2 kernel from an active reach of 4096 blocks (16K+ cells, 2-pass coalesced float4 12-bit radix + SMEM resolve)
+    // and the 512-thread register kernel up to 4096 blocks.
+    const bool nv8211 = (topk_w2_min == 0 || topk_512_env < 0) && strata::nv8211_current();
+    const int topk_w2_from = topk_w2_min != 0 ? topk_w2_min : (nv8211 ? 4096 : -1);
+    const bool topk_512 = topk_512_env >= 0 ? (topk_512_env != 0) : nv8211;
     const bool has_active = !capacity_guard && active_blocks > 0 && active_blocks <= max_blocks;
     const int64_t act_reach = has_active ? active_blocks : reach;
-    if (has_active && topk_w2_min >= 0 && act_reach >= topk_w2_min) {
+    if (has_active && topk_w2_from >= 0 && act_reach >= topk_w2_from) {
         block_topk_wide_v2_kernel<<<(unsigned) nq, W2_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk (w2): %s\n", cudaGetErrorString(e)); std::exit(1); }
