@@ -1356,6 +1356,7 @@ block_topk_reg512_kernel(const float* __restrict__ scores, const int32_t* __rest
     for (int shift = 24; shift >= 0; shift -= 8) {
 #pragma unroll
         for (int bin = lane; bin < 256; bin += 32) hist[warp][bin] = 0;
+        __syncwarp();   // the zeroes land before any lane of this warp adds to hist[warp] (as block_topk_reg_kernel; __match_any_sync orders no memory)
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
 #pragma unroll
         for (int j = 0; j < PER; ++j) {
