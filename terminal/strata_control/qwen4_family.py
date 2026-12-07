@@ -620,15 +620,15 @@ GGUF_QUANTS = {
     #   split_args                extra arguments of tools/qwen4_split_gguf.py (the one-line switch for `--iq1s-as-iq1m`: [] = IQ1_S is read natively, which the CUDA and HIP engines of this tree do)
     #   backends                  where the engine takes the file's types (qwen4_intake.BACKEND_LISTS: cuda and hip; sycl and metal lack IQ2_XXS/IQ2_XS/IQ2_S down and IQ1_S gate/up)
     #   ple_extra                 more PLE tables the engine reads for this build (ISTA's recommended BF16 table, 40.96 GB; Strata downloads the Q8_0 one)
-    # trunk_view / pack are ESTIMATES (the trunk data of the header is 12,888,592,896 / 15,040,115,200 bytes plus the 11 MB header); top1 / kl are not measured.
-    "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.0,
-                      "trunk_view": 12_900_000_000, "pack": 820_000_000, "ple": "Q8_0", "bpw": 2.75,
+    # trunk_view / pack / mtp_bytes are MEASURED on the R9700 box (lane ISTA real check, 2026-12-07: trunk views 12,899,605,824 / 15,051,128,128 B, pack 1.8 GB, drafter runtime 497 MB on disk and 545-576 MiB of VRAM); top1 / kl are not measured.
+    "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
+                      "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                       "split_args": [], "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                       "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
                       "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"},
-    "GSQ-RCO-IQ3_XXS": {"title": "GSQ-RCO IQ3_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.25 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
-                        "trunk_view": 15_052_000_000, "pack": 820_000_000, "ple": "Q8_0", "bpw": 3.25,
+    "GSQ-RCO-IQ3_XXS": {"title": "GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.25 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
+                        "trunk_view": 15_051_128_128, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.25,
                         "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                         "split_args": [], "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                         "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"),

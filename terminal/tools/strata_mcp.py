@@ -1978,6 +1978,9 @@ class Strata:
                     d = self.qwen4_size(f, m)
                     if not d:
                         continue
+                    from strata_control import qwen4_family as _q4f
+                    if _q4f.gsq_hidden(m, "metal"):                    # ISTA-DASLab's GSQ-RCO builds: the Metal engine has no kernels for their expert types
+                        continue
                     tag = (fd.get("tag", "") + m).lower()
                     q4 = self.qwen4_fit_row(m, ram if ram else None, usable)
                     on_disk, rem_gb = (False, None) if tag in have else self._local_build_status(S, f, m, d, fd)
