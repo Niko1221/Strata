@@ -117,7 +117,7 @@ inline const BwDeviceProfile& device_profile(int dev) {
     (void)dev;
     return kOff;
 #elif !defined(Q4LITE_BW_Q4_ENABLED)
-    // REVIEW-NV M6: a build without -DQ4LITE_BW_Q4=ON (the CMake default, and the release packages as of 0.1.76) cannot turn the
+    // REVIEW-NV M6: a build without -DQ4LITE_BW_Q4=ON (the CMake default, and the CUDA 12 packages as of 0.1.76) cannot turn the
     // NVIDIA paths on: the switch is ignored with one line and every card runs the stock 0.1.75.1 path.
     (void)dev;
     static std::once_flag said;

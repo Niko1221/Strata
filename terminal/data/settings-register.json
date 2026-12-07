@@ -3744,7 +3744,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "q4lite",
-   "note": "strata-q4-lite: the NVIDIA speed path master switch (STRATA_NV_Q4 is its alias). Needs -DQ4LITE_BW_Q4=ON at build time (default OFF, release packages do not set it); NVIDIA only. Unset / 0: the 0.1.75.1 path. --kv seal4 / seal2 need it on. REVIEW-NV 2026-12-07 M6.",
+   "note": "strata-q4-lite: the NVIDIA speed path master switch (STRATA_NV_Q4 is its alias). Needs -DQ4LITE_BW_Q4=ON at build time (CMake default OFF; the CUDA 13 packages set it, the CUDA 12 ones do not); NVIDIA only. Unset / 0: the 0.1.75.1 path. --kv seal4 / seal2 need it on. REVIEW-NV 2026-12-07 M6.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47038,7 +47038,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "q4lite",
-   "note": "strata-q4-lite: the NVIDIA speed path (alias of STRATA_BW_Q4=1). Needs a build with -DQ4LITE_BW_Q4=ON (CMake default OFF; release packages are built without it, so it is ignored there with one line); NVIDIA only (ignored on HIP / SYCL). Unset / 0: the 0.1.75.1 path. REVIEW-NV 2026-12-07 M6.",
+   "note": "strata-q4-lite: the NVIDIA speed path (alias of STRATA_BW_Q4=1). Needs a build with -DQ4LITE_BW_Q4=ON (CMake default OFF; the CUDA 13 packages are built with it, the CUDA 12 ones without, where it is ignored with one line); NVIDIA only (ignored on HIP / SYCL). Unset / 0: the 0.1.75.1 path. REVIEW-NV 2026-12-07 M6.",
    "retire_after": "",
    "retired_in": ""
   },
