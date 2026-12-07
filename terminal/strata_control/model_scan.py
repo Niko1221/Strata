@@ -394,17 +394,18 @@ def _places(path: Path) -> tuple[Path, list[Path], list[Path]]:
     if path.is_file():
         return path.parent, _list(path.parent), []
     files = _list(path)
-    if files:
+    companion_roles = {"ple", "mtp", "mmproj", "vision", "loop"}
+    if any(role_from_content(identity(p), p.name) not in companion_roles for p in files):
         return path, files, []
     below: list[Path] = []
     try:
         from strata_control import models
-        below = [p for p in models._folders_with_models(path) if p != path]
+        below = models._folders_with_models(path, skip_root=True)
     except Exception:                                     # noqa: BLE001
         pass
     if len(below) == 1:
         return below[0], _list(below[0]), []
-    return path, [], below
+    return path, [] if below else files, below
 
 
 # ------------------------------------------------------------------------------------------------ the scan
