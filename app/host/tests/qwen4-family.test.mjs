@@ -651,13 +651,13 @@ test('the six Unsloth GGUF quants: the Python table, the server and the screens 
   assert.match(models, /isQwen4GgufBuild/);
 });
 
-test('the app\'s table offers 512K and 1M context and Loop (2 steps) for the .strata builds AND the three GGUF builds (the same menu as `strata launch`)', async () => {
+test('Qwen4 context menus match Control, including 384K and each source maximum', async () => {
   const fit = py('qwen4_fit.py'), screen = await bundle('./src/lib/qwen4');
   const python = /^CONTEXTS = \[([^\]]*)\]/m.exec(fit)[1].split(',').map(n => Number(n.trim()));
-  assert.deepEqual(python, [8192, 32768, 65536, 131072, 262144, 524288, 1048576]);
+  assert.deepEqual(python, [8192, 32768, 65536, 131072, 262144, 393216, 524288, 1048576]);
   assert.deepEqual([...screen.QWEN4_CONTEXTS], python, 'src/lib/qwen4.ts QWEN4_CONTEXTS is qwen4_fit.CONTEXTS');
   assert.ok(python.includes(524288) && python.includes(1048576), '512K and 1M');
-  // one maximum per source (qwen4_fit.CONTEXTS_STRATA / contexts_for): 0.2.27 lifted the .strata cap, every build goes up to 1M (in 0.2.26 the .strata builds stopped at 512K)
+  // The fallback .strata menu ends at 512K; Control reports 1M for engines with the context_1m feature.
   assert.match(fit, /^CONTEXTS_STRATA = list\(CONTEXTS\[:-1\]\)/m);
   assert.deepEqual([...screen.QWEN4_CONTEXTS_STRATA], python.slice(0, -1), 'src/lib/qwen4.ts QWEN4_CONTEXTS_STRATA is qwen4_fit.CONTEXTS_STRATA (512K: the released engines)');
   for (const b of ['Compact', 'Balanced', 'Ultra']) assert.deepEqual(screen.qwen4Contexts(b), python.slice(0, -1), `${b}: up to 512K with the released engines`);

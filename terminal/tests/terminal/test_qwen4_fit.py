@@ -294,7 +294,7 @@ class MillionContext(unittest.TestCase):
     """The model is natively 1,048,576 tokens (Q4-1M proved needles at 256K, 512K and 1M on UD-Q4_K_XL): the menu offers 512K and 1M, the default stays 128K, nothing is blocked, no rope scaling."""
 
     def test_the_menu_and_the_limit(self):
-        self.assertEqual(QF.CONTEXTS, [8192, 32768, 65536, 131072, 262144, 524288, 1048576])
+        self.assertEqual(QF.CONTEXTS, [8192, 32768, 65536, 131072, 262144, 393216, 524288, 1048576])
         self.assertEqual(QF.MAX_CONTEXT, 1048576)
         self.assertEqual(QF.DEFAULT_CONTEXT, 131072)
         from strata_control import qwen4_family as F
@@ -305,7 +305,7 @@ class MillionContext(unittest.TestCase):
         """One maximum per source, one table (fit, setup, the TUI, the catalog row, the MCP row and the app read it): 0.2.27 lifted the .strata cap (512K in 0.2.26) because the engine's elastic K/V grows to 1M (kvgrow:
         Compact and Ultra 3/3 at 1M), so every build goes up to 1M; a source with a smaller maximum only has to say so in CONTEXTS_STRATA."""
         from strata_control import qwen4_family as F
-        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])          # the released strata-q4-lite (0.1.74) stops at 512K; 1M comes with F.ENGINE_FEATURE_MIN["context_1m"]
+        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 393216, 524288])          # the released strata-q4-lite (0.1.74) stops at 512K; 1M comes with F.ENGINE_FEATURE_MIN["context_1m"]
         self.assertEqual(QF.MAX_CONTEXT_STRATA, 524288)
         with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
             for b in F.BUILDS:
@@ -334,6 +334,14 @@ class MillionContext(unittest.TestCase):
             self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         gguf = F.gguf_engine_args("t.gguf", "s2.gguf", ctx=1048576, kv="int8", backend="cuda")
         self.assertEqual(gguf[gguf.index("--max-context") + 1], "1048576")
+
+    def test_384k_is_kept_by_both_engine_argument_writers(self):
+        from strata_control import qwen4_family as F
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            args = F.engine_args("Compact.strata", ctx=393216, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "393216")
+        args = F.gguf_engine_args("trunk.gguf", "shard2.gguf", ctx=393216, backend="cuda")
+        self.assertEqual(args[args.index("--max-context") + 1], "393216")
 
     def test_the_kv_numbers_at_one_million_tokens(self):
         n = 1048576

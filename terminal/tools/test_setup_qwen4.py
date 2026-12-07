@@ -329,6 +329,12 @@ class Install(unittest.TestCase):
         self.assertEqual(fetched[:2], ["Qwen4-35B-A3B-Balanced.strata", "Qwen4-35B-A3B-PLE-Q4.gguf"])
         self.assertTrue(any("Loop:" in s and qwen4_family.LOOP_WORDS in s for s in says), says)
 
+    def test_384k_reaches_the_run_config(self):
+        rc, written, _, _, _ = self.run_install(model="Balanced", ple="q4", context=393216)
+        self.assertEqual(rc, 0)
+        args = written["cfg"]["args"]
+        self.assertEqual(args[args.index("--max-ctx") + 1], "393216")
+
     def test_the_build_follows_the_pc_when_none_is_named(self):
         for vram, ram, build in ((12.0, 32, "Compact"), (16.0, 32, "Compact"), (24.0, 64, "Balanced"), (32.0, 128, "Ultra")):
             _, w, _, _, _ = self.run_install(vram_gb=vram, ram=ram)
