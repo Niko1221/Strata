@@ -995,6 +995,19 @@ def build_of_model_name(model_name: str | None) -> str | None:
     return None
 
 
+def build_of_config(cfg) -> str | None:
+    """The official build, or the recorded base of a custom install of this family."""
+    if not isinstance(cfg, dict):
+        return None
+    build = build_of_model_name(cfg.get("model_name"))
+    if build is not None:
+        return build
+    if cfg.get("custom") is True and cfg.get("base_family") == FAMILY:
+        base = cfg.get("base_model")
+        return base if base in ALL_BUILDS else None
+    return None
+
+
 def build_of_file(path) -> str | None:
     """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
     name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
