@@ -191,8 +191,9 @@ public:
     double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1);   // count: only the first `count` dispatches (the step profile's prefixes)
     // run_graph on a SECOND queue, committed without waiting: the GPU may overlap it with work on the main queue (the two must touch
     // different buffers).  Returns a token; wait_async(token) blocks until it has completed (returns its GPU time in seconds).
+    // spin: spin on the buffer's status first, as run_graph does (for a wait expected to be short).
     void* run_graph_async(const std::vector<Dispatch>& ds);
-    double wait_async(void* token);
+    double wait_async(void* token, bool spin = false);
     // run_graph in segments: the dispatches [cuts[s-1], cuts[s]) are one concurrent encoder; after segment s (for
     // s < cuts.size()) the GPU signals a shared event and waits until the host has run at_cut(s) - the host's turn
     // between two parts of one committed command buffer (the SSD-streaming handshake: the routing is read, the

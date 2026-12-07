@@ -361,6 +361,11 @@ public:
     bool ablate_on = false;
     Buffer m2_uexp, m2_ucnt, m2_upair, m2_meta;
     bool moe2 = true;  // distinct-expert decode / verify MoE (hy4_moe2.metal) for T <= 8 (--no-moe2)
+    // Cold experts, moe2 path: when a layer has misses, the GPU runs the resident experts (and the shared expert's down
+    // projection) while the misses are read, then the missing experts once their reads land. Each pair's output does not
+    // depend on which other experts share its dispatch, so the result is bit-identical. STRATA_HY4_MOE_OVERLAP=0: off.
+    bool moe_overlap = !(getenv("STRATA_HY4_MOE_OVERLAP") && std::string(getenv("STRATA_HY4_MOE_OVERLAP")) == "0");
+    Buffer m2_idx_res, m2_idx_miss;  // moe_idx with the missing (resp. resident) experts masked to -1
     // 32 GB Mac tier: bounded LRU GPU expert cache (only allocated when g.cold_experts is true)
     Buffer exp_cache;
     // Size-class slots: experts are quantized to a few body sizes (Hy4-Flash: 256 x 2.24, 176 x 2.83, 80 x 3.71 MB per
@@ -390,6 +395,11 @@ public:
     double t_cold_io = 0;        // time inside ensure_cold_experts (slot choice + pread)
     double t_cold_read = 0;      // the pread part alone
     double t_cold_alloc = 0;     // the slot-choice part alone
+    double t_read_ovl = 0;       // read time the GPU was busy with the resident experts (min of the read and that GPU time)
+    double t_dec_read = 0;       // reads of the moe2 (T <= 8) path alone, and the GPU time of their resident-expert passes
+    double t_dec_res_gpu = 0;
+    double t_dec_gpu_after = 0;  // host blocked on the resident pass after its reads had landed
+    uint64_t n_dec_split = 0;    // moe2 layers with misses
     // STRATA_HY4_EXPTRACE=<path>: one int32[4] record per expert use in ensure_cold_experts: (forward, layer, expert, hit).
     // Written in full at each report. exp_fwd counts forwards (bumped at layer 1, the first cold layer).
     std::string exp_trace_path;
@@ -747,6 +757,7 @@ public:
         moe_off = A(520 * 4);
         moe_pairs = A((size_t) T * 16 * 4);
         m2_uexp = A(128 * 4); m2_ucnt = A(128 * 4); m2_upair = A(128 * 8 * 4); m2_meta = A(64);
+        m2_idx_res = A(128 * 4); m2_idx_miss = A(128 * 4);
         hfin = A((size_t) T * HID_ * 2);
         logits = A((size_t) logit_rows * c.vocab * 4);
         d_argmax = A(64);
@@ -1137,6 +1148,13 @@ public:
     // 32 GB Mac tier: ensure all experts selected in moe_idx[0..P-1] for layer `il` (il >= 1) are loaded in exp_cache
     void ensure_cold_experts(int il, int P) {
         const double t0 = now_s();
+        read_cold_experts(plan_cold_experts(il, P));
+        t_cold_io += now_s() - t0;
+    }
+
+    // Counts the uses of layer il's selected experts and gives each miss a slot (body_off already points there);
+    // returns the (gid, slot) reads still to do. No GPU work may be in flight on the evicted slots.
+    std::vector<std::pair<int, int>> plan_cold_experts(int il, int P) {
         const int* idx = (const int*) moe_idx.ptr;
         const int base_gid = (il - 1) * 512;
         if (il == 1) ++exp_fwd;
@@ -1168,10 +1186,10 @@ public:
                 ++exp_cache_misses;
             }
         }
-        if (misses.empty()) return;
+        std::vector<std::pair<int, int>> loads;  // (gid, slot)
+        if (misses.empty()) return loads;
         const double ta0 = now_s();
         // Allocate free or least-used slots (never evicting any expert needed by this layer!)
-        std::vector<std::pair<int, int>> loads;  // (gid, slot)
         loads.reserve(misses.size());
         for (int gid : misses) {
             int best = -1;
@@ -1194,13 +1212,20 @@ public:
             loads.push_back({gid, best});
         }
         t_cold_alloc += now_s() - ta0;
+        return loads;
+    }
+
+    // Returns the wall time of the reads.
+    double read_cold_experts(const std::vector<std::pair<int, int>>& loads) {
+        if (loads.empty()) return 0.0;
         const double tr0 = now_s();
         // Parallel pread into shared Metal exp_cache buffer. The byte/read counters are accumulated per thread and
         // added once: the worker threads would otherwise race on them.
         const int nth = std::min((int) loads.size(), 8);
         if (nth <= 1) {
             for (auto& kv : loads) {
-                exp_read_one(kv.first, kv.second);
+                exp_bytes += exp_read_one(kv.first, kv.second);
+                ++exp_reads;
             }
         } else {
             std::atomic<size_t> next{0};
@@ -1219,8 +1244,65 @@ public:
             for (auto& x : th) x.join();
             for (int t = 0; t < nth; ++t) { exp_bytes += nb[t]; exp_reads += nr[t]; }
         }
-        t_cold_read += now_s() - tr0;
+        const double tr = now_s() - tr0;
+        t_cold_read += tr;
+        return tr;
+    }
+
+    void moe2_experts(const Buffer& idx, int Pn, const Arg& sec4, const Arg& exl) {
+        add("moe2_plan", 1, 1, 512, {B(idx), I(Pn), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta)});
+        add("moe2_gu", 1, 1, 256, {sec4, exl, B(z_h), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2)});
+        ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+        add("moe2_dn", 1, 1, 256, {sec4, exl, B(moe_w), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2), B(moe_y)});
+        ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+    }
+
+    // The moe2 experts of layer il with cold experts (dispatches appended to ds, ending before moe_reduce_h). With misses
+    // and moe_overlap, the resident experts and the shared expert's down projection run while the misses are read;
+    // returns true when that down projection was issued here.
+    bool moe2_cold(int il, int T, const Arg& sec4, const Arg& exl, const std::string& pm) {
+        run_all();
+        const double t0 = now_s();
+        const int Pn = T * 16;
+        const auto loads = plan_cold_experts(il, Pn);
+        bool shared_dn = false;
+        if (loads.empty()) {
+            moe2_experts(moe_idx, Pn, sec4, exl);
+        } else if (!moe_overlap) {
+            t_dec_read += read_cold_experts(loads);
+            ++n_dec_split;
+            moe2_experts(moe_idx, Pn, sec4, exl);
+        } else {
+            uint8_t miss[512] = {};
+            for (const auto& kv : loads) miss[kv.first - (il - 1) * 512] = 1;
+            const int* idx = (const int*) moe_idx.ptr;
+            int* ir = (int*) m2_idx_res.ptr;
+            int* im = (int*) m2_idx_miss.ptr;
+            for (int i = 0; i < Pn; ++i) {
+                const int e = idx[i];
+                const bool m = e >= 0 && e < 512 && miss[e];
+                ir[i] = m ? -1 : e;
+                im[i] = m ? e : -1;
+            }
+            moe2_experts(m2_idx_res, Pn, sec4, exl);
+            lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
+            relax();
+            shared_dn = true;
+            void* tk = cx.run_graph_async(ds);  // second queue; waited below, before anything else is committed
+            ds.clear();
+            const double tr = read_cold_experts(loads);
+            const double tw0 = now_s();
+            const double gres = cx.wait_async(tk, true);
+            t_dec_gpu_after += now_s() - tw0;
+            gpu_total += gres;
+            t_dec_read += tr;
+            t_dec_res_gpu += gres;
+            t_read_ovl += std::min(tr, gres);
+            ++n_dec_split;
+            moe2_experts(m2_idx_miss, Pn, sec4, exl);
+        }
         t_cold_io += now_s() - t0;
+        return shared_dn;
     }
 
     // iHC pre/post of a layer part + the reduce and norm into cur_h (fp32 copy cur_f with want_f)
@@ -1427,19 +1509,16 @@ public:
             save_npy_f32(dump_dir + "/L" + std::to_string(il) + "_cur_mlp.npy", (const float*) cur_f.ptr, {T, HID_});
         }
         op("router_zproj");
-        if (g.cold_experts) {
+        if (g.cold_experts && !(moe2 && T <= 8)) {
             run_all();
             ensure_cold_experts(il, T * 16);
         }
         const Arg sec4 = g.cold_experts ? Arg::B(exp_cache, 0) : Arg::B(g.wbuf, g.sec4_off);
         const Arg exl = Arg::B(d_experts, (size_t) (il - 1) * 512 * sizeof(ExpertDev));
+        bool shared_dn_done = false;
         if (moe2 && T <= 8) {
-            const int Pn = T * 16;
-            add("moe2_plan", 1, 1, 512, {B(moe_idx), I(Pn), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta)});
-            add("moe2_gu", 1, 1, 256, {sec4, exl, B(z_h), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2)});
-            ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
-            add("moe2_dn", 1, 1, 256, {sec4, exl, B(moe_w), B(m2_uexp), B(m2_ucnt), B(m2_upair), B(m2_meta), B(moe_h2), B(moe_y)});
-            ds.back().indirect = &m2_meta; ds.back().ind_off = 8;
+            if (g.cold_experts) shared_dn_done = moe2_cold(il, T, sec4, exl, pm);
+            else moe2_experts(moe_idx, T * 16, sec4, exl);
             add("moe_reduce_h", T, 1, 256, {B(moe_y), B(z_h)});
         } else if (mpp_ok && T >= moe_mm_min) {
             const int Pn = T * 16;
@@ -1501,8 +1580,10 @@ public:
         }
         op("moe_experts");
         lin(pm + ".routed_expert_up_proj.weight", z_h, F2, T);
-        lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
-        relax();
+        if (!shared_dn_done) {
+            lin(pm + ".shared_experts.down_proj.weight", H1, F3, T);
+            relax();
+        }
         op("up_shared");
         add("add_rms_post", T, 1, 256, {B(F2), B(F3), g.tw(pm + ".combine_output_norm.weight"), B(x), B(post), Fl(c.rms_eps), I(1)});
         part("moe(41)");

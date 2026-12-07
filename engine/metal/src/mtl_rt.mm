@@ -642,11 +642,21 @@ double Context::run_graph_flat(const FlatDispatch* ds, size_t count) {
     }
 }
 
+// The wait spins on the buffer's status for up to 20 ms before it blocks: waitUntilCompleted's thread wake costs ~0.5 ms
+// a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
+static bool spin_wait_on() {
+    static const bool on = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
+    return on;
+}
+static void spin_until_done(id<MTLCommandBuffer> cb) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (cb.status < MTLCommandBufferStatusCompleted &&
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
+}
+
 double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
     seg_tm_.n_dis_plain += ds.size();
-    // The wait spins on the buffer's status for up to 20 ms before it blocks: waitUntilCompleted's thread wake costs ~0.5 ms
-    // a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
-    static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
+    static const bool spin = spin_wait_on();
     impl_->commit_residency_if_dirty();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
@@ -659,11 +669,7 @@ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
         [enc endEncoding];
         [cb commit];
         impl_->touch();
-        if (spin) {
-            const auto t0 = std::chrono::steady_clock::now();
-            while (cb.status < MTLCommandBufferStatusCompleted &&
-                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
-        }
+        if (spin) spin_until_done(cb);
         if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);
@@ -690,10 +696,11 @@ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
     }
 }
 
-double Context::wait_async(void* token) {
+double Context::wait_async(void* token, bool spin) {
     if (token == nullptr) return 0.0;
     @autoreleasepool {
         id<MTLCommandBuffer> cb = (__bridge_transfer id<MTLCommandBuffer>) token;
+        if (spin && spin_wait_on()) spin_until_done(cb);
         if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
         if (cb.status != MTLCommandBufferStatusCompleted) {
             std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[cb.error localizedDescription] UTF8String]);

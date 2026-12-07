@@ -994,6 +994,12 @@ public:
                     r.exp_cache_misses * sp, r.exp_bytes * sp / 1e6,
                     r.t_cold_io * sp * 1e3, r.t_cold_alloc * sp * 1e3, r.t_cold_read * sp * 1e3,
                     (unsigned long long) r.exp_reads);
+            // read waited = read time the critical path blocked on (all reads, prefill included); overlapped = read time
+            // the GPU spent on the resident experts. The moe2 (decode / verify) part alone: its reads, the GPU time of
+            // the resident passes, the host's wait on them after the reads, and the layers with misses.
+            fprintf(f, "[cold-overlap] read waited %.2f ms/forward, overlapped %.2f; moe2 reads %.2f ms/forward, resident GPU %.2f, wait after reads %.2f, %.2f layers with misses/forward (%s)\n",
+                    (r.t_cold_read - r.t_read_ovl) * sp * 1e3, r.t_read_ovl * sp * 1e3, r.t_dec_read * sp * 1e3,
+                    r.t_dec_res_gpu * sp * 1e3, r.t_dec_gpu_after * sp * 1e3, r.n_dec_split * sp, r.moe_overlap ? "overlap on" : "overlap off");
             if (!r.exp_trace_path.empty()) {
                 if (FILE* tf = fopen(r.exp_trace_path.c_str(), "wb")) {
                     fwrite(r.exp_trace.data(), sizeof(int32_t), r.exp_trace.size(), tf);
