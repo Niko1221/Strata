@@ -962,10 +962,10 @@ int main(int argc, char** argv) {
             std::string err;
             // The synthetic check quantizes the blob with ggml and compares against ggml's to_float.  An upstream
             // ggml (the MMQ overlay) has no traits for the trellis types (they sit above GGML_TYPE_COUNT), so the
-            // check needs a ggml that carries them (a build with -DSTRATA_GGML_DIR=<the agention llama.cpp>): skip it
+            // check needs a ggml that carries them (a build with -DSTRATA_ORACLE_GGML_DIR=<the agention llama.cpp>): skip it
             // here with a message instead of reading past the type table.
             if (gu >= (int) GGML_TYPE_COUNT || dn >= (int) GGML_TYPE_COUNT) {   // (ggml_type_name of an id past the table is not a null pointer: it reads past it)
-                std::printf("%s: skipped (this ggml has no trellis type traits: the check needs STRATA_GGML_DIR=<a "
+                std::printf("%s: skipped (this ggml has no trellis type traits: the check needs STRATA_ORACLE_GGML_DIR=<a "
                             "llama.cpp with the trellis types>)\n", arg.c_str());
                 continue;
             }

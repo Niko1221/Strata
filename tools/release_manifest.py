@@ -10,7 +10,9 @@ What it covers (standard library only, no network):
   * the three installer file names in the manifest's asset list;
   * every installer file name (Strata-<version>-windows-x64-setup.exe, ...-linux-x86_64.AppImage, ...-macos-arm64.dmg)
     in a current page: the version must be the manifest's, and the file must be in the release's asset list;
-  * the version lines of the pages listed in LINES below.
+  * the version lines of the pages listed in LINES below;
+  * the release switch of every model family the release plan names ("planned_families" in the manifest, --families, STRATA_RELEASE_FAMILIES):
+    a planned family whose terminal/data/<family>-sources.json still says "released": false fails the check.
 Release notes, measurement logs and docs/history/ keep the versions they were written with; tools/doc_pages.py says which
 pages are archived.  To bump a release: change the version sources, edit docs/data/release.json, run --write, run --check.
 """
@@ -122,7 +124,43 @@ def _vkey(version):
     return tuple(int(p) for p in str(version).split("."))
 
 
-def check(manifest):
+FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def release_switch_problems(families, data_dir=None):
+    """The release switch of every model family the release plan names.
+
+    A family that is planned for the release but whose terminal/data/<family>-sources.json still says `"released": false` ships hidden: its
+    sources are ignored and it is in no model list (0.2.25: Ling was nearly shipped like that). `families` is the list the release plan names
+    (the manifest's "planned_families", the --families option or STRATA_RELEASE_FAMILIES). A family whose sources file has no `released`
+    word has no switch and passes; a file that is missing, unreadable or whose `released` is anything but the real true fails."""
+    data_dir = data_dir or os.path.join(ROOT, "terminal", "data")
+    problems = []
+    for fam in families:
+        if not FAMILY_RE.match(fam):
+            problems.append("release plan: %r is not a model family id" % fam)
+            continue
+        name = "terminal/data/%s-sources.json" % fam
+        path = os.path.join(data_dir, "%s-sources.json" % fam)
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError) as e:
+            problems.append("%s: cannot read the sources file of the planned family %s (%s)" % (name, fam, e))
+            continue
+        if not isinstance(data, dict):
+            problems.append("%s: not a JSON object" % name)
+        elif "released" in data and data["released"] is not True:
+            problems.append("%s: family %s is planned for this release but ships \"released\": %s (hidden from every model list); flip it to true or take %s out of the release plan"
+                            % (name, fam, json.dumps(data["released"]), fam))
+    return problems
+
+
+def split_families(text):
+    return [p.strip() for p in re.split(r"[,\s]+", text or "") if p.strip()]
+
+
+def check(manifest, families=()):
     problems = []
     for key in ("tag", "product_version", "control_version", "engine_version", "assets"):
         if key not in manifest:
@@ -172,6 +210,8 @@ def check(manifest):
             for i, key in enumerate(keys, 1):
                 if m.group(i) != manifest[key]:
                     problems.append("%s:%d says %s, the release's %s is %s" % (page, line, m.group(i), key, manifest[key]))
+    planned = list(dict.fromkeys(list(manifest.get("planned_families") or []) + list(families)))
+    problems += release_switch_problems(planned)
     return problems
 
 
@@ -180,12 +220,14 @@ def main(argv=None):
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--check", action="store_true")
     g.add_argument("--write", action="store_true")
+    ap.add_argument("--families", default="", help="model families the release plan names (comma separated, ids as in terminal/data/<family>-sources.json); "
+                    "the check fails when one still ships \"released\": false. Added to \"planned_families\" of docs/data/release.json and to STRATA_RELEASE_FAMILIES.")
     args = ap.parse_args(argv)
     manifest = load()
     if args.write:
         changed = write(manifest)
         print("updated %d page(s)%s" % (len(changed), "".join("\n  " + c for c in changed)))
-    problems = check(manifest)
+    problems = check(manifest, split_families(args.families) + split_families(os.environ.get("STRATA_RELEASE_FAMILIES", "")))
     for p in problems:
         print("FAIL " + p)
     print("release manifest: %s" % ("%d problem(s)" % len(problems) if problems else "ok (%s, engine %s)" % (manifest["product_version"], manifest["engine_version"])))

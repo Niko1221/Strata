@@ -85,6 +85,13 @@ test('both supported engine metric formats keep their actual telemetry',()=>{
   assert.equal(parseEngineMetrics(JSON.stringify(raw)).dashboard.live.tok_s,44);
   assert.throws(()=>parseEngineMetrics('<html>error</html>'));
 });
+test('the conversation cache card carries the disk layer of strata-inkling (0.2.25)',()=>{
+  const raw={engine:{max_context:32768},live:{state:'idle'},hardware:{},history:{},requests:[],totals:{requests:1,prompt_tokens:10,output_tokens:1,reused:0,since:1},conversation_cache:{enabled:true,budget_mib:4096,parked:0,slots:null,bytes:0,parks:2,restores:1,disk_on:true,disk_files:1,disk_mib:710,disk_writes:2,disk_reads:1}};
+  const mapped=originalDashboard(raw,{gpus:[gpu('a')]},{context:{maxTokens:32768},hardware:{},history:[],totals:{},telemetry:{}});
+  assert.equal(mapped.conversationCache.enabled,true);assert.equal(mapped.conversationCache.diskOn,true);
+  assert.equal(mapped.conversationCache.diskFiles,1);assert.equal(mapped.conversationCache.diskWrites,2);assert.equal(mapped.conversationCache.diskReads,1);
+  assert.ok(Math.abs(mapped.conversationCache.diskMemoryGb-710/1024)<1e-9);
+});
 test('original requests, cache, progress, hardware and MCP facts are translated without losing information',()=>{
   const raw={engine:{max_context:32768,expert_slots:48,expert_cache_mib:8192},live:{state:'generating',generated:120,max_tokens:600,prompt_tokens:200,tok_s:44},hardware:{gpu_mem_used:4*1024**3,gpu_mem_total:24*1024**3},history:{tok_s:[42,44]},requests:[{time:1,finish:'stop',prompt_tokens:200,reused:100,output_tokens:120,decode_tok_s:44,hit_rate:.85,pcie_share:.1,duration_s:3}],totals:{requests:20,prompt_tokens:4000,output_tokens:2400,reused:2000,since:1},conversation_cache:{enabled:true,budget_mib:8192,parked:2,slots:4,bytes:2*1024**3,parks:3,restores:1,requests:20,requests_reused:10},mcp:{tools:1,servers:[{name:'files',status:'ready',transport:'stdio',tools:[{tool:'read_file',description:'Read a file'}]}]}};
   const mapped=originalDashboard(raw,{gpus:[gpu('a')]},{context:{maxTokens:32768},hardware:{},history:[],totals:{},telemetry:{}});

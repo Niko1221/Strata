@@ -25,6 +25,14 @@
 #include <cstring>
 #include <type_traits>
 
+// The Volta (sm_70) prompt-attention kernels (m8n8k4, further down) are compiled into the experimental CUDA build
+// (STRATA_EXPERIMENTAL_SM60) and into strata-q4-lite's packages that carry an sm_70 image (its CMake defines
+// STRATA_PA_VOLTA_KERNELS for this file alone).  Without them an sm_70 card has no kernel here: m16n8k8 / m16n8k16 are
+// sm_75+ and compile to a trap, so the host must not launch them (qsa_prompt_attn_batch returns false below sm_75).
+#if defined(STRATA_EXPERIMENTAL_SM60) || defined(STRATA_PA_VOLTA_KERNELS)
+#define STRATA_PA_VOLTA_BUILD 1
+#endif
+
 namespace strata::kernels {
 namespace {
 
@@ -93,11 +101,24 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // KV_MODE 4 (Q4_0 K and V, `--kv q4_0`): mode 1 with a scale per 32 values - each q4_0 block's codes enter as exact
 // int8 (code - 8) and its fp16 scale is applied in FP32, as mode 1's are; the caller rotates q and un-rotates the
 // output (kv_q4.hpp).
+// KV_MODE 5 (`--kv fp8`, kv_fp8.hpp; lane Q4-KV): mode 0's shared-memory layout (fp16 K and V rows, scales 1) filled at the gather
+// from E4M3 bytes x the group's fp16 scale; everything after the gather is mode 0's.
+__device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_t* scale, long long r, int pc) {
+    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(codes + r * HD) + pc);
+    const float sc = __half2float(__ushort_as_half(__ldg(scale + r * (HD / KV_Q8_GROUP) + (pc * 8) / KV_Q8_GROUP)));
+    const uint8_t* c = reinterpret_cast<const uint8_t*>(&raw);
+    uint4 o;
+    __half2* h = reinterpret_cast<__half2*>(&o);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) h[j] = __floats2half2_rn(kv_fp8_to_f32(c[2 * j]) * sc, kv_fp8_to_f32(c[2 * j + 1]) * sc);
+    return o;
+}
+
 template <int KV_MODE, bool PF = false>
 struct Smem {
-    using KElem = typename std::conditional<KV_MODE == 0, __half, int8_t>::type;
+    using KElem = typename std::conditional<KV_MODE == 0 || KV_MODE == 5, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
-    static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
+    static constexpr int KROW = (KV_MODE == 0 || KV_MODE == 5) ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
     static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
     __half qh[16][QS];
@@ -257,6 +278,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 if (r >= 0) {
                     if constexpr (KV_MODE == 0)
                         kx = __ldg(reinterpret_cast<const uint4*>(p.k_pool + r * HD) + pc);
+                    else if constexpr (KV_MODE == 5)
+                        kx = fp8_piece_h8(p.k_q, p.k_scale, r, pc);
                     else   // modes 1 and 3: the K side is INT8
                         kx = __ldg(reinterpret_cast<const uint4*>(p.k_q + r * HD) + pc);
                 }
@@ -290,6 +313,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     if (r >= 0) {
                         if constexpr (KV_MODE == 1)
                             vx = __ldg(reinterpret_cast<const uint4*>(p.v_q + r * HD) + pc);
+                        else if constexpr (KV_MODE == 5)
+                            vx = fp8_piece_h8(p.v_q, p.v_scale, r, pc);
                         else
                             vx = __ldg(reinterpret_cast<const uint4*>(p.v_pool + r * HD) + pc);
                     }
@@ -338,7 +363,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes
+                    if constexpr (KV_MODE != 0 && KV_MODE != 5) {   // modes 1 and 3: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
                     } else {
@@ -1465,7 +1490,7 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
 
 // PR #600: compiled only into the experimental build (-DSTRATA_EXPERIMENTAL_SM60=ON), the one build that runs on a
 // Volta card; the ready-made engine has none of it (no extra kernels to load, the same code as before).
-#if !defined(__HIPCC__) && defined(STRATA_EXPERIMENTAL_SM60)
+#if !defined(__HIPCC__) && defined(STRATA_PA_VOLTA_BUILD)
 // ---- sm_70 (Volta): v1's structure on mma.m8n8k4 ------------------------------------------------------------------
 // Volta's tensor cores only have m8n8k4 (FP16 in, FP32 accumulate): per warp FOUR independent 8x8x4 products, one per
 // quad-pair (QP q = lanes 4q..4q+3 and 4q+16..4q+19; thread j = (lane & 3) + 4 * (lane >> 4) within it). Layout, measured on
@@ -1521,6 +1546,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                                                                   const int32_t* __restrict__ steps, int n_kv_heads,
                                                                   int page_size, float scale_log2,
                                                                   float* __restrict__ attn, int cap) {
+#if STRATA_PA_VOLTA   // the sm_70 image only: the sm_75+ and sm_6x images of this file keep an empty kernel (the host launches it on sm_70 alone)
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem70<KV_MODE>& S = *reinterpret_cast<Smem70<KV_MODE>*>(smem_raw);
     const int qi = blockIdx.x, kvh = blockIdx.y;
@@ -1843,6 +1869,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                         make_float2(acc[rb][nt][i] * inv, acc[rb][nt][i + 1] * inv);
                 }
         }
+#endif  // STRATA_PA_VOLTA
 }
 
 template <int KV_MODE>
@@ -1875,13 +1902,13 @@ bool launch70(const float* q, const QsaAttnPools& pools, const int32_t* ids, con
     }
     return true;
 }
-#else   // AMD, or a build without STRATA_EXPERIMENTAL_SM60: no m8n8k4 kernel (the caller keeps the old one)
+#else   // AMD, or a build without the Volta kernels (STRATA_PA_VOLTA_BUILD): no m8n8k4 kernel (the caller keeps the old one)
 template <int KV_MODE>
 bool launch70(const float*, const QsaAttnPools&, const int32_t*, const int32_t*, int64_t, const QsaShapes&, float*,
               int64_t, cudaStream_t) {
     return false;
 }
-#endif  // !__HIPCC__ && STRATA_EXPERIMENTAL_SM60
+#endif  // !__HIPCC__ && STRATA_PA_VOLTA_BUILD
 
 #if defined(__HIPCC__)
 // ---- S6: the int8-KV prompt attention on RDNA4 matrix cores (opt-in: STRATA_HIP_WMMA=1, gfx12 only). The design of
@@ -2101,6 +2128,10 @@ __device__ __forceinline__ void prompt_attn_wmma_body(const float* __restrict__ 
                 s = wmma_f16(qh[kk], b, s);
                 if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
             }
+            // the WMMA needs the whole wave: pin s here, so a store guard that only one half of the wave passes
+            // (G <= 8: rows 8..15 are all padding) cannot pull the WMMAs into that branch
+#pragma unroll
+            for (int i = 0; i < 8; ++i) asm volatile("" : "+v"(s[i]));
 #pragma unroll
             for (int i = 0; i < 8; ++i) if (!TR || PA_ROW(i, half) < G) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * cd.ksc[nt];
         }
@@ -2388,7 +2419,7 @@ bool qsa_decode_attn_split(const float* q, const QsaAttnPools& pools, const int3
 #else
     if (n_q <= 0) return true;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table ||
-        pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
+        qsa_pools_fp8(pools) || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
         pools.k_q4 != nullptr || pools.v_q4 != nullptr)
         return false;
     static int cc[64] = {}, sms[64] = {};
@@ -2458,7 +2489,7 @@ bool qsa_prompt_attn_batch_gated(const float* q, const QsaAttnPools& pools, cons
                                  void* stream) {
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
     if (n_q <= 0 || qf == nullptr || o16 == nullptr || ld16 < s.n_head * HD) return false;
-    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+    if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, nullptr, n_q, (cudaStream_t) stream, qf, o16, ld16);
@@ -2498,10 +2529,11 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             cc[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
         }
         if (cc[dev] < 70) return false;
-#if defined(STRATA_EXPERIMENTAL_SM60)
+#if defined(STRATA_PA_VOLTA_BUILD)
         volta = cc[dev] < 75;     // sm_70: the m8n8k4 kernel (STRATA_PA_VOLTA); STRATA_QSA_WARP=1 still forces the old one
 #else
         volta = false;            // CUDA 13 builds without STRATA_EXPERIMENTAL_SM60 keep Tensor Core prompt attention
+        if (cc[dev] < 75) return false;   // no Volta kernels in this build and the MMA kernels trap below sm_75: the caller's decode kernel runs (sm_70 in a q4-lite build without them)
 #endif
         turing = cc[dev] < 80;
         t75 = cc[dev] == 75;      // a Turing card, or one run as such (STRATA_EMULATE_CC=75, STRATA_QSA_WARP=1)
@@ -2510,7 +2542,7 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     // the tensor-core kernels are compiled out on AMD (its major version is not a CUDA sm); RDNA4 has its own int8-KV
     // matrix-core kernel, opt-in (STRATA_HIP_WMMA=1); everything else keeps the old kernel
     (void) turing; (void) volta;
-    if (pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
+    if (!qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q != nullptr && pools.k_scale != nullptr && pools.v_scale != nullptr &&
         pools.k_q4 == nullptr && pools.v_q4 == nullptr && s.head_dim == HD && s.n_head == (int64_t) G * s.n_head_kv &&
         cap > 0 && ids && steps && pools.page_table && hip_wmma_usable(n_q, cap))
         return launch_wmma(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream);
@@ -2533,6 +2565,12 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
         if (q4_off || volta || (turing && !q4_tc) || pools.v_q4 == nullptr) return false;
         return launch<4>(q, pools, ids, steps, cap, s, attn, n_q, st);
     }
+#if defined(STRATA_KV_FP8)
+    if (qsa_pools_fp8(pools) && pools.k_q != nullptr && pools.v_q4 == nullptr) {   // --kv fp8: E4M3 bytes, mode 5 (fp16 tensor-core kernel; Volta: the decode path)
+        if (!pools.v_q || !pools.k_scale || !pools.v_scale || volta) return false;
+        return launch<5>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
+#endif
     if (pools.k_q != nullptr && pools.v_q4 != nullptr) {   // hybrid K8V4: int8 K + dequantized-q4 V
         if (!pools.k_scale) return false;
         if (volta) return launch70<3>(q, pools, ids, steps, cap, s, attn, n_q, st);

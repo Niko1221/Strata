@@ -454,10 +454,10 @@ fn spawn_logged(cmd: &mut Command, who: &'static str, ring: &Ring, log: &Log) ->
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     if let Some(out) = child.stdout.take() {
-        desktoplog::tee(out, who, false, ring.clone(), log.clone());
+        desktoplog::tee(out, who, false, Some(ring.clone()), log.clone());
     }
     if let Some(err) = child.stderr.take() {
-        desktoplog::tee(err, who, true, ring.clone(), log.clone());
+        desktoplog::tee(err, who, true, Some(ring.clone()), log.clone());
     }
     Ok(child)
 }

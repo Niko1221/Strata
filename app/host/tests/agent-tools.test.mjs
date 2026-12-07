@@ -135,13 +135,23 @@ async function rig(t) {
   return { worker, bridge, dir, ws, run, call };
 }
 const cards = frames => frames.filter(f => f.type === 'agent-tool').map(f => f.tool);
+// The shell tool is PowerShell on Windows and bash elsewhere; the PowerShell commands below only mean something on Windows.
+const WINDOWS = process.platform === 'win32';
+const SHELL = WINDOWS ? 'pwsh' : 'bash';
+/** What the person is shown as the tool's own output: the result text of every card, with the rig's temp folder taken out. That folder can be named anything
+ *  (the owner PC's QA sandbox is `...\sandbox\...`) and a listing prints it, so the words a refusal check looks for must not be searched for in a path. */
+const outputText = (r, frames) => {
+  const escaped = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const folder = new RegExp(`${escaped(r.dir)}|${escaped(fwd(r.dir))}`, 'gi');
+  return cards(frames).map(c => String(c.result ?? '')).join('\n').replace(folder, '<temp>');
+};
 const last = frames => cards(frames).at(-1);
 
 test('the agent is offered exactly these tools: everything useful including web search (no key needed), no scheduler, and the question tool the app can answer', { skip }, async (t) => {
   const r = await rig(t);
   await r.run('inv', 'SCRIPT:echo hi');
   const offered = [...r.worker.requests].reverse().find(q => q.toolNames.length)?.toolNames.sort();
-  assert.deepEqual(offered, ['ask_user_question', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'interrupt_agent', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'present', 'pwsh', 'read', 'read_image', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'web_fetch', 'web_search', 'workflow', 'working_directory', 'write'].sort());
+  assert.deepEqual(offered, ['ask_user_question', 'create_goal', 'edit', 'get_goal', 'glob', 'grep', 'interrupt_agent', 'job_kill', 'job_list', 'job_output', 'list_agents', 'list_subagent_models', 'present', SHELL, 'read', 'read_image', 'send_message', 'skill', 'subagent', 'subagent_fork', 'todo_write', 'update_goal', 'web_fetch', 'web_search', 'workflow', 'working_directory', 'write'].sort());
   assert.ok(!offered.some(n => n.startsWith('schedule_')) && offered.includes('web_search') && offered.includes('ask_user_question') && !offered.includes('exit_plan_mode'));
 });
 
@@ -167,7 +177,7 @@ test('a tool from each family runs and shows a card the page can render', { skip
   const edited = await r.call('fam-fs', 'edit', { file_path: f, old_string: 'alpha', new_string: 'ALPHA' });
   assert.equal(last(edited).state, 'done'); assert.match(readFileSync(file, 'utf8'), /^ALPHA/);
   // shell family
-  assert.match(last(await r.call('fam-sh', 'pwsh', { command: 'Get-ChildItem', description: 'list files' })).result, /notes\.txt/);
+  if (WINDOWS) assert.match(last(await r.call('fam-sh', 'pwsh', { command: 'Get-ChildItem', description: 'list files' })).result, /notes\.txt/);   // PowerShell: Windows only
   // web family: offline, loopback is refused by the Harness itself; the failure is plain with Details after it
   const web = last(await r.call('fam-web', 'web_fetch', { url: 'http://127.0.0.1:9/' }));
   assert.equal(web.state, 'error'); assert.match(web.result, /^That web page could not be opened/); assert.match(web.result, /Details: /);
@@ -189,16 +199,23 @@ test('Manual: one change is one card. Nothing ran when it appeared, and no sandb
   assert.deepEqual(cards(frames).map(x => x.state), ['running', 'proposed', 'denied', 'denied']);
   assert.equal(last(frames).result, 'Denied. Nothing ran.', 'the card says it in plain words, not the model-facing error');
   assert.equal(existsSync(b), false);
-  // a shell command that changes things
-  frames = await r.call('man3', 'pwsh', { command: `Set-Content -Path '${c}' -Value x`, description: 'Make c.txt' }, { mode: 'manual', answer: 'approve' });
-  assert.deepEqual(cards(frames).map(x => x.state), ['running', 'proposed', 'running', 'done']);
-  assert.ok(existsSync(c));
-  // a shell command that only looks needs no question
-  frames = await r.call('man4', 'pwsh', { command: 'Get-ChildItem', description: 'List files' }, { mode: 'manual' });
-  assert.deepEqual(cards(frames).map(x => x.state), ['running', 'done']);
-  // nowhere in any of it does the person see the sandbox talking
-  const all = JSON.stringify([...cards(frames), ...cards(await r.call('man5', 'write', { file_path: fwd(join(r.ws, 'd.txt')), content: 'd' }, { mode: 'manual', answer: 'approve' }))]);
-  assert.ok(!/sandbox|Constrained|language mode|access denied/i.test(all), all.slice(0, 300));
+  let shown = '';
+  if (WINDOWS) {   // the two PowerShell cases: Windows only
+    // a shell command that changes things
+    frames = await r.call('man3', 'pwsh', { command: `Set-Content -Path '${c}' -Value x`, description: 'Make c.txt' }, { mode: 'manual', answer: 'approve' });
+    assert.deepEqual(cards(frames).map(x => x.state), ['running', 'proposed', 'running', 'done']);
+    assert.ok(existsSync(c));
+    // a shell command that only looks needs no question
+    frames = await r.call('man4', 'pwsh', { command: 'Get-ChildItem', description: 'List files' }, { mode: 'manual' });
+    assert.deepEqual(cards(frames).map(x => x.state), ['running', 'done']);
+    shown += outputText(r, frames);
+  }
+  // nowhere in any of it does the person see the sandbox talking: the tools' own output, not the card's JSON and not the temp path it may contain
+  shown += '\n' + outputText(r, await r.call('man5', 'write', { file_path: fwd(join(r.ws, 'd.txt')), content: 'd' }, { mode: 'manual', answer: 'approve' }));
+  assert.ok(!/sandbox|Constrained|language mode|access denied/i.test(shown), shown.slice(0, 300));
+  // the check itself: a "sandbox" in the temp path is not output, a "sandbox" in the output is
+  assert.equal(outputText({ dir: 'C:\\q\\sandbox\\t' }, [{ type: 'agent-tool', tool: { result: 'Directory: C:\\q\\sandbox\\t\\ws' } }]), 'Directory: <temp>\\ws');
+  assert.equal(outputText({ dir: '/q/sandbox/t' }, [{ type: 'agent-tool', tool: { result: 'sandbox: access denied' } }]), 'sandbox: access denied');
 });
 
 test('Plan stays read-only and Bypass asks nothing', { skip }, async (t) => {

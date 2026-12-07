@@ -207,6 +207,12 @@ PREAMBLE = """\
 // An includer picks its language before the include: GGML_COMMON_DECL_<C|CPP|METAL|CUDA|HIP|SYCL> for part 1 and
 // GGML_COMMON_IMPL_<same> for part 2. Each part is compiled once per translation unit. The Metal runtime reads this file as text
 // (metal/src/mtl_rt.mm): it cannot follow an #include, so the file includes nothing of ours.
+//
+// Portions of this file are derived from ggml / llama.cpp (https://github.com/ggml-org/llama.cpp, pin 3cf03257f219afbe7334045ff7c6a06ac68c627d),
+// MIT licence, Copyright (c) 2023-2026 The ggml authors (licence text: engine/third_party/ggml/LICENSE). Derived: the block layouts of part 1 and the
+// codebooks of part 2 (iq2xxs_grid, iq2xs_grid, iq2s_grid, iq3xxs_grid, iq3s_grid, iq1s_grid, ksigns_iq2xs, kmask_iq2xs, kvalues_iq4nl and kvalues_fp4),
+// which are the GGUF formats as ggml/src/ggml-common.h defines them (about 1,490 of 1,910 lines). The generator, the surrounding
+// guards and the Strata-only layouts (Q2_0) are Copyright (c) 2026 Niko1221 and the Strata contributors, MIT.
 
 // ============================================================================================================ part 1: block layouts
 #ifndef GGML_COMMON_DECL

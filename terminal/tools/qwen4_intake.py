@@ -105,6 +105,32 @@ class Geometry:
 
 COMPILED = Geometry()
 
+# include/strata/core/geometries/*.hpp: named compiled geometry targets (shape -> component strata-<shape>)
+KNOWN_SHAPES = {
+    "q4_lite": Geometry(n_embd=2048, n_layers=40, n_head=16, n_head_kv=2, ssm_v_heads=32, ssm_conv_channels=8192,
+                        ssm_value_dim=4096, hc_lr=256, n_expert=256, n_expert_used=8, n_ff=512, n_ff_shexp=512),
+    "q4_mid": Geometry(n_embd=3072, n_layers=48, n_head=32, n_head_kv=2, ssm_v_heads=64, ssm_conv_channels=12288,
+                       ssm_value_dim=8192, hc_lr=384, n_expert=256, n_expert_used=8, n_ff=1024, n_ff_shexp=1024),
+    "q4_big": Geometry(n_embd=4096, n_layers=60, n_head=32, n_head_kv=2, ssm_v_heads=64, ssm_conv_channels=12288,
+                       ssm_value_dim=8192, hc_lr=512, n_expert=512, n_expert_used=10, n_ff=1024, n_ff_shexp=1024),
+    "q4_deep": Geometry(n_embd=2560, n_layers=64, n_head=24, n_head_kv=2, ssm_v_heads=48, ssm_conv_channels=10240,
+                        ssm_value_dim=6144, hc_lr=320, n_expert=512, n_expert_used=10, n_ff=640, n_ff_shexp=640),
+}
+SHAPE_FIELDS = (
+    "n_layers", "n_embd", "qsa_interval", "ssm_state_size", "ssm_k_heads", "ssm_v_heads", "ssm_d_conv",
+    "ssm_conv_channels", "ssm_value_dim", "n_head", "n_head_kv", "head_dim", "n_rot", "idx_q_heads",
+    "idx_key_dim", "idx_block", "idx_top_k", "hc", "hc_lr", "n_ff", "n_ff_shexp",
+)
+
+
+def match_known_shape(g: Geometry) -> str | None:
+    if g.family != "qwen4exp":
+        return None
+    for name, ref in KNOWN_SHAPES.items():
+        if all(getattr(g, f) == getattr(ref, f) for f in SHAPE_FIELDS) and abs(g.rms_eps - ref.rms_eps) <= 1e-6 * ref.rms_eps:
+            return name
+    return None
+
 # include/strata/artifact/model_family.hpp
 FAMILY_ARCH = {"qwen4exp": "qwen4exp", "qwen35moe": "qwen35moe"}
 FAMILY_TITLE = {"qwen4exp": "Qwen3.8-Flash-Next", "qwen35moe": "Qwen3.6-35B-A3B"}
@@ -176,8 +202,20 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
         setattr(g, field, _int_key(md, p + key, required, getattr(g, field), problems))
     vlen = _int_key(md, p + "attention.value_length", False, g.head_dim, problems)
     shexp = _int_key(md, p + "expert_shared_feed_forward_length", False, g.n_ff, problems)
+    mtp_raw = md.get(p + "nextn_predict_layers")
+    if mtp_raw is not None:
+        if not isinstance(mtp_raw, int) or isinstance(mtp_raw, bool):
+            problems.append(p + "nextn_predict_layers is not an integer")
+        elif mtp_raw < 0:
+            problems.append("%snextn_predict_layers = %d, it must be non-negative" % (p, mtp_raw))
+        else:
+            g.n_mtp_layers = mtp_raw
     if problems:
         return g, problems
+    if g.n_mtp_layers >= g.n_layers:
+        problems.append("%snextn_predict_layers = %d must be smaller than block_count = %d" % (p, g.n_mtp_layers, g.n_layers))
+        return g, problems
+    g.n_layers -= g.n_mtp_layers
     if vlen != g.head_dim:
         problems.append("%sattention.value_length = %d and attention.key_length = %d: the attention kernels use one head width for both"
                         % (p, vlen, g.head_dim))
@@ -206,14 +244,18 @@ def geometry_qwen4(md: dict, arch: str, ntokens: int | None) -> tuple[Geometry, 
         problems.append("%srope.dimension_count = %d is not an even slice of the head widths" % (p, g.n_rot))
     ratios = md.get(p + "attention.compress_ratios")
     if ratios is not None:
-        if not isinstance(ratios, list) or len(ratios) != g.n_layers:
-            problems.append("%sattention.compress_ratios must list one entry for each of the %d layers" % (p, g.n_layers))
+        total_layers = g.n_layers + g.n_mtp_layers
+        if not isinstance(ratios, list) or len(ratios) not in (g.n_layers, total_layers):
+            want = "%d (or %d with %d MTP)" % (total_layers, g.n_layers, g.n_mtp_layers) if g.n_mtp_layers else "%d" % g.n_layers
+            problems.append("%sattention.compress_ratios must list one entry for each of the %s layers" % (p, want))
         elif any(ratios):                       # an all-zero list is a converter's placeholder (#2396): treated as absent
             block = 0
             for l, r in enumerate(ratios):
-                if (r != 0) != g.is_qsa(l) or r < 0 or (block and r and r != block):
-                    problems.append("%sattention.compress_ratios[%d] = %d, but full_attention_interval = %d makes layer %d %s"
-                                    % (p, l, r, g.qsa_interval, l, "full attention" if g.is_qsa(l) else "linear attention"))
+                want_nonzero = g.is_qsa(l) or (l >= g.n_layers and g.has_indexer)
+                if not isinstance(r, int) or isinstance(r, bool) or (r != 0) != want_nonzero or r < 0 or (block and r and r != block):
+                    kind_desc = "MTP attention" if l >= g.n_layers else ("full attention" if g.is_qsa(l) else "linear attention")
+                    problems.append("%sattention.compress_ratios[%d] = %r, but full_attention_interval = %d makes layer %d %s"
+                                    % (p, l, r, g.qsa_interval, l, kind_desc))
                     break
                 if r:
                     block = r
@@ -320,12 +362,17 @@ def layer_tensors(g: Geometry, layer: int) -> list[tuple[str, list[int]]]:
         t += [("attn_q.weight", [N, 2 * g.n_head * g.head_dim]), ("attn_k.weight", [N, g.n_head_kv * g.head_dim]),
               ("attn_v.weight", [N, g.n_head_kv * g.head_dim]), ("attn_output.weight", [g.n_head * g.head_dim, N]),
               ("attn_q_norm.weight", [g.head_dim]), ("attn_k_norm.weight", [g.head_dim])]
-        if g.has_indexer and kind == "attention":
+        if g.has_indexer and kind in ("attention", "mtp"):
             t += [("indexer.q_proj.weight", [N, g.idx_q_heads * g.idx_key_dim]), ("indexer.k_proj.weight", [N, g.idx_key_dim]),
                   ("indexer.q_norm.weight", [g.idx_key_dim]), ("indexer.k_norm.weight", [g.idx_key_dim])]
     if kind == "mtp":
-        t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N]), ("nextn.hnorm.weight", [N]),
-              ("nextn.shared_head_norm.weight", [N])]
+        t += [("nextn.eh_proj.weight", [2 * N, N]), ("nextn.enorm.weight", [N])]
+        if g.has_hc:
+            H = g.hc_dim
+            t += [("nextn.hnorm.weight", [H]), ("nextn.hc_head_down.weight", [H, g.hc_lr]),
+                  ("nextn.hc_head_up.weight", [g.hc_lr, H]), ("nextn.hc_head_norm.weight", [H])]
+        else:
+            t += [("nextn.hnorm.weight", [N]), ("nextn.shared_head_norm.weight", [N])]
     return t
 
 
@@ -344,23 +391,51 @@ def global_tensors(g: Geometry) -> list[tuple[str, list[int]]]:
 QWEN4_UNLISTED = re.compile(r"^(per_layer_token_embd\.weight|blk\.\d+\.ple_(conv1d|key|value|norm_conv|norm_key|norm_query)\.weight)$")
 
 
+def merged_layer_alternatives(g: Geometry, layer: int) -> list[tuple[str, list[int], tuple[str, str]]]:
+    """Upstream llama.cpp #33626 merged projection alternatives for (split_a, split_b)."""
+    alts: list[tuple[str, list[int], tuple[str, str]]] = []
+    if g.has_hc:
+        H = g.hc_dim
+        alts += [
+            ("hc_attn_down_inject.weight", [H, g.hc_lr + g.hc], ("hc_attn_down.weight", "hc_attn_inject.weight")),
+            ("hc_ffn_down_inject.weight", [H, g.hc_lr + g.hc], ("hc_ffn_down.weight", "hc_ffn_inject.weight")),
+        ]
+    if g.kind(layer) == "gdn":
+        alts += [
+            ("ssm_beta_alpha.weight", [g.n_embd, 2 * g.ssm_v_heads], ("ssm_beta.weight", "ssm_alpha.weight")),
+            ("attn_qkv_gate.weight", [g.n_embd, g.ssm_conv_channels + g.ssm_value_dim], ("attn_qkv.weight", "attn_gate.weight")),
+        ]
+    return alts
+
+
 def check_layout(tensors: dict[str, list[int]], g: Geometry, complete: bool) -> dict:
     wanted: dict[str, list[int]] = dict(global_tensors(g))
+    mixed, mixed_names = [], set()
     for l in range(g.n_layers + g.n_mtp_layers):
         for name, shape in layer_tensors(g, l):
             wanted["blk.%d.%s" % (l, name)] = shape
+        for merged, mshape, (split_a, split_b) in merged_layer_alternatives(g, l):
+            mk, ak, bk = "blk.%d.%s" % (l, merged), "blk.%d.%s" % (l, split_a), "blk.%d.%s" % (l, split_b)
+            if mk in tensors and ak not in tensors and bk not in tensors:
+                wanted.pop(ak, None)
+                wanted.pop(bk, None)
+                wanted[mk] = mshape
+            elif mk in tensors and (ak in tensors or bk in tensors):
+                mixed.append("%s with %s" % (mk, ak if ak in tensors else bk))
+                mixed_names.add(mk)
     missing = sorted(n for n in wanted if n not in tensors)
     reshaped = [{"name": n, "got": tensors[n], "want": s} for n, s in wanted.items() if n in tensors and list(tensors[n]) != s]
     extra, known = [], []
     for n in sorted(tensors):
-        if n in wanted:
+        if n in wanted or n in mixed_names:
             continue
         if not complete and QWEN4_UNLISTED.match(n):
             known.append(n)
         else:
             extra.append(n)
     return {"wanted": len(wanted), "found": len(wanted) - len(missing), "missing": missing, "reshaped": reshaped,
-            "unknown": extra, "known_unlisted": len(known), "ok": not (missing or reshaped or extra)}
+            "mixed": mixed, "unknown": extra, "known_unlisted": len(known),
+            "ok": not (missing or reshaped or mixed or extra)}
 
 
 # ====================================================================================================== quant support (port)
@@ -420,6 +495,7 @@ ROLE_PATTERNS = [
     ("routed_down", re.compile(r"ffn_down_exps\.weight$")),
     ("token_embedding", re.compile(r"^(token_embd|per_layer_token_embd)\.weight$")),
     ("indexer", re.compile(r"\.indexer\.(q|k)_proj\.weight$")),
+    ("ple", re.compile(r"\.ple_(key|value)\.weight$")),
 ]
 
 
@@ -428,7 +504,7 @@ def tensor_role(name: str, shape: list[int]) -> str:
         if pat.search(name):
             return role
     if len(shape) == 1 or re.search(r"(norm\.weight|_norm\.weight|ssm_a|ssm_dt\.bias|ffn_gate_inp\.weight|ffn_gate_inp_shexp\.weight|"
-                                    r"ssm_alpha\.weight|ssm_beta\.weight|ssm_conv1d\.weight|ple_conv1d\.weight|hc_(attn|ffn)_inject\.weight)$", name):
+                                    r"ssm_alpha\.weight|ssm_beta\.weight|ssm_beta_alpha\.weight|ssm_conv1d\.weight|ple_conv1d\.weight|hc_(attn|ffn)_inject\.weight)$", name):
         return "small"
     return "dense"
 
@@ -484,6 +560,9 @@ def analyse_quants(tensors: list[tuple[str, list[int], int]], g: Geometry | None
             elif role == "indexer":
                 if ty not in SMALL_OK and ty not in L["mmvq"]:
                     why = "no GEMV kernel for this type"
+            elif role == "ple":
+                if ty not in SMALL_OK and ty not in L["mmvq"]:
+                    why = "no PLE kernel for this type"
             elif role == "token_embedding":
                 if ty not in L["is_iq"] and ty not in L["embed_extra"]:
                     why = "not an embedding type (embed_type_supported)"
@@ -531,6 +610,7 @@ KNOWN_TEMPLATES = {
     "12827f24b742": "Qwen3.8-Flash-Next (serve/chat_template.jinja; also the Unsloth, GSQ-RCO, Coder and Gyro files)",
     "c3cf9e34abf4": "Swift 1.5",
     "55d4931433fe": "Qwen3.6-35B-A3B (Unsloth MTP files)",
+    "50383841da44": "Qwen4-35B-A3B (Unsloth)",
     "06cada875e3a": "DeepSeek-V4.1-Flash (Unsloth)",
 }
 
@@ -541,7 +621,9 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
     merges = md.get("tokenizer.ggml.merges")
     types = md.get("tokenizer.ggml.token_type")
     pre = md.get("tokenizer.ggml.pre")
-    r: dict = {"model": md.get("tokenizer.ggml.model"), "pre": pre, "pre_rule": ST.pre_tokenizer_kind(pre),
+    pre_rule = ST.pre_tokenizer_kind(pre)
+    ignore_merges = (pre in getattr(ST, "IGNORE_MERGES_PRES", ())) or (pre_rule == "o200k")
+    r: dict = {"model": md.get("tokenizer.ggml.model"), "pre": pre, "pre_rule": pre_rule, "ignore_merges": ignore_merges,
                "n_tokens": len(toks) if isinstance(toks, list) else None, "n_merges": len(merges) if isinstance(merges, list) else None,
                "bos": md.get("tokenizer.ggml.bos_token_id"), "eos": md.get("tokenizer.ggml.eos_token_id"),
                "pad": md.get("tokenizer.ggml.padding_token_id"), "add_bos": md.get("tokenizer.ggml.add_bos_token")}
@@ -574,7 +656,7 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
     if r["model"] != "gpt2":
         problems.append("tokenizer.ggml.model is %r; tools/strata_tokenizer.py builds the byte-level BPE ('gpt2') only" % (r["model"],))
     if r["pre_rule"] is None:
-        problems.append("tokenizer.ggml.pre is %r: no splitting rule for it in tools/strata_tokenizer.py (knows qwen35, deepseek*)" % (pre,))
+        problems.append("tokenizer.ggml.pre is %r: no splitting rule for it in tools/strata_tokenizer.py (knows qwen35, qwen4, deepseek*)" % (pre,))
     if not isinstance(merges, list):
         problems.append("the file carries no tokenizer.ggml.merges")
     r["problems"] = problems
@@ -584,7 +666,7 @@ def tokenizer_report(md: dict, build: bool, text_probe: bool = True) -> dict:
         try:
             sp = {k: int(md[k]) for k in md if k.startswith("tokenizer.ggml.") and k.endswith("_token_id")}
             tk = ST.Tokenizer(list(toks), list(merges), list(types) if isinstance(types, list) else None, pre, sp)
-            entry = {"ok": True, "seconds": round(time.time() - t0, 2)}
+            entry = {"ok": True, "ignore_merges": bool(getattr(tk, "ignore_merges", False)), "seconds": round(time.time() - t0, 2)}
             if text_probe and all(ch in tk.ids for ch in G_BYTE_CHARS):
                 probe = "def f(x):\n\treturn x  # café 你好\n"
                 ids = tk.encode(probe)
@@ -797,15 +879,13 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
     # ---- family, geometry, layout
     cand = []                               # (family, geometry, problems, layout)
     pref = (arch or "") + "."
-    for fam in ("qwen4exp", "qwen35moe"):
-        if arch == fam:
-            order = [fam]
-        elif arch in OTHER_ENGINES or arch is None:
-            order = []
-        else:
-            order = ["qwen4exp", "qwen35moe"]                  # an unknown name: do the keys and tensors fit a known family?
-        if fam not in order:
-            continue
+    if arch in FAMILY_ARCH:
+        order = [arch]
+    elif arch in OTHER_ENGINES or arch is None:
+        order = []
+    else:
+        order = ["qwen4exp", "qwen35moe"]                      # an unknown name: do the keys and tensors fit a known family?
+    for fam in order:
         g, problems = (geometry_qwen4 if fam == "qwen4exp" else geometry_qwen35)(md, arch, ntok)
         layout = check_layout(names, g, complete=(fam == "qwen35moe")) if not problems else None
         cand.append((fam, g, problems, layout))
@@ -813,7 +893,7 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
     if cand:
         scored = []
         for fam, g, problems, layout in cand:
-            score = (len(problems) > 0, 0 if layout is None else len(layout["missing"]) + len(layout["reshaped"]) + len(layout["unknown"]))
+            score = (len(problems) > 0, 0 if layout is None else len(layout["missing"]) + len(layout["reshaped"]) + len(layout.get("mixed", ())) + len(layout["unknown"]))
             scored.append((score, fam, g, problems, layout))
         scored.sort(key=lambda x: x[0])
         _, fam, g, problems, layout = scored[0]
@@ -822,6 +902,7 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
     rep["geometry"] = None
     rep["geometry_problems"] = best[2] if best else []
     rep["layout"] = best[3] if best else None
+    rep["shape"] = None
     rep["shape_differences"] = []
     rep["qwen35_limit_violations"] = []
     if best:
@@ -829,6 +910,7 @@ def analyse_set(files: list[FileInfo], siblings: list[str] | None = None, build_
         rep["geometry"] = dataclasses.asdict(g)
         rep["geometry"]["keys"] = {k[len(pref):]: v for k, v in md.items() if k.startswith(pref) and not isinstance(v, list)}
         if not problems:
+            rep["shape"] = match_known_shape(g) if fam == "qwen4exp" else None
             rep["shape_differences"] = shape_differences(g, arch) if fam == "qwen4exp" else []
             if fam == "qwen35moe":
                 rep["qwen35_limit_violations"] = qwen35_limit_violations(g, arch)
@@ -867,6 +949,8 @@ def verdict(rep: dict, arch: str | None) -> dict:
             blockers += ["geometry: " + p for p in rep["geometry_problems"][:8]]
         lay = rep["layout"]
         if lay is not None and not lay["ok"]:
+            if lay.get("mixed"):
+                blockers.append("mixed merged and split tensors: %s" % (", ".join(lay["mixed"][:6])))
             if lay["unknown"]:
                 blockers.append("%d tensors the %s layout does not name: %s" % (len(lay["unknown"]), FAMILY_TITLE[fam], ", ".join(lay["unknown"][:6])))
             if lay["missing"]:
@@ -943,7 +1027,12 @@ def verdict(rep: dict, arch: str | None) -> dict:
             shape_fields = rep["qwen35_limit_violations"]
         path = {"qwen4exp": "the Flash-Next engine path (src/program, src/kernels)", "qwen35moe": "src/qwen35 (strata-q36)"}[fam]
         backends = usable
+    shape_name = rep.get("shape") if case == "B" and fam == "qwen4exp" else None
+    component = ("strata-" + shape_name.replace("_", "-")) if shape_name else None
     if case == "B" and fam == "qwen4exp":
+        if shape_name:
+            notes.append("shape '%s' (include/strata/core/geometries/%s.hpp): component %s (component:%s)"
+                         % (shape_name, shape_name, component, component))
         notes.append("kernels are compiled for the Flash-Next shape (include/strata/core/geometry.hpp): a rebuild with another geometry header, "
                      "every platform; the engine refuses the file until then")
     if case == "A" and fam == "qwen4exp":
@@ -952,9 +1041,16 @@ def verdict(rep: dict, arch: str | None) -> dict:
         if (g["n_expert"], g["n_expert_used"]) not in ((512, 10), (256, 8)):
             notes.append("the native router kernel covers 512/top-10 and 256/top-8; this file has %d/top-%d (native_router.cu native_router_topk_supported)"
                          % (g["n_expert"], g["n_expert_used"]))
-    return {"case": case, "path": path, "backends": backends, "blockers": blockers if case != "A" else [],
-            "shape_fields_that_differ": shape_fields if case == "B" else [], "warnings": warnings, "notes": notes,
-            "reading": {"A": "runs now", "B": "known layer types at a new shape or name", "C": "port first"}[case]}
+    reading = {"A": "runs now",
+               "B": "known layer types at shape %s (component %s)" % (shape_name, component) if shape_name else "known layer types at a new shape or name",
+               "C": "port first"}[case]
+    out_v = {"case": case, "path": path, "backends": backends, "blockers": blockers if case != "A" else [],
+             "shape_fields_that_differ": shape_fields if case == "B" else [], "warnings": warnings, "notes": notes,
+             "reading": reading}
+    if shape_name:
+        out_v["shape"] = shape_name
+        out_v["component"] = component
+    return out_v
 
 
 # ====================================================================================================== the draft entry
@@ -990,9 +1086,18 @@ def draft_entry(rep: dict, files: list[FileInfo], arch: str | None) -> tuple[dic
         "mmproj": rep["projectors"][0]["file"] if rep["projectors"] else None,
         "mtp": (2 if rep["mtp"]["in_file"] else 0),
     }
+    shape_name = rep.get("shape")
+    if shape_name and fam == "qwen4exp":
+        entry["shape"] = shape_name
+        entry["component"] = "strata-" + shape_name.replace("_", "-")
+        entry["family_key"] = "qwen4exp_" + shape_name
     cfg: dict = {"_status": "DRAFT: the settings the verdict implies, not a config setup.py would write", "arch": arch, "case": rep["verdict"]["case"],
                  "engine_path": rep["verdict"]["path"], "backends": rep["verdict"]["backends"], "model_name": slug(name),
                  "gguf_first_shard": files[0].name}
+    if shape_name and fam == "qwen4exp":
+        cfg["shape"] = shape_name
+        cfg["component"] = entry["component"]
+        cfg["exe"] = "component:" + entry["component"]
     if fam and g:
         n_attn = g["n_layers"] // g["qsa_interval"]
         cfg["geometry"] = {k: g[k] for k in ("n_embd", "n_layers", "n_expert", "n_expert_used", "n_ff", "n_head", "n_head_kv", "head_dim", "qsa_interval")}
@@ -1079,6 +1184,8 @@ def render(report: dict) -> str:
             out.append("%s   %d file(s)   %.1f GB   arch %s%s" % (s["files"][0]["name"], len(s["files"]), s["size_bytes"] / 1e9, s["architecture"],
                                                               "   (drafter)" if s.get("drafter") else ""))
         out.append("CASE %s: %s%s" % (v["case"], v["reading"], ("   path: " + v["path"]) if v.get("path") else ""))
+        if v.get("shape"):
+            out.append("  shape: %s   component: %s" % (v["shape"], v.get("component")))
         if v.get("backends"):
             out.append("  runs on: " + ", ".join(v["backends"]))
         for b in v.get("blockers", []):

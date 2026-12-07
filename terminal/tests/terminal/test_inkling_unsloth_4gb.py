@@ -191,7 +191,7 @@ class TestInklingUnslothDirectCatalog(unittest.TestCase):
 
 class TestUnlock4GbAndIssue6587(unittest.TestCase):
     def test_issue_6587_rtx3060_12gb_sq15_128k_vision_safe_vram_experts(self):
-        placed = inkling_fit.compute("SQ-15", vram_gib=12.0, ram_gib=32.0, ctx=131072, vision=True, parallel=1, dspark=True)
+        placed = inkling_fit.compute("SQ-15", vram_gib=12.0, ram_gib=32.0, ctx=131072, vision=True, parallel=1, dspark=True, fp8_kv=False)      # `--kv fp16` (the 0.2.24 default is FP8)
         # With Host KV Offload + SWA-1025 DSpark + CPU Vision on <= 12.5 GiB, 128K Global KV spills to mapped host RAM
         # while >= 2.5 GB VRAM headroom remains alongside the 2.07 GB dense trunk for runner + DSpark + desktop (#6587, #552).
         vram_total_gb = 12.0 * inkling_fit.GIB_TO_GB

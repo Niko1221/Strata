@@ -367,6 +367,7 @@ struct Sm120Decision {
     const Sm120Row* row = nullptr;    // the row whose numbers apply (nullptr: no sm_120 feature runs)
     uint32_t parts = 0;               // the parts that are on
     uint32_t forced_on = 0;           // parts an explicit STRATA_INK_SM120_<PART>=1 turned on
+    uint32_t forced_off = 0;          // parts an explicit STRATA_INK_SM120_<PART>=0 turned off
     bool asked = false;               // something asked for sm_120 features (a switch was set, or the default is on)
     bool refused = false;             // asked on a card that cannot do it
     bool forced_row = false;          // STRATA_INK_SM120_ROW
@@ -500,6 +501,7 @@ inline Sm120Decision ink_sm120_decide(const Sm120Dev& dev, Getenv&& env_get) {
         out.mode = Sm120Decision::Fast;
         out.parts = ink_sm120_compact_subparts(part_on & ~part_off, part_on | part_off) & ink_sm120_arch_parts(ink_sm120_family(dev));
         out.forced_on = part_on & ink_sm120_arch_parts(ink_sm120_family(dev));
+        out.forced_off = part_off;
         return out;
     }
     if (!row->measured && !out.forced_row && part_on == 0) {
@@ -542,7 +544,22 @@ inline Sm120Decision ink_sm120_decide(const Sm120Dev& dev, Getenv&& env_get) {
     // RTX 4060 Ti 16 GB, 11-27). A row's set never turns them on there; only an explicit STRATA_INK_SM120_<PART>=1 does (own risk).
     if (ink_sm120_family(dev) != 120 && ink_sm120_vram_gib(dev.vram_bytes) <= 16) out.parts &= ~((P_DENSE_OPT | P_DSPARK_OPT | P_MOE_OPT) & ~part_on);
     out.forced_on = part_on & avail;
+    out.forced_off = part_off;
     return out;
+}
+
+// PLAN-0225 item 17 (a 16 GB RTX 50 that drives a display). The 16 GB COMPACT set (kSm120SmallFast) runs only when every expert fits next to the compact trunk (15,534 MiB free on a 5060 Ti
+// with SQ-20 v2: a card with 15,696 MiB free has 162 MiB to spare, a desktop holding 800 MiB refuses it) and the loader then took the old path: no drafter, 2 to 5 times slower. With the
+// experts short by a few hundred MiB the 12 GB row's COMPACT_HYBRID (the compact trunk, the experts that fit on the card, the rest in RAM through the adaptive tier, DFlash 2 on) is the better
+// path: the parts the hybrid set does not carry go out (PACK, PREFILL, PLD, CORE_GRAPH, C64_SPEC: slower or unsafe with experts in RAM, kSm120HybridFast), COMPACT_XCODE and COMPACT_HYBRID go in,
+// the KV stays FP16-by-rule (COMPACT_KV off) unless named; a part the person switched on by name stays on. Parts without COMPACT are returned as they are.
+constexpr uint32_t kSm120HybridFallbackDrop = P_PACK | P_PREFILL | P_PLD | P_CORE_GRAPH | P_C64_SPEC;
+inline uint32_t ink_sm120_hybrid_fallback_parts(uint32_t parts, uint32_t forced_on) {
+    if (!(parts & P_COMPACT)) return parts;
+    parts &= ~(kSm120HybridFallbackDrop & ~forced_on);
+    parts |= P_COMPACT_XCODE | P_COMPACT_HYBRID;
+    if (!(forced_on & P_COMPACT_KV)) parts &= ~P_COMPACT_KV;
+    return parts;
 }
 
 inline int ink_sm120_moe_range(const Sm120Row& r, int M) {

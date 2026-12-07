@@ -1,8 +1,10 @@
 {
  "hf_revisions": {
+  "AngelSlim/Hy4-flash-GGUF": "c50d4dd30be42f2b91138e5731de0e2f32ad56b2",
   "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-Coder-GGUF": "bba88856f8c3c0c9e40e45f82d05e228b814ac43",
   "ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "ed59f92082b1e93c0e96d60a8b11aab089b52f09",
   "agentionai/Qwen3.8-Flash-Next-Gyro-GGUF": "1ada08422e404aca51ab9df665f089f34c419c6b",
+  "ornith-ai/Ornith-1.5-35B-A3B-GGUF": "12393612fd4f730ff5aadc23e9b8f9648aa49ceb",
   "ukisai/Swift-1.5-Qwen3.8-Flash-Next-GSQ-RCO-GGUF": "99bb8f7f95c7aa7b24a36a7786a4f657b30f5d3d",
   "unsloth/Qwen3.6-35B-A3B-MTP-GGUF": "5bc3e238d916f48a861bac2f8a1990a0e9b7e98d",
   "unsloth/Qwen3.8-Flash-Next-GGUF": "38bb39ee97821de2c9009abb7e93950eec396e66"
@@ -25,13 +27,65 @@
    ],
    "folder": "Hy4-Flash-SQ-64"
   },
+  "ink/DFlash2-mix": {
+   "files": [
+    {
+     "accepts": [
+      {
+       "bytes": 989975616,
+       "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee"
+      }
+     ],
+     "bytes": 551600700,
+     "name": "dflash2.safetensors",
+     "sha256": "cf7dbb08560dfd99544af0cdbab2915406fc571f516b19aff0fe113b9458d387",
+     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-DFlash2/resolve/04ecd36faef74e696f0a7b6b3c119264442a6234/Inkling-2-Mini-DFlash2-mix.safetensors"
+    }
+   ],
+   "folder": "Inkling-2-Mini-DFlash2-mix"
+  },
+  "ink/GSQ-RCO-IQ3_S": {
+   "files": [
+    {
+     "bytes": 11425259648,
+     "name": "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf",
+     "sha256": "8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb",
+     "url": "https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF/resolve/357051619a8805c032e58a9976cea9bddb0832cd/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf"
+    },
+    {
+     "accepts": [
+      {
+       "bytes": 551600700,
+       "sha256": "cf7dbb08560dfd99544af0cdbab2915406fc571f516b19aff0fe113b9458d387"
+      }
+     ],
+     "bytes": 989975616,
+     "name": "dflash2.safetensors",
+     "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+     "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/model.safetensors"
+    }
+   ],
+   "folder": "Inkling-2-Mini-GSQ-RCO-IQ3_S"
+  },
   "ink/SQ-10": {
    "files": [
     {
      "bytes": 10471526400,
      "name": "Inkling-2-Mini-SQ-10.strata",
      "sha256": "ac4d452ad03e4930abd9d46f9c5eec22b2f75a1da45a1e49bd24ccd58b065934",
-     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/main/Inkling-2-Mini-SQ-10.strata"
+     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/Inkling-2-Mini-SQ-10.strata"
+    },
+    {
+     "accepts": [
+      {
+       "bytes": 551600700,
+       "sha256": "cf7dbb08560dfd99544af0cdbab2915406fc571f516b19aff0fe113b9458d387"
+      }
+     ],
+     "bytes": 989975616,
+     "name": "dflash2.safetensors",
+     "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+     "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/model.safetensors"
     }
    ],
    "folder": "Inkling-2-Mini-SQ-10"
@@ -42,7 +96,19 @@
      "bytes": 14348316672,
      "name": "Inkling-2-Mini-SQ-15.strata",
      "sha256": "2ea32eed533afba257e2cbee7b073dc2c3da80fe55d1d2d794779b5498e30737",
-     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/main/Inkling-2-Mini-SQ-15.strata"
+     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/Inkling-2-Mini-SQ-15.strata"
+    },
+    {
+     "accepts": [
+      {
+       "bytes": 551600700,
+       "sha256": "cf7dbb08560dfd99544af0cdbab2915406fc571f516b19aff0fe113b9458d387"
+      }
+     ],
+     "bytes": 989975616,
+     "name": "dflash2.safetensors",
+     "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+     "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/model.safetensors"
     }
    ],
    "folder": "Inkling-2-Mini-SQ-15"
@@ -50,10 +116,22 @@
   "ink/SQ-20": {
    "files": [
     {
-     "bytes": 19346685952,
-     "name": "Inkling-2-Mini-SQ-20.strata",
-     "sha256": "0bbfd52344f0dd4779a7807b5f73554a812f24c035e6877b63cd0d499f7e1b97",
-     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/main/Inkling-2-Mini-SQ-20.strata"
+     "bytes": 19374768128,
+     "name": "Inkling-2-Mini-SQv2-20.strata",
+     "sha256": "429671f8eb5b50e593856e6eb82ebb7da9d1f07e99b553438b196f72cc86a6d6",
+     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/Inkling-2-Mini-SQv2-20.strata"
+    },
+    {
+     "accepts": [
+      {
+       "bytes": 551600700,
+       "sha256": "cf7dbb08560dfd99544af0cdbab2915406fc571f516b19aff0fe113b9458d387"
+      }
+     ],
+     "bytes": 989975616,
+     "name": "dflash2.safetensors",
+     "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+     "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/model.safetensors"
     }
    ],
    "folder": "Inkling-2-Mini-SQ-20"
@@ -61,16 +139,22 @@
   "ink/UD-IQ1_M": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 8024442304,
+       "sha256": "af7b45e1c0097fb2602d4c69abf72a009cad78e54201da2265853f5ef11a514a"
+      }
+     ],
      "bytes": 8024441024,
      "name": "Inkling-2-Mini-UD-IQ1_M.gguf",
      "sha256": "544e0b2412ba2392272b0510b0c8f53a1ab872b73c2ba4f7488de0d5d61467d9",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ1_M.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-IQ1_M.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-IQ1_M"
@@ -78,16 +162,22 @@
   "ink/UD-IQ1_S": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 7764293056,
+       "sha256": "17a7ff34acb0e1fe878309962458e0633172c7f93ffe3b1c4f5f6b317dc317db"
+      }
+     ],
      "bytes": 7764291776,
      "name": "Inkling-2-Mini-UD-IQ1_S.gguf",
      "sha256": "c09c028b050c108624682baeb28ac6e0cdb936af021ac637c8c3609f923ea4b8",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ1_S.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-IQ1_S.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-IQ1_S"
@@ -95,16 +185,22 @@
   "ink/UD-IQ2_XXS": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 8486237632,
+       "sha256": "2f953a44281cf861b19ccfdb2ce65f7648e1e92bda4af3729893604fd907c544"
+      }
+     ],
      "bytes": 8486236352,
      "name": "Inkling-2-Mini-UD-IQ2_XXS.gguf",
      "sha256": "4fe958f73a667d8082f911a4347e52bc34696a7816cf3d5b9f7c8a81d5c5ceaa",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ2_XXS.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-IQ2_XXS.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-IQ2_XXS"
@@ -112,16 +208,22 @@
   "ink/UD-IQ3_XXS": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 11663310784,
+       "sha256": "fd9ccedae17c1bb89744612fbb46730b5275f2a342133d0419776bd1ae311657"
+      }
+     ],
      "bytes": 11663309504,
      "name": "Inkling-2-Mini-UD-IQ3_XXS.gguf",
      "sha256": "bd7ef0865adf119b5183e45e741c629bafa649769b33b5ebf689bb4bcc4690d6",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ3_XXS.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-IQ3_XXS.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-IQ3_XXS"
@@ -129,16 +231,22 @@
   "ink/UD-IQ4_XS": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 15733756512,
+       "sha256": "374970bf6f151fc50da49419751c3e77b82e373a3b9445ded617bd386cd12163"
+      }
+     ],
      "bytes": 15733755232,
      "name": "Inkling-2-Mini-UD-IQ4_XS.gguf",
      "sha256": "a861d21e7c6d7bc69d8cdcdfb9eb195fd37ef1cd2ab31499db61cd7d30d9b3a1",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-IQ4_XS.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-IQ4_XS.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-IQ4_XS"
@@ -146,16 +254,22 @@
   "ink/UD-Q2_K_XL": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 9138716608,
+       "sha256": "b42841608ea380ddde5a3f1125081357128a3c71b80d006246de4e31292fc6c1"
+      }
+     ],
      "bytes": 9138715328,
      "name": "Inkling-2-Mini-UD-Q2_K_XL.gguf",
      "sha256": "20292e8142b69535ca88a5d04439d0fdeb4dc698d44c002dca706dcf92901441",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q2_K_XL.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-Q2_K_XL.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-Q2_K_XL"
@@ -163,16 +277,22 @@
   "ink/UD-Q3_K_XL": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 13631779296,
+       "sha256": "e2d03e8c92ac21cff0e3309b95f40dfd27d1825184f0d2bc09db249797273639"
+      }
+     ],
      "bytes": 13631778016,
      "name": "Inkling-2-Mini-UD-Q3_K_XL.gguf",
      "sha256": "f72f396d1b479b14d76346df80baa449c8b1f399653bff38fa4764b359a40048",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q3_K_XL.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-Q3_K_XL.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-Q3_K_XL"
@@ -180,16 +300,22 @@
   "ink/UD-Q4_K_M": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 16610544608,
+       "sha256": "78fcedcf93c5d1bfe83e225513b71392bb52259be0eaa5f8899c856a2e5834ae"
+      }
+     ],
      "bytes": 16610543328,
      "name": "Inkling-2-Mini-UD-Q4_K_M.gguf",
      "sha256": "f90c5a4df44d335ac9f9eea2a15c31d6c5a377b1b3cd9ff7fc2cf123f3cdf7e1",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q4_K_M.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-Q4_K_M.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-Q4_K_M"
@@ -197,16 +323,28 @@
   "ink/UD-Q4_K_XL": {
    "files": [
     {
-     "bytes": 17629759456,
+     "accepts": [
+      {
+       "bytes": 17629759456,
+       "sha256": "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15"
+      }
+     ],
+     "bytes": 17629760736,
      "name": "Inkling-2-Mini-UD-Q4_K_XL.gguf",
-     "sha256": "e62d463c135ffe283df8d94b279a96ca145ac128b52ce854478613045bf4de15",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+     "sha256": "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3",
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/8078d149286eec7193795413b9e0643da6d11fa1/Inkling-2-Mini-UD-Q4_K_XL.gguf"
     },
     {
-     "bytes": 402278560,
-     "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
-     "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "accepts": [
+      {
+       "bytes": 551600700,
+       "sha256": "cf7dbb08560dfd99544af0cdbab2915406fc571f516b19aff0fe113b9458d387"
+      }
+     ],
+     "bytes": 989975616,
+     "name": "dflash2.safetensors",
+     "sha256": "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+     "url": "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/model.safetensors"
     }
    ],
    "folder": "Inkling-2-Mini-UD-Q4_K_XL"
@@ -214,16 +352,22 @@
   "ink/UD-Q8_K_XL": {
    "files": [
     {
+     "accepts": [
+      {
+       "bytes": 22867452896,
+       "sha256": "2da51788d43a17e1f033bec420fa83ba9cb87ac1f0130dc9135a4d2ed2678b68"
+      }
+     ],
      "bytes": 22867451616,
      "name": "Inkling-2-Mini-UD-Q8_K_XL.gguf",
      "sha256": "dfb04bf37bee457f98800989dedf93ec442ede8636dbea9433992f1e527e9a41",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Inkling-2-Mini-UD-Q8_K_XL.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/Inkling-2-Mini-UD-Q8_K_XL.gguf"
     },
     {
      "bytes": 402278560,
      "name": "dspark-Inkling-2-Mini-Q8_0.gguf",
      "sha256": "2ec78510da837e8fc3be54a14757a0c5fbd2d8d9e85a0d92853fafdf674f3773",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/dspark-Inkling-2-Mini-Q8_0.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/dspark-Inkling-2-Mini-Q8_0.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-UD-Q8_K_XL"
@@ -231,10 +375,10 @@
   "ink/Vision": {
    "files": [
     {
-     "bytes": 636526592,
-     "name": "Inkling-2-Mini-Vision.strata",
-     "sha256": "6589eff47f9c20bc3a032faa3d449f10bf4f04a84cc6b2ee8a44d51d2b6fc677",
-     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/main/Inkling-2-Mini-Vision.strata"
+     "bytes": 636551168,
+     "name": "Inkling-2-Mini-Vision-v2.strata",
+     "sha256": "34a176505276729b58744fc9ee40a5005bbff9a590d8e1f7dbe82baf33ef07d5",
+     "url": "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata/resolve/5623ceb47d7a01db827460ce1c23e7818a75661b/Inkling-2-Mini-Vision-v2.strata"
     }
    ],
    "folder": "Inkling-2-Mini-Vision"
@@ -245,7 +389,7 @@
      "bytes": 641805760,
      "name": "mmproj-BF16.gguf",
      "sha256": "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7",
-     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/mmproj-BF16.gguf"
+     "url": "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/800c946d7b9c830c86290df49afbbe91db8455f5/mmproj-BF16.gguf"
     }
    ],
    "folder": "Inkling-2-Mini-mmproj-BF16"
@@ -348,5 +492,5 @@
    "folder": "UD-Q4_K_XL"
   }
  },
- "note": "generated by `fetch_models.py pin` from the product's own pin tables; do not edit by hand"
+ "note": "generated by `fetch_models.py refresh` (pin) from the product's own pin tables; do not edit by hand"
 }

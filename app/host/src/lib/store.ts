@@ -14,6 +14,7 @@ import { settleAgents, updateAgent } from './agents';
 import { LOOP_USAGE, parseLoop, type LoopCommand } from './loop';
 import { LoopScheduler } from './loop-runner';
 import { applyStatusFrame, clearStatus } from './live-status';
+import { isProgressiveActivityUpdate } from './work-log';
 import { approvalNeeded, questionAsked, workFinished } from './attention';
 import { applyGoalFrame } from './goal';
 import { tidyAnswer } from './answer-text';
@@ -23,7 +24,7 @@ import { forkFields, isForkJob, TIME_SKIP_DURATION, timeSkipPrompt, timeSkipTabI
 import { PREVIEW_EXAMPLES, type PreviewArtifact } from './artifacts';
 import { lifecyclePolicy } from './lifecycle';
 import { newestServingState } from './serving-state';
-import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos } from './chat-photos';
+import { photoData, uploadChatPhotos, photoHistorySlots, pendingChatPhotos, takeChatPhotos, deleteStoredChatPhotos, dropChatPhotoQueue } from './chat-photos';
 import { readHistoryPictures, lostPicturesNote } from './history-pictures';
 import { applyNativeEvent, nativeState } from './native';
 import { pictureStatus } from './pictures';
@@ -32,8 +33,11 @@ import { taskHandoverMessage, taskHandoverTitle, chatHandoverMessage, chatHandov
 import type { Task } from './tasks';
 import { postWithFolderFallback } from './folder-pick';
 import { copyChatFolder, folderCopied } from './chat-folder';
+import { endPreviewDeferral } from './recovery';
+import { hydrateInitialUiResume, readUiResume, saveUiResumeSnapshot } from './ui-resume';
+import { applyBrowserViewEvent, closeBrowserSession, forgetBrowserView, hasActiveBrowserView } from './browser-view';
 import { mcpToolsPatch } from './mcp-tools-switch';
-import { createSessionWriter, exportSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type StorageLike } from './session-persist';
+import { createSessionWriter, exportSessions, purgeMigratedBrowserSessions, readBrowserSessions, HOST_FLAG_KEY, PENDING_KEY, type SaveResult, type StorageLike } from './session-persist';
 import { createHttpTransport, hydrateChats, keepLastMomentCopy, WINDOW_ID } from './chat-sync';
 import { copyText } from './clipboard';
 import { catalogLoaded, loadCatalog, setTranslationLanguage, tr, validLanguage, type Language } from './i18n';
@@ -114,6 +118,11 @@ export interface AppState {
   numberQuotes: boolean;
   /** #7184: tool calls that failed are not drawn in the conversation (Settings > General > Hide failed steps). Starts at features.ts HIDE_FAILED_TOOLS_BY_DEFAULT. */
   hideFailedTools: boolean;
+  /** Opt-in: quietly check once per day on startup for a newer Strata release. */
+  autoUpdateCheck: boolean;
+  lastAutoUpdateCheckAt: number;
+  /** Opt-in: replace the provisional first-message chat title with a short LLM-generated title. */
+  autoChatTitle: boolean;
   /** What Enter does while an answer is being written: wait, send after, or interrupt (#4783). */
   whileBusy: WhileBusy;
   /** What a new conversation starts with (Settings → General): mode, reasoning effort, thinking limit. */
@@ -204,6 +213,9 @@ export interface Prefs {
   numberQuotes: boolean;
   /** #7184: only stored once the person has chosen; until then the default (features.ts) applies, so changing that default reaches everyone who never touched it. */
   hideFailedTools?: boolean;
+  autoUpdateCheck?: boolean;
+  lastAutoUpdateCheckAt?: number;
+  autoChatTitle?: boolean;
   /** What Enter does while an answer is being written: wait, send after, or interrupt (#4783). */
   whileBusy: WhileBusy;
   /** What a new conversation starts with: its mode, reasoning effort and thinking limit. */
@@ -224,7 +236,7 @@ export interface ChatDefaults {
   thinkingBudget: number;
 }
 
-export const CHAT_MODE_CHOICES: ChatMode[] = ['manual', 'plan', 'bypass'];
+export const CHAT_MODE_CHOICES: ChatMode[] = ['chat', 'manual', 'plan', 'bypass'];
 export const CHAT_EFFORT_CHOICES = ['Off', 'Low', 'Medium', 'High', 'Max'];
 export const CHAT_BUDGET_CHOICES: number[] = [0, 2048, 8192, 32768];
 
@@ -259,6 +271,9 @@ const PREFS_DEFAULTS: Prefs = {
   doneSound: false,
   approvalNotify: false,
   numberQuotes: false,
+  autoUpdateCheck: false,
+  lastAutoUpdateCheckAt: 0,
+  autoChatTitle: false,
   whileBusy: 'wait',
   chatDefaults: CHAT_DEFAULTS,
   shareTelemetry: false,
@@ -329,6 +344,9 @@ function loadPrefs(): Prefs {
         approvalNotify: parsed.approvalNotify === true,
         numberQuotes: parsed.numberQuotes === true,
         hideFailedTools: typeof parsed.hideFailedTools === 'boolean' ? parsed.hideFailedTools : undefined,
+        autoUpdateCheck: parsed.autoUpdateCheck === true,
+        lastAutoUpdateCheckAt: Number.isFinite(Number(parsed.lastAutoUpdateCheckAt)) ? Number(parsed.lastAutoUpdateCheckAt) : 0,
+        autoChatTitle: parsed.autoChatTitle === true,
         whileBusy: validWhileBusy(parsed.whileBusy) ? parsed.whileBusy : 'wait',
         replyWidth: validReplyWidth(parsed.replyWidth),
         chatDefaults: validChatDefaults(parsed.chatDefaults),
@@ -375,6 +393,9 @@ let state: AppState = {
   approvalNotify: prefs.approvalNotify,
   numberQuotes: prefs.numberQuotes,
   hideFailedTools: prefs.hideFailedTools ?? HIDE_FAILED_TOOLS_BY_DEFAULT,
+  autoUpdateCheck: prefs.autoUpdateCheck === true,
+  lastAutoUpdateCheckAt: prefs.lastAutoUpdateCheckAt ?? 0,
+  autoChatTitle: prefs.autoChatTitle === true,
   whileBusy: prefs.whileBusy,
   parked: {},
   quotes: {},
@@ -514,6 +535,15 @@ const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const TOAST_MS = 5200;
 
 export function pushToast(tone: Toast['tone'], title: string, body?: string, action?: Toast['action']): string {
+  const existing = !action
+    ? state.toasts.find((t) => !t.leaving && t.tone === tone && t.title === title && (t.body ?? '') === (body ?? '') && !t.action)
+    : undefined;
+  if (existing) {
+    const prev = toastTimers.get(existing.id);
+    if (prev) clearTimeout(prev);
+    toastTimers.set(existing.id, setTimeout(() => dismissToast(existing.id), TOAST_MS));
+    return existing.id;
+  }
   const id = uid('toast');
   // Cap the stack: past three, the oldest collapses rather than pushing the
   // rest off-screen. A toast nobody can read is not a notification.
@@ -564,13 +594,14 @@ export function dismissToast(id: string) {
  * used. Nothing here re-renders a screen: the attributes do the work.
  */
 function applyPrefs() {
+  if (typeof document === 'undefined') return;
   const root = document.documentElement;
   void setTranslationLanguage(state.language);
   root.lang = state.language === 'zh' ? 'zh-CN' : state.language;
   root.dir = state.language === 'he' ? 'rtl' : 'ltr';             // #6060: Hebrew reads right to left
   if(state.fontFamily)root.style.setProperty('--st-font',`${JSON.stringify(state.fontFamily)},system-ui,-apple-system,"Segoe UI",sans-serif`);
   else root.style.removeProperty('--st-font');
-  root.dataset.theme = state.theme === 'system' ? matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light' : state.theme;
+  root.dataset.theme = state.theme === 'system' ? (typeof matchMedia === 'function' && matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : state.theme;
   document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute('content', root.dataset.theme === 'dark' ? '#0e1113' : '#f9fafb');
   root.dataset.contrast = state.contrast;
   root.dataset.density = state.density;
@@ -616,6 +647,9 @@ function savePrefs() {
     approvalNotify: state.approvalNotify,
     numberQuotes: state.numberQuotes,
     hideFailedTools: hideFailedToolsChosen ? state.hideFailedTools : undefined,
+    autoUpdateCheck: state.autoUpdateCheck,
+    lastAutoUpdateCheckAt: state.lastAutoUpdateCheckAt,
+    autoChatTitle: state.autoChatTitle,
     whileBusy: state.whileBusy,
     chatDefaults: state.chatDefaults,
     shareTelemetry: state.shareTelemetry,
@@ -653,10 +687,10 @@ async function announcePortNotice(){
   try{
     const shell=await api.get<{portNotice:{wanted:number;used:number;terminal?:boolean;reserved?:boolean}|null}>('/api/shell');
     /* A model started from the Terminal holds the port (#6278): say that, and that the Terminal's page there needs its own key. */
-    if(shell.portNotice?.terminal)pushToast('warn',tr('A model is already running from the Terminal'),tr('A model started with strata launch is using port {0}, so Strata opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Chats and settings saved on port {0} are not shown here.',[shell.portNotice.wanted,shell.portNotice.used]));
+    if(shell.portNotice?.terminal)pushToast('warn',tr('A model is already running from the Terminal'),tr('A model started with strata launch is using port {0}, so Strata opened on port {1} instead. The Terminal’s page on port {0} asks for its own API key, and this app does not use that page. To load a model here, stop the Terminal’s one first (strata launch --stop). Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
     /* Nothing listens on it: the system keeps it back (WSL mirrored networking, Hyper-V, Docker). The port Strata took is remembered for the next start (#7244). */
-    else if(shell.portNotice?.reserved)pushToast('warn',tr('Port {0} is reserved by the system',[shell.portNotice.wanted]),tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Chats and settings saved on port {0} are not shown here.',[shell.portNotice.wanted,shell.portNotice.used]));
-    else if(shell.portNotice)pushToast('warn',tr('Strata could not use its port'),tr('Port {0} is used by another program, so Strata started on port {1}. Chats and settings saved on port {0} are not shown until Strata can use it again. Close the other program and restart Strata.',[shell.portNotice.wanted,shell.portNotice.used]));
+    else if(shell.portNotice?.reserved)pushToast('warn',tr('Port {0} is reserved by the system',[shell.portNotice.wanted]),tr('Nothing is using port {0}, but the system keeps it back; on Windows this is often WSL (mirrored networking), Hyper-V or Docker. Strata started on port {1} and will use it again next time, so your chats and settings stay in one place. To choose a port yourself, open Settings and set App port. Your chats stay on disk; only window preferences depend on the port.',[shell.portNotice.wanted,shell.portNotice.used]));
+    else if(shell.portNotice)pushToast('warn',tr('Strata could not use its port'),tr('Port {0} is used by another program, so Strata started on port {1}. Your chats stay on disk; close the other program and restart Strata to return to port {0}.',[shell.portNotice.wanted,shell.portNotice.used]));
   }catch{/* a browser or an older host has no shell */}
 }
 export function setFontFamily(fontFamily:string){set({fontFamily:fontFamily.trim().slice(0,128).replace(/[\x00-\x1f]/g,'')});savePrefs();}
@@ -879,6 +913,21 @@ export function setHideFailedTools(hideFailedTools: boolean) {
   savePrefs();
 }
 
+export function setAutoUpdateCheck(autoUpdateCheck: boolean) {
+  set({ autoUpdateCheck: autoUpdateCheck === true });
+  savePrefs();
+}
+
+export function markAutoUpdateChecked(at = Date.now()) {
+  set({ lastAutoUpdateCheckAt: at });
+  savePrefs();
+}
+
+export function setAutoChatTitle(autoChatTitle: boolean) {
+  set({ autoChatTitle: autoChatTitle === true });
+  savePrefs();
+}
+
 /** Change what a new conversation starts with. Existing chats keep what they already have. */
 export function setChatDefaults(patch: Partial<ChatDefaults>) {
   set({ chatDefaults: validChatDefaults({ ...state.chatDefaults, ...patch }) });
@@ -941,8 +990,69 @@ export async function removeWorkspace(id: string) {
  * thirty of them and two matter. `Session.pinned` has existed in the type since
  * the beginning and was never written to.
  */
-export function toggleArchive(id: string) {
-  const sessions = state.sessions.map((s) => (s.id === id ? { ...s, archived: !s.archived } : s));
+export const ARCHIVED_CHAT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+
+export function splitExpiredArchivedSessions(
+  sessions: Session[],
+  now = Date.now(),
+  liveIds: ReadonlySet<string> = new Set(),
+): { kept: Session[]; expired: Session[] } {
+  const kept: Session[] = [];
+  const expired: Session[] = [];
+  for (const s of sessions) {
+    if (!s.archived || liveIds.has(s.id)) {
+      kept.push(s);
+      continue;
+    }
+    // Only a chat that records WHEN it was archived can expire. A chat archived before archivedAt existed (0.2.23 and older) has no date: it
+    // is never judged by its last update or its creation (that would delete every old archived chat at the first start); it is stamped first.
+    const at = s.archivedAt ? Date.parse(s.archivedAt) : NaN;
+    if (Number.isFinite(at) && now - at >= ARCHIVED_CHAT_RETENTION_MS) {
+      expired.push(s);
+    } else {
+      kept.push(s);
+    }
+  }
+  return { kept, expired };
+}
+
+/**
+ * The archived chats that carry no archivedAt (archived by 0.2.23 or older) get archivedAt = now, so their seven days start now and a chat
+ * archived long ago is never deleted at the first start of the version that expires them. Returns the same list when none needs it.
+ */
+export function stampLegacyArchivedSessions(sessions: Session[], nowIso: string): { sessions: Session[]; stamped: number } {
+  let stamped = 0;
+  const next = sessions.map((s) => {
+    if (!s.archived || s.archivedAt) return s;
+    stamped++;
+    return { ...s, archivedAt: nowIso };
+  });
+  return { sessions: stamped ? next : sessions, stamped };
+}
+
+/**
+ * One expiry pass. A pass that had to stamp a legacy archived chat only stamps (and saves): it deletes nothing, so no chat can be stamped
+ * and deleted in the same load. Otherwise the chats archived seven days ago or more are deleted (not the one a turn is running in).
+ */
+export function pruneExpiredArchivedSessions(now = Date.now()): number {
+  const stamp = stampLegacyArchivedSessions(state.sessions, new Date(now).toISOString());
+  if (stamp.stamped) {
+    persistSessions(stamp.sessions);
+    set({ sessions: stamp.sessions });
+    return 0;
+  }
+  const { expired } = splitExpiredArchivedSessions(state.sessions, now, new Set(liveTurns.keys()));
+  if (!expired.length) return 0;
+  for (const s of expired) deleteSession(s.id);
+  return expired.length;
+}
+
+export function toggleArchive(id: string, nowIso = new Date().toISOString()) {
+  const sessions = state.sessions.map((s) => {
+    if (s.id !== id) return s;
+    const nextArchived = !s.archived;
+    return { ...s, archived: nextArchived, archivedAt: nextArchived ? nowIso : undefined };
+  });
   persistSessions(sessions);
   set({ sessions });
 }
@@ -1035,6 +1145,9 @@ function applyEvent(e: StreamEvent) {
       break;
     case 'agent':
       if (typeof data.sessionId === 'string') patchSession(data.sessionId, s => ({ ...s, agents: updateAgent(s.agents ?? [], data.agent) }));
+      break;
+    case 'browser-view':
+      applyBrowserViewEvent(data);
       break;
     default:
       break;
@@ -1387,6 +1500,10 @@ export async function editSkill(id: string, patch: Pick<Skill, 'name' | 'descrip
   set({ skills: await api.patch<Skill[]>(`/api/skills/${encodeURIComponent(id)}`, patch) });
 }
 
+export async function deleteSkill(id: string) {
+  set({ skills: await api.del<Skill[]>(`/api/skills/${encodeURIComponent(id)}`) });
+}
+
 /**
  * Narrows a skill to the workspace you are in, or widens it again.
  *
@@ -1405,6 +1522,8 @@ let saveToast: string | null = null;
 
 const sessionWriter = createSessionWriter({
   transport: chatTransport,
+  delayMs: 15_000,
+  maxDelayMs: 30_000,
   enabled: false,   // on once the host's chats have been read (loadChatsFromHost), so an older copy here never replaces a newer file
   // Nothing is trimmed to fit (#5192). A chat the host cannot write keeps its last file and stays whole here; it is reported and
   // tried again. A host that does not answer is retried quietly: that is the app being down, not a full disk.
@@ -1452,6 +1571,11 @@ export function flushSessions(): Promise<SaveResult> {
 
 /** The page is going away: send what can still be sent, and keep a last-moment copy of what the host has not confirmed (taken back at the next start). */
 function leavingPage() {
+  saveUiResumeSnapshot({
+    activeSession: state.activeSession,
+    remoteModel: state.remoteModel,
+    previewOpen: state.sessions.find(s => s.id === state.activeSession)?.previewOpen ?? null,
+  });
   void sessionWriter.flush();
   const unconfirmed = sessionWriter.notOnHost();
   if (unconfirmed.length) keepLastMomentCopy(browserStorage, unconfirmed);
@@ -1460,6 +1584,8 @@ function leavingPage() {
 if (typeof window !== 'undefined' && typeof document !== 'undefined' && window.addEventListener) {
   window.addEventListener('pagehide', leavingPage);
   document.addEventListener?.('visibilitychange', () => { if (document.visibilityState === 'hidden') leavingPage(); });
+  const archiveSweep = setInterval(() => { pruneExpiredArchivedSessions(); }, 60 * 60 * 1000);
+  (archiveSweep as unknown as { unref?: () => void }).unref?.();
 }
 
 let chatsRead = false;
@@ -1478,15 +1604,22 @@ export async function loadChatsFromHost() {
     if (!state.sessions.length) { try { set({ sessions: readBrowserSessions(browserStorage).sessions.map(fixSession) }); } catch { /* none */ } }
     for (const s of state.sessions) sessionWriter.adopt(s, null);
     sessionWriter.enable();
+    pruneExpiredArchivedSessions();
     return;
   }
   chatsRead = true;
+  purgeMigratedBrowserSessions(browserStorage);
   const sessions = result.sessions.map(fixSession);
   for (const s of sessions) { const rev = result.revs.get(s.id); if (rev !== undefined && !result.recovered.includes(s.id)) sessionWriter.adopt(s, rev); }
   set({ sessions, damagedChats: result.damaged, newerChats: result.newer });
+  const resumed = hydrateInitialUiResume(endPreviewDeferral) ?? readUiResume();
+  if (!state.activeSession && resumed?.activeSession && sessions.some(s => s.id === resumed.activeSession)) {
+    set({ activeSession: resumed.activeSession });
+  }
   // Whatever the host does not have yet (a chat it refused during the move, a last-moment copy) is sent now; a refusal raises the notice.
   sessionWriter.schedule(sessions);
   sessionWriter.enable();
+  pruneExpiredArchivedSessions();
   void resumeSessions();
 }
 
@@ -1562,19 +1695,20 @@ export function newSession(): Session {
 
 export function setChatPreferences(id: string | undefined, preferences: NonNullable<Session['preferences']>) {
   const sessionId = id ?? newSession().id;
-  patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...preferences } }));
+  patchSession(sessionId, s => ({ ...s, preferences: { ...s.preferences, ...preferences } }), false);
   // A mode change applies to the very next tool call of a turn that is already running (a goal and its helpers included).
   if (preferences.mode && liveTurns.get(sessionId)?.agent) void api.post('/api/chat/mode', { sessionId, mode: preferences.mode }).catch(() => undefined);
 }
 export function setPreviewTabClosed(sessionId:string|undefined, artifactId:string, closed:boolean, selected:string|null) {
   if(!sessionId)return;
-  patchSession(sessionId,s=>({...s,closedPreviews:closed?[...new Set([...(s.closedPreviews??[]),artifactId])]:(s.closedPreviews??[]).filter(id=>id!==artifactId),previewOpen:selected??undefined}));
+  patchSession(sessionId,s=>({...s,closedPreviews:closed?[...new Set([...(s.closedPreviews??[]),artifactId])]:(s.closedPreviews??[]).filter(id=>id!==artifactId),previewOpen:selected??undefined}),false);
 }
 /** #5548: the preview panel was closed. The chat forgets which preview was open, so the next start does not open the panel again; the tabs
  * stay, and picking one opens and remembers it as before. */
 export function setPreviewPanelClosed(sessionId: string | undefined) {
   if (!sessionId) return;
-  patchSession(sessionId, s => s.previewOpen === undefined ? s : { ...s, previewOpen: undefined });
+  if (hasActiveBrowserView(sessionId)) void closeBrowserSession(sessionId);
+  patchSession(sessionId, s => s.previewOpen === undefined ? s : { ...s, previewOpen: undefined }, false);
 }
 export function createChatShowcase() {
   const session=newSession();const at=new Date().toISOString();
@@ -1614,9 +1748,11 @@ export function continueTaskInNewChat(task: Task) {
 
 export function selectSession(id: string) {
   // A chat comes back in the workspace it was made in, so its next turn runs in the same folder (#3754).
-  const workspace = workspaceIdForSession(state.workspaces, state.sessions.find(s => s.id === id));
+  const target = state.sessions.find(s => s.id === id);
+  const workspace = workspaceIdForSession(state.workspaces, target);
   const change = workspace && workspace !== state.activeWorkspace;
   set(change ? { activeSession: id, activeWorkspace: workspace } : { activeSession: id });
+  saveUiResumeSnapshot({ activeSession: id, remoteModel: state.remoteModel, previewOpen: target?.previewOpen ?? null });
   if (change) void loadWorkspaceFiles();
   markRead(id);
 }
@@ -1642,9 +1778,18 @@ export function isUnread(s: Session, activeSession: string | null): boolean {
 }
 
 export function deleteSession(id: string) {
+  const removed = state.sessions.find((s) => s.id === id);
   const sessions = state.sessions.filter((s) => s.id !== id);
   persistSessions(sessions);
   set({ sessions, activeSession: state.activeSession === id ? (sessions[0]?.id ?? null) : state.activeSession });
+  if (hasActiveBrowserView(id)) void closeBrowserSession(id);
+  else forgetBrowserView(id);
+  dropChatPhotoQueue(id);
+  if (removed) {
+    const keptPhotoIds = new Set(sessions.flatMap(s => s.messages.flatMap(m => (m.photos ?? []).map(p => p.id))));
+    const orphanPhotoIds = removed.messages.flatMap(m => (m.photos ?? []).map(p => p.id)).filter(pid => !keptPhotoIds.has(pid));
+    if (orphanPhotoIds.length) void deleteStoredChatPhotos(orphanPhotoIds);
+  }
   // Tell the host too: its agent keeps a Harness session per chat id, and nothing else drops it.
   void api.post('/api/agent/chat/forget', { chatId: id }).catch(() => undefined);
 }
@@ -1666,14 +1811,14 @@ export function renameSession(id: string, title: string) {
   set({ sessions });
 }
 
-function patchSession(id: string, fn: (s: Session) => Session) {
+function patchSession(id: string, fn: (s: Session) => Session, soon = true) {
   const sessions = state.sessions.map((s) => (s.id === id ? fn(s) : s));
-  persistSessions(sessions, true);
+  persistSessions(sessions, soon);
   set({ sessions });
 }
 
 export function dismissAgent(sessionId: string, agentId: string) {
-  patchSession(sessionId, s => ({ ...s, agents: (s.agents ?? []).filter(a => a.id !== agentId), dismissedAgentIds: [...new Set([...(s.dismissedAgentIds ?? []), agentId])].slice(-200) }));
+  patchSession(sessionId, s => ({ ...s, agents: (s.agents ?? []).filter(a => a.id !== agentId), dismissedAgentIds: [...new Set([...(s.dismissedAgentIds ?? []), agentId])].slice(-200) }), false);
 }
 
 // The demo clock belongs to the session, so hiding the sidebar or navigating
@@ -1983,7 +2128,7 @@ export function startNewChat() {
  * deleting messages by hand, which loses the original. Branching keeps both:
  * the new session carries the history up to the chosen turn and diverges there.
  */
-export function branchFrom(messageId: string): string | null {
+export function branchFrom(messageId: string, customTitle?: string): string | null {
   const sessionId = state.activeSession;
   if (!sessionId) return null;
   const source = state.sessions.find((s) => s.id === sessionId);
@@ -1992,10 +2137,11 @@ export function branchFrom(messageId: string): string | null {
   if (at < 0) return null;
 
   const now = new Date().toISOString();
+  const named = customTitle?.trim();
   const branch: Session = {
     ...source,
     id: uid('s'),
-    title: `${source.title} (branch)`,
+    title: named ? named : `${source.title} (branch)`,
     defaultTitle: false,
     createdAt: now,
     updatedAt: now,
@@ -2231,6 +2377,9 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     .map((m) => ({ role: m.role, content: m.content,photos:m.photos }))
     // Bounded so a long conversation cannot send an unbounded body.
     .slice(-40);
+  const provisionalTitle = shortTitle(body);
+  const shouldAutoTitle = !reattach && !resume && !planStart && !options.title && prior.length === 0 && (state.sessions.find((s) => s.id === sessionId)?.messages.length ?? 0) === 0;
+  let turnFinished = false;
 
   patchSession(sessionId, (s) => reattach ? ({
     ...s,
@@ -2298,7 +2447,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
         useTools:state.sessions.find(s=>s.id===sessionId)?.preferences?.useTools===true,
         // A chat set to plain talk (preferences.agent === false) never runs a tool: the host answers it directly.
         ...(state.sessions.find(s=>s.id===sessionId)?.preferences?.agent===false?{agent:false}:{}),
-        thinking:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinking??((()=>{/* Inkling-2-Mini's default level is Low (0.2.21), the menu shows the same */const n=nativeState();const i:any=n?.instances.find((x:any)=>x.id===n.defaultId)??n?.instances[0];return !state.remoteModel&&!!i&&(i.arch==='inkling2_loop'||/^inkling-2-mini/i.test(String(i.model??i.apiModelId??'')));})()?'Low':'Medium'),
+        thinking:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinking??((()=>{/* Inkling-2-Mini's default level is Low (0.2.21), Ling-3.2-Air's is Off (it thinks only when asked), the menu shows the same */const n=nativeState();const i:any=n?.instances.find((x:any)=>x.id===n.defaultId)??n?.instances[0];const is=(arch:string,name:RegExp)=>!state.remoteModel&&!!i&&(i.arch===arch||name.test(String(i.model??i.apiModelId??'')));return is('qwen4exp_q4_lite',/^qwen4-35b-a3b/i)?'High':is('inkling2_loop',/^inkling-2-mini/i)?'Low':is('ling32',/^ling-3\.2-air/i)?'Off':'Medium';})()),
         thinkingBudget:state.sessions.find(s=>s.id===sessionId)?.preferences?.thinkingBudget??0,
         // The Mode menu's choice for this chat, read when the turn starts; the host applies it to the agent.
         mode:state.sessions.find(s=>s.id===sessionId)?.preferences?.mode??'manual',
@@ -2333,8 +2482,19 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
           // the reply too, so a quiet non-thinking turn is still inspectable.
           const text = typeof frame.text === 'string' ? frame.text.trim() : '';
           if (text) patchAssistant(m => {
+            const now = Date.now();
             const activity = [...(m.activity ?? [])];
-            if (activity.at(-1)?.text !== text) activity.push({ text, at: Date.now() });
+            const prev = activity.at(-1);
+            if (!prev) {
+              activity.push({ text, at: now });
+            } else if (prev.text !== text) {
+              const prev2 = activity.at(-2);
+              if (prev2 && isProgressiveActivityUpdate(prev2.text, text) && isProgressiveActivityUpdate(prev.text, text)) {
+                activity[activity.length - 1] = { text, at: now };
+              } else {
+                activity.push({ text, at: now });
+              }
+            }
             return { ...m, activity: activity.slice(-80) };
           });
           // Manual mode waits for the person: a notification when they have opted in and Strata is in the background (#3477), once per question.
@@ -2459,6 +2619,7 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
             tps: typeof frame.tps === 'number' ? frame.tps : m.tps,
             promptTps: typeof frame.promptTps === 'number' ? frame.promptTps : m.promptTps,
           }));
+          turnFinished = true;
           // The final text is in `state`: write it once now instead of waiting for the coalescing timer.
           flushSessions();
         }
@@ -2484,6 +2645,23 @@ export async function sendMessage(text: string, options: { fromLoop?: boolean; g
     flushWaiting();
     // A cancelled or failed turn is still worth keeping.
     flushSessions();
+    if (turnFinished && state.autoChatTitle && shouldAutoTitle) {
+      const sessNow = state.sessions.find(s => s.id === sessionId);
+      const reply = sessNow?.messages.find(m => m.id === assistantId);
+      if (sessNow && sessNow.title === provisionalTitle && reply && !reply.error && reply.content.trim()) {
+        void api.post<{ title: string | null }>('/api/chat/title', {
+          prompt: body,
+          answer: reply.content.slice(0, 800),
+          nativeModelId: nativeState()?.instances.length ? nativeState()?.defaultId : undefined,
+          remoteModel: state.remoteModel,
+        }).then(res => {
+          const nextTitle = typeof res?.title === 'string' ? res.title.trim() : '';
+          const latest = state.sessions.find(s => s.id === sessionId);
+          if (nextTitle && latest && latest.title === provisionalTitle)
+            renameSession(sessionId, nextTitle);
+        }).catch(() => {});
+      }
+    }
     clearStatus(sessionId);
     markTurn(sessionId, null);
     removeAgentAsk(sessionId);
@@ -2635,7 +2813,9 @@ async function reconcileAgentTools() {
 
 
 export function setContrast(contrast: 'standard' | 'increased') { set({ contrast }); savePrefs(); }
-matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.theme === 'system') applyPrefs(); });
+if (typeof matchMedia === 'function') {
+  matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.theme === 'system') applyPrefs(); });
+}
 
 export async function loadRuntimeModel(body:unknown){
   const result=await api.post<{state:RuntimeModels;instance:{id:string}}>('/api/runtime/load',body);

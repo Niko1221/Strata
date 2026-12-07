@@ -81,6 +81,28 @@ def test_no_draft_layer_no_change():
     assert intel_spec.plan(ARGS, None, [B65, B65], mtp_off=True) == (ARGS, "")
 
 
+NO_MTP = ARGS[:ARGS.index("--mtp")] + ARGS[ARGS.index("--mtp") + 2:]
+
+
+def test_one_b_series_card_without_a_draft_layer_gets_spec_2():
+    for card in (B65, B70, B50, B580):
+        args, note = intel_spec.plan(NO_MTP, None, [card])
+        assert spec_of(args) == "2" and note, card
+        assert spec_of(NO_MTP) == "4"                         # the input list is not changed
+    # with a draft layer, or on a card that is not a B-series one, or with the person's own --spec, nothing changes
+    assert intel_spec.plan(ARGS, None, [B70]) == (ARGS, "")
+    for card in (A750, A770, IGPU):
+        assert intel_spec.plan(NO_MTP, None, [card]) == (NO_MTP, ""), card
+    assert intel_spec.plan(NO_MTP, ["--spec", "4"], [B70]) == (NO_MTP, "")
+    mine = list(NO_MTP)
+    mine[mine.index("--spec") + 1] = "3"
+    assert intel_spec.plan(mine, None, [B70]) == (mine, "")
+    # apply_to_config keeps the written copy in step, and a second call says nothing
+    cfg = {"args": list(NO_MTP), "args_written": list(NO_MTP)}
+    assert intel_spec.apply_to_config(cfg, [B70]) and spec_of(cfg["args"]) == "2" and spec_of(cfg["args_written"]) == "2"
+    assert intel_spec.apply_to_config(cfg, [B70]) == ""
+
+
 def test_apply_to_config_keeps_the_written_copy_in_step():
     cfg = {"args": list(ARGS), "args_written": list(ARGS), "env": {}}
     note = intel_spec.apply_to_config(cfg, [B65, B65])
@@ -202,6 +224,23 @@ def test_server_wrapper_one_a_series_card_stays(monkeypatch):
     cfg = {"backend": "sycl", "gpu": [0, 1], "args": list(ARGS)}
     assert spec_of(S.engine_args(cfg)) == "4"
 
+
+
+def test_server_wrapper_one_b_series_card_without_a_draft_layer(monkeypatch):
+    mod = _server_intel()
+    S = mod.S
+    monkeypatch.setattr(S, "engine_args", _base_engine_args)
+    monkeypatch.setattr(intel_spec, "sysfs_cards", lambda *a, **k: [dict(B70, index=0)])
+    mod.install_two_card_spec()
+    cfg = {"backend": "sycl", "args": list(NO_MTP)}
+    assert spec_of(S.engine_args(cfg)) == "2"
+    assert spec_of(cfg["args"]) == "4"                        # the config in memory is not rewritten by a start
+    assert spec_of(S.engine_args({**cfg, "gpu": 0})) == "2"
+    assert spec_of(S.engine_args({**cfg, "user_args": ["--spec", "4"]})) == "4"
+    assert spec_of(S.engine_args({**cfg, "args": list(ARGS)})) == "4"    # a draft layer: unchanged
+    assert spec_of(S.engine_args({**cfg, "backend": "hip"})) == "4"
+    monkeypatch.setattr(intel_spec, "sysfs_cards", lambda *a, **k: [dict(A750, index=0)])
+    assert spec_of(S.engine_args(cfg)) == "4"                 # an Alchemist card
 
 
 def _derive(base, settings, cards):

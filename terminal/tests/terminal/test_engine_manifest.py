@@ -66,7 +66,7 @@ class Manifest(unittest.TestCase):
         self.assertIn("signature", data)
         self.assertIsNone(data["signature"])
         names = {item["path"] for item in data["files"]}
-        self.assertEqual(names, {EXE, LIB, "BUILD.json", "LICENSE.txt"})        # notes.txt and rocm/ need --include / --tree
+        self.assertEqual(names, {EXE, LIB, "BUILD.json", "LICENSE.txt", "licenses/nvidia-cuda-runtime.txt", "licenses/strata-static-components.txt"})        # notes.txt and rocm/ need --include / --tree; the bundled CUDA runtime library brings its notice, every package the static-code one
         for item in data["files"]:
             body = (folder / item["path"]).read_bytes()
             self.assertEqual((item["sha256"], item["bytes"]), (hashlib.sha256(body).hexdigest(), len(body)))

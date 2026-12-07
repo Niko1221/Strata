@@ -1,6 +1,4 @@
-// Packaged-app walkthrough (GUI-VIS-1117 A70): "Run now" stays disabled on the Tasks list with an API model picked and no local model. That is right: a task run on the host uses
-// the model loaded on this computer (server/index.mjs runTurn / createAgentTaskRunner take an API model only from the developer variable STRATA_TASK_REMOTE_MODEL), but the
-// button said nothing. A plain line now says why and what to do.
+// Tasks screen: `canRun` still gates "Run now" to a locally loaded model, while the inline model banner is omitted on Board and Schedule.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -8,10 +6,8 @@ import { readFileSync } from 'node:fs';
 const tasks = readFileSync(new URL('../src/screens/Tasks.tsx', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const LINE = 'Tasks run on a model loaded on this computer. Load one in Models.';
 
-test('the line shows when there are tasks, no model runs on this computer, and no editor is open', () => {
-  const at = tasks.split('\n').find(l => l.includes(LINE)) ?? '';
-  assert.ok(at.includes('!canRun && tasks.length && !editor'), at);
-  assert.ok(at.includes('role="status"'));
+test('canRun still checks for a locally loaded model while omitting the inline banner on Tasks', () => {
+  assert.ok(!tasks.includes(LINE), 'inline model warning banner removed from Board and Schedule');
   assert.ok(tasks.includes("const canRun = !!loaded || !!native?.instances.some(i => i.status === 'ready');"), 'canRun is still the local-model question (a task cannot run on an API model)');
 });
 

@@ -1635,9 +1635,6 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
         // STRATA_QSA_EARLY_EXIT=0 keeps the old staging (every CTA loads the queries first); the scores are the same bits
         static const bool early = [] { const char* v = std::getenv("STRATA_QSA_EARLY_EXIT"); return v == nullptr || std::atoi(v) != 0; }();
         {
-            auto exp_props = sycl::ext::oneapi::experimental::properties{
-                sycl::ext::oneapi::experimental::use_root_sync};
-
             strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
                 ->submit([&](sycl::handler &cgh) {
                     auto early_ct7 = early;
@@ -1648,7 +1645,6 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
                             sycl::range(1, 1, 256) *
                                 sycl::range(1, 1, SCORE_WARPS * 32),
                             sycl::range(1, 1, SCORE_WARPS * 32)),
-                        exp_props,
                         [=](sycl::nd_item<3> item_ct1)
                             [[sycl::reqd_sub_group_size(32)]] {
                                 block_scores_multi_kernel(
@@ -1675,14 +1671,10 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
     const dpct::dim3 grid((unsigned)((reach + SCORE_WARPS - 1) / SCORE_WARPS),
                           (unsigned)nq);
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class block_scores_kernel_925c9d>>(
                 sycl::nd_range<3>(grid * sycl::range(1, 1, SCORE_WARPS * 32),
                                   sycl::range(1, 1, SCORE_WARPS * 32)),
-                exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         block_scores_kernel(pooled, dead, q_idx, steps,
@@ -2098,16 +2090,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         info::device::max_work_group_size. Adjust the work-group size if needed.
         */
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class block_topk_reg_kernel_6ae5f0,
                                             dpct_kernel_scalar<TK_PER>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, (unsigned)nq) *
                                       sycl::range(1, 1, TK_T),
                                   sycl::range(1, 1, TK_T)),
-                exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         block_topk_reg_kernel<TK_PER>(scores, steps, max_blocks,
@@ -2120,16 +2108,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
     info::device::max_work_group_size. Adjust the work-group size if needed.
     */
     {
-        auto exp_props = sycl::ext::oneapi::experimental::properties{
-            sycl::ext::oneapi::experimental::use_root_sync};
-
         strata::kprof::kp(strata::q_of(stream), __FILE__, __func__, __LINE__)
             ->template parallel_for<dpct_kernel_name<class block_topk_reg_kernel_10a848,
                                             dpct_kernel_scalar<TK_PER_MAX>>>(
                 sycl::nd_range<3>(sycl::range(1, 1, (unsigned)nq) *
                                       sycl::range(1, 1, TK_T),
                                   sycl::range(1, 1, TK_T)),
-                exp_props,
                 [=](sycl::nd_item<3> item_ct1)
                     [[sycl::reqd_sub_group_size(32)]] {
                         block_topk_reg_kernel<TK_PER_MAX>(scores, steps,

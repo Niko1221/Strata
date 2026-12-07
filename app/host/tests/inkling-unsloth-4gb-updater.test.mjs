@@ -51,7 +51,7 @@ test('Inkling-2-Mini catalog exposes native .strata builds and Unsloth GGUF buil
   assert.equal(sq10.edition, '');
   assert.equal(udq2.edition, 'Unsloth');
   assert.equal(catalog.catalogVersionLabel(sq10), 'Compact');
-  assert.equal(catalog.catalogVersionLabel(udq2), 'Unsloth · UD-Q2_K_XL');
+  assert.equal(catalog.catalogVersionLabel(udq2), 'UD-Q2_K_XL');
 });
 
 test('4 GB GPUs reporting 3.8-4.0 GiB are admitted by runCards and gpu-roles', () => {

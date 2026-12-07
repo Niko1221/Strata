@@ -131,7 +131,7 @@ INSTALLER_TOOLS = ("strata_mcp", "iq_pack", "strata_pack", "pack_index", "mtp_fe
 #: tools run BY PATH (`python tools/.../x.py`) by setup.py, strata_cli or strata_control: no import names them, so setup_tool_imports() cannot find
 #: them.  setup.py's by-path tools (nvfp4_local_pack, strata_bench, strata_inspect) were missing from the bundle once.
 #: tests/terminal/test_bundle_tools_paths.py reads the by-path references out of the source and fails when one is missing from the bundle.
-INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect")
+INSTALLER_SCRIPTS = ("nvfp4_local_pack", "strata_bench", "strata_inspect", "qwen4_split_gguf", "mtp_qwen4_rt", "qwen4_strata_to_gguf", "qwen4_mtp_strata_to_gguf", "qwen4_strata_pack_fix", "qwen4_vision_strata_to_gguf")      # the last two: Qwen4-35B-A3B's UD-Q4_K_XL preparation (strata_control/qwen4_family.py runs them by path)
 INSTALLER_DATA = "data"           # draft vocabularies, expert profiles: 2 MB
 #: gguf-py and llama.cpp's HF converter at the llama.cpp pin (third_party/strata-gguf-py, 1.8 MB, MIT): the preparation tools import them, so
 #: no llama.cpp download is needed to prepare a model (before 0.2.15 the installed Terminal fetched the 170 MB zip for this)
@@ -195,8 +195,63 @@ def fetch_python(target: str, cache: Path) -> Path:
     return archive
 
 
-def ignore(_directory: str, names: list[str]) -> set[str]:
-    return {n for n in names if n in ("__pycache__", ".DS_Store") or n.endswith(".pyc")}
+def ignore(directory: str, names: list[str]) -> set[str]:
+    out = {n for n in names if n in ("__pycache__", ".DS_Store") or n.endswith(".pyc")}
+    if "serve" in Path(directory).parts:
+        out.update(
+            n for n in names
+            if (n.startswith("test_") and n.endswith((".py", ".js")))
+            or n in ("fixtures", "mcp_fake_server.py")
+            or n.endswith("_golden.json")
+        )
+    return out
+
+
+def prune_python_stdlib(root: Path, target: str) -> list[str]:
+    """Remove dead non-runtime C headers, static archives, Tcl/Tk, IDLE, turtledemo and ensurepip from the staged standalone Python."""
+    windows = target.startswith("windows")
+    py_root = root / "python"
+    py_xy = PYTHON_VERSION.rsplit(".", 1)[0]
+    lib = py_root / ("Lib" if windows else f"lib/python{py_xy}")
+    gone: list[str] = []
+
+    def remove(path: Path) -> None:
+        if not path.exists() and not path.is_symlink():
+            return
+        gone.append(path.relative_to(root).as_posix())
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+    if (py_root / "include").exists() or (py_root / "include").is_symlink():
+        remove(py_root / "include")
+    if (py_root / "tcl").exists() or (py_root / "tcl").is_symlink():
+        remove(py_root / "tcl")
+    for mod in ("idlelib", "turtledemo", "tkinter", "ensurepip"):
+        remove(lib / mod)
+    if windows:
+        dlls = py_root / "DLLs"
+        if dlls.is_dir():
+            for pat in ("tcl*.dll", "tk*.dll", "_tkinter*.pyd"):
+                for f in sorted(dlls.glob(pat)):
+                    remove(f)
+    else:
+        unix_lib = py_root / "lib"
+        if unix_lib.is_dir():
+            for pat in (f"libpython{py_xy}.a", "libtcl*", "libtk*", "tcl8*", "tk8*", "itcl*", "thread*"):
+                for f in sorted(unix_lib.glob(pat)):
+                    if pat == "thread*" and not f.is_dir():
+                        continue
+                    remove(f)
+            for cfg_dir in sorted(lib.glob(f"config-{py_xy}*")):
+                for a_file in sorted(cfg_dir.glob("libpython*.a")):
+                    remove(a_file)
+            dynload = lib / "lib-dynload"
+            if dynload.is_dir():
+                for f in sorted(dynload.glob("_tkinter*")):
+                    remove(f)
+    return gone
 
 
 def lock_for(target: str) -> Path:
@@ -533,6 +588,10 @@ def main() -> int:
             pip_removed = drop_pip(root, target)            # #5303: the build's tool, not the bundle's
             print(f"  removed pip {pip_removed['version']} and its spare wheel ({len(pip_removed['paths'])} paths)")
             print(f"  wrote {add_sitecustomize(root, target)} (no _wmi in a Strata process)")
+        stdlib_pruned = prune_python_stdlib(root, target)
+        if stdlib_pruned:
+            print(f"  pruned non-runtime stdlib bloat ({len(stdlib_pruned)} paths)")
+        if not args.skip_deps:
             # nothing the bundle writes while it is built may stay: compiled files are rebuilt on first use
             for cache_dir in list(root.rglob("__pycache__")):
                 shutil.rmtree(cache_dir, ignore_errors=True)

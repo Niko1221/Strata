@@ -43,7 +43,10 @@ export function toolStatus(name, args = {}, { bytes = 0 } = {}) {
     case 'workflow': return { key: 'Running a multi-step plan…', values: [] };
     case 'job_list': case 'job_output': case 'job_kill': return { key: 'Checking background tasks…', values: [] };
     default:
-      if (name.startsWith('mcp__browser__')) return name.endsWith('navigate') ? (args.url ? { key: 'Opening {0}…', values: [String(args.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
+      if (name.startsWith('mcp__browser__') || name.startsWith('mcp__strata-visual-browser__')) return (name.endsWith('navigate') || name.endsWith('__open')) ? (args.url ? { key: 'Opening {0}…', values: [String(args.url)] } : { key: 'Opening a page…', values: [] }) : { key: 'Using the browser…', values: [] };
+      if (name === 'mcp__strata-memory__workspace_search') return { key: 'Searching your files…', values: [] };
+      if (name === 'mcp__strata-memory__memory_remember') return { key: 'Saving to memory…', values: [] };
+      if (name.startsWith('mcp__strata-memory__')) return { key: 'Checking saved memory…', values: [] };
       if (name.startsWith('mcp__strata-instructions__')) return { key: 'Reading your instructions…', values: [] };
       if (name.startsWith('mcp__strata-commands__')) return { key: 'Running your tool…', values: [] };
       return { key: 'Using a tool…', values: [] };

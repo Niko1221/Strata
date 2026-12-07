@@ -20,6 +20,18 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-04: 2x Tesla PG500-216 + 1x Tesla V100-PCIE-32GB (sm_70), dual Xeon E5-2696 v3, 128 GiB RAM](bench-results/2026-12-04-community-3x-tesla-32gb-qwen4-35b-a3b/README.md):
+  engine built from the qwen4 bring-up (PR #7774, 0.1.73, q4_lite/sm_70), Qwen4-35B-A3B Unsloth
+  UD-Q8_K_XL with the PLE shard and the converted MTP sidecar, 262,144-token context; standard
+  suite on two forms (2x PG500 NUMA-local: chat decode 104.5, 16K prompt 3 620.6, agent 112.5;
+  3-card even 13/14/13: chat 105.3, 16K prompt 4 161.3, agent 110.5), plus single-card and
+  3-replicated-instance observations, MTP acceptance 33-51 %, and a llama.cpp b12973 comparison.
+- [2026-12-04: AMD Radeon VII 16 GB (gfx906), Xeon E5-2690 v3, 126 GiB RAM](bench-results/2026-12-04-community-radeon-vii-qwen4/README.md):
+  Qwen4-35B-A3B UD-IQ3_XXS through a native-experts pack, 32,768-token context; decode 49.9 tok/s and first token
+  0.55 s on short chat, 478.9 tok/s at a 4K prompt, 515.1 tok/s at 16K; 70.7% conversation-cache hits over an agent session.
+- [2026-12-04: same card, Qwen3.8-Flash-Next IQ3_XXS as the baseline](bench-results/2026-12-04-community-radeon-vii-flash-next/README.md):
+  engine 0.1.62 (Strata 0.2.16), 8,192-token context; decode 24.7 tok/s and first token 1.61 s, 162.5 tok/s at a 4K prompt;
+  16K and 32K skipped at that context.
 - [2026-09-30: RTX 5090, Core Ultra 9 285K, 64 GB RAM](bench-results/2026-09-30-community-rtx-5090/README.md):
   Strata 0.1.29, original Flash-Next IQ2_XS, 131,072-token context; three runs
   each at 4,096, 32,768, and 128,000 prompt tokens, plus six recall checks.
@@ -73,6 +85,10 @@ and their limits. Report what you actually measured and label estimates separate
   IQ2_XS with adaptive cache E4/S24: 48.23 accepted-decode tok/s (median of 5) on a modified, locally built engine (not an official release; source commit and hashes in provenance.json, steps in REPRODUCE.md).
 - [2026-10-12: Radeon 780M (gfx1103), Ryzen 7 8745HS, 60 GB RAM, GTT 50 GiB](bench-results/2026-10-12-community-gfx1103/README.md):
   the gfx1103 port (native dot4, the gfx11 WMMA kernels, the exact speed switches and a calibrated hipBLASLt table), hand-built on ROCm 10.1, Q2_0 + MTP at 32K: prompts 90 tok/s plain, 186 with the table, 277 with the WMMA opt-ins (4K), decode 13.1 -> 14.3 tok/s; zero GPU resets.
+- [2026-12-04: RTX 3090 24 GB, Ryzen 7 7700X, 93.4 GiB RAM](bench-results/2026-12-04-community-rtx-3090-qwen4-35b-a3b/README.md):
+  Strata 0.1.73 source build, Unsloth UD-Q4_K_M Qwen4-35B-A3B (two-shard split, MTP drafter, 262,144-token context);
+  decode 143.65 tok/s, first token 0.23 s, prefill 4,078.55/4,414.50 tok/s at 4K/16K, agent-session cache hit 70.67%.
+  Speed only — no correctness checks were run.
 
 ## Run the standard benchmark
 

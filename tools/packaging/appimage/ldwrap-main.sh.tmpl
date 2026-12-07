@@ -1,0 +1,9 @@
+#!/s
+#XXXXXXXXXXXXXXXXXXXX tauri's bundler writes zeros over bytes 8-10 of this file (it removes the AppImage magic); the line above stays valid because /s is a short symlink to bash
+# tauri rewrites the gtk / gstreamer plugin scripts on every build; linuxdeploy cannot tell them its own path and bash has no /dev/fd without /proc: patch them before they run
+for f in /root/.cache/tauri/linuxdeploy-plugin-gtk.sh /root/.cache/tauri/linuxdeploy-plugin-gstreamer.sh; do
+  [ -f "$f" ] && ! grep -q 'LINUXDEPLOY:-' "$f" && sed -i '2i export LINUXDEPLOY=${LINUXDEPLOY:-@LINUXDEPLOY@}' "$f"
+done
+python3 /root/patch_gtk.py /root/.cache/tauri/linuxdeploy-plugin-gtk.sh /root/.cache/tauri/linuxdeploy-plugin-gstreamer.sh > /dev/null
+args=(); for a in "$@"; do [ "$a" = --appimage-extract-and-run ] || args+=("$a"); done
+exec /opt/ld1/AppRun "${args[@]}"
