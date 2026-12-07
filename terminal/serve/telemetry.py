@@ -1837,10 +1837,13 @@ class Telemetry:
                 g["util"] = sum(u) / len(u) if u else None
                 t = vals("temp")
                 g["temp"] = max(t) if t else None
-                # The limit belongs to the card whose temperature is shown (the hottest one), not to another card or a sum.
-                g["temp_limit"] = next((r.get("temp_limit") for _, r in reads
-                                        if g["temp"] is not None and r.get("temp") == g["temp"]
-                                        and r.get("temp_limit") is not None), None)
+                # The limit belongs to the card(s) whose temperature is shown. When several cards tie at the
+                # hottest temperature, use the lowest (cooler) limit among them, so the summary never claims
+                # more headroom than any tied card allows; a card without a limit does not veto the others.
+                limits = [r["temp_limit"] for _, r in reads
+                          if g["temp"] is not None and r.get("temp") == g["temp"]
+                          and r.get("temp_limit") is not None]
+                g["temp_limit"] = min(limits) if limits else None
                 # A link is not additive.  The top-level gpu_pcie_* fields stay card 0's reading (their meaning since #112); the card whose
                 # link is the slowest is named apart in gpu_pcie_bottleneck below, and each card's own link is in "gpus".
                 s["gpus"] = [{"index": i, "name": reader.name(), "util": r.get("util"), "mem_used": r.get("mem_used"),

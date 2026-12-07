@@ -157,6 +157,28 @@ class AmdTelemetrySample(unittest.TestCase):
             self.assertEqual((s["gpu_temp"], s["gpu_temp_limit"]), (95.0, 108.0))
             self.assertEqual([(g["temp"], g["temp_limit"]) for g in s["gpus"]], [(60.0, 110.0), (95.0, 108.0)])
 
+    def test_tied_hottest_cards_use_the_cooler_limit(self):
+        """Two cards tie at the hottest temperature with different limits: the summary shows the cooler (lower) one."""
+        with tempfile.TemporaryDirectory() as d:
+            cards = amd_tree(d, 2)
+            sensor(cards[0][1], 2, "junction", 60000, crit=110000)
+            sensor(cards[1][1], 2, "junction", 60000, crit=108000)
+            with mock.patch.object(telemetry, "SYSFS", d):
+                s = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True).sample()
+            self.assertEqual((s["gpu_temp"], s["gpu_temp_limit"]), (60.0, 108.0))
+            self.assertEqual([(g["temp"], g["temp_limit"]) for g in s["gpus"]], [(60.0, 110.0), (60.0, 108.0)])
+
+    def test_a_tied_card_without_a_limit_does_not_veto_the_other(self):
+        """A tie with only one reported limit: the summary uses that limit (the only one there is)."""
+        with tempfile.TemporaryDirectory() as d:
+            cards = amd_tree(d, 2)
+            sensor(cards[0][1], 2, "junction", 60000)
+            sensor(cards[1][1], 2, "junction", 60000, crit=110000)
+            with mock.patch.object(telemetry, "SYSFS", d):
+                s = telemetry.Telemetry(gpu_index=0, gpu_indices=[0, 1], amd=True).sample()
+            self.assertEqual((s["gpu_temp"], s["gpu_temp_limit"]), (60.0, 110.0))
+            self.assertEqual([(g["temp"], g["temp_limit"]) for g in s["gpus"]], [(60.0, None), (60.0, 110.0)])
+
     def test_a_hottest_card_without_a_limit_does_not_borrow_one(self):
         """The limit names the sensor shown: if the hottest card's driver has none, the summary has none either."""
         with tempfile.TemporaryDirectory() as d:
