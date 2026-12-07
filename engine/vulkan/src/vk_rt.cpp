@@ -42,6 +42,9 @@ void vk_check(VkResult r, const char* what) {
 struct BufferImpl {
     VkBuffer buf = VK_NULL_HANDLE;
     VkDeviceMemory mem = VK_NULL_HANDLE;
+    // alloc_device chunk-halving: a buffer spread over several allocations
+    // bound at sequential offsets (mem == chunks[0]; the rest live here).
+    std::vector<VkDeviceMemory> extra_mems;
     void* mapped = nullptr;         // persistent map (host-visible+coherent on UMA)
     bool imported = false;          // wrap() of host pages, not owned memory
     VkDeviceSize size = 0;
@@ -296,6 +299,8 @@ Context::~Context() {
         for (auto* b : impl_->bufs) {
             vkDestroyBuffer(impl_->dev, b->buf, nullptr);
             if (b->mem) vkFreeMemory(impl_->dev, b->mem, nullptr);
+            for (auto m : b->extra_mems)
+                if (m) vkFreeMemory(impl_->dev, m, nullptr);
             delete b;
         }
         if (impl_->pool) vkDestroyCommandPool(impl_->dev, impl_->pool, nullptr);
@@ -578,6 +583,58 @@ Buffer Context::alloc_device(size_t bytes) {
         uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
         if (hidx < i.heap_budget.size()) i.heap_budget[hidx] = i.heap_used[hidx];
     }
+    // GTT per-allocation caps (e.g. the 512 MiB per-buffer GTT limit a TB4
+    // eGPU's amdgpu imposes) reject big single vkAllocateMemory calls even
+    // when the heap has room. Instead of dropping to a host mirror, halve
+    // the chunk and spread the one VkBuffer over several allocations bound
+    // at sequential offsets, down to a 64 MiB floor; only a floor-level
+    // failure falls through to the mirror.
+    std::vector<VkDeviceMemory> chunks;
+    if (ar != VK_SUCCESS && type != UINT32_MAX) {
+        const VkDeviceSize align = req.alignment ? req.alignment : 1;
+        const VkDeviceSize floor = 64ull << 20;
+        for (VkDeviceSize chunk = (VkDeviceSize)(req.size / 2) / align * align;
+             chunk >= floor; chunk >>= 1) {
+            chunk = chunk / align * align;
+            if (chunk < floor) break;
+            const size_t n_chunks = (size_t)((req.size + chunk - 1) / chunk);
+            if (n_chunks < 2) break;
+            bool bound = false;
+            for (uint32_t tries = 0; tries < i.mem_props.memoryTypeCount && !bound; ++tries) {
+                type = pick_dl_mem_type(i, req.memoryTypeBits, chunk);
+                if (type == UINT32_MAX) break;
+                std::vector<VkDeviceMemory> pieces(n_chunks, VK_NULL_HANDLE);
+                bound = true;
+                for (size_t c = 0; c < n_chunks && bound; ++c) {
+                    VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                    mai.allocationSize = (c + 1 == n_chunks)
+                        ? VkDeviceSize(req.size - c * chunk) : chunk;
+                    mai.memoryTypeIndex = type;
+                    if (vkAllocateMemory(i.dev, &mai, nullptr, &pieces[c]) != VK_SUCCESS)
+                        bound = false;
+                }
+                if (bound) {
+                    for (size_t c = 0; c < n_chunks; ++c) {
+                        if (vkBindBufferMemory(i.dev, b->buf, pieces[c],
+                                               VkDeviceSize(c) * chunk) != VK_SUCCESS) {
+                            bound = false;
+                            break;
+                        }
+                    }
+                }
+                if (bound) {
+                    chunks = pieces;
+                    ar = VK_SUCCESS;
+                } else {
+                    for (auto m : pieces)
+                        if (m) vkFreeMemory(i.dev, m, nullptr);
+                    uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
+                    if (hidx < i.heap_budget.size()) i.heap_budget[hidx] = i.heap_used[hidx];
+                }
+            }
+            if (!chunks.empty()) break;
+        }
+    }
     if (type == UINT32_MAX || ar != VK_SUCCESS) {
         // VRAM exhausted: mirror in host memory (GPU reads via GGTT sysmem window)
         vkDestroyBuffer(i.dev, b->buf, nullptr);
@@ -587,7 +644,20 @@ Buffer Context::alloc_device(size_t bytes) {
         std::fflush(stderr);
         return alloc(bytes);
     }
-    vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "alloc_device bind");
+    if (!chunks.empty()) {
+        b->mem = chunks[0];
+        b->extra_mems.assign(chunks.begin() + 1, chunks.end());
+        std::fprintf(stderr,
+                     "strata-vk: alloc_device %llu bytes -> heap %u in %llu chunks "
+                     "(chunk=%llu, per-alloc cap hit)\n",
+                     (unsigned long long)bytes,
+                     i.mem_props.memoryTypes[type].heapIndex,
+                     (unsigned long long)chunks.size(),
+                     (unsigned long long)(req.size / chunks.size()));
+        std::fflush(stderr);
+    } else {
+        vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "alloc_device bind");
+    }
     b->alloc_size = req.size;
     b->mem_type = type;
     {
@@ -932,6 +1002,9 @@ void Context::free(Buffer& b) {
     if (bi->buf) vkDestroyBuffer(i.dev, bi->buf, nullptr);
     if (bi->mem) vkFreeMemory(i.dev, bi->mem, nullptr);
     else if (bi->mapped && !bi->subs.empty()) ::free(bi->mapped);
+    for (auto m : bi->extra_mems)
+        if (m) vkFreeMemory(i.dev, m, nullptr);
+    bi->extra_mems.clear();
     if (bi->mem_type != UINT32_MAX) {
         uint32_t h = i.mem_props.memoryTypes[bi->mem_type].heapIndex;
         if (h < i.heap_used.size())
