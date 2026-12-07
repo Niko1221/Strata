@@ -79,6 +79,11 @@ struct Context::Impl {
     VkPhysicalDeviceMemoryProperties mem_props{};
     std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
     std::vector<VkDeviceSize> heap_used;    // our live allocations per heap
+    std::vector<VkDeviceSize> heap_reserve; // placement headroom kept off the heap
+                                            // (RADV reports DEVICE_LOCAL heap size
+                                            // above physically usable VRAM; the
+                                            // runner reserves KV + scratch so the
+                                            // weights stream cannot over-commit)
     VkDeviceSize max_storage_range = 0;
     bool coopmat = false;
     uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
@@ -247,8 +252,29 @@ Context::Context() : impl_(new Impl) {
     }
     i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
     i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
+    i.heap_reserve.assign(i.mem_props.memoryHeapCount, 0);
     for (uint32_t h = 0; h < i.mem_props.memoryHeapCount; ++h)
         i.heap_budget[h] = i.mem_props.memoryHeaps[h].size;
+    // STRATA_VK_VRAM_RESERVE_MIB keeps DEVICE_LOCAL placement this far under
+    // the heap: RADV reports a DEVICE_LOCAL heap larger than physically
+    // usable VRAM, and a weights stream that trusts it over-commits until
+    // TTM wedges every later allocation.
+    if (const char* e = std::getenv("STRATA_VK_VRAM_RESERVE_MIB")) {
+        unsigned long long mib = std::strtoull(e, nullptr, 10);
+        if (mib) {
+            for (uint32_t h = 0; h < i.mem_props.memoryHeapCount; ++h) {
+                bool pure_dl = false;
+                for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t)
+                    if (i.mem_props.memoryTypes[t].heapIndex == h)
+                        pure_dl = pure_dl ||
+                            ((i.mem_props.memoryTypes[t].propertyFlags &
+                              VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                             !(i.mem_props.memoryTypes[t].propertyFlags &
+                               VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT));
+                if (pure_dl) i.heap_reserve[h] = (VkDeviceSize)mib << 20;
+            }
+        }
+    }
 #ifdef VK_EXT_MEMORY_BUDGET_EXTENSION_NAME
     if (dr == VK_SUCCESS && budget_ext) {
         VkPhysicalDeviceMemoryBudgetPropertiesEXT bp{
@@ -342,7 +368,9 @@ static uint32_t pick_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need) {
                              ? i.heap_budget[h]
                              : i.mem_props.memoryHeaps[h].size;
         VkDeviceSize u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
-        return b > u ? b - u : 0;
+        VkDeviceSize r = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
+        VkDeviceSize a = b > u ? b - u : 0;
+        return a > r ? a - r : 0;
     };
     auto allowed = [&](uint32_t t) {
         return t != UINT32_MAX && ((type_bits >> t) & 1u) && avail(t) >= need;
@@ -375,7 +403,9 @@ static uint32_t pick_dl_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need)
                              ? i.heap_budget[h]
                              : i.mem_props.memoryHeaps[h].size;
         VkDeviceSize u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        VkDeviceSize r = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
         VkDeviceSize a = b > u ? b - u : 0;
+        a = a > r ? a - r : 0;
         if (a < need) continue;
         bool pure = !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
         if (best == UINT32_MAX || (pure && !best_pure) ||
