@@ -2481,7 +2481,10 @@ bool Verifier::run(int T, const int32_t *tokens, int64_t pos0, PoolMultiFn pool,
     // rows are in place) before launch.
     const bool stepped_run = g_stepped && !ar_on() && std::getenv("STRATA_VERIFY_EAGER") == nullptr && !seg_[T].empty();
     const bool stepped_ar = g_stepped && ar_on() && !(g_test_stall > 0 && windows + 1 == g_test_stall);
-    if (stepped_ar) {
+    // STRATA_VERIFY_NO_HOST=1 with experts outside VRAM (!ar_on): the host loop below never runs, so the PLE rows are
+    // gathered here or never (seen on an Arc 140V: decode collapsed after ~15 tokens with h_ple_ all zeros).
+    static const bool no_host_pre = [] { const char* v = std::getenv("STRATA_VERIFY_NO_HOST"); return v && *v && std::strcmp(v, "0") != 0; }();
+    if (stepped_ar || (no_host_pre && !ar_on() && !stepped_run)) {
         if (do_ple) {
             const Clock::time_point tp = Clock::now();
             if (!ss.ple.table->gather_batch(ple_rows, (size_t) T, h_ple_, err)) return false;
