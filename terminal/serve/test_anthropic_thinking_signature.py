@@ -16,6 +16,7 @@ TERMINAL = Path(__file__).resolve().parents[1]
 if str(TERMINAL) not in sys.path:
     sys.path.insert(0, str(TERMINAL))
 
+from serve.frontend import anthropic_to_messages  # noqa: E402
 from serve.server_parts.anthropic_api import anthropic_collect  # noqa: E402
 from serve.test_inkling_serve_e2e import _MockServerHarness, _post_json, _post_sse  # noqa: E402
 
@@ -88,6 +89,21 @@ class TheServerSignsEachThinkingBlock(unittest.TestCase):
             self.assertEqual(sum(1 for e in events if e.get("delta", {}).get("type") == "signature_delta"), 1)
             self.assertEqual("".join(e["delta"].get("thinking", "") for e in mine if e["type"] == "content_block_delta"),
                              "Two plus two is four.")
+        self.run_with(go)
+
+    def test_a_thinking_block_sent_back_reaches_the_model_as_reasoning(self):
+        def go(h, base):
+            reply = _post_json(f"{base}/v1/messages", ASK)["content"]      # sent back as it came, the signature too
+            call = {"type": "tool_use", "id": "call_1", "name": "bash", "input": {"command": "cat config.json"}}
+            messages, _, _ = anthropic_to_messages({"messages": [
+                {"role": "user", "content": "2+2?"},
+                {"role": "assistant", "content": [*reply, call]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_1", "content": "{}"}]},
+            ]})
+            turn = next(m for m in messages if m["role"] == "assistant")
+            self.assertEqual(turn["reasoning_content"], "Two plus two is four.")
+            self.assertEqual(turn["content"], "The answer is 4.")
+            self.assertEqual(turn["tool_calls"][0]["function"]["name"], "bash")
         self.run_with(go)
 
 
