@@ -93,6 +93,15 @@ fi
 
 if [ "${BUILD_VISION:-1}" = 1 ]; then
   # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
+  # The reader moved from tools/vision to terminal/tools/vision in the 0.2.16 layout move. A
+  # $vision_dir left behind by an older checkout carries a cache naming the old source, and cmake
+  # stops with "does not match the source used to generate cache" - which names no path the operator
+  # can guess at. Start that directory over instead of failing the whole engine package.
+  if [ -f "$vision_dir/CMakeCache.txt" ] &&
+     ! grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=$repo/terminal/tools/vision" "$vision_dir/CMakeCache.txt"; then
+    echo "build_engine.sh: $vision_dir holds a cache for a different source (the reader lives in terminal/tools/vision now); starting it over" >&2
+    rm -rf "$vision_dir"
+  fi
   "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
       -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON \
       "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $sym_cmake
