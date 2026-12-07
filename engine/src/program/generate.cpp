@@ -9923,7 +9923,16 @@ int main(int argc, char** argv) {
                 if (lb < min_b) min_b = lb;
             }
             const int64_t avg_blob = (int64_t) (sum_b / (uint64_t) g.n_layers);
-            if ((!profile.empty() || o.expert_cache_per_layer || min_b < max_blob) && avg_blob > 0 && avg_blob < max_blob)
+            // REVIEW-NV M5: the mean blob only where the cache really opens with slots of that size: with a profile (0.1.75.1), with
+            // --expert-cache-per-layer, or for a heterogeneous pack without a profile when EVERY expert fits at the per-layer size (the
+            // per-layer switch below then fires).  A partial fit without a profile opens a uniform cache at the largest blob, so pricing it at the
+            // mean asked for about budget x max/avg (1.5-2.5x): on WDDM that allocation spilled into shared memory and the start was slow.
+            bool use_avg = !profile.empty() || o.expert_cache_per_layer;
+            if (!use_avg && min_b < max_blob && avg_blob > 0 && avg_blob < max_blob) {
+                const int64_t late_fit = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
+                use_avg = strata::core::auto_cache_slots((int64_t) free_b, reserve, avg_blob, 1, late_fit).slots >= g.n_layers * g.n_expert;
+            }
+            if (use_avg && avg_blob > 0 && avg_blob < max_blob)
                 blob = avg_blob;
         }
         // #496: the least a working cache needs (the verify window cannot start without one, #174): a cache too small to lend the prompt path a
