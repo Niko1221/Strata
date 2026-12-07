@@ -860,6 +860,66 @@ def vram_reserve_args(backend=None, device=None, *, windows: bool | None = None,
     return [VRAM_RESERVE_FLAG, str(WDDM_VRAM_RESERVE_MB)]
 
 
+# ---- the GGUF build on a Windows PC: the memory the system keeps (#8413) ----
+#: The engine's own Windows rule for an unset reserve keeps 1280 / 960 / 640 MiB of video memory free on a 16 / 10-12 / 6-8 GB display card (WDDM pages GPU memory to RAM below the floor, #6128 / #5915; a Radeon with
+#: no number at all keeps 2560, #1376), and with `--ram-keep-gib W` (the env STRATA_RAM_KEEP_GIB) it loads the pinned expert arena only if W GiB of RAM stay free after it.  A number on the command line turns the
+#: video-memory rules off.  GGUF_RUN_ARGS wrote 512 for every OS (measured on Linux; on Windows the engine's own ledger ends such a start about 320 MiB free, where it paged in #1376), and a start from the Terminal passed no RAM
+#: to keep at all: on a 16 GB card with 31 GB of RAM (#8413) the engine pinned its arena and the conversation cache until the PC was out of RAM.  So a Windows start of the GGUF build on a discrete card (a) raises that 512 to
+#: the engine's own floor for the card (wddm_reserve_floor_mib: 1280 on a 16 GB card, which #8387 measured stable on a 9070 XT, where 1536 with the CPU prompt share was not; the Radeon's 2560 is untested, so it is not used;
+#: a number the person set is kept), (b) asks the engine to keep RAM free (RAM_KEEP_ENV, the app's "Leave room for my work" rule: a fifth of the RAM, 5 to 8 GiB) and (c) keeps the conversation cache's RAM floor at the same number.
+GGUF_VRAM_RESERVE_MIB = 512                       # the number GGUF_RUN_ARGS writes (the first start of the GGUF build on a Linux A6000)
+RAM_KEEP_ENV = "STRATA_RAM_KEEP_GIB"              # the engine's name for it (0.1.56 and newer; an older engine ignores an environment variable it does not know)
+RAM_KEEP_MIN_GIB = 5
+RAM_KEEP_MAX_GIB = 8
+RAM_KEEP_FLOOR_FLAG = "--conversation-cache-min-free-mib"
+#: the person's own choice of how the RAM is used: any of these in the arguments means no default of ours (the engine reads them first)
+RAM_OWN_FLAGS = ("--ram-keep-gib", "--resident-budget-gib", "--ram-experts-gb", "--resident-experts", "--mmap-experts", "--ssd-experts")
+NO_MEMORY_GUARD_ENV = "STRATA_NO_QWEN4_MEMORY_GUARD"      # =1: the start is as it was before #8413 (for a person who sizes the memory by hand)
+
+
+def ram_keep_gib(ram_gib) -> int:
+    """The RAM (GiB) a Windows start of the GGUF build asks the engine to keep free: a fifth of the PC's RAM rounded up, never under 5 or over 8 (7 at 31 GB).  The same rule as the app's ramKeepGib
+    (app/host/server/native-resources.mjs).  0 when the RAM is not known."""
+    try:
+        ram = float(ram_gib or 0.0)
+    except (TypeError, ValueError):
+        return 0
+    if ram <= 0:
+        return 0
+    return int(min(RAM_KEEP_MAX_GIB, max(RAM_KEEP_MIN_GIB, -(-ram * 0.2 // 1))))
+
+
+def wddm_reserve_floor_mib(vram_gib) -> int | None:
+    """The video memory (MiB) the engine's own Windows rule keeps free on a discrete card of `vram_gib` GiB (engine/include/strata/core/low_vram_rules.hpp wddm_vram_safety_floor_mib, below which Windows pages GPU
+    memory to RAM): 1280 from 15 GiB, 960 from 9.5 GiB, 640 from 5.5 GiB; None for a smaller card or an unknown size (the 512 stays)."""
+    try:
+        gib = float(vram_gib or 0.0)
+    except (TypeError, ValueError):
+        return None
+    if gib >= 15.0:
+        return 1280
+    if gib >= 9.5:
+        return 960
+    if gib >= 5.5:
+        return 640
+    return None
+
+
+def raised_default_vram_reserve(args, vram_gib, mine=None) -> tuple[list, int | None]:
+    """(args, mib): `args` with the `--vram-reserve-mib 512` that GGUF_RUN_ARGS wrote raised to the engine's own Windows floor for this card (wddm_reserve_floor_mib), and that floor, or (args, None) when nothing
+    changed: another number, a number the person set (`mine`, the user_args flags), a card of an unknown or small size.  A raise never lowers a number."""
+    out = [str(a) for a in (args or [])]
+    flag = "--vram-reserve-mib"
+    floor = wddm_reserve_floor_mib(vram_gib)
+    if floor is None or flag not in out[:-1] or flag in [str(a) for a in (mine or [])]:
+        return out, None
+    at = out.index(flag) + 1
+    if out[at].strip() != str(GGUF_VRAM_RESERVE_MIB) or floor <= GGUF_VRAM_RESERVE_MIB:
+        return out, None
+    out[at] = str(floor)
+    return out, floor
+
+
 def kv_word(word, build, backend=None) -> tuple[str, str | None]:
     """(format, note): the person's word when this build takes it, else the build's default with one plain note (None when there is nothing to say: no word, or a word that is fine)."""
     default = kv_default(build)

@@ -258,7 +258,147 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
                 args += pair
         if announce:
             print(f"[strata] Qwen4-35B-A3B: {qwen4_family.LOOP_WORDS}", flush=True)
-    return args
+    return with_windows_vram_rule(cfg, args, announce=announce)
+
+
+# ---- a Windows PC and the GGUF build: video memory and RAM the system keeps (#8413) ----
+RESERVE_RAISED_NOTE = ("Windows: {mib} MiB of video memory are kept free for the display and your programs (setup wrote 512, below the point where the display driver pages GPU memory to RAM); "
+                       "`--vram-reserve-mib N` in this model's options sets a number")
+RAM_KEPT_NOTE = "The engine keeps {gib} GiB of RAM free for the system and your programs (STRATA_RAM_KEEP_GIB in this model's environment changes it, 0 turns it off)"
+
+
+def _is_gguf_program(cfg: dict | None) -> bool:
+    """The start runs the GGUF build's engine program `strata` on an NVIDIA or AMD card (not a .strata tier on strata-q4-lite, not a Mac)."""
+    if not is_qwen4(cfg) or is_strata_build(cfg):
+        return False
+    return str((cfg or {}).get("backend") or "cuda").lower() in ("cuda", "hip")
+
+
+def windows_discrete_card(cfg: dict | None) -> bool:
+    """A Windows PC whose card for this start is a discrete one (own video memory): AMD from the display adapters (an integrated Radeon is a shared pool, left out), NVIDIA unless nvidia-smi names a
+    shared-memory chip.  False when it cannot be read: nothing is changed then."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    try:
+        from strata_control import engine_component
+        if backend == "hip":
+            archs = [str(a).lower() for a in engine_component.hip_archs_present()]
+            return bool(archs) and not any(a in engine_component.HIP_IGPU_ARCHS for a in archs)
+        from strata_control import qwen4_family
+        gpus = (cfg or {}).get("gpu")
+        device = gpus[0] if isinstance(gpus, list) and gpus else None
+        return bool(engine_component._smi_query("name")) and not qwen4_family.card_is_unified(device)
+    except Exception:                                      # noqa: BLE001 - a card that cannot be read changes nothing
+        return False
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+def _guard_off(cfg: dict) -> bool:
+    from strata_control import qwen4_family
+    return os.environ.get(qwen4_family.NO_MEMORY_GUARD_ENV) == "1" or (cfg or {}).get("memory_guard") is False
+
+
+def _asked_for(cfg: dict) -> bool:
+    """The person asked for the RAM rules on Linux: `"memory_guard": true` in the run config or STRATA_QWEN4_MEMORY_GUARD=1."""
+    return (cfg or {}).get("memory_guard") is True or os.environ.get("STRATA_QWEN4_MEMORY_GUARD") == "1"
+
+
+def memory_guard_on(cfg: dict | None, *, windows: bool | None = None, discrete: bool | None = None) -> bool:
+    """Does this start get the memory rules (the RAM to keep and the conversation cache's floor; the video-memory rule is Windows's own, with_windows_vram_rule): the GGUF build's engine, a
+    discrete card, and the person has not turned them off (`"memory_guard": false` in the run config or STRATA_NO_QWEN4_MEMORY_GUARD=1).  On by default on Windows.  On Linux only when asked for
+    (`"memory_guard": true` or STRATA_QWEN4_MEMORY_GUARD=1): the two Linux freezes reported (#8271: 2x RX 6800, 64 GB, 36 GB in use; #7302: a kernel bug of locked memory under swap) are not RAM
+    running out, the engine's own Linux headroom (4 GiB, cgroup limits, MemAvailable) stays, and a default of 5 to 8 GiB would cost a headless server's expert copy."""
+    if not isinstance(cfg, dict) or _guard_off(cfg) or not _is_gguf_program(cfg):
+        return False
+    if not (_is_windows() if windows is None else windows) and not _asked_for(cfg):
+        return False
+    return windows_discrete_card(cfg) if discrete is None else bool(discrete)
+
+
+def windows_card_gib(cfg: dict | None) -> float | None:
+    """The video memory (GiB) of the discrete card this Windows start uses: NVIDIA from nvidia-smi, AMD from the display adapters' memory size; None when it cannot be read."""
+    backend = str((cfg or {}).get("backend") or "cuda").lower()
+    try:
+        from strata_control import engine_component, qwen4_family
+        if backend == "hip":
+            adapters = engine_component.windows_display_adapters()
+            devices = {c.get("device") for c in engine_component.windows_amd_cards(adapters)}
+            sizes = [float(a.get("vram_gb") or 0.0) for a in adapters if a.get("device") in devices]
+            return max(sizes) if sizes and max(sizes) > 0 else None
+        gpus = (cfg or {}).get("gpu")
+        device = gpus[0] if isinstance(gpus, list) and gpus else (gpus if isinstance(gpus, int) and not isinstance(gpus, bool) else None)
+        return qwen4_family.card_vram_gib(device)
+    except Exception:                                      # noqa: BLE001 - a card that cannot be read changes nothing
+        return None
+
+
+def with_windows_vram_rule(cfg: dict, args: list, *, windows: bool | None = None, discrete: bool | None = None, vram_gib: float | None = None, announce: bool = True) -> list:
+    """The `--vram-reserve-mib 512` the setup wrote, raised on a Windows PC with a discrete card to the engine's own Windows floor for the card (qwen4_family.wddm_reserve_floor_mib: 1280 MiB on 16 GB):
+    below it the display driver pages GPU memory to RAM, and a number on the command line switches the engine's own rule off.  A number the person set (user_args), any other number and a card of an unknown
+    size stay as they are."""
+    if not (_is_windows() if windows is None else windows) or not memory_guard_on(cfg, windows=windows, discrete=discrete):      # (the video-memory rule is WDDM's: never on Linux, even when the RAM rules are asked for there)
+        return args
+    from strata_control import qwen4_family, user_args
+    if vram_gib is None:
+        vram_gib = windows_card_gib(cfg)
+    out, mib = qwen4_family.raised_default_vram_reserve(args, vram_gib, user_args.capture(cfg))
+    if mib is None:
+        return args
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {RESERVE_RAISED_NOTE.format(mib=mib)}", flush=True)
+    return out
+
+
+def ram_keep_for(cfg: dict, args: list, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> int:
+    """The GiB of RAM this start asks the engine to keep free: the person's own STRATA_RAM_KEEP_GIB (the run config's env, then the environment: a number above 0, or 0 for none), else the Windows rule
+    (qwen4_family.ram_keep_gib of the PC's RAM); 0 when the person sized the RAM by hand (a RAM mode in the arguments), off the Windows GGUF start, or when the RAM cannot be read."""
+    if not memory_guard_on(cfg, windows=windows, discrete=discrete):
+        return 0
+    from strata_control import qwen4_family
+    if any(f in [str(a) for a in args or []] for f in qwen4_family.RAM_OWN_FLAGS):
+        return 0
+    own = (cfg.get("env") or {}).get(qwen4_family.RAM_KEEP_ENV, os.environ.get(qwen4_family.RAM_KEEP_ENV))
+    if own is not None and str(own).strip() != "":
+        try:
+            return max(0, int(float(own)))
+        except ValueError:
+            return 0
+    if ram_gib is None:
+        from strata_control import conversation_cache_size
+        ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+    return qwen4_family.ram_keep_gib(ram_gib)
+
+
+def with_ram_keep_env(cfg: dict, args: list, env: dict, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None, announce: bool = True) -> dict:
+    """`env` with STRATA_RAM_KEEP_GIB for a Windows start of the GGUF build that has none (the engine loads its pinned expert arena only if that much RAM stays free after it, else it keeps the hottest
+    experts in RAM and reads the rest from the drive: slower, never a failed start).  A value already in `env` (the person's, or the app's) is left as it is."""
+    from strata_control import qwen4_family
+    if qwen4_family.RAM_KEEP_ENV in env:
+        return env
+    keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0:
+        return env
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: {RAM_KEPT_NOTE.format(gib=keep)}", flush=True)
+    env[qwen4_family.RAM_KEEP_ENV] = str(keep)
+    return env
+
+
+def ram_floor_args(cfg: dict, args: list, *, takes_flag=None, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None) -> list:
+    """`--conversation-cache-min-free-mib N` (N = the RAM kept free, in MiB) for the same start, so the parked conversations never eat into the RAM the system keeps: the engine's own floor is 2560 MiB.
+    Only when the start sets none, and `takes_flag(flag)` (the engine program has the option) does not say no."""
+    from strata_control import qwen4_family
+    flag = qwen4_family.RAM_KEEP_FLOOR_FLAG
+    if flag in [str(a) for a in args or []]:
+        return args
+    keep = ram_keep_for(cfg, args, ram_gib=ram_gib, windows=windows, discrete=discrete)
+    if keep <= 0 or keep * 1024 <= 2560:
+        return args
+    if takes_flag is not None and takes_flag(flag) is False:
+        return args
+    return [*args, flag, str(keep * 1024)]
 
 
 def is_strata_q4_exe(exe) -> bool:
@@ -353,7 +493,28 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     if qwen4_family.VRAM_RESERVE_FLAG not in out:                       # a Windows display card (WDDM): 1536 MB kept free, not the engine's 640 (the display driver pages otherwise); a value of the person's stays
         device = out[out.index("--device") + 1] if "--device" in out[:-1] else None
         out += qwen4_family.vram_reserve_args(cfg.get("backend"), device)
-    return _with_parallel(_with_vision_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce)
+    return _with_parallel(_with_vision_reserve(_with_windows_ram_reserve(out, cfg, build, announce=announce), cfg, build, announce=announce), cfg, build, announce=announce)
+
+
+def _with_windows_ram_reserve(out: list, cfg: dict, build=None, *, ram_gib: float | None = None, windows: bool | None = None, discrete: bool | None = None, announce: bool = True) -> list:
+    """#8413, the .strata builds: `--ram-reserve-mib N` (the app's "Leave room for my work" rule, a fifth of the RAM) on a Windows PC with a discrete card, for an engine that takes the flag (0.1.75 and newer;
+    its own default is 2 GiB, so the pinned expert RAM may fill all of a 31 GB PC but 2 GiB).  A reserve or RAM budget of the person's stays; nothing on Linux, a Mac, a shared pool."""
+    from strata_control import qwen4_family
+    if not isinstance(cfg, dict) or _guard_off(cfg) or not is_strata_build(cfg) or str(cfg.get("backend") or "cuda").lower() not in ("cuda", "hip"):
+        return out
+    if "--ram-reserve-mib" in out or "--ram-budget-mib" in out or not qwen4_family.ram_reserve_flag_ready():
+        return out
+    if not (_is_windows() if windows is None else windows) or not (windows_discrete_card(cfg) if discrete is None else discrete):
+        return out
+    if ram_gib is None:
+        from strata_control import conversation_cache_size
+        ram_gib = conversation_cache_size.host_ram_mib()[0] / 1024.0
+    flags = qwen4_family.ram_reserve_args(build, cfg.get("backend"), qwen4_family.qwen4_ram_reserve_mib("work", ram_gib))
+    if not flags:
+        return out
+    if announce:
+        print(f"[strata] Qwen4-35B-A3B: Windows: {int(flags[1]) // 1024} GiB of RAM are kept free for the system and your programs (`--ram-reserve-mib N` in this model's options sets a number)", flush=True)
+    return [*out, *flags]
 
 
 def _with_vision_reserve(out: list, cfg: dict, build, *, announce: bool = True) -> list:
