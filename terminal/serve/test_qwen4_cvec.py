@@ -7,7 +7,9 @@ import http.client
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from serve import qwen4_kind as K
 from serve.frontend import ChatTemplate
 from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve
 
@@ -68,6 +70,31 @@ class RunFilter(unittest.TestCase):
                 code, out = self.ask(True)
                 self.assertEqual(code, 200, out)
                 self.assertNotIn("experimental_speed_projection", self.engine.seen_sampling[-1])
+
+
+class StartFlags(unittest.TestCase):
+    """--control-vector-* reach strata-q4-lite --serve only when its --features says cvec=1; otherwise they leave with ALL their values."""
+    CVEC = ["--control-vector-scaled", "C:/v/q4.gguf:1.0", "--control-vector-layer-range", "8", "33", "--cvec-mode", "project", "--cvec-dir", "per-layer"]
+    CFG = {"exe": "component:strata-q4-lite/strata-q4-lite", "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-ultra",
+           "args": ["--model", "C:/m/Qwen4-35B-A3B-Ultra.strata", "--ple-gguf", "C:/m/P.gguf", "--max-ctx", "32768"] + CVEC + ["--vram-reserve", "1536"]}
+
+    def args(self, feats):
+        with mock.patch.object(K, "features", return_value=feats):
+            return K.strata_engine_args(dict(self.CFG), "C:/e/strata-q4-lite.exe", announce=False)
+
+    def test_an_engine_that_takes_a_vector(self):
+        a = self.args({"cvec": "1"})
+        i = a.index("--control-vector-layer-range")
+        self.assertEqual(a[i:i + 3], ["--control-vector-layer-range", "8", "33"])
+        for f, v in (("--control-vector-scaled", "C:/v/q4.gguf:1.0"), ("--cvec-mode", "project"), ("--cvec-dir", "per-layer")):
+            self.assertEqual(a[a.index(f) + 1], v)
+
+    def test_an_older_engine_gets_none_of_it(self):
+        for feats in ({}, {"cvec": "0"}, None):
+            with self.subTest(feats=feats):
+                a = self.args(feats)
+                for word in self.CVEC:
+                    self.assertNotIn(word, a, word)               # no flag and no stray value ("33" used to stay behind: exit 2)
 
 
 if __name__ == "__main__":
