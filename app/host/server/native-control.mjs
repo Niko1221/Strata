@@ -679,6 +679,34 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
    return true;}
   catch{if(job.state==='running'){job.drafterNote='The MTP drafter could not be downloaded.';emit();}return false;}/* one short line, not the installer's own text; Drafting below says what runs instead */
  }
+ /* Qwen replaced the draft layer of Qwen4-35B-A3B on 2026-12-07. A model set up before that holds the earlier one (the UD / GSQ-RCO GGUF builds' runtime folder, the tiers' MTP.strata): it still works, but the new one drafts better.
+    Control (strata drafting refresh) makes it again, once, fetching only that layer; the earlier one stays in place until the new one is whole. It runs in the Load the person presses (no extra click), for a model whose draft layer
+    is on, after the engines this load replaces are stopped (never while that model's engine runs: Control also refuses then). It never stops the load: no connection, no room, a wrong file, an error or the person's Stop leave the earlier
+    draft layer, the model loads with it, and one plain line says why. The first Stop in this step skips only the update; Stop again stops the load as always. Nothing is asked of Control again once it said there is nothing to do. */
+ const DRAFT_REFRESH_SUMMARY="Updating the draft layer to Qwen's new version…";
+ const DRAFT_REFRESH_FAILED='The draft layer could not be updated now, so the model starts with the earlier one. It is tried again at a later load.';
+ const DRAFT_REFRESH_SKIPPED='The draft layer update was skipped, so the model starts with the earlier one. It is tried again at a later load.';
+ const draftRefreshClear=new Set();
+ async function refreshDraftLayer(job,args,configFile,config){
+  if(!packaged||typeof control.draftRefresh!=='function'||typeof control.draftRefreshNeeded!=='function'||draftRefreshClear.has(configFile))return;
+  try{
+   if(!isQwen4(config)||config.mtp===false||!qwen4MtpReadyFor(config))return;
+   const asked=args?.values?.q4_mtp,df2=asked==='dflash2'||args?.values?.drafting==='dflash2'||(asked===undefined&&args?.values?.drafting===undefined&&String(config?.drafting??'').toLowerCase()==='dflash2');
+   if(df2||asked==='off'||args?.values?.drafting==='off'||(asked===undefined&&qwen4MtpChoice(config)==='off'))return;   /* a draft layer that is off (or not the one that runs) fetches nothing */
+  }catch{return;}
+  let needed=false;try{needed=await control.draftRefreshNeeded({configPath:configFile})===true;}catch{needed=false;}
+  if(!needed){draftRefreshClear.add(configFile);return;}
+  if(job.state!=='running')return;
+  const abort=new AbortController();job.refreshAbort=abort;
+  job.summary=DRAFT_REFRESH_SUMMARY;job.details=undefined;emit();
+  let note=null;
+  try{
+   const got=await control.draftRefresh({configPath:configFile,signal:abort.signal,onEvent:event=>{if(job.state==='running'&&event?.event==='progress'){job.summary=DRAFT_REFRESH_SUMMARY;job.details=event.total>1&&event.done<event.total?`${(event.done/1e9).toFixed(2)} of ${(event.total/1e9).toFixed(2)} GB`:undefined;emit();}}});
+   if(got?.refreshed===true)draftRefreshClear.add(configFile);else note=abort.signal.aborted?DRAFT_REFRESH_SKIPPED:DRAFT_REFRESH_FAILED;
+  }catch{note=abort.signal.aborted?DRAFT_REFRESH_SKIPPED:DRAFT_REFRESH_FAILED;}
+  finally{job.refreshAbort=undefined;}
+  if(job.state==='running'){job.summary='Loading the model…';job.details=undefined;if(note)job.drafterNote=job.drafterNote??note;emit();}
+ }
  /* The DFlash2 drafter, before a load that uses it: Control says whether the choice needs it (and the file is not here), downloads it pinned and checked, and packs it, with plain progress in the job.
     Never stops the load: a drafter that cannot be had leaves the MTP running if its layer is here, else no drafter, and the job says so. The choice itself is remembered in the model's settings file. */
  async function prepareDrafter(job,args,cfg,configFile,drafts,{noSplit=false}={}){
@@ -887,6 +915,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   await beforeLoad();if(job.state!=='running')return;
   if(!args.multiple){if(busy(requests().filter(r=>instances.has(r.instanceId))))throw new Error('Finish or cancel native requests before switching models.');for(const id of [...instances.keys()])await unload(id);}else if(matching)await unload(matching.id);
   if(job.state!=='running')return;
+  await refreshDraftLayer(job,args,configFile,config);if(job.state!=='running')return;   /* the engines this load replaces are stopped now: Qwen's new draft layer goes in before this model starts (never while its engine runs) */
   writeFileSync(configPath,JSON.stringify(cfg,null,2),{mode:0o600});
   const instance={id,apiModelId,fingerprint,...(drafterOffer?{drafterOffer}:{}),...(drafterMissing?{drafterMissing}:{}),loadArgs:normalizeLoadArgs(args,cfg.port),context:entry.context??0,aliases:cfg.aliases??[],arch:isHy4(cfg)?'hy4flash':isInkling(cfg)?'inkling2_loop':isLing32(cfg)?LING32_ARCH:isQwen4(cfg)?QWEN4_ARCH:(cfg.arch??null),vision:isNativeStrata(cfg)&&!qwen4ReadsWithASection(cfg)?!!nativeStrataVisionShard(cfg):!!cfg.vision,...(isQwen4(cfg)?{visionReady:qwen4VisionReadyFor(cfg)}:{}),resourceProfile:cfg.ui_resource_profile??null,model:args.model,...(entry.custom===true?{custom:true}:{}),label:((entry.custom===true&&(entry.display_name||entry.model_name))||friendlyModelName(snapshot.catalog,args.model))??entry.model_name??args.model,port:cfg.port,gpus:Array.isArray(cfg.gpu)?cfg.gpu:cfg.gpu===undefined?[]:[cfg.gpu],status:'loading',phase:'loading',parallel:cfg.parallel??1,mcpServers:cfg.mcp_servers??cfg.mcpServers??{},mcpTimeoutS:cfg.mcp_timeout_s??null,key,configPath,loadedAt:new Date().toISOString(),metrics:null,error:null,...(picturesNote?{picturesNote}:{})};
   /* Another model on the same graphics card: the engine takes the card's free memory, so a second one usually finds none. Loading goes on (recommend, never force); if it fails, the reason is said. */
@@ -1433,7 +1462,7 @@ return {summary:result.summary??(customRow?'Removed from Strata. Your model file
   invalidateDiskSpace();lastRead=0;await refresh(true);
   return {done:true,folder:st.from,partial:st.to,removed:result.removed??0,restored:result.restored??0};
  }
- async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'){await tool('strata_install',{cancel:true});}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping…';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}job.state='cancelled';job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
+ async function cancel(id){const job=jobs.get(id);if(!job||job.state!=='running')throw new Error('This operation is no longer running.');if(job.refreshAbort&&!job.refreshAbort.signal.aborted){job.refreshAbort.abort();job.summary='Skipping the draft layer update…';emit();return state();}   /* the first Stop while the draft layer is being updated skips only that update: the model loads with the earlier one */job.engineAbort?.abort();/* (a load's drafter download too, not only an install's engine download) */if(job.kind==='install'){await tool('strata_install',{cancel:true});}else if(job.kind==='models-move'){/* a safe stop: the copy in flight is dropped, files already moved stay */try{writeFileSync(job.cancelFile,'stop');}catch{/* the run ends anyway */}job.summary='Stopping…';emit();return state();}else if(job.abort)job.abort.abort();else if(job.process){if(!['tune','calibrate','autotune','recheck'].includes(job.kind))throw new Error('File updates cannot be cancelled safely while files are being replaced.');job.state='cancelled';await stopProcess(job.process);}job.state='cancelled';job.summary=job.kind==='install'?'Stopped. Completed downloads are kept.':'Stopped.';emit();return state();}
  /* A call to the installer made while the connection is being closed: it may start the installer again (connect() refuses once closing is set). */
  async function quitCall(name,args,timeout){if(!child||!definitions.length){if(connecting)await connecting;else await startClient();}const result=await send('tools/call',{name,arguments:args},timeout);let value=result.structuredContent;if(!value){const text=result.content?.find(c=>c.type==='text')?.text;try{value=JSON.parse(text);}catch{value={summary:text};}}return value??{};}
  /* Quitting while "Prepare and load" runs: the installer's job (setup and the model packer under it) is stopped, and the stop is checked. Three things made it miss before: a start
