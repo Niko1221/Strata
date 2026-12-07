@@ -199,6 +199,10 @@ public:
         const uint32_t need_mp = static_cast<uint32_t>((std::max(cells, 0) + static_cast<int>(kTokensPerPage) - 1) / static_cast<int>(kTokensPerPage));
         auto& sp = slot_pages_[static_cast<size_t>(slot)];
         if (need_mp <= sp.size()) return true;
+        if (static_cast<size_t>(need_mp) * kQsaPagesPerMacro > pt_stride_) {   // REVIEW-STRIX S4: a position past max_ctx would write into the next slot's page table
+            err = "StrixRadixPagedArena: position " + std::to_string(cells) + " is past the context the slots were sized for (" + std::to_string(max_ctx_) + ")";
+            return false;
+        }
         const uint32_t old_mp = static_cast<uint32_t>(sp.size());
         const uint32_t delta = need_mp - old_mp;
         if (delta > free_list_.size()) {

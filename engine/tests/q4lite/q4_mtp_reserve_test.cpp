@@ -75,6 +75,17 @@ int main() {
         const Q4MtpPlan d = q4_mtp_plan(5200, kCompact, 1024, false, 131072, 1, 1000);   // chunk comes down before the drafter
         CHECK(!d.drop_mtp && d.chunk < 1024);
     }
+    {   // STRATA_HALO_Q4 fast form (4096-token chunk): the lazily allocated workspaces are part of the plan (REVIEW-STRIX M4); lazy = 0 is the stock plan
+        CHECK(q4_mtp_reserve_mib(4096, 131072, 1, 0.0) == q4_mtp_reserve_mib(4096, 131072, 1));
+        CHECK(q4_mtp_reserve_mib(4096, 131072, 1, kHaloLazyPerTokenMib) >= q4_mtp_reserve_mib(4096, 131072, 1) + static_cast<uint64_t>(kHaloLazyPerTokenMib * 3840.0) - 1);
+        CHECK(q4_mtp_reserve_mib(256, 131072, 1, kHaloLazyPerTokenMib) == q4_mtp_reserve_mib(256, 131072, 1));   // nothing above chunk 256
+        // a 64 GB box with a 32 GiB carve-out and the Ultra tier: the 4096 chunk does not fit with the lazy term, the plan steps down instead of starting a run that dies at the first long prompt
+        const Q4MtpPlan u = q4_mtp_plan(32768, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
+        CHECK(u.chunk < 4096 && !u.drop_mtp);
+        // a 96 GiB carve-out keeps it, and its reserve is the larger one
+        const Q4MtpPlan big = q4_mtp_plan(98304, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
+        CHECK(big.chunk == 4096 && big.reserve_mib == q4_mtp_reserve_mib(4096, 131072, 1, kHaloLazyPerTokenMib));
+    }
     if (g_bad == 0) std::printf("q4_mtp_reserve_test: ok (1024/128K %llu MiB, 512/128K %llu, 256/128K %llu, 256/8K %llu)\n", static_cast<unsigned long long>(q4_mtp_reserve_mib(1024, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(512, 131072)), static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 131072)),
                                 static_cast<unsigned long long>(q4_mtp_reserve_mib(256, 8192)));
