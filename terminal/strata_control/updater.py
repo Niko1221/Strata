@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -262,6 +263,7 @@ class State:
                 json.dump(self.data, stream, indent=1, sort_keys=True)
                 stream.write("\n")
             _atomic_mod.replace(temp, self.path)
+            _ENGINE_MEMO.clear()          # the pin or the bookkeeping may have changed: the engine a start picks is answered again (#7614)
         finally:
             if os.path.exists(temp):
                 os.unlink(temp)
@@ -627,12 +629,48 @@ def _manifest_sha(folder: Path) -> str:
     return transfer.sha256_file(folder / ec.MANIFEST)
 
 
-def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
-    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden."""
+#: (#7614) `installed_engine` resolves with `full=True`, which hashes every file of every installed engine package that fits this PC —
+#: by far the largest cost of an update run, and one `strata update` asked the same question three times (one decision per pass) plus
+#: once for the prune check. One answer is remembered per (folder, backend, runtime, what the disk holds): a changed package or state
+#: file gives another key, and `State.save()` drops the whole memo, so nothing that changed the pin or the packages inside this process
+#: is ever answered from before the change. A few small reads instead of hashing the engine bytes again.
+_ENGINE_MEMO: dict = {}
+_ENGINE_MEMO_MAX = 8                    # roots, not answers: one per components folder this process looked at (tests make many)
+
+
+def _engine_world(root: Path) -> tuple:
+    """A cheap fingerprint of everything `ec.resolve` reads besides backend and runtime: every package's manifest content and the
+    update state file's stat (the pin a start honours lives in it). Small reads only, no engine bytes (#7614)."""
+    packages = []
     try:
-        return ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None
-    except ec.EngineMissing as exc:
-        return None, str(exc)
+        for folder in sorted(ec.engine_dir(root).iterdir(), key=lambda item: item.name):
+            try:
+                packages.append((folder.name, hashlib.sha256((folder / ec.MANIFEST).read_bytes()).hexdigest()))
+            except OSError:
+                packages.append((folder.name, None))
+    except OSError:
+        pass
+    try:
+        info = (root / ec.UPDATE_STATE).stat()
+        state_file = (info.st_mtime_ns, info.st_size)
+    except OSError:
+        state_file = None
+    return tuple(packages), state_file
+
+
+def installed_engine(root: Path, hardware: dict) -> tuple[ec.EngineComponent | None, str | None]:
+    """(the engine a start would use, why not). A package that fails its integrity check is reported, not hidden.
+    The full resolve is remembered per disk state (#7614); `State.save()` and a changed folder or state file invalidate it."""
+    key = (str(root), hardware.get("backend"), hardware.get("runtime"), _engine_world(Path(root)))
+    if key not in _ENGINE_MEMO:
+        if len(_ENGINE_MEMO) >= _ENGINE_MEMO_MAX:
+            _ENGINE_MEMO.clear()
+        try:
+            answer = (ec.resolve(root, backend=hardware.get("backend"), full=True, runtime=hardware.get("runtime")), None)
+        except ec.EngineMissing as exc:
+            answer = (None, str(exc))
+        _ENGINE_MEMO[key] = answer
+    return _ENGINE_MEMO[key]
 
 
 def _engine_view(component: ec.EngineComponent | None) -> dict | None:

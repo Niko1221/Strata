@@ -428,6 +428,19 @@ class Validation(FakeRoot):
         self.assertRejected("strata_benchmark", {"max_tokens": 100000}, "between")
         self.assertRejected("strata_stop", {"force": "yes"}, "true or false")
 
+    def test_the_id_of_a_custom_build_with_a_long_name_is_accepted(self):
+        """#7624: setup writes `swift-custom-<40-character slug>` (53 characters) and the tools capped an installed model's id at 49, so strata_remove,
+        strata_start and strata_logs could never name it.  The core's own rule (strata_control/models.py MODEL_ID) allows 128."""
+        long_id = "swift-custom-qwen3-8-flash-next-gsq-rco-abliterated-i"
+        self.assertEqual(len(long_id), 53)
+        tools = {t["name"]: t for t in M.tool_defs({}, {}, [])}
+        for name in ("strata_remove", "strata_start", "strata_logs"):
+            M.check_schema(tools[name]["inputSchema"], {"model": long_id})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_remove"]["inputSchema"], {"model": "a" * 129})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_remove"]["inputSchema"], {"model": "../x"})
+
     def test_engine_log_outside_is_not_read(self):
         self.write_config("q2_0", log=str(Path(self.tmp.name).parent / "elsewhere.log"))
         res, err = self.call("strata_logs", {"source": "engine", "model": "q2_0"})

@@ -1138,7 +1138,7 @@ def run_launch(a: argparse.Namespace) -> int:
                 _say(f"  download  {(plan.get('download') or {}).get('text', '')}")
                 if plan.get("drafting"):
                     _say(f"  drafting  {plan['drafting'].replace('Drafting: ', '', 1)}")
-                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune
+                tune_word = "built-in" if s.family in ("hy4-flash", "inkling-2-mini") else s.tune if s.tune == "skip" or runner.tuning_applies() else "skipped (no tuning settings)"
                 _say(f"  tuning    {tune_word}    access {S.ACCESS_WORDS[s.access]}, port {s.port}"
                      + ("    API key on" if s.api_key else ""))
                 for n in notes:

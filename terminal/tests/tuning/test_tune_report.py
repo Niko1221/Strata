@@ -88,13 +88,15 @@ class SavedAndShown(unittest.TestCase):
                                      env=env, cwd=str(ROOT), timeout=120)
             self.assertIn('"report": null', as_json.stdout)
             (Path(d) / "last-tune-report.txt").write_text("Your settings: x\n", encoding="utf-8")
-            self.assertEqual(run().stdout, "Your settings: x\n")
+            shown = run().stdout
+            self.assertTrue(shown.startswith("Last saved report, from "), shown)      # R2: an older tune's numbers say when they are from
+            self.assertTrue(shown.endswith("Your settings: x\n"))
 
 
 class AutoKeepsTheAccount(unittest.TestCase):
     """`strata tune auto` saves the account after the run and says where to read it; the JSON answer is not given the extra line."""
 
-    def run_auto(self, *extra, outcome_stub=None):
+    def run_auto(self, *extra, outcome_stub=None, run_raises=None, seed_report=None):
         import argparse
         import io
         import json
@@ -107,9 +109,14 @@ class AutoKeepsTheAccount(unittest.TestCase):
                 self.result = res
 
             def run(self):
+                if run_raises is not None:
+                    raise run_raises
                 return res
         with tempfile.TemporaryDirectory() as d:
             t = Path(d)
+            if seed_report:
+                (t / "presets").mkdir()
+                (t / "presets" / "last-tune-report.txt").write_text(seed_report, encoding="utf-8")
             (t / "engine.exe").write_bytes(b"x")
             (t / "model.gguf").write_bytes(b"gguf" * 100)
             (t / "tok").mkdir()
@@ -143,6 +150,18 @@ class AutoKeepsTheAccount(unittest.TestCase):
         self.assertTrue(saved)
         self.assertTrue(json.loads(said)["ok"])
         self.assertNotIn("strata tune report", said)
+
+
+    def test_a_tune_that_stops_on_an_error_does_not_leave_the_earlier_report_as_its_own(self):
+        """R2 (field report): after the crash the printed report was the previous run's numbers verbatim."""
+        import http.client
+        code, said, saved = self.run_auto(run_raises=http.client.BadStatusLine("GET /health HTTP/1.1"),
+                                          seed_report="Your settings: answers at 99.9 tok/s\n")
+        self.assertEqual(code, 6)
+        self.assertNotIn("99.9", said)
+        self.assertNotIn("99.9", saved)
+        self.assertIn("This tune stopped before it finished: BadStatusLine", saved)
+        self.assertNotIn("Traceback", said)
 
 
 class Progress(unittest.TestCase):

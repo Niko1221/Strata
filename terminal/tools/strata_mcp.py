@@ -27,6 +27,7 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import glob
 import importlib.util
 import itertools
 import json
@@ -2517,6 +2518,41 @@ def files_here(S, family: str, model: str, models_dir: Path, vision: bool) -> di
     return {"complete": have == total, "left_gb": round(max(0, total - have) / 1e9, 1), "total_gb": round(total / 1e9, 1)}
 
 
+def _ledger_bytes(part: Path) -> int | None:
+    """The bytes a resumable download's piece ledger (<name>.part.chunks: {"total", "chunk", "done": [[from, to), ...]}) says are in, or None
+    when there is no readable ledger.  The file length runs ahead of this: the pieces are written out of order."""
+    try:
+        data = json.loads(part.with_name(part.name + ".chunks").read_text(encoding="utf-8"))
+        chunk, total = int(data["chunk"]), int(data["total"])
+        return sum(max(0, min(int(b) * chunk, total) - int(a) * chunk) for a, b in data["done"])
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+
+
+def split_file_bytes(p: Path) -> int:
+    """What a file that is fetched as parts (`<name>.part-NN`, each joined into `<name>.joining` and removed: setup.ling32_fetch_parts) has on
+    disk so far: the joined bytes plus the part in flight (by its piece ledger when there is one).  0 when nothing of it is there.  The final
+    `<name>` only exists after the last part, so a model over 42 GiB showed "0.0 of 87.7 GB" for the whole download (#7804)."""
+    have = 0
+    try:
+        joining = p.with_name(p.name + ".joining")
+        if joining.is_file():
+            have += joining.stat().st_size
+        for q in p.parent.glob(glob.escape(p.name) + ".part-*"):
+            tail = q.name[len(p.name) + len(".part-"):]
+            num, _, rest = tail.partition(".")
+            if not num.isdigit() or rest not in ("", "part"):   # .done, .chunks, .src marks are not data
+                continue
+            size = q.stat().st_size
+            if rest == "part":
+                got = _ledger_bytes(q)
+                size = size if got is None else min(size, got)
+            have += size
+    except OSError:
+        pass
+    return have
+
+
 def files_progress(prog: dict, job: dict, files: list) -> dict:
     """One honest download figure for a model in parts: every part counted (finished, partial, waiting), the picture reader as a part
     of its own, and a part list the screen can name ("part 2 of 4").  The finished state needs EVERY part: a first shard that is whole
@@ -2527,6 +2563,7 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
     for f in files:
         p = Path(f["path"])
         part = p.with_name(p.name + ".part")
+        pieces = False                                   # fetched as parts (.part-NN / .joining): the log's figure is for one part only
         try:
             if part.is_file():
                 state, have = "downloading", part.stat().st_size
@@ -2534,11 +2571,14 @@ def files_progress(prog: dict, job: dict, files: list) -> dict:
                 state, have = "done", p.stat().st_size
             else:
                 state, have = "waiting", 0
+                got = split_file_bytes(p)
+                if got:
+                    state, have, pieces = "downloading", got, True
         except OSError:
             state, have = "waiting", 0
         total = f.get("bytes") or (have if state == "done" else 0)
         named = p.name in str(log.get("file", "")) or (f.get("role") == "vision" and str(log.get("file", "")).startswith("vision encoder"))
-        if state == "downloading" and cur_gb and named:   # the log line names this file (setup calls the picture reader "vision encoder")
+        if state == "downloading" and cur_gb and named and not pieces:   # the log line names this file (setup calls the picture reader "vision encoder")
             # The .part file is as long as the furthest byte written, which the parallel pieces push to the full size well before the
             # download is done: the pieces setup counts are the truth.
             have = min(have, int(float(log.get("done_gb") or 0) * 1e9)) if have else have
@@ -2867,13 +2907,13 @@ def rocm_smi_gpus() -> list:
 
 # ------------------------------------------------------------------------------------------------ the tools
 GPUS_PATTERN = r"all|\d{1,2}(,\d{1,2}){1,7}"
-MODEL_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,48}"
+MODEL_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}"
 
 
 def tool_defs(models: dict, families: dict, contexts: list) -> list:
     port = {"type": "integer", "minimum": 1024, "maximum": 65535,
             "description": "the server's port (default: the installed model's port, usually 8080)"}
-    installed_model = {"type": "string", "pattern": MODEL_ID_PATTERN, "maxLength": 49,
+    installed_model = {"type": "string", "pattern": MODEL_ID_PATTERN, "maxLength": 128,
                        "description": "an installed model's id as strata_status lists it (e.g. 'q2_0', "
                                       "'coder-iq1_m', 'swift-iq3_xxs'); default: the most recently used one"}
     ro = {"readOnlyHint": True, "destructiveHint": False, "openWorldHint": False}
