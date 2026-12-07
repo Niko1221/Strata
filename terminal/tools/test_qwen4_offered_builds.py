@@ -86,7 +86,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 if name == "intel":
-                    self.assertEqual(models, list(F.GGUF_BUILDS), "only what runs: the UD builds, UD-Q4_K_XL first")
+                    self.assertEqual(models, [g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS], "only what runs: the UD builds, UD-Q4_K_XL first")
                 elif rows:
                     self.assertEqual(models, list(F.BUILDS) + list(F.GGUF_BUILDS), name)
 
