@@ -118,6 +118,46 @@ inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok) { return h_
 /// STRATA_I8_SM70 read as a state (1 / 0 / -1 not set): the Volta tile rule above and the global grid are on unless it is 0.
 inline bool i8_volta_rule_on(int state) { return state != 0; }
 
+// Tile 6 (src/kernels/cuda/i8t_ampere.cuh: the int8 products on the m16n8k32 tensor cores, bit-identical output) runs only in the configurations it was measured in: an
+// sm_86 card (RTX 3090), the Qwen4-35B-A3B expert format pairs of i8t_pair at its shape (n_embd 2048, n_ff 512; the q4_lite build, whose compiled geometry is
+// 256 experts / top 8), in the q4_lite CUDA build with the q4_opt changes on (strata/core/q4_opt.hpp: STRATA_Q4_OPT defined, not 0 at run time).
+// First-window logits and every prompt position's residual have the dp4a tiles' md5 for each pair.  On request only (STRATA_I8_MMA=1, STRATA_I8_TM=6), and there only: anywhere
+// else the stock tiles run (STRATA_I8_MMA=1 / STRATA_I8_TM=6 included), so other cards, formats and shapes keep today's kernels byte for byte.
+inline constexpr int64_t kI8tEmbd = 2048, kI8tFf = 512;
+/// entries an expert a launch needs on average before tile 6 takes it (below that the dp4a tiles are as fast)
+inline constexpr int64_t kI8tMinAvg = 24;
+/// `sm86` the device is compute capability 8.6 (CUDA; HIP never), `q4_opt` strata::core::q4_opt_enabled().  n_embd x n_ff plus the build is the whole shape gate:
+/// NativeExpertLayout carries no expert count, and inside the q4_lite build the compiled geometry fixes it (256 experts, top 8).
+/// The expert format pairs (gate/up type, down type) tile 6 was measured on, both projections.
+constexpr bool i8t_pair(int gu_type, int d_type) {
+    if (gu_type == 23 && d_type == 12) return true;   // UD-IQ4_XS: IQ4_XS gate/up, Q4_K down
+    if (gu_type == 12 && d_type == 12) return true;   // ggml-org Q4_K_M, 20 of its 40 layers: Q4_K gate/up and down
+    if (gu_type == 12 && d_type == 14) return true;   // ggml-org Q4_K_M, the other 20: Q4_K gate/up, Q6_K down (its two-scale form)
+    if (gu_type == 12 && d_type == 13) return true;   // Unsloth UD-Q4_K_XL: Q4_K gate/up, Q5_K down
+    if (gu_type == 13 && d_type == 14) return true;   // Unsloth UD-Q4_K_XL: Q5_K gate/up, Q6_K down
+    if (gu_type == 21 && d_type == 12) return true;   // Unsloth UD-Q3_K_XL: IQ3_S gate/up, Q4_K down
+    if (gu_type == 14 && d_type == 14) return true;   // Unsloth UD-Q5_K_XL: Q6_K gate/up and down (the two-scale form on both)
+    return false;
+}
+/// The formats i8t_pair names, per projection: the only tile-6 instances compiled (i8_launch).
+constexpr bool i8t_built(int type, bool gate_up) {
+    for (int o = 0; o < 32; ++o)
+        if (gate_up ? i8t_pair(type, o) : i8t_pair(o, type)) return true;
+    return false;
+}
+inline bool i8t_allowed(bool sm86, int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool q4_opt) {
+    return sm86 && q4_opt && i8t_pair(gu_type, d_type) && n_embd == kI8tEmbd && n_ff == kI8tFf;
+}
+/// STRATA_I8_MMA's text as a state: 1 on, 0 off, -1 not set (or empty).
+inline int i8t_env_mode(const char* v) { return v == nullptr || v[0] == '\0' ? -1 : v[0] == '1' ? 1 : 0; }
+/// The pick: `mode` i8t_env_mode, `tm_req` STRATA_I8_TM (0 not set), `avg` entries an expert.  Opt-in: STRATA_I8_MMA=1 takes it from kI8tMinAvg entries,
+/// STRATA_I8_TM=6 forces it where allowed, STRATA_I8_MMA=0 wins over both.  Not set: the stock tiles.  Outside i8t_allowed it is never taken.
+inline bool i8t_takes(bool allowed, int mode, int tm_req, int64_t avg) {
+    if (!allowed || mode == 0) return false;
+    if (tm_req > 0) return tm_req == 6;
+    return mode == 1 && avg >= kI8tMinAvg;
+}
+
 // The Tesla P100 (compute capability 6.0) in a build without MMQ.  There the build WITH MMQ takes the FP16 prompt path by default (prefill.cpp gp100_fp16_default: GP100 has no
 // dp4a), so the unset-switch int8 default of a build without MMQ (i8_switch_effective) must not replace it where the int8 kernel loses to it.  Measured on the P100 (OUT build,
 // prompt read ms int8 / FP16, par/RESULTS-P100-GATE.md): 300 0.874, 600 0.865, 1,000 0.844, then 1,200 1.196, 1,500 1.142, 2,048 1.085, 8,192 1.081: the step sits at the chunk size from
