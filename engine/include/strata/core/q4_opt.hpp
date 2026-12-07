@@ -23,21 +23,15 @@ namespace strata::core {
 
 #if defined(STRATA_Q4_OPT)
 inline bool q4_opt_enabled() {
-#if defined(STRATA_USE_HIP) || defined(__HIPCC__)
-    // The HIP q4_lite build defines STRATA_Q4_OPT only so the STRATA_RDNA23 cards (RX 7900 XT, RX 6700 XT) can take these paths: on HIP they are on
-    // only where rdna23_active() says so, and STRATA_Q4_OPT=0 switches them off there.  Every other AMD card runs what a build without the macro ran
-    // (0.1.75.1), whatever STRATA_Q4_OPT says; the compile-time-only sites (native_bf16.cu, verify_kernels.cu) ask this through their `fast` bits.
-    static const bool env_off = [] {
-        const char* v = std::getenv("STRATA_Q4_OPT");
-        return v != nullptr && v[0] == '0';
-    }();
-    if (env_off) return false;
-    if (strata::core::rdna23_active()) return true;
-#if defined(STRATA_HALO_Q4_BUILD)
-    return strata::core::halo_q4_active();   // the Strix Halo (STRATA_HALO_Q4=1 on a gfx1151, 40 CUs, integrated); a build without STRATA_HALO_Q4_BUILD never asks
-#else
+#if defined(STRATA_HIP_GFX906)
     return false;
-#endif
+#elif defined(STRATA_USE_HIP) || defined(__HIPCC__)
+    // Wave32 HIP q4_lite (RX 7900 XTX / RDNA3 fork, #8346): enabled unless STRATA_Q4_OPT=0.
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q4_OPT");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
 #else
     static const bool on = [] { const char* v = std::getenv("STRATA_Q4_OPT"); return v == nullptr || v[0] != '0'; }();
     return on;

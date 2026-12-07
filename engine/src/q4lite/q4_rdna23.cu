@@ -87,9 +87,15 @@ Rdna23DeviceConfig rdna23_check_device(int dev) {
             const bool arch_1031 = std::strncmp(p.gcnArchName, "gfx1031", 7) == 0 &&
                                    (p.gcnArchName[7] == '\0' || p.gcnArchName[7] == ':');
 
-            if (arch_1100 && (p.multiProcessorCount == 42 || p.multiProcessorCount == 84) &&
-                p.totalGlobalMem >= (18ull << 30) && p.totalGlobalMem <= (22ull << 30)) {
-                bool id_ok = std::strstr(p.name, "7900 XT") != nullptr && std::strstr(p.name, "7900 XTX") == nullptr;
+            if (arch_1100 &&
+                (((p.multiProcessorCount == 42 || p.multiProcessorCount == 84) &&
+                  p.totalGlobalMem >= (18ull << 30) && p.totalGlobalMem <= (22ull << 30)) ||
+                 ((p.multiProcessorCount == 48 || p.multiProcessorCount == 96) &&
+                  p.totalGlobalMem >= (22ull << 30) && p.totalGlobalMem <= (26ull << 30)))) {
+                const bool is_xtx_shape = (p.multiProcessorCount == 48 || p.multiProcessorCount == 96);
+                bool id_ok = is_xtx_shape
+                                 ? (std::strstr(p.name, "7900 XTX") != nullptr)
+                                 : (std::strstr(p.name, "7900 XT") != nullptr && std::strstr(p.name, "7900 XTX") == nullptr);
 #ifdef __linux__
                 if (!id_ok && is_generic_amd_name(p.name)) {
                     id_ok = read_pci_device_id(p.pciDomainID, p.pciBusID, p.pciDeviceID) == 0x744cu;

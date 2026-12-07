@@ -48,14 +48,14 @@ int main() {
     CHECK(rdna23_match_props(navi22("", 0x73df)) == Rdna23Card::Rx6700Xt);
     CHECK(rdna23_match_props(navi22("AMD Radeon", 0x0000)) == Rdna23Card::None);
     CHECK(rdna23_match_props(navi22("AMD Radeon", 0x73ff)) == Rdna23Card::None);   // RX 6600 XT's ID
-    // Navi 31, PCI 0x744C: only the 7900 XT
+    // Navi 31, PCI 0x744C: RX 7900 XT (84 CU / 20 GiB) and RX 7900 XTX (96 CU / 24 GiB)
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XT", 0x744c, 84, 20)) == Rdna23Card::Rx7900Xt);
-    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 96, 24)) == Rdna23Card::None);
-    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 84, 20)) == Rdna23Card::None);   // by name, whatever the counts
+    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 96, 24)) == Rdna23Card::Rx7900Xt);
+    CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 XTX", 0x744c, 84, 20)) == Rdna23Card::None);   // mismatched counts
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 GRE", 0x744c, 80, 16)) == Rdna23Card::None);
     CHECK(rdna23_match_props(navi31("AMD Radeon RX 7900 GRE", 0x744c, 84, 20)) == Rdna23Card::None);   // by name, whatever the counts
     CHECK(rdna23_match_props(navi31("AMD Radeon", 0x744c, 84, 20)) == Rdna23Card::Rx7900Xt);
-    CHECK(rdna23_match_props(navi31("AMD Radeon", 0x744c, 96, 24)) == Rdna23Card::None);       // the XTX's counts
+    CHECK(rdna23_match_props(navi31("AMD Radeon", 0x744c, 96, 24)) == Rdna23Card::Rx7900Xt);           // generic name + XTX counts
     // integrated, wave64, other arch: never
     Rdna23Props p = navi22("AMD Radeon RX 6700 XT", 0x73df);
     p.integrated = 1;
