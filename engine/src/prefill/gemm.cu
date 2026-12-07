@@ -1,6 +1,7 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/core/arch_defaults.hpp"   // prompt_f16_resolve (inline)
 #include "strata/core/emulate.hpp"
 #if defined(STRATA_PREFILL_MMQ) && defined(__HIPCC__)
@@ -735,12 +736,8 @@ const uint16_t* Gemm::unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t l
 }
 
 bool gemm_dequant_side() {
-#if defined(__HIPCC__)
-    return false;
-#else
     static const bool on = [] { const char* v = std::getenv("STRATA_DEQUANT_SIDE"); return v && v[0] == '1'; }();
     return on;
-#endif
 }
 
 Gemm::~Gemm() {
@@ -1159,9 +1156,14 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1; STRATA_WMMA_BF16=0 excludes bf16): RDNA3 / RDNA3.5 WMMA dense GEMM, before
     // hipBLASLt; it returns false for shapes it does not take (and off gfx11) and this falls through
-    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const int wmma_mode = [] {
+        const char* v = std::getenv("STRATA_WMMA_GEMM");
+        if (!v || v[0] == 0) return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
     static const bool bf16_on = [] { const char* v = std::getenv("STRATA_WMMA_BF16"); return !v || (v[0] != 0 && v[0] != '0'); }();
-    if (wmma_on && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    const bool wmma_use = (wmma_mode == 1) || (wmma_mode < 0 && T <= 256);
+    if (wmma_use && bf16_on && ldx == 0 && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_bf16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
@@ -1307,11 +1309,16 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     if (ldy <= 0) ldy = N;
 #ifdef STRATA_USE_HIP
     // #313 (opt-in STRATA_WMMA_GEMM=1): RDNA3 / RDNA3.5 WMMA dense GEMM, before hipBLASLt (falls through when false)
-    static const bool wmma_on = [] { const char* v = std::getenv("STRATA_WMMA_GEMM"); return v && v[0] != 0 && v[0] != '0'; }();
+    static const int wmma_mode = [] {
+        const char* v = std::getenv("STRATA_WMMA_GEMM");
+        if (!v || v[0] == 0) return -1;
+        return v[0] != '0' ? 1 : 0;
+    }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
     if (pf_on && T >= pf_min_t && strata_pf_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) return;   // S23: opt-in
-    if (wmma_on && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
+    const bool wmma_use = (wmma_mode == 1) || (wmma_mode < 0 && T <= 256);
+    if (wmma_use && T >= 16 && (beta == 0.0f || beta == 1.0f) &&
         strata_wmma_gemm_f16(X, W, Y, T, N, K, ldy, beta, stream_)) {
         return;
     }
@@ -1495,12 +1502,71 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     // channels (gemm_probe8: K 6144 19 -> 29 TFLOPS from W alone, 35 with X padded too).  Bitwise the same products.
     static const bool pad_on = [] { const char* v = std::getenv("STRATA_PF_PAD"); return v && v[0] == '1'; }();
     static const bool pf_on = [] { const char* v = std::getenv("STRATA_PF_GEMM"); return v && v[0] == '1'; }();
+    static const bool direct_q_on = [] { const char* v = std::getenv("STRATA_PF_DIRECT_Q"); return !v || v[0] != '0'; }();
     static const int64_t pf_min_t = [] { const char* v = std::getenv("STRATA_PF_SWITCH_MIN_T"); return v ? (int64_t) std::atoll(v) : (int64_t) 0; }();
+    if (pad_on && pf_on && direct_q_on && T >= pf_min_t && T >= 64 && N >= 128 && K % 64 == 0 &&
+        strata_pf_padded_gemm_available()) {
+        const int64_t ldx_eff = ldx > 0 ? ldx : K;
+        if (ggml_type == 8) {
+            const int8_t* qs = nullptr;
+            const void* d_half = nullptr;
+            int p_in = 0, p_out = 0;
+            if (strata::kernels::native_q8_0_packed_lookup(W_blocks, &qs, &d_half, &p_in, &p_out) &&
+                p_in == K && p_out == N &&
+                strata_pf_gemm_f16_q8p(X, ldx_eff, qs, (const uint16_t*) d_half, Y, T, N, K, ldy, beta, stream_)) {
+                return;
+            }
+        }
+    }
     // (strata_pf_padded_gemm_available(): the CURRENT device runs the padded gfx11 product.  On a gfx1151 + gfx1201 split the process-wide switch
     // is on for both stages; the gfx12 stage would dequantize the weight padded, find no product, and do it again unpadded below.)
     if (pad_on && pf_on && T >= pf_min_t && T >= 64 && N >= 512 && K % 32 == 0 && N * (K + 64) <= scratch_elems_ &&
         strata_pf_padded_gemm_available()) {
         const int64_t ldw = K + 64;
+        if (w16_budget_ < 0) {
+            const char* v = std::getenv("STRATA_PF_W16_CACHE_MIB");
+            const char* rv = std::getenv("STRATA_PF_W16_RESERVE_MIB");
+            if (v != nullptr && std::strcmp(v, "auto") == 0) {
+                w16_budget_ = 16ll << 30;
+                w16_reserve_ = (rv != nullptr && std::atoll(rv) > 0) ? ((int64_t) std::atoll(rv) << 20) : (192ll << 20);
+            } else if (v != nullptr && std::atoll(v) > 0) {
+                w16_budget_ = (int64_t) std::atoll(v) * (1ll << 20);
+                w16_reserve_ = (rv != nullptr && std::atoll(rv) > 0) ? ((int64_t) std::atoll(rv) << 20) : (192ll << 20);
+            } else {
+                w16_budget_ = 0;
+            }
+        }
+        if (w16_budget_ > 0) {
+            const int64_t bytes = N * ldw * 2;
+            uint16_t* cw = nullptr;
+            for (const W16Entry& e : w16_)
+                if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.ldw == ldw) { cw = e.d; break; }
+            if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
+                size_t fb = 0, tb = 0;
+                if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
+                    cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
+                    if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, cw, stream_)) {
+                        w16_.push_back({W_blocks, ggml_type, N, K, ldw, cw});
+                        w16_used_ += bytes;
+                    } else {
+                        cudaFree(cw);
+                        cw = nullptr;
+                    }
+                } else {
+                    (void) cudaGetLastError();
+                    cw = nullptr;
+                    if (!w16_logged_) {
+                        w16_logged_ = true;
+                        std::fprintf(stderr, "strata prefill: HIP FP16 padded weight cache %lld MiB (%zu weights, %lld MiB reserve)\n",
+                                     (long long) (w16_used_ >> 20), w16_.size(), (long long) (w16_reserve_ >> 20));
+                    }
+                    w16_budget_ = w16_used_ > 0 ? w16_used_ : 0;
+                }
+            }
+            if (cw != nullptr && strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, cw, ldw, Y, T, N, K, ldy, beta, stream_)) {
+                return;
+            }
+        }
         if (strata::kernels::dequant_f16_ld(ggml_type, W_blocks, 0, N, K, ldw, scratch_, stream_) &&
             strata_pf_gemm_f16_ld(X, ldx > 0 ? ldx : K, scratch_, ldw, Y, T, N, K, ldy, beta, stream_)) {
             return;
@@ -1619,13 +1685,13 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
         const int64_t bytes = N * K * 2;
         uint16_t* cw = nullptr;
         for (const W16Entry& e : w16_)
-            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K) { cw = e.d; break; }
+            if (e.p == W_blocks && e.type == ggml_type && e.n == N && e.k == K && e.ldw == K) { cw = e.d; break; }
         if (cw == nullptr && w16_used_ + bytes <= w16_budget_) {
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb > (size_t) bytes + (size_t) w16_reserve_ &&
                 cudaMalloc((void**) &cw, (size_t) bytes) == cudaSuccess) {
                 strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, cw, stream_);
-                w16_.push_back({W_blocks, ggml_type, N, K, cw});
+                w16_.push_back({W_blocks, ggml_type, N, K, K, cw});
                 w16_used_ += bytes;
             } else {
                 (void) cudaGetLastError();
