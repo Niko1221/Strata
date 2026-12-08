@@ -236,6 +236,17 @@ def cached_offers(root: Path | None = None) -> dict:
         engine = None
     if engine and installed and _version_key(str(engine)) <= _version_key(installed):
         engine = None
+    # The app offer is held to the same rule against the app that is running (STRATA_APP_VERSION, which the desktop shell passes to the host and
+    # through it to Control). An update that installs Control and the app records its check with the new Control but the old app: once the new app
+    # was running, "update available" still named the version it had just installed, until the next check. Without the variable (the Terminal) it is as before.
+    running_app = str(os.environ.get("STRATA_APP_VERSION") or "").strip()
+    if app and running_app:
+        from strata_control import feed as feedmod
+        try:
+            if feedmod.app_version_key(str(app)) <= feedmod.app_version_key(running_app):
+                app = None
+        except feedmod.FeedError:
+            pass                                        # a version that cannot be compared ("dev") keeps the offer, as before
     return {"engine": engine or None, "app": app or None, "shapes": _cached_shape_offers(last, base)}
 
 
