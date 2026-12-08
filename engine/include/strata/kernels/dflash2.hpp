@@ -73,8 +73,9 @@ void df2_attention_variant(int v);
 /// Bench only (SYCL): keys per attention work-group, 64 or 128 (0 = the default).
 void df2_attention_chunk(int ck);
 /// q4: the weights are the Q4_0 nibble plane (n_out * n_in / 2 bytes, see gemm4_kernel in dflash2.cu) then the fp16 scale plane (df2_q4_tile); all matrices of a launch share the format.
+/// q4_repack: opt-in (STRATA_DF2_Q4_REPACK=1) in-size Wave32 SoA Q4_0 tiles [n_out/4][n_in/1024].
 /// prefer_tc: on CUDA sm_80+, run ncols <= 8 through the INT8 Tensor Core path (gemm_tc_kernel) so results are bitwise identical to ncols > 8 (gemm_batch_tc_kernel) across prefill, decode, and ring rebuild.
-struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; };
+struct Df2Mat { const void* w; float* y; int n_out; bool q4 = false; bool q4_repack = false; };
 void df2_gemm(const Df2Mat* mats, int n, const void* xq, const float* xd, int n_in, int ncols, void* stream, bool prefer_tc = false);
 /// Planar quantization of rows x[ncols][K].
 void df2_quant_rows(const float* x, int K, int ncols, void* xq, float* xd, void* stream);
@@ -88,6 +89,8 @@ void df2_swiglu_quant(const float* gate, const float* up, int rows, int I, void*
 void df2_q8_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
 /// ggml Q4_0 blocks (18 bytes) of a matrix with rows of n_in -> the tiled nibble plane (n_out * n_in / 2 bytes) and the tiled d plane (Df2Mat::q4).
 void df2_q4_tile(const void* blocks, void* qs, void* dpl, int n_in, int64_t count, void* stream);
+/// Opt-in (STRATA_DF2_Q4_REPACK=1): repacks ggml Q4_0 blocks (n_out % 4 == 0, n_in % 1024 == 0) in-size (0 extra bytes) into [n_out/4][n_in/1024] SoA tiles.
+void df2_q4_repack(const void* blocks, void* out, int n_out, int n_in, void* stream);
 
 /// h += conv(x) (the finish convolution with the residual), then the RMS norm of the new h (weights gamma) -> xn (optional) and the planar quantization.
 /// rows <= 8, H <= 3072 (H a multiple of 32).
@@ -126,5 +129,45 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
+
+/// Opt-in (STRATA_DF2_ATTN_V2=1 / STRATA_DF2_ATTN_V5_F16KV=1): half-precision KV ring writer and FP16-KV attention kernels.
+void df2_kv_ring_f16(const float* kin, const float* vin, const float* gk, const int32_t* pos, const float* table, void* kring_h, void* vring_h,
+                     int slots, int rows, int heads, float eps, void* stream, int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+void df2_attention_f16kv(const float* q, const void* kring_h, const void* vring_h, const float* kblk, const float* vblk,
+                         const int32_t* anchor_pos, int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd,
+                         void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+void df2_attention_f16kv_v2_ref_ex(const float* q, const void* kring_h, const void* vring_h, const float* kblk, const float* vblk,
+                                const int32_t* anchor_pos, int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd,
+                                void* stream, const int64_t* tag = nullptr, const int32_t* epoch = nullptr, bool causal = false);
+
+/// Opt-in (STRATA_DF2_CTX_FUSE=1): single-launch K-norm + NeoX RoPE + ring write across all layers from concatenated [n][2 * L][kv_dim].
+void df2_kv_ring_all(const float* kv_out, const float* const* gk, const int32_t* pos, const float* table, void* const* kring,
+                     void* const* vring, int slots, int rows, int n_layers, int heads, float eps, bool half_kv, void* stream,
+                     int64_t* tag = nullptr, const int32_t* epoch = nullptr);
+
+/// Opt-in (STRATA_DF2_HEAD_RDNA=1): Wave32 RDNA LDS-staged Q6_K draft head projection into logits.
+bool df2_head_rdna_q6k(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+
+/// Opt-in (STRATA_DF2_HEAD_FUSED_TOPK=1): Wave32 RDNA persistent head GEMV + per-CTA top-16 + merge (zero logits buffer).
+bool df2_head_fused_topk_supported(int ggml_type, int n_in, int ncols);
+bool df2_head_fused_topk(int ggml_type, const void* weights, const void* x_q8_1, const int32_t* idx_map, int n_in, int n_out, int ncols,
+                         uint32_t* scratch, float* val, int32_t* tok, void* stream);
+bool df2_head_fused_topk_ex(int ggml_type, const void* weights, const void* x_q8_1, const int32_t* idx_map, int n_in, int n_out, int ncols,
+                            uint32_t* scratch, float* val, int32_t* tok, void* stream, float* full_lse = nullptr);
+
+/// Opt-in (STRATA_DF2_HEAD_REPACK=1 / STRATA_DF2_HEAD_REPACK_V2=1): Wave32 SoA Q4_K head repack (n_in == 2048) + fused per-wave top-16.
+bool df2_head_repack_supported(int ggml_type, int n_in);
+void df2_head_repack_q4k(const void* w_q4k, void* head_q, void* head_dm, int n_in, int n_out, void* stream);
+bool df2_head_repack_fused_topk(const void* head_q, const void* head_dm, const void* x_q8_1, const int32_t* idx_map, int n_in, int n_out,
+                                int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream);
+bool df2_head_repack_fused_topk_ex(const void* head_q, const void* head_dm, const void* x_q8_1, const int32_t* idx_map, int n_in, int n_out,
+                                   int ncols, uint32_t* scratch, float* val, int32_t* tok, void* stream, float* full_lse = nullptr);
+
+/// Opt-in (STRATA_DF2_FULL_LSE=1): exact full-vocabulary log-sum-exp topk and selector helpers.
+void df2_topk_lse(const float* logits, int n, const int32_t* idx_map, int rows, uint32_t* scratch, float* val, int32_t* tok, void* stream,
+                  float* full_lse);
+void df2_select_lse(const float* hp, const float* unary, const int32_t* tok, const uint16_t* pred_cb, const uint16_t* succ_cb, int rank, int rows,
+                    const int32_t* anchor_tok, int32_t* out_tok, float* out_prob, void* stream, bool cb_q4, float* pair_scratch,
+                    const float* full_lse);
 
 }  // namespace strata::kernels

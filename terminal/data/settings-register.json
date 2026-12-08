@@ -7088,6 +7088,72 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_ATTN_CHUNK32",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 4736,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in DFlash2 attention 32-key chunk scheduling for windows <= 512 keys (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_ATTN_FP16",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 4728,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in FP16-staged DFlash2 attention kernel (attn_part_fp16_kernel) on non-WMMA/non-SM80 paths (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_ATTN_MODE",
    "backends": [
     "cuda-hip"
@@ -7095,7 +7161,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 647,
+     "line": 897,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7128,7 +7194,13 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 1971,
+     "line": 4656,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 4727,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7154,6 +7226,78 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_ATTN_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 45,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in FP16 KV ring storage with FP16-KV attention (df2_attention_f16kv, default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_ATTN_V5_F16KV",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 53,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 4744,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in 2-head-per-group FP16-KV attention kernel with startup 0-diff selftest against the v2 reference (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_BF16_RING",
    "backends": [
     "cuda-hip"
@@ -7161,7 +7305,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 2032,
+     "line": 4717,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7220,6 +7364,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_CONV_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 4867,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in split-reduction finish conv+RMS+quant kernels (=1 for 8 splits, =4 for 4 splits; default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_CTX_BATCH",
    "backends": [
     "cuda-hip"
@@ -7227,13 +7404,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1140,
+     "line": 1451,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1282,
+     "line": 1611,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7255,6 +7432,45 @@
    "status": "rollback",
    "owner": "core",
    "note": "default on in engine/src/core/dflash2.cpp:1049; =0 disables DFlash2 batched context projection",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_CTX_FUSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 69,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 4878,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in single-launch register NeoX RoPE + fused all-layer K/V projection and ring write (df2_kv_ring_all, default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7371,7 +7587,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 793,
+     "line": 1081,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7393,6 +7609,39 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_FULL_LSE",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 143,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in exact full-vocabulary log-sum-exp probability normalization for DFlash2 top-k and selector (default off).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -7470,7 +7719,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 2303,
+     "line": 5310,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7504,7 +7753,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 2255,
+     "line": 5230,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7536,6 +7785,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_GEMM_LDS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 5226,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in LDS-staged DFlash2 Q4_0/Q8_0 GEMM kernel for K >= 4096 and ncols <= 8 (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_GEMM_TC",
    "backends": [
     "cuda-hip"
@@ -7543,7 +7825,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 2235,
+     "line": 5206,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7609,6 +7891,45 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_HEAD_FUSED_TOPK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 101,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 5507,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in persistent Wave32 RDNA fused draft head GEMV + per-CTA top-16 selection without full logits buffer (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_HEAD_IL",
    "backends": [
     "cuda-hip"
@@ -7616,7 +7937,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 711,
+     "line": 984,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7642,6 +7963,112 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_HEAD_RDNA",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 77,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in Wave32 RDNA LDS-staged Q6_K draft head projection (df2_head_rdna_q6k, default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_HEAD_REPACK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 85,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in Wave32 SoA Q4_K draft head repack at bind + persistent fused per-wave top-16 kernel (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_HEAD_REPACK_V2",
+   "backends": [
+    "cuda-hip",
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 93,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 5608,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in 0-barrier persistent Wave32 SoA Q4_K repacked draft head + fused top-16 v2 kernel (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_LOG_MIB",
    "backends": [
     "cuda-hip",
@@ -7651,7 +8078,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1021,
+     "line": 1332,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7811,13 +8238,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 359,
+     "line": 533,
      "backend": "hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 364,
+     "line": 538,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7883,7 +8310,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 380,
+     "line": 554,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7909,6 +8336,105 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DF2_Q4_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 5111,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in SWAR/LDS-staged DFlash2 Q4_0 GEMM kernels (lds_k2048 for K=2048, lds_k64 for K>=4096, SWAR fallback; default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_Q4_REPACK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/dflash2.cpp",
+     "line": 61,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in in-size [n_out/4][n_in/1024] SoA Q4_0 weight repack at drafter load + gemm4_repack_kernel (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DF2_Q8_HIP_AUTO",
+   "backends": [
+    "hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dflash2.cu",
+     "line": 5057,
+     "backend": "hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "tuandat3019",
+   "note": "Opt-in HIP Wave32/Wave64 Q8_0 GEMM tile variant table for DFlash2 (default off).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DF2_RING_LOG",
    "backends": [
     "cuda-hip",
@@ -7917,7 +8443,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1019,
+     "line": 1330,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -7984,13 +8510,13 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1099,
+     "line": 1410,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 1251,
+     "line": 1580,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -8101,7 +8627,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 507,
+     "line": 735,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -8140,7 +8666,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 151,
+     "line": 264,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -8324,7 +8850,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 381,
+     "line": 555,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
@@ -8408,7 +8934,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 558,
+     "line": 834,
      "backend": "hip",
      "fn": "getenv"
     }
@@ -13456,7 +13982,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 572,
+     "line": 848,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -13553,7 +14079,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/dflash2.cu",
-     "line": 573,
+     "line": 849,
      "backend": "hip",
      "fn": "getenv"
     },
@@ -73446,7 +73972,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": "on",
+   "default_state": null,
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [],
@@ -73454,11 +73980,11 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
+   "first_commit": "e3e6248598",
+   "first_date": "2026-12-08",
    "since": null,
-   "last_commit": null,
-   "last_date": null,
+   "last_commit": "e3e6248598",
+   "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "sycl",
    "note": "On by default (#4741): a BF16/F16 dense projection of a GGUF (GSQ-RCO attn_{k,v}, UD-Q8_K_XL trunk) is served as Q8_0 at load; STRATA_SYCL_DENSE_Q8=0 keeps the file's own BF16/F16 projections.",
@@ -78984,7 +79510,7 @@
    "first_commit": "ab06bb8473",
    "first_date": "2026-12-08",
    "since": null,
-   "last_commit": "ab06bb8473",
+   "last_commit": "e3e6248598",
    "last_date": "2026-12-08",
    "status": "rollback",
    "owner": "sycl",
