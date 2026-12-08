@@ -774,8 +774,8 @@ class GgufBuild(unittest.TestCase):
         self.assertEqual(set(qwen4_family.GGUF_QUANTS), set(qwen4_family.GGUF_BUILDS))
         self.assertEqual(qwen4_family.GGUF_BUILD, qwen4_family.GGUF_BUILDS[0])                      # the default pick keeps the old name
         self.assertEqual(qwen4_family.GGUF_FILES["shard1"], qwen4_family.GGUF_QUANTS["UD-Q4_K_XL"]["shard1"])
-        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"))
-        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ3_XXS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20_516_282_464, "9ac1d6d207656af457571f7acd06896f0af1a71c40cd14ea1c99d2c1d2bd1832"))
+        self.assertEqual(qwen4_family.GGUF_QUANTS["UD-IQ3_XXS"]["shard1"], ("Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17_214_963_808, "baf836c679dd4613b4a91948a70e9aa7ca7ce4f5195083f9e46b60b6c0cd9f30"))
         for b, q in qwen4_family.GGUF_QUANTS.items():
             name, size, sha = q["shard1"]
             self.assertTrue(size and re.fullmatch(r"[0-9a-f]{64}", sha), b)
@@ -945,7 +945,7 @@ class GgufBuild(unittest.TestCase):
     def test_the_urls_follow_the_pinned_revision_and_the_repo_paths(self):
         urls = setup.qwen4_gguf_urls("shard2") + setup.qwen4_gguf_urls("mtp") + setup.qwen4_gguf_urls("mmproj")
         rev = qwen4_family.GGUF_REVISION
-        self.assertEqual(rev, "85a51187d937d87d799be9a10fa30732ee31432c")
+        self.assertEqual(rev, "252c8a4e6592fd0e6e9a603f0230eb55eddcbe5c")
         self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", urls)
         self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf", urls)
         self.assertIn(f"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/{rev}/mmproj-BF16.gguf", urls)
@@ -1526,6 +1526,61 @@ class StandaloneMtpSidecar(unittest.TestCase):
             cfg2 = {"arch": qwen4_family.ARCH, qwen4_family.MTP_CONFIG_KEY: str(custom), qwen4_family.MTP_SIDECAR_CONFIG_KEY: str(custom)}
             setup.qwen4_off_cleaner(ns(mtp=None, loop=None), False, sidecar_used=False)(cfg2)
             self.assertNotIn(qwen4_family.MTP_SIDECAR_CONFIG_KEY, cfg2)
+
+
+class UnslothDualHashVerification(unittest.TestCase):
+    """#8721: Unsloth 2026-12-07 (252c8a4e) shard 1 hashes are primary while 2026-12-04 (85a51187) hashes remain accepted without re-downloading."""
+
+    def test_qwen4_gguf_fetch_accepts_both_252c8a4e_and_85a51187_and_rejects_corrupt(self):
+        new_blob = b"GGUF" + b"N" * 60
+        old_blob = b"GGUF" + b"O" * 60
+        bad_blob = b"GGUF" + b"X" * 60
+        new_sha = hashlib.sha256(new_blob).hexdigest()
+        old_sha = hashlib.sha256(old_blob).hexdigest()
+        name = qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"][0]
+        patched_quant = dict(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"], shard1=(name, len(new_blob), new_sha))
+        with mock.patch.dict(qwen4_family.GGUF_QUANTS, {"UD-IQ4_XS": patched_quant}), \
+                mock.patch.dict(qwen4_family.GGUF_FILES_EARLIER, {name: (old_sha,)}):
+            for own in (False, True):
+                for label, blob, expect_sha in (("new", new_blob, new_sha), ("old", old_blob, old_sha)):
+                    with self.subTest(own=own, label=label), tempfile.TemporaryDirectory() as d:
+                        folder = Path(d)
+                        dst = folder / name
+                        dst.write_bytes(blob)
+                        said, warned = [], []
+                        with mock.patch.object(setup, "say", said.append), mock.patch.object(setup, "ok", lambda *a: None), \
+                                mock.patch.object(setup, "warn", warned.append), \
+                                mock.patch.object(setup, "download", side_effect=AssertionError("must not re-download")):
+                            got = setup.qwen4_gguf_fetch(ns(gguf_dir=str(folder) if own else None), "shard1", folder, own, "UD-IQ4_XS")
+                        self.assertEqual(got, dst)
+                        self.assertEqual(warned, [])
+                        self.assertIn(f"sha256 {expect_sha}", setup.mark_text(dst) or "")
+                        if label == "old":
+                            self.assertTrue(any("2026-12-04" in s for s in said), said)
+                            self.assertFalse(any("ISTA-DASLab" in s for s in said), said)
+            with tempfile.TemporaryDirectory() as d:
+                folder = Path(d)
+                dst = folder / name
+                dst.write_bytes(bad_blob)
+                with mock.patch.object(setup, "say", lambda *a: None), mock.patch.object(setup, "ok", lambda *a: None), \
+                        mock.patch.object(setup, "fail", side_effect=SystemExit(1)):
+                    with self.assertRaises(SystemExit):
+                        setup.qwen4_gguf_fetch(ns(gguf_dir=None), "shard1", folder, False, "UD-IQ4_XS")
+
+    def test_verify_sha256_skips_repair_when_digest_matches_also(self):
+        old_blob = b"GGUF" + b"M" * 60
+        old_sha = hashlib.sha256(old_blob).hexdigest()
+        new_sha = hashlib.sha256(b"GGUF" + b"H" * 60).hexdigest()
+        with tempfile.TemporaryDirectory() as d:
+            dst = Path(d) / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+            dst.write_bytes(old_blob)
+            said = []
+            repair = mock.Mock(side_effect=AssertionError("valid alternate hash must not trigger repair"))
+            with mock.patch.object(setup, "say", said.append):
+                setup.verify_sha256(dst, len(old_blob), new_sha, own=False, repair=repair, also=(old_sha,), also_note="  earlier Unsloth ok")
+            repair.assert_not_called()
+            self.assertIn("  earlier Unsloth ok", said)
+            self.assertIn(f"sha256 {old_sha}", setup.mark_text(dst) or "")
 
 
 if __name__ == "__main__":

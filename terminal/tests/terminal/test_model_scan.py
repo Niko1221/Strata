@@ -312,6 +312,29 @@ class Verification(Base):
         self.assertTrue(any("not the published file" in p for p in r["problems"]))
         self.assertEqual(self.snapshot(), before)                        # no byte, name or time of the file moved
 
+    def test_earlier_unsloth_shard1_hash_verifies_yes_alongside_current_pin(self):
+        earlier = bytearray(self.data)
+        earlier[-5] ^= 0x33                                              # same size, simulates 2026-12-04 85a51187 blk.40
+        earlier_bytes = bytes(earlier)
+        earlier_sha = hashlib.sha256(earlier_bytes).hexdigest()
+        reg = scaled_registry({self.name: self.data})
+        for p in reg.pins:
+            if p["name"] == self.name:
+                p["alt_shas"] = (earlier_sha,)
+        self.put(self.name, earlier_bytes)
+        r = model_scan.scan(self.folder, verify="sha", registry=reg)
+        self.assertEqual(r["files"][0]["verified"], "yes")
+        self.assertEqual(r["problems"], [])
+        # Real registry wires all 6 Unsloth shard 1 earlier hashes and emits alt_sha256 on missing entries
+        real_sets = {s["model"]: s for s in model_scan.build_sets() if s["family"] == q4.FAMILY}
+        for quant in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"):
+            pin = real_sets[quant]["slots"][0]["pins"][0]
+            self.assertEqual(pin["alt_shas"], q4.gguf_earlier_shas(quant, "shard1"), quant)
+        for quant in q4.GSQ_BUILDS:
+            if quant in real_sets:
+                pin = real_sets[quant]["slots"][0]["pins"][0]
+                self.assertEqual(pin["alt_shas"], (), quant)
+
     def test_the_pinned_name_with_another_size_is_a_mismatch(self):
         reg = scaled_registry({self.name: self.data})
         self.put(self.name, self.data + b"more bytes")

@@ -3935,7 +3935,7 @@ def range_total(url: str) -> int:
         return 0
 
 
-def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None):
+def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | None = None, switch_below: float | None = None, also: tuple = (), also_note: str | None = None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.
     `mirrors`: other addresses of the same bytes (a .part is continued from one of them, see _claim_part).  `expect` (size, SHA-256): the pin of a file whose
@@ -4032,7 +4032,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     again = (lambda: repair_download(url, dst, total, label, conns)) if total >= DL_MIN_PARALLEL and conns > 1 else None
     if dst.exists() and total and dst.stat().st_size == total:    # finished by an older setup (no mark yet), or stopped before the check
         if fixed:                                      # a file that has a fixed hash is checked, not just marked
-            verify_sha256(dst, *fixed, repair=again)
+            verify_sha256(dst, *fixed, repair=again, also=also, also_note=also_note)
             drop_bad(dst)
         else:
             mark(dst)
@@ -4052,7 +4052,7 @@ def download(url, dst: Path, what=None, mirrors: tuple = (), expect: tuple | Non
     for side in (".chunks", ".src"):
         part.with_name(part.name + side).unlink(missing_ok=True)
     if pin:
-        verify_sha256(dst, *pin, repair=again)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
+        verify_sha256(dst, *pin, repair=again, also=also, also_note=also_note)         # the fixed hash: a wrong file is repaired, else kept as .bad and setup stops
         drop_bad(dst)
     elif meta is not None and meta[1]:
         verify_sha256(dst, meta[0], meta[1], repair=again)   # ModelScope's published hash; kept in the finish mark
@@ -4259,7 +4259,7 @@ def drop_bad(dst: Path) -> None:
         pass
 
 
-def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = ()) -> None:
+def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, also: tuple = (), also_note: str | None = None) -> None:
     """A shard's size and SHA-256 against the pinned values (the Unsloth file); the result is kept in its finish mark,
     so the ~5 minutes of hashing 111 GB happen once.  A wrong file is deleted, so the next run downloads it again.
     `repair` (a downloaded file's own re-reader, see repair_download): the wrong file is first compared with the server
@@ -4283,7 +4283,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
     say(f"  checking {s.name} (SHA-256, {size / 1e9:.1f} GB) ...")
     digest = _hash_file(s, size)
     server_same = False                                # the repair read the whole file from the server and found no block that differs
-    if digest != sha and repair is not None and not own:
+    if digest != sha and digest not in also and repair is not None and not own:
         say(f"  Some parts of {s.name} were damaged; downloading only those parts again.")
         res = repair()
         server_same = res is not None and res[0] == 0
@@ -4293,7 +4293,7 @@ def verify_sha256(s: Path, size: int, sha: str, own: bool = False, repair=None, 
         else:
             say("  The damaged parts could not be found this way.")
     if digest != sha and digest in also:
-        say(f"  {s.name} is the converted version ISTA-DASLab published on 2026-10-27 (the same tables in one tensor); it is used as it is")
+        say(also_note or f"  {s.name} is the converted version ISTA-DASLab published on 2026-10-27 (the same tables in one tensor); it is used as it is")
         mark(s, f"sha256 {digest}")
         return
     if digest != sha:
@@ -11790,7 +11790,9 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
         order, alt = head + [hf, ms], pick["ms"]
     first = pick["ms"] if pick["choice"] == "modelscope" else pick["hf"]
     switch = max(1 << 20, 0.5 * alt) if alt and first and alt > first else None      # only toward a source that was measured faster
-    return order, (hf, ms), switch
+    # HF (252c8a4e) and ModelScope (0cf55b45) differ in blk.40 on Unsloth shard 1, so only byte-identical shared roles (shard2, mmproj) stitch .part chunks across mirrors.
+    mirrors = () if qwen4_family.gguf_earlier_shas(build, role) else (hf, ms)
+    return order, mirrors, switch
 
 
 def qwen4_gguf_have(a, dst: Path, size) -> bool:
@@ -11844,7 +11846,9 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
     """One file of a GGUF build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here; shard 2 and the picture reader are the same file for every quant, so a
     second quant finds them already there).  A pinned size and hash are checked; a file with no pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
     name, size, sha = qwen4_family.gguf_files(build)[role]
+    earlier = qwen4_family.gguf_earlier_shas(build, role)
     base = name.rsplit("/", 1)[-1]
+    also_note = f"  {base} is Unsloth's earlier 2026-12-04 revision (identical blk.0..39 trunk); it is used as it is" if earlier else None
     dst = folder / base
     mapped = own_file_map(a).get(role) if own else None        # strata scan found this file by its content: it may have any name
     if mapped is not None:
@@ -11873,14 +11877,15 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
         urls = qwen4_gguf_urls(role, build)
         urls, mirrors, switch = qwen4_auto_plan(urls, role, build, size)
-        if not mirrors and any("modelscope" in u for u in urls):
+        if not mirrors and any("modelscope" in u for u in urls) and not earlier:
             mirrors = (urls[-1], next(u for u in urls if "modelscope" in u))          # an explicit ModelScope choice: a download that fell back to Hugging Face keeps what came
         elif not mirrors and source_setting()[0] == "huggingface":
             say(f"  Download source: Hugging Face (your {'--source' if os.environ.get('STRATA_SOURCE') else 'Download source setting'}).")
         last = None
         for i, url in enumerate(urls):
             try:
-                download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None)
+                dl_kw = {"also": earlier, "also_note": also_note} if earlier else {}
+                download(url, dst, base, mirrors=mirrors, expect=(size, sha) if size and sha else None, switch_below=switch if i == 0 else None, **dl_kw)
                 last = None
                 break
             except SourceTooSlow as e:                 # the other source was measured faster: the same file continues there, what came is kept
@@ -11896,7 +11901,7 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
         if last is not None:
             raise last
     if size is not None and sha:
-        verify_sha256(dst, size, sha, own=own)
+        verify_sha256(dst, size, sha, own=own, also=earlier, also_note=also_note)
     elif size is not None and dst.stat().st_size != size and not own:
         fail(f"{base} is {dst.stat().st_size:,} bytes, not the {size:,} it should be", "delete it and run this again")
     else:
