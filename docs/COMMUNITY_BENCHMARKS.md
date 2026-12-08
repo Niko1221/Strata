@@ -20,6 +20,8 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: NVIDIA RTX 5080 16 GB (sm_120), Ryzen 7 9700X, 60 GB RAM, Linux](bench-results/2026-12-08-community-rtx-5080-qwen4-engine-ab/README.md):
+  three arms of one custom-label `Qwen4-35B-A3B` `UD-Q4_K_M` GGUF (the #8092 case) with MTP `--spec 3`: engine `0.1.74` vs `0.1.76` vs `0.1.76` + the #8211/#7813 opt-in switches. The engine update is the large effect (+17-20% prompt tok/s at 4K-32K, chat TTFT 1.63 s → 0.19 s); the opt-in combo (`STRATA_SM120_PERF`, `STRATA_PF_MXFP8`, `STRATA_QSA_SPLIT_ATTN`, `STRATA_DENSE_I8_TC_MIN_T`) adds +7.4% agent decode at +~1% prefill, while the four switches #8651 lists for benchmarking change nothing measurable on this card. Parity is not measured here.
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
