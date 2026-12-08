@@ -1107,6 +1107,8 @@ void indexer_key_append(const float* raw, const int32_t* pos_dev, int32_t pos_ba
                         const float* sin_tab, void* stream) {
     validate(s, "indexer_key_append");
     if (pos_dev == nullptr) fail("indexer_key_append: pos_dev is null");
+    if (cos_tab == nullptr || sin_tab == nullptr)
+        fail("indexer_key_append: RoPE cos/sin table is null (check STRATA_ROPE_TABLE_SKIP)");
     if (b.tail == nullptr || b.dead == nullptr || b.pooled == nullptr || b.block_pos == nullptr)
         fail("indexer_key_append: the indexer buffers are not all set (tail/dead/pooled/block_pos)");
     const int threads = (int) s.idx_dim;

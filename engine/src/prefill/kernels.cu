@@ -1735,13 +1735,13 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
         const char* v = std::getenv("STRATA_GDN_TC_ANY_SMS");
         return v != nullptr && std::atoi(v) != 0;
     }();
-    int sms_count = 0;
+    int any_sms_dev = 0, sms_count = 0;
     {
-        int dev = 0, major = 0, smem = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+        int major = 0, smem = 0;
+        if (cudaGetDevice(&any_sms_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, any_sms_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms_count, cudaDevAttrMultiProcessorCount, any_sms_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, any_sms_dev) != cudaSuccess) {
             cudaGetLastError();
             return cudaErrorNotSupported;
         }
@@ -1784,11 +1784,6 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             else { cudaGetLastError(); bin80_ok[dev] = -1; }
         }
         if (bin80_ok[dev] < 0) return cudaErrorNotSupported;
-        static std::atomic<bool> announced[64] = {};
-        if (split && any_sms_env && sms_count < HV && !announced[dev].exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr, "strata ab: STRATA_GDN_TC_ANY_SMS active=1 (CUDA%d, split scan, %d SMs < %d value heads)\n",
-                         dev, sms_count, HV);
-        }
     }
     const bool use_8c4 = tiles == 4 && split && !nm && np == 3 && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
@@ -1812,6 +1807,12 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             gdn_tc_scan_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+    }
+    static std::atomic<bool> announced[64] = {};
+    if (split && any_sms_env && sms_count < HV && any_sms_dev >= 0 && any_sms_dev < 64 &&
+        !announced[any_sms_dev].exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata ab: STRATA_GDN_TC_ANY_SMS active=1 (CUDA%d, split scan, %d SMs < %d value heads)\n",
+                     any_sms_dev, sms_count, HV);
     }
     return cudaSuccess;
 }

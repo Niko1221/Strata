@@ -18425,6 +18425,15 @@ int main(int argc, char** argv) {
                 }
                 for (int a = 0; a < A; ++a) first[a] = active[a];
             }
+            if (strata::core::qsa_kv_host_lazy()) {
+                int64_t max_pos = 0;
+                for (int t = 0; t < S; ++t) max_pos = std::max<int64_t>(max_pos, (int64_t) pos[t]);
+                if (max_pos + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                    !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, max_pos + 64))) {
+                    std::printf("ERR the K/V cannot grow: no pinned RAM is left\n");
+                    return false;
+                }
+            }
             // The verifier's commit updates the host PLE hash for every row. Keep the idle slots' hash unchanged.
             std::vector<std::array<int32_t, 2>> idle_prev;
             if (fixed) {
@@ -18472,15 +18481,6 @@ int main(int argc, char** argv) {
                 if (ps.pen_n <= 0 || (t > 0 && rows[t - 1] == rows[t])) continue;
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
-            }
-            if (strata::core::qsa_kv_host_lazy()) {
-                int64_t max_pos = 0;
-                for (int t = 0; t < S; ++t) max_pos = std::max<int64_t>(max_pos, (int64_t) pos[t]);
-                if (max_pos + 64 > strata::core::qsa_kv_host_pinned_cells() &&
-                    !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, max_pos + 64))) {
-                    std::printf("ERR the K/V cannot grow: no pinned RAM is left\n");
-                    return false;
-                }
             }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
