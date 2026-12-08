@@ -33,7 +33,8 @@ Measured 2026-12-06 to 2026-12-08 on my own server. These are direct single-requ
 
 ## Settings
 
-The full run configs are in `config/` (paths replaced by placeholders). The parts that matter most:
+The saved profiles are in `config/` and the exact config each run started with is in `config/runs/` (paths replaced
+by placeholders). The parts of the saved profiles that matter most:
 
 | | Qwen4 (`qwen4-q6-3s-agent-v7`) | Swift (`swift-iq3-agent-v4`) |
 | --- | --- | --- |
@@ -56,14 +57,13 @@ meanwhile (`scripts/live-sniff-swift.py`). All runs below were clean.
 - Thinking decode: one coding question, reasoning effort high, temperature 0, 3,000 tokens out.
 - Long prompts: `scripts/benchmark-60k.py`, one fresh prompt of the given size, then 512 tokens decoded.
 
-Speeds are the engine's own timings from the response. The raw rows are in `raw/`. In the 371,712 / 524,288 /
-1,048,576 rows, `ex.args` also shows `--yarn-orig-ctx 1048576`: with no rope scaling active it only changes the number
-that warning compares against (from reading the 0.2.27 source), so it was passed to keep the log quiet.
+Speeds are the engine's own timings from the response. The raw rows are in `raw/`; each row's `ex` field names the
+profile it started from and the flags added to it.
 
 ## Results
 
-Qwen4-35B-A3B UD-Q6_K_XL, the saved profile (raw label `qwen4-v7-check`), plus two repeats of the same profile from
-another session (`raw/qwen4-v7-repeats.jsonl`, label `qwen4-v7-pw10`):
+Qwen4-35B-A3B UD-Q6_K_XL, the saved profile with no flags added (raw label `qwen4-v7-check`), plus two repeats of the
+same profile from another session (`raw/qwen4-v7-repeats.jsonl`, label `qwen4-v7-pw10`):
 
 | Test | Result |
 | ---: | --- |
@@ -73,20 +73,30 @@ another session (`raw/qwen4-v7-repeats.jsonl`, label `qwen4-v7-pw10`):
 | 16K prompt | 4,310 tok/s; repeats 4,153 and 4,326 |
 | 60K prompt, then 512 tokens | 5,020 tok/s, then 135.4 tok/s (repeat session) |
 
-Longer prompts, same settings with only `--max-context` changed. Native RoPE, no rope scaling: Qwen4's native context is
-1,048,576 tokens (its `config.json` and the GGUF's `qwen4exp.context_length`). At these sizes 0.2.27 prints a false "past the model's trained context of 262144" warning; that is
-#8373 (open PRs #8612 and #8873).
+Longer prompts. These three runs used the v7 settings with the flags in the second column added; no rope scaling
+flag in any of them, so RoPE is the model's own (Qwen4's native context is 1,048,576 tokens: its `config.json` and
+the GGUF's `qwen4exp.context_length`).
 
-| Context x 3 slots | Short decode | 16K prompt | 60K prompt / decode after | 200K prompt / decode after | Pinned K/V per slot |
-| ---: | ---: | ---: | --- | --- | ---: |
-| 371,712 | 142.5 | 4,335 | 5,026 / 138.2 | 4,269 / 129.7 | 3.66 GiB |
-| 524,288 | 144.4 | 3,259 | 4,027 / 137.6 | not run | 5.16 GiB |
-| 1,048,576 | 141.9 | 2,319 | 2,978 / 137.3 | not run | 10.31 GiB |
+| Context x 3 slots | Flags added to v7 | Short decode | Thinking decode | 16K prompt | 60K prompt / decode after | 200K prompt / decode after | Pinned K/V per slot |
+| ---: | --- | ---: | ---: | ---: | --- | --- | ---: |
+| 371,712 | `--yarn-orig-ctx 1048576` | 142.5 (146.2, 138.8) | 143.0 | 4,335 | 5,026 / 138.2 | 4,269 / 129.7 | 3.66 GiB |
+| 524,288 | `--max-context 524288 --yarn-orig-ctx 1048576` | 144.4 (151.0, 137.9) | 144.3 | 3,259 | 4,027 / 137.6 | not run | 5.16 GiB |
+| 1,048,576 | `--max-context 1048576 --yarn-orig-ctx 1048576` | 141.9 (147.5, 136.3) | 148.6 | 2,319 | 2,978 / 137.3 | not run | 10.31 GiB |
+
+About `--yarn-orig-ctx 1048576`: at a context past 262,144, 0.2.27 prints "--max-context N is past the model's
+trained context of 262144 and no rope scaling is active" for this model, because it reads the trained context only
+from `rope.scaling.original_context_length` and this GGUF has no such key (#8373; open PRs #8612 and #8873). I passed
+the flag to silence that warning. The help describes it as "the trained context the correction targets"; in the
+0.2.27 source (`engine/src/program/generate.cpp`), when no rope scaling is active, the rope settings are reset to
+their defaults except the frequency base, and this value is only used for the warning. At the same 371,712 context
+the saved v7 profile, which does not have the flag, measured 147.8 short / 145.1 thinking / 4,310 tok/s at 16K, and
+137.8 and 144.9 / 145.9 / 4,153 and 4,326 in the repeats, against 142.5 / 143.0 / 4,335 with it; the 60K test gave
+5,020 / 135.4 without it and 5,026 / 138.2 with it.
 
 So prompt reading gets slower as the configured context grows (-24% at 512K and -46% at 1M for a 16K prompt), even
 for prompts that are much shorter than the context. Decode does not.
 
-Swift-Qwen3.8-Flash-Next GSQ-RCO IQ3_S, the saved profile (raw label `swift-3s-256k`):
+Swift-Qwen3.8-Flash-Next GSQ-RCO IQ3_S, the saved profile with no flags added (raw label `swift-3s-256k`):
 
 | Test | Result |
 | ---: | --- |
