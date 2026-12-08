@@ -246,13 +246,16 @@ void kv_append_fmt(const AttnShape& s, const AttnState& st, AttnScratch& sc, con
 
 // the indexer append of N raw keys at p0 (steps already uploaded for these positions when !native)
 void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const float* raw, int N, int p0, const AttnOptions& opt,
-                    cudaStream_t stream) {
+                    cudaStream_t stream, bool* steps_uploaded = nullptr) {
     const K::QsaShapes q = qshapes(s);
     const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
     if (opt.ix_native) {
         K::native_qsa_indexer_append_batch(raw, N, p0, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
     } else {
-        upload_steps(s, sc, N, p0, stream);
+        if (!steps_uploaded || !*steps_uploaded) {
+            upload_steps(s, sc, N, p0, stream);
+            if (steps_uploaded) *steps_uploaded = true;
+        }
         for (int t = 0; t < N; ++t)
             K::indexer_key_append(raw + (size_t) t * s.ixd, sc.steps + (size_t) t * K::kStepCount + K::kStepPos, 0, w.ixk_g, kEps, ib, q, g_cos, g_sin, stream);
     }
@@ -262,7 +265,75 @@ void indexer_append(const AttnShape& s, const AttnWeights& w, const AttnState& s
     }
 }
 
+// PR 3.1 (STRATA_QSA_VERIFY_SHARE): mean/anchor indexer query across M=2..9 verify rows + tail block union
+__global__ void k_qsa_verify_mean_qi(const float* __restrict__ qi, float* __restrict__ out, int n, int qw, bool anchor_only) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= qw) return;
+    if (anchor_only || n <= 1) {
+        out[i] = qi[i];
+        return;
+    }
+    float acc = 0.0f;
+    for (int m = 0; m < n; ++m) acc += qi[(size_t) m * qw + i];
+    out[i] = acc * (1.0f / (float) n);
+}
+
+// Union row 0's selected cells (< tail_lo) with all tail blocks covering [p - 4 .. p + n - 1].
+// Writes shared_ids in place into sel_ids[0..shared_n-1] and stores shared_n in *d_shared_n (CUDA-Graph capturable).
+__global__ void __launch_bounds__(256)
+k_qsa_verify_union_tail(int32_t* __restrict__ sel_ids, const int32_t* __restrict__ steps, int n, int max_out,
+                        int32_t* __restrict__ d_shared_n) {
+    __shared__ int32_t s_ids[2080];
+    __shared__ int32_t s_cnt;
+    const int t = threadIdx.x;
+    const int32_t p0 = steps[K::kStepPos];
+    const int32_t w0 = steps[K::kStepWidth];
+    const int32_t tail_lo = (p0 >= 4) ? ((p0 - 4) & ~3) : 0;
+    const int32_t tail_hi = p0 + n - 1;
+    if (t == 0) {
+        int32_t cnt = 0;
+        const int32_t lim = w0 < 2064 ? w0 : 2064;
+        for (int32_t i = 0; i < lim; ++i) {
+            const int32_t c = sel_ids[i];
+            if (c < tail_lo && cnt < 2080) s_ids[cnt++] = c;
+        }
+        for (int32_t c = tail_lo; c <= tail_hi; ++c) {
+            if (cnt < max_out && cnt < 2080) s_ids[cnt++] = c;
+        }
+        s_cnt = cnt;
+        *d_shared_n = cnt;
+    }
+    __syncthreads();
+    const int32_t cnt = s_cnt;
+    for (int32_t i = t; i < cnt; i += blockDim.x) sel_ids[i] = s_ids[i];
+}
+
+inline bool env_truthy_local(const char* name) {
+    const char* v = std::getenv(name);
+    return v && v[0] && v[0] != '0' && v[0] != 'f' && v[0] != 'F' && v[0] != 'n' && v[0] != 'N';
+}
+
+bool qsa_verify_share_anchor_only() {
+    return env_truthy_local("STRATA_QSA_VERIFY_SHARE_ANCHOR");
+}
+
 }  // namespace
+
+bool q4_elastic_ix_enabled() {
+    const char* v = std::getenv("STRATA_Q4_ELASTIC_IX");
+    if (v && v[0]) return env_truthy_local("STRATA_Q4_ELASTIC_IX");
+    return env_truthy_local("STRATA_Q4_ARCH") || env_truthy_local("STRATA_Q4_ARCH_EXACT");
+}
+
+bool qsa_verify_share_enabled() {
+    if (env_truthy_local("STRATA_EXACT") || env_truthy_local("STRATA_Q4_ARCH_EXACT") ||
+        env_truthy_local("STRATA_QSA_VERIFY_SHARE_EXACT")) {
+        return false;
+    }
+    const char* v = std::getenv("STRATA_QSA_VERIFY_SHARE");
+    if (v && v[0]) return env_truthy_local("STRATA_QSA_VERIFY_SHARE");
+    return env_truthy_local("STRATA_Q4_ARCH");
+}
 
 bool attn_set_kv_format(int fmt) {
     if (fmt < kKvFp16 || fmt > kKvSeal2 || (fmt == kKvFp8 && !K::kKvFp8Built)) return false;
@@ -454,6 +525,8 @@ bool attn_state_assign_ext_ix(const AttnShape& s, int max_ctx, void* base, uint8
     o.ix_tail = (float*) p;   p += al16((size_t) kTail * s.ixd * 4);
     o.ix_dead = (float*) p;   p += al16((size_t) s.ixd * 4);
     o.ix_block_pos = (int32_t*) p;
+    o.ix_i8 = nullptr;
+    o.ix_env = nullptr;
     std::vector<int32_t> tab(pg);
     for (size_t i = 0; i < pg; ++i) tab[i] = (int32_t) i;
     return cudaMemcpy(o.page_table, tab.data(), pg * 4, cudaMemcpyHostToDevice) == cudaSuccess;
@@ -630,6 +703,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
         fill_pos_kernel<<<(N * s.ixh + 255) / 256, 256, 0, stream>>>(sc.pos, N * s.ixh, s.ixh, pos0);
         norm_rope_rows(sc.qi, s.ixd, w.ixq_g, sc.qi, N * s.ixh, s.ixd, s.n_rot, kEps, K::rope_scaling(), sc.pos, stream);
         // 2. KV append
+        bool steps_uploaded = false;
         if (st.kv_fmt == kKvFp16) {
             const unsigned grid = (unsigned) (((size_t) N * s.kv_width() + 255) / 256);
             if (st.paged)
@@ -640,6 +714,7 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             sealkv_append_host(st.seal, sc.k, v_proj, N, pos0, s.nkv, s.hd, stream);
         } else {
             upload_steps(s, sc, N, pos0, stream);
+            steps_uploaded = true;
             kv_append_fmt(s, st, sc, sc.k, v_proj, N, sc.steps, stream);
         }
         // 3. indexer append (a window keeps what it needs to be undone)
@@ -649,9 +724,31 @@ bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, Att
             vb->n = N;
             vb->pos0 = pos0;
         }
-        indexer_append(s, w, st, sc, sc.raw, N, pos0, opt, stream);
+        indexer_append(s, w, st, sc, sc.raw, N, pos0, opt, stream, &steps_uploaded);
         // 4. selection: scores + top-k per query (HF widths in the step records)
-        upload_steps(s, sc, N, pos0, stream);
+        if (!steps_uploaded) {
+            upload_steps(s, sc, N, pos0, stream);
+            steps_uploaded = true;
+        }
+        const bool verify_share_ctx_ok = std::getenv("STRATA_QSA_VERIFY_SHARE") != nullptr || pos0 >= 32768;
+        const bool use_verify_share = (vb != nullptr) && (N >= 2 && N <= 9) && !kv_is_seal(st.kv_fmt) &&
+                                      qsa_verify_share_enabled() && verify_share_ctx_ok &&
+                                      ((uint64_t) N * K::qsa_decode_attn_scratch_floats(sc.cap + 16, q) <=
+                                       (uint64_t) sc.attn_batch * K::qsa_decode_attn_scratch_floats(sc.cap, q));
+        if (use_verify_share) {
+            const int64_t active0 = (int64_t) ((pos0 + 1) / s.ixb) + 1;
+            k_qsa_verify_mean_qi<<<(qw + 255) / 256, 256, 0, stream>>>(sc.qi, sc.attn, N, qw, qsa_verify_share_anchor_only());
+            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.attn, sc.steps, 1, sc.max_blocks, q, sc.sel_scores, stream, active0);
+            K::qsa_block_topk(sc.sel_scores, sc.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream, active0);
+            int32_t* d_shared_n = sc.sel_ids + (size_t) N * sc.cap - 1;
+            k_qsa_verify_union_tail<<<1, 256, 0, stream>>>(sc.sel_ids, sc.steps, N, sc.cap + 16, d_shared_n);
+            if (st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.q, (int64_t) N * s.nh, stream);
+            const K::QsaAttnPools pools = pools_of(st);
+            K::qsa_decode_attn_verify_shared(sc.q, pools, sc.sel_ids, d_shared_n, sc.steps, sc.cap, q, sc.attn_scratch, sc.attn, N, stream);
+            if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) N * s.nh, stream);
+            K::native_qsa_gate_apply(sc.attn, q_proj, out, N * s.nh, s.hd, stream);
+            return launch_ok(err, "attn_run");
+        }
         int dev_bw = 0;
         const bool have_dev = (cudaGetDevice(&dev_bw) == cudaSuccess);
         const bool use_bw_two_pass = have_dev && bw::qsa_fp8_on(dev_bw);
@@ -901,6 +998,26 @@ bool attn_window_dev(const AttnShape& s, const AttnWeights& w, const AttnState& 
         cudaMemcpyAsync(vb.raw, sc.raw, (size_t) n * s.ixd * 4, cudaMemcpyDeviceToDevice, stream);
         const K::QsaIndexerBuffers ib{st.ix_tail, st.ix_dead, st.ix_pooled, st.ix_block_pos};
         K::native_qsa_indexer_append_steps(sc.raw, d.steps + K::kStepPos, K::kStepCount, n, 0, w.ixk_g, kEps, ib, q, st.max_ctx, K::rope_scaling(), stream);
+        const bool verify_share_ctx_ok = std::getenv("STRATA_QSA_VERIFY_SHARE") != nullptr || st.max_ctx >= 32768;
+        const bool use_verify_share = (n >= 2 && n <= 9) && !kv_is_seal(st.kv_fmt) && qsa_verify_share_enabled() &&
+                                      verify_share_ctx_ok &&
+                                      ((uint64_t) n * K::qsa_decode_attn_scratch_floats(sc.cap + 16, q) <=
+                                       (uint64_t) sc.attn_batch * K::qsa_decode_attn_scratch_floats(sc.cap, q));
+        if (use_verify_share) {
+            k_qsa_verify_mean_qi<<<(qw + 255) / 256, 256, 0, stream>>>(sc.qi, sc.attn, n, qw, qsa_verify_share_anchor_only());
+            K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.attn, d.steps, 1, sc.max_blocks, q, sc.sel_scores, stream);
+            int dev_bw = 0;
+            const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);
+            if (!(use_bw_topk256k && gpu::bw_qsa_block_topk_256k(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, -1, sc.sel_ids, stream)))
+                K::qsa_block_topk(sc.sel_scores, d.steps, 1, sc.max_blocks, sc.cap, q, sc.sel_ids, stream);
+            int32_t* d_shared_n = sc.sel_ids + (size_t) n * sc.cap - 1;
+            k_qsa_verify_union_tail<<<1, 256, 0, stream>>>(sc.sel_ids, d.steps, n, sc.cap + 16, d_shared_n);
+            const K::QsaAttnPools pools = pools_of(st);
+            K::qsa_decode_attn_verify_shared(sc.q, pools, sc.sel_ids, d_shared_n, d.steps, sc.cap, q, sc.attn_scratch, sc.attn, n, stream);
+            if (st.kv_fmt == kKvK8V4 || st.kv_fmt == kKvQ4) K::fwht256_inplace_cuda(sc.attn, (int64_t) n * s.nh, stream);
+            K::native_qsa_gate_apply(sc.attn, q_proj, out, n * s.nh, s.hd, stream);
+            return launch_ok(err, "attn_window_dev");
+        }
         K::qsa_block_scores(st.ix_pooled, st.ix_dead, sc.qi, d.steps, n, sc.max_blocks, q, sc.sel_scores, stream);             // capacity grid (active = -1)
         int dev_bw = 0;
         const bool use_bw_topk256k = (cudaGetDevice(&dev_bw) == cudaSuccess) && bw::qsa_256k_on(dev_bw);

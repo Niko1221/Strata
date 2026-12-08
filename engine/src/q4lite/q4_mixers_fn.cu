@@ -93,7 +93,7 @@ public:
         size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
         ke_ = opt.kv_elastic;
         device_ = opt.device;
-        elastic_ix_ = (ke_ != nullptr) && bw::elastic_on(opt.device);
+        elastic_ix_ = (ke_ != nullptr) && (bw::elastic_on(opt.device) || q4_elastic_ix_enabled());
         const int kv_init_eff = std::min(opt.kv_init_cells, max_ctx_);
         const size_t attn_st_b = use_radix_ ? attn_state_bytes_paged_meta(as_, max_ctx_)
                                             : (ke_ ? (elastic_ix_ ? attn_state_bytes_ext_ix(as_, max_ctx_) : attn_state_bytes_ext(as_, max_ctx_)) : attn_state_bytes(as_, max_ctx_));

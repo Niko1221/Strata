@@ -202,4 +202,10 @@ bool attn_window_commit_tree_dev(const AttnShape& s, const AttnWeights& w, const
 bool attn_rollback(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, AttnVerifyBuf& vb, int n_keep, cudaStream_t stream,
                    std::string& err, const AttnOptions& opt = AttnOptions());
 
+// PR 3.1 feature switches (off by default when env unset -> 0.2.29 byte-identical):
+//   STRATA_Q4_ELASTIC_IX (exact): allocate/grow ix_pooled in 2 MiB KvElastic VMM chunks.
+//   STRATA_QSA_VERIFY_SHARE (fast mode only; disabled when *_EXACT=1): share anchor QSA block selection across M=2..9 verify rows.
+bool q4_elastic_ix_enabled();
+bool qsa_verify_share_enabled();
+
 }  // namespace strata::q4lite
