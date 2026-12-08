@@ -1,6 +1,7 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/core/expert_repack.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/prefill/lm_walk_rule.hpp"
 #include "strata/prefill/copy_events.hpp"
@@ -1421,6 +1422,45 @@ struct PeerPrefill {
     void *Xq_g = nullptr, *Hq_g = nullptr;
     void* fr_xq = nullptr;                // OWN-I8: peer's per-token q8_1 activations (T_max * (N/32) * 36)
     uint8_t* i8_rec = nullptr;            // OWN-I8: device launch record (i8grp::kRecBytes)
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    uint8_t* repack_stage_buf = nullptr;
+    size_t repack_stage_bytes = 0;
+
+    bool ensure_repack_stage(size_t need, std::string& err) {
+        if (need <= repack_stage_bytes && repack_stage_buf != nullptr) return true;
+        uint8_t* next = nullptr;
+        const cudaError_t e = cudaMalloc((void**) &next, need);
+        if (e != cudaSuccess || next == nullptr) {
+            err = std::string("prefill peer: repack staging allocation: ") + cudaGetErrorString(e);
+            return false;
+        }
+        if (repack_stage_buf != nullptr) cudaFree(repack_stage_buf);
+        repack_stage_buf = next;
+        repack_stage_bytes = need;
+        return true;
+    }
+#endif
+
+    void unrepack_blobs(const strata::kernels::cpu::NativeFmt& f, const uint8_t** blobs, int count,
+                        cudaStream_t stream) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+        if (!strata::core::repack::env_w32_enabled()) return;
+        if (count <= 0 || !blobs) return;
+        if (!strata::core::repack::layer_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) return;
+        const size_t raw_bytes = (size_t) strata::core::repack::raw_slot_bytes(f.d_type);
+        const size_t need = (size_t) count * raw_bytes;
+        std::string tmp_err;
+        if (!ensure_repack_stage(need, tmp_err)) {
+            std::fprintf(stderr, "%s\n", tmp_err.c_str());
+            std::exit(1);
+        }
+        (void) strata::kernels::unrepack_blobs_to_gguf(
+            f.gu_type, f.d_type, f.n_embd, f.n_ff, blobs, blobs, count, repack_stage_buf, repack_stage_bytes,
+            (void*) stream);
+#else
+        (void) f; (void) blobs; (void) count; (void) stream;
+#endif
+    }
     float *GU_g = nullptr, *H_g = nullptr, *Dm_b[2] = {};
     cudaEvent_t ev_dm[2] = {};
     bool dm_live[2] = {};
@@ -1497,6 +1537,10 @@ struct PeerPrefill {
         ctx.reset();
         up_ring.release();
         for (void* p : owned) cudaFree(p);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+        if (repack_stage_buf) { cudaFree(repack_stage_buf); repack_stage_buf = nullptr; }
+        repack_stage_bytes = 0;
+#endif
         if (ev_done) cudaEventDestroy(ev_done);
         if (s_out) cudaStreamSynchronize(s_out);
         for (cudaEvent_t e : ev_grp) if (e) cudaEventDestroy(e);
@@ -1626,6 +1670,7 @@ struct Prefill::Impl {
     const int32_t* host_res = nullptr;
     int64_t T = 0, T_max = 0;
     bool borrowed = false, borrow_spill = false;
+    const void* borrow_base = nullptr;
     cudaStream_t cs = nullptr, copy = nullptr;
     Gemm gemm;
     std::vector<void*> owned;
@@ -1743,6 +1788,72 @@ struct Prefill::Impl {
     // OWN-I8 (STRATA_EXPERT_I8=1, native_expert_i8): kI8RecBytes of device memory - the group tables of one launch (blob pointers, row bounds, the
     // group count); the layer's tokens as q8_1 rows live in fr_xq (the same rows the few-row path quantizes), its scratch is the group's GU rows
     uint8_t* i8_rec = nullptr;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    uint8_t* repack_stage_buf = nullptr;
+    size_t repack_stage_bytes = 0;
+
+    bool ensure_repack_stage(size_t need, std::string& err) {
+        if (need <= repack_stage_bytes && repack_stage_buf != nullptr) return true;
+        uint8_t* next = nullptr;
+        const cudaError_t e = cudaMalloc((void**) &next, need);
+        if (e != cudaSuccess || next == nullptr) {
+            err = std::string("prefill: repack staging allocation: ") + cudaGetErrorString(e);
+            return false;
+        }
+        if (repack_stage_buf != nullptr) cudaFree(repack_stage_buf);
+        repack_stage_buf = next;
+        repack_stage_bytes = need;
+        return true;
+    }
+#endif
+
+    void unrepack_layer_blobs(const strata::kernels::cpu::NativeFmt& f, const uint8_t** blobs, int count,
+                              cudaStream_t stream) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+        if (!strata::core::repack::env_w32_enabled()) return;
+        if ((!cache || cache->repack_mode() == 0) && (!pp || !pp->peer)) return;
+        if (count <= 0 || !blobs) return;
+        if (!strata::core::repack::layer_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff)) return;
+        const size_t raw_bytes = (size_t) strata::core::repack::raw_slot_bytes(f.d_type);
+        const size_t need = (size_t) count * raw_bytes;
+        std::string tmp_err;
+        if (!ensure_repack_stage(need, tmp_err)) {
+            std::fprintf(stderr, "%s\n", tmp_err.c_str());
+            std::exit(1);
+        }
+        (void) strata::kernels::unrepack_blobs_to_gguf(
+            f.gu_type, f.d_type, f.n_embd, f.n_ff, blobs, blobs, count, repack_stage_buf, repack_stage_bytes,
+            (void*) stream);
+#else
+        (void) f; (void) blobs; (void) count; (void) stream;
+#endif
+    }
+
+    struct ScopedRepackBorrow {
+        const void* arena_base = nullptr;
+        const void* prev_limit = nullptr;
+        ScopedRepackBorrow(const core::ExpertCache* cache, const void* borrow) {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (cache && cache->repack_mode() != 0 && borrow != nullptr) {
+                arena_base = cache->device_slot(0);
+                if (arena_base != nullptr) {
+                    prev_limit = strata::kernels::set_expert_cache_repack_limit(arena_base, borrow);
+                }
+            }
+#else
+            (void) cache; (void) borrow;
+#endif
+        }
+        ~ScopedRepackBorrow() {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (arena_base != nullptr) {
+                (void) strata::kernels::set_expert_cache_repack_limit(arena_base, prev_limit);
+            }
+#endif
+        }
+        ScopedRepackBorrow(const ScopedRepackBorrow&) = delete;
+        ScopedRepackBorrow& operator=(const ScopedRepackBorrow&) = delete;
+    };
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     // THE PROMPT ROOM's resolved counts for this layout (carve): the rule's ring, the room's first slot (past the
@@ -1954,6 +2065,11 @@ void Prefill::release() {
     if (impl_->fr_rec) cudaFree(impl_->fr_rec);
     if (impl_->fr_scr) cudaFree(impl_->fr_scr);
     if (impl_->i8_rec) cudaFree(impl_->i8_rec);
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (impl_->repack_stage_buf) { cudaFree(impl_->repack_stage_buf); impl_->repack_stage_buf = nullptr; }
+    impl_->repack_stage_bytes = 0;
+#endif
+    impl_->borrow_base = nullptr;
     if (impl_->kv_copy) cudaStreamDestroy(impl_->kv_copy);
     if (impl_->ple_copy) (void) cudaStreamDestroy(impl_->ple_copy);
     if (impl_->ple_raw_free) (void) cudaEventDestroy(impl_->ple_raw_free);
@@ -2674,6 +2790,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     m.T_max = chunk;
     m.borrowed = borrow != nullptr;
     m.borrow_spill = m.borrowed && borrow_spill;
+    m.borrow_base = borrow;
     bool ok = true;
     // one-time: events, the stager, the host buffers (for the largest chunk), the identity page table
     for (int i = 0; i < ring_cap(); ++i) {
@@ -3167,6 +3284,7 @@ bool Prefill::relayout(int64_t chunk, void* borrow, uint64_t borrow_bytes, std::
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    m.borrow_base = borrow;
     return true;
 }
 
@@ -4454,6 +4572,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     const int64_t forced = hand_in_ == nullptr ? std::exchange(force_chunk_, 0) : 0;
     const bool forced_single = force_single_, forced_planned = force_planned_;
     Impl& m = *impl_;
+    const Impl::ScopedRepackBorrow repack_borrow_guard(m.cache, m.borrow_base);
     const core::OnDevice on_device(m.device);
     // the stall report asks this stream (the one the waits below block on) whether its work is done (#5718 follow-up)
     const core::WatchedStream watched("the prompt's GPU work", (void*) m.cs, m.device);
@@ -6354,6 +6473,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 fused::want_dm_f16(pf_dm16() && rows_cpu == 0 && !peer_now && ((reinterpret_cast<uintptr_t>(m.shared) | reinterpret_cast<uintptr_t>(m.bo)) & 15) == 0);
                                 const auto& f = lay.fmt[(size_t) l];
                                 const fused::NativeGeom ng{f.gu_type, f.d_type, f.gu_row, f.d_row, f.up_off, f.down_off};
+                                if (lay.native) m.unrepack_layer_blobs(f, blob, b.e1 - b.e0, m.cs);
                                 if (wb) {
                                     wb->e0 = b.e0;
                                     wb->e1 = b.e1;
@@ -7185,7 +7305,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             static const bool ws_dbg = std::getenv("STRATA_DBG_NAN") != nullptr;
                             const double ws_u = n > 0 ? (double) rows_local / (double) n : 0.0;
                             if (ws::mode() != 0 && m.xoff_dev != nullptr && m.ws_chunks != nullptr && n > 0 && !ws_dbg &&
-                                lay.native && m.cache != nullptr && m.host_res != nullptr && !wmma_l &&
+                                lay.native && m.cache != nullptr && m.cache->repack_mode() == 0 && m.host_res != nullptr && !wmma_l &&
                                 !mmq_plan().direct[(size_t) l] && lay.fmt[(size_t) l].up_off == mmq_gub / 2 &&
                                 order_peer.empty() && rows_cpu == 0 && rows_local == T * K && !m.fused_bufs && m.group_cap == 0 &&
 #ifdef STRATA_WITH_LOOP
@@ -7423,7 +7543,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                             pgg.n = (int) q + 1;
                                             if (psl >= 0) pgg_slots[pgg_nslots++] = psl;
                                         } else if (lay.native) {
-                                            mmq::gather_native(bd, bd + f.up_off, mmq_gub / 2, bd + f.down_off, mmq_db,
+                                            const uint8_t* ub = bd;
+                                            P.unrepack_blobs(f, &ub, 1, ps);
+                                            mmq::gather_native(ub, ub + f.up_off, mmq_gub / 2, ub + f.down_off, mmq_db,
                                                                P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
                                         } else {
                                             mmq::gather_strata_q2(bd, P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
@@ -7434,6 +7556,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         }
                                     }
                                     if (pgg_now && pgg.n > 0) {
+                                        if (lay.native) P.unrepack_blobs(f, pgg.blob, pgg.n, ps);
                                         if (!mmq::gather_native_group(pgg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, P.grp_gu,
                                                                       mmq_gub, P.grp_d, mmq_db, ps, f.tail_off, nullptr, MMQ_TAIL)) {
                                             for (int i = 0; i < pgg.n; ++i) {
@@ -7464,6 +7587,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const int b = (int) (g2 & 1);
                                     if (P.dm_live[b]) cudaStreamWaitEvent(ps, P.ev_dm[b], 0);   // its last rows have left
                                     if (peer_i8) {
+                                        if (lay.native && !i8_few) P.unrepack_blobs(f, pblob, ngx, ps);
                                         uint8_t rec_h[strata::prefill::i8grp::kRecBytes] = {};
                                         for (int i = 0; i < ngx; ++i) {
                                             const unsigned long long ptr = (unsigned long long) (uintptr_t) pblob[i];
@@ -7578,10 +7702,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     const int32_t e = order_peer[j];
                                     const uint8_t* bd = P.peer->slot_ptr(l, e);
                                     const size_t q = j % MMQ_GROUP;
-                                    if (lay.native)
-                                        mmq::gather_native(bd, bd + f.up_off, mmq_gub / 2, bd + f.down_off, mmq_db,
+                                    if (lay.native) {
+                                        const uint8_t* ub = bd;
+                                        P.unrepack_blobs(f, &ub, 1, ps);
+                                        mmq::gather_native(ub, ub + f.up_off, mmq_gub / 2, ub + f.down_off, mmq_db,
                                                            P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
-                                    else
+                                    } else
                                         mmq::gather_strata_q2(bd, P.grp_gu + q * mmq_gub, P.grp_d + q * mmq_db, ps);
                                     if (q + 1 < MMQ_GROUP && j + 1 < n) continue;
                                     const size_t j0 = j - q, g2 = j0 / MMQ_GROUP;
@@ -7759,7 +7885,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                         // STRATA_MMQ_DIRECT=1: a resident expert with guard room in its slot is not gathered - the
                         // group's pointer tables give MMQ each expert's own address (group position q), the others are
                         // gathered at compact positions c = 0..ns-1 of the group buffers, as before (same bytes)
-                        const bool direct = use_mmq && lay.native && m.cache && mmq_plan().direct[(size_t) l] && !wmma_l;
+                        const bool direct = use_mmq && lay.native && m.cache && m.cache->repack_mode() == 0 && mmq_plan().direct[(size_t) l] && !wmma_l;
                         mmq::WeightTab tgu, td;
                         mmq::GuardTab gd;
                         int ns = 0;
@@ -7781,8 +7907,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // (the rows of an MMQ gate/up output, unused here: 5,120 bytes a row against the 720 + a few bytes of H that this needs)
                                 int64_t i8_nr = 0;
                                 int i8_ne = 0;
+                                strata::prefill::i8grp::Group g8_run = g8;
+                                if (lay.native && (!i8_few || (m.pp && m.pp->peer))) {
+                                    m.unrepack_layer_blobs(f, g8_run.blob + g8_run.first, g8_run.n - g8_run.first, m.cs);
+                                }
                                 pt.mark(kPfGemmGU, cs);
-                                if (!strata::prefill::i8grp::run(i8_L, g8, order.data(), m.off.data(), m.cnt.data(),
+                                if (!strata::prefill::i8grp::run(i8_L, g8_run, order.data(), m.off.data(), m.cnt.data(),
                                                                  // TUNE-0216: the record is written by a one-block kernel that takes it as its argument (native_expert_i8_put_record),
                                                                  // not copied up: a host-to-device copy on the compute stream queued behind the streamed experts' copies in the
                                                                  // copy engine, so every group's launch waited for the experts in flight and copies and products ran one after the
@@ -7811,6 +7941,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             } else
 #endif
                             // NVFP4: each expert's scales go next to its group slot in the same launch
+                            if (lay.native) m.unrepack_layer_blobs(f, gg.blob + gg.first, gg.n - gg.first, m.cs);
                             if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
                                                           m.grp_d, mmq_db, m.cs, f.tail_off,
                                                           f.tail_off ? m.grp_tail : nullptr, zero)) {
@@ -7860,6 +7991,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 }
                                 fz_b.e0 = (int) fz_j0;
                                 fz_b.e1 = (int) (j + 1);
+                                if (lay.native) m.unrepack_layer_blobs(lay.fmt[(size_t) l], fz_b.blob, fz_b.e1 - fz_b.e0, m.cs);
                                 pt.mark(kPfGemmGU, cs);
                                 fused::want_dm_f16(false);
                                 // Expose FP16 layer inputs (m.mixed_h) to native_h11p_kernel (STRATA_PF_F16=2) on staged partial-cache discrete gfx11
@@ -7941,9 +8073,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                     } else
 #endif
                                     // NVFP4: this expert's scales go next to its group slot in the same launch
-                                    mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off,
+                                    const uint8_t* ub = blob_dev;
+                                    m.unrepack_layer_blobs(f, &ub, 1, m.cs);
+                                    mmq::gather_native(ub, ub + f.up_off, mmq_gub / 2, ub + f.down_off,
                                                        mmq_db, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs,
-                                                       f.tail_off ? blob_dev + f.tail_off : nullptr,
+                                                       f.tail_off ? ub + f.tail_off : nullptr,
                                                        f.tail_off ? m.grp_tail + q * 4 : nullptr, last_of_group ? MMQ_TAIL : 0);
                                 } else {
                                     mmq::gather_strata_q2(blob_dev, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, m.cs);
@@ -8088,7 +8222,9 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                         fr_q_done = true;
                                     }
                                     uint8_t* rec = m.fr_rec + j * kFewRowsRecBytes;
-                                    fewrows_record(rec, blob_dev, (int) fne, (int) fo0, m.cs);
+                                    const uint8_t* ub = blob_dev;
+                                    m.unrepack_layer_blobs(f, &ub, 1, m.cs);
+                                    fewrows_record(rec, ub, (int) fne, (int) fo0, m.cs);
                                     const strata::kernels::NativeExpertLayout FL =
                                         strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
                                     pt.mark(kPfGemmGU, cs);
@@ -8104,11 +8240,13 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                 // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                                 const auto& f = lay.fmt[(size_t) l];
                                 constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
-                                strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                const uint8_t* ub = blob_dev;
+                                m.unrepack_layer_blobs(f, &ub, 1, m.cs);
+                                strata::kernels::iq_dequant_gu_f16(f.gu_type, ub, ub + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs,
-                                                                   (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
-                                                                (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                                                   (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (ub + f.tail_off) : nullptr);
+                                strata::kernels::iq_dequant_f16(f.d_type, ub + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs,
+                                                                (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (ub + f.tail_off) + 2 : nullptr);
                             } else {
                                 blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                             }
@@ -9269,6 +9407,7 @@ bool Prefill::run_multi(const std::vector<Seg>& segs, std::string& err) {
 bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<LmSub>* given_super, std::string& err) {
     err.clear();
     Impl& m = *impl_;
+    const Impl::ScopedRepackBorrow repack_borrow_guard(m.cache, m.borrow_base);
     const core::OnDevice on_device(m.device);
     const core::ModelGeometry& g = *m.g;
     // the session of segment i on THIS stage: the segment's own (stage depth `depth`), else this stage's main session
@@ -9720,11 +9859,13 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     if (lay.native) {
                         const auto& f = lay.fmt[(size_t) l];
                         constexpr int kNvfp4 = (int) strata::quant::Type::NVFP4;
-                        strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                        const uint8_t* ub = blob_dev;
+                        m.unrepack_layer_blobs(f, &ub, 1, cs);
+                        strata::kernels::iq_dequant_gu_f16(f.gu_type, ub, ub + f.up_off, f.n_ff, f.n_embd,
                                                            m.dq_gu[dq], cs,
-                                                           (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) : nullptr);
-                        strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
-                                                        (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (blob_dev + f.tail_off) + 2 : nullptr);
+                                                           (f.gu_type == kNvfp4 && f.tail_off) ? (const float*) (ub + f.tail_off) : nullptr);
+                        strata::kernels::iq_dequant_f16(f.d_type, ub + f.down_off, f.n_embd * f.n_ff, m.dq_d[dq], cs,
+                                                        (f.d_type == kNvfp4 && f.tail_off) ? (const float*) (ub + f.tail_off) + 2 : nullptr);
                     } else {
                         blob_dequant_f16(blob_dev, m.dq_gu[dq], m.dq_d[dq], cs);
                     }
@@ -9763,6 +9904,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 fb.e0 = 0;
                 fb.e1 = ngx;
                 for (int i = 0; i < ngx; ++i) fb.blob[i] = fz_blob[i];
+                if (lay.native) m.unrepack_layer_blobs(lay.fmt[(size_t) l], fb.blob, ngx, cs);
                 fused::want_dm_f16(false);
                 fused::p1a_input(lb.mixed_h, m.H_bytes);
                 if (lm_fp4) fp4_tc::experts(fb, fz_geom, ngx, gp.nr, m.GU, lb.xa, d_row_tok + gp.r0, m.H, m.Dm, cs);
@@ -9797,6 +9939,7 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                     cudaStreamWaitEvent(cs, m.copied[gg_wait], 0);
                 }
                 pt.mark(kPfDequant, cs);
+                if (lay.native) m.unrepack_layer_blobs(f, gg.blob + gg.first, gg.n - gg.first, cs);
                 if (!mmq::gather_native_group(gg, f.up_off, mmq_gub / 2, f.down_off, mmq_db, m.grp_gu, mmq_gub,
                                               m.grp_d, mmq_db, cs, 0, nullptr, MMQ_TAIL)) {
                     for (int i = gg.first; i < gg.n; ++i) {
@@ -9819,7 +9962,9 @@ bool Prefill::lm_run(const std::vector<Seg>& segs, int depth, const std::vector<
                 pt.mark(kPfDequant, cs);
                 if (lay.native) {
                     const auto& f = lay.fmt[(size_t) l];
-                    mmq::gather_native(blob_dev, blob_dev + f.up_off, mmq_gub / 2, blob_dev + f.down_off, mmq_db,
+                    const uint8_t* ub = blob_dev;
+                    m.unrepack_layer_blobs(f, &ub, 1, cs);
+                    mmq::gather_native(ub, ub + f.up_off, mmq_gub / 2, ub + f.down_off, mmq_db,
                                        m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, cs);
                 } else {
                     mmq::gather_strata_q2(blob_dev, m.grp_gu + q * mmq_gub, m.grp_d + q * mmq_db, cs);

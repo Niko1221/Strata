@@ -29,6 +29,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 
@@ -217,14 +218,22 @@ bool vec4_combine_supported(const float* parts, const float* shared, const float
     return k == KU && n_embd > 0 && (n_embd & 3) == 0 &&
            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
 }
+bool moe_hits_vec4_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_MOE_HITS_VEC4");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
 template<bool ZADD, bool GATED>
 void launch_combine(const float* parts, const float* weights, const float* shared, float* output,
                     int64_t n_embd, int64_t k, int n_tok, cudaStream_t s, const float* sg = nullptr) {
     // 0.1.75.1 ran the zero-add / gated combines on the scalar kernel; their vec4 forms are #8211 parts (opt-in, strata/core/nv8211.hpp)
     if (vec4_combine_supported(parts, shared, output, n_embd, k) && (!GATED || shared != nullptr) &&
-        ((!ZADD && !GATED) || strata::nv8211_current())) {
+        ((!ZADD && !GATED) || strata::nv8211_current() || (ZADD && moe_hits_vec4_on()))) {
         const int64_t n4 = n_embd >> 2;
-        launch_pdl(combine_k_vec4<ZADD, GATED>, dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), dim3(128), 0, s,
+        const unsigned bs = (!strata::nv8211_current() && ZADD && GATED) ? 64u : 128u;
+        launch_pdl(combine_k_vec4<ZADD, GATED>, dim3(unsigned((n4 + bs - 1) / bs), (unsigned) n_tok), dim3(bs), 0, s,
                    reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
                    reinterpret_cast<float4*>(output), n4, sg);
     } else {

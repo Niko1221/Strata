@@ -538,6 +538,9 @@ public:
 
 private:
     RemoteExpertOpt* remote_opt_ = nullptr;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    void prepare_repack_sh9(cudaStream_t cs);
+#endif
     bool capture(int T, std::string& err);
     // batch windows (see init_slots)
     std::vector<SessionState*> slots_;

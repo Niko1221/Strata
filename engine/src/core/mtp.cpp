@@ -446,6 +446,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     if (shared == nullptr) {
         native_experts_ = false;
         expert_layout_ = strata::kernels::NativeExpertLayout{};
+        expert_layout_.repack_hint = -1;
         expert_blob_bytes_ = strata::kernels::cpu::BLOB;
         if (std::ifstream em(rt_dir + "/experts.txt"); em) {
             std::string fmt;
@@ -477,6 +478,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                     return false;
                 }
                 expert_layout_ = strata::kernels::native_expert_layout(gu_type, d_type, g.n_embd, g.n_ff);
+                expert_layout_.repack_hint = -1;
                 if (f_blob > 0 && f_blob != expert_layout_.bytes) {
                     err = "mtp: experts.txt blob_bytes (" + std::to_string(f_blob) + ") does not match layout (" +
                           std::to_string(expert_layout_.bytes) + ")";
