@@ -120,6 +120,7 @@ struct InkVulkanRunner {
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
+    bool use_candidates = false;  // top-128 candidate rows instead of full logits rows (forward_batch_cand)
     bool kv_is_fp8 = false;
     bool draft_user_on = false;   // --draft on / STRATA_INK_DRAFTER=dflash2: asked for by name (never vetoed, never cut to plain steps)
     std::vector<uint8_t> df2_slot_off;   // per slot: the prompt is long, the drafter is not fed (hint_prompt_len)
@@ -672,11 +673,14 @@ struct InkVulkanRunner {
             b_pf_k_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
             b_pf_v_f16 = m5.use_untracked_scratch ? cx->alloc_untracked(pf_kv_b) : cx->alloc(pf_kv_b);
         }
-        if (m5.active && m5.use_candidates) {
+        // Candidate rows: the M5 Max config, and any device whose logits live in unmapped VRAM, where reading a full
+        // 200058-float row back costs a staged transfer per step (2.3 ms on an RTX 5060 Ti over TB4).
+        use_candidates = (m5.active && m5.use_candidates) || b_logits.ptr == nullptr;
+        if (use_candidates) {
             auto al = [&](size_t nb) { return m5.use_untracked_scratch ? cx->alloc_untracked(nb) : cx->alloc(nb); };
-            b_top128_part_id  = al(64ul * 16ul * 32ul * sizeof(int32_t));
-            b_top128_part_val = al(64ul * 16ul * 32ul * sizeof(float));
-            b_top128_part_fin = al(64ul * 16ul);
+            b_top128_part_id  = cx->alloc_device(64ul * 16ul * 128ul * sizeof(int32_t));
+            b_top128_part_val = cx->alloc_device(64ul * 16ul * 128ul * sizeof(float));
+            b_top128_part_fin = cx->alloc_device(64ul * 16ul);
             b_top128_id       = al(64ul * 128ul * sizeof(int32_t));
             b_top128_val      = al(64ul * 128ul * sizeof(float));
             b_top128_fin      = al(64ul);
