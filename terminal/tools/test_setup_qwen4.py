@@ -1313,5 +1313,220 @@ class VisionNeverBlocks(unittest.TestCase):
                 self.assertTrue(row["vision"], model)                                                       # the Mac engine reads pictures on all three tiers (tested): the install keeps them on
 
 
+class StandaloneMtpSidecar(unittest.TestCase):
+    """Explicit standalone MTP sidecar selection, packing, caching, refresh protection, validation, and precedence (#8644)."""
+
+    def _run_gguf(self, *, tools=("split", "mtp", "qwen4_mtp_rt"), env=None, **kw):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            fake_root = root / "src"
+            (fake_root / "tools").mkdir(parents=True)
+            if "split" in tools:
+                (fake_root / qwen4_family.GGUF_SPLIT_TOOL).write_text("# fake", encoding="utf-8")
+            if "qwen4_mtp_rt" in tools:
+                (fake_root / qwen4_family.GGUF_MTP_FILE_TOOL).write_text("# fake", encoding="utf-8")
+            for step in ("mtp_fetch", "mtp_pack", "mtp_rt"):
+                if "mtp" in tools:
+                    (fake_root / "tools" / f"{step}.py").write_text("# fake", encoding="utf-8")
+            model = kw.pop("model", "UD-Q4_K_XL")
+            seed = kw.pop("seed", ())
+            written, says, ran, downloaded = {}, [], [], []
+            gpu = {"index": 0, "name": "Test card", "vram_gb": kw.pop("vram_gb", 24.0), "count": 1, "arch": "86"}
+            a = ns(model=model, context=65536, models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=None, resident_budget_gib=None, low_ram=None,
+                   backend="cuda", gpu=None, host=None, api_key=None, browser=None, no_start=True, **kw)
+            eng = root / "engine"
+            eng.mkdir()
+            (eng / setup.VEXE).write_bytes(b"vision")
+            if "shards" in seed:
+                folder0 = root / "models" / "qwen4-35b-a3b"
+                folder0.mkdir(parents=True, exist_ok=True)
+                files0 = qwen4_family.gguf_files(model)
+                for r in ("shard1", "shard2"):
+                    (folder0 / files0[r][0].rsplit("/", 1)[-1]).write_bytes(BLOB)
+
+            def fake_download(url, dst, what=None, **k):
+                downloaded.append(url)
+                Path(dst).parent.mkdir(parents=True, exist_ok=True)
+                Path(dst).write_bytes(BLOB)
+
+            def fake_run(cmd, *x, **y):
+                ran.append([str(c) for c in cmd])
+                tool = Path(next(str(c) for c in cmd if str(c).endswith(".py"))).name
+                out = Path(str(cmd[cmd.index("--out") + 1]))
+                if tool == "qwen4_split_gguf.py":
+                    out.write_bytes(b"trunk")
+                elif tool == "iq_pack.py":
+                    (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+                    (out / "tokenizer" / "vocab.json").write_text("{}", encoding="utf-8")
+                    (out / "native_experts.txt").write_text("x", encoding="utf-8")
+                elif tool in ("qwen4_mtp_rt.py", "mtp_rt.py"):
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "dense.bin").write_bytes(b"rt")
+                elif tool == "mtp_fetch.py":
+                    out.mkdir(parents=True, exist_ok=True)
+                    (out / "mtp-manifest.json").write_text("{}", encoding="utf-8")
+                elif tool == "mtp_pack.py":
+                    out.write_bytes(b"packed")
+
+            patches = dict(say=lambda *x, **y: says.append(" ".join(map(str, x))), ok=lambda t="": says.append("ok " + t), warn=lambda t="", *x: says.append("warn " + t), step=lambda *x: None,
+                           pip_install=lambda *x, **y: None, runtime_packages=lambda: [], engine_step=lambda *x, **y: (None, eng, {"version": "9"}, [], gpu, "none"),
+                           data_folder_for=lambda a: (root / "data", False), free_gb=lambda p: 1000.0, home=lambda: root, ROOT=fake_root, run=fake_run, download=fake_download,
+                           write_setup_config=lambda path, cfg, *x, **y: written.update(path=path, cfg=cfg), write_run_script=lambda *x, **y: Path("run.sh"),
+                           engine_exe=lambda e: "component:strata-q4-lite", run_tag=lambda a, family, fam, model: fam["tag"] + model.lower(),
+                           hy4_pc=lambda g, r: (g.get("vram_gb"), float(r), False), explicit_args=lambda a: [], qwen4_backend=lambda *x, **y: "cuda",
+                           refresh_draft_vocab=lambda rt, *x, **y: None)
+            unpinned = {r: (v[0], None, None) for r, v in qwen4_family.gguf_files(model).items()}
+            _kind = qwen4_family.gguf_ple_kind(model)
+            ple_row = {_kind: qwen4_family.GGUF_PLE_SHARDS[_kind][:1] + (None, None) + qwen4_family.GGUF_PLE_SHARDS[_kind][3:]}
+            quant_row = {"shard1": unpinned["shard1"]}
+            env_patch = {"STRATA_SOURCE": "huggingface", **(env or {})}
+            with mock.patch.multiple(setup, **patches), mock.patch.dict(os.environ, env_patch), \
+                    mock.patch.dict(qwen4_family.GGUF_FILES, unpinned if model == qwen4_family.GGUF_BUILD else {k: v for k, v in unpinned.items() if k != "shard1"}), \
+                    mock.patch.dict(qwen4_family.GGUF_QUANTS[model], quant_row), mock.patch.dict(qwen4_family.GGUF_PLE_SHARDS, ple_row), qwen4_switch(False):
+                if not env or qwen4_family.MTP_SIDECAR_ENV not in env:
+                    os.environ.pop(qwen4_family.MTP_SIDECAR_ENV, None)
+                rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, 64, None)
+            return rc, written, says, ran, downloaded, root
+
+    def test_cli_gguf_sidecar_packs_via_qwen4_mtp_rt_and_skips_bf16_and_deferral(self):
+        with tempfile.TemporaryDirectory() as sd:
+            sidecar = Path(sd) / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+            sidecar.write_bytes(b"GGUF\x03\x00\x00\x00payload")
+            rc, w, says, ran, _, root = self._run_gguf(seed=("shards",), mtp_sidecar=str(sidecar))
+            self.assertEqual(rc, 0)
+            tools = [Path(c[1]).name for c in ran]
+            self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py", "qwen4_mtp_rt.py"])
+            pack_cmd = ran[2]
+            self.assertEqual(pack_cmd[pack_cmd.index("--gguf") + 1], str(sidecar))
+            self.assertEqual(pack_cmd[pack_cmd.index("--experts") + 1], "native")
+            want_rt = root / "models" / "qwen4-35b-a3b" / qwen4_family.GGUF_MTP_RT_SIDECAR
+            self.assertEqual(w["cfg"][qwen4_family.MTP_CONFIG_KEY], str(want_rt))
+            self.assertEqual(w["cfg"][qwen4_family.MTP_MODE_KEY], "auto")
+            self.assertEqual(w["cfg"][qwen4_family.MTP_SIDECAR_CONFIG_KEY], str(sidecar))
+
+    def test_safetensors_sidecar_packs_with_q8_0_experts(self):
+        import struct
+        with tempfile.TemporaryDirectory() as sd:
+            sf = Path(sd) / "mtp-custom.safetensors"
+            hdr = json.dumps({"mtp.fc_embedding.weight": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode("utf-8")
+            sf.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 4)
+            rc, w, _, ran, _, _ = self._run_gguf(mtp_sidecar=str(sf))
+            self.assertEqual(rc, 0)
+            pack_cmd = next(c for c in ran if Path(c[1]).name == "qwen4_mtp_rt.py")
+            self.assertEqual(pack_cmd[pack_cmd.index("--safetensors") + 1], str(sf))
+            self.assertEqual(pack_cmd[pack_cmd.index("--experts") + 1], "q8_0")
+            self.assertEqual(w["cfg"][qwen4_family.MTP_SIDECAR_CONFIG_KEY], str(sf))
+
+    def test_prebuilt_rt_dir_used_directly_without_packing_or_mutation(self):
+        with tempfile.TemporaryDirectory() as sd:
+            rt = Path(sd) / "my-mtp-1207-rt"
+            rt.mkdir()
+            (rt / "dense.bin").write_bytes(b"prepacked")
+            rc, w, _, ran, _, _ = self._run_gguf(mtp_sidecar=str(rt))
+            self.assertEqual(rc, 0)
+            tools = [Path(c[1]).name for c in ran]
+            self.assertEqual(tools, ["qwen4_split_gguf.py", "iq_pack.py"])
+            self.assertEqual(w["cfg"][qwen4_family.MTP_CONFIG_KEY], str(rt))
+            self.assertEqual(w["cfg"][qwen4_family.MTP_SIDECAR_CONFIG_KEY], str(rt))
+            self.assertEqual(sorted(p.name for p in rt.iterdir()), ["dense.bin"])
+
+    def test_sidecar_repacks_when_swapped_and_skips_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            prep = root / "prep"
+            prep.mkdir()
+            fake_root = root / "src"
+            (fake_root / "tools").mkdir(parents=True)
+            (fake_root / qwen4_family.GGUF_MTP_FILE_TOOL).write_text("# fake", encoding="utf-8")
+            s1 = root / "mtp-1204.gguf"
+            s2 = root / "mtp-1207.gguf"
+            s1.write_bytes(b"GGUF\x03\x00\x00\x00v1")
+            s2.write_bytes(b"GGUF\x03\x00\x00\x00v2")
+            calls = []
+
+            def fake_run(cmd, *x, **y):
+                calls.append(cmd)
+                out = Path(cmd[cmd.index("--out") + 1])
+                out.mkdir(parents=True, exist_ok=True)
+                (out / "dense.bin").write_bytes(b"rt")
+
+            with mock.patch.multiple(setup, ROOT=fake_root, run=fake_run, say=lambda *x, **y: None, refresh_draft_vocab=lambda rt, *x, **y: None):
+                rt1 = setup.qwen4_gguf_sidecar_mtp_rt(prep, s1, "gguf")
+                rt1_again = setup.qwen4_gguf_sidecar_mtp_rt(prep, s1, "gguf")
+                rt2 = setup.qwen4_gguf_sidecar_mtp_rt(prep, s2, "gguf")
+            self.assertEqual(rt1, rt1_again)
+            self.assertEqual(rt1, rt2)
+            self.assertEqual(len(calls), 2)
+            self.assertIn(str(s1), calls[0])
+            self.assertIn(str(s2), calls[1])
+
+    def test_precedence_off_beats_cli_beats_env_beats_gguf_file(self):
+        with tempfile.TemporaryDirectory() as sd:
+            d = Path(sd)
+            rt_cli, rt_env, rt_own = d / "rt-cli", d / "rt-env", d / "rt-own"
+            for r in (rt_cli, rt_env, rt_own):
+                r.mkdir()
+                (r / "dense.bin").write_bytes(b"rt")
+            rc, w, _, ran, _, _ = self._run_gguf(mtp="off", mtp_sidecar=str(rt_cli), env={qwen4_family.MTP_SIDECAR_ENV: str(rt_env)})
+            self.assertEqual(rc, 0)
+            self.assertNotIn(qwen4_family.MTP_CONFIG_KEY, w["cfg"])
+            self.assertNotIn(qwen4_family.MTP_SIDECAR_CONFIG_KEY, w["cfg"])
+            self.assertFalse(any("mtp" in Path(c[1]).name for c in ran))
+            rc, w, _, _, _, _ = self._run_gguf(mtp_sidecar=str(rt_cli), env={qwen4_family.MTP_SIDECAR_ENV: str(rt_env)})
+            self.assertEqual(w["cfg"][qwen4_family.MTP_CONFIG_KEY], str(rt_cli))
+            rc, w, _, ran, _, _ = self._run_gguf(env={qwen4_family.MTP_SIDECAR_ENV: str(rt_env)})
+            self.assertEqual(w["cfg"][qwen4_family.MTP_CONFIG_KEY], str(rt_env))
+            self.assertFalse(any("mtp_fetch" in Path(c[1]).name for c in ran))
+            own_dir = d / "own-model"
+            own_dir.mkdir()
+            (own_dir / qwen4_family.GGUF_FILES["shard1"][0]).write_bytes(BLOB)
+            (own_dir / qwen4_family.GGUF_FILES["shard2"][0]).write_bytes(BLOB)
+            (own_dir / qwen4_family.GGUF_FILES["mmproj"][0]).write_bytes(BLOB)
+            own_gguf_mtp = d / "own-mtp.gguf"
+            own_gguf_mtp.write_bytes(b"GGUF\x03\x00\x00\x00own")
+            rc, w, _, ran, _, _ = self._run_gguf(gguf_dir=str(own_dir), gguf_file=[f"mtp={own_gguf_mtp}"])
+            self.assertEqual(rc, 0)
+            pack_cmd = next(c for c in ran if Path(c[1]).name == "qwen4_mtp_rt.py")
+            self.assertEqual(pack_cmd[pack_cmd.index("--gguf") + 1], str(own_gguf_mtp))
+
+    def test_invalid_sidecar_fails_before_download_and_cli_help_lists_flag(self):
+        with tempfile.TemporaryDirectory() as sd:
+            missing = Path(sd) / "no-such-mtp.gguf"
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                with self.assertRaises(SystemExit):
+                    self._run_gguf(mtp_sidecar=str(missing))
+            self.assertIn("does not exist", fail.call_args[0][0])
+            bad_strata = Path(sd) / "wrong.strata"
+            bad_strata.write_bytes(b"STRATA\x00\x01")
+            with mock.patch.object(setup, "fail", side_effect=SystemExit(1)) as fail:
+                with self.assertRaises(SystemExit):
+                    self._run_gguf(mtp_sidecar=str(bad_strata))
+            self.assertIn("not a .strata file", fail.call_args[0][0])
+        r = subprocess.run([sys.executable, str(HERE.parent / "setup.py"), "--family", "qwen4-35b-a3b", "--help"], capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("--mtp-sidecar", r.stdout)
+
+    def test_strata_build_accepts_explicit_sidecar_skips_refresh_and_clears_when_off(self):
+        with tempfile.TemporaryDirectory() as sd:
+            custom = Path(sd) / qwen4_family.MTP_FILE
+            custom.write_bytes(BLOB)
+            custom.with_name(qwen4_family.MTP_FILE + ".done").write_text(
+                "sha256 " + qwen4_family.FILES_EARLIER[qwen4_family.MTP_FILE][0], encoding="utf-8"
+            )
+            with mock.patch.object(setup, "qwen4_refresh_sidecar", side_effect=AssertionError("must not refresh explicit sidecar")):
+                rc, w, _, fetched, _ = Install.run_install(Install(), mtp_sidecar=str(custom))
+            self.assertEqual(rc, 0)
+            self.assertEqual(w["cfg"][qwen4_family.MTP_CONFIG_KEY], str(custom))
+            self.assertEqual(w["cfg"][qwen4_family.MTP_SIDECAR_CONFIG_KEY], str(custom))
+            self.assertNotIn(qwen4_family.MTP_FILE, fetched)
+            # qwen4_off_cleaner drops qwen4_mtp_sidecar both on --mtp off and when returning to pinned default
+            cfg = {"arch": qwen4_family.ARCH, qwen4_family.MTP_CONFIG_KEY: str(custom), qwen4_family.MTP_SIDECAR_CONFIG_KEY: str(custom)}
+            setup.qwen4_off_cleaner(ns(mtp="off", loop=None), False, sidecar_used=False)(cfg)
+            self.assertNotIn(qwen4_family.MTP_SIDECAR_CONFIG_KEY, cfg)
+            cfg2 = {"arch": qwen4_family.ARCH, qwen4_family.MTP_CONFIG_KEY: str(custom), qwen4_family.MTP_SIDECAR_CONFIG_KEY: str(custom)}
+            setup.qwen4_off_cleaner(ns(mtp=None, loop=None), False, sidecar_used=False)(cfg2)
+            self.assertNotIn(qwen4_family.MTP_SIDECAR_CONFIG_KEY, cfg2)
+
+
 if __name__ == "__main__":
     unittest.main()

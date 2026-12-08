@@ -896,7 +896,7 @@ except the thinking default (off) and the memory tier (chosen for your computer 
 | `--mtp FILE --spec mtp (Mac)` | the Metal engine takes the MTP sidecar like the CUDA and HIP ones since its command line was aligned (L32-METAL f9fbc1d186): --mtp FILE --spec mtp --spec-adaptive, only when its --info FILE --kv says mtp=1; a Mac keeps the whole model in memory: no tiers, no pictures | engine-flag | default |
 
 
-## Qwen4-35B-A3B options (20)
+## Qwen4-35B-A3B options (22)
 
 These are command-line options and variables of `strata launch` and setup, not engine variables. Nothing here is on unless you ask,
 except the build and the PLE table (chosen for your computer), pictures and the MTP sidecar (on by default; `--mtp off` and `--vision off` leave them out).
@@ -924,4 +924,6 @@ The engine flags named here are provisional until the engine's own list is final
 | `--effort off/low/high/xhigh (setup)` | setup's thinking effort of Qwen4-35B-A3B: written to the run config key `effort` (and the plain `thinking` switch beside it); the launcher's --effort is the same setting | setup-flag | default |
 | `--loop on/off (setup)` | Counts where qwen4_family.LOOP_READY says so (the Unsloth UD-Q4_K_XL build: NVIDIA and Mac; coming on AMD). setup's Loop choice for Qwen4-35B-A3B: on fetches Qwen4-35B-A3B-Loop.safetensors (147 MB) and writes the run config key `qwen4_loop` and the engine's loop flags (--loop-adapter, --loop-passes, --loop-coda); off (the default) fetches and writes nothing | setup-flag | opt-in |
 | `--ple q4/q8 (setup)` | setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple) | setup-flag | default |
+| `--mtp-sidecar PATH (setup)` | setup's explicit standalone MTP sidecar for Qwen4-35B-A3B so an updated or custom drafter can be selected between releases: accepts a .gguf or .safetensors sidecar (packed into mtp-rt-sidecar via tools/qwen4_mtp_rt.py), an already-packed runtime folder holding dense.bin (used directly without modification), or a .strata sidecar for .strata builds. Precedence: --mtp off > --mtp-sidecar > STRATA_QWEN4_MTP_SIDECAR > --gguf-file mtp=PATH > pinned default; marks qwen4_mtp_sidecar in the config so automatic drafter refresh does not overwrite it | setup-flag | opt-in |
+| `STRATA_QWEN4_MTP_SIDECAR` | path to an explicit standalone MTP sidecar for Qwen4-35B-A3B (.gguf, .safetensors, pre-built runtime directory holding dense.bin, or .strata sidecar for .strata builds); overridden by --mtp-sidecar, ignored when --mtp off, and protected from automatic drafter refresh | env | opt-in |
 
