@@ -46770,6 +46770,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_2TIER_VOCAB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in 2-tier draft vocabulary auto-switching on multi-script draft_vocab.bin (0 MiB extra VRAM): uses Tier-0 base prefix on English/code and promotes immediately to full Tier-1 for 32 rounds whenever any prompt or verified token lies in Tier-1. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_BATCH",
    "backends": [
     "cuda-hip",
@@ -46926,6 +46954,118 @@
    "status": "research",
    "owner": "core",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_COND_GRAPH",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 145,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in CUDA 12.4+ single-graph conditional MTP draft chain (cudaGraphCondTypeIf) with direct graph capture, fused step-end conditional gating, hoisted staging, and deferred tail sync. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_CONF_TAU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/spec/window_rule.hpp",
+     "line": 89,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in cumulative MTP draft confidence threshold in (0, 1] (prod p_i >= tau) for adaptive K early-stop; keeps all computed drafts (T >= 2). Ignored under STRATA_SPEC_PROB=1 pick gate (use STRATA_SPEC_PROB_GATE=top). Off (0) by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_DUAL_STREAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 130,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in CUDA dual-stream MTP overlap on side_ (fc_emb || fc_hid, K/V+append || Q+norm_rope, and next-step hnorm+fc_hidden behind LM head GEMV), bit-exact with single-stream MTP. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_FAST_PROB_SAMPLE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 137,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in CUDA 2-kernel dynamic-top_k + inline-penalty + fused-select draft sampler for STRATA_SPEC_PROB=1, bit-exact with spec_draft_sample + mtp_select. Off by default.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -47507,6 +47647,34 @@
    "status": "research",
    "owner": "program",
    "note": "[reviewed] Overlap option reported slower on Turing; no engine verdict. [phaseA-tests/_issues_dump/3497.md:8]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_MTP_STOCH_TAU",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/include/strata/spec/window_rule.hpp",
+     "line": 98,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "float",
+   "default_state": null,
+   "code_default": "0.0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in cumulative p_top1 early-stop threshold in (0, 1] for stochastic MTP drafting (STRATA_SPEC_PROB=1 with STRATA_SPEC_PROB_GATE=top, or STRATA_SPEC_COUPLED=1), overriding STRATA_MTP_CONF_TAU on sampled requests. Off (0) by default.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -80168,6 +80336,28 @@
    "note": "setup's PLE table choice for Qwen4-35B-A3B (the same setting as the launcher's --ple)",
    "where": {
     "terminal/setup.py": "ap.add_argument(\"--ple\""
+   }
+  },
+  {
+   "name": "--mtp-sidecar PATH (setup)",
+   "kind": "setup-flag",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "none (uses Strata's pinned MTP drafter)",
+   "note": "setup's explicit standalone MTP sidecar for Qwen4-35B-A3B so an updated or custom drafter can be selected between releases: accepts a .gguf or .safetensors sidecar (packed into mtp-rt-sidecar via tools/qwen4_mtp_rt.py), an already-packed runtime folder holding dense.bin (used directly without modification), or a .strata sidecar for .strata builds. Precedence: --mtp off > --mtp-sidecar > STRATA_QWEN4_MTP_SIDECAR > --gguf-file mtp=PATH > pinned default; marks qwen4_mtp_sidecar in the config so automatic drafter refresh does not overwrite it",
+   "where": {
+    "terminal/setup.py": "ap.add_argument(\"--mtp-sidecar\""
+   }
+  },
+  {
+   "name": "STRATA_QWEN4_MTP_SIDECAR",
+   "kind": "env",
+   "family": "qwen4-35b-a3b",
+   "status": "opt-in",
+   "default": "unset",
+   "note": "path to an explicit standalone MTP sidecar for Qwen4-35B-A3B (.gguf, .safetensors, pre-built runtime directory holding dense.bin, or .strata sidecar for .strata builds); overridden by --mtp-sidecar, ignored when --mtp off, and protected from automatic drafter refresh",
+   "where": {
+    "terminal/strata_control/qwen4_family.py": "MTP_SIDECAR_ENV = \"STRATA_QWEN4_MTP_SIDECAR\""
    }
   }
  ]

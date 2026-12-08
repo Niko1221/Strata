@@ -233,10 +233,14 @@ class Plan(unittest.TestCase):
         urls = self.urls()
         with clean_env(), fresh_choice(), mock.patch.object(DS, "measure", lambda url, size, opener, **kw: 6 * MB if "huggingface" in url else 104 * MB):
             order, mirrors, switch = setup.qwen4_auto_plan(urls, "shard1", "UD-Q4_K_XL", 24_719_106_144)
+            s2_urls = setup.qwen4_gguf_urls("shard2", "UD-Q4_K_XL")
+            s2_order, s2_mirrors, s2_switch = setup.qwen4_auto_plan(s2_urls, "shard2", "UD-Q4_K_XL", 11_520_258_240)
         self.assertTrue(order[0].startswith("https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF/resolve/master/UD-Q4_K_XL/"), order)
         self.assertTrue(order[1].startswith("https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/"), order)
-        self.assertEqual(set(mirrors), set(order))                                           # a .part continues from either
+        self.assertEqual(mirrors, ())                                                        # shard1 differs in blk.40 between HF 252c8a4e and ModelScope 0cf55b45: no cross-host .part stitching
         self.assertIsNone(switch)                                                            # the fast one is first: no switch toward the slow one
+        self.assertEqual(set(s2_mirrors), set(s2_order))                                     # byte-identical PLE shard2 keeps cross-host .part continuation
+        self.assertIsNone(s2_switch)
 
     def test_automatic_on_a_fast_hugging_face_keeps_it_and_may_switch_to_a_faster_modelscope(self):
         urls = self.urls()
@@ -281,12 +285,12 @@ class Plan(unittest.TestCase):
 class Fetch(unittest.TestCase):
     """qwen4_gguf_fetch with download() replaced: the order of the sources, the fallback on an error, the switch on a crawl."""
 
-    def run_fetch(self, outcomes, rates=(6 * MB, 104 * MB), setting=None):
+    def run_fetch(self, outcomes, rates=(6 * MB, 104 * MB), setting=None, role="shard1"):
         calls, warned = [], []
         it = iter(outcomes)
 
-        def fake_download(url, dst, what=None, mirrors=(), expect=None, switch_below=None):
-            calls.append((url.split("/")[2], mirrors, expect, switch_below))
+        def fake_download(url, dst, what=None, mirrors=(), expect=None, switch_below=None, also=(), also_note=None):
+            calls.append((url.split("/")[2], mirrors, expect, switch_below, also))
             out = next(it)
             if isinstance(out, BaseException):
                 raise out
@@ -296,16 +300,20 @@ class Fetch(unittest.TestCase):
                 mock.patch.object(DS, "measure", lambda url, size, opener, **kw: rates[0] if "huggingface" in url else rates[1]), \
                 mock.patch.object(setup, "download", fake_download), mock.patch.object(setup, "verify_sha256", lambda *a, **k: None), \
                 mock.patch.object(setup, "warn", warned.append), mock.patch.object(qwen4_family, "sources", lambda: []):
-            setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), "shard1", Path(d), False, "UD-Q4_K_XL")
+            setup.qwen4_gguf_fetch(mock.Mock(gguf_dir=None), role, Path(d), False, "UD-Q4_K_XL")
         return calls, warned
 
     def test_modelscope_first_with_the_pin_and_both_addresses(self):
         calls, _ = self.run_fetch([None])
         self.assertEqual([c[0] for c in calls], ["www.modelscope.cn"])
-        host, mirrors, expect, switch = calls[0]
+        host, mirrors, expect, switch, also = calls[0]
         name, size, sha = qwen4_family.gguf_files("UD-Q4_K_XL")["shard1"]
         self.assertEqual(expect, (size, sha))                                                # the pin goes with the download: size before, SHA-256 after, whichever host
-        self.assertEqual(len(mirrors), 2)
+        self.assertEqual(mirrors, ())                                                        # shard1 does not stitch chunks across HF 252c8a4e and ModelScope 0cf55b45
+        self.assertEqual(also, qwen4_family.gguf_earlier_shas("UD-Q4_K_XL", "shard1"))       # ModelScope's 85a51187 bytes pass verification cleanly
+        s2_calls, _ = self.run_fetch([None], role="shard2")
+        self.assertEqual(len(s2_calls[0][1]), 2)                                             # unchanged shard2 keeps 2-mirror chunk continuation
+        self.assertEqual(s2_calls[0][4], ())
 
     def test_an_error_falls_back_to_the_other_source(self):
         calls, warned = self.run_fetch([SystemExit(1), None])
@@ -426,6 +434,27 @@ class PinOnBothSources(unittest.TestCase):
             code, out = self.pinned_run(b, d, good)
             self.assertIsNone(code, out)
             self.assertEqual(self.covered(b), list(range(41)))                                    # no mirrors named: the old rule, the file starts over
+
+    def test_earlier_revision_in_also_passes_without_repair_while_corrupt_fails(self):
+        good = base.pin_of(base.DATA)
+        earlier = bytearray(base.DATA)
+        earlier[-17] ^= 0x55
+        earlier_bytes = bytes(earlier)
+        earlier_sha = hashlib.sha256(earlier_bytes).hexdigest()
+        corrupt = bytearray(base.DATA)
+        corrupt[1000] ^= 1
+        with base.small_pieces(), base.Server(data=earlier_bytes) as ms, base.Server(data=bytes(corrupt)) as bad:
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
+                code, out = self.pinned_run(ms, d, good, also=(earlier_sha,), also_note="  earlier Unsloth revision accepted")
+                self.assertIsNone(code, out)
+                self.assertEqual((Path(d) / base.NAME).read_bytes(), earlier_bytes)
+                self.assertIn("earlier Unsloth revision accepted", out)
+                self.assertNotIn("Some parts of", out)                                            # valid earlier revision never triggers repair
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(setup, "file_pin", lambda u: None):
+                code, out = self.pinned_run(bad, d, good, also=(earlier_sha,), also_note="  earlier Unsloth revision accepted")
+                self.assertEqual(code, 1, out)
+                self.assertFalse((Path(d) / base.NAME).exists())
+                self.assertTrue((Path(d) / (base.NAME + ".bad")).exists())
 
 
 if __name__ == "__main__":

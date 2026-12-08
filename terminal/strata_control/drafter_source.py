@@ -156,6 +156,8 @@ def refresh_needed(cfg, now: float | None = None) -> bool:
     try:
         if not isinstance(cfg, dict) or draft_layer.is_off(cfg) or str(cfg.get(q4.MTP_MODE_KEY) or "").lower() == "off":
             return False
+        if cfg.get(q4.MTP_SIDECAR_CONFIG_KEY):
+            return False                                           # explicit user-chosen standalone sidecar (--mtp-sidecar / STRATA_QWEN4_MTP_SIDECAR): never overwritten by auto-refresh
         build = q4.build_of_config(cfg)
         if str(cfg.get("backend") or "").lower() == "metal" or sys.platform == "darwin" or cfg.get("own_gguf_dir"):
             return False                                           # a Mac (its draft layer is converted from the sidecar into another file), the person's own files: not ours to rebuild
