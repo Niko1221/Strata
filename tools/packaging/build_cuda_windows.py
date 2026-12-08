@@ -35,8 +35,11 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 ENGINE_SRC = REPO / "engine"                      # the engine's sources: CMakeLists.txt is here since the 0.2.16 layout (the repository root has none)
 PACKAGING = REPO / "tools" / "packaging"          # the scripts this one runs: build_vision_windows.bat, package_engine.py, binary_deps.py
-# SHAPE=q4_lite also builds strata-q4-lite (engine/src/q4lite, the .strata host); its own arch lists (Q4-CORE's, tested): CUDA 13 75..120, CUDA 12.9 60..89
-Q4LITE_ARCHS = {"cuda13": "75;86;89;120", "cuda12": "60;61;70;75;80;86;89"}
+# SHAPE=q4_lite also builds strata-q4-lite (engine/src/q4lite, the .strata host); its own arch lists (Q4-CORE's, tested): CUDA 13 75..120, CUDA 12.9 60..89 and 120 (an RTX 50 card on a 570-579 driver gets machine code, not a JIT of the compute_89 PTX)
+Q4LITE_ARCHS = {"cuda13": "75;86;89;120", "cuda12": "60;61;70;75;80;86;89;120"}
+# cuda13: -DQ4LITE_BW_Q4=ON compiles in the NVIDIA paths an RTX 50 owner can opt in to (STRATA_NV_Q4=1 / STRATA_BW_Q4=1) and adds an
+# sm_120a image to the sm_120 one; with neither switch set the program is the stock one (same kernels, same start): REVIEW-NV, 0.1.76
+Q4LITE_EXTRA = {"cuda13": ["-DQ4LITE_BW_Q4=ON"], "cuda12": []}
 VARIANTS = {
     # variant: (CUDA version, archs, min driver, extra configure arguments)
     "cuda13": ("13.0", (75, 86, 89, 120), "580.65", []),
@@ -202,7 +205,7 @@ def main(argv: list[str]) -> int:
         # engine/src/q4lite, its own CMake project: the main engine CMake does not build it)
         qb = Path(os.environ.get("Q4LITE_BUILD") or src / ("build-q4lite-win-" + variant))
         run([cmake, "-G", "Ninja", "-S", str(ENGINE_SRC / "src" / "q4lite"), "-B", str(qb), "-DCMAKE_BUILD_TYPE=Release",
-             "-DQ4LITE_CUDA_ARCH=" + Q4LITE_ARCHS[variant], "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()], env)
+             "-DQ4LITE_CUDA_ARCH=" + Q4LITE_ARCHS[variant], "-DQ4LITE_VENDORED_ZSTD=ON", "-DCMAKE_CUDA_COMPILER=%s/bin/nvcc.exe" % cuda.as_posix()] + Q4LITE_EXTRA[variant], env)
         run([cmake, "--build", str(qb), "-j", jobs, "--target", "strata-q4-lite"], env)
         q4lite_exe = qb / "strata-q4-lite.exe"
         if not q4lite_exe.is_file():

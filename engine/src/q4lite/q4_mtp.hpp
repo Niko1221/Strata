@@ -13,6 +13,7 @@
 // Step 2 feeds (Rm, the drafted token, p + 1) in again.
 #pragma once
 
+#include "q4_draft.hpp"
 #include "q4_engine.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
@@ -23,15 +24,22 @@
 #include <string>
 #include <vector>
 
+namespace strata::spec { class SuffixDrafter; }
+
 namespace strata::q4lite {
 
 struct SpecStats {
     int K = 0;
     long rounds = 0;
     long emitted = 0;                 // tokens produced (including the first one)
-    long accepted[4] = {0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
-    long tried[4] = {0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
+    long accepted[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // accepted[j]: rounds in which draft j + 1 was accepted (all earlier ones too)
+    long tried[8] = {0, 0, 0, 0, 0, 0, 0, 0};     // tried[j]: rounds in which draft j + 1 was compared (all earlier ones accepted)
     double verify_ms = 0, mtp_ms = 0, total_ms = 0, launch_ms = 0;   // graph mode: GPU time of the window + commit graphs (incl. the PLE gather idle), of the drafter graphs, host time of spec_launch
+    // host draft sources (--lookup, LookupCfg): windows whose drafts did not come from the MTP chain
+    long tokens = 0;                  // tokens kept over all rounds (accepted drafts + the target's own token of each round)
+    long width_sum = 0;               // sum of the verify window widths N
+    long ext_rounds = 0, ext_drafted = 0, ext_accepted = 0;   // rounds with an external window, its draft tokens, those accepted ("forced" tokens)
+    long src_rounds[4] = {0, 0, 0, 0}, src_drafted[4] = {0, 0, 0, 0}, src_accepted[4] = {0, 0, 0, 0};   // per source: 0 = MTP chain, 1 = suffix lookup, 2 = numeric progression, 3 = grammar
 };
 
 class Q4Mtp {
@@ -64,7 +72,9 @@ public:
     bool spec_enqueue_wait(const Q4Engine::SpecDev& sd, int N, int* rep, std::string& err);
     void set_graphs(bool on);
     bool load_screen(const Q4File& target, std::string& err);   // draft over the 65536 token ids of the target file's Section 2 screen head (S4_K)
+    bool set_tail(int T, std::string& err);   // --mtp-tail T (0..8, 0 = off): windows wider than T refresh only the last T kept rows in the drafter (one pass of T rows)
     void set_head_rows(int n);          // draft over the first n token ids only (0 = all): cheaper lm_head, the target still verifies every token
+    void set_need_conf(bool on);        // when false (default unless --mtp-conf > 0), skip top1_prob softmax so lossless bit-plane lm_head can run!
 
     uint64_t bytes() const;             // device bytes held (weights, experts, scratch, KV)
     std::string report() const;
@@ -95,6 +105,12 @@ struct SpecSampling {
 };
 bool spec_generate_sampled(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, const SpecSampling& sp, std::vector<int>& out, SpecStats& st, std::string& err);
 
+// Host-side lossless rejection sampling of point-mass greedy drafts win[1..N-1] against N x V window logits win_lg.
+void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
+                              const std::vector<int>& seq, std::mt19937_64& rng,
+                              std::vector<float>& copy, std::vector<int>& scratch, std::vector<int>& hist,
+                              int& keep_out, int& next_tok_out);
+
 
 // The cycle as an object (CLI loops and --serve).  One per engine + drafter.  The caller prefills with Q4Engine::forward chunk by chunk and calls chunk() after each non-last chunk
 // (next_tok = the first token of the next chunk) and start() after the last one's forward, once the first token is known; the drafter's rows need the engine's streams of that
@@ -105,6 +121,7 @@ class SpecDecoder {
 public:
     enum class DecodeEnd { Done, Stopped, Cancel, NeedPlain };
     SpecDecoder(Q4Engine& e, Q4Mtp& m, int K);
+    ~SpecDecoder();
     bool force_host = false;               // the host-accept cycle even for greedy requests (tests)
     void reset();                          // the engine was reset: the drafter starts empty
     void resume_at(int start);             // a request resumes at position `start` of the resident state: keeps the drafter when it covers exactly that, else resets it
@@ -113,12 +130,24 @@ public:
     bool decode(std::vector<int>& seq, int& made, int limit, const SpecSampling& sp, std::mt19937_64& rng, const std::function<bool(int)>& emit,
                 const std::function<bool()>& cancelled, SpecStats* st, DecodeEnd& end, std::string& err);
     int drafter_pos() const { return mtp_pos_; }
+    // host draft sources (q4_draft.hpp): off unless set (`--lookup`, `--num-draft`).  capacity: history tokens the suffix index holds (max context + slack)
+    void set_lookup(const LookupCfg& cfg, size_t capacity);
+    const LookupCfg& lookup() const { return lk_; }
+    // runs every window size 2..lookup().max_t once (eager, capture, launch) on the empty engine so that no request pays for graph capture; leaves engine and drafter empty
+    bool warm(std::string& err);
 private:
     Q4Engine& eng_;
     Q4Mtp& mtp_;
     int K_;
-    int dr_[4] = {0, 0, 0, 0};
+    int dr_[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float dconf_[8] = {1, 1, 1, 1, 1, 1, 1, 1};   // the draft head's top-1 probability of each draft of the next window
     int mtp_pos_ = 0;
+    LookupCfg lk_;
+    std::unique_ptr<HostDrafter> hd_;
+    std::unique_ptr<strata::spec::SuffixDrafter> halo_pld_;   // STRATA_HALO_Q4: 0-ms Zen 5 PLD suffix graft (N <= 16)
 };
+
+// the Q4_G64 draft-head GEMV (Q8_1 activations) against the float-activation kernel and a host reference; random weights, no file (--mtp-q4-selftest)
+bool mtp_q4_selftest(int device, std::string& report);
 
 }  // namespace strata::q4lite

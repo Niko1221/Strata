@@ -142,58 +142,6 @@ class StepWords(unittest.TestCase):
 
 
 class CombinedFigure(unittest.TestCase):
-    def test_ling_multipart_progress_uses_joined_bytes_and_named_part_figure(self):
-        import tempfile
-        from unittest import mock
-        from strata_control import ling32_family
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ling32_family, "PART_BYTES", 20_000_000):
-            folder = Path(tmp)
-            model = folder / ling32_family.MODEL_FILE
-            joining = model.with_name(model.name + ".joining")
-            reader = folder / ling32_family.VISION_FILE
-            model_size = 35_000_000
-            reader_size = 1_000_000
-            first_size, last_size = ling32_family.part_sizes(model_size)
-            total_gb = (model_size + reader_size) / 1e9
-            job = {"folder": tmp, "total_gb": total_gb, "files": [
-                {"path": str(model), "bytes": model_size, "role": "model"},
-                {"path": str(reader), "bytes": reader_size, "role": "vision"},
-            ]}
-
-            def progress(part, done, size):
-                lines = HEAD + STEP5 + [f"  {model.name} (part {part} of 2): {done:.2f} / {size / 1e9:.2f} GB (50%)"]
-                return strata_mcp.combined_progress(strata_mcp.install_progress(lines), job)
-
-            def sparse(path, size):
-                with path.open("wb") as handle:
-                    handle.truncate(size)
-
-            first = model.with_name(model.name + ".part-01.part")
-            sparse(first, first_size)  # out-of-order writes pushed the length to the full size already
-            self.assertEqual(progress(1, 0.01, first_size)["download"]["done_gb"], 0.01)
-            first.unlink()
-            sparse(joining, first_size)
-            self.assertEqual(progress(1, 0.01, first_size)["download"]["done_gb"], first_size / 1e9)
-
-            active = model.with_name(model.name + ".part-02.part")
-            sparse(active, last_size)
-            whole = model.with_name(model.name + ".part")
-            sparse(whole, model_size)  # a failed whole-file source left its resumable file behind
-            self.assertEqual(progress(2, 0.01, last_size)["download"]["done_gb"], 0.030)
-            whole_log = HEAD + STEP5 + [f"  {model.name}: 0.01 / 0.04 GB (25%)"]
-            self.assertEqual(strata_mcp.combined_progress(strata_mcp.install_progress(whole_log), job)["download"]["done_gb"], 0.01)
-            sparse(joining, first_size + 13_000_000)
-            self.assertEqual(progress(2, 0.01, last_size)["download"]["done_gb"], 0.033)
-
-            sparse(joining, model_size)
-            self.assertLess(progress(2, last_size / 1e9, last_size)["download"]["percent"], 100)
-            joining.rename(model)
-            sparse(reader, reader_size)
-            out = progress(2, last_size / 1e9, last_size)
-            self.assertEqual(out["download"]["total_gb"], total_gb)
-            self.assertEqual(out["download"]["percent"], 100)
-
     def test_a_part_file_the_pieces_filled_ahead_is_not_a_finished_download(self):
         """The parallel download writes the last pieces early, so the .part is full length while the pieces done are 50%: the log's
         figure is the truth (the bar used to jump to 99%)."""
@@ -230,6 +178,39 @@ class CombinedFigure(unittest.TestCase):
                 f.truncate(size)
         return [{"path": str(model), "bytes": 22_853_663_008, "role": "model"},
                 {"path": str(reader), "bytes": 899_283_584, "role": "vision"}]
+
+    def test_a_model_fetched_in_parts_counts_the_joined_bytes_and_the_part_in_flight(self):
+        """#7804: a file over 42 GiB is fetched as `<name>.part-NN` pieces, each joined into `<name>.joining`; `<name>` only appears at the very end.
+        The figure read 0.0 of 87.7 GB the whole time.  The joined bytes count, plus the part in flight by its piece ledger (not by its length)."""
+        import json
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            name = "Ling-3.2-Air-SQ-96.strata"
+            model = folder / name
+            with open(folder / (name + ".joining"), "wb") as f:
+                f.truncate(40_000_000)
+            flight = folder / (name + ".part-02.part")
+            with open(flight, "wb") as f:
+                f.truncate(30_000_000)                    # the length runs ahead of the pieces
+            (folder / (name + ".part-02.part.chunks")).write_text(json.dumps({"v": 1, "total": 30_000_000, "chunk": 1_000_000, "done": [[0, 5]]}))
+            (folder / (name + ".part-02.part.src")).write_text("x" * 50)
+            files = [{"path": str(model), "bytes": 100_000_000, "role": "model"}]
+            prog_ = {"step": "5/7: downloading X", "download": {"file": name + " (part 2 of 3)", "done_gb": 0.005, "total_gb": 0.03, "percent": 16}}
+            out = strata_mcp.files_progress(dict(prog_), {"total_gb": 0.1}, files)
+            self.assertAlmostEqual(out["download"]["done_gb"], 0.045, places=3)
+            self.assertAlmostEqual(out["download"]["total_gb"], 0.1, places=3)
+            self.assertEqual(out["download"]["percent"], 45)
+            self.assertEqual(out["parts"][0]["state"], "downloading")
+            self.assertEqual(strata_mcp.split_file_bytes(folder / "other.strata"), 0)
+
+            # The next mirror can serve the same file whole or in parts. Its log identifies which download is active.
+            with (folder / (name + ".part")).open("wb") as stream:
+                stream.truncate(100_000_000)
+            job = {"total_gb": 0.1}
+            self.assertEqual(strata_mcp.files_progress(prog_, job, files)["download"]["done_gb"], 0.045)
+            whole = {"download": {"file": name, "done_gb": 0.005, "total_gb": 0.1}}
+            self.assertEqual(strata_mcp.files_progress(whole, job, files)["download"]["done_gb"], 0.005)
 
     def test_the_picture_reader_counts_by_its_own_figure(self):
         """DL99: setup names the picture reader "vision encoder" in its progress line, not by its file name, so its .part (filled ahead by

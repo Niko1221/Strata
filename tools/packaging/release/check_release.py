@@ -9,12 +9,14 @@ For both feeds (strata-feed.json, strata-feed-linux-aarch64.json):
     feed to be signed by the plan's release_key_id;
   * the sequence against feed_sequence_min (never go down: Control ignores a feed with a lower or equal sequence);
   * every engine / shape-engine / Control entry: the file is in the folder, size and sha256 equal, the manifest inside the archive hashes to manifest_sha256, the
-    version is the plan's engine_version / control_version;
+    version is the plan's engine_version / control_version; a flat (relative) entry at another version only when a `carried` rule with the plan's OWN tag
+    covers it (held in place by an attach) and it equals the live feed's entry, url included;
   * every ABSOLUTE url (a carried package) matches a rule of the plan's `carried` table (longest prefix wins: the file name, the release tag in the url, the
     version) and the entry equals the live feed's entry of the previous release (sha256, size, manifest sha256); the dsv41 member and the drafters equal the
     live feed's; with --heads every absolute url answers HEAD 200 with the entry's size.
 Then: the app member equals latest.json and each .sig; SHA256SUMS.txt (every line, nothing missing); the folder holds exactly the plain files plus the packages
-the feeds name; the plan's required_packages are in the feeds; install-manifest.txt agrees with the Control entries; install.sh / install.ps1 are what the
+the feeds name; the plan's required_packages are in the feeds; install-manifest.txt agrees with the Control entries, except the plan's held_install_lines
+(each a line of the live install-manifest.txt, its archive a retained asset with that sha256 and size, no Control of that platform in the feeds); install.sh / install.ps1 are what the
 release commit holds; no file named like a forbidden part; the plan's planned_families are released (tools/release_manifest.py release_switch_problems);
 and the Harness gate (check_harness.py: every installer ships the pinned Harness) unless the plan says `without: [installers]`.
 Exit 0 and "CHECK RELEASE OK" only if nothing failed. Nothing is written, nothing is signed, no key is read except a public key file.
@@ -167,7 +169,15 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
                 bad.append("%s: %s size/sha256 differ from the feed entry" % (fname, e.url))
             if manifest_sha(p) != e.manifest_sha256:
                 bad.append("%s: %s manifest sha256 differs from the feed entry" % (fname, e.url))
-            if e.version != ev:
+            rule = carried_rule(plan, e.url)
+            if rule is not None and rule["tag"] == plan["tag"] and e.version == rule["version"]:
+                # held in place (an attach, 0.1.76: the Mac q4-lite 0.1.75.1 row stays as it is while the other platforms move on): the row is the live feed's,
+                # its file is already on this release, so its relative url keeps working; it must equal the live entry
+                lv = live_by_name.get(e.url)
+                if lv is None or (lv["sha256"], lv["size"], lv["manifest_sha256"], lv["url"]) != (e.sha256, e.size, e.manifest_sha256, e.url):
+                    bad.append("%s: held %s differs from the live feed entry of %s" % (fname, e.url, plan["previous"]["tag"]))
+                carried_n += 1
+            elif e.version != ev:
                 bad.append("%s: %s has version %s, the plan says %s" % (fname, e.url, e.version, ev))
         for c in f.control:
             p = up / c.url
@@ -239,9 +249,10 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
         bad.append("SHA256SUMS.txt lists %d, the folder has %d: %s" % (len(listed), len(files) - 1, sorted(listed ^ (files - {"SHA256SUMS.txt"}))[:5]))
     log("SHA256SUMS.txt: %d lines checked; folder %d files" % (len(lines), len(files)))
     want = set(plain) | uploaded
-    if files != want:
-        bad.append("folder has %d files, expected %d: missing %s, unexpected %s" % (len(files), len(want), sorted(want - files)[:6], sorted(files - want)[:6]))
-    log("expected files: %d (plain %d + packages %d)" % (len(want), len(plain), len(uploaded)))
+    retained = set(plan.get("retained_assets") or [])       # old assets of an attach that stay on the release (never deleted, no feed points at them)
+    if not want <= files or files - want - retained:
+        bad.append("folder has %d files, expected %d: missing %s, unexpected %s" % (len(files), len(want), sorted(want - files)[:6], sorted(files - want - retained)[:6]))
+    log("expected files: %d (plain %d + packages %d)%s" % (len(want), len(plain), len(uploaded), (" + %d retained" % len(files & retained)) if files & retained else ""))
     for pkg in rp.required_packages(plan):
         if pkg not in uploaded:
             bad.append("%s: a package the plan requires is missing from the feeds" % pkg)
@@ -249,14 +260,33 @@ def check(up: Path, plan: dict, pub=None, heads=False, src=None, win_folder=None
         if any(part in n.lower() for part in plan["forbidden_name_parts"]):
             bad.append("%s: a file name with a forbidden part (%s) is not part of the release" % (n, ", ".join(plan["forbidden_name_parts"])))
     # install-manifest: one line per Control package that the one-line installers can unpack
-    man = [ln.split() for ln in (up / "install-manifest.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in (up / "install-manifest.txt").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    # held lines (plan held_install_lines): a platform whose Control is not in this release (0.1.76: no Mac update) keeps the one-line installer of the
+    # live release; the line must be the live install-manifest's, word for word, and its archive a retained asset with that sha256 and size
+    held = set(plan.get("held_install_lines") or [])
+    live_man = live_dir / "install-manifest.txt"
+    live_lines = {ln.strip() for ln in live_man.read_text(encoding="utf-8").splitlines() if ln.strip()} if live_man.is_file() else set()
+    ctl_plats = {c.platform for f in parsed.values() for c in f.control}
+    for ln in sorted(held):
+        plat, _ver, url, h, size = ln.split()
+        if ln not in lines:
+            bad.append("install-manifest.txt lacks the held line of %s" % plat)
+        if ln not in live_lines:
+            bad.append("held install line of %s is not a line of the live install-manifest.txt of %s" % (plat, plan["previous"]["tag"]))
+        if url not in set(plan.get("retained_assets") or []):
+            bad.append("held install line of %s: %s is not in the plan's retained_assets" % (plat, url))
+        if not (up / url).is_file() or (up / url).stat().st_size != int(size) or (cache.get(url) or rp.sha256_file(up / url)) != h:
+            bad.append("held install line of %s: %s is missing or differs from the line (size, sha256)" % (plat, url))
+        if plat in ctl_plats:
+            bad.append("held install line of %s: the feeds also have a Control for %s" % (plat, plat))
+    man = [ln.split() for ln in lines if ln not in held]
     ctl = {}
     for fname, f in parsed.items():
         for c in f.control:
             if c.format == ("zip" if c.platform.startswith("windows") else "tar.gz"):
                 ctl[c.url] = c
     if len(man) != len(ctl):
-        bad.append("install-manifest.txt has %d lines, the feeds have %d installable Control packages" % (len(man), len(ctl)))
+        bad.append("install-manifest.txt has %d lines besides the held ones, the feeds have %d installable Control packages" % (len(man), len(ctl)))
     for plat, ver, url, h, size in man:
         if ver != cv or entry_sha.get(url) != h or not (up / url).is_file() or (up / url).stat().st_size != int(size):
             bad.append("install-manifest line %s: %s does not match its entry" % (plat, url))

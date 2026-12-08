@@ -93,8 +93,9 @@ def get_json(url, timeout=10.0):
 
 
 class Harness:
-    def __init__(self, tmp: Path, scripts: list[str], *, env: dict | None = None, extra_args: list | None = None, cfg_extra: dict | None = None):
+    def __init__(self, tmp: Path, scripts: list[str], *, env: dict | None = None, extra_args: list | None = None, cfg_extra: dict | None = None, parallel_ready: bool = False):
         self.tmp = tmp
+        self.parallel_ready = parallel_ready
         self.tok_dir, self.tok, self.ids = small_tokenizer(tmp / "tok")
         self.record_path = tmp / "gens.log"
         script_path = tmp / "scripts.json"
@@ -128,7 +129,12 @@ class Harness:
         env["STRATA_DATA_DIR"] = str(self.tmp / "data")
         env["Q4S_MOCK_END_IDS"] = f"{self.ids['<|im_end|>']},{self.ids['<|endoftext|>']}"
         env.update(self.env)
-        self.proc = subprocess.Popen([sys.executable, str(TERMINAL / "serve" / "server.py"), "--engine", "strata", "--config", str(self.cfg_path), "--host", "127.0.0.1",
+        server_cmd = [str(TERMINAL / "serve" / "server.py")]
+        wrapper = self.tmp / "run_ready.py"                              # the engine's --parallel flag (STRATA_BUILD_FLAG_READY["parallel"]) as this test wants it, and no card read (this computer's card is not the test's: one request unless asked)
+        wrapper.write_text("import runpy, sys\nsys.path.insert(0, %r)\nfrom strata_control import qwen4_family\nqwen4_family.STRATA_BUILD_FLAG_READY['parallel'] = %r\nqwen4_family.card_vram_gib = lambda *a, **k: None\n"
+                           "runpy.run_path(%r, run_name='__main__')\n" % (str(TERMINAL), bool(self.parallel_ready), server_cmd[0]), encoding="utf-8")
+        server_cmd = [str(wrapper)]
+        self.proc = subprocess.Popen([sys.executable, *server_cmd, "--engine", "strata", "--config", str(self.cfg_path), "--host", "127.0.0.1",
                                       "--port", str(self.port), "--no-api-key"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
         deadline = time.time() + 40.0
         while time.time() < deadline:
@@ -329,6 +335,42 @@ class Serve(unittest.TestCase):
         self.assertIsNotNone(out)
         self.assertEqual(out["choices"][0]["message"]["content"], "ok")
         self.assertLess(time.time() - t0, 10.0)                         # not after the 200 tokens' delay: the first answer was cut short
+
+
+class ParallelRequests(Serve):
+    """Parallel requests on a .strata build (0.2.27): the engine takes the flag; nothing is passed when STRATA_BUILD_FLAG_READY["parallel"] is False; ready, `--parallel N` reaches the engine and the engine's INFO batch_slots is read."""
+
+    def argv(self, h):
+        return h.record_path.with_name(h.record_path.name + ".argv").read_text(encoding="utf-8").split()
+
+    def test_not_ready_the_engine_gets_no_parallel_flag_even_when_asked(self):
+        h = self.run_harness(extra_args=["--parallel", "4"], cfg_extra={"parallel": 4})            # the mock exits 2 on an unknown flag; it knows --parallel, so the argv shows what serve sent
+        ask(h)
+        argv = self.argv(h)
+        for flag in ("--parallel", "--batch", "--slots"):
+            self.assertNotIn(flag, argv)
+
+    def test_ready_the_flag_is_passed_and_the_engine_info_is_read(self):
+        h = self.run_harness(cfg_extra={"parallel": 2}, parallel_ready=True)
+        argv = self.argv(h)
+        self.assertEqual(argv[argv.index("--parallel") + 1], "2")
+        h.__exit__(None, None, None)
+        self.assertNotIn("asked, the engine runs", h.proc.stdout.read())          # INFO batch_slots=2: the engine runs what was asked, nothing to say
+
+    def test_ready_but_the_card_holds_fewer_the_engine_says_so_and_serve_reports_it(self):
+        h = self.run_harness(extra_args=["--parallel", "4"], env={"Q4S_MOCK_SLOTS": "2"}, parallel_ready=True)      # asked 4, INFO batch_slots=2
+        argv = self.argv(h)
+        self.assertEqual(argv[argv.index("--parallel") + 1], "4")
+        h.__exit__(None, None, None)
+        self.assertIn("4 asked, the engine runs 2", h.proc.stdout.read())
+
+    def test_loop_on_is_one_request_no_parallel_flag(self):
+        loop = Path(tempfile.mkdtemp()) / "Qwen4-35B-A3B-Loop.safetensors"
+        loop.write_bytes(b"x")
+        self.addCleanup(lambda: loop.unlink(missing_ok=True))
+        h = self.run_harness(cfg_extra={"parallel": 4, "qwen4_loop": str(loop)}, parallel_ready=True)
+        argv = self.argv(h)
+        self.assertNotIn("--parallel", argv)
 
 
 if __name__ == "__main__":

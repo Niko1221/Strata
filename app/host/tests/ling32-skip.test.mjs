@@ -123,15 +123,11 @@ test('the screens: a row next to the Draft layer, Off / Medium, only on a Ling c
   const panel = src('src/components/NativeModels.tsx'), settings = src('src/components/NativeSettings.tsx');
   assert.match(panel, /\[lingSkip, setLingSkip\] = useState\('off'\)/, 'default Off');
   assert.match(panel, /setLingSkip\(installed\.lingSkip \?\? 'off'\)/);
-  assert.match(panel, /tr\("Expert skip"\)/);
-  assert.match(panel, /\{ value: 'off', label: tr\("Off"\) \}, \{ value: 'medium', label: tr\("Medium"\) \}/);
-  assert.match(panel, /Faster answers with a small cost in accuracy\. Off \(the default\) gives the exact answers\./);
-  assert.match(panel, /\{ling\.engine_exists !== false && !ling\.mac \? <div className="native-choice__row"><div className="native-choice__col"><span className="native-choice__label">\{tr\("Expert skip"\)\}/, 'not on a Mac (its engine has no skip), not without an engine');
+  assert.ok(!/tr\("Expert skip"\)/.test(panel), '0.2.26.1: the Models page shows only context, drafting and computer use; Expert skip stays in the settings');
   assert.match(panel, /ling_skip: lingSkip/, 'a Load carries the choice only when it changed');
   assert.match(panel, /ling_skip: lingSkip \} : \{\}\), vision/, 'a download carries it only when Medium');
   assert.match(src('src/lib/qwen4.ts'), /id === 'ling_skip'/, 'only Ling shows the choice in the settings (nativeFieldShown)');
   assert.match(settings, /field\.id === 'ling_skip'/);
-  assert.ok(!/tok\/s/.test(panel.slice(panel.indexOf('Expert skip'), panel.indexOf('Expert skip') + 900)), 'no speed figure in the panel');
 });
 
 test('the strings are in all ten languages and in the panel', () => {
@@ -144,5 +140,5 @@ test('the strings are in all ten languages and in the panel', () => {
   assert.equal(cat.en.lg23, 'Faster answers with a small cost in accuracy. Off (the default) gives the exact answers. Medium lets the engine skip the experts that matter least for each word it writes: about 1 word in 60 differs. Applies the next time the model loads.');
   const field = src('server/native-settings.mjs');
   assert.ok(field.includes(cat.en.lg23), 'the settings hint is the same sentence');
-  assert.ok(src('src/components/NativeModels.tsx').includes(cat.en.lg23));
+  assert.ok(!src('src/components/NativeModels.tsx').includes(cat.en.lg23), 'no longer on the Models page');
 });

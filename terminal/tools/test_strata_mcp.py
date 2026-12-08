@@ -248,7 +248,7 @@ class Protocol(FakeRoot):
         self.assertIn("tools", init["capabilities"])
         self.assertEqual(init["serverInfo"]["name"], "strata")
         names = [t["name"] for t in r[2]["result"]["tools"]]
-        self.assertEqual(names, ["strata_status", "strata_models", "strata_remove", "strata_install", "strata_start", "strata_stop",
+        self.assertEqual(names, ["strata_status", "strata_models", "strata_scan", "strata_remove", "strata_reset_model", "strata_install", "strata_start", "strata_stop",
                                  "strata_logs", "strata_benchmark", "strata_connect_info"])
         for t in r[2]["result"]["tools"]:
             self.assertEqual(t["inputSchema"]["type"], "object")
@@ -287,7 +287,7 @@ class Protocol(FakeRoot):
                            timeout=60, env=dict(os.environ))
         lines = [json.loads(x) for x in p.stdout.splitlines()]
         self.assertEqual(sorted(m["id"] for m in lines), [1, 2, 3])
-        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 9)
+        self.assertEqual(len(next(m for m in lines if m["id"] == 2)["result"]["tools"]), 11)
         self.assertIn("ready", p.stderr)
 
     def test_not_a_strata_folder(self):
@@ -302,6 +302,42 @@ class Validation(FakeRoot):
         res, err = self.call(tool, args)
         self.assertTrue(err, f"{tool} {args} was accepted: {res}")
         self.assertIn(text, res["error"])
+
+    def test_the_progress_poll_with_no_install_job_never_returns_a_plan(self):
+        """QA RC6: the app's install job sat 'running' for 10+ minutes on "Plan: install Qwen3.8-Flash-Next IQ3_S (84 GB download). Nothing was done yet": its progress poll (no arguments) found no install job and the call fell
+        through to the default model's plan, which has no `install` key.  progress_only never makes a plan."""
+        self.assertIsNone(self.strata.install_job())
+        res, err = self.call("strata_install", {"progress_only": True})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "no install is running")
+        self.assertIs(res["not_running"], True)
+        self.assertNotIn("plan", res)
+        self.assertNotIn("install", res)
+        # the agent's first call (no arguments, no job) keeps its documented answer: the plan of the recommended model
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertIn("plan", res)
+        # an install job that finished is still reported (not hidden by progress_only)
+        self.strata.save_state("install", {"job": "1", "pid": 0, "ident": None, "log": str(self.root / "setup.log"), "model": "Q2_0", "family": "qwen", "files": [], "started": "x"})
+        res, err = self.call("strata_install", {"progress_only": True})
+        self.assertFalse(err, res)
+        self.assertIn("install", res)
+
+    def test_a_stopped_install_says_stopped_and_not_ended_unexpectedly(self):
+        """A24: after Stop the job read "the last install ended unexpectedly (no exit code recorded)"; it says "Stopped. What came in is kept."."""
+        log = self.root / "setup.log"
+        log.write_text("=== Step 5: downloading ===\n", encoding="utf-8")
+        self.strata.save_state("install", {"job": "j1", "pid": 0, "ident": None, "log": str(log), "model": "Q2_0", "family": "qwen", "files": [], "started": "x"})
+        self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")        # a crash is still a crash
+        res, err = self.call("strata_install", {})
+        self.assertIn("ended unexpectedly", res["summary"])
+        self.strata.save_state("install-stopped", {"job": "j1"})                                                  # what the Stop (cancel) leaves
+        self.assertEqual(self.strata.install_job()["result"], "stopped")
+        res, err = self.call("strata_install", {})
+        self.assertFalse(err, res)
+        self.assertEqual(res["summary"], "Stopped. What came in is kept.")
+        self.strata.save_state("install-stopped", {"job": "another job"})                                         # a Stop of an earlier job does not rename this one
+        self.assertEqual(self.strata.install_job()["result"], "ended unexpectedly (no exit code recorded)")
 
     def test_install_arguments(self):
         self.assertRejected("strata_install", {"model": "Q9_X"}, "model must be one of")
@@ -391,6 +427,19 @@ class Validation(FakeRoot):
         self.assertRejected("strata_logs", {"source": "/etc/passwd"}, "source must be one of")
         self.assertRejected("strata_benchmark", {"max_tokens": 100000}, "between")
         self.assertRejected("strata_stop", {"force": "yes"}, "true or false")
+
+    def test_the_id_of_a_custom_build_with_a_long_name_is_accepted(self):
+        """#7624: setup writes `swift-custom-<40-character slug>` (53 characters) and the tools capped an installed model's id at 49, so strata_remove,
+        strata_start and strata_logs could never name it.  The core's own rule (strata_control/models.py MODEL_ID) allows 128."""
+        long_id = "swift-custom-qwen3-8-flash-next-gsq-rco-abliterated-i"
+        self.assertEqual(len(long_id), 53)
+        tools = {t["name"]: t for t in M.tool_defs({}, {}, [])}
+        for name in ("strata_remove", "strata_start", "strata_logs"):
+            M.check_schema(tools[name]["inputSchema"], {"model": long_id})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_remove"]["inputSchema"], {"model": "a" * 129})
+        with self.assertRaises(M.ToolError):
+            M.check_schema(tools["strata_remove"]["inputSchema"], {"model": "../x"})
 
     def test_engine_log_outside_is_not_read(self):
         self.write_config("q2_0", log=str(Path(self.tmp.name).parent / "elsewhere.log"))
@@ -772,6 +821,17 @@ class Helpers(unittest.TestCase):
         models, families, contexts, _src = s.tables()
         schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]["properties"]
         self.assertEqual(schema["mtp"]["enum"], ["on", "off"])
+
+    def test_every_context_memory_format_the_app_offers_for_qwen4_reaches_setup(self):
+        # the app's Context memory list for Qwen4-35B-A3B is qwen4_family.KV_CHOICES (int8, fp16, k8v4, fp8, q4_0); the tool's schema listed three of them,
+        # so "FP16" or "FP8" ended in `kv must be one of: int8, q4_0, k8v4` before setup ran
+        from strata_control import qwen4_family
+        s = M.Strata(HERE.parent)
+        models, families, contexts, _src = s.tables()
+        schema = next(t for t in M.tool_defs(models, families, contexts) if t["name"] == "strata_install")["inputSchema"]
+        for source, words in qwen4_family.KV_CHOICES.items():
+            for word in words:
+                M.check_schema(schema, {"kv": word})          # raises ToolError for a word the schema refuses
 
     def test_recommendation_follows_ram(self):
         s = M.Strata(HERE.parent)
@@ -1248,6 +1308,21 @@ class DiskUsageTest(unittest.TestCase):
         self.blob(self.own / "Model-00003-of-00003.gguf", 10)
         desc = s.describe_config(s.configs()[0])
         self.assertEqual([m for m in desc["missing_files"] if m.endswith(".gguf")], [])
+
+    def test_the_shared_ple_shard_of_an_iq_quant_does_not_need_the_other_quants_first_part(self):
+        # Qwen4-35B-A3B UD-IQ4_XS / UD-IQ3_XXS: setup keeps Unsloth's shared PLE table under its Q4_K_XL name (...-UD-Q4_K_XL-00002-of-00002.gguf) and names it
+        # as --ple-gguf; the config's "ready" looked for ...-UD-Q4_K_XL-00001-of-00002.gguf, which only the Q4_K_XL quant has: the app could not load the model
+        trunk = self.blob(self.own / "trunk40-UD-IQ4_XS.gguf", 10)
+        ple = self.blob(self.own / "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf", 10)
+        self.write_config("qwen4-iq4xs", ["--native", trunk, "--native-dense-gguf", trunk, "--ple-gguf", ple])
+        s = M.Strata(self.root)
+        desc = s.describe_config(s.configs()[0])
+        self.assertEqual(desc["missing_files"], [])
+        self.assertEqual(desc["parts_missing"], 0)
+        self.assertTrue(desc["ready"])
+        os.remove(ple)                                    # a PLE table that is really gone is still missing
+        desc = s.describe_config(s.configs()[0])
+        self.assertFalse(desc["ready"])
 
     def test_the_engine_component_is_missing_only_when_it_is_not_installed(self):
         # every install writes "exe": "component:strata-engine"; it is not a path, so it was always counted missing and the app listed

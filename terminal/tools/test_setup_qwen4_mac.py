@@ -189,6 +189,7 @@ class Install(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(F.FILES, TINY):
             root = Path(d)
             ram = kw.pop("ram", 64)
+            seed = kw.pop("seed", ())                                  # files of the model already on the disk (a Load / Prepare of an existing model, not a fresh download)
             written, says, fetched, ran = {}, [], [], []
             gpu = {"index": 0, "name": "Apple M5 Max", "vendor": "apple", "vram_gb": 0.0, "unified_gb": float(ram), "uma": True, "count": 1}
             a = ns(context=kw.pop("context", 65536), models_dir=str(root / "models"), rope_scaling=None, rope_scale=None, kv=kw.pop("kv", None), resident_budget_gib=None, low_ram=None,
@@ -198,6 +199,8 @@ class Install(unittest.TestCase):
             if reader:
                 (eng / setup.VEXE).write_bytes(b"strata-vision")                              # the picture reader program of the engine package
             (root / "models" / "qwen4-35b-a3b").mkdir(parents=True)
+            for name in seed:
+                (root / "models" / "qwen4-35b-a3b" / name).write_bytes(BLOB)
             toks = tok_files(root)
 
             def fake_fetch(a_, name, folder, own):
@@ -219,6 +222,20 @@ class Install(unittest.TestCase):
             with mock.patch.multiple(setup, **patches):
                 rc = setup.install_qwen4(a, "qwen4-35b-a3b", gpu, False, [], None, False, 8080, ram, None)
             return rc, written, says, fetched, ran, root
+
+    def test_a_tier_that_is_on_the_disk_never_fetches_the_draft_layer_with_drafting_auto(self):
+        seed = (F.build_file("Compact"), F.ple_file("Q4"))
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed)
+        self.assertEqual(rc, 0)
+        self.assertNotIn(F.MTP_FILE, fetched)
+        self.assertNotIn("qwen4_mtp_strata_to_gguf.py", [Path(c[1]).name for c in ran])            # no draft-layer conversion either
+        self.assertNotIn(F.MTP_CONFIG_KEY, w["cfg"])
+        self.assertTrue(any("Draft layer not downloaded; turn Drafting to MTP to download it" in s for s in says), says)
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact", seed=seed, mtp="on")    # named: fetched and converted
+        self.assertIn(F.MTP_FILE, fetched)
+        self.assertIn(F.MTP_CONFIG_KEY, w["cfg"])
+        rc, w, says, fetched, ran, root = self.run_install(model="Compact")                          # a fresh download: fetched
+        self.assertIn(F.MTP_FILE, fetched)
 
     def test_the_config_the_mac_install_writes(self):
         rc, w, says, fetched, ran, root = self.run_install(model="Compact")
@@ -246,7 +263,7 @@ class Install(unittest.TestCase):
             self.assertNotIn(f, cfg["args"])
         self.assertEqual([Path(c[1]).name for c in ran], ["qwen4_strata_to_gguf.py", "iq_pack.py", "qwen4_strata_pack_fix.py", "qwen4_mtp_strata_to_gguf.py", "qwen4_vision_strata_to_gguf.py"])
         self.assertEqual(ran[-1][2:], ["--strata", str(folder / F.VISION_FILE), "--out", str(paths["mmproj"])])
-        self.assertTrue(any("Memory plan for this Mac" in s for s in says), says)
+        self.assertFalse(any("Memory plan" in s or "never wrong" in s or "share the one memory pool" in s for s in says), says)
 
     def test_loop_on_fetches_the_file_and_writes_the_qwen4exp_flags_with_mtp_still_on(self):
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", loop="on")
@@ -285,10 +302,10 @@ class Install(unittest.TestCase):
         self.assertNotIn(F.MTP_CONFIG_KEY, w["cfg"])
         self.assertTrue(any(s.startswith("warn") and "MTP is off" in s for s in says), says)
 
-    def test_pictures_off_leaves_the_reader_out(self):
+    def test_pictures_off_downloads_the_reader_but_does_not_use_it(self):
         rc, w, says, fetched, ran, root = self.run_install(model="Compact", vision="no")
         cfg = w["cfg"]
-        self.assertNotIn(F.VISION_FILE, fetched)
+        self.assertIn(F.VISION_FILE, fetched, "0.2.28 (owner): the picture file comes with the model; the box only decides use")
         self.assertNotIn("--vision", cfg["args"])
         self.assertNotIn("vision", cfg)
         self.assertNotIn("qwen4_vision_strata_to_gguf.py", [Path(c[1]).name for c in ran])
@@ -380,6 +397,7 @@ class Serve(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             rt = Path(d) / "rt"
             rt.mkdir()
+            (Path(d) / F.METAL_MTP_GGUF).write_bytes(b"g")                           # the converted draft layer beside the runtime folder (a start leaves a missing one out)
             cfg = {**self.CFG, F.MTP_CONFIG_KEY: str(rt), F.MTP_MODE_KEY: "auto", F.MTP_SPEC_CONFIG_KEY: 2}
             args = K.extra_args(cfg, cfg["args"], None, announce=False)
             self.assertEqual(args[args.index("--mtp") + 1], str(rt))

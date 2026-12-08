@@ -885,3 +885,6 @@ html[data-motion='reduced'] .task-tree-row[data-leaving] { opacity: 0; }
 .engine-update { align-items: center; }
 .engine-update > div { flex: 1; }
 .engine-update-progress { margin-top: 12px; }
+/* #7918: the offer under the Drafting choice of a model loaded without its draft layer: the sentence, a button, "Not now" */
+.native-drafter-offer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0 0; }
+.native-drafter-offer > span { flex: 1 1 220px; }

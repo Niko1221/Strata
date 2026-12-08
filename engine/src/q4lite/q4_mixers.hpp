@@ -29,7 +29,28 @@ public:
     // speculative verify support (MTP): state after the first n_keep of the last forward()'s N tokens (positions pos0 .. pos0 + n_keep - 1)
     virtual void checkpoint() {}                                    // snapshot of the state before a verify batch
     virtual bool rollback(int pos0, int n_keep, std::string&) { (void)pos0; (void)n_keep; return false; }
+    virtual bool rollback_on_stream(int pos0, int n_keep, cudaStream_t s, std::string& err) { (void)s; return rollback(pos0, n_keep, err); }
     virtual size_t state_bytes() const { return 0; }
+    // ---- batch slots (--parallel N, EngineOptions::slots): independent sequences, each with its own GDN / conv / KV state.  set_slot(k) picks the slot every later call (gdn, attn, graph /
+    // window calls, ensure_ctx) works on; reset_slot(k) empties one slot (reset() empties all).  gdn_batch / attn_batch run ONE decode token of each of B rows from different slots:
+    // row r of x / xr / y is slot slots[r] at position pos[r]; the projections run once over the rows, the recurrences per slot.  Speculative windows (MTP) exist for slot 0 only.
+    virtual int slots() const { return 1; }
+    virtual void set_slot(int k) { (void)k; }
+    virtual void reset_slot(int k) { (void)k; reset(); }
+    virtual bool gdn_batch(int il, const float* x, const float* xr, int B, const int* slots, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)B; (void)slots; (void)pos; (void)y; (void)s; err = "gdn_batch: not supported"; return false;
+    }
+    virtual bool attn_batch(int il, const float* x, const float* xr, int B, const int* slots, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)B; (void)slots; (void)pos; (void)y; (void)s; err = "attn_batch: not supported"; return false;
+    }
+    // the joint read of several prompts (BCO): rows [row0[j], row0[j] + n[j]) of x / xr / y are n[j] consecutive prompt tokens of slot slots[j], starting at position pos[j].  The projections run once
+    // over all N rows; each segment's recurrence / attention runs on its own slot's state with the single-slot prefill kernels (N = n[j]).
+    virtual bool gdn_seg(int il, const float* x, const float* xr, int N, int nseg, const int* slots, const int* row0, const int* n, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)N; (void)nseg; (void)slots; (void)row0; (void)n; (void)pos; (void)y; (void)s; err = "gdn_seg: not supported"; return false;
+    }
+    virtual bool attn_seg(int il, const float* x, const float* xr, int N, int nseg, const int* slots, const int* row0, const int* n, const int* pos, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)N; (void)nseg; (void)slots; (void)row0; (void)n; (void)pos; (void)y; (void)s; err = "attn_seg: not supported"; return false;
+    }
     // Q4-ELASTIC: the KV pools hold at least cells positions (elastic pools map more chunks, taken from the expert tier); call between forward() calls, nothing in flight
     virtual bool ensure_ctx(int cells, std::string& err) { (void)cells; (void)err; return true; }
     // after a run of CUDA-graph decode steps (the GDN layers were not called on the host): bring the GDN layers' host position counters to `pos`
@@ -55,6 +76,25 @@ public:
     virtual bool attn_window(int il, const float* x, const float* xr, int n, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)n; (void)y; (void)s; err = "windows: not supported"; return false; }
     virtual bool commit_window(int n, const int32_t* keep_dev, cudaStream_t s, std::string& err) { (void)n; (void)keep_dev; (void)s; err = "windows: not supported"; return false; }
     virtual void window_committed(int pos0, int n_keep) { (void)pos0; (void)n_keep; }
+    // Blackwell Stage 9: graph-capturable m<=16 tree verify + commit (100% greedy bit-identical to T=1)
+    virtual bool set_window_tree_dev(const int32_t* pos0_dev, const int32_t* d_depth, int n, cudaStream_t s, std::string& err) {
+        (void)pos0_dev; (void)d_depth; (void)n; (void)s; err = "tree windows: not supported"; return false;
+    }
+    virtual bool gdn_window_tree(int il, const float* x, const float* xr, int n, const int32_t* d_parent, const int32_t* d_gdn_save, const int32_t* d_gdn_load, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)n; (void)d_parent; (void)d_gdn_save; (void)d_gdn_load; (void)y; (void)s; err = "tree windows: not supported"; return false;
+    }
+    virtual bool attn_window_tree(int il, const float* x, const float* xr, int n, const int32_t* d_anc, float* y, cudaStream_t s, std::string& err) {
+        (void)il; (void)x; (void)xr; (void)n; (void)d_anc; (void)y; (void)s; err = "tree windows: not supported"; return false;
+    }
+    virtual bool commit_window_tree(int n, const int32_t* d_win_slots, const int32_t* keep_dev, cudaStream_t s, std::string& err) {
+        (void)n; (void)d_win_slots; (void)keep_dev; (void)s; err = "tree windows: not supported"; return false;
+    }
+    // Blackwell Stage 3: single-stream graph-capturable batched serving (C1..C64, Defect B8 fix)
+    virtual bool batch_graph_ok() const { return false; }
+    virtual bool batch_prepare_dev(const int* slots, const int* pos, int B, cudaStream_t s, std::string& err) { (void)slots; (void)pos; (void)B; (void)s; err = "batch_graph: not supported"; return false; }
+    virtual bool gdn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "gdn_batch_dev: not supported"; return false; }
+    virtual bool attn_batch_dev(int il, const float* x, const float* xr, int B, float* y, cudaStream_t s, std::string& err) { (void)il; (void)x; (void)xr; (void)B; (void)y; (void)s; err = "attn_batch_dev: not supported"; return false; }
+    virtual void batch_committed(const int* slots, const int* pos, int B) { (void)slots; (void)pos; (void)B; }
 };
 
 // Defined by the implementation (q4_mixers_fn.cu): a new instance of the production mixers

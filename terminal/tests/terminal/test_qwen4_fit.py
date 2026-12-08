@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,7 +21,7 @@ SUMS = {
     "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
     "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
     "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
-    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"),
+    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),       # 2026-12-07: the sidecar of Qwen new draft layer (the 2026-12-04 one was a88c15d2..., F.FILES_EARLIER)
     "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
     "Qwen4-35B-A3B-Loop.safetensors": (147_355_424, "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"),
     "Qwen4-35B-A3B-PLE-Q8_0.gguf": (21_760_423_792, "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"),
@@ -301,22 +302,36 @@ class MillionContext(unittest.TestCase):
         self.assertFalse([n for n in dir(F) if "yarn" in n.lower() or "rope" in n.lower()], "Qwen4 never gets YaRN or rope scaling")
 
     def test_one_maximum_per_source(self):
-        """0.2.26: the .strata builds (strata-q4-lite, elastic K/V) go up to 512K; the three UD GGUF builds up to 1M.  One table: fit, setup, the TUI, the catalog row, the MCP row and the app read it."""
+        """One maximum per source, one table (fit, setup, the TUI, the catalog row, the MCP row and the app read it): 0.2.27 lifted the .strata cap (512K in 0.2.26) because the engine's elastic K/V grows to 1M (kvgrow:
+        Compact and Ultra 3/3 at 1M), so every build goes up to 1M; a source with a smaller maximum only has to say so in CONTEXTS_STRATA."""
         from strata_control import qwen4_family as F
-        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])
-        for b in F.BUILDS:
-            self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
-            self.assertEqual(QF.max_context_for(b), 524288, b)
-            self.assertEqual(QF.clamp_context(b, 1048576), 524288, b)
-            self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
+        self.assertEqual(QF.CONTEXTS_STRATA, [8192, 32768, 65536, 131072, 262144, 524288])          # the released strata-q4-lite (0.1.74) stops at 512K; 1M comes with F.ENGINE_FEATURE_MIN["context_1m"]
+        self.assertEqual(QF.MAX_CONTEXT_STRATA, 524288)
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            for b in F.BUILDS:
+                self.assertEqual(QF.contexts_for(b), QF.CONTEXTS_STRATA, b)
+                self.assertEqual(QF.max_context_for(b), 524288, b)
+                self.assertEqual(QF.clamp_context(b, 1048576), 524288, b)
+                self.assertEqual(QF.clamp_context(b, 262144), 262144, b)
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "524288")
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: F.ENGINE_FEATURE_MIN["context_1m"]):
+            for b in F.BUILDS:
+                self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
+                self.assertEqual(QF.max_context_for(b), 1048576, b)
+                self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
+                self.assertEqual(QF.clamp_context(b, 2097152), 1048576, b)
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         for b in F.GGUF_BUILDS:
             self.assertEqual(QF.contexts_for(b), QF.CONTEXTS, b)
             self.assertEqual(QF.max_context_for(b), 1048576, b)
             self.assertEqual(QF.clamp_context(b, 1048576), 1048576, b)
         self.assertIsNone(QF.clamp_context("Compact", None))
-        # the engine's flags carry the clamp (a saved or typed 1M never reaches strata-q4-lite)
-        args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=1048576, backend="cuda")
-        self.assertEqual(args[args.index("--max-ctx") + 1], "524288")
+        # the engine's flags carry the clamp: more than the maximum does not reach the engine
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: F.ENGINE_FEATURE_MIN["context_1m"]):
+            args = F.engine_args("C:/m/Compact.strata", ple="C:/m/ple.gguf", ctx=4194304, backend="cuda")
+            self.assertEqual(args[args.index("--max-ctx") + 1], "1048576")
         gguf = F.gguf_engine_args("t.gguf", "s2.gguf", ctx=1048576, kv="int8", backend="cuda")
         self.assertEqual(gguf[gguf.index("--max-context") + 1], "1048576")
 
@@ -474,7 +489,7 @@ class MtpSpecK(unittest.TestCase):
         self.assertEqual(g[g.index("--spec") + 1], "3")
         self.assertEqual(F.MTP_SPEC_CONFIG_KEY, "qwen4_mtp_spec")
         self.assertEqual(F.MTP_REPO, "Qwen/Qwen4-35B-A3B")                                       # the host name is only in setup.py
-        self.assertEqual(F.HF_REVISION, "849378c8db0d4537b7c6731738147378729d8920")
+        self.assertEqual(F.HF_REVISION, "e45bb9529f2e6c3f4c2c91984926a3e1619f296d")
         self.assertEqual(F.GGUF_MTP_CHAIN, ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py"))
         self.assertEqual(QF.MTP_AUTO_MIN_VRAM_GIB, 6.0)
 
@@ -506,7 +521,9 @@ class StrataFloors(unittest.TestCase):
         self.assertEqual(QF.mode_of("Compact", 6.0, 64.0), "hybrid")
         a = QF.advise(12.0, 16.0, build="Balanced")
         self.assertEqual(a["mode"], "drive")
-        self.assertTrue(any("read from the drive" in w and "never wrong" in w for w in a["warnings"]), a["warnings"])
+        self.assertTrue(any(re.fullmatch(r"Balanced needs about \d+ GB; this PC has \d+ GB\.", w) for w in a["warnings"]), a["warnings"])        # one short factual line
+        self.assertFalse(any("never wrong" in w or "least-used" in w for w in a["warnings"]), a["warnings"])
+        self.assertNotIn("never wrong", QF.MODE_WORDS["drive"])
         self.assertIn("drive", QF.MODE_WORDS)
 
     def test_a_small_card_is_a_hint_not_a_block(self):

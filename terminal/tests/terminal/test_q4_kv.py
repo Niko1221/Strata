@@ -393,7 +393,7 @@ class Launcher(unittest.TestCase):
         notices = S._check_qwen4_gguf(S.LaunchSettings(family=FAM, model=GGUF, context=262144), vram_gb=11.0, ram_gb=48.0, unified=False, vendor="nvidia", cards=[])
         self.assertIsInstance(notices, list)
         short = S._check_qwen4_gguf(S.LaunchSettings(family=FAM, model=GGUF, context=262144), vram_gb=4.0, ram_gb=8.0, unified=False, vendor="nvidia", cards=[])
-        self.assertTrue(any("needs about" in n.text for n in short))
+        self.assertFalse(any("needs about" in n.text for n in short))                      # 0.2.26.1: no fit paragraph (the numbers are qwen4_fit.gguf_plan's, tested there)
 
 
 if __name__ == "__main__":

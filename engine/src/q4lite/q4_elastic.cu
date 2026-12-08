@@ -1,5 +1,7 @@
 // src/q4lite/q4_elastic.cu - see q4_elastic.hpp.
 #include "q4_elastic.hpp"
+#include "q4_bw.hpp"
+#include "q4_halo.hpp"
 
 #include "strata/core/vmm.hpp"
 #include "strata/platform/direct_file.hpp"
@@ -12,21 +14,87 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cmath>
+#include <filesystem>
+#include <map>
 #include <numeric>
 
 namespace strata::q4lite {
+
+__global__ void count_route_kernel(const int* ridx, int n_pairs, int base, int n_exp, float* cnt) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n_pairs) return;
+    const int e = ridx[i];
+    if (e >= 0 && e < n_exp) atomicAdd(cnt + base + e, 1.0f);
+}
+
+void elastic_count_route(const int* ridx, int n_pairs, int il, int n_exp, float* d_cnt, cudaStream_t s) {
+    count_route_kernel<<<(n_pairs + 127) / 128, 128, 0, s>>>(ridx, n_pairs, il * n_exp, n_exp, d_cnt);
+}
 
 namespace {
 std::string cu_msg(cudaError_t e, const char* what) { return std::string(what) + ": " + cudaGetErrorString(e); }
 constexpr size_t kStage = 64ull << 20;
 }  // namespace
 
+namespace {
+constexpr float kDecayShort = 0.97857206f;      // 2^(-1/32) per token
+constexpr float kDecayLong = 0.99996534f;       // 2^(-1/20000) per token
+constexpr uint32_t kUsageMagic = 0x53553451u;   // "Q4US"
+
+// the profile: magic, version 1, n, total expert bytes, tokens behind it, then n floats (the long-term decayed picks)
+bool usage_load(const std::string& path, size_t n, uint64_t total, std::vector<float>& lt, float& tokens) {
+    if (path.empty()) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint32_t hdr[3];
+    uint64_t tb = 0;
+    float tk = 0;
+    bool ok = std::fread(hdr, sizeof hdr, 1, f) == 1 && hdr[0] == kUsageMagic && hdr[1] == 1 && hdr[2] == n && std::fread(&tb, 8, 1, f) == 1 && tb == total && std::fread(&tk, 4, 1, f) == 1;
+    if (ok) {
+        lt.resize(n);
+        ok = std::fread(lt.data(), 4, n, f) == n;
+    }
+    std::fclose(f);
+    if (ok) tokens = tk;
+    return ok;
+}
+
+bool usage_save(const std::string& path, const std::vector<float>& lt, uint64_t total, float tokens) {
+    if (path.empty()) return false;
+    const size_t slash = path.find_last_of("/\\");
+    if (slash != std::string::npos) {
+        std::error_code ec;
+        std::filesystem::create_directories(path.substr(0, slash), ec);
+    }
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) return false;
+    const uint32_t hdr[3] = {kUsageMagic, 1u, static_cast<uint32_t>(lt.size())};
+    bool ok = std::fwrite(hdr, sizeof hdr, 1, f) == 1 && std::fwrite(&total, 8, 1, f) == 1 && std::fwrite(&tokens, 4, 1, f) == 1 && std::fwrite(lt.data(), 4, lt.size(), f) == lt.size();
+    ok = (std::fclose(f) == 0) && ok;
+    if (!ok) { std::remove(tmp.c_str()); return false; }
+    std::remove(path.c_str());
+    return std::rename(tmp.c_str(), path.c_str()) == 0;
+}
+}  // namespace
+
 struct ElasticExperts::Impl {
     GpuModel* m = nullptr;
     core::VmmRange range;
     uint8_t* arena = nullptr;                  // pinned copy of the pool bytes [arena_lo, arena_hi): behind the card prefix (and the bytes of experts that left the card)
+    uint8_t* arena_dev = nullptr;              // STRATA_HALO_Q4: zero-copy coherent GTT device pointer for `arena` (nullptr -> use `arena`)
+    bool halo_uma = false;                     // STRATA_HALO_Q4: coherent GTT overflow slabs + swaps_per_round = 0
     uint64_t arena_lo = 0, arena_hi = 0;
     uint8_t* ap(uint64_t o) const { return arena + (o - arena_lo); }
+    // Blackwell B7 fix: incremental host-pinned complement slabs (avoids 23.3 GiB all-at-once cudaMallocHost on take())
+    struct EvictSeg { uint64_t lo = 0, hi = 0; uint8_t* ptr = nullptr; };
+    std::vector<EvictSeg> evict_segs;
+    uint8_t* evict_ptr_for(uint64_t o, uint64_t e) const {
+        for (const auto& sg : evict_segs) if (o >= sg.lo && e <= sg.hi) return sg.ptr + (o - sg.lo);
+        return nullptr;
+    }
+    const uint8_t* ap_dev(uint64_t o) const { return (arena_dev ? arena_dev : arena) + (o - arena_lo); }
     const uint8_t** d_tab = nullptr;           // device table [layer * n_exp + expert] -> slab address (model.d_slab_ptrs)
     const uint8_t** h_tab = nullptr;           // its pinned host mirror
     // ---- the SSD tier: experts beyond the RAM budget stay in the file; a pinned ring holds the ones the current layers selected
@@ -56,6 +124,19 @@ struct ElasticExperts::Impl {
     uint64_t total = 0;
     int64_t n_exp_total = 0;
     bool quiet = false;
+    // ---- the runtime usage tracking
+    std::vector<float> score;                  // decayed picks (half-life 32 tokens): what the swaps decide on
+    std::vector<float> longterm;               // decayed picks (half-life about 20000 tokens): the per-user profile
+    std::vector<float> h_delta;                // the picks since the last tick (read from the device)
+    float lt_tokens = 0.0f;                    // tokens behind `longterm` (decayed the same way)
+    uint8_t* swap_stage = nullptr;             // pinned, one slab
+    int swaps_per_round = 0;
+    int prev_n = 0, calls_since = 0;
+    double tokens_pending = 0, tokens_seen = 0;
+    uint64_t rounds = 0, swaps = 0, picks = 0, picks_card = 0, picks_card_first = 0, picks_first = 0, picks_last = 0, picks_card_last = 0;
+    uint64_t kv_reserve = 0;
+    std::string usage_path;
+    bool track_on = false;
 
     uint64_t prefix_bytes(int64_t mapped, uint64_t G) const { return std::min<uint64_t>(total, static_cast<uint64_t>(mapped) * G); }
 
@@ -66,21 +147,28 @@ struct ElasticExperts::Impl {
             const size_t z = static_cast<size_t>(k);
             if (end[z] <= prefix) h_tab[z] = vbase + off[z];
             else if (!is_ssd.empty() && is_ssd[z]) h_tab[z] = slot_of[z] >= 0 ? ring + static_cast<size_t>(slot_of[z]) * stride : nullptr;
-            else h_tab[z] = ap(off[z]);
+            else if (uint8_t* ep = evict_ptr_for(off[z], end[z])) h_tab[z] = ep;
+            else h_tab[z] = ap_dev(off[z]);
         }
         cudaError_t e = cudaMemcpy(d_tab, h_tab, static_cast<size_t>(n_exp_total) * sizeof(void*), cudaMemcpyHostToDevice);
         if (e != cudaSuccess) { err = cu_msg(e, "slab table upload"); return false; }
         int nv = 0;
         uint64_t bv = 0;
+        m->rdna23_host_slabs.resize(static_cast<size_t>(n_exp_total));
+        m->rdna23_vram_slabs.resize(static_cast<size_t>(n_exp_total));
         for (int64_t k = 0; k < n_exp_total; ++k) {
-            const bool in = end[static_cast<size_t>(k)] <= prefix;
-            m->expert_in_vram[static_cast<size_t>(k)] = in ? 1 : 0;
-            if (in) { ++nv; bv += m->experts[static_cast<size_t>(k)].body_bytes; }
+            const size_t z = static_cast<size_t>(k);
+            const bool in = end[z] <= prefix;
+            m->expert_in_vram[z] = in ? 1 : 0;
+            m->rdna23_vram_slabs[z] = in ? h_tab[z] : nullptr;
+            m->rdna23_host_slabs[z] = in ? nullptr : h_tab[z];
+            if (in) { ++nv; bv += m->experts[z].body_bytes; }
         }
         m->experts_vram = nv;
         m->experts_host = static_cast<int>(n_exp_total) - nv;
         m->expert_vram_bytes = bv;
         m->expert_host_bytes = total - bv;
+        if (!m->sync_rdna23_slab_split(err)) return false;
         return true;
     }
     int64_t resident_count(uint64_t prefix) const {
@@ -95,15 +183,27 @@ ElasticExperts::~ElasticExperts() { release(); delete p_; }
 
 void ElasticExperts::release() {
     if (!p_) return;
+    if (p_->track_on && p_->rounds && !p_->quiet) {
+        std::printf("usage tracking: %llu rounds, %llu swaps, %.1f %% of the routed experts were on the card (first round %.1f %%, now %.1f %%)\n", static_cast<unsigned long long>(p_->rounds), static_cast<unsigned long long>(p_->swaps),
+                    p_->picks ? 100.0 * static_cast<double>(p_->picks_card) / static_cast<double>(p_->picks) : 0.0, p_->picks_first ? 100.0 * static_cast<double>(p_->picks_card_first) / static_cast<double>(p_->picks_first) : 0.0, p_->picks_last ? 100.0 * static_cast<double>(p_->picks_card_last) / static_cast<double>(p_->picks_last) : 0.0);
+    }
+    if (p_->track_on && p_->tokens_seen >= 256 && !p_->usage_path.empty()) usage_save(p_->usage_path, p_->longterm, p_->total, p_->lt_tokens);
+    if (!p_->n_ssd && p_->arena_hi && !p_->quiet) std::printf("drive reads of experts: 0 (every expert was in VRAM or pinned RAM)\n");
     if (p_->n_ssd && p_->st_calls && !p_->quiet) std::printf("%s\n", report().c_str());   // what the SSD tier did over the run
     cudaDeviceSynchronize();
     p_->range.release();
+    for (auto& sg : p_->evict_segs) if (sg.ptr) cudaFreeHost(sg.ptr);
+    p_->evict_segs.clear();
     if (p_->arena) { cudaFreeHost(p_->arena); p_->arena = nullptr; }
+    p_->arena_dev = nullptr;
+    p_->halo_uma = false;
     if (p_->ring) { cudaFreeHost(p_->ring); p_->ring = nullptr; }
     if (p_->h_tab) { cudaFreeHost(const_cast<uint8_t**>(p_->h_tab)); p_->h_tab = nullptr; }
     if (p_->ridx_host) { cudaFreeHost(p_->ridx_host); p_->ridx_host = nullptr; p_->ridx_cap = 0; }
     p_->df.close();
-    if (p_->m) p_->m->stager = nullptr;
+    if (p_->m) { p_->m->stager = nullptr; p_->m->tracker = nullptr; }
+    if (p_->swap_stage) { cudaFreeHost(p_->swap_stage); p_->swap_stage = nullptr; }
+    if (p_->m && p_->m->d_usage) { cudaFree(p_->m->d_usage); p_->m->d_usage = nullptr; }
     if (p_->d_tab) { cudaFree(p_->d_tab); p_->d_tab = nullptr; }
     if (p_->m) { p_->m->d_slab_ptrs = nullptr; p_->m->d_sec4 = nullptr; p_->m = nullptr; }
     mapped_ = total_chunks_ = 0;
@@ -114,6 +214,7 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     Impl& I = *p_;
     I.m = &model;
     I.quiet = opt.quiet;
+    I.halo_uma = halo_q4_on();
     if (!core::vmm_available()) { err = "elastic experts need the driver's virtual memory API (cuMemCreate / cuMemMap): not available on this card or driver"; return false; }
     gran_ = core::vmm_granularity();
     const auto t0 = std::chrono::steady_clock::now();
@@ -158,6 +259,81 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     {
         std::vector<uint32_t> order = opt.order;
         if (order.size() != n) { order.resize(n); std::iota(order.begin(), order.end(), 0u); }
+        // a per-user profile from an earlier run: the experts that run really used go first (the placement starts warm); the others keep the file's STRP order
+        std::vector<float> lt;
+        float lt_tokens = 0;
+        if (opt.swaps_per_round > 0 && usage_load(opt.usage_path, n, I.total, lt, lt_tokens) && lt_tokens >= 256.0f) {
+            std::vector<uint32_t> rankpos(n);
+            for (size_t i = 0; i < n; ++i) rankpos[order[i]] = static_cast<uint32_t>(i);
+            std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+                const float va = lt[a] >= 2.0f ? lt[a] : 0.0f, vb = lt[b] >= 2.0f ? lt[b] : 0.0f;
+                if (va != vb) return va > vb;
+                return rankpos[a] < rankpos[b];
+            });
+            I.longterm = lt;
+            I.lt_tokens = lt_tokens;
+            if (!opt.quiet) std::printf("q4lite tier: the placement starts from the usage profile %s (%.0f tokens)\n", opt.usage_path.c_str(), lt_tokens);
+        }
+        // a floor of card residents per slab size class: the swaps pair slabs of the same size, so a class with nothing on the card (Balanced: the 1.39 MB class, the coldest by hit per byte) could never swap.
+        // The prefix that will be on the card is estimated from the free memory; the hottest members of a class that is short of the floor take the place of the coldest entries at the end of the prefix.
+        {
+            size_t fr = 0, tb = 0;
+            cudaMemGetInfo(&fr, &tb);
+            uint64_t av = fr > opt.floor_bytes ? fr - opt.floor_bytes : 0;
+            if (opt.vram_cap_bytes) av = std::min<uint64_t>(av, opt.vram_cap_bytes);
+            const uint64_t chunks = std::min<uint64_t>((I.total + gran_ - 1) / gran_, av / gran_);
+            const uint64_t pest = std::min<uint64_t>(I.total, chunks * gran_);
+            const size_t floor_n = static_cast<size_t>(std::max(1, cfg.n_layers));   // one per layer
+            std::map<uint32_t, size_t> in_prefix, in_all;
+            size_t cut = 0;
+            uint64_t acc = 0;
+            for (size_t i = 0; i < order.size(); ++i) {
+                const uint32_t sz = static_cast<uint32_t>(model.experts[order[i]].body_bytes);
+                ++in_all[sz];
+                if (cut == i && acc + sz <= pest) { acc += sz; cut = i + 1; ++in_prefix[sz]; }
+            }
+            if (cut > 0 && cut < order.size()) {
+                std::vector<uint32_t> prefix(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(cut)), rest(order.begin() + static_cast<std::ptrdiff_t>(cut), order.end());
+                bool changed = false;
+                for (const auto& c : in_all) {
+                    const uint32_t sz = c.first;
+                    const size_t want = std::min(floor_n, c.second);
+                    size_t have = in_prefix[sz];
+                    while (have < want) {
+                        auto it = std::find_if(rest.begin(), rest.end(), [&](uint32_t k) { return static_cast<uint32_t>(model.experts[k].body_bytes) == sz; });
+                        if (it == rest.end()) break;
+                        const uint32_t k = *it;
+                        rest.erase(it);
+                        uint64_t freed = 0;
+                        std::vector<uint32_t> out;
+                        while (freed < sz) {   // the coldest entries of other classes that stay above their own floor make room
+                            int found = -1;
+                            for (size_t j = prefix.size(); j-- > 0;) {
+                                const uint32_t sj = static_cast<uint32_t>(model.experts[prefix[j]].body_bytes);
+                                if (sj != sz && in_prefix[sj] > std::min(floor_n, in_all[sj])) { found = static_cast<int>(j); break; }
+                            }
+                            if (found < 0) break;
+                            const uint32_t sj = static_cast<uint32_t>(model.experts[prefix[static_cast<size_t>(found)]].body_bytes);
+                            freed += sj;
+                            --in_prefix[sj];
+                            out.push_back(prefix[static_cast<size_t>(found)]);
+                            prefix.erase(prefix.begin() + found);
+                        }
+                        if (freed < sz) { rest.insert(rest.begin(), k); rest.insert(rest.begin(), out.rbegin(), out.rend()); changed = true; break; }
+                        prefix.push_back(k);
+                        ++in_prefix[sz];
+                        ++have;
+                        rest.insert(rest.begin(), out.rbegin(), out.rend());
+                        changed = true;
+                    }
+                }
+                if (changed) {
+                    order = prefix;
+                    order.insert(order.end(), rest.begin(), rest.end());
+                    if (!opt.quiet) std::printf("q4lite tier: the placement keeps at least %zu experts of every slab size on the card so the swaps can pair them\n", floor_n);
+                }
+            }
+        }
         uint64_t at = 0;
         I.starts.clear();
         for (uint32_t k : order) {
@@ -181,57 +357,104 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     cudaMemGetInfo(&freeb, &totalb);
     uint64_t avail = freeb > opt.floor_bytes ? freeb - opt.floor_bytes : 0;
     if (opt.vram_cap_bytes) avail = std::min<uint64_t>(avail, opt.vram_cap_bytes);
-    const int64_t want = std::min<int64_t>(total_chunks_, static_cast<int64_t>(avail / gran_));
+    // (a plain comparison, not std::min<int64_t>: on Windows HIP clang's cuda_wrappers/algorithm min<long long> and MSVC's have the same mangled name)
+    const int64_t fit_chunks = static_cast<int64_t>(avail / gran_);
+    const int64_t want = fit_chunks < total_chunks_ ? fit_chunks : total_chunks_;
     if (want > 0) I.range.map_range(0, want, [] { return 0ull; });
     mapped_ = 0;
     while (mapped_ < total_chunks_ && I.range.mapped(mapped_)) ++mapped_;
     const uint64_t P = I.prefix_bytes(mapped_, gran_);
 
-    // ---- which experts live where: the card prefix [0, P), pinned RAM [P, R) within the budget, the drive beyond R (the coldest ones)
+    // ---- which experts live where: the card prefix [0, P), pinned RAM [P, R) within the budget, the drive beyond R (the coldest ones).  Pinning fails soft (the owner's rule: RAM before the drive, but never
+    // a crash): when the driver cannot pin the RAM tier (or the ring) the budget shrinks and the coldest experts of the RAM tier go to the drive instead.
+    uint64_t budget = opt.ram_budget_bytes;
+    uint64_t max_body0 = 0;
+    for (size_t z = 0; z < n; ++z) max_body0 = std::max<uint64_t>(max_body0, model.experts[z].body_bytes);
+    const uint64_t slab_align = (max_body0 + 4095) / 4096 * 4096;
     uint64_t R = I.total;
-    I.arena_lo = 0;
-    if (opt.ram_budget_bytes) {
-        uint64_t lo_raw = P > opt.kv_reserve_bytes ? P - opt.kv_reserve_bytes : 0;   // the experts the KV can evict from the prefix need a home in RAM
-        I.arena_lo = I.slab_floor(lo_raw);
-        const uint64_t home = P - I.arena_lo;
-        const uint64_t room = opt.ram_budget_bytes > home ? opt.ram_budget_bytes - home : 0;
-        uint64_t want_R = std::min<uint64_t>(I.total, P + room);
-        if (want_R < I.total) {   // some experts stay on the drive: the pinned ring (default 1024 slots, measured: 256 slots read 2.4 GiB and decoded 40.5 tok/s, 2048 read 0.9 GiB and decoded 48.1) comes out of the same budget
-            uint64_t max_body0 = 0;
-            for (size_t z = 0; z < n; ++z) max_body0 = std::max<uint64_t>(max_body0, model.experts[z].body_bytes);
-            const uint64_t ring_bytes = static_cast<uint64_t>(std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024)) * ((max_body0 + 4095) / 4096 * 4096);
-            want_R = std::min<uint64_t>(I.total, P + (room > ring_bytes ? room - ring_bytes : 0));
+    for (int attempt = 0;; ++attempt) {
+        R = I.total;
+        I.arena_lo = 0;
+        I.n_ssd = 0;
+        std::fill(I.is_ssd.begin(), I.is_ssd.end(), 0);
+        if (budget) {
+            uint64_t lo_raw = P > opt.kv_reserve_bytes ? P - opt.kv_reserve_bytes : 0;   // the experts the KV can evict from the prefix need a home in RAM
+            I.arena_lo = I.slab_floor(lo_raw);
+            const uint64_t home = P - I.arena_lo;
+            const uint64_t room = budget > home ? budget - home : 0;
+            uint64_t want_R = std::min<uint64_t>(I.total, P + room);
+            if (want_R < I.total) {   // some experts stay on the drive: the pinned ring (default 1024 slots, measured: 256 slots read 2.4 GiB and decoded 40.5 tok/s, 2048 read 0.9 GiB and decoded 48.1) comes out of the same budget
+                const uint64_t ring_bytes = static_cast<uint64_t>(std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024)) * slab_align;
+                want_R = std::min<uint64_t>(I.total, P + (room > ring_bytes ? room - ring_bytes : 0));
+            }
+            if (want_R < I.total) {   // the last whole slab that ends within the budget
+                R = P;
+                for (size_t z = 0; z < n; ++z) if (I.end[z] <= want_R && I.end[z] > R) R = I.end[z];
+                for (size_t z = 0; z < n; ++z) if (I.end[z] > R && I.end[z] > P) { I.is_ssd[z] = 1; ++I.n_ssd; }
+            }
         }
-        if (want_R < I.total) {   // the last whole slab that ends within the budget
-            R = P;
-            for (size_t z = 0; z < n; ++z) if (I.end[z] <= want_R && I.end[z] > R) R = I.end[z];
-            for (size_t z = 0; z < n; ++z) if (I.end[z] > R && I.end[z] > P) { I.is_ssd[z] = 1; ++I.n_ssd; }
-        }
-    }
-    I.arena_hi = R;
-    // ---- the pinned copy behind the prefix, then one sequential read of Section 4 (the drive's experts are left in the file)
-    e = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
-    if (e != cudaSuccess) {
-        I.arena = nullptr;
-        (void) cudaGetLastError();
-        if (mapped_ >= total_chunks_) {      // everything fits on the card: the host copy is made when the first KV chunk asks (take)
-            err.clear();
+        I.arena_hi = R;
+        // the pinned copy behind the prefix (the drive's experts are left in the file), and the ring of the SSD tier
+        bool ok = true;
+        const char* what = "";
+        I.arena_dev = nullptr;
+        if (opt.test_pin_limit_bytes && R - I.arena_lo > opt.test_pin_limit_bytes) {
+            e = cudaErrorMemoryAllocation;
+        } else if (I.halo_uma) {
+#if defined(STRATA_USE_HIP)
+            unsigned int flags = hipHostMallocPortable | hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+            flags |= hipHostMallocCoherent;
+#endif
+            void* hp = nullptr;
+            e = hipHostMalloc(&hp, static_cast<size_t>(R - I.arena_lo), flags);
+            if (e == cudaSuccess) {
+                I.arena = static_cast<uint8_t*>(hp);
+                void* dp = nullptr;
+                e = cudaHostGetDevicePointer(&dp, hp, 0);
+                if (e == cudaSuccess) I.arena_dev = static_cast<uint8_t*>(dp);
+                else { cudaFreeHost(I.arena); I.arena = nullptr; }
+            }
+#else
+            e = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
+#endif
         } else {
-            err = cu_msg(e, ("pinned RAM for the experts the card does not hold (" + std::to_string((R - I.arena_lo) >> 20) + " MiB)").c_str()) + " (lower --ram-budget-mib: the rest stays on the drive)";
+            e = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(R - I.arena_lo));
+        }
+        if (e != cudaSuccess) { I.arena = nullptr; I.arena_dev = nullptr; (void) cudaGetLastError(); ok = false; what = "the RAM tier"; }
+        if (ok && I.n_ssd) {
+            I.align = 4096;
+            I.stride = static_cast<size_t>(slab_align);
+            I.slots = std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024);   // a layer selects at most n_exp distinct experts; more slots keep the experts of earlier tokens
+            if ((opt.test_pin_limit_bytes && I.stride * static_cast<size_t>(I.slots) > opt.test_pin_limit_bytes) || cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); ok = false; what = "the ring of the SSD tier"; }
+        }
+        if (ok) break;
+        if (I.arena) { cudaFreeHost(I.arena); I.arena = nullptr; I.arena_dev = nullptr; }
+        if (mapped_ >= total_chunks_ && !I.n_ssd) break;   // everything fits on the card: the host copy is made when the first KV chunk asks (take)
+        const uint64_t held = R - I.arena_lo + static_cast<uint64_t>(I.n_ssd ? I.stride * static_cast<size_t>(I.slots) : 0);
+        if (attempt >= 14 || held < (256ull << 20)) {
+            err = std::string("the driver could not pin RAM for ") + what + " (" + std::to_string(held >> 20) + " MiB); lower --ram-budget-mib or raise --ram-reserve-mib";
             return false;
         }
+        budget = held - std::max<uint64_t>(held / 6, 512ull << 20);   // 15 % smaller, at least 512 MiB: the coldest experts of the RAM tier go to the drive
+        std::fprintf(stderr, "q4lite tier: pinning %llu MiB of RAM failed for %s: the RAM tier shrinks to %llu MiB and the coldest experts stay on the drive\n", static_cast<unsigned long long>(held >> 20), what, static_cast<unsigned long long>(budget >> 20));
+    }
+    if (mapped_ >= total_chunks_ && !I.arena) err.clear();
+    I.kv_reserve = opt.kv_reserve_bytes;
+    if (!opt.quiet) {   // the slab size classes: the swaps pair slabs of the same size, so a class with nothing on the card cannot swap
+        std::map<uint32_t, std::pair<int, int>> cls;
+        for (size_t z = 0; z < n; ++z) { auto& c = cls[static_cast<uint32_t>(model.experts[z].body_bytes)]; ++c.first; if (I.end[z] <= P) ++c.second; }
+        std::printf("q4lite tier: slab size classes (bytes: on the card / all):");
+        for (const auto& c : cls) std::printf(" %u: %d / %d;", c.first, c.second.second, c.second.first);
+        std::printf("\n");
     }
     if (I.n_ssd) {
         if (!I.df.open(opt.path, err)) { err = "the SSD tier cannot open " + opt.path + ": " + err; return false; }
         I.align = std::max<uint32_t>(4096, I.df.sector_alignment());
-        uint64_t max_body = 0;
-        for (size_t z = 0; z < n; ++z) max_body = std::max<uint64_t>(max_body, model.experts[z].body_bytes);
-        I.stride = static_cast<size_t>((max_body + I.align - 1) / I.align * I.align);
-        I.slots = std::max<int>(cfg.n_exp, opt.ring_slots > 0 ? opt.ring_slots : 1024);   // a layer selects at most n_exp distinct experts; more slots keep the experts of earlier tokens
+        if (I.stride % I.align != 0) { err = "the ring stride is not a multiple of the drive's sector size"; return false; }
+        if (reinterpret_cast<uintptr_t>(I.ring) % I.align != 0) { err = "the pinned ring is not sector aligned"; return false; }
         I.slot_owner.assign(static_cast<size_t>(I.slots), -1);
         I.slot_stamp.assign(static_cast<size_t>(I.slots), 0);
-        if (cudaMallocHost(reinterpret_cast<void**>(&I.ring), I.stride * static_cast<size_t>(I.slots)) != cudaSuccess) { I.ring = nullptr; (void) cudaGetLastError(); err = "pinned ring for the SSD tier"; return false; }
-        if (reinterpret_cast<uintptr_t>(I.ring) % I.align != 0) { err = "the pinned ring is not sector aligned"; return false; }
     }
     void* stage = nullptr;
     e = cudaMallocHost(&stage, kStage);
@@ -272,6 +495,18 @@ bool ElasticExperts::init(const Q4File& f, GpuModel& model, const ElasticOptions
     if (!opt.quiet && I.n_ssd)
         std::printf("q4lite tier: %d experts (%.1f %%) stay in the model file (RAM budget %llu MiB): read through a pinned ring of %d slots when a layer selects them\n", I.n_ssd, 100.0 * I.n_ssd / static_cast<double>(n), static_cast<unsigned long long>(opt.ram_budget_bytes >> 20), I.slots);
     if (I.n_ssd) model.stager = this;
+    if (!I.halo_uma && opt.swaps_per_round > 0 && I.arena) {   // the usage tracking: only where there is a RAM tier to swap with (the host copy exists; disabled on Strix Halo UMA where carve-out and GTT share LPDDR5X)
+        I.swaps_per_round = opt.swaps_per_round;
+        I.usage_path = opt.usage_path;
+        I.score.assign(n, 0.0f);
+        if (I.longterm.size() != n) { I.longterm.assign(n, 0.0f); I.lt_tokens = 0.0f; }
+        I.h_delta.assign(n, 0.0f);
+        const bool ok = cudaMalloc(reinterpret_cast<void**>(&model.d_usage), n * sizeof(float)) == cudaSuccess && cudaMemset(model.d_usage, 0, n * sizeof(float)) == cudaSuccess &&
+                        cudaMallocHost(reinterpret_cast<void**>(&I.swap_stage), slab_align) == cudaSuccess;
+        if (ok) { I.track_on = true; model.tracker = this; }
+        else { (void) cudaGetLastError(); std::fprintf(stderr, "q4lite tier: the usage tracking could not allocate its buffers: off\n"); }
+    }
+    else if (!opt.quiet) std::printf("q4lite tier: every expert is in VRAM or pinned RAM, nothing is read from the drive (RAM budget %llu MiB)\n", static_cast<unsigned long long>(opt.ram_budget_bytes >> 20));
     if (!opt.quiet)
         std::printf("q4lite tier: %lld of %lld MiB of experts on the card (%.1f %% of the experts), the rest in pinned RAM; floor %llu MiB, %.1f s\n", static_cast<long long>(P >> 20),
                     static_cast<long long>(I.total >> 20), 100.0 * resident_fraction(), static_cast<unsigned long long>(opt.floor_bytes >> 20), s);
@@ -295,8 +530,57 @@ bool ElasticExperts::take(int64_t n, std::vector<unsigned long long>& out) {
     const int64_t new_mapped = mapped_ - n;
     uint64_t lo = I.prefix_bytes(new_mapped, gran_);
     const uint64_t hi = I.prefix_bytes(mapped_, gran_);
+    if (!I.arena && bw::elastic_on()) {
+        // Blackwell B7 fix: allocate ONLY the newly evicted slab range on host (0 duplicate bytes, no 23.3 GiB host-pin bomb!)
+        const uint64_t seg_lo = I.slab_floor(lo);
+        const uint64_t seg_hi = hi >= I.total ? I.total : I.slab_floor(hi);
+        if (seg_hi > seg_lo) {
+            uint8_t* seg_ptr = nullptr;
+            if (cudaMallocHost(reinterpret_cast<void**>(&seg_ptr), static_cast<size_t>(seg_hi - seg_lo)) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return false;
+            }
+            if (cudaMemcpy(seg_ptr, I.range.base() + seg_lo, static_cast<size_t>(seg_hi - seg_lo), cudaMemcpyDeviceToHost) != cudaSuccess) {
+                cudaFreeHost(seg_ptr);
+                return false;
+            }
+            I.evict_segs.push_back(Impl::EvictSeg{seg_lo, seg_hi, seg_ptr});
+        }
+        std::string err;
+        if (!I.publish(lo, err)) return false;
+        for (int64_t i = mapped_ - 1; i >= new_mapped; --i) {
+            const unsigned long long h = I.range.unmap(i);
+            if (h) out.push_back(h);
+        }
+        mapped_ = new_mapped;
+        evicted_ += static_cast<uint64_t>(n);
+        return true;
+    }
     if (!I.arena) {                      // everything was on the card: the host copy is made now, of the whole prefix (one device-to-host pass)
-        if (cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.total)) != cudaSuccess) { I.arena = nullptr; (void) cudaGetLastError(); return false; }
+        I.arena_dev = nullptr;
+        cudaError_t ae = cudaSuccess;
+        if (I.halo_uma) {
+#if defined(STRATA_USE_HIP)
+            unsigned int flags = hipHostMallocPortable | hipHostMallocMapped;
+#ifdef hipHostMallocCoherent
+            flags |= hipHostMallocCoherent;
+#endif
+            void* hp = nullptr;
+            ae = hipHostMalloc(&hp, static_cast<size_t>(I.total), flags);
+            if (ae == cudaSuccess) {
+                I.arena = static_cast<uint8_t*>(hp);
+                void* dp = nullptr;
+                ae = cudaHostGetDevicePointer(&dp, hp, 0);
+                if (ae == cudaSuccess) I.arena_dev = static_cast<uint8_t*>(dp);
+                else { cudaFreeHost(I.arena); I.arena = nullptr; }
+            }
+#else
+            ae = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.total));
+#endif
+        } else {
+            ae = cudaMallocHost(reinterpret_cast<void**>(&I.arena), static_cast<size_t>(I.total));
+        }
+        if (ae != cudaSuccess) { I.arena = nullptr; I.arena_dev = nullptr; (void) cudaGetLastError(); return false; }
         I.arena_lo = 0;
         I.arena_hi = I.total;
         lo = 0;
@@ -326,11 +610,27 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
     Impl& I = *p_;
     cudaDeviceSynchronize();
     size_t used = 0;
-    while (used < chunks.size() && mapped_ < total_chunks_ && I.arena) {
+    while (used < chunks.size() && mapped_ < total_chunks_ && (I.arena || !I.evict_segs.empty())) {
         const unsigned long long h = chunks[used];
         if (!I.range.map_range(mapped_, mapped_ + 1, [h] { return h; })) break;
         const uint64_t chunk_lo = static_cast<uint64_t>(mapped_) * gran_, hi = std::min<uint64_t>(I.total, chunk_lo + gran_);
         const uint64_t lo = I.slab_floor(chunk_lo);   // the part of a slab cut by the boundary that lies in the chunk below was never written to the card
+        if (!I.arena) {
+            // Restore bytes from incremental evicted host segments (Blackwell B7 fix)
+            bool ok = true;
+            for (const auto& sg : I.evict_segs) {
+                const uint64_t ov_lo = std::max(lo, sg.lo);
+                const uint64_t ov_hi = std::min(hi, sg.hi);
+                if (ov_hi > ov_lo) {
+                    if (cudaMemcpy(I.range.base() + ov_lo, sg.ptr + (ov_lo - sg.lo), static_cast<size_t>(ov_hi - ov_lo), cudaMemcpyHostToDevice) != cudaSuccess) { ok = false; break; }
+                }
+            }
+            if (!ok) { I.range.unmap(mapped_); break; }
+            ++mapped_;
+            ++used;
+            ++promoted_;
+            continue;
+        }
         const uint64_t hi_c = std::min<uint64_t>(hi, I.arena_hi);   // the part beyond the RAM budget (the drive's experts) is not promoted
         if (lo < I.arena_lo || hi_c <= lo) { I.range.unmap(mapped_); break; }
         if (cudaMemcpy(I.range.base() + lo, I.ap(lo), static_cast<size_t>(hi_c - lo), cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -341,12 +641,103 @@ void ElasticExperts::give(const std::vector<unsigned long long>& chunks) {
         ++used;
         ++promoted_;
     }
+    if (!I.arena && !I.evict_segs.empty()) {
+        const uint64_t new_prefix = I.prefix_bytes(mapped_, gran_);
+        // Free any incremental host segment now completely back on the card
+        for (size_t i = 0; i < I.evict_segs.size();) {
+            if (I.evict_segs[i].hi <= new_prefix) {
+                if (I.evict_segs[i].ptr) cudaFreeHost(I.evict_segs[i].ptr);
+                I.evict_segs.erase(I.evict_segs.begin() + static_cast<std::ptrdiff_t>(i));
+            } else {
+                ++i;
+            }
+        }
+    }
     for (size_t i = used; i < chunks.size(); ++i) core::vmm_chunk_free(chunks[i]);
     std::string err;
     I.publish(I.prefix_bytes(mapped_, gran_), err);
 }
 
+
+// ExpertTracker: every few dozen forward() calls the stream is synchronised, the routed-expert counts are read and cleared, the decayed scores updated, and hot experts of the RAM tier are swapped
+// with cold experts of the card prefix (same slab size, so the slots stay as they are).  The expert on the card goes to the RAM tier's slot first (device to host), then the hot one is copied in.
+bool ElasticExperts::tick(int n_tokens, cudaStream_t s, std::string& err) {
+    Impl& I = *p_;
+    if (!I.track_on) return true;
+    I.tokens_pending += I.prev_n;
+    I.prev_n = n_tokens;
+    ++I.calls_since;
+    if (I.calls_since < 32 && I.tokens_pending < 256) return true;
+    const size_t n = static_cast<size_t>(I.n_exp_total);
+    cudaError_t e = cudaStreamSynchronize(s);
+    if (e == cudaSuccess) e = cudaMemcpy(I.h_delta.data(), I.m->d_usage, n * sizeof(float), cudaMemcpyDeviceToHost);
+    if (e == cudaSuccess) e = cudaMemset(I.m->d_usage, 0, n * sizeof(float));
+    if (e != cudaSuccess) { err = cu_msg(e, "usage tracking"); return false; }
+    const float tk = static_cast<float>(I.tokens_pending);
+    const float ds = std::pow(kDecayShort, tk), dl = std::pow(kDecayLong, tk);
+    const uint64_t prefix = I.prefix_bytes(mapped_, gran_);
+    double picks = 0, on_card = 0;
+    for (size_t k = 0; k < n; ++k) {
+        const float d = I.h_delta[k];
+        I.score[k] = I.score[k] * ds + d;
+        I.longterm[k] = I.longterm[k] * dl + d;
+        picks += d;
+        if (I.end[k] <= prefix) on_card += d;
+    }
+    I.lt_tokens = I.lt_tokens * dl + tk;
+    I.tokens_seen += I.tokens_pending;
+    I.picks += static_cast<uint64_t>(picks);
+    I.picks_card += static_cast<uint64_t>(on_card);
+    I.picks_last = static_cast<uint64_t>(picks);
+    I.picks_card_last = static_cast<uint64_t>(on_card);
+    if (I.rounds == 0) { I.picks_first = static_cast<uint64_t>(picks); I.picks_card_first = static_cast<uint64_t>(on_card); }
+    ++I.rounds;
+    I.tokens_pending = 0;
+    I.calls_since = 0;
+    if (I.swaps_per_round <= 0 || I.tokens_seen < 16) return true;
+
+    // candidates by slab size: card experts of the prefix (not the tail the KV may still take), RAM-tier experts of the pinned copy
+    const uint64_t eff_kv_res = bw::elastic_on() ? std::min<uint64_t>(I.kv_reserve, prefix / 4) : I.kv_reserve;
+    const uint64_t cardlim = prefix > eff_kv_res ? prefix - eff_kv_res : 0;
+    std::map<uint32_t, std::pair<std::vector<uint32_t>, std::vector<uint32_t>>> cls;   // size -> (card, host)
+    for (size_t k = 0; k < n; ++k) {
+        if (!I.is_ssd.empty() && I.is_ssd[k]) continue;
+        const uint32_t sz = static_cast<uint32_t>(I.m->experts[k].body_bytes);
+        if (I.end[k] <= cardlim) cls[sz].first.push_back(static_cast<uint32_t>(k));
+        else if (I.off[k] >= prefix && I.end[k] <= I.arena_hi) cls[sz].second.push_back(static_cast<uint32_t>(k));
+    }
+    int done = 0;
+    for (auto& kv : cls) {
+        auto& card = kv.second.first;
+        auto& host = kv.second.second;
+        std::sort(card.begin(), card.end(), [&](uint32_t a, uint32_t b) { return I.score[a] < I.score[b]; });
+        std::sort(host.begin(), host.end(), [&](uint32_t a, uint32_t b) { return I.score[a] > I.score[b]; });
+        for (size_t i = 0; i < card.size() && i < host.size() && done < I.swaps_per_round; ++i) {
+            const uint32_t A = card[i], B = host[i];
+            if (!(I.score[B] >= 1.0f && I.score[B] > I.score[A] * 1.5f + 0.5f)) break;
+            const size_t sz = static_cast<size_t>(kv.first);
+            std::memcpy(I.swap_stage, I.ap(I.off[B]), sz);                                                    // the hot expert's bytes out of the RAM tier
+            e = cudaMemcpy(I.ap(I.off[B]), I.range.base() + I.off[A], sz, cudaMemcpyDeviceToHost);             // the cold expert from the card into that slot
+            if (e == cudaSuccess) e = cudaMemcpy(I.range.base() + I.off[A], I.swap_stage, sz, cudaMemcpyHostToDevice);   // the hot expert into the card slot
+            if (e != cudaSuccess) { err = cu_msg(e, "expert swap"); return false; }
+            std::swap(I.off[A], I.off[B]);
+            std::swap(I.end[A], I.end[B]);
+            ++done;
+        }
+    }
+    if (done) {
+        if (!I.publish(prefix, err)) return false;
+        I.swaps += static_cast<uint64_t>(done);
+    }
+    return true;
+}
+
 bool ElasticExperts::has_ssd() const { return p_ && p_->n_ssd > 0; }
+
+uint64_t ElasticExperts::pinned_bytes() const {
+    if (!p_) return 0;
+    return (p_->arena ? p_->arena_hi - p_->arena_lo : 0) + (p_->ring ? static_cast<uint64_t>(p_->stride) * static_cast<uint64_t>(p_->slots) : 0);
+}
 
 bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t s, std::string& err) {
     Impl& I = *p_;
@@ -413,6 +804,7 @@ bool ElasticExperts::stage(int il, int n_pairs, const int* d_ridx, cudaStream_t 
         }
     }
     for (uint32_t k : changed) {
+        if (I.m && k < I.m->rdna23_host_slabs.size()) I.m->rdna23_host_slabs[k] = I.h_tab[k];
         e = cudaMemcpyAsync(I.d_tab + k, I.h_tab + k, sizeof(void*), cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) { err = cu_msg(e, "SSD tier: table update"); return false; }
     }

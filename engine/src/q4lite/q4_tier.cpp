@@ -23,12 +23,41 @@ std::string describe_profile(const Q4File& f) {
         r += b;
         for (size_t i = 0; i < std::min<size_t>(64, v.size()); ++i) { std::snprintf(b, sizeof b, " %02x", v[i]); r += b; }
         r += "\n";
+        if (std::string(name) == "sq.expert_profile_strp" && v.size() >= 8 && std::memcmp(v.data(), "STRP", 4) == 0) {   // the records decoded: which field the order should follow
+            uint32_t cnt = 0;
+            std::memcpy(&cnt, v.data() + 4, 4);
+            struct Rec { uint16_t il, eid; float p, pb; uint32_t bytes; };
+            std::vector<Rec> rec;
+            for (uint32_t i = 0; i < cnt && 8 + (static_cast<size_t>(i) + 1) * 16 <= v.size(); ++i) {
+                const uint8_t* q = v.data() + 8 + static_cast<size_t>(i) * 16;
+                Rec x;
+                std::memcpy(&x.il, q, 2); std::memcpy(&x.eid, q + 2, 2); std::memcpy(&x.p, q + 4, 4); std::memcpy(&x.pb, q + 8, 4); std::memcpy(&x.bytes, q + 12, 4);
+                rec.push_back(x);
+            }
+            double ratio_sum = 0; int ok = 0;
+            for (const Rec& x : rec) if (x.p > 0 && x.bytes) { ratio_sum += static_cast<double>(x.pb) * x.bytes / x.p; ++ok; }
+            std::snprintf(b, sizeof b, "  strp: %zu records; first (il %u, eid %u, p_hit %g, per_byte %g, bytes %u); mean of per_byte * bytes / p_hit = %g over %d records\n", rec.size(), rec.empty() ? 0u : rec[0].il, rec.empty() ? 0u : rec[0].eid, rec.empty() ? 0.0 : rec[0].p, rec.empty() ? 0.0 : rec[0].pb, rec.empty() ? 0u : rec[0].bytes, ok ? ratio_sum / ok : 0.0, ok);
+            r += b;
+            double tot_p = 0, tot_b = 0;
+            for (const Rec& x : rec) { tot_p += x.p; tot_b += x.bytes; }
+            std::vector<uint32_t> by_p(rec.size()), by_pb(rec.size());
+            for (size_t i = 0; i < rec.size(); ++i) by_p[i] = by_pb[i] = static_cast<uint32_t>(i);
+            std::stable_sort(by_p.begin(), by_p.end(), [&](uint32_t a, uint32_t c) { return rec[a].p > rec[c].p; });
+            std::stable_sort(by_pb.begin(), by_pb.end(), [&](uint32_t a, uint32_t c) { return rec[a].pb > rec[c].pb; });
+            for (double frac : {0.2, 0.3, 0.4, 0.5, 0.7, 0.9}) {   // the hit mass the card holds when it has this share of the expert bytes, by each order
+                double bp = 0, mp = 0, bpb = 0, mpb = 0;
+                for (uint32_t i : by_p) { if (bp + rec[i].bytes > frac * tot_b) break; bp += rec[i].bytes; mp += rec[i].p; }
+                for (uint32_t i : by_pb) { if (bpb + rec[i].bytes > frac * tot_b) break; bpb += rec[i].bytes; mpb += rec[i].p; }
+                std::snprintf(b, sizeof b, "  strp: card holds %2.0f %% of the bytes: p_hit order captures %.2f %% of the hit mass, per_byte order %.2f %%\n", frac * 100, 100.0 * mp / tot_p, 100.0 * mpb / tot_p);
+                r += b;
+            }
+        }
     }
     return r;
 }
 
 namespace {
-// `sq.expert_profile_strp`: "STRP", u32 count, then count records of 16 bytes: u16 layer, u16 expert, f32 score (importance, larger = hotter), f32 aux, u32 slab bytes.
+// `sq.expert_profile_strp`: "STRP", u32 count, then count records of 16 bytes: u16 layer, u16 expert, f32 p_hit, f32 p_hit_per_byte (= p_hit / slab bytes, the sort key), u32 slab bytes.
 bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
     const TensorInfo* t = f.man().find("sq.expert_profile_strp");
     if (!t) return false;
@@ -50,7 +79,7 @@ bool order_from_strp(const Q4File& f, std::vector<uint32_t>& order) {
         uint32_t bytes;
         std::memcpy(&il, p, 2);
         std::memcpy(&eid, p + 2, 2);
-        std::memcpy(&sc, p + 4, 4);
+        std::memcpy(&sc, p + 8, 4);   // the hit rate per byte of the slab (p_hit / bytes), the owner's "STRP marginal hit per byte": a card of fixed size holds the most hits that way (the p_hit order, field 3, captures 0.4 to 0.9 points less of the hit mass at 20 to 30 percent of the bytes: --info)
         std::memcpy(&bytes, p + 12, 4);
         if (il >= L || eid >= E) return false;
         const uint32_t k = static_cast<uint32_t>(il) * E + eid;
