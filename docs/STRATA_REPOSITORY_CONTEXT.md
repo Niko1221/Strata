@@ -57,3 +57,13 @@ model request unless the model is loaded and the server reports exactly zero
 in-flight requests. This is a point-in-time guard, not a reservation against
 another client racing to use the endpoint. The tool loop is a standalone CLI;
 it is not automatically enabled in the Strata web UI, Hermes or other clients.
+
+## Validation status
+
+The command python3 -m unittest terminal.tools.test_strata_graph_agent now
+exercises the tool schema, loopback restriction, mock tool-call/result round
+trip, actual HTTP wire round trip against a local test server, explicit opt-in,
+busy preflight, parallel-call rejection and pinned SSH invocation without
+inference. The real SSH bridge has also been qualified separately from
+X-Wing. A live Qwen4 tool-call benchmark is still pending; do not inject one
+while the shared inference endpoint is busy.
