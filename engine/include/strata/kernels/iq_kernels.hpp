@@ -54,6 +54,7 @@ struct NativeExpertLayout {
     bool gu_nib = false;                // STRATA_EXPERT_NIBBLE: gate/up as 4-bit codes (strata/core/expert_nibble.hpp's
                                         // slot); set only by native_expert_layout_nib
     const float* d_signs = nullptr;
+    int8_t repack_hint = 0;             // 0 = auto/mixed safe, 1 = repacked arena slots, -1 = raw slots
 };
 NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff);
 /// STRATA_EXPERT_NIBBLE: a converted VRAM slot - gate/up as 4-bit codes, scales and d (expert_nibble.hpp's layout:
@@ -202,5 +203,34 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
                          const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream);
 void iq_set_old_kernels(bool old);
 bool iq_old_kernels();
+
+/// Opt-in Wave32 HIP coalesced MoE path with 9th-route shared expert fused into blockIdx.y == 0
+/// (STRATA_MOE_SH9_EXACT=1 or STRATA_EXPERT_REPACK_W32=1, n_embd=2048, n_ff=512).
+bool native_expert_sh9_exact_on() noexcept;
+bool native_expert_sh9_hip_enabled() noexcept;
+bool native_expert_sh9_hip_supported(int gu_type, int d_type, int sh_gu_type, int sh_d_type,
+                                     int64_t n_embd, int64_t n_ff) noexcept;
+void native_expert_grouped_sh9_hip(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                   const int32_t* grp_start, const int32_t* n_groups,
+                                   const int32_t* ent_dst, const int32_t* ent_tok,
+                                   int64_t cap_groups, int64_t cap_entries,
+                                   const void* x_q8_1, void* scratch, float* out,
+                                   const void* sh_gate, const void* sh_up, const void* sh_down,
+                                   float* sh_out, int n_tok, void* stream, int64_t grid_groups = 0,
+                                   int sh_d_type = -1);
+
+/// ExpertCache Wave32 SoA repack helpers (Q4_K gate/up, Q4_K/Q6_K down, 2048x512).
+void register_expert_cache_repack(const void* base, size_t total_bytes, int repack_mode, int device);
+void unregister_expert_cache_repack(const void* base);
+const void* set_expert_cache_repack_limit(const void* base, const void* limit);
+bool repack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                        const void* raw_dev, void* repacked_dev, void* stream);
+bool unrepack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                          const void* repacked_dev, void* raw_dev, void* stream);
+bool unrepack_blobs_to_gguf(int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                            const uint8_t* const* in_blobs, const uint8_t** out_blobs, int count,
+                            void* scratch_dev, size_t scratch_bytes, void* stream);
+void prepare_expert_sh9_repack(const NativeExpertLayout& L, const void* sh_gate, const void* sh_up,
+                               const void* sh_down, int sh_d_type, void* stream);
 
 }  // namespace strata::kernels

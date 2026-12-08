@@ -1777,6 +1777,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const void* down = nullptr;
     };
     Sh9State sh9_[2];
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    struct Sh9HipGroupState {
+        bool active = false;
+        bool forked = false;
+        const void* gate = nullptr;
+        const void* up = nullptr;
+        const void* down = nullptr;
+        int sh_d_type = -1;
+    } sh9_hip_[2] = {};
 #endif
     if (!batch_rec_ && !tree_rec_) groups_[T] = G;
     // Programmatic dependent launch (pdl.hpp; sm_90+, opt-in: STRATA_DF_PDL=1): the window's quantizations and dense
@@ -3315,14 +3324,52 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
         sh9_[grp] = {};
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+        bool sh9_want = false;
+        {
+            const auto& lay_sh9 = strata::kernels::cpu::expert_layout();
+            const bool sh9_mode_on = strata::kernels::native_expert_sh9_hip_enabled() ||
+                                     strata::kernels::native_expert_sh9_exact_on();
+            if (sh9_mode_on && ar_on() && !prof_on_ && n >= 1 && n <= 8 && N == 2048 && g.n_ff == 512 &&
+                lfuse_on(n) && g_lfuse_gate() && lay_sh9.native && (size_t) l < lay_sh9.fmt.size() &&
+                lay_sh9.fmt[(size_t) l].n_embd == 2048 && lay_sh9.fmt[(size_t) l].n_ff == 512 &&
+                !lay_sh9.fmt[(size_t) l].had_gu && !lay_sh9.fmt[(size_t) l].had_d
+#ifdef STRATA_WITH_LOOP
+                && !loop_on
+#endif
+            ) {
+                const auto& f = lay_sh9.fmt[(size_t) l];
+                const WeightRef *tsg = v.get("ffn_gate_shexp.weight"), *tsu = v.get("ffn_up_shexp.weight"),
+                                *tsd = v.get("ffn_down_shexp.weight"), *tsgi = v.get("ffn_gate_inp_shexp.weight");
+                auto sh9_shape = [](const WeightRef* w) {
+                    return (w->ne0 == 2048 && w->ne1 == 512) || (w->ne0 == 512 && w->ne1 == 2048);
+                };
+                if (tsg && tsu && tsd && tsgi && tsg->native_data && tsu->native_data && tsd->native_data &&
+                    tsg->native_type == tsu->native_type &&
+                    sh9_shape(tsg) && sh9_shape(tsu) && sh9_shape(tsd) &&
+                    strata::kernels::native_expert_sh9_hip_supported(f.gu_type, f.d_type, tsg->native_type,
+                                                                         tsd->native_type, N, g.n_ff)) {
+#if STRATA_EXPERT_NIBBLE_BUILT
+                    sh9_want = !strata::core::nibble::layer(l).on;
+#else
+                    sh9_want = true;
+#endif
+                }
+            }
+        }
+        sh9_hip_[grp] = {};
 #endif
         const bool sh_fork =
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            !sh9_want &&
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
             !sh9_want &&
 #endif
             sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr;
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         sh9_[grp].forked = sh_fork;
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+        sh9_hip_[grp].forked = sh_fork;
 #endif
         const bool sh_fork_late = sh_fork && sh_fork_late_env && !ar_on();
         cudaStream_t sh_stream = sh_fork ? sh_cs_ : cs;
@@ -3534,6 +3581,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 sh9_[grp] = {true, false, wsg->native_data, wsu->native_data, wsd->native_data};
                 sg_gated_[grp] = true;
             } else
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (sh9_want && sg_ready) {
+                sh9_hip_[grp] = {true, false, wsg->native_data, wsu->native_data, wsd->native_data, wsd->native_type};
+                sg_gated_[grp] = true;
+            } else
 #endif
             try {
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
@@ -3634,6 +3686,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 (void) vram;
                 NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
 #endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+                L.repack_hint = vram ? 1 : -1;
+#endif
                 if (f.had_d) { L.had_block = f.had_block; L.d_signs = had_sh_; }   // APR: h is rotated in there
                 native_expert_grouped(L, gp, gs, gn, p_dst, p_tok, cap, cap,
                                       nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, dst_buf, cs, gy);
@@ -3661,6 +3716,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     err = "verify: 9th-route shared expert launch declined after skipping shared_expert_multi";
                     return false;
                 }
+            } else
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+            if (sh9_hip_[grp].active) {
+                if (!lay.native) {
+                    err = "verify: HIP 9th-route shared expert requires native expert layout";
+                    return false;
+                }
+                const auto& f = lay.fmt[(size_t) l];
+                NativeExpertLayout L = native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+                L.repack_hint = 1;
+                strata::kernels::native_expert_grouped_sh9_hip(
+                    L, p_ptr, p_start, p_counts, p_dst, p_tok, cap, cap,
+                    nat_xq_ + (size_t) tb * (N / 32) * 36, hit_scratch_, parts_out,
+                    sh9_hip_[grp].gate, sh9_hip_[grp].up, sh9_hip_[grp].down,
+                    shared_ + tb * N, n, cs, 0, sh9_hip_[grp].sh_d_type);
             } else
 #endif
             grouped(p_ptr, p_start, p_counts, 0, parts_out, true);
@@ -3788,12 +3858,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
             sh9_[grp].forked &&
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+            sh9_hip_[grp].forked &&
 #endif
             sh_stream_on() && !prof_on_ && sh_cs_ != nullptr && ev_fork_ != nullptr && ev_join_ != nullptr) {
             cudaStreamWaitEvent(cs, ev_join_, 0);
         }
 #if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
         sh9_[grp] = {};
+#elif defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+        sh9_hip_[grp] = {};
 #endif
         strata::dispatch::notef("combine layer: kind %ld (0 per-token, 1 multi, 2 multi+hits, 3 multi+hits gated)", (long) (sg_gated_[grp] ? 3 : hits_in_combine ? 2 : (dec_batch && n > 1 && native_moe_combine_enabled()) ? 1 : 0));
         if (sg_gated_[grp]) {   // STRATA_LFUSE: the shared expert's gate was not applied: the combine applies it (all rows are hits)
@@ -4216,6 +4290,9 @@ bool Verifier::capture(int T, std::string& err) {
         ? (ar_off_ ? exec_tree_nr_[sel_long_][T] : exec_tree_[sel_long_][T])
         : (ar_off_ ? exec_nr_[sel_long_][T] : exec_[sel_long_][T]);
     if (exec_t != nullptr) return true;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    prepare_repack_sh9(cs_);
+#endif
     {   // said before the capture: a process that exits inside it (#1275: Windows, 313 MiB free) leaves this line as the trace
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess)
@@ -6074,6 +6151,9 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
 bool Verifier::capture_batch(const int* rows, int S, int hbase, std::string& err) {
     cudaGraphExec_t& ex = exec_bm_[bkey(rows, S, hbase)];
     if (ex != nullptr) return true;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    prepare_repack_sh9(cs_);
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin batch capture failed";
         return false;
@@ -7757,6 +7837,44 @@ bool Verifier::pl_commit_async(int n_keep, std::string& err) {
     ms_commit += ms_since(t0);
     return true;
 }
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+void Verifier::prepare_repack_sh9(cudaStream_t cs) {
+    if (g_ == nullptr || wt_ == nullptr) return;
+    if (!strata::kernels::native_expert_sh9_hip_enabled() && !strata::kernels::native_expert_sh9_exact_on()) return;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    if (!lay.native || g_->n_embd != 2048 || g_->n_ff != 512) return;
+    const OnDevice on_device(device_);
+    const int64_t l_end = le_ < 0 ? g_->n_layers : le_;
+    for (int64_t l = lb_; l < l_end; ++l) {
+        if ((size_t) l >= lay.fmt.size()) break;
+        const auto& f = lay.fmt[(size_t) l];
+        if (f.had_gu || f.had_d || f.n_embd != 2048 || f.n_ff != 512) continue;
+#if STRATA_EXPERT_NIBBLE_BUILT
+        if (strata::core::nibble::layer(l).on) continue;
+#endif
+        const LayerView v(*wt_, l);
+        const WeightRef* wsg = v.get("ffn_gate_shexp.weight");
+        const WeightRef* wsu = v.get("ffn_up_shexp.weight");
+        const WeightRef* wsd = v.get("ffn_down_shexp.weight");
+        if (!wsg || !wsu || !wsd) continue;
+        if (!wsg->native_data || !wsu->native_data || !wsd->native_data) continue;
+        if (wsg->native_type != wsu->native_type) continue;
+        auto sh9_shape = [](const WeightRef* w) {
+            return (w->ne0 == 2048 && w->ne1 == 512) || (w->ne0 == 512 && w->ne1 == 2048);
+        };
+        if (!sh9_shape(wsg) || !sh9_shape(wsu) || !sh9_shape(wsd)) continue;
+        if (!strata::kernels::native_expert_sh9_hip_supported(f.gu_type, f.d_type, wsg->native_type,
+                                                              wsd->native_type, g_->n_embd, g_->n_ff))
+            continue;
+        strata::kernels::NativeExpertLayout L =
+            strata::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff);
+        L.repack_hint = 1;
+        strata::kernels::prepare_expert_sh9_repack(L, wsg->native_data, wsu->native_data, wsd->native_data,
+                                                   wsd->native_type, cs);
+    }
+}
+#endif
 
 void Verifier::absorb_stats(Verifier& o) {
     ms_wait += o.ms_wait; ms_pool += o.ms_pool; ms_host += o.ms_host; ms_commit += o.ms_commit;

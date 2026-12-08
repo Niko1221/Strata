@@ -24,6 +24,7 @@
 #if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
 #include "strata/kernels/hip_unsloth_wmma.hpp"
 #endif
+#include "strata/core/expert_repack.hpp"
 #include "s26_tsum.cuh"
 
 #include <cuda_fp16.h>
@@ -46,6 +47,7 @@
 #include <mutex>
 #include <tuple>
 #include <type_traits>
+#include <vector>
 
 namespace strata::kernels {
 namespace {
@@ -53,6 +55,121 @@ namespace {
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
+}
+
+// Grouped expert weights live in global device memory: on HIP (non-gfx906), tagging their pointers with
+// address_space(1) and broadcasting uniform per-group pointers via readfirstlane lets AMDGPU emit scalar-base
+// global_load_* instead of flat_load_*.
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+#define STRATA_EXP_AS __attribute__((address_space(1)))
+using exp_blob_t = const STRATA_EXP_AS uint8_t*;
+using exp_void_t = const STRATA_EXP_AS void*;
+template<typename T> using exp_ptr_t = const STRATA_EXP_AS T*;
+template<typename T> using exp_mut_ptr_t = STRATA_EXP_AS T*;
+__device__ __forceinline__ exp_blob_t to_exp_blob(const void* p) {
+    return (exp_blob_t) (uintptr_t) p;
+}
+__device__ __forceinline__ const void* from_exp_blob(exp_blob_t p) {
+    return (const void*) (uintptr_t) p;
+}
+template<typename T>
+__device__ __forceinline__ exp_ptr_t<T> to_exp_ptr(const void* p) {
+    return (exp_ptr_t<T>) (uintptr_t) p;
+}
+template<typename T>
+__device__ __forceinline__ exp_mut_ptr_t<T> to_exp_mut_ptr(void* p) {
+    return (exp_mut_ptr_t<T>) (uintptr_t) p;
+}
+__device__ __forceinline__ exp_blob_t make_exp_blob(unsigned long long addr) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t lo = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) addr);
+    const uint32_t hi = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) (addr >> 32));
+    return (exp_blob_t) (uintptr_t) (((uint64_t) hi << 32) | lo);
+#else
+    return (exp_blob_t) (uintptr_t) addr;
+#endif
+}
+__device__ __forceinline__ __half exp_ld_half(const STRATA_EXP_AS __half& h) {
+    return __ushort_as_half(*(const STRATA_EXP_AS unsigned short*) &h);
+}
+__device__ __forceinline__ __half2 exp_ld_half2(const STRATA_EXP_AS __half2& h) {
+    const uint32_t u = *(const STRATA_EXP_AS uint32_t*) &h;
+    return __halves2half2(__ushort_as_half((unsigned short) (u & 0xFFFFu)),
+                           __ushort_as_half((unsigned short) (u >> 16)));
+}
+#else
+#define STRATA_EXP_AS
+using exp_blob_t = const uint8_t*;
+using exp_void_t = const void*;
+template<typename T> using exp_ptr_t = const T*;
+template<typename T> using exp_mut_ptr_t = T*;
+__device__ __forceinline__ exp_blob_t to_exp_blob(const void* p) { return (exp_blob_t) p; }
+__device__ __forceinline__ const void* from_exp_blob(exp_blob_t p) { return (const void*) p; }
+template<typename T> __device__ __forceinline__ exp_ptr_t<T> to_exp_ptr(const void* p) { return (exp_ptr_t<T>) p; }
+template<typename T> __device__ __forceinline__ exp_mut_ptr_t<T> to_exp_mut_ptr(void* p) { return (exp_mut_ptr_t<T>) p; }
+__device__ __forceinline__ exp_blob_t make_exp_blob(unsigned long long addr) { return (exp_blob_t) (uintptr_t) addr; }
+__device__ __forceinline__ __half exp_ld_half(const __half& h) { return h; }
+__device__ __forceinline__ __half2 exp_ld_half2(const __half2& h) { return h; }
+#endif
+__device__ __forceinline__ float exp_h2f(const STRATA_EXP_AS __half& h) { return __half2float(exp_ld_half(h)); }
+__device__ __forceinline__ float2 exp_h22f2(const STRATA_EXP_AS __half2& h) { return __half22float2(exp_ld_half2(h)); }
+
+__device__ __forceinline__ int iq_mul24(int a, int b) {
+#if defined(__gfx906__)
+    return __mul24(a, b);
+#else
+    return a * b;
+#endif
+}
+__device__ __forceinline__ uint32_t iq_umul24(uint32_t a, uint32_t b) {
+#if defined(__gfx906__)
+    return __umul24(a, b);
+#else
+    return a * b;
+#endif
+}
+__device__ __forceinline__ int iq_sub32_bytes(int x) {
+#if defined(__HIPCC__)
+    return (int) ((((uint32_t) x) + 0x60606060u) ^ 0x80808080u);
+#else
+    return __vsubss4(x, 0x20202020);
+#endif
+}
+// Prevents AMDGPU FMA contraction across two separately scaled Q6_K block sums (kbx=0 + kbx=1)
+// so fused SH9 matches non-fused shared_expert_multi bit-for-bit.
+__device__ __forceinline__ float iq_fadd_no_fma(float a, float b) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    asm("" : "+v"(a), "+v"(b));
+#endif
+    return __fadd_rn(a, b);
+}
+__device__ __forceinline__ int iq_readfirstlane_i32(int v) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906)
+    return __builtin_amdgcn_readfirstlane(v);
+#else
+    return v;
+#endif
+}
+template<typename T>
+__device__ __forceinline__ const T* iq_readfirstlane_ptr(const T* p) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906)
+    const uint64_t a = (uint64_t) (uintptr_t) p;
+    const uint32_t lo = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) a);
+    const uint32_t hi = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) (a >> 32));
+    return (const T*) (uintptr_t) (((uint64_t) hi << 32) | lo);
+#else
+    return p;
+#endif
+}
+__device__ __forceinline__ exp_blob_t iq_readfirstlane_blob(exp_blob_t p) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906)
+    const uint64_t a = (uint64_t) (uintptr_t) p;
+    const uint32_t lo = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) a);
+    const uint32_t hi = (uint32_t) __builtin_amdgcn_readfirstlane((int) (uint32_t) (a >> 32));
+    return (exp_blob_t) (uintptr_t) (((uint64_t) hi << 32) | lo);
+#else
+    return p;
+#endif
 }
 
 // ---------------------------------------------------------------- llama.cpp helpers (vecdotq.cuh)
@@ -519,6 +636,23 @@ __device__ __forceinline__ int q4_0_centred(const int v) {
     const uint32_t b = (uint32_t) v ^ 0x08080808u;   // per byte: 0..15 -> (q - 8) as a 4-bit two's complement value
     return (int) (b | ((b & 0x08080808u) * 0x1Eu));  // sign-extend each nibble into its byte (0x08 * 0x1E = 0xF0)
 }
+__device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_qsum(const int* __restrict__ v, const int* __restrict__ u,
+                                                             const int* __restrict__ dot2_pre,
+                                                             const uint8_t* __restrict__ sc, const uint8_t* __restrict__ m,
+                                                             const half2& dm4, const float* __restrict__ d8) {
+    float sumf_d = 0.0f;
+    float sumf_m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const int v0i = (v[0] >> (4 * i)) & 0x0F0F0F0F;
+        const int v1i = (v[1] >> (4 * i)) & 0x0F0F0F0F;
+        const int dot1 = ggml_cuda_dp4a(v1i, u[2 * i + 1], ggml_cuda_dp4a(v0i, u[2 * i + 0], 0));
+        sumf_d += d8[i] * iq_mul24(dot1, sc[i]);
+        sumf_m += d8[i] * iq_mul24(dot2_pre[i], m[i]);
+    }
+    const float2 dm4f = __half22float2(dm4);
+    return dm4f.x * sumf_d - dm4f.y * sumf_m;
+}
 __device__ __forceinline__ float vec_dot_q4_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
     const block_q4_0* bq4 = (const block_q4_0*) vbq + kbx;
@@ -688,6 +822,16 @@ __device__ __forceinline__ float ld_f32_u(const uint8_t* p) {
 __device__ __forceinline__ float ld_tail_f32(const uint8_t* blob, size_t tail_off, int idx) {
     return ld_f32_u(blob + tail_off + (size_t) idx * 4u);
 }
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+__device__ __forceinline__ float ld_f32_u(exp_blob_t p) {
+    if (((uintptr_t) p & 3u) == 0u) return *(exp_ptr_t<float>) p;
+    const uint32_t v = (uint32_t) p[0] | ((uint32_t) p[1] << 8) | ((uint32_t) p[2] << 16) | ((uint32_t) p[3] << 24);
+    return __uint_as_float(v);
+}
+__device__ __forceinline__ float ld_tail_f32(exp_blob_t blob, size_t tail_off, int idx) {
+    return ld_f32_u(blob + tail_off + (size_t) idx * 4u);
+}
+#endif
 // NVFP4 (ModelOpt): 64 values = 4 sub-blocks of 16, one UE4M3 scale each, E2M1 codes split-half like Q4_0.
 // kvalues_fp4 holds the E2M1 values doubled (0, 1, 2, 3, 4, 6, 8, 12), so the scale is halved here - exactly
 // ggml's ggml_cuda_ue4m3_to_fp32, decoded in software so the GPU and ggml-cpu agree bit for bit (NaN -> 0).
@@ -978,6 +1122,31 @@ __device__ __forceinline__ float warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+__device__ __forceinline__ float iq_sub16_sum(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__) && !defined(__GFX9__)
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false));
+    v += __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false));
+#else
+#pragma unroll
+    for (int o = 8; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+#endif
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__) && !defined(__GFX9__)
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u, false, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x168, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x164, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x162, 0xf, 0xf, false)));
+    v = fmaxf(v, __int_as_float(__builtin_amdgcn_update_dpp(0, __float_as_int(v), 0x161, 0xf, 0xf, false)));
+#else
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+#endif
+    return v;
+}
 
 // One row against one q8_1 activation, the whole warp: call k = (block, part) is lane-strided.
 template<int TY>
@@ -1030,8 +1199,17 @@ inline int kq_split_env() noexcept {
     }();
     return env;
 }
+inline bool q40_split_env() noexcept {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_Q40_SPLIT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
 template<int TY> inline bool split_off() {
-    if constexpr (!kq_type<TY>) {
+    if constexpr (TY == 2) {
+        return !q40_split_env();
+    } else if constexpr (!kq_type<TY>) {
         return false;
     } else {
         const int env = kq_split_env();
@@ -1612,6 +1790,45 @@ template<> struct S27<8> {   // Q8_0
         return r.d * d8_1 * ((float) sumi);
     }
 };
+template<> struct S27<2> {   // Q4_0: exact same operations & order as vec_dot_q4_0_q8_1
+    struct W { int v[VDR_Q4_0]; float d; };
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs) {
+        const block_q4_0* b = (const block_q4_0*) vbq + kbx;
+        W r;
+#if defined(__HIPCC__) && defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906)
+        static_assert(VDR_Q4_0 == 2, "S27<2> expects VDR_Q4_0 == 2");
+        const bool row_aligned4 = (((uintptr_t) vbq) & 2u) == 0u;
+        const bool p_aligned4 = row_aligned4 ? ((kbx & 1) != 0) : ((kbx & 1) == 0);
+        const uint8_t* p = (const uint8_t*) b->qs + 4 * iqs;
+        if (p_aligned4) {
+            const uint32_t* p4 = (const uint32_t*) p;
+            r.v[0] = static_cast<int>(p4[0]);
+            r.v[1] = static_cast<int>(p4[1]);
+        } else {
+            const uint32_t* p4 = (const uint32_t*) (p - 2);
+            const uint32_t d0 = p4[0], d1 = p4[1];
+            const uint32_t hi16 = *(const uint16_t*) (p + 6);
+            r.v[0] = static_cast<int>(__builtin_amdgcn_alignbyte(d1, d0, 2));
+            r.v[1] = static_cast<int>(__builtin_amdgcn_alignbyte(hi16, d1, 2));
+        }
+#else
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_0; ++i) r.v[i] = get_int_b2(b->qs, iqs + i);
+#endif
+        r.d = __half2float(b->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_0; ++i) {
+            const int v = r.v[i];
+            sumi = ggml_cuda_dp4a(q4_0_centred((v >> 0) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i), sumi);
+            sumi = ggml_cuda_dp4a(q4_0_centred((v >> 4) & 0x0F0F0F0F), get_int_b4(bq8_1->qs, iqs + i + QI4_0), sumi);
+        }
+        return r.d * __low2float(bq8_1->ds) * ((float) sumi);
+    }
+};
 // K-quants and Q5_1 / Q8_0 (UD-Q4_K_XL): the S27 load / apply (below the same file used them first for the V2K
 // grouped kernels) as Split traits, so the generic multi-column kernels decode a weight once per call for these
 // formats too.  Bitwise the old per-column Fmt<TY>::dot (the S27 apply is that dot's own expression; iq_multi_parity).
@@ -1625,9 +1842,11 @@ template<int TY> struct SplitK : S27<TY> {
 template<> inline constexpr bool kSplit<12> = true;
 template<> inline constexpr bool kSplit<13> = true;
 template<> inline constexpr bool kSplit<8> = true;
+template<> inline constexpr bool kSplit<2> = true;
 template<> struct Split<12> : SplitK<12> {};
 template<> struct Split<13> : SplitK<13> {};
 template<> struct Split<8> : SplitK<8> {};
+template<> struct Split<2> : SplitK<2> {};
 template<> inline constexpr bool kSplit<10> = true;
 template<> struct Split<10> {   // Q2_K: exact same operations & order as vec_dot_q2_K_q8_1
     struct W { int q[8]; int s0, s1, m0, m1; half2 dm; };
@@ -2654,20 +2873,477 @@ __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_
     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
 }
 
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
+__device__ __forceinline__ void row_dot2_2048_sub16(exp_blob_t ra, exp_blob_t rb, const block_q8_1* x, const int (&off)[NC],
+                                                    int n, int t, float (&sa)[NC], float (&sb)[NC],
+                                                    const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    constexpr int N_DOTS = (2048 / F::qk) * F::ipb;
+    static_assert(2048 % F::qk == 0 && (N_DOTS % 16) == 0, "row_dot2_2048_sub16 requires n_dots multiple of 16");
+    float a16[NC], b16[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; a16[c] = 0.0f; b16[c] = 0.0f; }
+    for (int k = t; k < N_DOTS; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W wa = S::template load<STAGE_GRID>(from_exp_blob(ra), kbx, iqs, s_grid);
+        const typename S::W wb = S::template load<STAGE_GRID>(from_exp_blob(rb), kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) {
+                const int boff = off[c] + kbx * (F::qk / 32);
+                sa[c] += S::apply(wa, x + boff, iqs);
+                sb[c] += S::apply(wb, x + boff, iqs);
+            }
+    }
+    for (int k = t + 16; k < N_DOTS; k += 32) {
+        const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+        const typename S::W wa = S::template load<STAGE_GRID>(from_exp_blob(ra), kbx, iqs, s_grid);
+        const typename S::W wb = S::template load<STAGE_GRID>(from_exp_blob(rb), kbx, iqs, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (EXACT_N || c < n) {
+                const int boff = off[c] + kbx * (F::qk / 32);
+                a16[c] += S::apply(wa, x + boff, iqs);
+                b16[c] += S::apply(wb, x + boff, iqs);
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            sa[c] = iq_sub16_sum(__fadd_rn(sa[c], a16[c]));
+            sb[c] = iq_sub16_sum(__fadd_rn(sb[c], b16[c]));
+        }
+    }
+}
+
+struct ExactVec4 {
+    uint32_t x, y, z, w;
+};
+static_assert(sizeof(ExactVec4) == 16 && alignof(ExactVec4) == 4, "ExactVec4 must be 16B size and 4B aligned");
+
+struct ExactVec2 {
+    uint32_t x, y;
+};
+static_assert(sizeof(ExactVec2) == 8 && alignof(ExactVec2) == 4, "ExactVec2 must be 8B size and 4B aligned");
+
+__device__ __forceinline__ ExactVec4 exact_ld_vec4(exp_blob_t p) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    exp_ptr_t<uint32_t> q = (exp_ptr_t<uint32_t>) p;
+    return ExactVec4{q[0], q[1], q[2], q[3]};
+#else
+    if (((uintptr_t) p & 15u) == 0u) {
+        const uint4 v = *(const uint4*) p;
+        return ExactVec4{v.x, v.y, v.z, v.w};
+    }
+    exp_ptr_t<uint32_t> q = (exp_ptr_t<uint32_t>) p;
+    return ExactVec4{q[0], q[1], q[2], q[3]};
+#endif
+}
+
+__device__ __forceinline__ ExactVec2 exact_ld_vec2(exp_blob_t p) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    exp_ptr_t<uint32_t> q = (exp_ptr_t<uint32_t>) p;
+    return ExactVec2{q[0], q[1]};
+#else
+    if (((uintptr_t) p & 7u) == 0u) {
+        const uint2 v = *(const uint2*) p;
+        return ExactVec2{v.x, v.y};
+    }
+    exp_ptr_t<uint32_t> q = (exp_ptr_t<uint32_t>) p;
+    return ExactVec2{q[0], q[1]};
+#endif
+}
+
+__device__ __forceinline__ uint32_t exact_alignbyte2(uint32_t hi, uint32_t lo) {
+#if defined(__HIPCC__) && defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906)
+    return __builtin_amdgcn_alignbyte(hi, lo, 2);
+#else
+    return (lo >> 16) | (hi << 16);
+#endif
+}
+
+__device__ __forceinline__ uint32_t exact_ld_u32_q6k(exp_blob_t p, bool aligned4, bool can_read_m2) {
+#if defined(__HIPCC__) && defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906)
+    if (aligned4) {
+        return *(exp_ptr_t<uint32_t>) p;
+    }
+    if (can_read_m2) {
+        const ExactVec2 pair = exact_ld_vec2(p - 2);
+        return exact_alignbyte2(pair.y, pair.x);
+    }
+#else
+    (void) can_read_m2;
+#endif
+    if (aligned4) {
+        return *(exp_ptr_t<uint32_t>) p;
+    }
+    return (uint32_t) get_int_b2(from_exp_blob(p), 0);
+}
+
+struct ExactQ4KW {
+    int v[2];
+    uint16_t aux[2];
+    half2 dm;
+};
+
+__device__ __forceinline__ ExactQ4KW exact_q4k_load(exp_blob_t row_w, int kbx, int t) {
+    static_assert(sizeof(block_q4_K) == 144, "block_q4_K size mismatch");
+    const exp_blob_t blk = row_w + (size_t) kbx * 144u;
+    const ExactVec4 hdr = exact_ld_vec4(blk);
+    const int bq8_offset = 2 * (t >> 2);
+    const int s4 = t & 3;
+    exp_ptr_t<int> q4 = (exp_ptr_t<int>) (blk + 16 + 16 * bq8_offset + 4 * s4);
+
+    ExactQ4KW r;
+    r.v[0] = q4[0];
+    r.v[1] = q4[4];
+
+    const int j = t >> 2;
+    const int jm = j & 1;
+    const uint32_t s0 = (jm ? (hdr.y >> 16) : hdr.y) & 0xFFFFu;
+    const uint32_t s2 = (jm ? (hdr.z >> 16) : hdr.z) & 0xFFFFu;
+    const uint32_t s4w = (jm ? (hdr.w >> 16) : hdr.w) & 0xFFFFu;
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+    r.aux[0] = (uint16_t) (((s0 & 0x3f3fu) & ~hi) | ((((s4w >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
+    r.aux[1] = (uint16_t) (((s2 & 0x3f3fu) & ~hi) | ((((s4w >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
+
+    r.dm = __halves2half2(__ushort_as_half((unsigned short) (hdr.x & 0xFFFFu)),
+                           __ushort_as_half((unsigned short) (hdr.x >> 16)));
+    return r;
+}
+
+__device__ __forceinline__ void exact_q4k_load_act(const block_q8_1* __restrict__ bq8,
+                                                   const int (* __restrict__ dot2_tbl)[4], int t,
+                                                   int (&u)[2 * QR4_K], int (&dot2_pre)[QR4_K], float (&d8)[QR4_K]) {
+    const int bq8_offset = 2 * (t >> 2);
+    const int s4 = t & 3;
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1* bq8i = bq8 + bq8_offset + i;
+        d8[i] = __low2float(bq8i->ds);
+        const int* q8 = (const int*) bq8i->qs + s4;
+        u[2 * i + 0] = q8[0];
+        u[2 * i + 1] = q8[4];
+        dot2_pre[i] = dot2_tbl[bq8_offset + i][s4];
+    }
+}
+
+__device__ __forceinline__ void exact_q4k_load_act_global(const block_q8_1* __restrict__ bq8,
+                                                          int bq8_offset, int s4,
+                                                          int (&u)[2 * QR4_K], int (&dot2_pre)[QR4_K],
+                                                          float (&d8)[QR4_K]) {
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1* bq8i = bq8 + bq8_offset + i;
+        d8[i] = __low2float(bq8i->ds);
+        const int* q8 = (const int*) bq8i->qs + s4;
+        const int u0 = q8[0];
+        const int u1 = q8[4];
+        u[2 * i + 0] = u0;
+        u[2 * i + 1] = u1;
+        dot2_pre[i] = ggml_cuda_dp4a(0x01010101, u1, ggml_cuda_dp4a(0x01010101, u0, 0));
+    }
+}
+
+__device__ __forceinline__ float exact_q4k_apply_qsum(const ExactQ4KW& r, const block_q8_1* __restrict__ bq8,
+                                                      const int (* __restrict__ dot2_tbl)[4], int t) {
+    int u[2 * QR4_K];
+    int dot2_pre[QR4_K];
+    float d8[QR4_K];
+    exact_q4k_load_act(bq8, dot2_tbl, t, u, dot2_pre, d8);
+    const uint8_t* sc = (const uint8_t*) r.aux;
+    const uint8_t* m = sc + 2;
+    return vec_dot_q4_K_q8_1_impl_qsum(r.v, u, dot2_pre, sc, m, r.dm, d8);
+}
+
+template<int KBX>
+__device__ __forceinline__ typename Split<14>::W exact_q6k_load(exp_blob_t row_w, int iqs, bool row_a4) {
+    exp_ptr_t<block_q6_K> bq6_K = (exp_ptr_t<block_q6_K>) row_w + KBX;
+    const bool aligned4 = (KBX == 0) ? row_a4 : !row_a4;
+    const bool can_read_m2_ql = (KBX != 0) || row_a4 || (iqs > 0);
+    const int vh_shift = 2 * ((iqs % (QI6_K / 2)) / (QI6_K / 4));
+    const int vl = (int) exact_ld_u32_q6k((exp_blob_t) bq6_K->ql + 4 * iqs, aligned4, can_read_m2_ql);
+    const int qh_idx = (QI6_K / 4) * (iqs / (QI6_K / 2)) + iqs % (QI6_K / 4);
+    const int vh = (int) exact_ld_u32_q6k((exp_blob_t) bq6_K->qh + 4 * qh_idx, aligned4, true) >> vh_shift;
+
+    const int sc_base = (iqs >= 16) ? 8 : 0;
+    const int sc_byte = (iqs & 15) >> 2;
+    const uint32_t sc0_w = exact_ld_u32_q6k((exp_blob_t) bq6_K->scales + sc_base + 0, aligned4, true);
+    const uint32_t sc1_w = exact_ld_u32_q6k((exp_blob_t) bq6_K->scales + sc_base + 4, aligned4, true);
+
+    typename Split<14>::W r;
+    const int sc_pair[2] = {
+        (int) (int8_t) ((sc0_w >> (8 * sc_byte)) & 0xFFu),
+        (int) (int8_t) ((sc1_w >> (8 * sc_byte)) & 0xFFu),
+    };
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        r.sc[i] = sc_pair[i];
+        const int vil = (vl >> (4 * i)) & 0x0F0F0F0Fu;
+        const int vih = ((vh >> (4 * i)) << 4) & 0x30303030u;
+        r.vi[i] = iq_sub32_bytes(vil | vih);
+    }
+    if (aligned4) {
+        r.d = exp_h2f(bq6_K->d);
+    } else if (KBX != 0 || row_a4) {
+        const uint32_t dw = *(exp_ptr_t<uint32_t>) ((exp_blob_t) bq6_K + 206);
+        r.d = __half2float(__ushort_as_half((unsigned short) (dw >> 16)));
+    } else {
+        r.d = exp_h2f(bq6_K->d);
+    }
+    return r;
+}
+
+template<int NC, bool EXACT_N = false>
+__device__ __forceinline__ void row_dot2_2048_sub16_q4k(exp_blob_t ra, exp_blob_t rb,
+                                                        const block_q8_1* __restrict__ x, const int (&off)[NC],
+                                                        int n, int t, float (&sa)[NC], float (&sb)[NC]) {
+    const int bq8_offset = 2 * (t >> 2);
+    const int s4 = t & 3;
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { sa[c] = 0.0f; sb[c] = 0.0f; }
+#pragma unroll 1
+    for (int kbx = 0; kbx < 8; kbx += 2) {
+        const ExactQ4KW wa = exact_q4k_load(ra, kbx, t);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const block_q8_1* xk = x + off[c] + kbx * 8;
+                int u[2 * QR4_K];
+                int dot2_pre[QR4_K];
+                float d8[QR4_K];
+                exact_q4k_load_act_global(xk, bq8_offset, s4, u, dot2_pre, d8);
+                const uint8_t* gsc = (const uint8_t*) wa.aux;
+                sa[c] += vec_dot_q4_K_q8_1_impl_qsum(wa.v, u, dot2_pre, gsc, gsc + 2, wa.dm, d8);
+            }
+        }
+        const ExactQ4KW wb = exact_q4k_load(rb, kbx, t);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const block_q8_1* xk = x + off[c] + kbx * 8;
+                int u[2 * QR4_K];
+                int dot2_pre[QR4_K];
+                float d8[QR4_K];
+                exact_q4k_load_act_global(xk, bq8_offset, s4, u, dot2_pre, d8);
+                const uint8_t* usc = (const uint8_t*) wb.aux;
+                sb[c] += vec_dot_q4_K_q8_1_impl_qsum(wb.v, u, dot2_pre, usc, usc + 2, wb.dm, d8);
+            }
+        }
+    }
+    float a16[NC], b16[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { a16[c] = 0.0f; b16[c] = 0.0f; }
+#pragma unroll 1
+    for (int kbx = 1; kbx < 8; kbx += 2) {
+        const ExactQ4KW wa = exact_q4k_load(ra, kbx, t);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const block_q8_1* xk = x + off[c] + kbx * 8;
+                int u[2 * QR4_K];
+                int dot2_pre[QR4_K];
+                float d8[QR4_K];
+                exact_q4k_load_act_global(xk, bq8_offset, s4, u, dot2_pre, d8);
+                const uint8_t* gsc = (const uint8_t*) wa.aux;
+                a16[c] += vec_dot_q4_K_q8_1_impl_qsum(wa.v, u, dot2_pre, gsc, gsc + 2, wa.dm, d8);
+            }
+        }
+        const ExactQ4KW wb = exact_q4k_load(rb, kbx, t);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (EXACT_N || c < n) {
+                const block_q8_1* xk = x + off[c] + kbx * 8;
+                int u[2 * QR4_K];
+                int dot2_pre[QR4_K];
+                float d8[QR4_K];
+                exact_q4k_load_act_global(xk, bq8_offset, s4, u, dot2_pre, d8);
+                const uint8_t* usc = (const uint8_t*) wb.aux;
+                b16[c] += vec_dot_q4_K_q8_1_impl_qsum(wb.v, u, dot2_pre, usc, usc + 2, wb.dm, d8);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (EXACT_N || c < n) {
+            sa[c] = iq_sub16_sum(__fadd_rn(sa[c], a16[c]));
+            sb[c] = iq_sub16_sum(__fadd_rn(sb[c], b16[c]));
+        }
+    }
+}
+
+template<int TY, int NC, bool EXACT_N = false, bool STAGE_GRID = false, bool NO_FMA_KBX = false>
+__device__ __forceinline__ void row_dot_512_sub16(exp_blob_t row, const block_q8_1* x, const int (&off)[NC], int n,
+                                                  int t, float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
+    using F = Fmt<TY>;
+    using S = Split<TY>;
+    constexpr int N_DOTS = (512 / F::qk) * F::ipb;
+    static_assert(512 % F::qk == 0 && (N_DOTS % 16) == 0, "row_dot_512_sub16 requires n_dots multiple of 16");
+    float s16[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) { s[c] = 0.0f; s16[c] = 0.0f; }
+    if constexpr (TY == 14 && NO_FMA_KBX) {
+        {
+            const typename S::W w0 = S::template load<STAGE_GRID>(from_exp_blob(row), 0, t, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) s[c] = S::apply(w0, x + off[c], t);
+        }
+        {
+            const typename S::W w1 = S::template load<STAGE_GRID>(from_exp_blob(row), 1, t, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) s[c] = iq_fadd_no_fma(s[c], S::apply(w1, x + off[c] + 8, t));
+        }
+        {
+            const typename S::W w0 = S::template load<STAGE_GRID>(from_exp_blob(row), 0, t + 16, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) s16[c] = S::apply(w0, x + off[c], t + 16);
+        }
+        {
+            const typename S::W w1 = S::template load<STAGE_GRID>(from_exp_blob(row), 1, t + 16, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) s16[c] = iq_fadd_no_fma(s16[c], S::apply(w1, x + off[c] + 8, t + 16));
+        }
+    } else {
+        for (int k = t; k < N_DOTS; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W w = S::template load<STAGE_GRID>(from_exp_blob(row), kbx, iqs, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) {
+                    const int boff = off[c] + kbx * (F::qk / 32);
+                    s[c] += S::apply(w, x + boff, iqs);
+                }
+        }
+        for (int k = t + 16; k < N_DOTS; k += 32) {
+            const int kbx = k / F::ipb, iqs = F::step * (k % F::ipb);
+            const typename S::W w = S::template load<STAGE_GRID>(from_exp_blob(row), kbx, iqs, s_grid);
+#pragma unroll
+            for (int c = 0; c < NC; ++c)
+                if (EXACT_N || c < n) {
+                    const int boff = off[c] + kbx * (F::qk / 32);
+                    s16[c] += S::apply(w, x + boff, iqs);
+                }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c)
+        if (EXACT_N || c < n) s[c] = iq_sub16_sum(__fadd_rn(s[c], s16[c]));
+}
+
+template<int CUR_TD, bool IS_SH_MODE>
+__device__ __forceinline__ void sh9_baseline_down_512_run(
+    exp_blob_t wr, const block_q8_1* s_hq, const uint32_t* __restrict__ s_grid,
+    int t, int n, int e, int r, int64_t n_embd,
+    const int32_t* __restrict__ ent_dst, float* __restrict__ dst_base) {
+    auto run_n = [&](auto nc) {
+        constexpr int NC = decltype(nc)::value;
+        int off[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) off[c] = c * 16;
+        float s[NC];
+        row_dot_512_sub16<CUR_TD, NC, true, false, (IS_SH_MODE && CUR_TD == 14)>(wr, s_hq, off, NC, t, s, s_grid);
+        if (t < NC) {
+            const size_t dst_row = IS_SH_MODE ? (size_t) (e + t) : (size_t) ent_dst[e + t];
+            dst_base[dst_row * n_embd + r] = s[t];
+        }
+    };
+    switch (n) {
+        case 1: run_n(std::integral_constant<int, 1>{}); break;
+        case 2: run_n(std::integral_constant<int, 2>{}); break;
+        case 3: run_n(std::integral_constant<int, 3>{}); break;
+        default: run_n(std::integral_constant<int, 4>{}); break;
+    }
+}
+
+template<int CUR_TD, bool IS_SH_MODE, int DOT2_DIM>
+__device__ __forceinline__ void rdna2_down_512_run(
+    exp_blob_t wr, const block_q8_1* s_hq, const int (&s_dot2)[DOT2_DIM][16][4],
+    int t, int n, int e, int r, int64_t n_embd, bool row_a4,
+    const int32_t* __restrict__ ent_dst, float* __restrict__ dst_base) {
+    static_assert(CUR_TD == 12 || CUR_TD == 14, "rdna2_down_512_run supports Q4_K (12) or Q6_K (14)");
+    if constexpr (CUR_TD == 12) {
+        (void) row_a4;
+        auto run_n = [&](auto nc) {
+            constexpr int NC = decltype(nc)::value;
+            float s[NC], s16[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) { s[c] = 0.0f; s16[c] = 0.0f; }
+            {
+                const ExactQ4KW w0 = exact_q4k_load(wr, 0, t);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) s[c] += exact_q4k_apply_qsum(w0, s_hq + c * 16, s_dot2[c], t);
+            }
+            {
+                const ExactQ4KW w1 = exact_q4k_load(wr, 1, t);
+#pragma unroll
+                for (int c = 0; c < NC; ++c) s16[c] += exact_q4k_apply_qsum(w1, s_hq + c * 16 + 8, s_dot2[c] + 8, t);
+            }
+            float out_v[NC];
+#pragma unroll
+            for (int c = 0; c < NC; ++c) out_v[c] = iq_sub16_sum(__fadd_rn(s[c], s16[c]));
+            if (t < NC) {
+                const size_t dst_row = IS_SH_MODE ? (size_t) (e + t) : (size_t) ent_dst[e + t];
+                dst_base[dst_row * n_embd + r] = out_v[t];
+            }
+        };
+        switch (n) {
+            case 1: run_n(std::integral_constant<int, 1>{}); break;
+            case 2: run_n(std::integral_constant<int, 2>{}); break;
+            case 3: run_n(std::integral_constant<int, 3>{}); break;
+            default: run_n(std::integral_constant<int, 4>{}); break;
+        }
+    } else {
+        (void) s_dot2; (void) row_a4;
+        sh9_baseline_down_512_run<14, IS_SH_MODE>(wr, s_hq, nullptr, t, n, e, r, n_embd, ent_dst, dst_base);
+    }
+    if constexpr (IS_SH_MODE) (void) ent_dst;
+}
+
 // native_down_kernel with the entries taken GRP_NC at a time
-template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false>
-__global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                                const int32_t* __restrict__ grp_start,
-                                                                const int32_t* __restrict__ n_groups,
-                                                                const int32_t* __restrict__ ent_dst,
-                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
-                                                                float* __restrict__ out) {
-    const int ng = *n_groups;
-    if (blockIdx.y >= ng) return;
+template<int TD, bool SUB_DOWN = true, bool STAGE_TQ = false, bool HAS_SH9 = false, bool RDNA2_OPT = false,
+         int SH_TD = TD, bool SUB16_512 = false>
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(256, RDNA2_OPT ? 4 : 1) native_down_multi_kernel(
+#else
+__global__ void __launch_bounds__(256) native_down_multi_kernel(
+#endif
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq, NativeExpertLayout L,
+    float* __restrict__ out,
+    const void* __restrict__ sh_down = nullptr,
+    const block_q8_1* __restrict__ sh_hq = nullptr,
+    float* __restrict__ sh_out = nullptr,
+    int sh_ntok = 0,
+    size_t sh_d_row = 0) {
+    const bool is_sh = HAS_SH9 && ((int) blockIdx.y == 0);
+    int ng = 0;
+    if (!is_sh) {
+        if (!n_groups) return;
+        ng = iq_readfirstlane_i32(*n_groups);
+        const int g0 = HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
+        if (g0 >= ng) return;
+    }
+    if constexpr (!HAS_SH9) {
+        (void) sh_down; (void) sh_hq; (void) sh_out; (void) sh_ntok; (void) sh_d_row;
+    }
     STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TD, STAGE_TQ>::value);   // the trellis codebook on a cc 6.0 card, else 4 unused words
     const uint32_t* s_grid = stage_iq_grid<TD, STAGE_TQ>(s_grid_buf, threadIdx.x, 256);
-    __shared__ uint32_t s_hq_buf[GRP_NC * 20 * 9];
+    STRATA_SHARED_ALIGN16_U32(s_hq_buf, GRP_NC * 20 * 9);
+    constexpr bool kNeedDot2 = RDNA2_OPT && ((TD == 12) || (HAS_SH9 && SH_TD == 12));
+    __shared__ int s_dot2[kNeedDot2 ? GRP_NC : 1][16][4];
+    (void) s_dot2;
     const int nb = (int) (L.n_ff / Fmt<TD>::qk), hb = (int) (L.n_ff / 32);
+    if constexpr (HAS_SH9) {
+        if (hb != 16) return;
+    }
     if constexpr (SUB_DOWN && kTqType<TD> && STAGE_TQ) {
         // cc 6.0 trellis down rows (K = 40 dots at n_ff 640, the IQ4_NL row shape): 8 lanes a row, 32 rows a chunk, and a
         // block takes the chunks blockIdx.x, + gridDim.x, ... of one staged codebook and one staged set of activations
@@ -2812,6 +3488,139 @@ __global__ void __launch_bounds__(256) native_down_multi_kernel(const unsigned l
             }
             return;
         }
+    } else if constexpr (SUB16_512 && (TD == 2 || TD == 8 || TD == 12 || TD == 13 || TD == 14)) {
+        if (hb == 16) {
+            const int tid = (int) threadIdx.x;
+            const int r = blockIdx.x * 16 + (tid >> 4);
+            const int t = tid & 15;
+            const bool valid_r = (r < L.n_embd);
+            const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+            if constexpr (!HAS_SH9 && !RDNA2_OPT) {
+                (void) s_dot2;
+                const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+                for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+                    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+                    if (e0 >= e1) continue;
+                    const exp_blob_t blob = iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+                    const exp_blob_t wr = blob + w_off;
+                    for (int e = e0; e < e1; e += GRP_NC) {
+                        const int n = min(GRP_NC, e1 - e);
+                        const block_q8_1* hq_e = hq + (size_t) e * 16;
+                        const uint32_t* src = reinterpret_cast<const uint32_t*>(hq_e);
+                        const int words = n * (16 * 9);
+                        if (g > (int) blockIdx.y || e > e0) iq_sync_lds();
+                        for (int i = tid; i < words; i += 256) s_hq_buf[i] = src[i];
+                        iq_sync_lds();
+                        if (valid_r) {
+                            sh9_baseline_down_512_run<TD, false>(wr, s_hq, s_grid, t, n, e, r, L.n_embd, ent_dst, out);
+                        }
+                    }
+                }
+            } else {
+                const int g_start = is_sh ? 0 : (HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y);
+                const int g_end = is_sh ? 1 : ng;
+                const int g_step = is_sh ? 1 : (HAS_SH9 ? ((int) gridDim.y - 1) : (int) gridDim.y);
+                if (!is_sh && g_step <= 0) return;
+                const block_q8_1* const hq_base = (HAS_SH9 && is_sh) ? sh_hq : hq;
+                const int st_t4 = tid & 3, st_bi = tid >> 2, st_c = st_bi >> 4, st_b = st_bi & 15;
+                const bool need_dot2_here = kNeedDot2 && ((HAS_SH9 && is_sh) ? (SH_TD == 12) : (TD == 12));
+                bool first_chunk = true;
+#pragma unroll 1
+                for (int g = g_start; g < g_end; g += g_step) {
+                    const int e0 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? 0 : grp_start[g]);
+                    const int e1 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? sh_ntok : grp_start[g + 1]);
+                    if (e0 >= e1) continue;
+                    const size_t row_stride = (HAS_SH9 && is_sh) ? ((sh_d_row > 0) ? sh_d_row : L.d_row) : L.d_row;
+                    exp_blob_t d_base = nullptr;
+                    if constexpr (HAS_SH9) {
+                        d_base = is_sh ? iq_readfirstlane_blob(to_exp_blob(sh_down))
+                                       : iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]) +
+                                                               L.down_off);
+                    } else {
+                        d_base = iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]) +
+                                                       L.down_off);
+                    }
+                    const exp_blob_t wr = d_base + (size_t) (valid_r ? r : 0) * row_stride;
+                    const bool row_a4 = (((uintptr_t) d_base) & 3u) == 0u && ((row_stride & 3u) == 0u);
+#pragma unroll 1
+                    for (int e = e0; e < e1; e += GRP_NC) {
+                        const int n = min(GRP_NC, e1 - e);
+                        const block_q8_1* hq_e = RDNA2_OPT ? (hq_base + (size_t) e * 16)
+                                                           : iq_readfirstlane_ptr(hq_base + (size_t) e * 16);
+                        if (!first_chunk) iq_sync_lds();
+                        first_chunk = false;
+                        if constexpr (RDNA2_OPT) {
+                            if (st_c < n) {
+                                const block_q8_1* xb = hq_e + (size_t) st_c * 16 + st_b;
+                                const int* q8 = (const int*) xb->qs;
+                                const int q0 = q8[st_t4];
+                                const int q1 = q8[4 + st_t4];
+                                block_q8_1* s_hq_w = reinterpret_cast<block_q8_1*>(s_hq_buf);
+                                int* dst_qs = (int*) s_hq_w[st_c * 16 + st_b].qs;
+                                dst_qs[st_t4] = q0;
+                                dst_qs[4 + st_t4] = q1;
+                                if (st_t4 == 0) s_hq_w[st_c * 16 + st_b].ds = xb->ds;
+                                if constexpr (kNeedDot2) {
+                                    if (need_dot2_here) {
+                                        s_dot2[st_c][st_b][st_t4] =
+                                            ggml_cuda_dp4a(0x01010101, q1, ggml_cuda_dp4a(0x01010101, q0, 0));
+                                    }
+                                }
+                            }
+                        } else {
+                            (void) st_t4; (void) st_c; (void) st_b; (void) s_dot2; (void) need_dot2_here; (void) row_a4;
+                            const uint32_t* src = reinterpret_cast<const uint32_t*>(hq_e);
+                            const int words = n * (16 * 9);
+                            for (int i = tid; i < words; i += 256) s_hq_buf[i] = src[i];
+                        }
+                        iq_sync_lds();
+                        if (valid_r) {
+                            if constexpr (HAS_SH9) {
+                                if (is_sh) {
+                                    if constexpr (RDNA2_OPT && SH_TD == 12) {
+                                        (void) s_grid;
+                                        rdna2_down_512_run<SH_TD, true>(wr, s_hq, s_dot2, t, n, e, r, L.n_embd, row_a4,
+                                                                        ent_dst, sh_out);
+                                    } else {
+                                        (void) s_dot2; (void) row_a4;
+                                        sh9_baseline_down_512_run<SH_TD, true>(wr, s_hq, s_grid, t, n, e, r, L.n_embd,
+                                                                               ent_dst, sh_out);
+                                    }
+                                } else {
+                                    if constexpr (RDNA2_OPT && TD == 12) {
+                                        (void) s_grid;
+                                        rdna2_down_512_run<TD, false>(wr, s_hq, s_dot2, t, n, e, r, L.n_embd, row_a4,
+                                                                      ent_dst, out);
+                                    } else {
+                                        (void) s_dot2; (void) row_a4;
+                                        sh9_baseline_down_512_run<TD, false>(wr, s_hq, s_grid, t, n, e, r, L.n_embd,
+                                                                             ent_dst, out);
+                                    }
+                                }
+                            } else {
+                                if constexpr (RDNA2_OPT && TD == 12) {
+                                    (void) s_grid;
+                                    rdna2_down_512_run<TD, false>(wr, s_hq, s_dot2, t, n, e, r, L.n_embd, row_a4,
+                                                                  ent_dst, out);
+                                } else {
+                                    (void) s_dot2; (void) row_a4;
+                                    sh9_baseline_down_512_run<TD, false>(wr, s_hq, s_grid, t, n, e, r, L.n_embd,
+                                                                         ent_dst, out);
+                                }
+                            }
+                        }
+                    }
+                    if constexpr (HAS_SH9) {
+                        if (is_sh) return;
+                    }
+                }
+            }
+            return;
+        }
+    }
+    if constexpr (HAS_SH9 || RDNA2_OPT) {
+        (void) nb;
+        return;
     }
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r = blockIdx.x * 8 + warp;
@@ -3474,6 +4283,143 @@ __global__ void __launch_bounds__(512) native_gu_swiglu_kernel(const unsigned lo
             __syncthreads();
             if (warp < n) q8_1_store(sh[warp][lane], hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
             __syncthreads();
+        }
+    }
+}
+
+template<int TG, bool STAGE_GRID, bool HAS_SH9 = false, bool RDNA2_OPT = false>
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+__global__ void __launch_bounds__(512, RDNA2_OPT ? 2 : 1) native_gu_swiglu_2048_kernel(
+#else
+__global__ void __launch_bounds__(512) native_gu_swiglu_2048_kernel(
+#endif
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L,
+    block_q8_1* __restrict__ hq,
+    const void* __restrict__ sh_gate = nullptr,
+    const void* __restrict__ sh_up = nullptr,
+    block_q8_1* __restrict__ sh_hq = nullptr,
+    int sh_ntok = 0) {
+#if defined(__HIPCC__)
+#pragma clang fp contract(off)
+#endif
+    const bool is_sh = HAS_SH9 && ((int) blockIdx.y == 0);
+    int ng = 0;
+    if (!is_sh) {
+        if (!n_groups) return;
+        ng = iq_readfirstlane_i32(*n_groups);
+        const int g0 = HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
+        if (g0 >= ng) return;
+    }
+    if constexpr (!HAS_SH9) {
+        (void) sh_gate; (void) sh_up; (void) sh_hq; (void) sh_ntok;
+    }
+    STRATA_SHARED_ALIGN16_U32(s_grid_buf, IqGridWords<TG, STAGE_GRID>::value);
+    const uint32_t* s_grid = stage_iq_grid<TG, STAGE_GRID>(s_grid_buf, threadIdx.x, 512);
+    __shared__ float sh[GRP_NC][32];
+    const int sw = threadIdx.x >> 4, t = threadIdx.x & 15, warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 32 + sw;
+    const size_t row_off = (size_t) r * L.gu_row;
+    const int g_start = is_sh ? 0 : (HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y);
+    const int g_end = is_sh ? 1 : ng;
+    const int g_step = is_sh ? 1 : (HAS_SH9 ? ((int) gridDim.y - 1) : (int) gridDim.y);
+    if (!is_sh && g_step <= 0) return;
+    block_q8_1* const out_hq = (HAS_SH9 && is_sh) ? sh_hq : hq;
+#pragma unroll 1
+    for (int g = g_start; g < g_end; g += g_step) {
+        const int e0 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? 0 : grp_start[g]);
+        const int e1 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? sh_ntok : grp_start[g + 1]);
+        if (e0 >= e1) continue;
+        exp_blob_t g_gate = nullptr, g_up = nullptr;
+        float sg = 1.0f, su = 1.0f;
+        if constexpr (HAS_SH9) {
+            if (is_sh) {
+                g_gate = iq_readfirstlane_blob(to_exp_blob(sh_gate));
+                g_up = iq_readfirstlane_blob(to_exp_blob(sh_up));
+            } else {
+                const exp_blob_t blob = iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+                g_gate = blob;
+                g_up = iq_readfirstlane_blob(blob + L.up_off);
+                sg = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 0) : 1.0f;
+                su = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 1) : 1.0f;
+            }
+        } else {
+            const exp_blob_t blob = iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+            g_gate = blob;
+            g_up = iq_readfirstlane_blob(blob + L.up_off);
+            sg = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 0) : 1.0f;
+            su = (TG == 40 && L.tail_off) ? ld_tail_f32(blob, L.tail_off, 1) : 1.0f;
+        }
+        const exp_blob_t ra = g_gate + row_off, rb = g_up + row_off;
+#pragma unroll 1
+        for (int e = e0; e < e1; e += GRP_NC) {
+            const int n = min(GRP_NC, e1 - e);
+            if constexpr (RDNA2_OPT && TG == 12) {
+                (void) s_grid; (void) sg; (void) su;
+                auto run_rdna_q4k = [&](auto nc) {
+                    constexpr int NC = decltype(nc)::value;
+                    int off[NC];
+                    float sa[NC], sb[NC];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const int tok = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? (e + c) : ent_tok[e + c]);
+                        off[c] = tok * 64;
+                    }
+                    row_dot2_2048_sub16_q4k<NC, true>(ra, rb, xq, off, NC, t, sa, sb);
+                    if (t < NC) {
+                        const float gg = sa[t], uu = sb[t];
+#if defined(__HIPCC__)
+                        sh[t][sw] = (gg / (1.0f + __expf(-gg))) * uu;
+#else
+                        sh[t][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+#endif
+                    }
+                };
+                switch (n) {
+                    case 1: run_rdna_q4k(std::integral_constant<int, 1>{}); break;
+                    case 2: run_rdna_q4k(std::integral_constant<int, 2>{}); break;
+                    case 3: run_rdna_q4k(std::integral_constant<int, 3>{}); break;
+                    default: run_rdna_q4k(std::integral_constant<int, 4>{}); break;
+                }
+            } else {
+                float gv[GRP_NC], uv[GRP_NC];
+                auto run_n = [&](auto nc) {
+                    constexpr int NC = decltype(nc)::value;
+                    int off[NC];
+                    float a[NC], b[NC];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) off[c] = ((HAS_SH9 && is_sh) ? (e + c) : ent_tok[e + c]) * 64;
+                    row_dot2_2048_sub16<TG, NC, true, STAGE_GRID>(ra, rb, xq, off, NC, t, a, b, s_grid);
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) { gv[c] = a[c]; uv[c] = b[c]; }
+                };
+                switch (n) {
+                    case 1: run_n(std::integral_constant<int, 1>{}); break;
+                    case 2: run_n(std::integral_constant<int, 2>{}); break;
+                    case 3: run_n(std::integral_constant<int, 3>{}); break;
+                    default: run_n(std::integral_constant<int, 4>{}); break;
+                }
+#pragma unroll
+                for (int c = 0; c < GRP_NC; ++c) {
+                    if (c < n && t == c) {
+                        const float gg = gv[c] * sg, uu = uv[c] * su;
+#if defined(__HIPCC__)
+                        sh[c][sw] = (gg / (1.0f + __expf(-gg))) * uu;
+#else
+                        sh[c][sw] = __fmul_rn(gg / (1.0f + __expf(-gg)), uu);
+#endif
+                    }
+                }
+            }
+            __syncthreads();
+            if (warp < n) q8_1_store(sh[warp][lane], out_hq, (long long) (e + warp) * L.n_ff + (long long) blockIdx.x * 32 + lane);
+            __syncthreads();
+        }
+        if constexpr (HAS_SH9) {
+            if (is_sh) return;
         }
     }
 }
@@ -4924,9 +5870,10 @@ bool launch_gu_swiglu(const NativeExpertLayout& L, int64_t gy, cudaStream_t s, c
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
-                 float* out) {
+                 float* out, bool allow_sub16_512 = false) {
+    const bool sub16_512 = !g_no_sub16_gu && L.n_ff == 512 && allow_sub16_512;
     if constexpr (!kSplit<TD>) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-    else if (g_old_kernels || split_off<TD>()) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+    else if (g_old_kernels || (split_off<TD>() && !sub16_512)) native_down_kernel<TD><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if constexpr (kTqType<TD>) {   // the trellis down types: the codebook staged where tq_stage_on() or tq_sub8_on()
         if (tq_stage_on() || tq_sub8_on()) {
             if (g_no_sub16_gu) native_down_multi_kernel<TD, false, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
@@ -4934,6 +5881,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         }
         else native_down_multi_kernel<TD, true, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
+    else if (sub16_512) native_down_multi_kernel<TD, true, false, false, false, TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else if (g_no_sub16_gu) native_down_multi_kernel<TD, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     else native_down_multi_kernel<TD, true><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
 }
@@ -6178,9 +7126,89 @@ bool native_expert_nib_variant_attr(int v, int gu_type, int* regs, int* local_by
 #endif
 }
 
+namespace {
+bool hip_wave32_dev() noexcept {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    int dev = 0, ws = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    if (hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, dev) != hipSuccess) {
+        (void) cudaGetLastError();
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+        ws = prop.warpSize;
+    }
+    return ws == 32;
+#else
+    return false;
+#endif
+}
+bool q4lite_hip_type_ok(int t) noexcept {
+    return t == 12 || t == 13 || t == 14 || t == 2 || t == 8;
+}
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+bool moe_rdna2_opt_on() noexcept {
+    static const bool on = env_on("STRATA_MOE_RDNA2_OPT");
+    return on;
+}
+bool sh9_exact_types_ok(int gu_type, int d_type, int sh_d_type) noexcept {
+    const bool gu_ok = q4lite_hip_type_ok(gu_type);
+    const bool d_same = (d_type == sh_d_type) && q4lite_hip_type_ok(d_type);
+    const bool d_het = (d_type == 12 || d_type == 14) && (sh_d_type == 12 || sh_d_type == 14);
+    return gu_ok && (d_same || d_het);
+}
+#endif
+bool hip_exp8_all_on() {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const bool on = env_on("STRATA_HIP_EXP8_ALL");
+    return on;
+#else
+    return false;
+#endif
+}
+}  // namespace
+
+bool native_expert_sh9_exact_on() noexcept {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    static const bool on = env_on("STRATA_MOE_SH9_EXACT");
+    return on;
+#else
+    return false;
+#endif
+}
+
+bool native_expert_sh9_hip_enabled() noexcept {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    return native_expert_sh9_exact_on() && hip_wave32_dev();
+#else
+    return false;
+#endif
+}
+
+bool native_expert_sh9_hip_supported(int gu_type, int d_type, int sh_gu_type, int sh_d_type,
+                                     int64_t n_embd, int64_t n_ff) noexcept {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!hip_wave32_dev() || n_embd != 2048 || n_ff != 512 || gu_type != sh_gu_type) return false;
+    if (native_expert_sh9_exact_on()) {
+        return sh9_exact_types_ok(gu_type, d_type, sh_d_type);
+    }
+    return false;
+#else
+    (void) gu_type; (void) d_type; (void) sh_gu_type; (void) sh_d_type; (void) n_embd; (void) n_ff;
+    return false;
+#endif
+}
+
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     const size_t f = (size_t) cap * (size_t) n_ff * sizeof(float);
-    return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
+    size_t total = 3 * ((f + 255) & ~(size_t) 255) +
+                   (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (native_expert_sh9_hip_enabled() && n_ff == 512) {
+        const int64_t sh_rows = std::max<int64_t>(16, (cap + 7) / 8);
+        total += (((size_t) sh_rows * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
+    }
+#endif
+    return total;
 }
 
 
@@ -7159,6 +8187,7 @@ int exp_mode() {
 #if defined(STRATA_HIP_GFX906)
     return kExpModeDefault;
 #else
+    if (hip_exp8_all_on()) return 8;
     // Mode 8 keeps the grid and the group's activations in shared memory with SwiGLU + q8_1 fused.  Volta can opt in;
     // GB10 takes it with the sm_121 defaults (IQ3_S, fixed 512-token MTP workload, 8 balanced pairs: decode +11.7%
     // paired median, 6/8 wins, identical output).  Every other CUDA card keeps the CUDA layout.
@@ -7625,6 +8654,1950 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
 #endif
 }
 
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace {
+
+struct RepackArenaArgs {
+    int n = 0;
+    uint64_t base[8] = {};
+    uint64_t end[8] = {};
+};
+
+__device__ __forceinline__ bool in_repack_arenas_u64(uint64_t addr, const RepackArenaArgs& a) {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if (i < a.n && addr >= a.base[i] && addr < a.end[i]) return true;
+    }
+    return false;
+}
+
+template<int TG, bool HAS_SH9, bool SKIP_ARENA = false>
+__global__ void __launch_bounds__(256, 4) gu_swiglu_2048_exact_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq,
+    NativeExpertLayout L,
+    block_q8_1* __restrict__ hq,
+    const void* __restrict__ sh_gate,
+    const void* __restrict__ sh_up,
+    block_q8_1* __restrict__ sh_hq,
+    int sh_ntok,
+    int grid_y,
+    RepackArenaArgs skip_arenas = {}) {
+    static_assert(TG == 12, "gu_swiglu_2048_exact_kernel supports TG == 12 (Q4_K)");
+    const bool is_sh = HAS_SH9 && ((int) blockIdx.y == 0);
+    int ng = 0;
+    if (!is_sh) {
+        if (grid_y <= (HAS_SH9 ? 1 : 0) || !n_groups) return;
+        ng = iq_readfirstlane_i32(*n_groups);
+        const int g0 = HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
+        if (g0 >= ng) return;
+    }
+
+    __shared__ block_q8_1 s_xq[4][64];
+    __shared__ int s_dot2[4][64][4];
+    __shared__ float s_res[4][64];
+
+    const int tid = (int) threadIdx.x;
+    const int r0 = iq_readfirstlane_i32((int) blockIdx.x * 32);
+
+    const int g_start = is_sh ? 0 : (HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y);
+    const int g_end = is_sh ? 1 : ng;
+    const int g_step = is_sh ? 1 : (HAS_SH9 ? (grid_y - 1) : grid_y);
+    if (g_step <= 0) return;
+
+    block_q8_1* const out_hq = (HAS_SH9 && is_sh) ? sh_hq : hq;
+    bool first_chunk = true;
+
+    for (int g = g_start; g < g_end; g += g_step) {
+        const int e0 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? 0 : grp_start[g]);
+        const int e1 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? sh_ntok : grp_start[g + 1]);
+        if (e0 >= e1) continue;
+
+        exp_blob_t g_gate = nullptr, g_up = nullptr;
+        if constexpr (HAS_SH9) {
+            if (is_sh) {
+                g_gate = iq_readfirstlane_blob(to_exp_blob(sh_gate));
+                g_up   = iq_readfirstlane_blob(to_exp_blob(sh_up));
+            } else {
+                const uint64_t raw_addr =
+                    (uint64_t) iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+                if constexpr (SKIP_ARENA) {
+                    if (in_repack_arenas_u64(raw_addr, skip_arenas)) continue;
+                }
+                const exp_blob_t blob = (exp_blob_t) (uintptr_t) raw_addr;
+                g_gate = blob;
+                g_up   = iq_readfirstlane_blob(blob + L.up_off);
+            }
+        } else {
+            (void) sh_gate; (void) sh_up; (void) sh_hq; (void) sh_ntok;
+            const uint64_t raw_addr =
+                (uint64_t) iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+            if constexpr (SKIP_ARENA) {
+                if (in_repack_arenas_u64(raw_addr, skip_arenas)) continue;
+            }
+            const exp_blob_t blob = (exp_blob_t) (uintptr_t) raw_addr;
+            g_gate = blob;
+            g_up   = iq_readfirstlane_blob(blob + L.up_off);
+        }
+        if constexpr (!SKIP_ARENA) (void) skip_arenas;
+
+        for (int c0 = e0; c0 < e1; c0 += 4) {
+            const int cn = iq_readfirstlane_i32(min(4, e1 - c0));
+            if (!first_chunk) __syncthreads();
+            first_chunk = false;
+
+            {
+                const int b8 = tid >> 2;
+                const int t4 = tid & 3;
+                for (int c = 0; c < cn; ++c) {
+                    const int tok = (HAS_SH9 && is_sh) ? (c0 + c) : ent_tok[c0 + c];
+                    const block_q8_1* xb = xq + (size_t) tok * 64 + b8;
+                    const int* q8 = (const int*) xb->qs;
+                    const int q0 = q8[t4];
+                    const int q1 = q8[4 + t4];
+                    int* dst_qs = (int*) s_xq[c][b8].qs;
+                    dst_qs[t4] = q0;
+                    dst_qs[4 + t4] = q1;
+                    if (t4 == 0) s_xq[c][b8].ds = xb->ds;
+                    s_dot2[c][b8][t4] = ggml_cuda_dp4a(0x01010101, q1, ggml_cuda_dp4a(0x01010101, q0, 0));
+                }
+            }
+            __syncthreads();
+
+            {
+                const int sw = tid >> 4;
+                const int t = tid & 15;
+                if (cn == 1) {
+#pragma unroll 1
+                    for (int p = 0; p < 2; ++p) {
+                        const uint32_t row_off = iq_umul24((uint32_t) (r0 + p * 16 + sw), (uint32_t) L.gu_row);
+                        const exp_blob_t wg = g_gate + row_off;
+                        const exp_blob_t wu = g_up + row_off;
+                        float sg = 0.0f, su = 0.0f, ag16 = 0.0f, au16 = 0.0f;
+#pragma unroll 1
+                        for (int k = t; k < 128; k += 32) {
+                            const int kbx = k >> 4;
+                            const ExactQ4KW rwg = exact_q4k_load(wg, kbx, t);
+                            const ExactQ4KW rwu = exact_q4k_load(wu, kbx, t);
+                            int u[2 * QR4_K];
+                            int dot2_pre[QR4_K];
+                            float d8[QR4_K];
+                            exact_q4k_load_act(s_xq[0] + kbx * 8, s_dot2[0] + kbx * 8, t, u, dot2_pre, d8);
+                            const uint8_t* gsc = (const uint8_t*) rwg.aux;
+                            const uint8_t* usc = (const uint8_t*) rwu.aux;
+                            sg += vec_dot_q4_K_q8_1_impl_qsum(rwg.v, u, dot2_pre, gsc, gsc + 2, rwg.dm, d8);
+                            su += vec_dot_q4_K_q8_1_impl_qsum(rwu.v, u, dot2_pre, usc, usc + 2, rwu.dm, d8);
+                        }
+#pragma unroll 1
+                        for (int k = t + 16; k < 128; k += 32) {
+                            const int kbx = k >> 4;
+                            const ExactQ4KW rwg = exact_q4k_load(wg, kbx, t);
+                            const ExactQ4KW rwu = exact_q4k_load(wu, kbx, t);
+                            int u[2 * QR4_K];
+                            int dot2_pre[QR4_K];
+                            float d8[QR4_K];
+                            exact_q4k_load_act(s_xq[0] + kbx * 8, s_dot2[0] + kbx * 8, t, u, dot2_pre, d8);
+                            const uint8_t* gsc = (const uint8_t*) rwg.aux;
+                            const uint8_t* usc = (const uint8_t*) rwu.aux;
+                            ag16 += vec_dot_q4_K_q8_1_impl_qsum(rwg.v, u, dot2_pre, gsc, gsc + 2, rwg.dm, d8);
+                            au16 += vec_dot_q4_K_q8_1_impl_qsum(rwu.v, u, dot2_pre, usc, usc + 2, rwu.dm, d8);
+                        }
+                        const float gv = iq_sub16_sum(__fadd_rn(sg, ag16));
+                        const float uv = iq_sub16_sum(__fadd_rn(su, au16));
+                        if (t == 0) {
+                            s_res[0][p * 16 + sw] = gv;
+                            s_res[0][32 + p * 16 + sw] = uv;
+                        }
+                    }
+                } else {
+#pragma unroll 1
+                    for (int p = 0; p < 4; ++p) {
+                        const int local_r = (p & 1) * 16 + sw;
+                        const uint32_t row_off = iq_umul24((uint32_t) (r0 + local_r), (uint32_t) L.gu_row);
+                        const exp_blob_t row_w = ((p < 2) ? g_gate : g_up) + row_off;
+                        const int res_base = (p < 2 ? 0 : 32) + (p & 1) * 16;
+                        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        float s16[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll 1
+                        for (int k = t; k < 128; k += 32) {
+                            const int kbx = k >> 4;
+                            const ExactQ4KW rw = exact_q4k_load(row_w, kbx, t);
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                if (c < cn) {
+                                    s[c] += exact_q4k_apply_qsum(rw, s_xq[c] + kbx * 8, s_dot2[c] + kbx * 8, t);
+                                }
+                            }
+                        }
+#pragma unroll 1
+                        for (int k = t + 16; k < 128; k += 32) {
+                            const int kbx = k >> 4;
+                            const ExactQ4KW rw = exact_q4k_load(row_w, kbx, t);
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                if (c < cn) {
+                                    s16[c] += exact_q4k_apply_qsum(rw, s_xq[c] + kbx * 8, s_dot2[c] + kbx * 8, t);
+                                }
+                            }
+                        }
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            if (c < cn) {
+                                const float v = iq_sub16_sum(__fadd_rn(s[c], s16[c]));
+                                if (t == 0) s_res[c][res_base + sw] = v;
+                            }
+                        }
+                    }
+                }
+            }
+            __syncthreads();
+
+            {
+                const int v_warp = tid >> 5;
+                if (v_warp < cn) {
+#pragma clang fp contract(off)
+                    const int lane32 = tid & 31;
+                    const float gg = s_res[v_warp][lane32];
+                    const float uu = s_res[v_warp][32 + lane32];
+                    const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+                    const float amax = warp_max(fabsf(xi));
+                    const float sum = warp_sum(xi);
+                    const float d = q8_1_finite(amax / 127.0f);
+                    const int8_t q = q8_1_quant(xi, d, amax);
+                    block_q8_1* y = out_hq + (size_t) (c0 + v_warp) * 16 + (int) blockIdx.x;
+                    y->qs[lane32] = q;
+                    if (lane32 == 0) y->ds = q8_1_ds(d, sum);
+                }
+            }
+        }
+        if constexpr (HAS_SH9) {
+            if (is_sh) return;
+        }
+    }
+}
+
+template<int TD, bool HAS_SH9, bool SKIP_ARENA = false>
+__global__ void __launch_bounds__(256, 4) native_down_512_exact_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq,
+    NativeExpertLayout L,
+    float* __restrict__ out,
+    const void* __restrict__ sh_down,
+    const block_q8_1* __restrict__ sh_hq,
+    float* __restrict__ sh_out,
+    int sh_ntok,
+    int grid_y,
+    RepackArenaArgs skip_arenas = {}) {
+    static_assert(TD == 12 || TD == 14, "native_down_512_exact_kernel supports TD == 12 (Q4_K) or 14 (Q6_K)");
+    const bool is_sh = HAS_SH9 && ((int) blockIdx.y == 0);
+    int ng = 0;
+    if (!is_sh) {
+        if (grid_y <= (HAS_SH9 ? 1 : 0) || !n_groups) return;
+        ng = iq_readfirstlane_i32(*n_groups);
+        const int g0 = HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
+        if (g0 >= ng) return;
+    }
+
+    __shared__ block_q8_1 s_xq[4][16];
+    constexpr int kDot2Dim = (TD == 12) ? 16 : 1;
+    __shared__ int s_dot2[(TD == 12) ? 4 : 1][kDot2Dim][4];
+
+    const int tid = (int) threadIdx.x;
+    const int sw = tid >> 4;
+    const int t = tid & 15;
+    const int r = (int) blockIdx.x * 16 + sw;
+    const bool valid_r = (r < (int) L.n_embd);
+    const uint32_t w_off = iq_umul24((uint32_t) (valid_r ? r : 0), (uint32_t) L.d_row);
+
+    const int g_start = is_sh ? 0 : (HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y);
+    const int g_end = is_sh ? 1 : ng;
+    const int g_step = is_sh ? 1 : (HAS_SH9 ? (grid_y - 1) : grid_y);
+    if (g_step <= 0) return;
+
+    const block_q8_1* const in_hq = (HAS_SH9 && is_sh) ? sh_hq : hq;
+    float* const dst_base = (HAS_SH9 && is_sh) ? sh_out : out;
+    bool first_chunk = true;
+
+    for (int g = g_start; g < g_end; g += g_step) {
+        const int e0 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? 0 : grp_start[g]);
+        const int e1 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? sh_ntok : grp_start[g + 1]);
+        if (e0 >= e1) continue;
+
+        exp_blob_t d_base = nullptr;
+        if constexpr (HAS_SH9) {
+            if (is_sh) {
+                d_base = iq_readfirstlane_blob(to_exp_blob(sh_down));
+            } else {
+                const uint64_t raw_addr =
+                    (uint64_t) iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+                if constexpr (SKIP_ARENA) {
+                    if (in_repack_arenas_u64(raw_addr, skip_arenas)) continue;
+                }
+                d_base = iq_readfirstlane_blob(((exp_blob_t) (uintptr_t) raw_addr) + L.down_off);
+            }
+        } else {
+            (void) sh_down; (void) sh_hq; (void) sh_out; (void) sh_ntok;
+            const uint64_t raw_addr =
+                (uint64_t) iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+            if constexpr (SKIP_ARENA) {
+                if (in_repack_arenas_u64(raw_addr, skip_arenas)) continue;
+            }
+            d_base = iq_readfirstlane_blob(((exp_blob_t) (uintptr_t) raw_addr) + L.down_off);
+        }
+        if constexpr (!SKIP_ARENA) (void) skip_arenas;
+        const exp_blob_t wr = d_base + w_off;
+        const bool row_a4 = (((uintptr_t) d_base) & 3u) == 0u && ((L.d_row & 3u) == 0u);
+
+        for (int c0 = e0; c0 < e1; c0 += 4) {
+            const int cn = iq_readfirstlane_i32(min(4, e1 - c0));
+            if (!first_chunk) __syncthreads();
+            first_chunk = false;
+
+            {
+                const int t4 = tid & 3;
+                const int bi = tid >> 2;
+                const int st_c = bi >> 4;
+                const int st_b = bi & 15;
+                if (st_c < cn) {
+                    const block_q8_1* xb = in_hq + (size_t) (c0 + st_c) * 16 + st_b;
+                    const int* q8 = (const int*) xb->qs;
+                    const int q0 = q8[t4];
+                    const int q1 = q8[4 + t4];
+                    int* dst_qs = (int*) s_xq[st_c][st_b].qs;
+                    dst_qs[t4] = q0;
+                    dst_qs[4 + t4] = q1;
+                    if (t4 == 0) s_xq[st_c][st_b].ds = xb->ds;
+                    if constexpr (TD == 12) {
+                        s_dot2[st_c][st_b][t4] = ggml_cuda_dp4a(0x01010101, q1, ggml_cuda_dp4a(0x01010101, q0, 0));
+                    }
+                }
+            }
+            __syncthreads();
+
+            if (valid_r) {
+                auto run_n = [&](auto nc) {
+                    constexpr int NC = decltype(nc)::value;
+                    float s[NC], s16[NC];
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) { s[c] = 0.0f; s16[c] = 0.0f; }
+
+                    if constexpr (TD == 12) {
+                        {
+                            const ExactQ4KW w0 = exact_q4k_load(wr, 0, t);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) {
+                                s[c] += exact_q4k_apply_qsum(w0, s_xq[c], s_dot2[c], t);
+                            }
+                        }
+                        {
+                            const ExactQ4KW w1 = exact_q4k_load(wr, 1, t);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) {
+                                s16[c] += exact_q4k_apply_qsum(w1, s_xq[c] + 8, s_dot2[c] + 8, t);
+                            }
+                        }
+                    } else {
+                        (void) s_dot2;
+                        {
+                            const typename Split<14>::W w0 = exact_q6k_load<0>(wr, t, row_a4);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) s[c] += Split<14>::apply(w0, s_xq[c], t);
+                            const typename Split<14>::W w1 = exact_q6k_load<1>(wr, t, row_a4);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) s[c] += Split<14>::apply(w1, s_xq[c] + 8, t);
+                        }
+                        {
+                            const typename Split<14>::W w0 = exact_q6k_load<0>(wr, t + 16, row_a4);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) s16[c] += Split<14>::apply(w0, s_xq[c], t + 16);
+                            const typename Split<14>::W w1 = exact_q6k_load<1>(wr, t + 16, row_a4);
+#pragma unroll
+                            for (int c = 0; c < NC; ++c) s16[c] += Split<14>::apply(w1, s_xq[c] + 8, t + 16);
+                        }
+                    }
+
+#pragma unroll
+                    for (int c = 0; c < NC; ++c) {
+                        const float v = iq_sub16_sum(__fadd_rn(s[c], s16[c]));
+                        if (t == 0) {
+                            const size_t dst_row = (HAS_SH9 && is_sh) ? (size_t) (c0 + c) : (size_t) ent_dst[c0 + c];
+                            dst_base[dst_row * 2048 + r] = v;
+                        }
+                    }
+                };
+                switch (cn) {
+                    case 1: run_n(std::integral_constant<int, 1>{}); break;
+                    case 2: run_n(std::integral_constant<int, 2>{}); break;
+                    case 3: run_n(std::integral_constant<int, 3>{}); break;
+                    default: run_n(std::integral_constant<int, 4>{}); break;
+                }
+            }
+        }
+        if constexpr (HAS_SH9) {
+            if (is_sh) return;
+        }
+    }
+}
+
+template<bool HAS_SH9, bool SKIP_ARENA = false>
+void launch_gu_swiglu_2048_exact(dim3 gl, cudaStream_t s, const unsigned long long* grp_ptr,
+                                 const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                                 const block_q8_1* X, const NativeExpertLayout& L, block_q8_1* hq,
+                                 const void* sh_gate, const void* sh_up, block_q8_1* sh_hq, int sh_ntok,
+                                 RepackArenaArgs skip_arenas = {}) {
+    const int gy = (int) gl.y;
+    if (L.gu_type == 12) {
+        gu_swiglu_2048_exact_kernel<12, HAS_SH9, SKIP_ARENA><<<gl, 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_gate, sh_up, sh_hq, sh_ntok, gy, skip_arenas);
+    } else {
+        std::fprintf(stderr, "gu_swiglu_2048_exact: unsupported type %d\n", L.gu_type);
+        std::exit(1);
+    }
+}
+
+template<bool HAS_SH9, bool SKIP_ARENA = false>
+void launch_down_512_exact(dim3 gl, cudaStream_t s, const unsigned long long* grp_ptr,
+                           const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                           const block_q8_1* hq, const NativeExpertLayout& L, float* out,
+                           const void* sh_down, const block_q8_1* sh_hq, float* sh_out, int sh_ntok,
+                           RepackArenaArgs skip_arenas = {}) {
+    const int gy = (int) gl.y;
+    switch (L.d_type) {
+        case 12:
+            native_down_512_exact_kernel<12, HAS_SH9, SKIP_ARENA><<<gl, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok, gy, skip_arenas);
+            break;
+        case 14:
+            native_down_512_exact_kernel<14, HAS_SH9, SKIP_ARENA><<<gl, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok, gy, skip_arenas);
+            break;
+        default:
+            std::fprintf(stderr, "native_down_512_exact: unsupported type %d\n", L.d_type);
+            std::exit(1);
+    }
+}
+
+template<bool HAS_SH9>
+void launch_gu_swiglu_2048_sh9_exact(dim3 gl, cudaStream_t s, const unsigned long long* grp_ptr,
+                                     const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                                     const block_q8_1* X, const NativeExpertLayout& L, block_q8_1* hq,
+                                     const void* sh_gate, const void* sh_up, block_q8_1* sh_hq, int sh_ntok,
+                                     bool rdna2_opt) {
+    auto launch = [&](auto tg_tag) {
+        constexpr int TG = decltype(tg_tag)::value;
+        if constexpr (TG == 12) {
+            if (rdna2_opt) {
+                native_gu_swiglu_2048_kernel<12, false, HAS_SH9, true><<<gl, 512, 0, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_gate, sh_up, sh_hq, sh_ntok);
+                return;
+            }
+        }
+        native_gu_swiglu_2048_kernel<TG, false, HAS_SH9, false><<<gl, 512, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_gate, sh_up, sh_hq, sh_ntok);
+    };
+    switch (L.gu_type) {
+        case 12: launch(std::integral_constant<int, 12>{}); return;
+        case 13: launch(std::integral_constant<int, 13>{}); return;
+        case 14: launch(std::integral_constant<int, 14>{}); return;
+        case 8:  launch(std::integral_constant<int, 8>{});  return;
+        case 2:  launch(std::integral_constant<int, 2>{});  return;
+        default:
+            std::fprintf(stderr, "launch_gu_swiglu_2048_sh9_exact: unsupported type %d\n", L.gu_type);
+            std::exit(1);
+    }
+}
+
+template<bool HAS_SH9>
+void launch_down_512_sh9_exact(dim3 gl, cudaStream_t s, const unsigned long long* grp_ptr,
+                               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                               const block_q8_1* hq, const NativeExpertLayout& L, float* out,
+                               const void* sh_down, const block_q8_1* sh_hq, float* sh_out, int sh_ntok,
+                               int sh_d_type, bool rdna2_opt) {
+    const size_t sh_d_row = iq_row_bytes(sh_d_type, L.n_ff);
+    auto launch = [&](auto td_tag, auto sh_td_tag) {
+        constexpr int TD = decltype(td_tag)::value;
+        constexpr int SH_TD = decltype(sh_td_tag)::value;
+        constexpr bool kCanOpt = (TD == 12 || TD == 14) && (!HAS_SH9 || SH_TD == 12 || SH_TD == 14);
+        if constexpr (kCanOpt) {
+            if (rdna2_opt) {
+                native_down_multi_kernel<TD, true, false, HAS_SH9, true, SH_TD, true><<<gl, 256, 0, s>>>(
+                    grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok, sh_d_row);
+                return;
+            }
+        }
+        native_down_multi_kernel<TD, true, false, HAS_SH9, false, SH_TD, true><<<gl, 256, 0, s>>>(
+            grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, sh_down, sh_hq, sh_out, sh_ntok, sh_d_row);
+    };
+    if constexpr (HAS_SH9) {
+        if (L.d_type == 12 && sh_d_type == 12) { launch(std::integral_constant<int, 12>{}, std::integral_constant<int, 12>{}); return; }
+        if (L.d_type == 12 && sh_d_type == 14) { launch(std::integral_constant<int, 12>{}, std::integral_constant<int, 14>{}); return; }
+        if (L.d_type == 14 && sh_d_type == 14) { launch(std::integral_constant<int, 14>{}, std::integral_constant<int, 14>{}); return; }
+        if (L.d_type == 14 && sh_d_type == 12) { launch(std::integral_constant<int, 14>{}, std::integral_constant<int, 12>{}); return; }
+        if (L.d_type == sh_d_type) {
+            switch (L.d_type) {
+                case 13: launch(std::integral_constant<int, 13>{}, std::integral_constant<int, 13>{}); return;
+                case 8:  launch(std::integral_constant<int, 8>{},  std::integral_constant<int, 8>{});  return;
+                case 2:  launch(std::integral_constant<int, 2>{},  std::integral_constant<int, 2>{});  return;
+                default: break;
+            }
+        }
+    } else {
+        (void) sh_d_type;
+        switch (L.d_type) {
+            case 12: launch(std::integral_constant<int, 12>{}, std::integral_constant<int, 12>{}); return;
+            case 14: launch(std::integral_constant<int, 14>{}, std::integral_constant<int, 14>{}); return;
+            case 13: launch(std::integral_constant<int, 13>{}, std::integral_constant<int, 13>{}); return;
+            case 8:  launch(std::integral_constant<int, 8>{},  std::integral_constant<int, 8>{});  return;
+            case 2:  launch(std::integral_constant<int, 2>{},  std::integral_constant<int, 2>{});  return;
+            default: break;
+        }
+    }
+    std::fprintf(stderr, "launch_down_512_sh9_exact: unsupported types (%d/%d)\n", L.d_type, sh_d_type);
+    std::exit(1);
+}
+
+// ---------------------------------------------------------------- Wave32 ExpertCache SoA repack kernels
+typedef unsigned int repack_u32x4_t __attribute__((ext_vector_type(4)));
+typedef unsigned int repack_u32x2_t __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ uint4 repack_ld_u4_nt(exp_blob_t base, size_t elem_idx) {
+    const exp_ptr_t<repack_u32x4_t> p = (exp_ptr_t<repack_u32x4_t>) base + elem_idx;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const repack_u32x4_t v = __builtin_nontemporal_load(p);
+#else
+    const repack_u32x4_t v = *p;
+#endif
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+
+__device__ __forceinline__ uint2 repack_ld_u2_nt(exp_blob_t base, size_t elem_idx) {
+    const exp_ptr_t<repack_u32x2_t> p = (exp_ptr_t<repack_u32x2_t>) base + elem_idx;
+#if defined(__HIP_DEVICE_COMPILE__)
+    const repack_u32x2_t v = __builtin_nontemporal_load(p);
+#else
+    const repack_u32x2_t v = *p;
+#endif
+    return make_uint2(v.x, v.y);
+}
+
+__device__ __forceinline__ uint4 repack_ld_u4(exp_blob_t base, size_t elem_idx) {
+    const repack_u32x4_t v = ((exp_ptr_t<repack_u32x4_t>) base)[elem_idx];
+    return make_uint4(v.x, v.y, v.z, v.w);
+}
+
+__device__ __forceinline__ void repack_st_u4(STRATA_EXP_AS uint8_t* base, size_t elem_idx,
+                                             uint32_t w0, uint32_t w1, uint32_t w2, uint32_t w3) {
+    ((exp_mut_ptr_t<repack_u32x4_t>) base)[elem_idx] = repack_u32x4_t{w0, w1, w2, w3};
+}
+
+__device__ __forceinline__ uint2 repack_ld_u2(exp_blob_t base, size_t elem_idx) {
+    const repack_u32x2_t v = ((exp_ptr_t<repack_u32x2_t>) base)[elem_idx];
+    return make_uint2(v.x, v.y);
+}
+
+__device__ __forceinline__ void repack_st_u2(STRATA_EXP_AS uint8_t* base, size_t elem_idx,
+                                             uint32_t w0, uint32_t w1) {
+    ((exp_mut_ptr_t<repack_u32x2_t>) base)[elem_idx] = repack_u32x2_t{w0, w1};
+}
+
+template<bool NT>
+__device__ __forceinline__ uint4 repack_ld_u4_mode(exp_blob_t base, size_t elem_idx) {
+    if constexpr (NT) return repack_ld_u4_nt(base, elem_idx);
+    else return repack_ld_u4(base, elem_idx);
+}
+
+template<bool NT>
+__device__ __forceinline__ uint2 repack_ld_u2_mode(exp_blob_t base, size_t elem_idx) {
+    if constexpr (NT) return repack_ld_u2_nt(base, elem_idx);
+    else return repack_ld_u2(base, elem_idx);
+}
+
+__device__ __forceinline__ uint16_t repack_ld_u16(exp_blob_t base, size_t elem_idx) {
+    return ((exp_ptr_t<uint16_t>) base)[elem_idx];
+}
+
+__device__ __forceinline__ uint32_t repack_ld_u32(exp_blob_t base, size_t elem_idx) {
+    return ((exp_ptr_t<uint32_t>) base)[elem_idx];
+}
+
+__device__ __forceinline__ __half2 repack_u32_to_half2(uint32_t u) {
+    return __halves2half2(__ushort_as_half((unsigned short) (u & 0xFFFFu)),
+                           __ushort_as_half((unsigned short) (u >> 16)));
+}
+
+template<int K>
+__device__ __forceinline__ uint32_t repack_quad_bcast_u32(uint32_t v) {
+    static_assert(K >= 0 && K < 4, "quad index out of range");
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__) && !defined(__GFX9__)
+    return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x55 * K, 0xf, 0xf, false);
+#else
+    return (uint32_t) __shfl_sync(0xffffffffu, (int) v, K, 4);
+#endif
+}
+
+__device__ __forceinline__ uint32_t repack_xmov8_u32(uint32_t v) {
+#if defined(__HIP_DEVICE_COMPILE__) && !defined(STRATA_HIP_GFX906) && !defined(__gfx906__) && !defined(__GFX9__)
+    return (uint32_t) __builtin_amdgcn_update_dpp(0, (int) v, 0x168, 0xf, 0xf, false);
+#else
+    return (uint32_t) __shfl_xor_sync(0xffffffffu, (int) v, 8);
+#endif
+}
+
+__device__ __forceinline__ uint32_t repack_ld_u32_b2_safe(exp_void_t p) {
+    if (((uintptr_t) p & 3u) == 0u) return *(exp_ptr_t<uint32_t>) p;
+#if defined(__GFX10__)
+    int o0 = 0;
+    int o1 = 1;
+    asm("" : "+v"(o0));
+    asm("" : "+v"(o1));
+    exp_ptr_t<uint16_t> p16 = (exp_ptr_t<uint16_t>) p;
+    uint32_t lo = (uint32_t) p16[o0];
+    uint32_t hi = (uint32_t) p16[o1];
+    asm volatile("" : "+v"(lo), "+v"(hi));
+    return lo | (hi << 16);
+#else
+    exp_ptr_t<uint16_t> p16 = (exp_ptr_t<uint16_t>) p;
+    return (uint32_t) p16[0] | ((uint32_t) p16[1] << 16);
+#endif
+}
+
+__device__ __forceinline__ void repack_st_u32_b2_safe(STRATA_EXP_AS void* p, uint32_t v) {
+    if (((uintptr_t) p & 3u) == 0u) {
+        *(exp_mut_ptr_t<uint32_t>) p = v;
+        return;
+    }
+#if defined(__GFX10__)
+    int o0 = 0;
+    int o1 = 1;
+    asm("" : "+v"(o0));
+    asm("" : "+v"(o1));
+    exp_mut_ptr_t<uint16_t> p16 = (exp_mut_ptr_t<uint16_t>) p;
+    p16[o0] = (uint16_t) (v & 0xFFFFu);
+    p16[o1] = (uint16_t) (v >> 16);
+#else
+    exp_mut_ptr_t<uint16_t> p16 = (exp_mut_ptr_t<uint16_t>) p;
+    p16[0] = (uint16_t) (v & 0xFFFFu);
+    p16[1] = (uint16_t) (v >> 16);
+#endif
+}
+
+__device__ __forceinline__ void repack_q4k_scale_aux(exp_ptr_t<uint8_t> scales8, int j, uint16_t aux[2]) {
+    exp_ptr_t<uint16_t> scales = (exp_ptr_t<uint16_t>) scales8;
+    const int jm = j & 1;
+    const uint32_t s0 = scales[jm + 0];
+    const uint32_t s2 = scales[jm + 2];
+    const uint32_t s4 = scales[jm + 4];
+    const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+    aux[0] = (uint16_t) (((s0 & 0x3f3fu) & ~hi) | ((((s4 >> 0) & 0x0f0fu) | ((s0 & 0xc0c0u) >> 2)) & hi));
+    aux[1] = (uint16_t) (((s2 & 0x3f3fu) & ~hi) | ((((s4 >> 4) & 0x0f0fu) | ((s2 & 0xc0c0u) >> 2)) & hi));
+}
+
+template<int MODE, int N_KPAIR>
+__device__ __forceinline__ void repack_q4k_matrix_item(exp_blob_t raw_mat, STRATA_EXP_AS uint8_t* rep_mat, int item) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    constexpr int L_W = 16 * R;
+    const int pair_id = item >> 4;
+    const int t = item & 15;
+    const int r = pair_id / N_KPAIR;
+    const int kp = pair_id % N_KPAIR;
+    const int wtile = r / R;
+    const int riw = r % R;
+    const size_t dst_idx = (size_t) ((wtile * N_KPAIR + kp) * L_W + riw * 16 + t);
+
+    exp_ptr_t<block_q4_K> raw_blks = (exp_ptr_t<block_q4_K>) raw_mat;
+    const size_t b0_idx = (size_t) (r * (2 * N_KPAIR) + 2 * kp);
+    exp_ptr_t<block_q4_K> blk0 = raw_blks + b0_idx;
+    exp_ptr_t<block_q4_K> blk1 = blk0 + 1;
+
+    const int j = t >> 2;
+    const int s4 = t & 3;
+    const int q4_off = 32 * j + 4 * s4;
+    const uint32_t q0_0 = *(exp_ptr_t<uint32_t>) (blk0->qs + q4_off);
+    const uint32_t q0_1 = *(exp_ptr_t<uint32_t>) (blk0->qs + q4_off + 16);
+    const uint32_t q1_0 = *(exp_ptr_t<uint32_t>) (blk1->qs + q4_off);
+    const uint32_t q1_1 = *(exp_ptr_t<uint32_t>) (blk1->qs + q4_off + 16);
+    repack_st_u4(rep_mat, dst_idx, q0_0, q0_1, q1_0, q1_1);
+
+    uint16_t aux[2];
+    repack_q4k_scale_aux(s4 < 2 ? blk0->scales : blk1->scales, j, aux);
+    ((exp_mut_ptr_t<uint16_t>) (rep_mat + strata::core::repack::kQ4KQsBytes))[dst_idx] = aux[s4 & 1];
+
+    if (t == 0) {
+        const size_t dm_idx = (size_t) ((wtile * N_KPAIR + kp) * (2 * R) + riw * 2);
+        exp_mut_ptr_t<uint32_t> dm_out =
+            (exp_mut_ptr_t<uint32_t>) (rep_mat + strata::core::repack::kQ4KQsBytes + strata::core::repack::kQ4KSmBytes);
+        dm_out[dm_idx + 0] = *(exp_ptr_t<uint32_t>) &blk0->dm;
+        dm_out[dm_idx + 1] = *(exp_ptr_t<uint32_t>) &blk1->dm;
+    }
+}
+
+template<int MODE, int N_KPAIR>
+__device__ __forceinline__ void unrepack_q4k_matrix_item(exp_blob_t rep_mat, STRATA_EXP_AS uint8_t* raw_mat, int item) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    constexpr int L_W = 16 * R;
+    const int pair_id = item >> 4;
+    const int t = item & 15;
+    const int r = pair_id / N_KPAIR;
+    const int kp = pair_id % N_KPAIR;
+    const int wtile = r / R;
+    const int riw = r % R;
+    const size_t src_base = (size_t) ((wtile * N_KPAIR + kp) * L_W + riw * 16);
+    const size_t src_idx = src_base + (size_t) t;
+
+    exp_mut_ptr_t<block_q4_K> raw_blks = (exp_mut_ptr_t<block_q4_K>) raw_mat;
+    const size_t b0_idx = (size_t) (r * (2 * N_KPAIR) + 2 * kp);
+    exp_mut_ptr_t<block_q4_K> blk0 = raw_blks + b0_idx;
+    exp_mut_ptr_t<block_q4_K> blk1 = blk0 + 1;
+
+    const int j = t >> 2;
+    const int s4 = t & 3;
+    const int q4_off = 32 * j + 4 * s4;
+    const uint4 q = repack_ld_u4(rep_mat, src_idx);
+    *(exp_mut_ptr_t<uint32_t>) (blk0->qs + q4_off)      = q.x;
+    *(exp_mut_ptr_t<uint32_t>) (blk0->qs + q4_off + 16) = q.y;
+    *(exp_mut_ptr_t<uint32_t>) (blk1->qs + q4_off)      = q.z;
+    *(exp_mut_ptr_t<uint32_t>) (blk1->qs + q4_off + 16) = q.w;
+
+    if (t < 2) {
+        exp_ptr_t<uint16_t> sm = (exp_ptr_t<uint16_t>) (rep_mat + strata::core::repack::kQ4KQsBytes) + src_base;
+        const int off = t * 2;
+        const uint16_t a0_0 = sm[0 * 4 + off + 0], a1_0 = sm[0 * 4 + off + 1];
+        const uint16_t a0_1 = sm[1 * 4 + off + 0], a1_1 = sm[1 * 4 + off + 1];
+        const uint16_t a0_2 = sm[2 * 4 + off + 0], a1_2 = sm[2 * 4 + off + 1];
+        const uint16_t a0_3 = sm[3 * 4 + off + 0], a1_3 = sm[3 * 4 + off + 1];
+
+        exp_mut_ptr_t<block_q4_K> b = (t == 0) ? blk0 : blk1;
+        exp_mut_ptr_t<uint16_t> s16 = (exp_mut_ptr_t<uint16_t>) b->scales;
+        s16[0] = (uint16_t) ((a0_0 & 0x3F3Fu) | ((a0_2 & 0x3030u) << 2));
+        s16[1] = (uint16_t) ((a0_1 & 0x3F3Fu) | ((a0_3 & 0x3030u) << 2));
+        s16[2] = (uint16_t) ((a1_0 & 0x3F3Fu) | ((a1_2 & 0x3030u) << 2));
+        s16[3] = (uint16_t) ((a1_1 & 0x3F3Fu) | ((a1_3 & 0x3030u) << 2));
+        s16[4] = (uint16_t) ((a0_2 & 0x0F0Fu) | ((a1_2 & 0x0F0Fu) << 4));
+        s16[5] = (uint16_t) ((a0_3 & 0x0F0Fu) | ((a1_3 & 0x0F0Fu) << 4));
+
+        const size_t dm_idx = (size_t) ((wtile * N_KPAIR + kp) * (2 * R) + riw * 2 + t);
+        exp_ptr_t<uint32_t> dm_in =
+            (exp_ptr_t<uint32_t>) (rep_mat + strata::core::repack::kQ4KQsBytes + strata::core::repack::kQ4KSmBytes);
+        *(exp_mut_ptr_t<uint32_t>) &b->dm = dm_in[dm_idx];
+    }
+}
+
+template<int MODE>
+__device__ __forceinline__ void repack_q6k_512_item(exp_blob_t raw_mat, STRATA_EXP_AS uint8_t* rep_mat, int item) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    constexpr int L_W = 16 * R;
+    const int r = item >> 4;
+    const int t = item & 15;
+    const int wtile = r / R;
+    const int riw = r % R;
+    const size_t dst_idx = (size_t) (wtile * L_W + riw * 16 + t);
+
+    exp_ptr_t<block_q6_K> blk0 = (exp_ptr_t<block_q6_K>) raw_mat + (size_t) r * 2;
+    exp_ptr_t<block_q6_K> blk1 = blk0 + 1;
+
+    const uint32_t ql0_lo = repack_ld_u32_b2_safe(blk0->ql + 4 * t);
+    const uint32_t ql1_lo = repack_ld_u32_b2_safe(blk1->ql + 4 * t);
+    const uint32_t ql0_hi = repack_ld_u32_b2_safe(blk0->ql + 4 * (t + 16));
+    const uint32_t ql1_hi = repack_ld_u32_b2_safe(blk1->ql + 4 * (t + 16));
+    repack_st_u4(rep_mat, dst_idx, ql0_lo, ql1_lo, ql0_hi, ql1_hi);
+
+    exp_ptr_t<block_q6_K> qh_blk = (t < 8) ? blk0 : blk1;
+    const int u8 = t & 7;
+    const uint32_t qh_lo = repack_ld_u32_b2_safe(qh_blk->qh + 4 * u8);
+    const uint32_t qh_hi = repack_ld_u32_b2_safe(qh_blk->qh + 4 * (u8 + 8));
+    repack_st_u2(rep_mat + strata::core::repack::kQ6KQlBytes, dst_idx, qh_lo, qh_hi);
+
+    const int g4 = t >> 2;
+    const int s4 = t & 3;
+    exp_ptr_t<block_q6_K> sc_blk = (s4 & 1) ? blk1 : blk0;
+    const int sc_off = (s4 >= 2) ? (8 + g4) : g4;
+    const uint8_t sc_a = (uint8_t) sc_blk->scales[sc_off];
+    const uint8_t sc_b = (uint8_t) sc_blk->scales[sc_off + 4];
+    ((exp_mut_ptr_t<uint16_t>) (rep_mat + strata::core::repack::kQ6KQlBytes + strata::core::repack::kQ6KQhBytes))[dst_idx] =
+        (uint16_t) ((uint32_t) sc_a | ((uint32_t) sc_b << 8));
+
+    if (t == 0) {
+        const size_t d_idx = (size_t) (wtile * (2 * R) + riw * 2);
+        exp_mut_ptr_t<uint16_t> d_out = (exp_mut_ptr_t<uint16_t>) (
+            rep_mat + strata::core::repack::kQ6KQlBytes + strata::core::repack::kQ6KQhBytes +
+            strata::core::repack::kQ6KScBytes);
+        uint32_t d0 = *(exp_ptr_t<uint16_t>) &blk0->d;
+        uint32_t d1 = *(exp_ptr_t<uint16_t>) &blk1->d;
+#if defined(__HIP_DEVICE_COMPILE__)
+        asm volatile("" : "+v"(d0), "+v"(d1));
+#endif
+        *(exp_mut_ptr_t<uint32_t>) (d_out + d_idx) = d0 | (d1 << 16);
+    }
+}
+
+template<int MODE>
+__device__ __forceinline__ void unrepack_q6k_512_item(exp_blob_t rep_mat, STRATA_EXP_AS uint8_t* raw_mat, int item) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    constexpr int L_W = 16 * R;
+    const int r = item >> 4;
+    const int t = item & 15;
+    const int wtile = r / R;
+    const int riw = r % R;
+    const size_t src_idx = (size_t) (wtile * L_W + riw * 16 + t);
+
+    exp_mut_ptr_t<block_q6_K> blk0 = (exp_mut_ptr_t<block_q6_K>) raw_mat + (size_t) r * 2;
+    exp_mut_ptr_t<block_q6_K> blk1 = blk0 + 1;
+
+    const uint4 ql = repack_ld_u4(rep_mat, src_idx);
+    repack_st_u32_b2_safe(blk0->ql + 4 * t,        ql.x);
+    repack_st_u32_b2_safe(blk1->ql + 4 * t,        ql.y);
+    repack_st_u32_b2_safe(blk0->ql + 4 * (t + 16), ql.z);
+    repack_st_u32_b2_safe(blk1->ql + 4 * (t + 16), ql.w);
+
+    const uint2 qh = repack_ld_u2(rep_mat + strata::core::repack::kQ6KQlBytes, src_idx);
+    exp_mut_ptr_t<block_q6_K> qh_blk = (t < 8) ? blk0 : blk1;
+    const int u8 = t & 7;
+    repack_st_u32_b2_safe(qh_blk->qh + 4 * u8,       qh.x);
+    repack_st_u32_b2_safe(qh_blk->qh + 4 * (u8 + 8), qh.y);
+
+    const uint16_t sc_w =
+        ((exp_ptr_t<uint16_t>) (rep_mat + strata::core::repack::kQ6KQlBytes + strata::core::repack::kQ6KQhBytes))[src_idx];
+    const int g4 = t >> 2;
+    const int s4 = t & 3;
+    exp_mut_ptr_t<block_q6_K> sc_blk = (s4 & 1) ? blk1 : blk0;
+    const int sc_off = (s4 >= 2) ? (8 + g4) : g4;
+    sc_blk->scales[sc_off]     = (int8_t) (sc_w & 0xFFu);
+    sc_blk->scales[sc_off + 4] = (int8_t) (sc_w >> 8);
+
+    if (t == 0) {
+        const size_t d_idx = (size_t) (wtile * (2 * R) + riw * 2);
+        exp_ptr_t<uint16_t> d_in = (exp_ptr_t<uint16_t>) (
+            rep_mat + strata::core::repack::kQ6KQlBytes + strata::core::repack::kQ6KQhBytes +
+            strata::core::repack::kQ6KScBytes);
+        *(exp_mut_ptr_t<uint16_t>) &blk0->d = d_in[d_idx + 0];
+        *(exp_mut_ptr_t<uint16_t>) &blk1->d = d_in[d_idx + 1];
+    }
+}
+
+template<int MODE, int D_TYPE>
+__global__ void __launch_bounds__(256) repack_expert_slot_kernel(const uint8_t* __restrict__ raw_slot,
+                                                                 uint8_t* __restrict__ rep_slot) {
+    const int item = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int mat = (int) blockIdx.y;
+    const exp_blob_t src_base = to_exp_blob(raw_slot);
+    STRATA_EXP_AS uint8_t* const dst_base = to_exp_mut_ptr<uint8_t>(rep_slot);
+    if (mat == 0) {
+        repack_q4k_matrix_item<MODE, 4>(src_base, dst_base, item);
+    } else if (mat == 1) {
+        repack_q4k_matrix_item<MODE, 4>(src_base + strata::core::repack::kRawQ4K2048Mat,
+                                        dst_base + strata::core::repack::kRepackQ4KMatBytes, item);
+    } else {
+        const exp_blob_t d_src = src_base + 2ull * strata::core::repack::kRawQ4K2048Mat;
+        STRATA_EXP_AS uint8_t* const d_dst = dst_base + 2ull * strata::core::repack::kRepackQ4KMatBytes;
+        if constexpr (D_TYPE == strata::core::repack::kTypeQ6K) {
+            repack_q6k_512_item<MODE>(d_src, d_dst, item);
+        } else {
+            repack_q4k_matrix_item<MODE, 1>(d_src, d_dst, item);
+        }
+    }
+}
+
+template<int MODE, int D_TYPE>
+__global__ void __launch_bounds__(256) unrepack_expert_slot_kernel(const uint8_t* __restrict__ rep_slot,
+                                                                   uint8_t* __restrict__ raw_slot) {
+    const int item = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int mat = (int) blockIdx.y;
+    const exp_blob_t src_base = to_exp_blob(rep_slot);
+    STRATA_EXP_AS uint8_t* const dst_base = to_exp_mut_ptr<uint8_t>(raw_slot);
+    if (mat == 0) {
+        unrepack_q4k_matrix_item<MODE, 4>(src_base, dst_base, item);
+    } else if (mat == 1) {
+        unrepack_q4k_matrix_item<MODE, 4>(src_base + strata::core::repack::kRepackQ4KMatBytes,
+                                          dst_base + strata::core::repack::kRawQ4K2048Mat, item);
+    } else {
+        const exp_blob_t d_src = src_base + 2ull * strata::core::repack::kRepackQ4KMatBytes;
+        STRATA_EXP_AS uint8_t* const d_dst = dst_base + 2ull * strata::core::repack::kRawQ4K2048Mat;
+        if constexpr (D_TYPE == strata::core::repack::kTypeQ6K) {
+            unrepack_q6k_512_item<MODE>(d_src, d_dst, item);
+        } else {
+            unrepack_q4k_matrix_item<MODE, 1>(d_src, d_dst, item);
+        }
+    }
+}
+
+struct UnrepackPairs16 {
+    const uint8_t* in[16];
+    uint8_t* out[16];
+};
+
+template<int MODE, int D_TYPE>
+__global__ void __launch_bounds__(256) unrepack_blobs_batch_kernel(UnrepackPairs16 pairs) {
+    const int item = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int slot_idx = (int) blockIdx.y / 3;
+    const int mat = (int) blockIdx.y - slot_idx * 3;
+    const exp_blob_t src_base = to_exp_blob(pairs.in[slot_idx]);
+    STRATA_EXP_AS uint8_t* const dst_base = to_exp_mut_ptr<uint8_t>(pairs.out[slot_idx]);
+    if (mat == 0) {
+        unrepack_q4k_matrix_item<MODE, 4>(src_base, dst_base, item);
+    } else if (mat == 1) {
+        unrepack_q4k_matrix_item<MODE, 4>(src_base + strata::core::repack::kRepackQ4KMatBytes,
+                                          dst_base + strata::core::repack::kRawQ4K2048Mat, item);
+    } else {
+        const exp_blob_t d_src = src_base + 2ull * strata::core::repack::kRepackQ4KMatBytes;
+        STRATA_EXP_AS uint8_t* const d_dst = dst_base + 2ull * strata::core::repack::kRawQ4K2048Mat;
+        if constexpr (D_TYPE == strata::core::repack::kTypeQ6K) {
+            unrepack_q6k_512_item<MODE>(d_src, d_dst, item);
+        } else {
+            unrepack_q4k_matrix_item<MODE, 1>(d_src, d_dst, item);
+        }
+    }
+}
+
+template<int MODE, int SH_TD>
+__global__ void __launch_bounds__(256) repack_sh9_matrices_kernel(const uint8_t* __restrict__ sh_gate,
+                                                                   const uint8_t* __restrict__ sh_up,
+                                                                   const uint8_t* __restrict__ sh_down,
+                                                                   uint8_t* __restrict__ rep_buf) {
+    const int item = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int mat = (int) blockIdx.y;
+    STRATA_EXP_AS uint8_t* const dst_base = to_exp_mut_ptr<uint8_t>(rep_buf);
+    if (mat == 0) {
+        repack_q4k_matrix_item<MODE, 4>(to_exp_blob(sh_gate), dst_base, item);
+    } else if (mat == 1) {
+        repack_q4k_matrix_item<MODE, 4>(to_exp_blob(sh_up), dst_base + strata::core::repack::kRepackQ4KMatBytes, item);
+    } else {
+        STRATA_EXP_AS uint8_t* const d_dst = dst_base + 2ull * strata::core::repack::kRepackQ4KMatBytes;
+        if constexpr (SH_TD == strata::core::repack::kTypeQ6K) {
+            repack_q6k_512_item<MODE>(to_exp_blob(sh_down), d_dst, item);
+        } else {
+            repack_q4k_matrix_item<MODE, 1>(to_exp_blob(sh_down), d_dst, item);
+        }
+    }
+}
+
+inline bool repack_w32_nt_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_EXPERT_REPACK_W32_NT");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+inline unsigned repack_down_grid_x(int mode) {
+    (void) mode;
+    return 64u;
+}
+
+inline unsigned repack_sh9_slots(int mode, int sh_ntok) {
+    (void) mode;
+    (void) sh_ntok;
+    return 1u;
+}
+
+struct RepackQ4KRaw {
+    uint4 qs;
+    uint16_t sm_w;
+    uint2 dm_raw;
+};
+
+struct RepackQ4KPair {
+    int v0[2];
+    int v1[2];
+    uint16_t aux0[2];
+    uint16_t aux1[2];
+    half2 dm0;
+    half2 dm1;
+};
+
+template<int MODE, int N_KPAIR, bool NT_DATA>
+__device__ __forceinline__ RepackQ4KRaw repack_q4k_load_raw(exp_blob_t w_base, int wtile, int riw, int kp, int t) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    constexpr int L_W = 16 * R;
+    const size_t elem_idx = (size_t) ((wtile * N_KPAIR + kp) * L_W + riw * 16 + t);
+    const size_t dm_pair_idx = (size_t) ((wtile * N_KPAIR + kp) * R + riw);
+
+    RepackQ4KRaw raw;
+    raw.qs = repack_ld_u4_mode<NT_DATA>(w_base, elem_idx);
+    raw.sm_w = repack_ld_u16(w_base + strata::core::repack::kQ4KQsBytes, elem_idx);
+    raw.dm_raw = repack_ld_u2(
+        w_base + strata::core::repack::kQ4KQsBytes + strata::core::repack::kQ4KSmBytes, dm_pair_idx);
+    return raw;
+}
+
+__device__ __forceinline__ RepackQ4KPair repack_q4k_unpack_pair(const RepackQ4KRaw& raw) {
+    const uint32_t b0_aux0 = repack_quad_bcast_u32<0>((uint32_t) raw.sm_w);
+    const uint32_t b0_aux1 = repack_quad_bcast_u32<1>((uint32_t) raw.sm_w);
+    const uint32_t b1_aux0 = repack_quad_bcast_u32<2>((uint32_t) raw.sm_w);
+    const uint32_t b1_aux1 = repack_quad_bcast_u32<3>((uint32_t) raw.sm_w);
+
+    RepackQ4KPair r;
+    r.v0[0] = (int) raw.qs.x;
+    r.v0[1] = (int) raw.qs.y;
+    r.v1[0] = (int) raw.qs.z;
+    r.v1[1] = (int) raw.qs.w;
+    r.aux0[0] = (uint16_t) b0_aux0;
+    r.aux0[1] = (uint16_t) b0_aux1;
+    r.aux1[0] = (uint16_t) b1_aux0;
+    r.aux1[1] = (uint16_t) b1_aux1;
+    r.dm0 = repack_u32_to_half2(raw.dm_raw.x);
+    r.dm1 = repack_u32_to_half2(raw.dm_raw.y);
+    return r;
+}
+
+__device__ __forceinline__ void repack_q4k_load_act_s16(const block_q8_1* __restrict__ bq8,
+                                                        const int16_t (* __restrict__ qsum_tbl)[4], int t,
+                                                        int (&u)[2 * QR4_K], int (&dot2_pre)[QR4_K], float (&d8)[QR4_K]) {
+    const int bq8_offset = 2 * (t >> 2);
+    const int s4 = t & 3;
+#pragma unroll
+    for (int i = 0; i < QR4_K; ++i) {
+        const block_q8_1* bq8i = bq8 + bq8_offset + i;
+        d8[i] = __low2float(bq8i->ds);
+        const int* q8 = (const int*) bq8i->qs + s4;
+        u[2 * i + 0] = q8[0];
+        u[2 * i + 1] = q8[4];
+        dot2_pre[i] = (int) qsum_tbl[bq8_offset + i][s4];
+    }
+}
+
+__device__ __forceinline__ float repack_q4k_eval_loaded(const int* __restrict__ v, const uint16_t* __restrict__ aux,
+                                                        const half2& dm, const int (&u)[2 * QR4_K],
+                                                        const int (&dot2_pre)[QR4_K], const float (&d8)[QR4_K]) {
+    const uint8_t* sc = (const uint8_t*) aux;
+    const uint8_t* m = sc + 2;
+    return vec_dot_q4_K_q8_1_impl_qsum(v, u, dot2_pre, sc, m, dm, d8);
+}
+
+__device__ __forceinline__ float repack_q4k_eval_blk(const int* __restrict__ v, const uint16_t* __restrict__ aux,
+                                                     const half2& dm, const block_q8_1* __restrict__ bq8,
+                                                     const int16_t (* __restrict__ qsum_tbl)[4], int t) {
+    int u[2 * QR4_K];
+    int dot2_pre[QR4_K];
+    float d8[QR4_K];
+    repack_q4k_load_act_s16(bq8, qsum_tbl, t, u, dot2_pre, d8);
+    return repack_q4k_eval_loaded(v, aux, dm, u, dot2_pre, d8);
+}
+
+template<bool HAS_SH9, int MODE, bool CHECK_ARENA, bool NT_DATA>
+__device__ __forceinline__ void repack_gu_swiglu_2048_body(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq,
+    block_q8_1* __restrict__ hq,
+    const void* __restrict__ rep_sh_gate,
+    const void* __restrict__ rep_sh_up,
+    block_q8_1* __restrict__ sh_hq,
+    int sh_ntok,
+    int grid_y,
+    RepackArenaArgs arenas) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    const bool is_sh = HAS_SH9 && ((int) blockIdx.y == 0);
+    int ng = 0;
+    if (!is_sh) {
+        if (grid_y <= (HAS_SH9 ? 1 : 0) || !n_groups) return;
+        ng = iq_readfirstlane_i32(*n_groups);
+        const int g0 = HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
+        if (g0 >= ng) return;
+    }
+
+    __shared__ block_q8_1 s_xq[4][64];
+    __shared__ int16_t s_qsum[4][64][4];
+    __shared__ float s_res[4][64];
+
+    const int tid = (int) threadIdx.x;
+    const int r0 = iq_readfirstlane_i32((int) blockIdx.x * 32);
+
+    const int g_start = is_sh ? 0 : (HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y);
+    const int g_end = is_sh ? 1 : ng;
+    const int g_step = is_sh ? 1 : (HAS_SH9 ? (grid_y - 1) : grid_y);
+    if (g_step <= 0) return;
+
+    block_q8_1* const out_hq = (HAS_SH9 && is_sh) ? sh_hq : hq;
+    bool first_chunk = true;
+
+    for (int g = g_start; g < g_end; g += g_step) {
+        const int e0 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? 0 : grp_start[g]);
+        const int e1 = iq_readfirstlane_i32((HAS_SH9 && is_sh) ? sh_ntok : grp_start[g + 1]);
+        if (e0 >= e1) continue;
+
+        exp_blob_t g_gate = nullptr, g_up = nullptr;
+        if constexpr (HAS_SH9) {
+            if (is_sh) {
+                g_gate = iq_readfirstlane_blob(to_exp_blob(rep_sh_gate));
+                g_up   = iq_readfirstlane_blob(to_exp_blob(rep_sh_up));
+            } else {
+                const uint64_t raw_addr = (uint64_t) iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+                if constexpr (CHECK_ARENA) {
+                    if (!in_repack_arenas_u64(raw_addr, arenas)) continue;
+                }
+                const exp_blob_t blob = (exp_blob_t) (uintptr_t) raw_addr;
+                g_gate = blob;
+                g_up   = iq_readfirstlane_blob(blob + strata::core::repack::kRepackQ4KMatBytes);
+            }
+        } else {
+            (void) rep_sh_gate; (void) rep_sh_up; (void) sh_hq; (void) sh_ntok;
+            const uint64_t raw_addr = (uint64_t) iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+            if constexpr (CHECK_ARENA) {
+                if (!in_repack_arenas_u64(raw_addr, arenas)) continue;
+            }
+            const exp_blob_t blob = (exp_blob_t) (uintptr_t) raw_addr;
+            g_gate = blob;
+            g_up   = iq_readfirstlane_blob(blob + strata::core::repack::kRepackQ4KMatBytes);
+        }
+        if constexpr (!CHECK_ARENA) (void) arenas;
+
+        for (int c0 = e0; c0 < e1; c0 += 4) {
+            const int cn = iq_readfirstlane_i32(min(4, e1 - c0));
+            if (!first_chunk) __syncthreads();
+            first_chunk = false;
+
+            {
+                const int b8 = tid >> 2;
+                const int t4 = tid & 3;
+                for (int c = 0; c < cn; ++c) {
+                    const int tok = (HAS_SH9 && is_sh) ? (c0 + c) : ent_tok[c0 + c];
+                    const block_q8_1* xb = xq + (size_t) tok * 64 + b8;
+                    const int* q8 = (const int*) xb->qs;
+                    const int q0 = q8[t4];
+                    const int q1 = q8[4 + t4];
+                    int* dst_qs = (int*) s_xq[c][b8].qs;
+                    dst_qs[t4] = q0;
+                    dst_qs[4 + t4] = q1;
+                    if (t4 == 0) s_xq[c][b8].ds = xb->ds;
+                    s_qsum[c][b8][t4] = (int16_t) ggml_cuda_dp4a(0x01010101, q1, ggml_cuda_dp4a(0x01010101, q0, 0));
+                }
+            }
+            __syncthreads();
+
+            {
+                const int sw = tid >> 4;
+                const int t = tid & 15;
+                if (cn == 1) {
+#pragma unroll 1
+                    for (int p = 0; p < 2; ++p) {
+                        const int row = r0 + p * 16 + sw;
+                        const int wtile = row / R;
+                        const int riw = row % R;
+                        float sg = 0.0f, su = 0.0f, ag16 = 0.0f, au16 = 0.0f;
+#pragma unroll 1
+                        for (int kp = 0; kp < 4; ++kp) {
+                            const int kbx0 = kp * 2;
+                            const int kbx1 = kbx0 + 1;
+                            const RepackQ4KRaw rg = repack_q4k_load_raw<MODE, 4, NT_DATA>(g_gate, wtile, riw, kp, t);
+                            const RepackQ4KRaw ru = repack_q4k_load_raw<MODE, 4, NT_DATA>(g_up, wtile, riw, kp, t);
+                            const RepackQ4KPair wg = repack_q4k_unpack_pair(rg);
+                            const RepackQ4KPair wu = repack_q4k_unpack_pair(ru);
+                            {
+                                int u[2 * QR4_K];
+                                int dot2_pre[QR4_K];
+                                float d8[QR4_K];
+                                repack_q4k_load_act_s16(s_xq[0] + kbx0 * 8, s_qsum[0] + kbx0 * 8, t, u, dot2_pre, d8);
+                                sg += repack_q4k_eval_loaded(wg.v0, wg.aux0, wg.dm0, u, dot2_pre, d8);
+                                su += repack_q4k_eval_loaded(wu.v0, wu.aux0, wu.dm0, u, dot2_pre, d8);
+                            }
+                            {
+                                int u[2 * QR4_K];
+                                int dot2_pre[QR4_K];
+                                float d8[QR4_K];
+                                repack_q4k_load_act_s16(s_xq[0] + kbx1 * 8, s_qsum[0] + kbx1 * 8, t, u, dot2_pre, d8);
+                                ag16 += repack_q4k_eval_loaded(wg.v1, wg.aux1, wg.dm1, u, dot2_pre, d8);
+                                au16 += repack_q4k_eval_loaded(wu.v1, wu.aux1, wu.dm1, u, dot2_pre, d8);
+                            }
+                        }
+                        float pair[2] = { __fadd_rn(sg, ag16), __fadd_rn(su, au16) };
+                        const float pv = s26ts::tsum<2, 8>(pair, t);
+                        if (t == 0) s_res[0][p * 16 + sw] = pv;
+                        if (t == 8) s_res[0][32 + p * 16 + sw] = pv;
+                    }
+                } else {
+#pragma unroll 1
+                    for (int p = 0; p < 4; ++p) {
+                        const exp_blob_t row_w = (p < 2) ? g_gate : g_up;
+                        const int row = r0 + (p & 1) * 16 + sw;
+                        const int wtile = row / R;
+                        const int riw = row % R;
+                        const int res_base = (p < 2 ? 0 : 32) + (p & 1) * 16;
+                        float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        float s16[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                        RepackQ4KRaw w_raw = repack_q4k_load_raw<MODE, 4, NT_DATA>(row_w, wtile, riw, 0, t);
+#pragma unroll 1
+                        for (int kp = 0; kp < 4; ++kp) {
+                            const RepackQ4KPair w = repack_q4k_unpack_pair(w_raw);
+                            const int kbx0 = kp * 2;
+                            const int kbx1 = kbx0 + 1;
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                if (c < cn) {
+                                    s[c] += repack_q4k_eval_blk(w.v0, w.aux0, w.dm0, s_xq[c] + kbx0 * 8, s_qsum[c] + kbx0 * 8, t);
+                                }
+                            }
+                            if (kp + 1 < 4) {
+                                w_raw = repack_q4k_load_raw<MODE, 4, NT_DATA>(row_w, wtile, riw, kp + 1, t);
+                            }
+#pragma unroll
+                            for (int c = 0; c < 4; ++c) {
+                                if (c < cn) {
+                                    s16[c] += repack_q4k_eval_blk(w.v1, w.aux1, w.dm1, s_xq[c] + kbx1 * 8, s_qsum[c] + kbx1 * 8, t);
+                                }
+                            }
+                        }
+                        float pv[4] = { __fadd_rn(s[0], s16[0]), __fadd_rn(s[1], s16[1]),
+                                        __fadd_rn(s[2], s16[2]), __fadd_rn(s[3], s16[3]) };
+                        const float v = s26ts::tsum<4, 8>(pv, t);
+                        const int c = t >> 2;
+                        if ((t & 3) == 0 && c < cn) s_res[c][res_base + sw] = v;
+                    }
+                }
+            }
+            __syncthreads();
+
+            {
+                const int v_warp = tid >> 5;
+                if (v_warp < cn) {
+#pragma clang fp contract(off)
+                    const int lane32 = tid & 31;
+                    const float gg = s_res[v_warp][lane32];
+                    const float uu = s_res[v_warp][32 + lane32];
+                    const float xi = (gg / (1.0f + __expf(-gg))) * uu;
+                    const float amax = warp_max(fabsf(xi));
+                    const float sum = warp_sum(xi);
+                    const float d = q8_1_finite(amax / 127.0f);
+                    const int8_t q = q8_1_quant(xi, d, amax);
+                    block_q8_1* y = out_hq + (size_t) (c0 + v_warp) * 16 + (int) blockIdx.x;
+                    y->qs[lane32] = q;
+                    if (lane32 == 0) y->ds = q8_1_ds(d, sum);
+                }
+            }
+        }
+        if constexpr (HAS_SH9) {
+            if (is_sh) return;
+        }
+    }
+}
+
+template<bool HAS_SH9, int MODE, bool NT_DATA>
+__global__ void __launch_bounds__(256, 4) repack_gu_swiglu_2048_sh9_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq,
+    block_q8_1* __restrict__ hq,
+    const void* __restrict__ rep_sh_gate,
+    const void* __restrict__ rep_sh_up,
+    block_q8_1* __restrict__ sh_hq,
+    int sh_ntok,
+    int grid_y) {
+    repack_gu_swiglu_2048_body<HAS_SH9, MODE, false, NT_DATA>(
+        grp_ptr, grp_start, n_groups, ent_tok, xq, hq, rep_sh_gate, rep_sh_up, sh_hq, sh_ntok, grid_y, {});
+}
+
+template<bool HAS_SH9, int MODE, bool NT_DATA>
+__global__ void __launch_bounds__(256, 4) repack_gu_swiglu_2048_sh9_arena_kernel(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq,
+    block_q8_1* __restrict__ hq,
+    const void* __restrict__ rep_sh_gate,
+    const void* __restrict__ rep_sh_up,
+    block_q8_1* __restrict__ sh_hq,
+    int sh_ntok,
+    int grid_y,
+    RepackArenaArgs arenas) {
+    repack_gu_swiglu_2048_body<HAS_SH9, MODE, true, NT_DATA>(
+        grp_ptr, grp_start, n_groups, ent_tok, xq, hq, rep_sh_gate, rep_sh_up, sh_hq, sh_ntok, grid_y, arenas);
+}
+
+struct RepackQ6KAct {
+    int u0;
+    int u1;
+    float d8_0;
+    float d8_1;
+};
+
+__device__ __forceinline__ RepackQ6KAct repack_q6k_load_act(const block_q8_1* __restrict__ bq8_1, int iqs) {
+    const int bq8_offset = 2 * QR6_K * (iqs / (QI6_K / 2)) + (iqs % (QI6_K / 2)) / (QI6_K / 4);
+    const int qi = iqs % QI8_1;
+    RepackQ6KAct a;
+    a.u0 = get_int_b4(bq8_1[bq8_offset + 0].qs, qi);
+    a.d8_0 = __low2float(bq8_1[bq8_offset + 0].ds);
+    a.u1 = get_int_b4(bq8_1[bq8_offset + 2].qs, qi);
+    a.d8_1 = __low2float(bq8_1[bq8_offset + 2].ds);
+    return a;
+}
+
+__device__ __forceinline__ float repack_q6k_eval_loaded(const typename Split<14>::W& r, const RepackQ6KAct& a) {
+    const int p0 = iq_mul24(STRATA_DP4A(r.vi[0], a.u0, 0), r.sc[0]);
+    const int p1 = iq_mul24(STRATA_DP4A(r.vi[1], a.u1, 0), r.sc[1]);
+    const float sumf0 = __fmaf_rn(a.d8_0, (float) p0, 0.0f);
+    return __fmaf_rn(a.d8_1, (float) p1, sumf0);
+}
+
+struct RepackQ6KRaw {
+    uint4 ql;
+    uint2 qh_mine;
+    uint16_t sc_w;
+    uint32_t d_pair_raw;
+};
+
+template<int MODE, bool NT_DATA>
+__device__ __forceinline__ RepackQ6KRaw repack_q6k_load_raw(exp_blob_t d_base, int wtile, int riw, int t) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    constexpr int L_W = 16 * R;
+    const size_t elem_idx = (size_t) (wtile * L_W + riw * 16 + t);
+    const size_t d_pair_idx = (size_t) (wtile * R + riw);
+    RepackQ6KRaw raw;
+    raw.ql = repack_ld_u4_mode<NT_DATA>(d_base, elem_idx);
+    raw.qh_mine = repack_ld_u2_mode<NT_DATA>(d_base + strata::core::repack::kQ6KQlBytes, elem_idx);
+    raw.sc_w = repack_ld_u16(
+        d_base + strata::core::repack::kQ6KQlBytes + strata::core::repack::kQ6KQhBytes, elem_idx);
+    raw.d_pair_raw = repack_ld_u32(
+        d_base + strata::core::repack::kQ6KQlBytes + strata::core::repack::kQ6KQhBytes +
+        strata::core::repack::kQ6KScBytes, d_pair_idx);
+    return raw;
+}
+
+__device__ __forceinline__ typename Split<14>::W repack_q6k_decode_blk(
+    uint32_t ql_w, uint32_t qh_w, int vh_shift, uint32_t sc_pack, float d_val) {
+    typename Split<14>::W w;
+    w.sc[0] = (int) (int8_t) (sc_pack & 0xFFu);
+    w.sc[1] = (int) (int8_t) ((sc_pack >> 8) & 0xFFu);
+    const uint32_t vh = qh_w >> vh_shift;
+#pragma unroll
+    for (int i = 0; i < QR6_K; ++i) {
+        const uint32_t vil = (ql_w >> (4 * i)) & 0x0F0F0F0Fu;
+        const uint32_t vih = ((vh >> (4 * i)) << 4) & 0x30303030u;
+        w.vi[i] = iq_sub32_bytes((int) (vil | vih));
+    }
+    w.d = d_val;
+    return w;
+}
+
+template<int CUR_TD, int MODE, bool IS_SH, bool NT_DATA, int QC, int QB>
+__device__ __forceinline__ void repack_down_eval_pair_nc1(
+    exp_blob_t d_base, int r0, int sw, int t, int c0,
+    const block_q8_1 (&s_xq)[4][16], const int16_t (&s_qsum)[QC][QB][4],
+    const int32_t* __restrict__ ent_dst, float* __restrict__ dst_base) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    const int row0 = r0 + sw;
+    const int row1 = row0 + 16;
+    float s0 = 0.0f, s0_16 = 0.0f, s1 = 0.0f, s1_16 = 0.0f;
+
+    if constexpr (CUR_TD == strata::core::repack::kTypeQ4K) {
+        const RepackQ4KRaw raw0 = repack_q4k_load_raw<MODE, 1, NT_DATA>(d_base, row0 / R, row0 % R, 0, t);
+        const RepackQ4KRaw raw1 = repack_q4k_load_raw<MODE, 1, NT_DATA>(d_base, row1 / R, row1 % R, 0, t);
+        {
+            int u[2 * QR4_K];
+            int dot2_pre[QR4_K];
+            float d8[QR4_K];
+            repack_q4k_load_act_s16(s_xq[0], s_qsum[0], t, u, dot2_pre, d8);
+            {
+                const uint16_t aux[2] = {
+                    (uint16_t) repack_quad_bcast_u32<0>((uint32_t) raw0.sm_w),
+                    (uint16_t) repack_quad_bcast_u32<1>((uint32_t) raw0.sm_w)
+                };
+                const int v[2] = {(int) raw0.qs.x, (int) raw0.qs.y};
+                s0 += repack_q4k_eval_loaded(v, aux, repack_u32_to_half2(raw0.dm_raw.x), u, dot2_pre, d8);
+            }
+            {
+                const uint16_t aux[2] = {
+                    (uint16_t) repack_quad_bcast_u32<0>((uint32_t) raw1.sm_w),
+                    (uint16_t) repack_quad_bcast_u32<1>((uint32_t) raw1.sm_w)
+                };
+                const int v[2] = {(int) raw1.qs.x, (int) raw1.qs.y};
+                s1 += repack_q4k_eval_loaded(v, aux, repack_u32_to_half2(raw1.dm_raw.x), u, dot2_pre, d8);
+            }
+        }
+        {
+            int u[2 * QR4_K];
+            int dot2_pre[QR4_K];
+            float d8[QR4_K];
+            repack_q4k_load_act_s16(s_xq[0] + 8, s_qsum[0] + 8, t, u, dot2_pre, d8);
+            {
+                const uint16_t aux[2] = {
+                    (uint16_t) repack_quad_bcast_u32<2>((uint32_t) raw0.sm_w),
+                    (uint16_t) repack_quad_bcast_u32<3>((uint32_t) raw0.sm_w)
+                };
+                const int v[2] = {(int) raw0.qs.z, (int) raw0.qs.w};
+                s0_16 += repack_q4k_eval_loaded(v, aux, repack_u32_to_half2(raw0.dm_raw.y), u, dot2_pre, d8);
+            }
+            {
+                const uint16_t aux[2] = {
+                    (uint16_t) repack_quad_bcast_u32<2>((uint32_t) raw1.sm_w),
+                    (uint16_t) repack_quad_bcast_u32<3>((uint32_t) raw1.sm_w)
+                };
+                const int v[2] = {(int) raw1.qs.z, (int) raw1.qs.w};
+                s1_16 += repack_q4k_eval_loaded(v, aux, repack_u32_to_half2(raw1.dm_raw.y), u, dot2_pre, d8);
+            }
+        }
+    } else {
+        (void) s_qsum;
+        const RepackQ6KRaw raw0 = repack_q6k_load_raw<MODE, NT_DATA>(d_base, row0 / R, row0 % R, t);
+        const RepackQ6KRaw raw1 = repack_q6k_load_raw<MODE, NT_DATA>(d_base, row1 / R, row1 % R, t);
+        const float2 d01_0 = __half22float2(repack_u32_to_half2(raw0.d_pair_raw));
+        const float2 d01_1 = __half22float2(repack_u32_to_half2(raw1.d_pair_raw));
+        const int vh_shift = 2 * (t >> 3);
+
+        {
+            const uint32_t qh0_peer = repack_xmov8_u32(raw0.qh_mine.x);
+            const uint32_t qh1_peer = repack_xmov8_u32(raw1.qh_mine.x);
+            {
+                const RepackQ6KAct a0 = repack_q6k_load_act(s_xq[0], t);
+                const typename Split<14>::W w0 = repack_q6k_decode_blk(
+                    raw0.ql.x, (t < 8) ? raw0.qh_mine.x : qh0_peer, vh_shift,
+                    repack_quad_bcast_u32<0>((uint32_t) raw0.sc_w), d01_0.x);
+                const float sf0 = repack_q6k_eval_loaded(w0, a0);
+                s0 = IS_SH ? __fmul_rn(d01_0.x, sf0) : __fmaf_rn(d01_0.x, sf0, 0.0f);
+
+                const typename Split<14>::W w1 = repack_q6k_decode_blk(
+                    raw1.ql.x, (t < 8) ? raw1.qh_mine.x : qh1_peer, vh_shift,
+                    repack_quad_bcast_u32<0>((uint32_t) raw1.sc_w), d01_1.x);
+                const float sf1 = repack_q6k_eval_loaded(w1, a0);
+                s1 = IS_SH ? __fmul_rn(d01_1.x, sf1) : __fmaf_rn(d01_1.x, sf1, 0.0f);
+            }
+            {
+                const RepackQ6KAct a1 = repack_q6k_load_act(s_xq[0] + 8, t);
+                const typename Split<14>::W w0 = repack_q6k_decode_blk(
+                    raw0.ql.y, (t < 8) ? qh0_peer : raw0.qh_mine.x, vh_shift,
+                    repack_quad_bcast_u32<1>((uint32_t) raw0.sc_w), d01_0.y);
+                const float sf0 = repack_q6k_eval_loaded(w0, a1);
+                s0 = IS_SH ? iq_fadd_no_fma(s0, __fmul_rn(d01_0.y, sf0)) : __fmaf_rn(d01_0.y, sf0, s0);
+
+                const typename Split<14>::W w1 = repack_q6k_decode_blk(
+                    raw1.ql.y, (t < 8) ? qh1_peer : raw1.qh_mine.x, vh_shift,
+                    repack_quad_bcast_u32<1>((uint32_t) raw1.sc_w), d01_1.y);
+                const float sf1 = repack_q6k_eval_loaded(w1, a1);
+                s1 = IS_SH ? iq_fadd_no_fma(s1, __fmul_rn(d01_1.y, sf1)) : __fmaf_rn(d01_1.y, sf1, s1);
+            }
+        }
+        {
+            const uint32_t qh0_peer = repack_xmov8_u32(raw0.qh_mine.y);
+            const uint32_t qh1_peer = repack_xmov8_u32(raw1.qh_mine.y);
+            {
+                const RepackQ6KAct a0 = repack_q6k_load_act(s_xq[0], t + 16);
+                const typename Split<14>::W w0 = repack_q6k_decode_blk(
+                    raw0.ql.z, (t < 8) ? raw0.qh_mine.y : qh0_peer, vh_shift,
+                    repack_quad_bcast_u32<2>((uint32_t) raw0.sc_w), d01_0.x);
+                const float sf0 = repack_q6k_eval_loaded(w0, a0);
+                s0_16 = IS_SH ? __fmul_rn(d01_0.x, sf0) : __fmaf_rn(d01_0.x, sf0, 0.0f);
+
+                const typename Split<14>::W w1 = repack_q6k_decode_blk(
+                    raw1.ql.z, (t < 8) ? raw1.qh_mine.y : qh1_peer, vh_shift,
+                    repack_quad_bcast_u32<2>((uint32_t) raw1.sc_w), d01_1.x);
+                const float sf1 = repack_q6k_eval_loaded(w1, a0);
+                s1_16 = IS_SH ? __fmul_rn(d01_1.x, sf1) : __fmaf_rn(d01_1.x, sf1, 0.0f);
+            }
+            {
+                const RepackQ6KAct a1 = repack_q6k_load_act(s_xq[0] + 8, t + 16);
+                const typename Split<14>::W w0 = repack_q6k_decode_blk(
+                    raw0.ql.w, (t < 8) ? qh0_peer : raw0.qh_mine.y, vh_shift,
+                    repack_quad_bcast_u32<3>((uint32_t) raw0.sc_w), d01_0.y);
+                const float sf0 = repack_q6k_eval_loaded(w0, a1);
+                s0_16 = IS_SH ? iq_fadd_no_fma(s0_16, __fmul_rn(d01_0.y, sf0)) : __fmaf_rn(d01_0.y, sf0, s0_16);
+
+                const typename Split<14>::W w1 = repack_q6k_decode_blk(
+                    raw1.ql.w, (t < 8) ? qh1_peer : raw1.qh_mine.y, vh_shift,
+                    repack_quad_bcast_u32<3>((uint32_t) raw1.sc_w), d01_1.y);
+                const float sf1 = repack_q6k_eval_loaded(w1, a1);
+                s1_16 = IS_SH ? iq_fadd_no_fma(s1_16, __fmul_rn(d01_1.y, sf1)) : __fmaf_rn(d01_1.y, sf1, s1_16);
+            }
+        }
+    }
+
+    const float v0 = iq_sub16_sum(__fadd_rn(s0, s0_16));
+    const float v1 = iq_sub16_sum(__fadd_rn(s1, s1_16));
+    if (t == 0) {
+        const size_t dst_row = IS_SH ? (size_t) c0 : (size_t) ent_dst[c0];
+        dst_base[dst_row * 2048u + (size_t) row0] = v0;
+        dst_base[dst_row * 2048u + (size_t) row1] = v1;
+    }
+    if constexpr (IS_SH) (void) ent_dst;
+}
+
+template<int CUR_TD, int MODE, bool IS_SH, bool NT_DATA, int QC, int QB>
+__device__ __forceinline__ void repack_down_eval_pair_multi(
+    exp_blob_t d_base, int r0, int sw, int t, int c0, int cn,
+    const block_q8_1 (&s_xq)[4][16], const int16_t (&s_qsum)[QC][QB][4],
+    const int32_t* __restrict__ ent_dst, float* __restrict__ dst_base) {
+    constexpr int R = strata::core::repack::rows_per_wave(MODE);
+    const int row0 = r0 + sw;
+    const int row1 = row0 + 16;
+
+    if constexpr (CUR_TD == strata::core::repack::kTypeQ4K) {
+        const RepackQ4KRaw raw0 = repack_q4k_load_raw<MODE, 1, NT_DATA>(d_base, row0 / R, row0 % R, 0, t);
+        const RepackQ4KRaw raw1 = repack_q4k_load_raw<MODE, 1, NT_DATA>(d_base, row1 / R, row1 % R, 0, t);
+        auto eval_row = [&](const RepackQ4KRaw& raw, int row) {
+            const RepackQ4KPair w = repack_q4k_unpack_pair(raw);
+            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s16[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (c < cn) {
+                    s[c] += repack_q4k_eval_blk(w.v0, w.aux0, w.dm0, s_xq[c], s_qsum[c], t);
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                if (c < cn) {
+                    s16[c] += repack_q4k_eval_blk(w.v1, w.aux1, w.dm1, s_xq[c] + 8, s_qsum[c] + 8, t);
+                }
+            }
+            float pv[4] = { __fadd_rn(s[0], s16[0]), __fadd_rn(s[1], s16[1]),
+                            __fadd_rn(s[2], s16[2]), __fadd_rn(s[3], s16[3]) };
+            const float v = s26ts::tsum<4, 8>(pv, t);
+            const int c = t >> 2;
+            if ((t & 3) == 0 && c < cn) {
+                const size_t dst_row = IS_SH ? (size_t) (c0 + c) : (size_t) ent_dst[c0 + c];
+                dst_base[dst_row * 2048u + (size_t) row] = v;
+            }
+        };
+        eval_row(raw0, row0);
+        eval_row(raw1, row1);
+    } else {
+        (void) s_qsum;
+        const RepackQ6KRaw raw0 = repack_q6k_load_raw<MODE, NT_DATA>(d_base, row0 / R, row0 % R, t);
+        const RepackQ6KRaw raw1 = repack_q6k_load_raw<MODE, NT_DATA>(d_base, row1 / R, row1 % R, t);
+        const int vh_shift = 2 * (t >> 3);
+        auto eval_row = [&](const RepackQ6KRaw& raw, int row) {
+            const float2 d01 = __half22float2(repack_u32_to_half2(raw.d_pair_raw));
+            float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            float s16[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            {
+                const uint32_t qh_peer = repack_xmov8_u32(raw.qh_mine.x);
+                {
+                    const typename Split<14>::W w0 = repack_q6k_decode_blk(
+                        raw.ql.x, (t < 8) ? raw.qh_mine.x : qh_peer, vh_shift,
+                        repack_quad_bcast_u32<0>((uint32_t) raw.sc_w), d01.x);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (c < cn) {
+                            const float sf0 = repack_q6k_eval_loaded(w0, repack_q6k_load_act(s_xq[c], t));
+                            s[c] = IS_SH ? __fmul_rn(d01.x, sf0) : __fmaf_rn(d01.x, sf0, 0.0f);
+                        }
+                    }
+                }
+                {
+                    const typename Split<14>::W w1 = repack_q6k_decode_blk(
+                        raw.ql.y, (t < 8) ? qh_peer : raw.qh_mine.x, vh_shift,
+                        repack_quad_bcast_u32<1>((uint32_t) raw.sc_w), d01.y);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (c < cn) {
+                            const float sf1 = repack_q6k_eval_loaded(w1, repack_q6k_load_act(s_xq[c] + 8, t));
+                            s[c] = IS_SH ? iq_fadd_no_fma(s[c], __fmul_rn(d01.y, sf1)) : __fmaf_rn(d01.y, sf1, s[c]);
+                        }
+                    }
+                }
+            }
+            {
+                const uint32_t qh_peer = repack_xmov8_u32(raw.qh_mine.y);
+                {
+                    const typename Split<14>::W w0 = repack_q6k_decode_blk(
+                        raw.ql.z, (t < 8) ? raw.qh_mine.y : qh_peer, vh_shift,
+                        repack_quad_bcast_u32<2>((uint32_t) raw.sc_w), d01.x);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (c < cn) {
+                            const float sf0 = repack_q6k_eval_loaded(w0, repack_q6k_load_act(s_xq[c], t + 16));
+                            s16[c] = IS_SH ? __fmul_rn(d01.x, sf0) : __fmaf_rn(d01.x, sf0, 0.0f);
+                        }
+                    }
+                }
+                {
+                    const typename Split<14>::W w1 = repack_q6k_decode_blk(
+                        raw.ql.w, (t < 8) ? qh_peer : raw.qh_mine.y, vh_shift,
+                        repack_quad_bcast_u32<3>((uint32_t) raw.sc_w), d01.y);
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        if (c < cn) {
+                            const float sf1 = repack_q6k_eval_loaded(w1, repack_q6k_load_act(s_xq[c] + 8, t + 16));
+                            s16[c] = IS_SH ? iq_fadd_no_fma(s16[c], __fmul_rn(d01.y, sf1)) : __fmaf_rn(d01.y, sf1, s16[c]);
+                        }
+                    }
+                }
+            }
+            float pv[4] = { __fadd_rn(s[0], s16[0]), __fadd_rn(s[1], s16[1]),
+                            __fadd_rn(s[2], s16[2]), __fadd_rn(s[3], s16[3]) };
+            const float v = s26ts::tsum<4, 8>(pv, t);
+            const int c = t >> 2;
+            if ((t & 3) == 0 && c < cn) {
+                const size_t dst_row = IS_SH ? (size_t) (c0 + c) : (size_t) ent_dst[c0 + c];
+                dst_base[dst_row * 2048u + (size_t) row] = v;
+            }
+        };
+        eval_row(raw0, row0);
+        eval_row(raw1, row1);
+    }
+    if constexpr (IS_SH) (void) ent_dst;
+}
+
+template<int CUR_TD, int MODE, bool IS_SH, bool NT_DATA, int QC, int QB>
+__device__ __forceinline__ void repack_down_512_run_group(
+    exp_blob_t d_base, int e0, int e1, int r0, int tid,
+    const block_q8_1* __restrict__ in_hq, const int32_t* __restrict__ ent_dst, float* __restrict__ dst_base,
+    block_q8_1 (&s_xq)[4][16], int16_t (&s_qsum)[QC][QB][4], bool& first_chunk) {
+    for (int c0 = e0; c0 < e1; c0 += 4) {
+        const int cn = iq_readfirstlane_i32(min(4, e1 - c0));
+        if (!first_chunk) __syncthreads();
+        first_chunk = false;
+
+        {
+            const int t4 = tid & 3;
+            const int bi = tid >> 2;
+            const int st_c = bi >> 4;
+            const int st_b = bi & 15;
+            if (st_c < cn) {
+                const block_q8_1* xb = in_hq + (size_t) (c0 + st_c) * 16 + st_b;
+                const int* q8 = (const int*) xb->qs;
+                const int q0 = q8[t4];
+                const int q1 = q8[4 + t4];
+                int* dst_qs = (int*) s_xq[st_c][st_b].qs;
+                dst_qs[t4] = q0;
+                dst_qs[4 + t4] = q1;
+                if (t4 == 0) s_xq[st_c][st_b].ds = xb->ds;
+                if constexpr (CUR_TD == strata::core::repack::kTypeQ4K) {
+                    s_qsum[st_c][st_b][t4] = (int16_t) ggml_cuda_dp4a(0x01010101, q1, ggml_cuda_dp4a(0x01010101, q0, 0));
+                }
+            }
+        }
+        __syncthreads();
+
+        {
+            const int sw = tid >> 4;
+            const int t = tid & 15;
+            if (cn == 1) {
+                repack_down_eval_pair_nc1<CUR_TD, MODE, IS_SH, NT_DATA>(
+                    d_base, r0, sw, t, c0, s_xq, s_qsum, ent_dst, dst_base);
+            } else {
+                repack_down_eval_pair_multi<CUR_TD, MODE, IS_SH, NT_DATA>(
+                    d_base, r0, sw, t, c0, cn, s_xq, s_qsum, ent_dst, dst_base);
+            }
+        }
+    }
+}
+
+template<int TD, bool HAS_SH9, int MODE, int SH_TD, bool CHECK_ARENA, bool NT_DATA>
+__device__ __forceinline__ void repack_down_512_body(
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq,
+    float* __restrict__ out,
+    const void* __restrict__ rep_sh_down,
+    const block_q8_1* __restrict__ sh_hq,
+    float* __restrict__ sh_out,
+    int sh_ntok,
+    int grid_y,
+    RepackArenaArgs arenas) {
+    __shared__ block_q8_1 s_xq[4][16];
+    constexpr int kDot2Dim = (TD == 12 || (HAS_SH9 && SH_TD == 12)) ? 16 : 1;
+    __shared__ int16_t s_qsum[(TD == 12 || (HAS_SH9 && SH_TD == 12)) ? 4 : 1][kDot2Dim][4];
+
+    const int tid = (int) threadIdx.x;
+    const int r0 = iq_readfirstlane_i32((int) blockIdx.x * 32);
+
+    if constexpr (HAS_SH9) {
+        if ((int) blockIdx.y == 0) {
+            const int sh_e1 = iq_readfirstlane_i32(sh_ntok);
+            if (sh_e1 > 0) {
+                const exp_blob_t d_base = iq_readfirstlane_blob(to_exp_blob(rep_sh_down));
+                bool first_chunk = true;
+                repack_down_512_run_group<SH_TD, MODE, true, NT_DATA>(
+                    d_base, 0, sh_e1, r0, tid, sh_hq, ent_dst, sh_out, s_xq, s_qsum, first_chunk);
+            }
+            return;
+        }
+        if (grid_y <= 1 || !n_groups) return;
+    } else {
+        (void) rep_sh_down; (void) sh_hq; (void) sh_out; (void) sh_ntok;
+        if (grid_y <= 0 || !n_groups) return;
+    }
+
+    const int ng = iq_readfirstlane_i32(*n_groups);
+    const int g_start = HAS_SH9 ? ((int) blockIdx.y - 1) : (int) blockIdx.y;
+    if (g_start >= ng) return;
+    const int g_step = HAS_SH9 ? (grid_y - 1) : grid_y;
+    if (g_step <= 0) return;
+
+    bool first_chunk = true;
+    for (int g = g_start; g < ng; g += g_step) {
+        const int e0 = iq_readfirstlane_i32(grp_start[g]);
+        const int e1 = iq_readfirstlane_i32(grp_start[g + 1]);
+        if (e0 >= e1) continue;
+
+        const uint64_t raw_addr = (uint64_t) iq_readfirstlane_blob(make_exp_blob(to_exp_ptr<unsigned long long>(grp_ptr)[g]));
+        if constexpr (CHECK_ARENA) {
+            if (!in_repack_arenas_u64(raw_addr, arenas)) continue;
+        }
+        const exp_blob_t d_base = iq_readfirstlane_blob(((exp_blob_t) (uintptr_t) raw_addr) +
+                                                        2ull * strata::core::repack::kRepackQ4KMatBytes);
+        repack_down_512_run_group<TD, MODE, false, NT_DATA>(
+            d_base, e0, e1, r0, tid, hq, ent_dst, out, s_xq, s_qsum, first_chunk);
+    }
+    if constexpr (!CHECK_ARENA) (void) arenas;
+}
+
+template<int TD, bool HAS_SH9, int MODE, int SH_TD, bool NT_DATA>
+#if defined(__GFX10__)
+__global__ void __launch_bounds__(256, 10) repack_down_512_sh9_kernel(
+#else
+__global__ void __launch_bounds__(256, 4) repack_down_512_sh9_kernel(
+#endif
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq,
+    float* __restrict__ out,
+    const void* __restrict__ rep_sh_down,
+    const block_q8_1* __restrict__ sh_hq,
+    float* __restrict__ sh_out,
+    int sh_ntok,
+    int grid_y) {
+    repack_down_512_body<TD, HAS_SH9, MODE, SH_TD, false, NT_DATA>(
+        grp_ptr, grp_start, n_groups, ent_dst, hq, out, rep_sh_down, sh_hq, sh_out, sh_ntok, grid_y, {});
+}
+
+template<int TD, bool HAS_SH9, int MODE, int SH_TD, bool NT_DATA>
+#if defined(__GFX10__)
+__global__ void __launch_bounds__(256, 10) repack_down_512_sh9_arena_kernel(
+#else
+__global__ void __launch_bounds__(256, 4) repack_down_512_sh9_arena_kernel(
+#endif
+    const unsigned long long* __restrict__ grp_ptr,
+    const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups,
+    const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq,
+    float* __restrict__ out,
+    const void* __restrict__ rep_sh_down,
+    const block_q8_1* __restrict__ sh_hq,
+    float* __restrict__ sh_out,
+    int sh_ntok,
+    int grid_y,
+    RepackArenaArgs arenas) {
+    repack_down_512_body<TD, HAS_SH9, MODE, SH_TD, true, NT_DATA>(
+        grp_ptr, grp_start, n_groups, ent_dst, hq, out, rep_sh_down, sh_hq, sh_out, sh_ntok, grid_y, arenas);
+}
+
+template<bool HAS_SH9, bool CHECK_ARENA>
+void launch_repack_gu_swiglu_2048(int mode, dim3 gl, cudaStream_t s, const unsigned long long* grp_ptr,
+                                  const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok,
+                                  const block_q8_1* X, block_q8_1* hq,
+                                  const void* rep_sh_gate, const void* rep_sh_up, block_q8_1* sh_hq, int sh_ntok,
+                                  const RepackArenaArgs& arenas = {}) {
+    (void) mode;
+    const int gy = (int) gl.y;
+    auto launch = [&](auto nt_tag) {
+        constexpr int MODE = strata::core::repack::kW32Tiled2;
+        constexpr bool NT_DATA = decltype(nt_tag)::value;
+        if constexpr (CHECK_ARENA) {
+            repack_gu_swiglu_2048_sh9_arena_kernel<HAS_SH9, MODE, NT_DATA><<<gl, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, X, hq, rep_sh_gate, rep_sh_up, sh_hq, sh_ntok, gy, arenas);
+        } else {
+            (void) arenas;
+            repack_gu_swiglu_2048_sh9_kernel<HAS_SH9, MODE, NT_DATA><<<gl, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_tok, X, hq, rep_sh_gate, rep_sh_up, sh_hq, sh_ntok, gy);
+        }
+    };
+    if (repack_w32_nt_on()) launch(std::true_type{});
+    else                    launch(std::false_type{});
+}
+
+template<bool HAS_SH9, bool CHECK_ARENA>
+void launch_repack_down_512(int mode, dim3 gl, cudaStream_t s, const unsigned long long* grp_ptr,
+                            const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst,
+                            const block_q8_1* hq, int d_type, float* out,
+                            const void* rep_sh_down, const block_q8_1* sh_hq, float* sh_out, int sh_ntok,
+                            int sh_d_type, const RepackArenaArgs& arenas = {}) {
+    (void) mode;
+    const int gy = (int) gl.y;
+    auto launch = [&](auto td_tag, auto sh_td_tag, auto nt_tag) {
+        constexpr int TD = decltype(td_tag)::value;
+        constexpr int SH_TD = decltype(sh_td_tag)::value;
+        constexpr int MODE = strata::core::repack::kW32Tiled2;
+        constexpr bool NT_DATA = decltype(nt_tag)::value;
+        if constexpr (CHECK_ARENA) {
+            repack_down_512_sh9_arena_kernel<TD, HAS_SH9, MODE, SH_TD, NT_DATA><<<gl, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, out, rep_sh_down, sh_hq, sh_out, sh_ntok, gy, arenas);
+        } else {
+            (void) arenas;
+            repack_down_512_sh9_kernel<TD, HAS_SH9, MODE, SH_TD, NT_DATA><<<gl, 256, 0, s>>>(
+                grp_ptr, grp_start, n_groups, ent_dst, hq, out, rep_sh_down, sh_hq, sh_out, sh_ntok, gy);
+        }
+    };
+    auto dispatch_mode = [&](auto td_tag, auto sh_td_tag) {
+        if (repack_w32_nt_on()) launch(td_tag, sh_td_tag, std::true_type{});
+        else                    launch(td_tag, sh_td_tag, std::false_type{});
+    };
+    const int eff_sh = HAS_SH9 ? sh_d_type : d_type;
+    if (d_type == 12 && eff_sh == 12) {
+        dispatch_mode(std::integral_constant<int, 12>{}, std::integral_constant<int, 12>{});
+    } else if (d_type == 12 && eff_sh == 14) {
+        dispatch_mode(std::integral_constant<int, 12>{}, std::integral_constant<int, 14>{});
+    } else if (d_type == 14 && eff_sh == 14) {
+        dispatch_mode(std::integral_constant<int, 14>{}, std::integral_constant<int, 14>{});
+    } else if (d_type == 14 && eff_sh == 12) {
+        dispatch_mode(std::integral_constant<int, 14>{}, std::integral_constant<int, 12>{});
+    } else {
+        std::fprintf(stderr, "launch_repack_down_512: unsupported types (%d/%d)\n", d_type, sh_d_type);
+        std::exit(1);
+    }
+}
+
+struct RepackArenaRec {
+    const void* base = nullptr;
+    uint64_t begin = 0;
+    uint64_t end = 0;
+    uint64_t full_end = 0;
+    int mode = 0;
+    int device = 0;
+};
+
+struct Sh9RepackKey {
+    int device = 0;
+    int mode = 0;
+    int sh_d_type = 0;
+    const void* sh_gate = nullptr;
+    const void* sh_up = nullptr;
+    const void* sh_down = nullptr;
+    bool operator<(const Sh9RepackKey& o) const noexcept {
+        return std::tie(device, mode, sh_d_type, sh_gate, sh_up, sh_down) <
+               std::tie(o.device, o.mode, o.sh_d_type, o.sh_gate, o.sh_up, o.sh_down);
+    }
+};
+
+struct Sh9RepackBuf {
+    uint8_t* dev = nullptr;
+    const void* gate = nullptr;
+    const void* up = nullptr;
+    const void* down = nullptr;
+};
+
+std::mutex g_repack_mu;
+std::vector<RepackArenaRec> g_repack_arenas;
+std::atomic<int> g_repack_arena_count{0};
+std::map<Sh9RepackKey, Sh9RepackBuf> g_repack_sh9_cache;
+std::map<std::pair<int, int>, bool> g_repack_selftest_done;
+
+struct RepackArenaQuery {
+    int mode = 0;
+    RepackArenaArgs arenas{};
+};
+
+RepackArenaQuery query_repack_arenas(int dev, const NativeExpertLayout& L) {
+    RepackArenaQuery q;
+    if (g_repack_arena_count.load(std::memory_order_acquire) == 0) return q;
+    if (!strata::core::repack::layer_supported(L.gu_type, L.d_type, L.n_embd, L.n_ff) ||
+        L.gu_nib || L.tail_off != 0 || L.had_block != 0) {
+        return q;
+    }
+    std::lock_guard<std::mutex> lk(g_repack_mu);
+    for (const auto& r : g_repack_arenas) {
+        if (r.device != dev || r.mode != strata::core::repack::kW32Tiled2 || r.end <= r.begin) continue;
+        if (q.mode == 0) q.mode = r.mode;
+        if (r.mode == q.mode && q.arenas.n < 8) {
+            q.arenas.base[q.arenas.n] = r.begin;
+            q.arenas.end[q.arenas.n]  = r.end;
+            ++q.arenas.n;
+        }
+    }
+    return q;
+}
+
+RepackArenaQuery query_repack_arenas_current(const NativeExpertLayout& L) {
+    if (g_repack_arena_count.load(std::memory_order_acquire) == 0) return {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return {};
+    return query_repack_arenas(dev, L);
+}
+
+int find_repack_arena_modes_for_blobs(const uint8_t* const* blobs, int count, std::vector<uint8_t>& hit_mode) {
+    hit_mode.assign((size_t) count, 0);
+    if (count <= 0 || g_repack_arena_count.load(std::memory_order_acquire) == 0) return 0;
+    std::lock_guard<std::mutex> lk(g_repack_mu);
+    int n_hits = 0;
+    for (int i = 0; i < count; ++i) {
+        const uint64_t a = (uint64_t) (uintptr_t) blobs[i];
+        if (a == 0) continue;
+        for (const auto& r : g_repack_arenas) {
+            if (a >= r.begin && a < r.end) {
+                hit_mode[(size_t) i] = (uint8_t) r.mode;
+                ++n_hits;
+                break;
+            }
+        }
+    }
+    return n_hits;
+}
+
+Sh9RepackBuf ensure_sh9_repacked(int dev, int mode, int sh_d_type,
+                                  const void* sh_gate, const void* sh_up, const void* sh_down,
+                                  cudaStream_t s) {
+    if (mode != strata::core::repack::kW32Tiled2 || !sh_gate || !sh_up || !sh_down) return {};
+    const Sh9RepackKey key{dev, mode, sh_d_type, sh_gate, sh_up, sh_down};
+    {
+        std::lock_guard<std::mutex> lk(g_repack_mu);
+        auto it = g_repack_sh9_cache.find(key);
+        if (it != g_repack_sh9_cache.end()) return it->second;
+    }
+
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(s, &cap_st) != cudaSuccess || cap_st != cudaStreamCaptureStatusNone) {
+        (void) cudaGetLastError();
+        return {};
+    }
+
+    const size_t down_bytes = (size_t) strata::core::repack::repack_mat_bytes(sh_d_type);
+    const size_t total_bytes = (size_t) (2ull * strata::core::repack::kRepackQ4KMatBytes) + down_bytes;
+    uint8_t* dev_buf = nullptr;
+    if (cudaMalloc(&dev_buf, total_bytes) != cudaSuccess || !dev_buf) {
+        std::fprintf(stderr, "ensure_sh9_repacked: cudaMalloc(%zu) failed\n", total_bytes);
+        std::exit(1);
+    }
+
+    const dim3 gr(128u, 3u);
+    if (sh_d_type == strata::core::repack::kTypeQ6K) {
+        repack_sh9_matrices_kernel<strata::core::repack::kW32Tiled2, strata::core::repack::kTypeQ6K>
+            <<<gr, 256, 0, s>>>((const uint8_t*) sh_gate, (const uint8_t*) sh_up, (const uint8_t*) sh_down, dev_buf);
+    } else {
+        repack_sh9_matrices_kernel<strata::core::repack::kW32Tiled2, strata::core::repack::kTypeQ4K>
+            <<<gr, 256, 0, s>>>((const uint8_t*) sh_gate, (const uint8_t*) sh_up, (const uint8_t*) sh_down, dev_buf);
+    }
+    check("ensure_sh9_repacked");
+    const cudaError_t sync_err = cudaStreamSynchronize(s);
+    if (sync_err != cudaSuccess) {
+        std::fprintf(stderr, "ensure_sh9_repacked: cudaStreamSynchronize failed: %s\n",
+                     cudaGetErrorString(sync_err));
+        std::exit(1);
+    }
+
+    Sh9RepackBuf entry;
+    entry.dev = dev_buf;
+    entry.gate = dev_buf;
+    entry.up = dev_buf + strata::core::repack::kRepackQ4KMatBytes;
+    entry.down = dev_buf + 2ull * strata::core::repack::kRepackQ4KMatBytes;
+
+    {
+        std::lock_guard<std::mutex> lk(g_repack_mu);
+        auto [it, inserted] = g_repack_sh9_cache.emplace(key, entry);
+        if (!inserted) {
+            cudaFree(dev_buf);
+            return it->second;
+        }
+    }
+    return entry;
+}
+
+}  // namespace
+#endif  // defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+
 #if defined(STRATA_Q4_OPT) && STRATA_EXP_LAYOUTS && !defined(__HIPCC__) && (STRATA_VERIFY_MAX_T > 8)
 #include "moe_tc_kq_w64.cuh"
 #endif
@@ -7756,6 +10729,64 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     const bool v1 = g_grouped_v1;
     const int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!v1 && !g_old_kernels && g_exp_mode < 0 && g_exp_phase != 3) {
+        const RepackArenaQuery rp = (L.repack_hint < 0) ? RepackArenaQuery{} : query_repack_arenas_current(L);
+        if (rp.mode != 0) {
+            strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+            if (L.repack_hint > 0) {
+                if (g_exp_phase != 2) {
+                    launch_repack_gu_swiglu_2048<false, false>(
+                        rp.mode, dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, hq,
+                        nullptr, nullptr, nullptr, 0);
+                    check("native_expert_grouped/repack gu");
+                }
+                if (g_exp_phase == 1) return;
+                launch_repack_down_512<false, false>(
+                    rp.mode, dim3((unsigned) repack_down_grid_x(rp.mode), (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.d_type, out,
+                    nullptr, nullptr, nullptr, 0, L.d_type);
+                check("native_expert_grouped/repack down");
+                return;
+            }
+            if (g_exp_phase != 2) {
+                launch_repack_gu_swiglu_2048<false, true>(
+                    rp.mode, dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, hq,
+                    nullptr, nullptr, nullptr, 0, rp.arenas);
+                check("native_expert_grouped/repack gu");
+                launch_gu_swiglu_2048_exact<false, true>(
+                    dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq,
+                    nullptr, nullptr, nullptr, 0, rp.arenas);
+                check("native_expert_grouped/repack_fb gu");
+            }
+            if (g_exp_phase == 1) return;
+            launch_repack_down_512<false, true>(
+                rp.mode, dim3((unsigned) repack_down_grid_x(rp.mode), (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.d_type, out,
+                nullptr, nullptr, nullptr, 0, L.d_type, rp.arenas);
+            check("native_expert_grouped/repack down");
+            launch_down_512_exact<false, true>(
+                dim3(128u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out,
+                nullptr, nullptr, nullptr, 0, rp.arenas);
+            check("native_expert_grouped/repack_fb down");
+            return;
+        }
+    }
+    if (!v1 && !g_old_kernels && !g_no_sub16_gu && g_exp_mode < 0 && g_exp_phase != 3 &&
+        moe_rdna2_opt_on() && hip_wave32_dev() &&
+        L.n_embd == 2048 && L.n_ff == 512 && !L.gu_nib && L.tail_off == 0 && L.had_block == 0 &&
+        q4lite_hip_type_ok(L.gu_type) && q4lite_hip_type_ok(L.d_type)) {
+        strata::dispatch::kernel(strata::dispatch::kExpert, 2, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+        if (g_exp_phase != 2) {
+            launch_gu_swiglu_2048_sh9_exact<false>(dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok,
+                                                   X, L, hq, nullptr, nullptr, nullptr, 0, true);
+            check("native_expert_grouped/rdna2 gu");
+        }
+        if (g_exp_phase == 1) return;
+        launch_down_512_sh9_exact<false>(dim3(128u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst,
+                                         hq, L, out, nullptr, nullptr, nullptr, 0, L.d_type, true);
+        check("native_expert_grouped/rdna2 down");
+        return;
+    }
+#endif
     // gu_sub16_rows: launch_gu takes the 16-row (16-lane) kernel only for a split format whose rows have exactly 80 calls
     // (native_gu_multi_kernel: xb == 80 && nb * ipb == 80); every other row shape runs its full-warp rows, 8 a block, in
     // ONE pass over blockIdx.x, so a 16-row grid there computed only rows 0 .. n_ff - 1 (the gate) and never the up rows.
@@ -7978,8 +11009,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/swiglu");
     }
     if (g_exp_phase == 1) return;
+    static const bool down_512 = env_on("STRATA_DOWN_512");
+    const bool d512_sub16 = !g_old_kernels && !g_no_sub16_gu && L.n_ff == 512 && down_512 &&
+                            L.had_block == 0 && L.tail_off == 0 &&
+                            (L.d_type == 2 || L.d_type == 8 || L.d_type == 12 || L.d_type == 13
+#ifdef STRATA_Q6K_EXPERTS
+                             || L.d_type == 14
+#endif
+                            );
     const bool tq_sub8 = (L.d_type == 144 || L.d_type == 146) && !g_old_kernels && !g_no_sub16_gu && L.n_ff == 640 && (tq_stage_on() || tq_sub8_on());   // the trellis down rows as 8-lane rows
-    const int d_rows = (!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8;
+    const int d_rows = d512_sub16 ? 16 : ((!g_old_kernels && !g_no_sub16_gu && L.n_ff == 640) ? (L.d_type == 20 || L.d_type == 40 || tq_sub8 ? 32 : (L.d_type == 42 ? 16 : 8)) : 8);
     const int tq_ch = tq_sub8 ? tq_row_chunks() : 1;   // the staged trellis down kernel takes this many 32-row chunks a block
     const dim3 gd((unsigned) (((L.n_embd + d_rows - 1) / d_rows + tq_ch - 1) / tq_ch), (unsigned) gy);
 #if STRATA_DOWN_WS_BUILT
@@ -8094,12 +11133,952 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     if (!expdec_down(L, gy, cap_groups, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out))   // STRATA_EXPDEC=1
     switch (L.d_type) {
-#define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+#define STRATA_DOWN(T) case T: launch_down<T>(gd, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, d512_sub16); break;
         STRATA_D_FMTS(STRATA_DOWN)
 #undef STRATA_DOWN
         default: std::fprintf(stderr, "native_expert_grouped: down type %d\n", L.d_type); std::exit(1);
     }
     check("native_expert_grouped/down");
+}
+
+void native_expert_grouped_sh9_hip(const NativeExpertLayout& L, const unsigned long long* grp_ptr,
+                                   const int32_t* grp_start, const int32_t* n_groups,
+                                   const int32_t* ent_dst, const int32_t* ent_tok,
+                                   int64_t cap_groups, int64_t cap_entries,
+                                   const void* x_q8_1, void* scratch, float* out,
+                                   const void* sh_gate, const void* sh_up, const void* sh_down,
+                                   float* sh_out, int n_tok, void* stream, int64_t grid_groups,
+                                   int sh_d_type) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const int eff_sh_d_type = (sh_d_type < 0) ? L.d_type : sh_d_type;
+    if (!hip_wave32_dev() || L.n_embd != 2048 || L.n_ff != 512 || L.gu_nib || L.tail_off != 0 || L.had_block != 0 ||
+        !sh9_exact_types_ok(L.gu_type, L.d_type, eff_sh_d_type)) {
+        std::fprintf(stderr, "native_expert_grouped_sh9_hip: unsupported layout (%d/%d, sh_d=%d, %lldx%lld)\n",
+                     L.gu_type, L.d_type, eff_sh_d_type, (long long) L.n_embd, (long long) L.n_ff);
+        std::exit(1);
+    }
+    if ((cap_groups <= 0 || cap_entries <= 0) && n_tok <= 0) return;
+    const bool has_sh = n_tok > 0;
+    if (has_sh && (!scratch || !sh_gate || !sh_up || !sh_down || !sh_out)) {
+        std::fprintf(stderr, "native_expert_grouped_sh9_hip: null shared-expert pointer with n_tok=%d\n", n_tok);
+        std::exit(1);
+    }
+    strata::dispatch::kernel(strata::dispatch::kExpert, 0, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+    strata::dispatch::kernel(strata::dispatch::kExpert, 1, L.gu_type, (int) L.n_embd, (int) L.n_ff, L.d_type);
+    cudaStream_t s = (cudaStream_t) stream;
+    const int64_t cap_e = cap_entries > 0 ? cap_entries : 0;
+    const size_t f = (size_t) cap_e * (size_t) L.n_ff * sizeof(float);
+    const size_t fa = (f + 255) & ~(size_t) 255;
+    block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
+    const size_t hq_bytes = ((size_t) cap_e * (size_t) (L.n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255;
+    block_q8_1* sh_hq = (block_q8_1*) ((uint8_t*) hq + hq_bytes);
+    const auto* X = (const block_q8_1*) x_q8_1;
+    const int64_t gy = (cap_groups <= 0 || cap_e <= 0) ? 0
+                         : ((grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups);
+    {
+        const RepackArenaQuery rp = (L.repack_hint < 0) ? RepackArenaQuery{} : query_repack_arenas_current(L);
+        if (rp.mode != 0 && (!has_sh || eff_sh_d_type == 12 || eff_sh_d_type == 14)) {
+            int dev = 0;
+            (void) cudaGetDevice(&dev);
+            const Sh9RepackBuf rep_sh = has_sh
+                ? ensure_sh9_repacked(dev, rp.mode, eff_sh_d_type, sh_gate, sh_up, sh_down, s)
+                : Sh9RepackBuf{};
+            if (has_sh && rep_sh.gate == nullptr) {
+                std::fprintf(stderr, "native_expert_grouped_sh9_hip: SH9 repack weights not prepared before capture\n");
+                std::exit(1);
+            }
+            if (has_sh) {
+                const unsigned sh_slots = repack_sh9_slots(rp.mode, n_tok);
+                const unsigned total_gy = (unsigned) gy + sh_slots;
+                const unsigned down_gx = repack_down_grid_x(rp.mode);
+                if (L.repack_hint > 0) {
+                    if (g_exp_phase != 2) {
+                        launch_repack_gu_swiglu_2048<true, false>(
+                            rp.mode, dim3(16u, total_gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, hq,
+                            rep_sh.gate, rep_sh.up, sh_hq, n_tok);
+                        check("native_expert_grouped_sh9_hip/repack gu");
+                    }
+                    if (g_exp_phase == 1) return;
+                    launch_repack_down_512<true, false>(
+                        rp.mode, dim3(down_gx, total_gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.d_type, out,
+                        rep_sh.down, sh_hq, sh_out, n_tok, eff_sh_d_type);
+                    check("native_expert_grouped_sh9_hip/repack down");
+                    return;
+                }
+                if (g_exp_phase != 2) {
+                    launch_repack_gu_swiglu_2048<true, true>(
+                        rp.mode, dim3(16u, total_gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, hq,
+                        rep_sh.gate, rep_sh.up, sh_hq, n_tok, rp.arenas);
+                    check("native_expert_grouped_sh9_hip/repack gu");
+                    if (gy > 0) {
+                        launch_gu_swiglu_2048_exact<false, true>(
+                            dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq,
+                            nullptr, nullptr, nullptr, 0, rp.arenas);
+                        check("native_expert_grouped_sh9_hip/repack_fb gu");
+                    }
+                }
+                if (g_exp_phase == 1) return;
+                launch_repack_down_512<true, true>(
+                    rp.mode, dim3(down_gx, total_gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.d_type, out,
+                    rep_sh.down, sh_hq, sh_out, n_tok, eff_sh_d_type, rp.arenas);
+                check("native_expert_grouped_sh9_hip/repack down");
+                if (gy > 0) {
+                    launch_down_512_exact<false, true>(
+                        dim3(128u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out,
+                        nullptr, nullptr, nullptr, 0, rp.arenas);
+                    check("native_expert_grouped_sh9_hip/repack_fb down");
+                }
+                return;
+            } else {
+                if (gy <= 0) return;
+                const unsigned down_gx = repack_down_grid_x(rp.mode);
+                if (L.repack_hint > 0) {
+                    if (g_exp_phase != 2) {
+                        launch_repack_gu_swiglu_2048<false, false>(
+                            rp.mode, dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, hq,
+                            nullptr, nullptr, nullptr, 0);
+                        check("native_expert_grouped_sh9_hip/repack gu");
+                    }
+                    if (g_exp_phase == 1) return;
+                    launch_repack_down_512<false, false>(
+                        rp.mode, dim3(down_gx, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.d_type, out,
+                        nullptr, nullptr, nullptr, 0, L.d_type);
+                    check("native_expert_grouped_sh9_hip/repack down");
+                    return;
+                }
+                if (g_exp_phase != 2) {
+                    launch_repack_gu_swiglu_2048<false, true>(
+                        rp.mode, dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, hq,
+                        nullptr, nullptr, nullptr, 0, rp.arenas);
+                    check("native_expert_grouped_sh9_hip/repack gu");
+                    launch_gu_swiglu_2048_exact<false, true>(
+                        dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq,
+                        nullptr, nullptr, nullptr, 0, rp.arenas);
+                    check("native_expert_grouped_sh9_hip/repack_fb gu");
+                }
+                if (g_exp_phase == 1) return;
+                launch_repack_down_512<false, true>(
+                    rp.mode, dim3(down_gx, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L.d_type, out,
+                    nullptr, nullptr, nullptr, 0, L.d_type, rp.arenas);
+                check("native_expert_grouped_sh9_hip/repack down");
+                launch_down_512_exact<false, true>(
+                    dim3(128u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out,
+                    nullptr, nullptr, nullptr, 0, rp.arenas);
+                check("native_expert_grouped_sh9_hip/repack_fb down");
+                return;
+            }
+        }
+    }
+    if (!native_expert_sh9_exact_on()) {
+        std::fprintf(stderr, "native_expert_grouped_sh9_hip: SH9 exact mode not active\n");
+        std::exit(1);
+    }
+    const bool rdna2_opt = moe_rdna2_opt_on();
+    if (has_sh) {
+        const unsigned total_gy = (unsigned) (gy + 1);
+        if (g_exp_phase != 2) {
+            launch_gu_swiglu_2048_sh9_exact<true>(dim3(16u, total_gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, L,
+                                                  hq, sh_gate, sh_up, sh_hq, n_tok, rdna2_opt);
+            check("native_expert_grouped_sh9_hip/sh9_exact gu");
+        }
+        if (g_exp_phase == 1) return;
+        launch_down_512_sh9_exact<true>(dim3(128u, total_gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
+                                        out, sh_down, sh_hq, sh_out, n_tok, eff_sh_d_type, rdna2_opt);
+        check("native_expert_grouped_sh9_hip/sh9_exact down");
+    } else {
+        if (gy <= 0) return;
+        if (g_exp_phase != 2) {
+            launch_gu_swiglu_2048_sh9_exact<false>(dim3(16u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_tok, X, L,
+                                                   hq, nullptr, nullptr, nullptr, 0, rdna2_opt);
+            check("native_expert_grouped_sh9_hip/sh9_exact gu");
+        }
+        if (g_exp_phase == 1) return;
+        launch_down_512_sh9_exact<false>(dim3(128u, (unsigned) gy), s, grp_ptr, grp_start, n_groups, ent_dst, hq, L,
+                                         out, nullptr, nullptr, nullptr, 0, L.d_type, rdna2_opt);
+        check("native_expert_grouped_sh9_hip/sh9_exact down");
+    }
+#else
+    (void) L; (void) grp_ptr; (void) grp_start; (void) n_groups; (void) ent_dst; (void) ent_tok;
+    (void) cap_groups; (void) cap_entries; (void) x_q8_1; (void) scratch; (void) out;
+    (void) sh_gate; (void) sh_up; (void) sh_down; (void) sh_out; (void) n_tok; (void) stream; (void) grid_groups;
+    (void) sh_d_type;
+    std::fprintf(stderr, "native_expert_grouped_sh9_hip: HIP Wave32 only\n");
+    std::exit(1);
+#endif
+}
+
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+namespace {
+
+void run_repack_self_test_once(int dev, int mode) {
+    {
+        std::lock_guard<std::mutex> lk(g_repack_mu);
+        if (g_repack_selftest_done[{dev, mode}]) return;
+    }
+
+    int prev_dev = dev;
+    (void) cudaGetDevice(&prev_dev);
+    if (prev_dev != dev && cudaSetDevice(dev) != cudaSuccess) {
+        std::fprintf(stderr, "repack self-test: cudaSetDevice(%d) failed\n", dev);
+        std::exit(1);
+    }
+
+    auto restore_dev = [&] {
+        if (prev_dev != dev) (void) cudaSetDevice(prev_dev);
+    };
+
+    const size_t raw_q4k_slot = (size_t) strata::core::repack::kRawSlotQ4KBytes;
+    const size_t raw_q6k_slot = (size_t) strata::core::repack::kRawSlotQ6KBytes;
+    const size_t rep_q4k_slot = (size_t) strata::core::repack::kRepackSlotQ4KBytes;
+    const size_t rep_q6k_slot = (size_t) strata::core::repack::kRepackSlotQ6KBytes;
+    const size_t off_rep6 = (rep_q4k_slot + 255u) & ~(size_t) 255u;
+
+    std::vector<uint8_t> h_raw_q4(raw_q4k_slot), h_raw_q6(raw_q6k_slot), h_round(raw_q6k_slot);
+    std::vector<uint8_t> h_sh_raw12(raw_q4k_slot), h_sh_raw14(raw_q6k_slot);
+
+    auto fill_q4k = [](uint8_t* p, size_t nblocks, uint32_t seed) {
+        uint32_t s = seed;
+        auto rng = [&] { s = s * 1664525u + 1013904223u; return s; };
+        for (size_t b = 0; b < nblocks; ++b) {
+            uint8_t* blk = p + b * 144u;
+            const uint16_t d = (uint16_t) (0x2400u + (rng() & 0x0FFFu));
+            const uint16_t dmin = (uint16_t) (0x2000u + (rng() & 0x0FFFu));
+            std::memcpy(blk + 0, &d, 2);
+            std::memcpy(blk + 2, &dmin, 2);
+            for (int i = 4; i < 144; ++i) blk[i] = (uint8_t) (rng() >> 24);
+        }
+    };
+    auto fill_q6k = [](uint8_t* p, size_t nblocks, uint32_t seed) {
+        uint32_t s = seed;
+        auto rng = [&] { s = s * 1664525u + 1013904223u; return s; };
+        for (size_t b = 0; b < nblocks; ++b) {
+            uint8_t* blk = p + b * 210u;
+            for (int i = 0; i < 208; ++i) blk[i] = (uint8_t) (rng() >> 24);
+            const uint16_t d = (uint16_t) (0x2400u + (rng() & 0x0FFFu));
+            std::memcpy(blk + 208, &d, 2);
+        }
+    };
+
+    fill_q4k(h_raw_q4.data(), 4096u * 3u, 0x13572468u);
+    std::memcpy(h_raw_q6.data(), h_raw_q4.data(), (size_t) (2ull * strata::core::repack::kRawQ4K2048Mat));
+    fill_q6k(h_raw_q6.data() + (size_t) (2ull * strata::core::repack::kRawQ4K2048Mat), 4096u, 0x9ABCDEF0u);
+
+    fill_q4k(h_sh_raw12.data(), 4096u * 3u, 0x369CF147u);
+    fill_q4k(h_sh_raw14.data(), 4096u * 2u, 0x24681357u);
+    fill_q6k(h_sh_raw14.data() + (size_t) (2ull * strata::core::repack::kRawQ4K2048Mat), 4096u, 0x0FEDCBA9u);
+
+    constexpr int kNT = 5;
+    std::vector<block_q8_1> h_x((size_t) kNT * 64u);
+    {
+        uint32_t s = 0xCAFEBABEu;
+        auto rng = [&] { s = s * 1664525u + 1013904223u; return s; };
+        for (size_t i = 0; i < h_x.size(); ++i) {
+            const float fscale = 0.015f + 0.002f * (float) (rng() & 15u);
+            int sumi = 0;
+            for (int q = 0; q < 32; ++q) {
+                const int8_t val = (int8_t) (((int) (rng() >> 25)) - 64);
+                h_x[i].qs[q] = val;
+                sumi += (int) val;
+            }
+            const __half hd = __float2half(fscale);
+            const __half hs = __float2half((float) sumi * fscale);
+            uint16_t raw[2];
+            std::memcpy(&raw[0], &hd, 2);
+            std::memcpy(&raw[1], &hs, 2);
+            std::memcpy(&h_x[i].ds, raw, 4);
+        }
+    }
+
+    uint8_t* d_raw4 = nullptr, *d_raw6 = nullptr, *d_rep_arena = nullptr, *d_round = nullptr;
+    uint8_t* d_sh_raw12 = nullptr, *d_sh_rep12 = nullptr, *d_sh_raw14 = nullptr, *d_sh_rep14 = nullptr;
+    uint8_t* d_scratch_r = nullptr;
+    block_q8_1* d_x = nullptr, *d_hq_o = nullptr, *d_hq_r = nullptr, *d_sh_hq_o = nullptr, *d_sh_hq_r = nullptr;
+    float* d_out_o = nullptr, *d_out_r = nullptr, *d_sh_out_o = nullptr, *d_sh_out_r = nullptr;
+    unsigned long long* d_grp_ptr_o = nullptr, *d_grp_ptr_r = nullptr;
+    int32_t* d_grp_start = nullptr, *d_n_groups = nullptr, *d_ent = nullptr;
+
+    auto ck = [&](cudaError_t err, const char* msg) {
+        if (err != cudaSuccess) {
+            std::fprintf(stderr, "repack self-test %s: %s\n", msg, cudaGetErrorString(err));
+            std::exit(1);
+        }
+    };
+
+    ck(cudaMalloc(&d_raw4, raw_q4k_slot), "malloc raw4");
+    ck(cudaMalloc(&d_raw6, raw_q6k_slot), "malloc raw6");
+    ck(cudaMalloc(&d_rep_arena, off_rep6 + rep_q6k_slot), "malloc rep_arena");
+    uint8_t* const d_rep4 = d_rep_arena;
+    uint8_t* const d_rep6 = d_rep_arena + off_rep6;
+    ck(cudaMalloc(&d_round, raw_q6k_slot), "malloc round");
+    ck(cudaMalloc(&d_sh_raw12, raw_q4k_slot), "malloc sh_raw12");
+    ck(cudaMalloc(&d_sh_rep12, rep_q4k_slot), "malloc sh_rep12");
+    ck(cudaMalloc(&d_sh_raw14, raw_q6k_slot), "malloc sh_raw14");
+    ck(cudaMalloc(&d_sh_rep14, rep_q6k_slot), "malloc sh_rep14");
+    ck(cudaMalloc(&d_scratch_r, 65536u), "malloc scratch_r");
+    ck(cudaMalloc(&d_x, (size_t) kNT * 64u * sizeof(block_q8_1)), "malloc x");
+    ck(cudaMalloc(&d_hq_o, (size_t) kNT * 16u * sizeof(block_q8_1)), "malloc hq_o");
+    ck(cudaMalloc(&d_hq_r, (size_t) kNT * 16u * sizeof(block_q8_1)), "malloc hq_r");
+    ck(cudaMalloc(&d_sh_hq_o, (size_t) kNT * 16u * sizeof(block_q8_1)), "malloc sh_hq_o");
+    ck(cudaMalloc(&d_sh_hq_r, (size_t) kNT * 16u * sizeof(block_q8_1)), "malloc sh_hq_r");
+    ck(cudaMalloc(&d_out_o, (size_t) kNT * 2048u * sizeof(float)), "malloc out_o");
+    ck(cudaMalloc(&d_out_r, (size_t) kNT * 2048u * sizeof(float)), "malloc out_r");
+    ck(cudaMalloc(&d_sh_out_o, (size_t) kNT * 2048u * sizeof(float)), "malloc sh_out_o");
+    ck(cudaMalloc(&d_sh_out_r, (size_t) kNT * 2048u * sizeof(float)), "malloc sh_out_r");
+    ck(cudaMalloc(&d_grp_ptr_o, 2u * sizeof(unsigned long long)), "malloc gp_o");
+    ck(cudaMalloc(&d_grp_ptr_r, 2u * sizeof(unsigned long long)), "malloc gp_r");
+    ck(cudaMalloc(&d_grp_start, 3u * sizeof(int32_t)), "malloc gs");
+    ck(cudaMalloc(&d_n_groups, sizeof(int32_t)), "malloc ng");
+    ck(cudaMalloc(&d_ent, (size_t) kNT * sizeof(int32_t)), "malloc ent");
+
+    ck(cudaMemcpy(d_raw4, h_raw_q4.data(), raw_q4k_slot, cudaMemcpyHostToDevice), "H2D raw4");
+    ck(cudaMemcpy(d_raw6, h_raw_q6.data(), raw_q6k_slot, cudaMemcpyHostToDevice), "H2D raw6");
+    ck(cudaMemcpy(d_sh_raw12, h_sh_raw12.data(), raw_q4k_slot, cudaMemcpyHostToDevice), "H2D sh_raw12");
+    ck(cudaMemcpy(d_sh_raw14, h_sh_raw14.data(), raw_q6k_slot, cudaMemcpyHostToDevice), "H2D sh_raw14");
+    ck(cudaMemcpy(d_x, h_x.data(), (size_t) kNT * 64u * sizeof(block_q8_1), cudaMemcpyHostToDevice), "H2D x");
+    const int32_t h_ent[kNT] = {0, 1, 2, 3, 4};
+    ck(cudaMemcpy(d_ent, h_ent, sizeof(h_ent), cudaMemcpyHostToDevice), "H2D ent");
+
+    cudaStream_t st = nullptr;
+    ck(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking), "create stream");
+
+    if (!repack_expert_slot(mode, 12, 12, 2048, 512, d_raw4, d_rep4, st) ||
+        !unrepack_expert_slot(mode, 12, 12, 2048, 512, d_rep4, d_round, st)) {
+        std::fprintf(stderr, "repack self-test: Q4K repack/unrepack launch failed\n");
+        std::exit(1);
+    }
+    ck(cudaStreamSynchronize(st), "sync q4k roundtrip");
+    ck(cudaMemcpy(h_round.data(), d_round, raw_q4k_slot, cudaMemcpyDeviceToHost), "D2H round4");
+    if (std::memcmp(h_raw_q4.data(), h_round.data(), raw_q4k_slot) != 0) {
+        std::fprintf(stderr, "repack self-test FAIL: Q4_K round-trip mismatch\n");
+        std::exit(1);
+    }
+
+    if (!repack_expert_slot(mode, 12, 14, 2048, 512, d_raw6, d_rep6, st) ||
+        !unrepack_expert_slot(mode, 12, 14, 2048, 512, d_rep6, d_round, st)) {
+        std::fprintf(stderr, "repack self-test: Q6K repack/unrepack launch failed\n");
+        std::exit(1);
+    }
+    ck(cudaStreamSynchronize(st), "sync q6k roundtrip");
+    ck(cudaMemcpy(h_round.data(), d_round, raw_q6k_slot, cudaMemcpyDeviceToHost), "D2H round6");
+    if (std::memcmp(h_raw_q6.data(), h_round.data(), raw_q6k_slot) != 0) {
+        std::fprintf(stderr, "repack self-test FAIL: Q6_K round-trip mismatch\n");
+        std::exit(1);
+    }
+
+    if (!repack_expert_slot(mode, 12, 12, 2048, 512, d_sh_raw12, d_sh_rep12, st) ||
+        !repack_expert_slot(mode, 12, 14, 2048, 512, d_sh_raw14, d_sh_rep14, st)) {
+        std::fprintf(stderr, "repack self-test: SH9 repack failed\n");
+        std::exit(1);
+    }
+    ck(cudaStreamSynchronize(st), "sync sh_rep");
+
+    const uint8_t* const sh12_gate_raw = d_sh_raw12;
+    const uint8_t* const sh12_up_raw   = d_sh_raw12 + (size_t) strata::core::repack::kRawQ4K2048Mat;
+    const uint8_t* const sh12_down_raw = d_sh_raw12 + (size_t) (2ull * strata::core::repack::kRawQ4K2048Mat);
+    const uint8_t* const sh12_gate_rep = d_sh_rep12;
+    const uint8_t* const sh12_up_rep   = d_sh_rep12 + (size_t) strata::core::repack::kRepackQ4KMatBytes;
+    const uint8_t* const sh12_down_rep = d_sh_rep12 + (size_t) (2ull * strata::core::repack::kRepackQ4KMatBytes);
+
+    const uint8_t* const sh14_gate_raw = d_sh_raw14;
+    const uint8_t* const sh14_up_raw   = d_sh_raw14 + (size_t) strata::core::repack::kRawQ4K2048Mat;
+    const uint8_t* const sh14_down_raw = d_sh_raw14 + (size_t) (2ull * strata::core::repack::kRawQ4K2048Mat);
+    const uint8_t* const sh14_gate_rep = d_sh_rep14;
+    const uint8_t* const sh14_up_rep   = d_sh_rep14 + (size_t) strata::core::repack::kRepackQ4KMatBytes;
+    const uint8_t* const sh14_down_rep = d_sh_rep14 + (size_t) (2ull * strata::core::repack::kRepackQ4KMatBytes);
+
+    std::vector<uint8_t> h_hq_o((size_t) kNT * 16u * sizeof(block_q8_1));
+    std::vector<uint8_t> h_hq_r((size_t) kNT * 16u * sizeof(block_q8_1));
+    std::vector<uint8_t> h_out_o((size_t) kNT * 2048u * sizeof(float));
+    std::vector<uint8_t> h_out_r((size_t) kNT * 2048u * sizeof(float));
+
+    const RepackArenaArgs empty_arenas{};
+    const int32_t h_ng1 = 1;
+    ck(cudaMemcpy(d_n_groups, &h_ng1, sizeof(int32_t), cudaMemcpyHostToDevice), "H2D ng1");
+
+    for (int d_type : {12, 14}) {
+        const unsigned long long gp_o = (unsigned long long) (uintptr_t) (d_type == 12 ? d_raw4 : d_raw6);
+        const unsigned long long gp_r = (unsigned long long) (uintptr_t) (d_type == 12 ? d_rep4 : d_rep6);
+        ck(cudaMemcpy(d_grp_ptr_o, &gp_o, sizeof(gp_o), cudaMemcpyHostToDevice), "H2D gp_o");
+        ck(cudaMemcpy(d_grp_ptr_r, &gp_r, sizeof(gp_r), cudaMemcpyHostToDevice), "H2D gp_r");
+        const NativeExpertLayout L = native_expert_layout(12, d_type, 2048, 512);
+
+        for (int nc : {1, 2, 3, 4, 5}) {
+            const int32_t gs[2] = {0, nc};
+            ck(cudaMemcpy(d_grp_start, gs, sizeof(gs), cudaMemcpyHostToDevice), "H2D gs");
+
+            const size_t hq_sz = (size_t) nc * 16u * sizeof(block_q8_1);
+            const size_t out_sz = (size_t) nc * 2048u * sizeof(float);
+
+            ck(cudaMemsetAsync(d_hq_r, 0, hq_sz, st), "memset hq_r routed");
+            ck(cudaMemsetAsync(d_out_r, 0, out_sz, st), "memset out_r routed");
+            native_gu_swiglu_2048_kernel<12, false, false, false><<<dim3(16u, 1u), 512, 0, st>>>(
+                d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_x, L, d_hq_o, nullptr, nullptr, nullptr, 0);
+            launch_repack_gu_swiglu_2048<false, false>(
+                mode, dim3(16u, 1u), st, d_grp_ptr_r, d_grp_start, d_n_groups, d_ent, d_x, d_hq_r,
+                nullptr, nullptr, nullptr, 0, empty_arenas);
+            if (d_type == 12) {
+                native_down_multi_kernel<12, true, false, false, false, 12, true><<<dim3(128u, 1u), 256, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o, nullptr, nullptr, nullptr, 0, 0);
+            } else {
+                native_down_multi_kernel<14, true, false, false, false, 14, true><<<dim3(128u, 1u), 256, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o, nullptr, nullptr, nullptr, 0, 0);
+            }
+            launch_repack_down_512<false, false>(
+                mode, dim3(repack_down_grid_x(mode), 1u), st, d_grp_ptr_r, d_grp_start, d_n_groups, d_ent, d_hq_r, d_type, d_out_r,
+                nullptr, nullptr, nullptr, 0, d_type, empty_arenas);
+            ck(cudaStreamSynchronize(st), "sync selftest routed");
+
+            ck(cudaMemcpy(h_hq_o.data(), d_hq_o, hq_sz, cudaMemcpyDeviceToHost), "D2H hq_o");
+            ck(cudaMemcpy(h_hq_r.data(), d_hq_r, hq_sz, cudaMemcpyDeviceToHost), "D2H hq_r");
+            if (std::memcmp(h_hq_o.data(), h_hq_r.data(), hq_sz) != 0) {
+                std::fprintf(stderr, "repack self-test FAIL: routed GU q8_1 mismatch (dev=%d mode=%d d=%d nc=%d)\n",
+                             dev, mode, d_type, nc);
+                std::exit(1);
+            }
+            ck(cudaMemcpy(h_out_o.data(), d_out_o, out_sz, cudaMemcpyDeviceToHost), "D2H out_o");
+            ck(cudaMemcpy(h_out_r.data(), d_out_r, out_sz, cudaMemcpyDeviceToHost), "D2H out_r");
+            if (std::memcmp(h_out_o.data(), h_out_r.data(), out_sz) != 0) {
+                std::fprintf(stderr, "repack self-test FAIL: routed Down float mismatch (dev=%d mode=%d d=%d nc=%d)\n",
+                             dev, mode, d_type, nc);
+                std::exit(1);
+            }
+
+            const unsigned sh_slots = repack_sh9_slots(mode, nc);
+            for (int sh_td : {12, 14}) {
+                const uint8_t* const sg_raw = (sh_td == 12) ? sh12_gate_raw : sh14_gate_raw;
+                const uint8_t* const su_raw = (sh_td == 12) ? sh12_up_raw   : sh14_up_raw;
+                const uint8_t* const sd_raw = (sh_td == 12) ? sh12_down_raw : sh14_down_raw;
+                const uint8_t* const sg_rep = (sh_td == 12) ? sh12_gate_rep : sh14_gate_rep;
+                const uint8_t* const su_rep = (sh_td == 12) ? sh12_up_rep   : sh14_up_rep;
+                const uint8_t* const sd_rep = (sh_td == 12) ? sh12_down_rep : sh14_down_rep;
+                const size_t sh_d_row = (size_t) iq_row_bytes(sh_td, 512);
+
+                ck(cudaMemsetAsync(d_hq_r, 0, hq_sz, st), "memset hq_r sh9");
+                ck(cudaMemsetAsync(d_sh_hq_r, 0, hq_sz, st), "memset sh_hq_r sh9");
+                ck(cudaMemsetAsync(d_out_r, 0, out_sz, st), "memset out_r sh9");
+                ck(cudaMemsetAsync(d_sh_out_r, 0, out_sz, st), "memset sh_out_r sh9");
+                native_gu_swiglu_2048_kernel<12, false, true, false><<<dim3(16u, 2u), 512, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_x, L, d_hq_o,
+                    sg_raw, su_raw, d_sh_hq_o, nc);
+                launch_repack_gu_swiglu_2048<true, false>(
+                    mode, dim3(16u, 1u + sh_slots), st, d_grp_ptr_r, d_grp_start, d_n_groups, d_ent, d_x, d_hq_r,
+                    sg_rep, su_rep, d_sh_hq_r, nc, empty_arenas);
+                if (d_type == 12 && sh_td == 12) {
+                    native_down_multi_kernel<12, true, false, true, false, 12, true><<<dim3(128u, 2u), 256, 0, st>>>(
+                        d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                        sd_raw, d_sh_hq_o, d_sh_out_o, nc, sh_d_row);
+                } else if (d_type == 12 && sh_td == 14) {
+                    native_down_multi_kernel<12, true, false, true, false, 14, true><<<dim3(128u, 2u), 256, 0, st>>>(
+                        d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                        sd_raw, d_sh_hq_o, d_sh_out_o, nc, sh_d_row);
+                } else if (d_type == 14 && sh_td == 12) {
+                    native_down_multi_kernel<14, true, false, true, false, 12, true><<<dim3(128u, 2u), 256, 0, st>>>(
+                        d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                        sd_raw, d_sh_hq_o, d_sh_out_o, nc, sh_d_row);
+                } else {
+                    native_down_multi_kernel<14, true, false, true, false, 14, true><<<dim3(128u, 2u), 256, 0, st>>>(
+                        d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                        sd_raw, d_sh_hq_o, d_sh_out_o, nc, sh_d_row);
+                }
+                launch_repack_down_512<true, false>(
+                    mode, dim3(repack_down_grid_x(mode), 1u + sh_slots), st, d_grp_ptr_r, d_grp_start, d_n_groups, d_ent, d_hq_r, d_type, d_out_r,
+                    sd_rep, d_sh_hq_r, d_sh_out_r, nc, sh_td, empty_arenas);
+                ck(cudaStreamSynchronize(st), "sync selftest sh9");
+
+                ck(cudaMemcpy(h_hq_o.data(), d_sh_hq_o, hq_sz, cudaMemcpyDeviceToHost), "D2H sh_hq_o");
+                ck(cudaMemcpy(h_hq_r.data(), d_sh_hq_r, hq_sz, cudaMemcpyDeviceToHost), "D2H sh_hq_r");
+                if (std::memcmp(h_hq_o.data(), h_hq_r.data(), hq_sz) != 0) {
+                    std::fprintf(stderr, "repack self-test FAIL: SH9 GU q8_1 mismatch (dev=%d mode=%d d=%d sh=%d nc=%d)\n",
+                                 dev, mode, d_type, sh_td, nc);
+                    std::exit(1);
+                }
+                ck(cudaMemcpy(h_out_o.data(), d_sh_out_o, out_sz, cudaMemcpyDeviceToHost), "D2H sh_out_o");
+                ck(cudaMemcpy(h_out_r.data(), d_sh_out_r, out_sz, cudaMemcpyDeviceToHost), "D2H sh_out_r");
+                if (std::memcmp(h_out_o.data(), h_out_r.data(), out_sz) != 0) {
+                    std::fprintf(stderr, "repack self-test FAIL: SH9 Down float mismatch (dev=%d mode=%d d=%d sh=%d nc=%d)\n",
+                                 dev, mode, d_type, sh_td, nc);
+                    std::exit(1);
+                }
+                ck(cudaMemcpy(h_out_o.data(), d_out_o, out_sz, cudaMemcpyDeviceToHost), "D2H sh_routed_out_o");
+                ck(cudaMemcpy(h_out_r.data(), d_out_r, out_sz, cudaMemcpyDeviceToHost), "D2H sh_routed_out_r");
+                if (std::memcmp(h_out_o.data(), h_out_r.data(), out_sz) != 0) {
+                    std::fprintf(stderr, "repack self-test FAIL: SH9 routed Down float mismatch (dev=%d mode=%d d=%d sh=%d nc=%d)\n",
+                                 dev, mode, d_type, sh_td, nc);
+                    std::exit(1);
+                }
+            }
+        }
+    }
+
+    const uint64_t arena_begin = (uint64_t) (uintptr_t) d_rep_arena;
+    const uint64_t arena_end = arena_begin + (uint64_t) (off_rep6 + rep_q6k_slot);
+    {
+        std::lock_guard<std::mutex> lk(g_repack_mu);
+        g_repack_arenas.push_back(RepackArenaRec{d_rep_arena, arena_begin, arena_end, arena_end, mode, dev});
+        g_repack_arena_count.store((int) g_repack_arenas.size(), std::memory_order_release);
+    }
+    auto cleanup_test_arena = [&] {
+        std::vector<uint8_t*> to_free;
+        {
+            std::lock_guard<std::mutex> lk(g_repack_mu);
+            for (auto it = g_repack_arenas.begin(); it != g_repack_arenas.end();) {
+                if (it->base == d_rep_arena) it = g_repack_arenas.erase(it);
+                else ++it;
+            }
+            g_repack_arena_count.store((int) g_repack_arenas.size(), std::memory_order_release);
+            for (auto it = g_repack_sh9_cache.begin(); it != g_repack_sh9_cache.end();) {
+                if (it->first.device == dev &&
+                    (it->first.sh_gate == sh12_gate_raw || it->first.sh_gate == sh14_gate_raw)) {
+                    to_free.push_back(it->second.dev);
+                    it = g_repack_sh9_cache.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (uint8_t* p : to_free) {
+            if (p) cudaFree(p);
+        }
+    };
+
+    const int32_t h_ng2 = 2;
+    const int32_t gs2[3] = {0, 2, kNT};
+    ck(cudaMemcpy(d_n_groups, &h_ng2, sizeof(int32_t), cudaMemcpyHostToDevice), "H2D ng2");
+    ck(cudaMemcpy(d_grp_start, gs2, sizeof(gs2), cudaMemcpyHostToDevice), "H2D gs2");
+    const size_t out_sz5 = (size_t) kNT * 2048u * sizeof(float);
+
+    for (int d_type : {12, 14}) {
+        uint8_t* const raw_b = (d_type == 12) ? d_raw4 : d_raw6;
+        uint8_t* const rep_b = (d_type == 12) ? d_rep4 : d_rep6;
+        const size_t raw_sz = (d_type == 12) ? raw_q4k_slot : raw_q6k_slot;
+        const NativeExpertLayout L = native_expert_layout(12, d_type, 2048, 512);
+
+        const unsigned long long gp_raw[2] = {
+            (unsigned long long) (uintptr_t) raw_b,
+            (unsigned long long) (uintptr_t) raw_b
+        };
+        const unsigned long long gp_mix[2] = {
+            (unsigned long long) (uintptr_t) rep_b,
+            (unsigned long long) (uintptr_t) raw_b
+        };
+        ck(cudaMemcpy(d_grp_ptr_o, gp_raw, sizeof(gp_raw), cudaMemcpyHostToDevice), "H2D gp_raw");
+        ck(cudaMemcpy(d_grp_ptr_r, gp_mix, sizeof(gp_mix), cudaMemcpyHostToDevice), "H2D gp_mix");
+
+        ck(cudaMemsetAsync(d_round, 0, raw_sz, st), "memset round");
+        const uint8_t* in_blobs[2] = {rep_b, raw_b};
+        const uint8_t* out_blobs[2] = {nullptr, nullptr};
+        if (!unrepack_blobs_to_gguf(12, d_type, 2048, 512, in_blobs, out_blobs, 2, d_round, raw_sz, st) ||
+            out_blobs[0] != d_round || out_blobs[1] != raw_b) {
+            std::fprintf(stderr, "repack self-test FAIL: unrepack_blobs_to_gguf returned unexpected pointers (d=%d)\n",
+                         d_type);
+            cleanup_test_arena();
+            std::exit(1);
+        }
+        ck(cudaStreamSynchronize(st), "sync unrepack_blobs_to_gguf");
+        ck(cudaMemcpy(h_round.data(), d_round, raw_sz, cudaMemcpyDeviceToHost), "D2H unrepack_blobs");
+        const uint8_t* const expected_raw = (d_type == 12) ? h_raw_q4.data() : h_raw_q6.data();
+        if (std::memcmp(expected_raw, h_round.data(), raw_sz) != 0) {
+            std::fprintf(stderr, "repack self-test FAIL: unrepack_blobs_to_gguf mismatch (dev=%d mode=%d d=%d)\n",
+                         dev, mode, d_type);
+            cleanup_test_arena();
+            std::exit(1);
+        }
+
+        if (!g_grouped_v1 && !g_old_kernels && g_exp_mode < 0 && g_exp_phase == 0) {
+            native_gu_swiglu_2048_kernel<12, false, false, false><<<dim3(16u, 2u), 512, 0, st>>>(
+                d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_x, L, d_hq_o, nullptr, nullptr, nullptr, 0);
+            if (d_type == 12) {
+                native_down_multi_kernel<12, true, false, false, false, 12, true><<<dim3(128u, 2u), 256, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o, nullptr, nullptr, nullptr, 0, 0);
+            } else {
+                native_down_multi_kernel<14, true, false, false, false, 14, true><<<dim3(128u, 2u), 256, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o, nullptr, nullptr, nullptr, 0, 0);
+            }
+            ck(cudaStreamSynchronize(st), "sync disp ref");
+            ck(cudaMemcpy(h_out_o.data(), d_out_o, out_sz5, cudaMemcpyDeviceToHost), "D2H disp out_o");
+
+            ck(cudaMemsetAsync(d_out_r, 0, out_sz5, st), "memset out_r nonarena");
+            native_expert_grouped(L, d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_ent, 2, kNT,
+                                  d_x, d_scratch_r, d_out_r, st, 0);
+            ck(cudaStreamSynchronize(st), "sync disp nonarena");
+            ck(cudaMemcpy(h_out_r.data(), d_out_r, out_sz5, cudaMemcpyDeviceToHost), "D2H disp nonarena");
+            if (std::memcmp(h_out_o.data(), h_out_r.data(), out_sz5) != 0) {
+                std::fprintf(stderr, "repack self-test FAIL: non-arena grid_groups=0 mismatch (dev=%d mode=%d d=%d)\n",
+                             dev, mode, d_type);
+                cleanup_test_arena();
+                std::exit(1);
+            }
+
+            for (int64_t gg : {int64_t(0), int64_t(1)}) {
+                ck(cudaMemsetAsync(d_out_r, 0, out_sz5, st), "memset out_r mixed");
+                native_expert_grouped(L, d_grp_ptr_r, d_grp_start, d_n_groups, d_ent, d_ent, 2, kNT,
+                                      d_x, d_scratch_r, d_out_r, st, gg);
+                ck(cudaStreamSynchronize(st), "sync disp mixed");
+                ck(cudaMemcpy(h_out_r.data(), d_out_r, out_sz5, cudaMemcpyDeviceToHost), "D2H disp mixed");
+                if (std::memcmp(h_out_o.data(), h_out_r.data(), out_sz5) != 0) {
+                    std::fprintf(stderr, "repack self-test FAIL: mixed [rep,raw] gg=%lld mismatch (dev=%d mode=%d d=%d)\n",
+                                 (long long) gg, dev, mode, d_type);
+                    cleanup_test_arena();
+                    std::exit(1);
+                }
+            }
+
+            const int sh_td = d_type;
+            const uint8_t* const sg_raw = (sh_td == 12) ? sh12_gate_raw : sh14_gate_raw;
+            const uint8_t* const su_raw = (sh_td == 12) ? sh12_up_raw   : sh14_up_raw;
+            const uint8_t* const sd_raw = (sh_td == 12) ? sh12_down_raw : sh14_down_raw;
+            const size_t sh_d_row = (size_t) iq_row_bytes(sh_td, 512);
+
+            NativeExpertLayout L_cap = L;
+            L_cap.repack_hint = 1;
+            prepare_expert_sh9_repack(L_cap, sg_raw, su_raw, sd_raw, sh_td, st);
+
+            {
+                constexpr int kShLow = 3;
+                const size_t sh_low_sz = (size_t) kShLow * 2048u * sizeof(float);
+                native_gu_swiglu_2048_kernel<12, false, true, false><<<dim3(16u, 3u), 512, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_x, L, d_hq_o,
+                    sg_raw, su_raw, d_sh_hq_o, kShLow);
+                if (d_type == 12) {
+                    native_down_multi_kernel<12, true, false, true, false, 12, true><<<dim3(128u, 3u), 256, 0, st>>>(
+                        d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                        sd_raw, d_sh_hq_o, d_sh_out_o, kShLow, sh_d_row);
+                } else {
+                    native_down_multi_kernel<14, true, false, true, false, 14, true><<<dim3(128u, 3u), 256, 0, st>>>(
+                        d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                        sd_raw, d_sh_hq_o, d_sh_out_o, kShLow, sh_d_row);
+                }
+                ck(cudaStreamSynchronize(st), "sync sh_low ref");
+                std::vector<uint8_t> h_sh_low_ref(sh_low_sz);
+                ck(cudaMemcpy(h_sh_low_ref.data(), d_sh_out_o, sh_low_sz, cudaMemcpyDeviceToHost), "D2H sh_low ref");
+
+                for (int64_t gg : {int64_t(0), int64_t(1)}) {
+                    ck(cudaMemsetAsync(d_out_r, 0, out_sz5, st), "memset out_r sh_low");
+                    ck(cudaMemsetAsync(d_sh_out_r, 0, sh_low_sz, st), "memset sh_out_r sh_low");
+                    native_expert_grouped_sh9_hip(L, d_grp_ptr_r, d_grp_start, d_n_groups, d_ent, d_ent, 2, kNT,
+                                                  d_x, d_scratch_r, d_out_r, sg_raw, su_raw, sd_raw, d_sh_out_r,
+                                                  kShLow, st, gg, sh_td);
+                    ck(cudaStreamSynchronize(st), "sync sh_low disp");
+                    ck(cudaMemcpy(h_out_r.data(), d_out_r, out_sz5, cudaMemcpyDeviceToHost), "D2H sh_low routed");
+                    if (std::memcmp(h_out_o.data(), h_out_r.data(), out_sz5) != 0) {
+                        std::fprintf(stderr, "repack self-test FAIL: sh_low gg=%lld routed mismatch (dev=%d mode=%d d=%d sh=%d)\n",
+                                     (long long) gg, dev, mode, d_type, sh_td);
+                        cleanup_test_arena();
+                        std::exit(1);
+                    }
+                    ck(cudaMemcpy(h_out_r.data(), d_sh_out_r, sh_low_sz, cudaMemcpyDeviceToHost), "D2H sh_low sh_out");
+                    if (std::memcmp(h_sh_low_ref.data(), h_out_r.data(), sh_low_sz) != 0) {
+                        std::fprintf(stderr, "repack self-test FAIL: sh_low gg=%lld SH9 mismatch (dev=%d mode=%d d=%d sh=%d)\n",
+                                     (long long) gg, dev, mode, d_type, sh_td);
+                        cleanup_test_arena();
+                        std::exit(1);
+                    }
+                }
+            }
+
+            const unsigned long long gp_rep[2] = {
+                (unsigned long long) (uintptr_t) rep_b,
+                (unsigned long long) (uintptr_t) rep_b
+            };
+            ck(cudaMemcpy(d_grp_ptr_r, gp_rep, sizeof(gp_rep), cudaMemcpyHostToDevice), "H2D gp_rep");
+
+            native_gu_swiglu_2048_kernel<12, false, true, false><<<dim3(16u, 3u), 512, 0, st>>>(
+                d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_x, L, d_hq_o,
+                sg_raw, su_raw, d_sh_hq_o, kNT);
+            if (d_type == 12) {
+                native_down_multi_kernel<12, true, false, true, false, 12, true><<<dim3(128u, 3u), 256, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                    sd_raw, d_sh_hq_o, d_sh_out_o, kNT, sh_d_row);
+            } else {
+                native_down_multi_kernel<14, true, false, true, false, 14, true><<<dim3(128u, 3u), 256, 0, st>>>(
+                    d_grp_ptr_o, d_grp_start, d_n_groups, d_ent, d_hq_o, L, d_out_o,
+                    sd_raw, d_sh_hq_o, d_sh_out_o, kNT, sh_d_row);
+            }
+            ck(cudaStreamSynchronize(st), "sync graph ref");
+            ck(cudaMemcpy(h_out_o.data(), d_out_o, out_sz5, cudaMemcpyDeviceToHost), "D2H graph ref out");
+            std::vector<uint8_t> h_sh_ref(out_sz5);
+            ck(cudaMemcpy(h_sh_ref.data(), d_sh_out_o, out_sz5, cudaMemcpyDeviceToHost), "D2H graph ref sh_out");
+
+            cudaGraph_t cap_graph = nullptr;
+            cudaGraphExec_t cap_exec = nullptr;
+            ck(cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal), "graph begin capture");
+            native_expert_grouped_sh9_hip(L_cap, d_grp_ptr_r, d_grp_start, d_n_groups, d_ent, d_ent, 2, kNT,
+                                          d_x, d_scratch_r, d_out_r, sg_raw, su_raw, sd_raw, d_sh_out_r, kNT, st, 0, sh_td);
+            ck(cudaStreamEndCapture(st, &cap_graph), "graph end capture");
+            ck(cudaGraphInstantiate(&cap_exec, cap_graph, 0), "graph instantiate");
+
+            for (int replay = 0; replay < 2; ++replay) {
+                ck(cudaMemsetAsync(d_out_r, 0, out_sz5, st), "memset out_r graph");
+                ck(cudaMemsetAsync(d_sh_out_r, 0, out_sz5, st), "memset sh_out_r graph");
+                ck(cudaGraphLaunch(cap_exec, st), "graph launch");
+                ck(cudaStreamSynchronize(st), "graph launch sync");
+                ck(cudaMemcpy(h_out_r.data(), d_out_r, out_sz5, cudaMemcpyDeviceToHost), "D2H graph out_r");
+                if (std::memcmp(h_out_o.data(), h_out_r.data(), out_sz5) != 0) {
+                    std::fprintf(stderr, "repack self-test FAIL: graph replay=%d routed mismatch (dev=%d mode=%d d=%d sh=%d)\n",
+                                 replay, dev, mode, d_type, sh_td);
+                    cleanup_test_arena();
+                    std::exit(1);
+                }
+                ck(cudaMemcpy(h_out_r.data(), d_sh_out_r, out_sz5, cudaMemcpyDeviceToHost), "D2H graph sh_out_r");
+                if (std::memcmp(h_sh_ref.data(), h_out_r.data(), out_sz5) != 0) {
+                    std::fprintf(stderr, "repack self-test FAIL: graph replay=%d SH9 mismatch (dev=%d mode=%d d=%d sh=%d)\n",
+                                 replay, dev, mode, d_type, sh_td);
+                    cleanup_test_arena();
+                    std::exit(1);
+                }
+            }
+            ck(cudaGraphExecDestroy(cap_exec), "graph exec destroy");
+            ck(cudaGraphDestroy(cap_graph), "graph destroy");
+        }
+    }
+    cleanup_test_arena();
+
+    (void) cudaStreamDestroy(st);
+    cudaFree(d_raw4); cudaFree(d_raw6); cudaFree(d_rep_arena); cudaFree(d_round);
+    cudaFree(d_sh_raw12); cudaFree(d_sh_rep12); cudaFree(d_sh_raw14); cudaFree(d_sh_rep14);
+    cudaFree(d_scratch_r);
+    cudaFree(d_x); cudaFree(d_hq_o); cudaFree(d_hq_r); cudaFree(d_sh_hq_o); cudaFree(d_sh_hq_r);
+    cudaFree(d_out_o); cudaFree(d_out_r); cudaFree(d_sh_out_o); cudaFree(d_sh_out_r);
+    cudaFree(d_grp_ptr_o); cudaFree(d_grp_ptr_r);
+    cudaFree(d_grp_start); cudaFree(d_n_groups); cudaFree(d_ent);
+
+    {
+        std::lock_guard<std::mutex> lk(g_repack_mu);
+        g_repack_selftest_done[{dev, mode}] = true;
+    }
+    restore_dev();
+    std::fprintf(stderr, "strata repack[dev=%d mode=W32_TILED2]: GPU 0-ULP self-test (NC=1..5; SH9=12,14; disp/graph) 0-diff PASS\n", dev);
+}
+
+}  // namespace
+#endif  // defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+
+void register_expert_cache_repack(const void* base, size_t total_bytes, int repack_mode, int device) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!base || total_bytes == 0 || repack_mode != strata::core::repack::kW32Tiled2) {
+        return;
+    }
+    run_repack_self_test_once(device, repack_mode);
+    const uint64_t begin = (uint64_t) (uintptr_t) base;
+    const uint64_t end = begin + (uint64_t) total_bytes;
+    std::lock_guard<std::mutex> lk(g_repack_mu);
+    for (auto& r : g_repack_arenas) {
+        if (r.base == base) {
+            r.begin = begin;
+            r.end = end;
+            r.full_end = end;
+            r.mode = repack_mode;
+            r.device = device;
+            return;
+        }
+    }
+    g_repack_arenas.push_back(RepackArenaRec{base, begin, end, end, repack_mode, device});
+    g_repack_arena_count.store((int) g_repack_arenas.size(), std::memory_order_release);
+#else
+    (void) base; (void) total_bytes; (void) repack_mode; (void) device;
+#endif
+}
+
+void unregister_expert_cache_repack(const void* base) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!base) return;
+    std::vector<int> removed_devs;
+    std::vector<uint8_t*> to_free;
+    std::vector<int> to_free_devs;
+    {
+        std::lock_guard<std::mutex> lk(g_repack_mu);
+        for (auto it = g_repack_arenas.begin(); it != g_repack_arenas.end();) {
+            if (it->base == base) {
+                removed_devs.push_back(it->device);
+                it = g_repack_arenas.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        g_repack_arena_count.store((int) g_repack_arenas.size(), std::memory_order_release);
+        for (int dev : removed_devs) {
+            bool any_left = false;
+            for (const auto& r : g_repack_arenas) {
+                if (r.device == dev) { any_left = true; break; }
+            }
+            if (!any_left) {
+                for (auto it = g_repack_sh9_cache.begin(); it != g_repack_sh9_cache.end();) {
+                    if (it->first.device == dev) {
+                        to_free.push_back(it->second.dev);
+                        to_free_devs.push_back(dev);
+                        it = g_repack_sh9_cache.erase(it);
+                    } else {
+                        ++it;
+                    }
+                }
+            }
+        }
+    }
+    if (!to_free.empty()) {
+        int prev_dev = 0;
+        (void) cudaGetDevice(&prev_dev);
+        for (size_t i = 0; i < to_free.size(); ++i) {
+            if (to_free[i]) {
+                (void) cudaSetDevice(to_free_devs[i]);
+                (void) cudaFree(to_free[i]);
+            }
+        }
+        (void) cudaSetDevice(prev_dev);
+    }
+#else
+    (void) base;
+#endif
+}
+
+const void* set_expert_cache_repack_limit(const void* base, const void* limit) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (!base) return nullptr;
+    std::lock_guard<std::mutex> lk(g_repack_mu);
+    for (auto& r : g_repack_arenas) {
+        if (r.base == base) {
+            const void* prev = (const void*) (uintptr_t) r.end;
+            uint64_t lim = limit ? (uint64_t) (uintptr_t) limit : r.full_end;
+            if (lim < r.begin || lim > r.full_end) lim = r.full_end;
+            r.end = lim;
+            return prev;
+        }
+    }
+    return nullptr;
+#else
+    (void) base; (void) limit;
+    return nullptr;
+#endif
+}
+
+bool repack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                        const void* raw_dev, void* repacked_dev, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (repack_mode != strata::core::repack::kW32Tiled2 ||
+        !strata::core::repack::layer_supported(gu_type, d_type, n_embd, n_ff) ||
+        !raw_dev || !repacked_dev || raw_dev == repacked_dev) {
+        return false;
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const dim3 gr(128u, 3u);
+    if (d_type == strata::core::repack::kTypeQ6K) {
+        repack_expert_slot_kernel<strata::core::repack::kW32Tiled2, strata::core::repack::kTypeQ6K>
+            <<<gr, 256, 0, s>>>((const uint8_t*) raw_dev, (uint8_t*) repacked_dev);
+    } else {
+        repack_expert_slot_kernel<strata::core::repack::kW32Tiled2, strata::core::repack::kTypeQ4K>
+            <<<gr, 256, 0, s>>>((const uint8_t*) raw_dev, (uint8_t*) repacked_dev);
+    }
+    check("repack_expert_slot");
+    return true;
+#else
+    (void) repack_mode; (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+    (void) raw_dev; (void) repacked_dev; (void) stream;
+    return false;
+#endif
+}
+
+bool unrepack_expert_slot(int repack_mode, int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                          const void* repacked_dev, void* raw_dev, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (repack_mode != strata::core::repack::kW32Tiled2 ||
+        !strata::core::repack::layer_supported(gu_type, d_type, n_embd, n_ff) ||
+        !repacked_dev || !raw_dev || repacked_dev == raw_dev) {
+        return false;
+    }
+    cudaStream_t s = (cudaStream_t) stream;
+    const dim3 gr(128u, 3u);
+    if (d_type == strata::core::repack::kTypeQ6K) {
+        unrepack_expert_slot_kernel<strata::core::repack::kW32Tiled2, strata::core::repack::kTypeQ6K>
+            <<<gr, 256, 0, s>>>((const uint8_t*) repacked_dev, (uint8_t*) raw_dev);
+    } else {
+        unrepack_expert_slot_kernel<strata::core::repack::kW32Tiled2, strata::core::repack::kTypeQ4K>
+            <<<gr, 256, 0, s>>>((const uint8_t*) repacked_dev, (uint8_t*) raw_dev);
+    }
+    check("unrepack_expert_slot");
+    return true;
+#else
+    (void) repack_mode; (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+    (void) repacked_dev; (void) raw_dev; (void) stream;
+    return false;
+#endif
+}
+
+bool unrepack_blobs_to_gguf(int gu_type, int d_type, int64_t n_embd, int64_t n_ff,
+                            const uint8_t* const* in_blobs, const uint8_t** out_blobs, int count,
+                            void* scratch_dev, size_t scratch_bytes, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    if (count <= 0 || !in_blobs || !out_blobs) return false;
+    for (int i = 0; i < count; ++i) out_blobs[i] = in_blobs[i];
+    if (!strata::core::repack::layer_supported(gu_type, d_type, n_embd, n_ff) ||
+        g_repack_arena_count.load(std::memory_order_acquire) == 0) {
+        return false;
+    }
+    std::vector<uint8_t> hit_mode;
+    const int n_hits = find_repack_arena_modes_for_blobs(in_blobs, count, hit_mode);
+    if (n_hits == 0) return false;
+
+    const size_t raw_stride = (size_t) strata::core::repack::raw_slot_bytes(d_type);
+    if (!scratch_dev || scratch_bytes < (size_t) n_hits * raw_stride) {
+        std::fprintf(stderr, "unrepack_blobs_to_gguf: scratch too small (%zu < %zu)\n",
+                     scratch_bytes, (size_t) n_hits * raw_stride);
+        std::exit(1);
+    }
+
+    cudaStream_t s = (cudaStream_t) stream;
+    int slot_out = 0;
+    std::vector<uint8_t*> dst_of((size_t) count, nullptr);
+    for (int i = 0; i < count; ++i) {
+        if (hit_mode[(size_t) i] == 0) continue;
+        uint8_t* dst = (uint8_t*) scratch_dev + (size_t) slot_out * raw_stride;
+        dst_of[(size_t) i] = dst;
+        ++slot_out;
+    }
+
+    constexpr int mode = strata::core::repack::kW32Tiled2;
+    UnrepackPairs16 pairs{};
+    int batch_n = 0;
+    auto flush_batch = [&] {
+        if (batch_n <= 0) return;
+        const dim3 gr(128u, (unsigned) (3 * batch_n));
+        if (d_type == strata::core::repack::kTypeQ6K) {
+            unrepack_blobs_batch_kernel<mode, strata::core::repack::kTypeQ6K><<<gr, 256, 0, s>>>(pairs);
+        } else {
+            unrepack_blobs_batch_kernel<mode, strata::core::repack::kTypeQ4K><<<gr, 256, 0, s>>>(pairs);
+        }
+        check("unrepack_blobs_to_gguf");
+        batch_n = 0;
+    };
+    for (int i = 0; i < count; ++i) {
+        if ((int) hit_mode[(size_t) i] != mode) continue;
+        pairs.in[batch_n] = in_blobs[i];
+        pairs.out[batch_n] = dst_of[(size_t) i];
+        out_blobs[i] = dst_of[(size_t) i];
+        ++batch_n;
+        if (batch_n == 16) flush_batch();
+    }
+    flush_batch();
+    return true;
+#else
+    (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
+    (void) in_blobs; (void) out_blobs; (void) count; (void) scratch_dev; (void) scratch_bytes; (void) stream;
+    return false;
+#endif
+}
+
+void prepare_expert_sh9_repack(const NativeExpertLayout& L, const void* sh_gate, const void* sh_up,
+                               const void* sh_down, int sh_d_type, void* stream) {
+#if defined(__HIPCC__) && !defined(STRATA_HIP_GFX906)
+    const int eff_sh_d_type = (sh_d_type < 0) ? L.d_type : sh_d_type;
+    const RepackArenaQuery rp = query_repack_arenas_current(L);
+    if (rp.mode != 0 &&
+        (eff_sh_d_type == strata::core::repack::kTypeQ4K || eff_sh_d_type == strata::core::repack::kTypeQ6K) &&
+        sh_gate && sh_up && sh_down) {
+        int dev = 0;
+        if (cudaGetDevice(&dev) != cudaSuccess) return;
+        (void) ensure_sh9_repacked(dev, rp.mode, eff_sh_d_type, sh_gate, sh_up, sh_down, (cudaStream_t) stream);
+    }
+#else
+    (void) L; (void) sh_gate; (void) sh_up; (void) sh_down; (void) sh_d_type; (void) stream;
+#endif
 }
 
 }  // namespace strata::kernels

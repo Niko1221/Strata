@@ -1,6 +1,11 @@
 // src/core/expert_cache.cpp - R4's slot storage and residency table.  Read the header first.
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/expert_cache_refuse.hpp"
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+#include "strata/core/expert_repack.hpp"
+#include "strata/kernels/cpu/expert_layout.hpp"
+#include "strata/kernels/iq_kernels.hpp"
+#endif
 
 // #533's segmented cache uses CUDA's virtual memory management (cuMem*): not on HIP, neither the RDNA backend nor
 // the gfx906 compat build (PR #638), which compiles this file as HIP without STRATA_USE_HIP
@@ -701,29 +706,136 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
     return true;
 }
 
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+bool ExpertCache::slot_is_repacked(int32_t slot, uint8_t& d_type, size_t& raw_bytes) const noexcept {
+    if (repack_mode_ == 0 || slot < 0 || (size_t) slot >= slot_d_type_.size() ||
+        (size_t) slot >= slot_raw_bytes_.size()) {
+        d_type = 0;
+        raw_bytes = 0;
+        return false;
+    }
+    d_type = slot_d_type_[(size_t) slot];
+    raw_bytes = (size_t) slot_raw_bytes_[(size_t) slot];
+    return d_type != 0 && raw_bytes > 0;
+}
+
+bool ExpertCache::ensure_repack_stage(std::size_t bytes, std::string& err) {
+    if (bytes == 0) return true;
+    if (bytes <= repack_stage_bytes_ && repack_stage_dev_ != nullptr) return true;
+    uint8_t* next = nullptr;
+    const cudaError_t status = cudaMalloc((void**) &next, bytes);
+    if (status != cudaSuccess || next == nullptr) {
+        err = std::string("ExpertCache: repack staging allocation: ") + cudaGetErrorString(status);
+        return false;
+    }
+    if (repack_stage_dev_ != nullptr) (void) cudaFree(repack_stage_dev_);
+    repack_stage_dev_ = next;
+    repack_stage_bytes_ = bytes;
+    return true;
+}
+#endif
+
 bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_layers, int64_t n_expert,
                              std::string& err) {
     if (slot_bytes.empty()) { err = "ExpertCache: no slots"; return false; }
-    int64_t mx = 0;
+
+    int candidate_mode = 0;
+    int candidate_dev = 0;
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (repack::env_w32_enabled()) {
+        int ws = 0;
+        if (cudaGetDevice(&candidate_dev) == cudaSuccess) {
+            if (hipDeviceGetAttribute(&ws, hipDeviceAttributeWarpSize, candidate_dev) != hipSuccess) {
+                (void) cudaGetLastError();
+                cudaDeviceProp prop{};
+                if (cudaGetDeviceProperties(&prop, candidate_dev) == cudaSuccess) ws = prop.warpSize;
+            }
+        }
+        candidate_mode = repack::mode_for_warp_size(ws);
+    }
+    if (candidate_mode != 0) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        bool layout_ok = lay.native && !lay.fmt.empty();
+        for (const auto& f : lay.fmt) {
+            if (!repack::layer_supported(f.gu_type, f.d_type, f.n_embd, f.n_ff) ||
+                f.had_block != 0 || f.tail_off != 0 || f.had_gu || f.had_d) {
+                layout_ok = false;
+                break;
+            }
+        }
+        if (!layout_ok) candidate_mode = 0;
+    }
+#endif
+
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    std::vector<uint8_t> slot_d_type(slot_bytes.size(), 0);
+    bool all_repacked = (candidate_mode != 0) && !slot_bytes.empty();
+    if (all_repacked) {
+        for (size_t i = 0; i < slot_bytes.size(); ++i) {
+            const uint8_t dt = repack::infer_d_type_from_raw_bytes(slot_bytes[i]);
+            if (dt == 0) {
+                all_repacked = false;
+                break;
+            }
+            slot_d_type[i] = dt;
+        }
+        if (!all_repacked) {
+            candidate_mode = 0;
+            std::fill(slot_d_type.begin(), slot_d_type.end(), uint8_t(0));
+        }
+    }
+#endif
+
+    int64_t mx_eff = 0;
+#if defined(STRATA_USE_HIP)
+    int64_t mx_raw = 0;
+#endif
     std::vector<uint64_t> off(slot_bytes.size() + 1, 0);
     for (size_t i = 0; i < slot_bytes.size(); ++i) {
+        int64_t eff = slot_bytes[i];
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+        if (candidate_mode != 0) {
+            eff = repack::slot_bytes(candidate_mode, repack::kTypeQ4K, (int) slot_d_type[i],
+                                     repack::kNEmbd, repack::kNFf, slot_bytes[i]);
+        }
+#endif
         // 256-byte aligned slots, so every blob starts where the kernels' vector loads expect it (and the
         // STRATA_MMQ_DIRECT guard after each blob, 0 by default)
-        off[i + 1] = off[i] + (uint64_t) slot_stride(slot_bytes[i], guard_req_);
-        mx = slot_bytes[i] > mx ? slot_bytes[i] : mx;
+        off[i + 1] = off[i] + (uint64_t) slot_stride(eff, guard_req_);
+        mx_eff = eff > mx_eff ? eff : mx_eff;
+#if defined(STRATA_USE_HIP)
+        mx_raw = slot_bytes[i] > mx_raw ? slot_bytes[i] : mx_raw;
+#endif
     }
     // one allocation of the summed size, through the uniform path's checks: n "slots" of 1 byte
     if (!open((int64_t) off.back(), n_layers, n_expert, 1, err)) return false;
     slots_ = (int64_t) slot_bytes.size();
     live_slots_ = slots_;
-    blob_ = mx;
+    blob_ = mx_eff;
     off_ = std::move(off);
     guard_ = guard_req_;
 #if defined(STRATA_USE_HIP)
-    if (!ensure_blocking_staging((std::size_t) blob_, err)) {
+    if (!ensure_blocking_staging((std::size_t) std::max(mx_eff, mx_raw), err)) {
         close();
         return false;
     }
+#endif
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (candidate_mode != 0) {
+        repack_mode_ = candidate_mode;
+        slot_raw_bytes_ = slot_bytes;
+        slot_d_type_ = std::move(slot_d_type);
+        checked_repack_q4k_ = false;
+        checked_repack_q6k_ = false;
+        if (!ensure_repack_stage((std::size_t) mx_raw, err)) {
+            close();
+            return false;
+        }
+        strata::kernels::register_expert_cache_repack(base_, (size_t) off_.back(), repack_mode_, candidate_dev);
+    }
+#else
+    (void) candidate_mode;
+    (void) candidate_dev;
 #endif
     // #369: each layer's cursor at the bottom of its own range, as open() seeds it - open() above ran on byte-sized
     // "slots", so its seeds are not slot indices
@@ -737,6 +849,21 @@ bool ExpertCache::open_sized(const std::vector<int64_t>& slot_bytes, int64_t n_l
 }
 
 void ExpertCache::close() {
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    if (repack_mode_ != 0 && base_ != nullptr) {
+        strata::kernels::unregister_expert_cache_repack(base_);
+    }
+    if (repack_stage_dev_ != nullptr) {
+        (void) cudaFree(repack_stage_dev_);
+        repack_stage_dev_ = nullptr;
+    }
+    repack_stage_bytes_ = 0;
+    repack_mode_ = 0;
+    slot_raw_bytes_.clear();
+    slot_d_type_.clear();
+    checked_repack_q4k_ = false;
+    checked_repack_q6k_ = false;
+#endif
 #if defined(STRATA_USE_HIP)
     if (blocking_staging_) (void) cudaFreeHost(blocking_staging_);
     blocking_staging_ = nullptr;
@@ -848,6 +975,33 @@ bool ExpertCache::fill_slot(int32_t slot, const uint8_t* host_blob, void* stream
         err = "ExpertCache::fill_slot: the host blob is null";
         return false;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    {
+        uint8_t d_type = 0;
+        size_t raw_bytes = 0;
+        if (slot_is_repacked(slot, d_type, raw_bytes)) {
+            const size_t n_raw = (size_t) (bytes > 0 ? bytes : (int64_t) raw_bytes);
+            if (n_raw != raw_bytes || !repack_stage_dev_ || n_raw > repack_stage_bytes_) {
+                err = "ExpertCache::fill_slot: invalid byte size or missing repack staging buffer";
+                return false;
+            }
+            cudaError_t e = cudaMemcpyAsync(repack_stage_dev_, host_blob, n_raw, cudaMemcpyHostToDevice,
+                                            (cudaStream_t) stream);
+            if (e != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot: ") + cudaGetErrorString(e);
+                return false;
+            }
+            if (!strata::kernels::repack_expert_slot(repack_mode_, repack::kTypeQ4K, (int) d_type,
+                                                     repack::kNEmbd, repack::kNFf,
+                                                     repack_stage_dev_, dst, stream)) {
+                err = "ExpertCache::fill_slot: repack_expert_slot failed";
+                return false;
+            }
+            ++fills_;
+            return true;
+        }
+    }
+#endif
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice,
                                     (cudaStream_t) stream);
     if (e == cudaSuccess && n < cap) {
@@ -874,6 +1028,72 @@ bool ExpertCache::fill_slot_blocking(int32_t slot, const uint8_t* host_blob, std
         err = "ExpertCache::fill_slot_blocking: the host blob is null";
         return false;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    {
+        uint8_t d_type = 0;
+        size_t raw_bytes = 0;
+        if (slot_is_repacked(slot, d_type, raw_bytes)) {
+            const size_t n_raw = (size_t) (bytes > 0 ? bytes : (int64_t) raw_bytes);
+            if (n_raw != raw_bytes || !repack_stage_dev_ || n_raw > repack_stage_bytes_) {
+                err = "ExpertCache::fill_slot_blocking: invalid byte size or missing repack staging buffer";
+                return false;
+            }
+            if (!blocking_staging_ || n_raw > blocking_staging_bytes_) {
+                err = "ExpertCache::fill_slot_blocking: HIP staging buffer is too small";
+                return false;
+            }
+            std::memcpy(blocking_staging_, host_blob, n_raw);
+            cudaError_t e = cudaMemcpy(repack_stage_dev_, blocking_staging_, n_raw, cudaMemcpyHostToDevice);
+            if (e != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
+                return false;
+            }
+            if (!strata::kernels::repack_expert_slot(repack_mode_, repack::kTypeQ4K, (int) d_type,
+                                                     repack::kNEmbd, repack::kNFf,
+                                                     repack_stage_dev_, dst, nullptr)) {
+                err = "ExpertCache::fill_slot_blocking: repack_expert_slot failed";
+                return false;
+            }
+            e = cudaStreamSynchronize(nullptr);
+            if (e != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot_blocking: ") + cudaGetErrorString(e);
+                return false;
+            }
+            const bool need_q4k_check = (d_type == repack::kTypeQ4K && !checked_repack_q4k_);
+            const bool need_q6k_check = (d_type == repack::kTypeQ6K && !checked_repack_q6k_);
+            if (need_q4k_check || need_q6k_check) {
+                e = cudaMemset(repack_stage_dev_, 0, n_raw);
+                if (e != cudaSuccess ||
+                    !strata::kernels::unrepack_expert_slot(repack_mode_, repack::kTypeQ4K, (int) d_type,
+                                                           repack::kNEmbd, repack::kNFf,
+                                                           dst, repack_stage_dev_, nullptr)) {
+                    err = "ExpertCache::fill_slot_blocking: round-trip unrepack failed";
+                    return false;
+                }
+                std::vector<uint8_t> rt(n_raw);
+                e = cudaMemcpy(rt.data(), repack_stage_dev_, n_raw, cudaMemcpyDeviceToHost);
+                if (e != cudaSuccess) {
+                    err = std::string("ExpertCache::fill_slot_blocking: round-trip D2H: ") + cudaGetErrorString(e);
+                    return false;
+                }
+                if (std::memcmp(rt.data(), host_blob, n_raw) != 0) {
+                    size_t first = 0;
+                    while (first < n_raw && rt[first] == host_blob[first]) ++first;
+                    char buf[256];
+                    std::snprintf(buf, sizeof buf,
+                                  "ExpertCache::fill_slot_blocking: repack round-trip mismatch at slot %d (d=%d) byte %llu",
+                                  (int) slot, (int) d_type, (unsigned long long) first);
+                    err = buf;
+                    return false;
+                }
+                if (need_q4k_check) checked_repack_q4k_ = true;
+                if (need_q6k_check) checked_repack_q6k_ = true;
+            }
+            ++fills_;
+            return true;
+        }
+    }
+#endif
 #if defined(STRATA_USE_HIP)
     // Bound HIP's pageable-source staging to one expert instead of repeatedly
     // registering regions of the mmap. The blocking copy completes before reuse.
@@ -907,6 +1127,33 @@ bool ExpertCache::fill_slot_queued(int32_t slot, const uint8_t* host_blob, std::
                              : "ExpertCache::fill_slot_queued: the host blob is null";
         return false;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    {
+        uint8_t d_type = 0;
+        size_t raw_bytes = 0;
+        if (slot_is_repacked(slot, d_type, raw_bytes)) {
+            const size_t n_raw = (size_t) (bytes > 0 ? bytes : (int64_t) raw_bytes);
+            if (n_raw != raw_bytes || !repack_stage_dev_ || n_raw > repack_stage_bytes_) {
+                err = "ExpertCache::fill_slot_queued: invalid byte size or missing repack staging buffer";
+                return false;
+            }
+            cudaError_t e = cudaMemcpyAsync(repack_stage_dev_, host_blob, n_raw, cudaMemcpyHostToDevice,
+                                            (cudaStream_t) 0);
+            if (e != cudaSuccess) {
+                err = std::string("ExpertCache::fill_slot_queued: ") + cudaGetErrorString(e);
+                return false;
+            }
+            if (!strata::kernels::repack_expert_slot(repack_mode_, repack::kTypeQ4K, (int) d_type,
+                                                     repack::kNEmbd, repack::kNFf,
+                                                     repack_stage_dev_, dst, (void*) 0)) {
+                err = "ExpertCache::fill_slot_queued: repack_expert_slot failed";
+                return false;
+            }
+            ++fills_;
+            return true;
+        }
+    }
+#endif
     cudaError_t e = cudaMemcpyAsync(dst, host_blob, n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
     if (e == cudaSuccess && n < cap) {
         e = cudaMemsetAsync(dst + n, 0, std::min<size_t>(512, cap - n), (cudaStream_t) 0);
@@ -936,6 +1183,35 @@ bool ExpertCache::fill_slot_queued_parts(int32_t slot, const BlobPart* parts, in
         err = "ExpertCache::fill_slot_queued_parts: the pieces are larger than a slot";
         return false;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    {
+        uint8_t d_type = 0;
+        size_t raw_bytes = 0;
+        if (slot_is_repacked(slot, d_type, raw_bytes)) {
+            if (total > (uint64_t) raw_bytes || max_end > (uint64_t) raw_bytes ||
+                !repack_stage_dev_ || raw_bytes > repack_stage_bytes_) {
+                err = "ExpertCache::fill_slot_queued_parts: invalid piece layout or missing repack staging buffer";
+                return false;
+            }
+            for (int i = 0; i < n; ++i) {
+                const cudaError_t e = cudaMemcpyAsync(repack_stage_dev_ + parts[i].at, parts[i].p,
+                                                      (size_t) parts[i].n, cudaMemcpyHostToDevice, (cudaStream_t) 0);
+                if (e != cudaSuccess) {
+                    err = std::string("ExpertCache::fill_slot_queued_parts: ") + cudaGetErrorString(e);
+                    return false;
+                }
+            }
+            if (!strata::kernels::repack_expert_slot(repack_mode_, repack::kTypeQ4K, (int) d_type,
+                                                     repack::kNEmbd, repack::kNFf,
+                                                     repack_stage_dev_, dst, (void*) 0)) {
+                err = "ExpertCache::fill_slot_queued_parts: repack_expert_slot failed";
+                return false;
+            }
+            ++fills_;
+            return true;
+        }
+    }
+#endif
     for (int i = 0; i < n; ++i) {
         const cudaError_t e = cudaMemcpyAsync(dst + parts[i].at, parts[i].p, (size_t) parts[i].n, cudaMemcpyHostToDevice,
                                               (cudaStream_t) 0);
@@ -966,12 +1242,46 @@ bool ExpertCache::sync_queued(std::string& err) {
 }
 
 bool ExpertCache::verify_slot(int32_t slot, const uint8_t* host_blob, std::string& err, int64_t bytes) {
-    const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     const uint8_t* src = device_slot(slot);
     if (src == nullptr) {
         err = "ExpertCache::verify_slot: slot outside the arena";
         return false;
     }
+#if defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(SYCL_LANGUAGE_VERSION)
+    uint8_t d_type = 0;
+    size_t raw_bytes = 0;
+    if (slot_is_repacked(slot, d_type, raw_bytes)) {
+        const int64_t nb = bytes > 0 && (size_t) bytes <= raw_bytes ? bytes : (int64_t) raw_bytes;
+        if (!repack_stage_dev_ || raw_bytes > repack_stage_bytes_) {
+            err = "ExpertCache::verify_slot: missing repack staging buffer";
+            return false;
+        }
+        if (!strata::kernels::unrepack_expert_slot(repack_mode_, repack::kTypeQ4K, (int) d_type,
+                                                 repack::kNEmbd, repack::kNFf,
+                                                 src, repack_stage_dev_, nullptr)) {
+            err = "ExpertCache::verify_slot: unrepack_expert_slot failed";
+            return false;
+        }
+        std::vector<uint8_t> got((size_t) nb);
+        const cudaError_t e = cudaMemcpy(got.data(), repack_stage_dev_, (size_t) nb, cudaMemcpyDeviceToHost);
+        if (e != cudaSuccess) {
+            err = std::string("ExpertCache::verify_slot: ") + cudaGetErrorString(e);
+            return false;
+        }
+        if (std::memcmp(got.data(), host_blob, (size_t) nb) != 0) {
+            size_t first = 0;
+            while (first < (size_t) nb && got[first] == host_blob[first]) ++first;
+            char buf[256];
+            std::snprintf(buf, sizeof buf,
+                          "ExpertCache::verify_slot: slot %d differs from the arena at byte %llu (of %lld)",
+                          (int) slot, (unsigned long long) first, (long long) raw_bytes);
+            err = buf;
+            return false;
+        }
+        return true;
+    }
+#endif
+    const int64_t nb = bytes > 0 && bytes <= blob_ ? bytes : blob_;
     // `cudaMemcpy` and not `cudaMemcpyAsync`: this is a startup check, and a check that can be read before it
     // has happened is not a check.  It also synchronises the fills queued before it, which is what makes the
     // comparison meaningful.
