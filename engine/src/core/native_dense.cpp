@@ -335,6 +335,10 @@ void NativeDense::release() {
             for (void*& b : cl)
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
+    for (const void* p : weights_) {
+        strata::kernels::unregister_q6k_repack_w64(p);
+        strata::kernels::unregister_q4k_repack_w64(p);
+    }
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
@@ -654,6 +658,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 packed_bytes += item.bytes;
                 ++packed_count;
                 weights_.push_back(item.packed.release());
+            }
+            if (item.type == 14) {
+                strata::kernels::register_q6k_repack_w64(item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1);
+            } else if (item.type == 12) {
+                strata::kernels::register_q4k_repack_w64(item.data.get(), (int) item.ref->ne0, (int) item.ref->ne1);
             }
             weights_.push_back(item.data.release());
         }
