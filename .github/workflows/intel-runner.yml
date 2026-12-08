@@ -639,12 +639,12 @@ jobs:
           RES="$RUNNER_TEMP/r0178o/results"
           echo "tree $(git rev-parse HEAD)"; git log -1 --format='%h %s' | cut -c1-120
           git merge-base --is-ancestor d0974216df "$(git rev-parse HEAD)" 2>/dev/null && echo "contains d0974216df (the sycl DFlash2 -> Auto Control fix)" || echo "WARNING: d0974216df is not in this tree"
-          IMG3=strata-ci/sycl-u2204:oneapi2026.1-neo26.35-v1
+          IMG3=strata-ci/sycl-u2204:oneapi2026.1-neo26.35-v2
           if ! docker image inspect "$IMG3" >/dev/null 2>&1; then
             docker image inspect strata-ci/sycl-u2204:oneapi2026.1-v2 >/dev/null
             docker rm -f strata-ci-img-neo >/dev/null 2>&1 || true
             docker run --name strata-ci-img-neo --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e no_proxy -e NO_PROXY \
-              -v /etc/ssl/certs/ca-certificates.crt:/ci-ca.crt:ro -v "$PWD/.github/ci/intel0178/image_ocloc2.sh":/image_ocloc2.sh:ro strata-ci/sycl-u2204:oneapi2026.1-v2 bash /image_ocloc2.sh 2>&1 | tee "$RES/image-neo.log" | tail -n 40
+              -v /etc/ssl/certs/ca-certificates.crt:/ci-ca.crt:ro -v "$PWD/.github/ci/intel0178/image_ocloc3.sh":/image_ocloc3.sh:ro strata-ci/sycl-u2204:oneapi2026.1-v2 bash /image_ocloc3.sh 2>&1 | tee "$RES/image-neo.log" | tail -n 40
             rc=${PIPESTATUS[0]}
             if [ "$rc" -ne 0 ]; then docker rm -f strata-ci-img-neo >/dev/null 2>&1; echo "IMAGE FAILED rc=$rc"; exit 3; fi
             docker commit strata-ci-img-neo "$IMG3" >/dev/null; docker rm strata-ci-img-neo >/dev/null
@@ -653,7 +653,7 @@ jobs:
 
       - name: 2. Build AOT=bmg-g31 (no wrapper, no host ocloc)
         run: |
-          IMG_OVERRIDE=strata-ci/sycl-u2204:oneapi2026.1-neo26.35-v1 AOT=bmg-g31 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178o/results" "$RUNNER_TEMP/r0178o/pkg"
+          IMG_OVERRIDE=strata-ci/sycl-u2204:oneapi2026.1-neo26.35-v2 AOT=bmg-g31 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178o/results" "$RUNNER_TEMP/r0178o/pkg"
 
       - name: 3. Verify (glibc ceiling, env -i, versions, package_engine --verify, binary_deps) and keep on the runner
         run: |
@@ -666,7 +666,7 @@ jobs:
           cp "$RUNNER_TEMP"/r0178o/pkg/*.tar.gz "$RUNNER_TEMP"/r0178o/pkg/*.sha256 "$CACHE/pkg/optA/"; echo "$NAME" > "$CACHE/pkg/optA/NAME"; git rev-parse HEAD > "$CACHE/pkg/optA/COMMIT"
 
       - name: 4. Compact on the B70 (selfcheck, plain vs MTP bench, picture, serve), then the drafters twice, then prefill 4K / 16K
-        if: always()
+        if: success()
         timeout-minutes: 120
         run: |
           set +e
@@ -681,7 +681,7 @@ jobs:
           STRATA_ROW_PREFIX="[OptA] " timeout 3000 "$PY" chk_xmx.py 2>&1 | tee -a "$RES/chk-xmx.log" | grep -E "^(RESULT|Traceback|\w*Error)"
 
       - name: 5. The Control's own server with this package (Compact and the 7 GGUF cells), two chat requests each
-        if: always()
+        if: success()
         timeout-minutes: 150
         run: |
           set +e
