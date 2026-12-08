@@ -8,6 +8,7 @@
 #include "q4_prefill_bw.hpp"
 #include "q4_rdna23.hpp"
 #include "strata/core/q4_arch_switch.hpp"
+#include "q4_monomoe_swapab.cuh"
 
 #include <cuda_fp16.h>
 
@@ -1278,6 +1279,7 @@ bool moe_init(int device) {
         ok = g_e8p_dev[dev & 63] != nullptr;
     }
     if (!ok) ok = moe_set_e8p_table(tab);
+    if (ok && arch::monomoe_on(dev)) monomoe_swapab_init(dev);
     if (device >= 0 && device != cur) cudaSetDevice(cur);
     return ok;
 }
@@ -1558,6 +1560,7 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
 }
 
 #include "q4_moe_i8_host.inc"   // tc8_go: the int8 tensor-core grouped experts
+#include "q4_moe_unified_prefill.cuh"   // Phase 2 PR 2.4: unified single-grid multi-codec MoE prefill + fused GDN input GEMM
 
 bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int mode,
            unsigned mask, cudaStream_t s) {
@@ -1566,6 +1569,12 @@ bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, i
     cudaGetDevice(&dev);
     if (g_pf_i8_moe > 0 && tc8_available(dev)) {
         const int ns_moe = bw::pf_ns1_on(dev) ? 1 : tc8_ns(g_pf_i8_moe);
+#if !defined(STRATA_USE_HIP)
+        const bool use_unified = (g_moe_unified_override >= 0) ? (g_moe_unified_override != 0) : arch::moe_unified_on(dev);
+        if (use_unified) {
+            return tc8_unified_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, dev, s);
+        }
+#endif
         return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, s);
     }
     if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
@@ -1603,6 +1612,7 @@ int g_dense_tc_min_n = 0;
 int g_dense_tc_mode = 0;
 int g_pf_i8_moe = 0;
 int g_pf_i8_dense = 0;
+int g_moe_unified_override = -1;
 
 // R <= 8 rows of a packed S8_K matrix, one warp per token, fp32 arithmetic on the float activations (both CUDA and HIP)
 namespace {
@@ -2291,6 +2301,62 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
                    unsigned code_mask, cudaStream_t s) {
     return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s);
+}
+
+bool dense_gemm_gdn_in_fused(const uint8_t* w_qkv, int code_qkv, int rows_qkv,
+                             const uint8_t* w_z,   int code_z,   int rows_z,
+                             const float*   w_a,   const float* w_b, int hv,
+                             int K, const float* xr, const float* x_f32, int N,
+                             float* out_qkv, float* out_z, float* out_a, float* out_b,
+                             bool exact, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    (void)w_qkv; (void)code_qkv; (void)rows_qkv; (void)w_z; (void)code_z; (void)rows_z;
+    (void)w_a; (void)w_b; (void)hv; (void)K; (void)xr; (void)x_f32; (void)N;
+    (void)out_qkv; (void)out_z; (void)out_a; (void)out_b; (void)exact; (void)s;
+    return false;
+#else
+    if (!w_qkv || !w_z || !w_a || !w_b || !xr || !x_f32 || (K & 255) != 0 || N < 16) return false;
+    auto dense_ok = [](int c) { return c == 4 || c == 5 || c == 6 || c == 8; };
+    if (!dense_ok(code_qkv) || !dense_ok(code_z)) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || !tc8_available(dev)) return false;
+    const int ns = exact ? 2 : ((g_pf_i8_dense > 0) ? tc8_ns(g_pf_i8_dense) : 2);
+    DenseWs* ws = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_dw_mu);
+        ws = &dense_map()[s];
+    }
+    if (!tc8_split(ws->g, xr, static_cast<size_t>(N), K, ns, s)) return false;
+    const int tn = (N >= 64) ? 64 : ((N >= 32) ? 32 : 16);
+    const int8_t* x1 = reinterpret_cast<const int8_t*>(ws->g.xh);
+    const int8_t* x2 = reinterpret_cast<const int8_t*>(ws->g.xl);
+    const float*  xs = ws->g.xs;
+    if (ns >= 2) {
+        if (tn == 64) launch_gdn_in_fused_t<2, 64>(x1, x2, xs, w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, N, x_f32, out_qkv, out_z, out_a, out_b, dev, s);
+        else if (tn == 32) launch_gdn_in_fused_t<2, 32>(x1, x2, xs, w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, N, x_f32, out_qkv, out_z, out_a, out_b, dev, s);
+        else launch_gdn_in_fused_t<2, 16>(x1, x2, xs, w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, N, x_f32, out_qkv, out_z, out_a, out_b, dev, s);
+    } else {
+        if (tn == 64) launch_gdn_in_fused_t<1, 64>(x1, x2, xs, w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, N, x_f32, out_qkv, out_z, out_a, out_b, dev, s);
+        else if (tn == 32) launch_gdn_in_fused_t<1, 32>(x1, x2, xs, w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, N, x_f32, out_qkv, out_z, out_a, out_b, dev, s);
+        else launch_gdn_in_fused_t<1, 16>(x1, x2, xs, w_qkv, code_qkv, rows_qkv, w_z, code_z, rows_z, w_a, w_b, hv, K, N, x_f32, out_qkv, out_z, out_a, out_b, dev, s);
+    }
+    return true;
+#endif
+}
+
+bool moe_monomoe_swapab(const uint8_t* sec4, const ExpertDesc* desc, int il, int n_exp,
+                        const uint8_t* const* slab_ptrs, const MonoMoeSharedDesc& sh,
+                        const int* ridx, const float* rw, const float* sg,
+                        const float* xr_f32, int M, int top_k, int D, int I,
+                        float* y_out, bool exact, int device, cudaStream_t s) {
+    MonoMoeSharedMat sm{sh.gate_p, sh.gate_code, sh.up_p, sh.up_code, sh.down_p, sh.down_code};
+    return monomoe_swapab_run(sec4, desc, il, n_exp, slab_ptrs, sm, ridx, rw, sg, xr_f32, M, top_k, D, I, y_out,
+                              moe_e8p_table_dev(device), exact, device, s);
+}
+
+void moe_monomoe_prefetch_last32(const uint8_t* sec4, const ExpertDesc* desc, int il, int n_exp,
+                                 const uint8_t* const* slab_ptrs, int I, int device, cudaStream_t s) {
+    monomoe_prefetch_last32(sec4, desc, il, n_exp, slab_ptrs, I, device, s);
 }
 
 namespace debug {

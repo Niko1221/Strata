@@ -1,5 +1,7 @@
 // src/q4lite/q4_engine.cu - see q4_engine.hpp
 #include "q4_engine.hpp"
+#include "q4_arch_switches.hpp"
+#include "q4_hc_bf16_prefill.cuh"
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_elastic.hpp"
@@ -254,6 +256,11 @@ struct Q4Engine::Impl {
     float *xr = nullptr, *rlog = nullptr, *rw = nullptr, *sh_a = nullptr, *sh_y = nullptr, *sg = nullptr, *gu = nullptr, *act = nullptr, *ye = nullptr;
     int* ridx = nullptr;
     float *ple_emb = nullptr, *ple_key = nullptr, *ple_kn = nullptr, *ple_qn = nullptr, *ple_val = nullptr, *ple_gv = nullptr, *ple_gvn = nullptr, *ple_hist = nullptr, *ple_tmp = nullptr;
+    // Phase 2 PR 2.4: Lifetime-aliased PLE/MoE scratch union slab (STRATA_Q4_SCRATCH_ALIAS) + BF16 HC residual (STRATA_Q4_HC_BF16)
+    uint8_t* scratch_union = nullptr;
+    bool scratch_aliased = false;
+    uint16_t* h_bf16 = nullptr;
+    float* hc_rstd = nullptr;
     float *lg = nullptr, *xlast = nullptr;
     int* d_argmax = nullptr;
     float* ple_snap = nullptr;         // speculative window: PLE conv history before the window
@@ -478,14 +485,51 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         !cu_ok(cudaEventCreateWithFlags(&I.ev_join, cudaEventDisableTiming), "event", err))
         return false;
     const size_t M = opt.max_tokens, D = c.D, HD = c.hcD();
+    bool has_ple_early = false;
+    for (const Layer& l : model.layers) has_ple_early = has_ple_early || l.ple.present;
+    const bool use_alias = arch::scratch_alias_on() && has_ple_early;
+    I.scratch_aliased = use_alias;
     bool ok = dalloc(&I.d_ids, M, "ids", err) && dalloc(&I.h, M * HD, "h", err) && dalloc(&I.hn, M * HD, "hn", err) && dalloc(&I.u, M * HD, "u", err) &&
               dalloc(&I.x, M * D, "x", err) && dalloc(&I.y, M * D, "y", err) && dalloc(&I.t, M * c.hc_rank, "t", err) && dalloc(&I.raw, M * c.hc, "raw", err) &&
               dalloc(&I.xr, M * D, "xr", err) && dalloc(&I.rlog, M * c.n_exp, "rlog", err) && dalloc(&I.rw, M * c.top_k, "rw", err) && dalloc(&I.ridx, M * c.top_k, "ridx", err) &&
               dalloc(&I.sh_a, M * c.I_shared, "sh_a", err) && dalloc(&I.sh_y, M * D, "sh_y", err) && dalloc(&I.sg, M, "sg", err) &&
-              dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err) &&
               dalloc(&I.lg, static_cast<size_t>(opt.logits_rows) * c.V, "logits", err) && dalloc(&I.xlast, static_cast<size_t>(std::max(opt.logits_rows, bw::enabled(opt.device) ? 64 : 1)) * D, "xlast", err) &&
               dalloc(&I.rot, M * HD, "rot", err) && dalloc(&I.trot, M * c.hc_rank, "trot", err) && dalloc(&I.shr, M * c.I_shared, "shr", err);
     if (!ok) return false;
+    if (use_alias) {
+        // Phase 2 PR 2.4: PLE temporary buffers written/consumed strictly inside f_ple(il==1) (ple_embr..ple_gv)
+        // and MoE temporary buffers (gu/act/ye) have strictly disjoint lifetimes!
+        // Note: ple_emb is uploaded before layer 0 and ple_gvn is read at speculative commit, so both stay dedicated.
+        auto al256 = [](size_t b) { return (b + 255u) & ~size_t(255u); };
+        const size_t pe = static_cast<size_t>(c.ple_dim);
+        const size_t sz_gu  = al256(M * c.top_k * 2 * c.I_moe * sizeof(float));
+        const size_t sz_act = al256(M * c.top_k * c.I_moe * sizeof(float));
+        const size_t sz_ye  = al256(M * c.top_k * D * sizeof(float));
+        const size_t moe_tot = sz_gu + sz_act + sz_ye;
+        const size_t sz_pe = al256(M * pe * sizeof(float));
+        const size_t sz_hd = al256(M * HD * sizeof(float));
+        const size_t sz_d  = al256(M * D * sizeof(float));
+        const size_t ple_tot = sz_pe + 4 * sz_hd + sz_d;
+        const size_t union_bytes = std::max(moe_tot, ple_tot);
+        if (!cu_ok(cudaMalloc(&I.scratch_union, union_bytes), "scratch_union", err)) return false;
+        uint8_t* pm = I.scratch_union;
+        I.gu  = reinterpret_cast<float*>(pm); pm += sz_gu;
+        I.act = reinterpret_cast<float*>(pm); pm += sz_act;
+        I.ye  = reinterpret_cast<float*>(pm);
+        uint8_t* pp = I.scratch_union;
+        I.ple_embr = reinterpret_cast<float*>(pp); pp += sz_pe;
+        I.ple_key  = reinterpret_cast<float*>(pp); pp += sz_hd;
+        I.ple_kn   = reinterpret_cast<float*>(pp); pp += sz_hd;
+        I.ple_qn   = reinterpret_cast<float*>(pp); pp += sz_hd;
+        I.ple_val  = reinterpret_cast<float*>(pp); pp += sz_d;
+        I.ple_gv   = reinterpret_cast<float*>(pp);
+    } else {
+        ok = dalloc(&I.gu, M * c.top_k * 2 * c.I_moe, "gu", err) && dalloc(&I.act, M * c.top_k * c.I_moe, "act", err) && dalloc(&I.ye, M * c.top_k * D, "ye", err);
+        if (!ok) return false;
+    }
+    if (arch::hc_bf16_on(opt.device)) {
+        if (!dalloc(&I.h_bf16, M * HD, "h_bf16", err) || !dalloc(&I.hc_rstd, M * c.hc, "hc_rstd", err)) return false;
+    }
     if (!cu_ok(cudaMemset(I.gu, 0, M * c.top_k * 2 * c.I_moe * sizeof(float)), "zero gu", err) ||
         !cu_ok(cudaMemset(I.act, 0, M * c.top_k * c.I_moe * sizeof(float)), "zero act", err))
         return false;
@@ -531,10 +575,17 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
-        ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
-             dalloc(&I.ple_val, M * D, "ple_val", err) && dalloc(&I.ple_gv, M * HD, "ple_gv", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
-             dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
-             dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
+        if (I.scratch_aliased) {
+            // ple_embr..ple_gv already aliased into I.scratch_union; keep ple_emb/ple_gvn/ple_hist/ple_tmp/ple_snap dedicated!
+            ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
+                 dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
+                 dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
+        } else {
+            ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
+                 dalloc(&I.ple_val, M * D, "ple_val", err) && dalloc(&I.ple_gv, M * HD, "ple_gv", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
+                 dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
+                 dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
+        }
         if (!ok) return false;
         I.ple_host.resize(M * pe);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
@@ -751,6 +802,14 @@ void Q4Engine::destroy() {
     }
     I.halo = 0;
     if (I.rctr) { cudaFree(I.rctr); I.rctr = nullptr; }
+    if (I.scratch_aliased) {
+        I.gu = I.act = I.ye = nullptr;
+        I.ple_embr = I.ple_key = I.ple_kn = I.ple_qn = I.ple_val = I.ple_gv = nullptr;
+        if (I.scratch_union) { cudaFree(I.scratch_union); I.scratch_union = nullptr; }
+        I.scratch_aliased = false;
+    }
+    if (I.h_bf16) { cudaFree(I.h_bf16); I.h_bf16 = nullptr; }
+    if (I.hc_rstd) { cudaFree(I.hc_rstd); I.hc_rstd = nullptr; }
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr, &I.ple_snap};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
@@ -1233,6 +1292,31 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const MoeLayer& e = m_->layers[il].moe;
         const bool is_verify = I.win_mode || I.spec_verify;
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
+        // Phase 2 PR 2.2: MonoMoE + Mirage Weight-Major SwapAB MoE (M = 1..8, folded shared expert id=256, W2_TABLE, LAST-32 L2 prefetch).
+        // Off by default (STRATA_Q4_MONOMOE=1); STRATA_Q4_MONOMOE_EXACT=1 / STRATA_Q4_ARCH_EXACT=1 selects FP32 reference tier.
+        if (arch::monomoe_on(opt.device) && N >= 1 && N <= 8 && !m_->stager && m_->experts_host == 0 && !opt.profile &&
+            e.sh_gate.p != nullptr && e.sh_up.p != nullptr && e.sh_down.p != nullptr &&
+            c.n_exp <= 256 && c.top_k <= 8 && D <= 2048 && c.I_moe <= 512 && c.I_shared == c.I_moe) {
+            gpu::moe_monomoe_prefetch_last32(m_->d_sec4, m_->d_experts, il, c.n_exp, m_->d_slab_ptrs, c.I_moe, opt.device, st);
+            const bool fused_r = !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, N);
+            if (fused_r) {
+                if (e.gate_bf16) gpu::router_fused_bf16(e.gate_bf16, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);
+                else gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);
+            } else {
+                if (e.gate_bf16) gpu::gemv_bf16(e.gate_bf16, c.n_exp, D, I.x, N, I.rlog, st);
+                else L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
+                gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
+                L::gemv_f32(e.sh_gate_w, 1, D, I.x, N, I.sg, st);
+            }
+            if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);
+            gpu::MonoMoeSharedDesc shd{e.sh_gate.p, e.sh_gate.code, e.sh_up.p, e.sh_up.code, e.sh_down.p, e.sh_down.code};
+            if (gpu::moe_monomoe_swapab(m_->d_sec4, m_->d_experts, il, c.n_exp, m_->d_slab_ptrs, shd,
+                                        I.ridx, I.rw, I.sg, I.xr, N, c.top_k, D, c.I_moe,
+                                        I.y, arch::monomoe_exact(), opt.device, st)) {
+                if (fuse_inject) gpu::hc_inject(I.h, I.y, I.raw, N, c.hc, D, st);
+                return;
+            }
+        }
         // the shared expert on a second stream (fork / join with events: also inside a captured graph on CUDA; on HIP with STRATA_Q4_ARCH=1, single-stream inside hipGraph only so eager prefill keeps dual-stream overlap)
         const bool halo_one_stream = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
 #if defined(STRATA_USE_HIP)
@@ -2271,6 +2355,22 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     capture(-1, "embed", I.x, D);
     sec("embed");
     const bool loop_run = I.loop != nullptr && !I.loop_bypass;
+    const bool use_hc_bf16 = (I.h_bf16 != nullptr && I.hc_rstd != nullptr) && N >= 64 && !opt.capture && !loop_run &&
+                             !I.win_mode && !I.batch && !I.seg && D == 2048 && c.hc == 4 && c.hc_rank == 256;
+    auto f_hc_read_bf16 = [&](const HcWeights& hw, bool scatter_prev, bool want_xr, cudaStream_t st) {
+        gpu::hc_scatter_norm_fwht_bf16(I.h_bf16, scatter_prev ? I.y : nullptr, scatter_prev ? I.raw : nullptr,
+                                       hw.norm, c.hc, D, c.eps, N, I.hc_rstd, I.rot, st);
+        gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
+        gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
+        gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+        gpu::hc_mix_bf16(I.u, I.h_bf16, hw.norm, I.hc_rstd, c.hc, D, N, I.x, st);
+        if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
+    };
+    if (use_hc_bf16) {
+        gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
+    }
+    bool bf16_pending_scatter = false;
     int loop_pass = 0;   // the core pass the layer body runs for (0 = stock; the owner's Loop adds LoRAs on the passes >= 1 and on the coda)
     auto run_layer = [&](int il) -> bool {
         const Layer& Ly = m_->layers[il];
@@ -2280,11 +2380,23 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (!I.spec_off.ple_collect_upload_dequant(I.ple, I.ple_emb, N, c.ple_dim, s, err)) return false;
                 ple_collected = true;
             }
+            if (use_hc_bf16) {
+                if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
+                gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
+            }
             f_ple(il, s);
+            if (use_hc_bf16) {
+                gpu::hc_f32_to_bf16(I.h, I.h_bf16, static_cast<size_t>(N) * HD, s);
+            }
             capture(il, "after_ple", I.h, HD);
         }
         sec("ple");
-        f_hc_read(Ly.hc_attn, true, s);
+        if (use_hc_bf16) {
+            f_hc_read_bf16(Ly.hc_attn, bf16_pending_scatter, true, s);
+            bf16_pending_scatter = false;
+        } else {
+            f_hc_read(Ly.hc_attn, true, s);
+        }
         if (specmoeoff::more_prefetch_on() && I.spec_off.hybrid_ready() && !I.batch && !I.seg && !opt.capture && !loop_run && N >= 1 && N <= 16 && m_->experts_host > 0 && !m_->stager) {
             I.spec_off.more_prefetch_next(*m_, il, N, I.x, s);
         }
@@ -2301,12 +2413,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
         capture(il, "mixer_y", I.y, D);
         sec(Ly.is_full ? "attn" : "gdn");
-        f_inject(s);
-        capture(il, "h_attn", I.h, HD);
-        f_hc_read(Ly.hc_mlp, false, s);
+        if (use_hc_bf16) {
+            // Fused into hc_mlp read: 1 BF16 read + 1 BF16 write instead of separate hc_inject + hc_norm + fwht128!
+            f_hc_read_bf16(Ly.hc_mlp, true, false, s);
+        } else {
+            f_inject(s);
+            capture(il, "h_attn", I.h, HD);
+            f_hc_read(Ly.hc_mlp, false, s);
+        }
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_pf_mi = bw::enabled(opt.device) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p;
+        const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p;
         f_moe(il, s, fuse_pf_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
@@ -2321,13 +2438,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
         }
-        if (!fuse_pf_mi) f_inject(s);
+        if (use_hc_bf16) {
+            bf16_pending_scatter = true;
+        } else if (!fuse_pf_mi) {
+            f_inject(s);
+        }
         capture(il, "h_out", I.h, HD);
         return true;
     };
     if (!loop_run) {
         for (int il = 0; il < c.n_layers; ++il)
             if (!run_layer(il)) return false;
+        if (use_hc_bf16) {
+            if (bf16_pending_scatter) { gpu::hc_inject_bf16(I.h_bf16, I.y, I.raw, c.hc, D, N, s); bf16_pending_scatter = false; }
+            gpu::hc_bf16_to_f32(I.h_bf16, I.h, static_cast<size_t>(N) * HD, s);
+        }
     } else {
         // the owner's Loop (q4_loop.hpp): the stock pass over the prelude and the core, T - 1 extra core passes from the core's input state, then the coda
         LoopAdapter& LA = *I.loop;

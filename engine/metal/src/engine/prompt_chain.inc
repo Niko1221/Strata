@@ -156,6 +156,15 @@ bool Window::pc_setup(int C) {
     b.R = F32(MT * HC * N); if (mtp_ovl_ && mtp_on_) b.R2 = F32(MT * HC * N); b.bo = F32(MT * N); b.inj[0] = F32(MT * HC); b.inj[1] = F32(MT * HC); b.xn = F32(MT * HC * N);
     b.xnh = F16(MT * HC * N); b.V = F32(MT * (LR + HC)); b.loh = F16(MT * LR); b.mixed = F32(MT * N); b.mixh = F16(MT * N);
     b.fused = gdn_fused_inputs(cx_->device_name());
+    {
+        auto flag_on = [](const char* name) {
+            if (const char* e = std::getenv(name); e && e[0]) return std::atoi(e) != 0;
+            if (const char* a = std::getenv("STRATA_Q4_ARCH"); a && a[0]) return std::atoi(a) != 0;
+            return false;
+        };
+        b.gwy = std::getenv("Q4M_GDN_WY") != nullptr && std::atoi(std::getenv("Q4M_GDN_WY")) != 0;
+        b.rot_act = rot_ && (N & 127) == 0 && (G_ZV & 127) == 0 && (G_QOUT & 127) == 0 && (NFF & 127) == 0 && flag_on("Q4S_ROT_ACT");
+    }
     if (b.fused) {   // the four GDN input projections as one GEMM: [qkv | z | alpha | beta] rows of 16480 floats
         b.yf = F32(MT * G_GDNF);
         b.qkv = F32(1); b.z = F32(1); b.al = F32(1); b.be = F32(1);
@@ -163,7 +172,17 @@ bool Window::pc_setup(int C) {
         b.qkv = F32(MT * G_CONV); b.z = F32(MT * G_ZV); b.al = F32(MT * G_HV); b.be = F32(MT * G_HV);
     }
     b.yg = F32(MT * G_ZV);
-    b.ygh = F16(MT * G_ZV); b.gqn = F32(MT * G_HK * G_SS); b.gkn = F32(MT * G_HK * G_SS); b.gvc = F32(MT * G_ZV);
+    const size_t MT32 = b.gwy ? ((MT + 31) / 32) * 32 : MT;
+    b.ygh = F16(MT * G_ZV); b.gqn = F32(MT32 * G_HK * G_SS); b.gkn = F32(MT32 * G_HK * G_SS); b.gvc = F32(MT * G_ZV);
+    if (b.gwy) {
+        std::memset(b.gqn.ptr, 0, MT32 * G_HK * G_SS * 4);
+        std::memset(b.gkn.ptr, 0, MT32 * G_HK * G_SS * 4);
+        const size_t ncm = (MT + 31) / 32;
+        b.gwy_U = F32((size_t) G_HV * ncm * 32 * G_SS);
+        b.gwy_W = F32((size_t) G_HV * ncm * 32 * G_SS);
+        b.gwy_lg = F32((size_t) G_HV * ncm * 32);
+        b.gwy_M = F32((size_t) G_HV * ncm * 32 * 32);
+    }
     b.ggb = F32(MT * G_HV * 2); b.gkq = F32(MT * G_HK); b.go = F32(MT * G_ZV);
     b.qfull = F32(MT * G_QFULL); b.kcur = F32(MT * G_KV); b.vcur = F32(MT * G_KV); b.iqr = F32(MT * G_IQR); b.ikr = F32(MT * G_ID);
     b.qcur = F32(MT * G_QOUT); b.qcurh = F16(MT * G_QOUT); b.qidx = F32(MT * G_IH * G_ID); b.scores = F32(MT * MB);
@@ -338,10 +357,15 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         PcDqArgs a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(t.type, n_in), perm};
         D(P_(b.lib, "dq_f16_" + std::to_string(t.type)), {mtl::Arg::B(W_, t.offset), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
           (n_in / pc_unit_of(t.type) + 63) / 64, n_out, 64);
-        if (rot_ && pc_rotated(t.name)) {   // stored in the rotated domain (W H128 on K): the chunk's fp16 weights are de-rotated here, the activations stay as they are
+        if (rot_ && !b.rot_act && pc_rotated(t.name)) {   // stored in the rotated domain (W H128 on K): the chunk's fp16 weights are de-rotated here, the activations stay as they are
             const uint32_t nk = (uint32_t) n_in;
             D(P_(lsx_, "q4m_unrot_f16"), {mtl::Arg::B(out, out_off), mtl::Arg::V(nk)}, (uint32_t) ((n_in / 128 + 3) / 4), (uint32_t) n_out, 128);
         }
+    };
+    auto rot16 = [&](const mtl::Buffer& xh, int n_cols) {
+        if (!b.rot_act) return;
+        const uint32_t nk = (uint32_t) n_cols;
+        D(P_(lsx_, "q4m_unrot_f16"), {mtl::Arg::B(xh), mtl::Arg::V(nk)}, (uint32_t) ((n_cols / 128 + 3) / 4), (uint32_t) nT, 128);
     };
     auto act16 = [&](const mtl::Buffer& x, const mtl::Buffer& xh, size_t n) {
         const uint32_t nn = (uint32_t) n;
@@ -365,6 +389,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         D(P_(b.lib, "gemm_hc_up_64_64_4"), {mtl::Arg::B(b.loh), mtl::Arg::B(b.WU), mtl::Arg::B(b.xnh), mtl::Arg::B(b.mixed),
                                            mtl::Arg::B(b.mixh), mtl::Arg::V(g), mtl::Arg::V(ea)},
           HC * N / 64, (nT + 63) / 64, 128);
+        rot16(b.mixh, N);
         cur_inj = 1 - cur_inj;
     };
     const int hp = hp_;
@@ -405,10 +430,23 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                    mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq), mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
                   G_HK + G_HV / 2, nT, 256);
             }
-            D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
-              {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
-               mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
-              G_HV * 4, 1, 32 * 4);
+            if (b.gwy && nT >= 32) {
+                const uint32_t nc = (uint32_t) ((nT + 31) / 32);
+                D(P_(b.lgdn, "gdn_cprep2", mtl::Constants().i(6, 0)),
+                  {mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
+                   mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M), mtl::Arg::V(ga)},
+                  G_HV, nc, 256);
+                D(P_(b.lgdn, "gdn_cstate2", mtl::Constants().i(6, 0)),
+                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn),
+                   mtl::Arg::B(b.gwy_U), mtl::Arg::B(b.gwy_W), mtl::Arg::B(b.gwy_lg), mtl::Arg::B(b.gwy_M),
+                   mtl::Arg::B(b.go), mtl::Arg::V(ga)},
+                  G_HV * 4, 1, 128);
+            } else {
+                D(P_(b.lgdn, gdn_scan_name(cx_->device_name(), nT), mtl::Constants().i(6, 0)),
+                  {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
+                   mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
+                  G_HV * 4, 1, 32 * 4);
+            }
             if (b.fused)
                 D(P_(b.lgdn, "gdn_post", mtl::Constants().i(7, G_GDNF), "gdn_post_f"),
                   {mtl::Arg::B(b.go), mtl::Arg::B(b.yf, (size_t) 4 * G_CONV), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
@@ -418,6 +456,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 D(P_(b.lgdn, "gdn_post"), {mtl::Arg::B(b.go), mtl::Arg::B(b.z), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
                                           mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
                   G_HV, nT, 128);
+            rot16(b.ygh, G_ZV);
             gemm(b.ygh, b.Wout, b.bo, nT, N, G_ZV);
             ++gi;
         } else {
@@ -472,6 +511,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                 D(P_(b.lqsa, "qsa_merge"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.XQ), mtl::Arg::V(a)}, G_QH, nT, 256);
                 act16(b.XQ, b.xqh, (size_t) nT * G_QOUT);
             }
+            rot16(b.xqh, G_QOUT);
             gemm(b.xqh, b.Wout, b.bo, nT, N, G_QOUT);
             ++qi;
         }
@@ -679,6 +719,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         gemm(b.mixh, b.Wshu, b.ush, nT, NFF, N);
         const uint32_t nh = (uint32_t) nT * NFF;
         D(P_(b.lib, "swiglu_h"), {mtl::Arg::B(b.gsh), mtl::Arg::B(b.ush), mtl::Arg::B(b.hh), mtl::Arg::V(nh)}, (nh + 255) / 256, 1, 256);
+        rot16(b.hh, NFF);
         gemm(b.hh, b.Wshd, b.ys, nT, N, NFF);
         gemm(b.mixh, b.Wsg, b.sgv, nT, 1, N);
         const uint32_t oa[2] = {(uint32_t) nT, N};

@@ -1,5 +1,6 @@
 // src/q4lite/q4_model.cu - see q4_model.hpp
 #include "q4_model.hpp"
+#include "q4_arch_switches.hpp"
 #include "q4_bw.hpp"
 #include "q4_rdna23.hpp"
 #include "q4_specmoeoff.hpp"
@@ -236,8 +237,9 @@ struct LoaderImpl {
             const bool gate_ok = bf16_gates
                 ? bf16(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate_bf16)
                 : f32(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate);
-            if (!gate_ok || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
-                !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down) ||
+            const bool pack_sh = !arch::monomoe_on(opt.device);
+            if (!gate_ok || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate, pack_sh) ||
+                !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up, pack_sh) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down, pack_sh) ||
                 !f32(pm + ".shared_expert_gate.weight", D, e.sh_gate_w))
                 return false;
             if (c.has_ple(il)) {

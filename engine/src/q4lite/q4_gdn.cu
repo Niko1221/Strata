@@ -2,6 +2,7 @@
 // q4_lite geometry with STRATA_GDN_PAIR_GROUPED; this file adds the small glue kernels whose contract differs from the GGUF engine's (gates from raw projections,
 // a prefill-form conv + silu + l2 kernel, the gated norm of the chunk path).  Plain CUDA: no tensor cores, no PTX, warp size 32 only in the reductions.
 #include "q4_gdn.hpp"
+#include "q4_arch_switches.hpp"
 #include "q4_gdn_tc.hpp"
 #include "q4_bw.hpp"
 #include "q4_halo.hpp"
@@ -719,7 +720,9 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
         }
 #endif
         set_keep(sc, n, stream);
-        if (single_tail) {
+        int gdn_dev = 0;
+        const bool fuse_tail = single_tail || ((cudaGetDevice(&gdn_dev) == cudaSuccess) && arch::gdn_fuse_in_on(gdn_dev));
+        if (fuse_tail) {
             // Single launch with t_out_begin = 0: computes y for all n tail tokens AND commits st.S in one pass (halves 6 MiB/layer state traffic).
             K::gdn_step_norm_multi(state_f32, sc.h + (size_t) t0 * C, C, sc.gate + (size_t) t0 * s.hv, sc.beta + (size_t) t0 * s.hv, z + (size_t) t0 * s.val_dim(), w.norm,
                                    kEps, y + (size_t) t0 * s.val_dim(), s.hk, s.hv, n, sc.keep, stream, 0);

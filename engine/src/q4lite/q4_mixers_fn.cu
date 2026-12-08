@@ -5,6 +5,7 @@
 // state and the conv history are NOT written; the inputs are kept) and every attention layer with an undo record for the indexer's raw tail.  rollback(pos0, n_keep)
 // then commits the first n_keep tokens (n_keep = N accepts the whole window).  A window that is not followed by rollback() is committed in full by the next forward.
 #include "q4_attn.hpp"
+#include "q4_arch_switches.hpp"
 #include "q4_batch_bw.hpp"
 #include "q4_bw.hpp"
 #include "q4_gdn.hpp"
@@ -80,9 +81,13 @@ public:
         size_t total = 0;
         auto al = [](size_t x) { return (x + 255) & ~size_t(255); };
         const size_t M = (size_t) maxn_;
-        const size_t proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
-                            al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
+        const size_t gdn_proj = al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * c.val_dim() * 4);
+        const size_t attn_proj = al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) + al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4);
         const size_t gsc = al(gdn_scratch_bytes(gs_, maxn_)), asc = al(attn_scratch_bytes(as_, maxn_, max_ctx_));
+        const bool alias_mix = arch::scratch_alias_on();
+        const size_t mix_union = alias_mix ? std::max(gdn_proj + gsc, attn_proj + asc) : 0;
+        const size_t proj = alias_mix ? 0 : (al(M * c.conv_dim() * 4) + al(M * c.val_dim() * 4) + 2 * al(M * gs_.hv * 4) + al(M * c.val_dim() * 4) + al(M * 2 * c.q_dim() * 4) + 2 * al(M * c.kv_dim() * 4) +
+                            al(M * as_.ix_width() * 4) + al(M * c.q_dim() * 4) + al(M * c.val_dim() * 4));
         max_ver_n_ = (opt.allow_wide_win && bw::wide_win_on(opt.device) && maxn_ >= kGdnVerifyWideMax) ? kGdnVerifyWideMax : kGdnVerifyMax;
         const size_t gdn_st_b = use_gdn_bf16_ ? gdn_state_bytes_bf16(gs_) : gdn_state_bytes(gs_);
         size_t per_gdn = al(gdn_st_b) + al(gdn_hist_bytes(gs_)) + al((size_t) gs_.hv * 4) + al(gdn_verify_bytes(gs_, max_ver_n_));
@@ -100,7 +105,7 @@ public:
         const size_t per_gdn_nv = per_gdn - al(gdn_verify_bytes(gs_, max_ver_n_)), per_attn_nv = per_attn - al(attn_verify_bytes(as_, max_ver_n_));
         KW_ = (S_ > 1 && !use_batched_) ? std::min(8, S_) : 0;   // worker streams of the batched recurrences (0 when STRATA_HALO_Q4 single-stream batched path is active)
         const size_t wscr = static_cast<size_t>(KW_) * (al(gdn_scratch_bytes(gs_, 1)) + al(attn_scratch_bytes(as_, 1, max_ctx_)) + al(attn_decode_dev_bytes()));
-        total = proj + gsc + asc + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
+        total = (alias_mix ? mix_union : (proj + gsc + asc)) + al(attn_decode_dev_bytes()) + al(attn_win_dev_bytes(as_)) + per_gdn * (n_g + x_g) + per_attn * (n_a + x_a) +
                 static_cast<size_t>(S_ - 1) * (per_gdn_nv * n_g + per_attn_nv * n_a) + wscr;
         MX_CK(cudaMalloc(&arena_, total), err);
         arena_bytes_ = total;
@@ -109,19 +114,44 @@ public:
         }
         uint8_t* p = (uint8_t*) arena_;
         auto take = [&](size_t b) { uint8_t* r = p; p += al(b); return (void*) r; };
-        pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
-        pj_z_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
-        pj_a_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
-        pj_b_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
-        pj_y_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
-        pj_q_ = (float*) take((size_t) maxn_ * 2 * c.q_dim() * 4);
-        pj_k_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
-        pj_v_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
-        pj_ix_ = (float*) take((size_t) maxn_ * as_.ix_width() * 4);
-        pj_o_ = (float*) take((size_t) maxn_ * c.q_dim() * 4);
-        pj_r_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
-        gdn_assign_scratch(take(gsc));
-        if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
+        if (alias_mix) {
+            // Phase 2 PR 2.4: GDN and QSA layers have strictly disjoint lifetimes -> alias projections & scratch in one union slab!
+            uint8_t* ubase = (uint8_t*) take(mix_union);
+            uint8_t* pg = ubase;
+            auto take_g = [&](size_t b) { uint8_t* r = pg; pg += al(b); return (void*) r; };
+            pj_qkv_ = (float*) take_g((size_t) maxn_ * c.conv_dim() * 4);
+            pj_z_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
+            pj_a_   = (float*) take_g((size_t) maxn_ * gs_.hv * 4);
+            pj_b_   = (float*) take_g((size_t) maxn_ * gs_.hv * 4);
+            pj_y_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
+            pj_r_   = (float*) take_g((size_t) maxn_ * c.val_dim() * 4);
+            gdn_assign_scratch(take_g(gsc));
+            uint8_t* pa = ubase;
+            auto take_a = [&](size_t b) { uint8_t* r = pa; pa += al(b); return (void*) r; };
+            pj_q_   = (float*) take_a((size_t) maxn_ * 2 * c.q_dim() * 4);
+            pj_k_   = (float*) take_a((size_t) maxn_ * c.kv_dim() * 4);
+            pj_v_   = (float*) take_a((size_t) maxn_ * c.kv_dim() * 4);
+            pj_ix_  = (float*) take_a((size_t) maxn_ * as_.ix_width() * 4);
+            pj_o_   = (float*) take_a((size_t) maxn_ * c.q_dim() * 4);
+            // attn also uses pj_r_ for fwht128(pj_o_, pj_r_) - place after pj_o_ inside QSA union slice (non-overlapping with pj_o_)
+            if (!attn_scratch_assign(as_, maxn_, max_ctx_, take_a(asc), asc_)) { err = "attn scratch"; return false; }
+            // Keep pj_r_ safely disjoint from pj_o_: reserve maxn_ * val_dim after pj_o_ in QSA layout as well
+            // (pj_r_ in GDN layout starts at conv+val+2*hv+val = 8192+4096+64+4096 = 16448 floats; QSA pj_q+k+v+ix+o = 8192+512+512+640+4096 = 13952 floats < 16448!)
+        } else {
+            pj_qkv_ = (float*) take((size_t) maxn_ * c.conv_dim() * 4);
+            pj_z_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+            pj_a_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
+            pj_b_ = (float*) take((size_t) maxn_ * gs_.hv * 4);
+            pj_y_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+            pj_q_ = (float*) take((size_t) maxn_ * 2 * c.q_dim() * 4);
+            pj_k_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
+            pj_v_ = (float*) take((size_t) maxn_ * c.kv_dim() * 4);
+            pj_ix_ = (float*) take((size_t) maxn_ * as_.ix_width() * 4);
+            pj_o_ = (float*) take((size_t) maxn_ * c.q_dim() * 4);
+            pj_r_ = (float*) take((size_t) maxn_ * c.val_dim() * 4);
+            gdn_assign_scratch(take(gsc));
+            if (!attn_scratch_assign(as_, maxn_, max_ctx_, take(asc), asc_)) { err = "attn scratch"; return false; }
+        }
         if (!attn_decode_dev_assign(take(attn_decode_dev_bytes()), dec_)) { err = "attn decode buffers"; return false; }
         if (!attn_win_dev_assign(as_, take(attn_win_dev_bytes(as_)), win_)) { err = "attn window buffers"; return false; }
         wst_.assign(KW_, nullptr); wev_.assign(KW_, nullptr); wg_.assign(KW_, {}); wa_.assign(KW_, {}); wd_.assign(KW_, {});
@@ -647,15 +677,24 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
         const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
-        if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
-            gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
-        if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
-        else {
-            L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
-            L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+        bool gdn_in_fused = false;
+        if (!verify_mode_ && N >= 32 && arch::gdn_fuse_in_on(device_)) {
+            gdn_in_fused = gpu::dense_gemm_gdn_in_fused(
+                W.qkv.p, W.qkv.code, W.qkv.rows, W.z.p, W.z.code, W.z.rows,
+                W.a, W.b, gs_.hv, D_, xr, x, N, pj_qkv_, pj_z_, pj_a_, pj_b_,
+                arch::gdn_fuse_in_exact(), s);
+        }
+        if (!gdn_in_fused) {
+            gemv_dense(W.qkv, xr, N, pj_qkv_, c.conv_dim(), s);
+            if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xr, N, pj_z_, c.val_dim(), s)))
+                gemv_dense(W.z, xr, N, pj_z_, c.val_dim(), s);
+            if (W.a_bf16 && W.b_bf16) gpu::gemv_bf16_pair(W.a_bf16, W.b_bf16, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
+            else {
+                L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
+                L::gemv_f32(W.b, gs_.hv, D_, x, N, pj_b_, s);
+            }
         }
         if (verify_mode_ && N <= kGdnVerifyMax) {
             if (!gdn_verify(gs_, g.w, g.st, gsc_, g.vb, pj_qkv_, pj_z_, pj_a_, pj_b_, N, pj_y_, s, err)) return false;
