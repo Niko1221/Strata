@@ -107,6 +107,25 @@ int main() {
         const Q4MtpPlan big = q4_mtp_plan(98304, kUltra, 4096, false, 131072, 1, 1000, false, kHaloLazyPerTokenMib);
         CHECK(big.chunk == 4096 && big.reserve_mib == q4_mtp_reserve_mib(4096, 131072, 1, kHaloLazyPerTokenMib));
     }
+    {   // DFlash2 reserve and ladder (q4_dflash2_reserve_mib, q4_dflash2_extra_mib, q4_dflash2_plan)
+        CHECK(q4_dflash2_reserve_mib(256, 1, 213) >= 720);
+        CHECK(q4_dflash2_reserve_mib(256, 1, 390) > q4_dflash2_reserve_mib(256, 1, 213));
+        CHECK(q4_dflash2_reserve_mib(1024, 1, 213) > q4_dflash2_reserve_mib(256, 1, 213));
+        CHECK(q4_dflash2_extra_mib(1024, 213) > q4_dflash2_extra_mib(256, 213));
+        CHECK(q4_dflash2_extra_mib(256, 390) >= 390 + 48);
+        // Full-VRAM card keeps chunk 1024
+        const Q4Dflash2Plan full = q4_dflash2_plan(31000, kCompact, 1024, false, 640, 213);
+        CHECK(!full.drop_df2 && full.chunk == 1024 && full.reserve_mib == q4_dflash2_reserve_mib(1024, 1, 213));
+        // Partial-VRAM card (RTX 4090 Ultra or RTX 3060 Compact) drops default chunk to 256 to preserve VRAM experts
+        const Q4Dflash2Plan part = q4_dflash2_plan(11500, kCompact, 512, false, 640, 213);
+        CHECK(!part.drop_df2 && part.chunk == 256 && part.reserve_mib == q4_dflash2_reserve_mib(256, 1, 213));
+        // User explicit reserve wins when larger
+        const Q4Dflash2Plan ures = q4_dflash2_plan(23599, kBalanced, 256, false, 2048, 213);
+        CHECK(!ures.drop_df2 && ures.reserve_mib == 2048);
+        // Tiny card that cannot hold trunk + DFlash2 drops DFlash2 cleanly
+        const Q4Dflash2Plan tiny = q4_dflash2_plan(2500, kCompact, 256, false, 640, 213);
+        CHECK(tiny.drop_df2);
+    }
     {   // elastic MTP KV: upfront KV is kv_init_cells, static arena buffers still scale with max_ctx (385 B/tok)
         CHECK(q4_mtp_arena_mib(256, 8192, 8192) == q4_mtp_arena_mib(256, 8192));
         CHECK(q4_mtp_arena_mib(256, 8192, 262144) > q4_mtp_arena_mib(256, 8192) + 90.0);

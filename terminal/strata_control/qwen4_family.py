@@ -730,11 +730,13 @@ class _HaloIgnoredSet(frozenset):
 
 
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
+STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap", "--mtp-draft-vocab")
 STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
                       "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
-                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+                      "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
+                      **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
-STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels")
+STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
 #: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
 STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.
@@ -769,6 +771,30 @@ def mtp_ready(build, backend=None) -> bool:
     return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
 
 
+def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
+    """Is DFlash2 speculative drafting offered for this Qwen4 build on this PC?
+    Offered on NVIDIA (`cuda`, `sm_75+`) only, gated on the capability reported by the installed engine binary
+    (`strata-q4-lite --features` -> `dflash2=1` for .strata tiers; `strata` Qwen4 DF2P + `--draft-tap` for GGUF builds).
+    When no engine component is installed yet, True on NVIDIA `sm_75+` (the install fetches the current engine)."""
+    if build not in ALL_BUILDS:
+        return False
+    from strata_control import drafting, engine_component as ec, shape_engine
+    be = str(backend or "cuda").strip().lower()
+    if not drafting.qwen4_cuda_arch_ok(be, archs):
+        return False
+    try:
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return True
+        program = program_for(build, be)
+        cand = ec.program_path(have[-1].exe, program)
+        if not cand.is_file():
+            return False
+        return drafting.engine_reads_qwen4_dflash2(cand, strata_tier=(program == STRATA_PROGRAM))
+    except Exception:                                        # noqa: BLE001
+        return True
+
+
 def vision_ready(build, backend=None) -> bool:
     """Does the engine read pictures for this build?  The GGUF build: yes (strata-vision with the mmproj); a .strata tier on a Mac: yes (Vision.strata converted to the mmproj, the Metal tower);
     a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
@@ -789,20 +815,25 @@ def model_arg(args) -> str | None:
         if flag in a[:-1]:
             return a[a.index(flag) + 1]
     return None
-LICENSE_NOTE = "Qwen's base model terms (the model card of Qwen/Qwen4-35B-A3B, Hugging Face revision 849378c8db0d4537b7c6731738147378729d8920)"
-HF_REVISION = "849378c8db0d4537b7c6731738147378729d8920"
+LICENSE_NOTE = "Qwen's base model terms (the model card of Qwen/Qwen4-35B-A3B, Hugging Face revision e45bb9529f2e6c3f4c2c91984926a3e1619f296d)"
+HF_REVISION = "e45bb9529f2e6c3f4c2c91984926a3e1619f296d"
 
 #: file name -> (bytes, sha256)
 FILES = {
     "Qwen4-35B-A3B-Compact.strata": (11_489_329_152, "57bd0ebba1813cbbc0677803fe63ea35a09bb6131273da765a8a2dde979a4829"),
     "Qwen4-35B-A3B-Balanced.strata": (22_636_199_936, "8f2ee55fe78b42653909e2d21caa8a120e7e9cf055b4af30506b2beca1340be7"),
     "Qwen4-35B-A3B-Ultra.strata": (28_078_309_376, "63c6473c4e561457590e9b209ad6b0366011a60fdec12f6d74781e2bb2205438"),
-    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2"),
+    "Qwen4-35B-A3B-MTP.strata": (375_226_368, "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"),      # 2026-12-07: made from Qwen's new draft layer (revision e45bb952), PTQ only (lane MTP-1207); the earlier one: FILES_EARLIER
     "Qwen4-35B-A3B-Vision.strata": (893_190_144, "950cf1924f70cc7022d77a8608e2530441c877c4668095571392ded39f2005b0"),
     "Qwen4-35B-A3B-Loop.safetensors": (147_355_424, "072faae7c344eaa807fa19c0e6c2a1d87bec7503452f5403be75d05e2210b7f2"),
     "Qwen4-35B-A3B-PLE-Q8_0.gguf": (21_760_423_792, "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"),
     "Qwen4-35B-A3B-PLE-Q4.gguf": (11_520_226_288, "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"),
 }
+#: files whose bytes were replaced under the SAME local name and size: name -> the SHA-256 values of the earlier files.  An installed copy that is one of these is fetched again once (setup.qwen4_refresh_sidecar,
+#: strata_control/drafter_source.sidecar_state); the new file is checked by FILES' value before it takes the old one's place.
+FILES_EARLIER = {"Qwen4-35B-A3B-MTP.strata": ("a88c15d27b271bb379ff03755c49bea761d5c17ec55ddb0b3ef36e1a3eebcbc2",)}       # the co-trained sidecar of 2026-12-04 (Qwen's earlier draft layer)
+#: where a file is on the default source when that is NOT its local name.  The new sidecar is a new file in the repo (the old one stays for the Controls that pin it): same local name, same size.
+REMOTE_NAMES = {"Qwen4-35B-A3B-MTP.strata": "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata"}
 BUILD_ABOUT = {
     "UD-Q4_K_XL": "Unsloth's UD-Q4_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-IQ4_XS": "Unsloth's UD-IQ4_XS GGUF of the model (community-supported): faster, fits fully on a 24 GB card; prepared for the engine at install",
@@ -854,6 +885,8 @@ GGUF_QUANTS = {
     # ISTA-DASLab's GSQ-RCO files (lane ISTA, 0.1.76; PR #8499's R9700 numbers: engine VRAM with all 10,240 experts 13.2 / 15.2 GiB without the drafter, +0.7 GiB with it).  Row keys the six UD rows do not have:
     #   repo / revision / remote  where shard 1 is (ISTA's repo, the file in its root); shard 2, the picture reader stay Unsloth's (same bytes: the Q8_0 table, mmproj-BF16)
     #   mtp_in_file               the draft layer is blk.40 of shard 1 (tools/qwen4_mtp_rt.py --experts native), no download; mtp_bytes is its runtime on the card (576 MiB)
+    #   mtp_patch                 2026-12-07: ISTA-DASLab put Qwen's new draft layer into the files (revision 57c1c9fe; shard1 above is the NEW file).  The draft layer, blk.40, is the last stretch of shard 1, from "offset" to the end of the file, and nothing else changed:
+    #                             a file downloaded before (SHA-256 "old_sha256") is brought to the new one by fetching only that stretch (tools/gsq_mtp_patch.py, setup.qwen4_gguf_upgrade_shard1), the whole file checked by its new SHA-256
     #   run_env                   run config "env" entries setup writes for this build only (gguf_run_env): STRATA_SPEC_COST=1 on the IQ2_S and IQ3_S rows (positive on both; mixed on IQ3_XXS: R9700 code -0.8%, 1K prompt -1.6%, 16K prompt -0.9%, so that row has none) (the cost-aware MTP window; serve/server.py applies the config's env over the process environment)
     #   split_args                extra arguments of tools/qwen4_split_gguf.py (the one-line switch for `--iq1s-as-iq1m`: [] = IQ1_S is read natively, which the CUDA and HIP engines of this tree do)
     #   backends                  where the engine takes the file's types (qwen4_intake.BACKEND_LISTS: cuda and hip; sycl and metal lack IQ2_XXS/IQ2_XS/IQ2_S down and IQ1_S gate/up)
@@ -861,25 +894,28 @@ GGUF_QUANTS = {
     # trunk_view / pack / mtp_bytes are MEASURED on the R9700 box (lane ISTA real check, 2026-12-07: trunk views 12,899,605,824 / 15,051,128,128 B, pack 1.8 GB, drafter runtime 497 MB on disk and 545-576 MiB of VRAM); top1 / kl are not measured.
     "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
                       "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
-                      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                       "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
-                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"),
-                      "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf"},
+                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
+                      "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
+                      "mtp_patch": {"offset": 12_899_599_648, "old_sha256": "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"}},
     "GSQ-RCO-IQ3_XXS": {"title": "GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.25 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
                         "trunk_view": 15_051_128_128, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.25,
-                        "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                        "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                         "split_args": [], "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
-                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"),
-                        "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf"},
+                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
+                        "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+                        "mtp_patch": {"offset": 15_051_121_952, "old_sha256": "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"}},
     # GSQ-RCO-IQ3_S (ISTA's largest build, 3.50 bpw): gate/up IQ3_S 27, IQ3_XXS 7, IQ2_XXS 2, IQ2_S 2, IQ2_XS 1, IQ1_M 1; down IQ3_S 37, IQ3_XXS 2, IQ2_S 1; output Q6_K; no IQ1_S.  Every type is one of the
     # IQ2_S / IQ3_XXS files' (no new type pair for the kernels).  trunk_view = the header's trunk data 16,116,150,784 B + 11,012,928 B of header (as for the other two: an estimate until the first install measures it);
     # vram_min_gib / extra_gb scale from the IQ3_XXS measurement (15.2 GiB engine VRAM with all 10,240 experts; IQ3_S holds about 1.1 GiB more expert bytes).
     "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
                       "trunk_view": 16_127_163_712, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50,
-                      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "59927ab1c064e8e822557d052bc92023ec7e26c3", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                      "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                       "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
-                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"),
-                      "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf"},
+                      "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
+                      "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+                      "mtp_patch": {"offset": 16_127_157_536, "old_sha256": "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"}},
 }
 #: the PLE tables an ISTA build also reads (row key "ple_extra"): name -> (bytes, sha256, the path in ISTA's repo).  The engine takes BF16 (engine/src/kernels/ngram.cpp kPleFormats); Strata never downloads it.
 GGUF_PLE_EXTRA = {"BF16": ("Qwen4-35B-A3B-ngram-BF16.gguf", 40_960_917_696, "7acac59cc1bc60d702b85cb99bee81f9912a011b91e6051f836af5d45f70ad49", "ngram/Qwen4-35B-A3B-ngram-BF16.gguf")}
@@ -1618,7 +1654,7 @@ def urls_for(name: str, source: dict) -> list[str]:
     if listed:
         return [listed] if isinstance(listed, str) else list(listed)
     base = source.get("base") or ""
-    return [f"{base}/{name}"] if base else []
+    return [f"{base}/{REMOTE_NAMES.get(name, name)}"] if base else []
 
 
 def offered(folder: str | os.PathLike | None = None, env: dict | None = None, cfg: dict | None = None) -> bool:

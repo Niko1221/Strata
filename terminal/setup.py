@@ -75,6 +75,7 @@ from strata_control import netpolicy
 tls.install()      # #3722: HTTPS checks the server against the operating system's certificates (what Chrome and curl.exe do)
 from strata_control import atomic
 from strata_control import prepared_files
+from strata_control import drafter_source
 from strata_control import state_epoch
 from strata_control import draft_layer
 from strata_control import engine_component
@@ -9141,6 +9142,8 @@ def update_install(have: list, a) -> int:
         cfg = upgrade_config(cfg_path, json.loads(cfg_path.read_text(encoding="utf-8-sig")))
         if not own_path_config(cfg):
             refresh_shared_draft_vocab(cfg, mtp_done)
+            if drafter_source.refresh_needed(cfg, now=0.0):              # an update tries the new draft layer at once, whatever an earlier try said (the earlier one keeps working if it fails)
+                refresh_stale_drafter(cfg_path)
         if cfg.get("backend") == "hip" and WIN:
             hip_runtime_beside_exe(Path(cfg["exe"]).parent)   # #468 #461
         inkling_dflash2_for_config(a, cfg)                  # the DFlash 2 drafter beside an Inkling .strata model (an update brings it to an install that predates it)
@@ -11834,7 +11837,7 @@ def qwen4_prepared_folder(a, folder: Path, own: bool, data: Path, build: str | N
     return data / "models" / qwen4_family.FAMILY / "prepared" / qwen4_family._quant(build)
 
 
-def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = None) -> Path:
+def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = None, patch: bool = True) -> Path:
     """One file of a GGUF build in `folder` (its folder-less name: the MTP file lives under MTP/ in the repo, beside the shards here; shard 2 and the picture reader are the same file for every quant, so a
     second quant finds them already there).  A pinned size and hash are checked; a file with no pin yet is taken at any size, with one plain notice (nothing is verified by hash)."""
     name, size, sha = qwen4_family.gguf_files(build)[role]
@@ -11849,6 +11852,19 @@ def qwen4_gguf_fetch(a, role: str, folder: Path, own: bool, build: str | None = 
             dst, base = alt, alt.name
     if qwen4_gguf_have(a, dst, size):
         ok(f"{base} already downloaded")
+        if role == "shard1" and build in qwen4_family.GSQ_BUILDS and not own and sha:
+            if not patch:                                           # the draft layer is OFF: nothing is fetched for it; the earlier published file is as good as the new one until it is turned on
+                old = qwen4_family.GGUF_QUANTS[build].get("mtp_patch", {}).get("old_sha256")
+                kept = mark_text(dst) or ""
+                if old and f"sha256 {sha}" not in kept and f"sha256 {old}" not in kept and dst.stat().st_size == size:
+                    digest = _hash_file(dst, size)
+                    if digest in (sha, old):
+                        mark(dst, f"sha256 {digest}")
+                        return dst
+                elif old and f"sha256 {old}" in kept:
+                    return dst
+            elif qwen4_gguf_upgrade_shard1(a, dst, build, own, rt=folder / qwen4_family.gguf_mtp_rt_name(build)) == "old":
+                return dst                                          # verified as the earlier published file: used as it is (its draft layer is the earlier one)
     else:
         if own:
             fail(f"{dst} is missing", f"put {base} in {folder}, or drop --gguf-dir to download it")
@@ -11958,25 +11974,48 @@ def qwen4_mtp_repos(probe: bool = True) -> list:
     return [ms, hf] if pick["choice"] == "modelscope" else [hf, ms]
 
 
-def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
+def qwen4_gguf_mtp_rt(folder: Path, build: str | None = None) -> Path | None:
     """The drafter of the UD-Q4_K_XL build, built at install the BF16 way (#7779): tools/mtp_fetch.py fetches only the `mtp.*` tensors of the PINNED Qwen revision by range requests (resumable, public Hugging Face),
-    tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused.  Any step that fails or whose tool this Strata does not have
-    gives one warning and None: MTP is off for this build, the install goes on (MTP is optional and never stops it)."""
+    tools/mtp_pack.py packs them with q8_0 experts, tools/mtp_rt.py makes the runtime folder <folder>/mtp-rt (923 MiB).  An existing runtime is reused when it was built from the pinned revision's weights (strata_control/drafter_source.py:
+    Qwen replaced the draft layer on 2026-12-07; a runtime of the earlier weights is made again ONCE, into mtp-rt.new, and put in place only when whole, so a rebuild that fails leaves the old, working one).  Any step that fails or whose
+    tool this Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
+    build = build or qwen4_family.GGUF_BUILD
     rt = folder / qwen4_family.GGUF_MTP_RT
+    drafter_source.recover(rt)
     prepared_again(rt, "mtp_rt")
-    if (rt / "dense.bin").is_file():
+    have = drafter_source.state(rt, build)
+    if have in ("current", "own"):
         return rt
+    older = have == "old"
     fetch, pack, make = (ROOT / t for t in qwen4_family.GGUF_MTP_CHAIN)
     missing = [t for t, p in zip(qwen4_family.GGUF_MTP_CHAIN, (fetch, pack, make)) if not p.is_file()]
     if missing:
-        warn(f"the tool that prepares the draft layer ({missing[0]}) is not in this Strata yet: MTP is off for this build")
-        return None
+        warn(f"the tool that prepares the draft layer ({missing[0]}) is not in this Strata yet: " + ("the earlier draft layer is used" if older else "MTP is off for this build"))
+        return rt if older else None
     work = folder / qwen4_family.GGUF_MTP_WORKDIR
     packed = work / qwen4_family.GGUF_MTP_PACKED
+    out = rt.with_name(rt.name + ".new") if older else rt                      # a rebuild is made beside the working runtime and swapped in
+    if older:
+        if drafter_source.in_use(rt):                                          # never under a running engine: the switch waits for the next start
+            say("  A model is loaded and uses the draft layer: Qwen's new version is put in at its next start.")
+            return rt
+        got = qwen4_drafter_room(folder, qwen4_fit.gguf_mtp_fetch_bytes(build) + 2 * qwen4_fit.gguf_mtp_bytes(build), sum(f.stat().st_size for f in work.rglob("*") if f.is_file()) if work.is_dir() else 0)
+        if got is not None:
+            return rt                                                          # said, and the earlier one is used
+        say(f"  Updating the draft layer to Qwen's new version (about {qwen4_fit.gguf_mtp_fetch_bytes(build) / 1e9:.1f} GB to fetch, one time) ...")
+        shutil.rmtree(out, ignore_errors=True)                                 # (the fetched tensors of an earlier try in `work` are kept: the fetch continues where it stopped)
+    def gave_up(why: str, said: str | None = None) -> Path | None:
+        if older:
+            shutil.rmtree(out, ignore_errors=True)
+            drafter_source.mark_failed(rt, why)
+            warn(f"the new draft layer could not be made ({why}): the earlier one is used, and Strata tries again later")
+            return rt
+        warn(said or f"MTP is off for this build ({why})")
+        return None
     repos = qwen4_mtp_repos()
     steps = (("fetching the draft layer's tensors", [sys.executable, str(fetch), "fetch", "--out", str(work), "--repo", repos[0]]),
              ("packing the draft layer", [sys.executable, str(pack), "--src", str(work), "--experts", "q8_0", "--out", str(packed)]),
-             ("making the draft layer's runtime", [sys.executable, str(make), "--gguf", str(packed), "--out", str(rt)]))
+             ("making the draft layer's runtime", [sys.executable, str(make), "--gguf", str(packed), "--out", str(out)]))
     try:
         work.mkdir(parents=True, exist_ok=True)
         for what, cmd in steps:
@@ -11993,53 +12032,272 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
                 if code == 0:
                     break
                 if code == 5:                                                     # offline: it said so
-                    warn("MTP is off for this build (no connection)")
-                    return None
+                    return gave_up("no connection")
                 if j + 1 < len(repos):
                     warn(f"{repo.split('/')[2]} did not deliver the draft layer's tensors (exit {code}); trying {repos[j + 1].split('/')[2]}")
                     continue
                 if code == 6:                                                     # too slow / stalled for good: it said why (and kept what came)
-                    warn("MTP is off for this build: its tensors were too slow to download; run setup again later to get them")
-                    return None
+                    return gave_up("its tensors were too slow to download; run setup again later to get them")
                 fail(f"command failed (exit {code}): mtp_fetch.py")
     except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:      # the optional drafter never stops an install (the app only runs its bundled tools: a refusal is MTP off too)
-        warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
-        return None
-    if not (rt / "dense.bin").is_file():
-        warn("the draft layer's runtime was not written: MTP is off for this build")
-        return None
+        return gave_up(str(e), f"the draft layer could not be prepared ({e}): MTP is off for this build")
+    if not (out / "dense.bin").is_file():
+        return gave_up("the runtime was not written")
+    prepared_files.stamp(out, "mtp_rt")
+    drafter_source.stamp(out, drafter_source.expected(build))
+    if older:
+        why = drafter_source.swap(out, rt)
+        if why:
+            shutil.rmtree(out, ignore_errors=True)
+            drafter_source.mark_failed(rt, why)
+            warn(why)
+            return rt
+        drafter_source.clear_failed(rt)
+        ok("the draft layer is now Qwen's new version")
     shutil.rmtree(work, ignore_errors=True)                                   # the fetched tensors and the packed GGUF are not needed again
-    prepared_files.stamp(rt, "mtp_rt")
     return rt
 
 
-def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path) -> Path | None:
+def qwen4_drafter_room(folder: Path, need_bytes: float, already_bytes: float = 0) -> str | None:
+    """The new draft layer needs `need_bytes` of room in `folder` for what it writes while it is made (less `already_bytes` an earlier try left there).  None when there is room (plus a little spare);
+    else it says plainly how much and returns the sentence: the caller keeps the earlier draft layer and the model starts as it did."""
+    need = max(need_bytes - already_bytes, 0) * 1.1 / 1e9 + 0.3
+    try:
+        free = free_gb(Path(folder))
+    except OSError:
+        return None
+    if free >= need:
+        return None
+    text = f"Qwen's new draft layer needs about {need:.1f} GB free in {folder}, {free:.1f} GB is free: the earlier draft layer is used. Free some room and it is updated at the next start."
+    warn(text)
+    return text
+
+
+def qwen4_gguf_upgrade_shard1(a, dst: Path, build: str | None, own: bool = False, rt: Path | None = None) -> str:
+    """A GSQ-RCO model file (shard 1) downloaded before 2026-12-07 holds ISTA-DASLab's earlier draft layer (its last 464 MiB): only that stretch changed, so it is fetched alone and written into the file
+    (tools/gsq_mtp_patch.py: the whole new file is checked by its pinned SHA-256 before and after).  Not a 13-16 GB download.  Returns "new" (it was, or is now, the new file; its finish mark says so),
+    "old" (still the earlier file, which is verified and used: no connection, a stop, a file in use; the next run tries again) or "skip" (nothing to do here: not a GSQ-RCO build, the person's own file, a file that is not the
+    pinned size or not that file at all: the ordinary checks decide)."""
+    row = qwen4_family.GGUF_QUANTS.get(build or "") or {}
+    patch = row.get("mtp_patch")
+    if not patch or own or not Path(dst).is_file():
+        return "skip"
+    name, size, sha = row["shard1"]
+    kept = mark_text(dst)
+    if kept is not None and f"sha256 {sha}" in kept:
+        return "new"
+    tool = ROOT / "tools" / "gsq_mtp_patch.py"
+    if Path(dst).stat().st_size != size or Path(dst).with_name(Path(dst).name + ".part").exists() or not tool.is_file():
+        return "skip"
+    before = Path(dst).stat()
+    argv = [sys.executable, str(tool), "--file", str(dst), "--offset", str(patch["offset"]), "--size", str(size), "--sha256", sha]
+    for url in qwen4_gguf_urls("shard1", build):
+        argv += ["--url", url]
+    if rt is not None and drafter_source.in_use(rt):                              # never under a running engine: the switch waits for the next start
+        say("  A model is loaded and uses the draft layer: Qwen's new version is put in at its next start.")
+        r, code = None, 8
+    else:
+        say(f"  Updating the draft layer to Qwen's new version ({name}: only its last 464 MiB is fetched, not the whole file, one time) ...")
+        try:
+            r = run(argv, check=False)
+        except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
+            warn(f"the draft layer in {name} could not be updated ({e}); the earlier one is used")
+            r = None
+        code = 6 if r is None else r.returncode
+    if code == 0:
+        try:
+            os.utime(dst, ns=(before.st_atime_ns, before.st_mtime_ns))           # the prepared trunk view and the pack are tied to this file's time as a last resort: it is the same file for them
+        except OSError:
+            pass
+        mark(dst, f"sha256 {sha}")
+        return "new"
+    if code == 3:
+        return "skip"
+    why = {5: "no connection", 7: "the file is in use or cannot be written", 8: "a model is loaded"}.get(code, "the changed part could not be fetched or did not check")
+    if rt is not None and code != 8 and Path(rt).is_dir():
+        drafter_source.mark_failed(rt, why)                                       # the launcher waits a while before the next try (each one reads the whole file once)
+    if _hash_file(Path(dst), size) == patch["old_sha256"]:                        # the earlier file, whole and as published: it is used as it is
+        mark(dst, f"sha256 {patch['old_sha256']}")
+        warn(f"{name} keeps ISTA-DASLab's earlier draft layer ({why}); run setup again when it can be updated")
+        return "old"
+    return "skip"
+
+
+def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path, own: bool = False) -> Path | None:
     """The drafter of a GSQ-RCO build (ISTA-DASLab's files): the MTP block blk.40 is inside shard 1 (Q4_K), so there is nothing to download: tools/qwen4_mtp_rt.py packs it as it is (`--experts native`, 576 MiB on
-    the card) into <folder>/mtp-rt-blk40, and the draft vocabulary is put beside it (refresh_draft_vocab, as for every other draft layer).  An existing runtime is reused.  Any step that fails or whose tool this
-    Strata does not have gives one warning and None: MTP is off for this build, the install goes on (MTP is optional and never stops it)."""
+    the card) into <folder>/mtp-rt-blk40, and the draft vocabulary is put beside it (refresh_draft_vocab, as for every other draft layer).  An existing runtime is reused when it was made from the pinned file (the new
+    draft layer of 2026-12-07; strata_control/drafter_source.py): one made from the earlier file is made again once, beside the old one, and swapped in only when whole.  Any step that fails or whose tool this
+    Strata does not have gives one warning and None (a first build) or the old runtime (a rebuild): MTP is off or old for this build, the install goes on (MTP is optional and never stops it)."""
     rt = folder / qwen4_family.gguf_mtp_rt_name(build)
+    drafter_source.recover(rt)
     prepared_again(rt, "qwen4_mtp_rt")
-    if not (rt / "dense.bin").is_file():
+    have = drafter_source.state(rt, build)
+    older = have == "old" and not own                                          # the person's own file: whatever it holds is what is used
+    if have == "missing" or older:
         tool = ROOT / qwen4_family.GGUF_MTP_FILE_TOOL
         if not tool.is_file():
-            warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FILE_TOOL}) is not in this Strata yet: MTP is off for this build")
-            return None
+            warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FILE_TOOL}) is not in this Strata yet: " + ("the earlier draft layer is used" if older else "MTP is off for this build"))
+            return rt if older else None
         if not Path(shard1).is_file():
-            warn("the draft layer is read from the model file, which is not there: MTP is off for this build")
-            return None
+            warn("the draft layer is read from the model file, which is not there: " + ("the earlier one is used" if older else "MTP is off for this build"))
+            return rt if older else None
+        kept = mark_text(shard1)
+        if older and not (kept is not None and f"sha256 {qwen4_family.GGUF_QUANTS[build]['shard1'][2]}" in kept):
+            return rt                                                           # the model file still holds the earlier draft layer (no connection when it was updated): the runtime is the one it gives
+        out = rt.with_name(rt.name + ".new") if older else rt
+        if older:
+            if drafter_source.in_use(rt):                                        # never under a running engine: the switch waits for the next start
+                say("  A model is loaded and uses the draft layer: Qwen's new version is put in at its next start.")
+                return rt
+            if qwen4_drafter_room(folder, qwen4_fit.gguf_mtp_bytes(build)) is not None:
+                return rt                                                        # said, and the earlier one is used
+            shutil.rmtree(out, ignore_errors=True)
         try:
-            say("  making the draft layer's runtime from the model file (it is inside it, nothing to download) ...")
-            run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(rt), "--experts", "native"])
+            say("  Updating the draft layer to Qwen's new version (made from the model file: nothing more to download) ..." if older else
+                "  making the draft layer's runtime from the model file (it is inside it, nothing to download) ...")
+            run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(out), "--experts", "native"])
         except (SystemExit, subprocess.SubprocessError, OSError) as e:      # the optional drafter never stops an install
+            shutil.rmtree(out, ignore_errors=True)                           # what a stopped run left (our own output folder)
+            if older:
+                drafter_source.mark_failed(rt, str(e))
+                warn(f"the new draft layer could not be made ({e}): the earlier one is used, and Strata tries again later")
+                return rt
             warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
-            shutil.rmtree(rt, ignore_errors=True)                           # what a stopped run left (our own output folder)
             return None
-        if not (rt / "dense.bin").is_file():
+        if not (out / "dense.bin").is_file():
+            shutil.rmtree(out, ignore_errors=True)
+            if older:
+                drafter_source.mark_failed(rt, "the runtime was not written")
+                warn("the new draft layer's runtime was not written: the earlier one is used")
+                return rt
             warn("the draft layer's runtime was not written: MTP is off for this build")
             return None
-        prepared_files.stamp(rt, "qwen4_mtp_rt")
+        prepared_files.stamp(out, "qwen4_mtp_rt")
+        drafter_source.stamp(out, drafter_source.expected(build) if own or _shard_is_pinned(shard1, build) else "blk40-of:unverified")      # built from a file that is not (yet) the pinned one: made again once it is
+        if older:
+            why = drafter_source.swap(out, rt)
+            if why:
+                shutil.rmtree(out, ignore_errors=True)
+                drafter_source.mark_failed(rt, why)
+                warn(why)
+                return rt
+            drafter_source.clear_failed(rt)
+            ok("the draft layer is now Qwen's new version")
     refresh_draft_vocab(rt)
     return rt
+
+
+def qwen4_refresh_sidecar(a, path: Path) -> Path:
+    """The MTP sidecar of the .strata tiers (Qwen4-35B-A3B-MTP.strata, 375 MB, the same file for all three) was replaced on 2026-12-07 (Qwen's new draft layer) under the SAME name and size: an installed copy that is
+    the earlier file (drafter_source.sidecar_state: only a file Strata downloaded, with its finish mark) is fetched again once under a temporary name in a folder of its own beside it, checked by the new pinned SHA-256,
+    and only then renamed over the old one (os.replace: the file is never missing, never half-written).  Whatever goes wrong (no room, no connection, a source that does not have it, a wrong file, a stop, a model
+    that is loaded) leaves the old sidecar exactly where it was and working; a partial download is kept and continued by the next try (the launcher tries after drafter_source.RETRY_AFTER_S, `setup.py --update` and a
+    start-up run by hand at once).  After a switch nothing is left behind.  Always returns the path it was given."""
+    path = Path(path)
+    stage = path.parent / ".mtp-update"
+    try:
+        if drafter_source.sidecar_state(path) != "old":
+            return path
+        if drafter_source.in_use(path):                                                       # never under a running engine: the switch waits for the next start
+            say("  A model is loaded and uses the draft layer: Qwen's new version is put in at its next start.")
+            return path
+        name = path.name
+        size, sha = qwen4_family.FILES[name]
+        new = stage / name
+        have = new.with_name(new.name + ".part").stat().st_size if new.with_name(new.name + ".part").is_file() else 0
+        if qwen4_drafter_room(path.parent, size - have) is not None:                          # said; the earlier one is used
+            return path
+        stage.mkdir(parents=True, exist_ok=True)
+        for bad in stage.glob("*.bad"):                                                       # a wrong file an earlier try kept: not worth keeping
+            bad.unlink()
+        say(f"  Updating the draft layer to Qwen's new version ({size / 1e6:.0f} MB, one time) ...")
+        last = None
+        for src in qwen4_family.sources():
+            for url in qwen4_family.urls_for(name, src):
+                try:
+                    download(url, new, name)                                                  # resumes a .part an earlier try left
+                    verify_sha256(new, size, sha)
+                    last = None
+                    break
+                except SystemExit as e:                                                       # fail() ended this source: the next one gets its turn (a wrong file is kept as .bad, removed above)
+                    last = e
+            if last is None and new.is_file():
+                break
+        if not new.is_file() or last is not None:
+            raise OSError("no source had the new file")
+        os.replace(new, path)                                                                 # atomic: the old file is replaced in one step
+        mark(path, f"sha256 {sha}")
+        drafter_source.clear_failed(path)
+        shutil.rmtree(stage, ignore_errors=True)                                              # the temporary name, its mark and anything else of the transfer
+        ok("the draft layer is now Qwen's new version")
+    except (SystemExit, OSError, subprocess.SubprocessError, acquisition.AcquisitionRefused) as e:
+        drafter_source.mark_failed(path, str(e))
+        warn(f"the new draft layer could not be fetched ({e}): the earlier one is used, and Strata tries again later")
+        try:
+            stage.rmdir()                                                                     # only when it is empty: a partial download stays for the next try
+        except OSError:
+            pass
+    return path
+
+
+def refresh_stale_drafter(cfg_path: Path) -> int:
+    """`setup.py --refresh-draft-layer CONFIG`: the draft layer of an installed Qwen4 GGUF build made from Qwen's earlier weights (before 2026-12-07) is made again, once (see strata_control/drafter_source.py).  Only the
+    draft layer: no model file is downloaded (a GSQ-RCO file gets its changed 464 MiB, nothing more), nothing else is prepared, the model is not started.  A failure leaves the working draft layer in place and
+    exits 0: the model still starts (the launcher and the start look at the exit code only to say more).  Does nothing (and says so) when the config's draft layer is current, off, or not Strata's to rebuild."""
+    try:
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        warn(f"{cfg_path}: could not be read ({e})")
+        return 0
+    if not drafter_source.refresh_needed(cfg, now=0.0):
+        say("  The draft layer is up to date (or off): nothing to do.")
+        return 0
+    build = qwen4_family.build_of_config(cfg)
+    rt = Path(str(cfg[qwen4_family.MTP_CONFIG_KEY]))
+    folder = rt.parent
+    if build in qwen4_family.BUILDS:                                   # a .strata tier: the sidecar file
+        qwen4_refresh_sidecar(None, rt)
+        return 0
+    args = [str(x) for x in cfg.get("args") or []]
+    try:
+        if qwen4_family.gguf_mtp_in_file(build):
+            name = qwen4_family.gguf_files(build)["shard1"][0].rsplit("/", 1)[-1]
+            ple = args[args.index("--ple-gguf") + 1] if "--ple-gguf" in args[:-1] else None
+            places = [folder] + ([Path(ple).parent] if ple else [])
+            shard1 = next((d / name for d in places if (d / name).is_file()), None)
+            if shard1 is None:
+                warn(f"{name} is not next to the draft layer: the earlier draft layer is used")
+                return 0
+            trunk = Path(args[args.index("--native") + 1]) if "--native" in args[:-1] else None
+            split_args = qwen4_family.gguf_split_args(build)
+            tied = trunk is not None and trunk.is_file() and prepared_files.source_state(trunk, shard1, split_args) == "same"
+            qwen4_gguf_upgrade_shard1(None, shard1, build, rt=rt)
+            if tied and prepared_files.source_state(trunk, shard1, split_args) == "changed" and _shard_is_pinned(shard1, build):
+                prepared_files.stamp(trunk, "qwen4_split_gguf", version=prepared_files.version_of(trunk), source=prepared_files.source_identity(shard1, split_args))
+            qwen4_gguf_file_mtp_rt(folder, build, shard1)
+        else:
+            qwen4_gguf_mtp_rt(folder, build)
+    except (SystemExit, subprocess.SubprocessError, OSError, acquisition.AcquisitionRefused) as e:
+        drafter_source.recover(rt)
+        drafter_source.mark_failed(rt, str(e))
+        warn(f"the draft layer could not be made again ({e}): the earlier one is used, and Strata tries again later")
+    return 0
+
+
+def refresh_drafter_before_start(cfg_path: Path) -> None:
+    """A plain start of an installed model (START-HERE.bat, ./setup.sh): its draft layer made from Qwen's earlier weights is made again first, once (the start itself downloads nothing).  Never stops the start."""
+    try:
+        cfg = json.loads(Path(cfg_path).read_text(encoding="utf-8-sig"))
+        if drafter_source.refresh_needed(cfg):
+            refresh_stale_drafter(cfg_path)
+    except Exception as e:                                  # noqa: BLE001 - the model starts with the draft layer it has
+        warn(f"the draft layer was not refreshed ({e}); the model starts with the one it has")
+
+
+def _shard_is_pinned(shard1: Path, build: str) -> bool:
+    """The finish mark of this model file says it is the pinned (new) file."""
+    kept = mark_text(shard1)
+    return kept is not None and f"sha256 {qwen4_family.GGUF_QUANTS[build]['shard1'][2]}" in kept
 
 
 def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_dirs, defer: bool) -> Path | None:
@@ -12119,7 +12377,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
     if mtp_mode != "off" and not defer_mtp and mac_gguf:
         prep_need += 0.2                                             # the Metal draft layer: the converted GGUF (0.1 GB) and the vocab; MTP.strata (0.38 GB) is fetched with the model files
-    elif mtp_mode != "off" and not defer_mtp and not (rt_home / mtp_rt_name / "dense.bin").is_file():
+    elif mtp_mode != "off" and not defer_mtp and drafter_source.state(rt_home / mtp_rt_name, model) in ("missing", "old"):
         prep_need += (qwen4_fit.gguf_mtp_fetch_bytes(model) + qwen4_fit.gguf_mtp_bytes(model)) / 1e9      # the draft layer is built at install: the fetched tensors (temporary; none for a build with its draft layer in its file) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
     if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
@@ -12149,7 +12407,14 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         ok(f"engine: {Path(eng) / qwen4_family.EXE}")
 
     step(5, f"downloading {fam['title']} {model}")
-    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model)
+    trunk_was = prep / qwen4_family.gguf_trunk_view(model)
+    shard1_was = folder / qwen4_family.gguf_files(model)["shard1"][0].rsplit("/", 1)[-1]
+    split_was = qwen4_family.gguf_split_args(model)
+    tied = shard1_was.is_file() and trunk_was.is_file() and prepared_files.source_state(trunk_was, shard1_was, split_was) == "same"      # the trunk view was cut from this file as it is now
+    shard1 = qwen4_gguf_fetch(a, "shard1", folder, own, model, patch=mtp_mode != "off")
+    if tied and shard1 == shard1_was and prepared_files.source_state(trunk_was, shard1, split_was) == "changed" and model in qwen4_family.GSQ_BUILDS and _shard_is_pinned(shard1, model):
+        # only the draft layer (blk.40, which the trunk view leaves out) changed in a GSQ-RCO file that was brought to the new draft layer: the trunk view is still exactly what it was cut from
+        prepared_files.stamp(trunk_was, "qwen4_split_gguf", version=prepared_files.version_of(trunk_was), source=prepared_files.source_identity(shard1, split_was))
     shard2 = qwen4_gguf_fetch(a, "shard2", folder, own, model)
     mmproj = None
     try:                                                                  # always downloaded with the model (owner): the Read pictures box only decides USE
@@ -12186,9 +12451,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
         if mtp_mode == "off" or defer_mtp:
             mtp_rt = None
         elif qwen4_family.gguf_mtp_in_file(model):
-            mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1)
+            mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1, own)
         else:
-            mtp_rt = qwen4_gguf_mtp_rt(rt_home)
+            mtp_rt = qwen4_gguf_mtp_rt(rt_home, model)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
@@ -12706,6 +12971,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             qwen4_drafter_deferred_line(qwen4_family.FILES[qwen4_family.MTP_FILE][0] / 1e9)
     else:
         mtp_path = qwen4_optional(a, qwen4_family.MTP_FILE, folder, own, model_path, extra, "MTP") if mtp_mode != "off" else None
+    if mtp_path is not None and mtp_mode != "off" and not own:
+        mtp_path = qwen4_refresh_sidecar(a, mtp_path)                                   # the sidecar of 2026-12-04 is fetched again once (the new one; the old one stays if that fails)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_path.name})" if mtp_path is not None else "MTP: off")
     loop_path = qwen4_optional(a, qwen4_family.LOOP_FILE, folder, own, model_path, extra, "Loop") if loop_on else None
     ok(f"Loop: on ({loop_path.name}). {qwen4_family.LOOP_WORDS}" if loop_path is not None else f"Loop: off. {qwen4_family.LOOP_WORDS} (--loop on turns it on)")
@@ -14345,6 +14612,9 @@ def main() -> int:
     ap.add_argument("--update", action="store_true",
                     help="update the installed engine, Python packages and model settings as a start would, without "
                          "starting the model; in a git clone it gets the newest code first (git pull)")
+    ap.add_argument("--refresh-draft-layer", metavar="CONFIG", default=None,
+                    help="make the draft layer of the installed Qwen4 GGUF model in this run config again when it was built from Qwen's earlier weights (before 2026-12-07); "
+                         "only that layer is fetched, nothing else is touched, the model is not started")
     ap.add_argument("--rollback-engine", action="store_true",
                     help="put back the engine an update replaced (kept in engine/.previous), and keep the current one there")
     ap.add_argument("--build", action="store_true", help="compile the engine instead of using the ready-made one")
@@ -14477,6 +14747,8 @@ def main() -> int:
         return 0
     if a.source:
         os.environ["STRATA_SOURCE"] = a.source
+    if a.refresh_draft_layer:
+        return refresh_stale_drafter(Path(a.refresh_draft_layer))
     if a.prepare_pack:                               # an Intel Arc card: the model's pack, nothing else (no engine, no download of the model)
         return prepare_pack_only(a)
     if a.inspect:                                      # headers only: nothing is installed
@@ -14627,6 +14899,7 @@ def main() -> int:
     if have and not (a.setup or a.model or a.family or a.check or a.no_start):
         engine_update_note()
         if len(have) == 1:
+            refresh_drafter_before_start(have[0])
             return start(have[0], a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
                      keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
                            "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})
@@ -14636,6 +14909,7 @@ def main() -> int:
         say(f"  {len(have) + 1}) install another model / change settings")
         pick = int(ask("Which one?", [str(i) for i in range(1, len(have) + 2)], "1", a.yes))
         if pick <= len(have):
+            refresh_drafter_before_start(have[pick - 1])
             return start(have[pick - 1], a.port, run_gpu, yes=a.yes, layer_split=a.layer_split,
                      keep={"host": a.host, "api_key": a.api_key, "draft_vocab": a.draft_vocab,
                            "vram_reserve_mib": a.vram_reserve_mib, "open_browser": a.browser})

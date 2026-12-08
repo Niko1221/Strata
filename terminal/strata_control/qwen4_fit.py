@@ -442,6 +442,17 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
             "files": files, "warnings": warnings, "recommended": rec, "backend": backend, "kv": kv, "kv_stepped": kv_stepped}
 
 
+def file_bytes(name: str) -> int:
+    """The size of one of the family's files by its name (the names `advise()["files"]` lists); 0 for any other name."""
+    for b, n in BUILD_BYTES.items():
+        if name == model_file_of(b):
+            return n
+    for p, n in PLE_BYTES.items():
+        if name == ple_file_of(p):
+            return n
+    return {"Qwen4-35B-A3B-Vision.strata": VISION_BYTES, "Qwen4-35B-A3B-MTP.strata": MTP_BYTES, "Qwen4-35B-A3B-Loop.safetensors": LOOP_BYTES}.get(name, 0)
+
+
 def model_file_of(build: str) -> str:
     return f"Qwen4-35B-A3B-{build}.strata"
 
