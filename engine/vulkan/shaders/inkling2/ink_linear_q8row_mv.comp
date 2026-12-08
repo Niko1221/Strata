@@ -1,11 +1,37 @@
 // ink_linear_q8row_mv.comp - grid ceil(N/16), 256 threads, 2 rows/subgroup
+// INK_Q8ROW_VEC (lib_q8vec, bound on RADV only): one packed uint per 4 int8
+// weights + one vec4 per 4 x floats - +3-4% on RX 9070, ~0.5% slower on Borealis.
 layout(local_size_x = 256) in;
+#ifdef INK_Q8ROW_VEC
+// Both views live in the vec build: (pc.K & 3) != 0 rows are 4-misaligned, so
+// the helpers fall back to scalar reads in-kernel (uniform branch, any K).
 layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
-layout(set=0, binding=0) readonly buffer WBSc { float wsc[]; };
+layout(set=0, binding=0) readonly buffer WBU { uint wu[]; };
 layout(set=0, binding=1) readonly buffer XB { float x[]; };
+layout(set=0, binding=1) readonly buffer XBV { vec4 xv[]; };
+#else
+layout(set=0, binding=0) readonly buffer WB { int8_t w[]; };
+layout(set=0, binding=1) readonly buffer XB { float x[]; };
+#endif
+layout(set=0, binding=0) readonly buffer WBSc { float wsc[]; };
 layout(set=0, binding=2) writeonly buffer YB { float y[]; };
 layout(push_constant) uniform PC { int N; int K; int M; } pc;
 
+#ifdef INK_Q8ROW_VEC
+vec4 q4_at(uint eidx) {
+    if ((pc.K & 3) == 0) {
+        const int u = int(wu[eidx >> 2]);
+        return vec4(float(bitfieldExtract(u, 0, 8)), float(bitfieldExtract(u, 8, 8)),
+                    float(bitfieldExtract(u, 16, 8)), float(bitfieldExtract(u, 24, 8)));
+    }
+    return vec4(float(w[eidx]), float(w[eidx+1]), float(w[eidx+2]), float(w[eidx+3]));
+}
+vec4 x4_at(uint i, uint k) {
+    if ((pc.K & 3) == 0) return xv[i * uint(pc.K >> 2) + k];
+    const uint b = i * uint(pc.K) + k * 4;
+    return vec4(x[b], x[b+1], x[b+2], x[b+3]);
+}
+#else
 vec4 q4_at(uint eidx) {
     return vec4(float(w[eidx]), float(w[eidx+1]), float(w[eidx+2]), float(w[eidx+3]));
 }
@@ -13,6 +39,7 @@ vec4 x4_at(uint i, uint k) {
     const uint b = i * uint(pc.K) + k * 4;
     return vec4(x[b], x[b+1], x[b+2], x[b+3]);
 }
+#endif
 
 void main() {
     const uint sg = gl_SubgroupID, lane = gl_SubgroupInvocationID;

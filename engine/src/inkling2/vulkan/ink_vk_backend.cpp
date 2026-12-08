@@ -123,6 +123,10 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
     if (lib_ops < 0) { err = "ops GLSL: " + err; return false; }
     lib_codecs = build(kCodecs, (int)(sizeof(kCodecs) / sizeof(kCodecs[0])), common_src);
     if (lib_codecs < 0) { err = "codecs GLSL: " + err; return false; }
+    // RADV-bound variant of the q8row mv kernel (INK_Q8ROW_VEC prelude; see ink_vk_runner.h).
+    static const char* kQ8Vec[] = { "ink_linear_q8row_mv" };
+    lib_q8vec = build(kQ8Vec, 1, common_src + "\n#define INK_Q8ROW_VEC 1\n");
+    if (lib_q8vec < 0) { err = "q8vec GLSL: " + err; return false; }
     lib_moe = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + "\n" + moe_src);
     if (lib_moe < 0) { err = "moe GLSL: " + err; return false; }
     // Prefill copy of the same pair with 8 tokens per weight pass (ink_moe_common.glsl, MOE_TB). Builds without
@@ -1029,6 +1033,46 @@ public:
         cx_.free(bx);
         cx_.free(by);
         if (!ok) return false;
+
+        // 2b. Q8ROW mv: the lib_q8vec (INK_Q8ROW_VEC, RADV-bound) build must produce
+        // bit-identical output to the scalar build for every K - at K%4!=0 its helpers
+        // take the in-kernel scalar fallback (K=5), at K%4==0 the packed path (K=8).
+        if (runner_.lib_q8vec >= 0) {
+            auto p_q8 = cx_.pipeline(runner_.lib_codecs, "ink_linear_q8row_mv");
+            auto p_q8v = cx_.pipeline(runner_.lib_q8vec, "ink_linear_q8row_mv");
+            for (const int QK : {5, 8}) {
+                constexpr int QN = 8, QM = 2;
+                const size_t wbytes = (size_t)QN * 4 + (size_t)QN * (size_t)QK;
+                vk::Buffer qw = cx_.alloc(wbytes);
+                vk::Buffer qx = cx_.alloc((size_t)QM * QK * sizeof(float));
+                vk::Buffer qy0 = cx_.alloc((size_t)QM * QN * sizeof(float));
+                vk::Buffer qy1 = cx_.alloc((size_t)QM * QN * sizeof(float));
+                float* qsc = qw.as<float>();
+                int8_t* qw8 = reinterpret_cast<int8_t*>(qsc + QN);   // qb = N*4
+                for (int n = 0; n < QN; ++n) {
+                    qsc[n] = 0.5f + 0.125f * (float)(n & 3);
+                    for (int k = 0; k < QK; ++k) qw8[(size_t)n * QK + k] = (int8_t)((n * 7 + k * 11) % 23 - 11);
+                }
+                float* qxp = qx.as<float>();
+                for (int i = 0; i < QM * QK; ++i) qxp[i] = std::sin((float)(i * 5 + 1) * 0.13f);
+                for (auto pp : {&p_q8, &p_q8v}) {
+                    vk::Buffer& dst = (pp == &p_q8) ? qy0 : qy1;
+                    std::memset(dst.ptr, 0xA5, (size_t)QM * QN * sizeof(float));
+                    vk::Dispatch qd;
+                    qd.p = pp;
+                    qd.grid[0] = (uint32_t)((QN + 15) / 16);
+                    qd.tg[0] = 256;
+                    qd.args = {vk::Arg::B(qw), vk::Arg::B(qx), vk::Arg::B(dst),
+                               vk::Arg::V(QN), vk::Arg::V(QK), vk::Arg::V(QM)};
+                    cx_.run({qd});
+                }
+                if (std::memcmp(qy0.ptr, qy1.ptr, (size_t)QM * QN * sizeof(float)) != 0) {
+                    err = "vulkan selfcheck: q8row vec-vs-scalar mismatch at K=" + std::to_string(QK);
+                    return false;
+                }
+                cx_.free(qw); cx_.free(qx); cx_.free(qy0); cx_.free(qy1);
+            }
+        }
         if (!p_gdot.handle) return true;  // gguf_row_dot kernel not ported: GGUF_RAW selfcheck skipped
 
         // 3. Verify ALL 6 GSQ-RCO GGUF codec kernels {16, 17, 19, 21, 22, 42} against exact CPU dequant (< 1e-6!)

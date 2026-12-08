@@ -116,7 +116,7 @@ struct InkVulkanRunner {
     InkVulkanVision vis;
 
     int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1,
-        lib_moe_pf = -1;
+        lib_moe_pf = -1, lib_q8vec = -1;
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
@@ -128,6 +128,7 @@ struct InkVulkanRunner {
     // What DFlash 2 takes: the widened weights and the Q8 unembed screen (about 1.1 GiB) plus the per-slot context rings (about 43 MiB each); the load prints what it really took.
     static uint64_t df2_bytes_estimate(int slots) { return (1118ull << 20) + (uint64_t)std::max(1, slots) * (43ull << 20); }
     bool is_apple10 = false;
+    bool is_radv = false;                 // AMD RADV: INK_Q8ROW_VEC build of ink_linear_q8row_mv measured faster
     bool use_mpp = false, use_mpp_trunk_f16 = false, use_mpp_trunk_i8 = false, use_dspark_f16 = false;
     int mpp_decomp_cap = 0;
 
@@ -298,6 +299,7 @@ struct InkVulkanRunner {
             ::madvise(mod->base, mod->map_len, MADV_WILLNEED);
         }
         is_apple10 = cx->has_family_apple(10);
+        is_radv = cx->device_name().find("RADV") != std::string::npos;
         max_slots = std::max(1, std::min(64, slots));
         df2_slot_off.assign((size_t)max_slots, 0);
         df2_hw_ok = M5MaxCfg::hardware_matches(cx->device_name(), cx->has_family_apple(10), cx->supports_vulkan4(), cx->gpu_core_count(), cx->physical_memory_bytes());
@@ -319,7 +321,11 @@ struct InkVulkanRunner {
         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
         p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
-        p_lin_q8_mv    = cx->pipeline(lib_codecs, "ink_linear_q8row_mv");
+        // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
+        // self-guards: K%4!=0 rows take its in-kernel scalar fallback, so no dispatch-side K check is
+        // needed. No-shaderc builds load the same <stem>.spv for both libraries = scalar everywhere.
+        p_lin_q8_mv    = is_radv ? cx->pipeline(lib_q8vec, "ink_linear_q8row_mv")
+                                 : cx->pipeline(lib_codecs, "ink_linear_q8row_mv");
         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
         p_lin_q8_mm    = cx->pipeline(lib_codecs, "ink_linear_q8row_mm");
         p_lin_f32      = cx->pipeline(lib_codecs, "ink_linear_f32");
