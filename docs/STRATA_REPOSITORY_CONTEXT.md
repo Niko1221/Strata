@@ -94,3 +94,9 @@ Strata graph-agent CLI remains available for direct OpenAI-compatible
 tool-loop experiments. The OpenCode and Hermes MCP integrations let those
 agent harnesses call the same graph tool when Strata Qwen4 is selected as
 their model; they do not cause the Strata server itself to spawn MCP tools.
+
+The Hermes primary model route is explicitly set to custom:strata-xwing
+rather than the generic lmstudio provider alias. Runtime resolution was
+checked and returned provider=custom with the expected loopback Strata
+endpoint and the named strata-xwing provider identity. The default model
+remains strata/qwen4-35b-a3b-compact at a 65,536-token context limit.
