@@ -257,7 +257,8 @@ void b60_release_mtp_q8_cache(const void* raw,int device,void* stream){
  sycl::free(allocation,*static_cast<sycl::queue*>(stream));
 }
 void b60_register_dense_q8_candidate(const void* raw,int rows,int cols,int device){
- if(!raw||rows<=0||(rows%16)!=0||(cols!=512&&cols!=2048&&cols!=4096))return;
+ const bool shape=(cols==2048&&rows>=512&&(rows%16)==0)||(rows==2048&&(cols==512||cols==4096));
+ if(!raw||!shape)return;
  std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
  b60_dense_q8_cands.push_back(B60DenseQ8Cand{raw,rows,cols,device});
 }
@@ -268,60 +269,60 @@ void b60_build_dense_q8_caches(){
  std::vector<B60DenseQ8Cand> cands;
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
-  if(b60_dense_q8_slab||b60_dense_q8_cands.empty())return;
+  if(!b60_dense_q8_keys.empty()||b60_dense_q8_cands.empty())return;
   cands=b60_dense_q8_cands;
  }
- size_t total=128;
+ size_t max_bytes=0,total_bytes=0;
  for(const auto& c:cands){
   const size_t b=size_t(c.rows)*(c.cols/32)*34;
-  total+=((b+255)&~size_t(255));
+  if(b>max_bytes)max_bytes=b;
+  total_bytes+=b;
  }
- size_t free_b=0,total_b=0;
- dpct::get_current_device().get_memory_info(free_b,total_b);
- if(free_b<=total+(640ULL<<20)){
-  std::fprintf(stderr,"strata: skipping trunk Q8_0 SoA cache (need %.1f MiB, free %.1f MiB)\n",
-               total/1048576.0,free_b/1048576.0);
+ if(max_bytes==0)return;
+ // Repack each trunk Q8_0 matrix IN-PLACE via a single reusable scratch buffer (<= 17 MiB for 8192 x 2048),
+ // saving 2.11 GiB of duplicate VRAM on 32 GB Battlemage B70 (UD-Q8_K_XL).
+ uint8_t* tmp=nullptr;
+ try{tmp=static_cast<uint8_t*>(sycl::malloc_device(max_bytes,q));}catch(...){tmp=nullptr;}
+ if(!tmp){
+  std::fprintf(stderr,"strata: skipping trunk Q8_0 in-place SoA repack (need %.1f MiB temp scratch)\n",
+               max_bytes/1048576.0);
   return;
  }
- void* slab=nullptr;
- try{slab=strata::malloc_device_guarded(total,q,"trunk Q8_0 SoA cache");}catch(...){slab=nullptr;}
- if(!slab)return;
- auto* cur=static_cast<uint8_t*>(slab)+128;
  std::vector<std::pair<uintptr_t,B60MtpQ8Cache>> built;
  built.reserve(cands.size());
  try{
   for(const auto& c:cands){
    const size_t bytes=size_t(c.rows)*(c.cols/32)*34;
-   const auto* src=static_cast<const uint8_t*>(c.raw);
-   uint8_t* result=cur;
+   auto* dst=static_cast<uint8_t*>(const_cast<void*>(c.raw));
    const int blocks=c.cols/32;
+   q.memcpy(tmp,dst,bytes);
+   const uint8_t* src=tmp;
    q.parallel_for<B60DenseQ8SlabByteCache>(sycl::nd_range<1>(((bytes+255)/256)*256,256),[=](sycl::nd_item<1> it){
     const size_t i=it.get_global_id(0);
     if(i<bytes){
      const size_t row=i/(size_t(blocks)*34),kb=(i/34)%blocks,x=i%34,r=row%16;
      const size_t base=(row/16)*size_t(blocks)*544+kb*544;
-     const size_t dst=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
-     result[dst]=src[i];
+     const size_t out_idx=x<2?base+r*2+x:base+32+((x-2)/4)*64+r*4+(x-2)%4;
+     dst[out_idx]=src[i];
     }
    });
-   built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,result,c.rows,c.cols,c.device,0x1FEu});
-   cur+=((bytes+255)&~size_t(255));
+   built.emplace_back(reinterpret_cast<uintptr_t>(c.raw),B60MtpQ8Cache{nullptr,dst,c.rows,c.cols,c.device,0x1FEu});
   }
   q.wait_and_throw();
  }catch(...){
-  strata::device_alloc_unregister(slab);
-  sycl::free(slab,q);
+  try{q.wait();}catch(...){}
+  sycl::free(tmp,q);
   return;
  }
+ sycl::free(tmp,q);
  {
   std::lock_guard<std::mutex> lock(b60_mtp_q8_mutex);
-  b60_dense_q8_slab=slab;
   for(const auto& kv:built){
    if(b60_mtp_q8_caches.emplace(kv.first,kv.second).second)
     b60_dense_q8_keys.push_back(kv.first);
   }
  }
- std::fprintf(stderr,"B60_DENSE_Q8_CACHE matrices=%zu allocation_bytes=%zu\n",built.size(),total);
+ std::fprintf(stderr,"B60_DENSE_Q8_CACHE matrices=%zu repacked_bytes=%zu extra_vram=0\n",built.size(),total_bytes);
 }
 void b60_release_dense_q8_caches(){
  void* slab=nullptr;

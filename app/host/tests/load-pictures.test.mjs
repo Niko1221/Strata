@@ -544,9 +544,9 @@ test('Qwen4 Compact on CUDA, Control says the engine has no reader (an older eng
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); sycl the same', async () => {
+test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); Intel Arc (sycl) is the other table (qwen4-intel-tiers.test.mjs)', async () => {
   /* AMD-CHECK, RX 7900 XT 20 GB, Ultra, rx7900 0.1.76: with --vision the engine reserves card memory for the reader at START (no --vision-reserve-mib on hip): experts on the card 97.3% -> 78.8%, decode 70.3 -> 22.9 tok/s, before any picture is sent. HIP stays as in 0.2.28. */
-  for (const backend of ['hip', 'sycl']) {
+  for (const backend of ['hip']) {
     for (const ask of [{ vision: 'yes' }, { vision: 'cpu' }, {}, { vision: 'no' }]) {
       const f = fixture({ q4: { backend, images: true } });          // the saved run config of this fixture holds --vision <Vision.strata>, as 0.2.28 wrote it when the person ticked Read pictures
       try {
