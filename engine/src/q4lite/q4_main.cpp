@@ -341,10 +341,10 @@ int main(int argc, char** argv) {
     if (o.serve && !o.mtp.empty() && o.spec > 0 && !gpu::rdna23_mtp_on(o.device)) {
 #ifdef _WIN32
         if (!std::getenv("STRATA_Q4_GRAPH")) _putenv_s("STRATA_Q4_GRAPH", "1");
-        if (!std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
+        if (!strata::core::q4_arch_enabled() && !std::getenv("STRATA_Q4_ONE_STREAM")) _putenv_s("STRATA_Q4_ONE_STREAM", "1");
 #else
         setenv("STRATA_Q4_GRAPH", "1", 0);
-        setenv("STRATA_Q4_ONE_STREAM", "1", 0);
+        if (!strata::core::q4_arch_enabled()) setenv("STRATA_Q4_ONE_STREAM", "1", 0);
 #endif
     }
 #endif

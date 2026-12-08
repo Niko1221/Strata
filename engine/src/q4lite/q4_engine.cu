@@ -20,6 +20,7 @@
 #include "q4_moe_cpu_rdna23.hpp"
 #include "q4_halo.hpp"
 #include "ling32_kernels.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/mrope.hpp"
 
@@ -1198,9 +1199,15 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const MoeLayer& e = m_->layers[il].moe;
         const bool is_verify = I.win_mode || I.spec_verify;
         L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
-        // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
+        // the shared expert on a second stream (fork / join with events: also inside a captured graph on CUDA; on HIP with STRATA_Q4_ARCH=1, single-stream inside hipGraph only so eager prefill keeps dual-stream overlap)
         const bool halo_one_stream = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
-        const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM") && !halo_one_stream;
+#if defined(STRATA_USE_HIP)
+        const bool hip_in_graph = strata::core::q4_arch_enabled() &&
+            (I.win_mode || (I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager));
+#else
+        constexpr bool hip_in_graph = false;
+#endif
+        const bool two = !opt.profile && I.s2 && !hip_in_graph && !std::getenv("STRATA_Q4_ONE_STREAM") && !halo_one_stream;
         cudaStream_t s2 = two ? I.s2 : st;
         if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
 #if defined(STRATA_USE_HIP)
