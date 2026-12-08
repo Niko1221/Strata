@@ -144,21 +144,25 @@ jobs:
           done
 
       - name: 4. Compact.strata (selfcheck, 4K plain vs MTP, picture, serve resume and stop)
+        timeout-minutes: 45
         if: always()
         run: |
           cd .github/ci/intel0178 && timeout 5400 "$PY" chk_compact.py 2>&1 | tee "$STRATA_RESULTS/chk-compact.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
 
       - name: 5. UD-Q4_K_XL (plain vs MTP arms, DFlash2, routed experts on/off)
+        timeout-minutes: 75
         if: always()
         run: |
           cd .github/ci/intel0178 && timeout 7200 "$PY" chk_gguf.py ud 2>&1 | tee "$STRATA_RESULTS/chk-ud.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
 
       - name: 6. GSQ-RCO-IQ3_S (plain vs MTP arms)
+        timeout-minutes: 60
         if: always()
         run: |
           cd .github/ci/intel0178 && timeout 7200 "$PY" chk_gguf.py gsq plain mtp mtpq4 mtpq4h 2>&1 | tee "$STRATA_RESULTS/chk-gsq.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
 
       - name: 7. What Auto picks (Control's own argv on this card)
+        timeout-minutes: 15
         if: always()
         run: |
           cd .github/ci/intel0178 && timeout 900 "$PY" chk_auto.py 2>&1 | tee "$STRATA_RESULTS/chk-auto.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true

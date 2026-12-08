@@ -33,24 +33,29 @@ def record(res: Path, name: str, status: str, **data) -> None:
 class Engine:
     """`<exe> --serve ...`: GEN <max_new> [key=value ...] id,id,...  ->  [RESUME n] [PP ...] [IMG ...] T <id> ... DONE <generated> <prompt tokens> <prompt ms> <decode ms> <finish> <accepted> <offered> <reused> ..."""
 
-    def __init__(self, exe: str, args: list[str], env_extra: dict | None = None, log: Path | None = None, ready_timeout: int = 2400, cwd: str | None = None):
+    def __init__(self, exe: str, args: list[str], env_extra: dict | None = None, log: Path | None = None, ready_timeout: int = 900, cwd: str | None = None):
         self.cmd = [str(exe), *[str(a) for a in args]]
         env = dict(os.environ)
         env.update({"ONEAPI_DEVICE_SELECTOR": "level_zero:gpu"})
         env.update(env_extra or {})
         self.log_path = log
+        self.killed = None
         self.err = open(log, "wb") if log else subprocess.DEVNULL
         self.t_start = time.time()
         self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1, env=env, cwd=cwd)
         self.info = ""
         self.ready_s = None
         deadline = time.time() + ready_timeout
+        self._dog = threading.Timer(ready_timeout, self._kill, args=("not READY in %d s" % ready_timeout,))       # a silent hang ends the child (our own process), not the job
+        self._dog.daemon = True
+        self._dog.start()
         for line in self.p.stdout:
             line = line.rstrip("\n")
             if line.startswith("INFO "):
                 self.info = line
             if line.startswith("READY"):
                 self.ready_s = time.time() - self.t_start
+                self._dog.cancel()
                 break
             if line.startswith("ERR"):
                 self.close()
@@ -62,9 +67,20 @@ class Engine:
             rc = self.p.wait()
             raise RuntimeError(f"engine exited before READY (rc={rc}); see {log}")
 
-    def gen(self, ids: list[int], max_new: int, keys: str = "temperature=0", stop_after: int | None = None, timeout: int = 1800) -> dict:
+    def _kill(self, why: str) -> None:
+        self.killed = why
+        try:
+            if self.p.poll() is None:
+                self.p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+
+    def gen(self, ids: list[int], max_new: int, keys: str = "temperature=0", stop_after: int | None = None, timeout: int = 900) -> dict:
         line = f"GEN {max_new} {keys} {','.join(map(str, ids))}\n".replace("  ", " ")
         t0 = time.time()
+        dog = threading.Timer(timeout, self._kill, args=("request over %d s" % timeout,))
+        dog.daemon = True
+        dog.start()
         self.p.stdin.write(line)
         self.p.stdin.flush()
         out = {"tokens": [], "resume": 0, "img": [], "pp": None, "done": None}
@@ -101,6 +117,9 @@ class Engine:
             if time.time() - t0 > timeout:
                 out["err"] = "timeout"
                 break
+        dog.cancel()
+        if getattr(self, "killed", None) and "err" not in out and out["done"] is None:
+            out["err"] = "killed: " + self.killed
         out["wall_s"] = round(time.time() - t0, 2)
         return out
 
