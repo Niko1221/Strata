@@ -47,10 +47,17 @@ vec4 sf4_e2m1x4_hi(uint packed8) {
                 kE2M1((packed8 >> 24) & 15u), kE2M1(packed8 >> 28));
 }
 
+// Tokens per pass over an expert's weight rows: each pass loads and decodes a row's weights once for all
+// MOE_TB tokens. Per-token sums keep their order, so the result does not depend on MOE_TB. A larger block
+// costs registers in every dispatch, so the backend builds a MOE_TB 8 copy (lib_moe_pf) for prefill
+// chunks only; decode keeps 4 (M1 Max: 8 gives prefill +7% but decode -5%, 16 loses on both).
+#ifndef MOE_TB
+#define MOE_TB 4
+#endif
+
 // sf4_w13_chunk_s<32>: gate/up rows rg=2r, ru=2r+1; 144 iters, 16 weights each
-void sf4_w13(int c, uint body, int r, uint tk0, uint tk1, uint tk2, uint tk3,
-             int mm, int lane, inout float ag0, inout float ag1, inout float ag2, inout float ag3,
-             inout float au0, inout float au1, inout float au2, inout float au3) {
+void sf4_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
+             inout float ag[MOE_TB], inout float au[MOE_TB]) {
     const float outer = SEC4F32(c, body) / SEC4F32(c, body + 4);
     const uint p_base = body + 16;
     const uint s_base = p_base + 2654208;
@@ -68,28 +75,24 @@ void sf4_w13(int c, uint body, int r, uint tk0, uint tk1, uint tk2, uint tk3,
         const vec4 wu0 = sf4_e2m1x4(bu.x), wu1 = sf4_e2m1x4_hi(bu.x);
         const vec4 wu2 = sf4_e2m1x4(bu.y), wu3 = sf4_e2m1x4_hi(bu.y);
         const uint col = uint(b) * 16;
-        float d;
-        for (int i = 0; i < mm; ++i) {
-            const uint tk = (i == 0) ? tk0 : (i == 1) ? tk1 : (i == 2) ? tk2 : tk3;
-            const uint xb = tk * 2304 + col;
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const uint xb = tk[i] * 2304 + col;
             const vec4 x0 = vec4(x_in[xb], x_in[xb+1], x_in[xb+2], x_in[xb+3]);
             const vec4 x1 = vec4(x_in[xb+4], x_in[xb+5], x_in[xb+6], x_in[xb+7]);
             const vec4 x2 = vec4(x_in[xb+8], x_in[xb+9], x_in[xb+10], x_in[xb+11]);
             const vec4 x3 = vec4(x_in[xb+12], x_in[xb+13], x_in[xb+14], x_in[xb+15]);
             const float dg = dot(wg0, x0) + dot(wg1, x1) + dot(wg2, x2) + dot(wg3, x3);
             const float du = dot(wu0, x0) + dot(wu1, x1) + dot(wu2, x2) + dot(wu3, x3);
-            if (i == 0) { ag0 = fma(scg, dg, ag0); au0 = fma(scu, du, au0); }
-            else if (i == 1) { ag1 = fma(scg, dg, ag1); au1 = fma(scu, du, au1); }
-            else if (i == 2) { ag2 = fma(scg, dg, ag2); au2 = fma(scu, du, au2); }
-            else { ag3 = fma(scg, dg, ag3); au3 = fma(scu, du, au3); }
+            ag[i] = fma(scg, dg, ag[i]);
+            au[i] = fma(scu, du, au[i]);
         }
     }
 }
 
 // mx8_w13_chunk: fp8 e4m3 weights + ue8m0 scales; 288 units of 8
-void mx8_w13(int c, uint body, int r, uint tk0, uint tk1, uint tk2, uint tk3,
-             int mm, int lane, inout float ag0, inout float ag1, inout float ag2, inout float ag3,
-             inout float au0, inout float au1, inout float au2, inout float au3) {
+void mx8_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
+             inout float ag[MOE_TB], inout float au[MOE_TB]) {
     const uint w_base = body;
     const uint s_base = body + 5308416;
     const uint wg = w_base + uint(2 * r) * 2304;
@@ -111,25 +114,22 @@ void mx8_w13(int c, uint body, int r, uint tk0, uint tk1, uint tk2, uint tk3,
         const vec4 u1 = vec4(e4m3_to_f32(uw.y & 255u), e4m3_to_f32((uw.y >> 8) & 255u),
                              e4m3_to_f32((uw.y >> 16) & 255u), e4m3_to_f32(uw.y >> 24));
         const uint col = uint(u) * 8;
-        for (int i = 0; i < mm; ++i) {
-            const uint tk = (i == 0) ? tk0 : (i == 1) ? tk1 : (i == 2) ? tk2 : tk3;
-            const uint xb = tk * 2304 + col;
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const uint xb = tk[i] * 2304 + col;
             const vec4 x0 = vec4(x_in[xb], x_in[xb+1], x_in[xb+2], x_in[xb+3]);
             const vec4 x1 = vec4(x_in[xb+4], x_in[xb+5], x_in[xb+6], x_in[xb+7]);
             const float dg = dot(g0, x0) + dot(g1, x1);
             const float du = dot(u0, x0) + dot(u1, x1);
-            if (i == 0) { ag0 = fma(scg, dg, ag0); au0 = fma(scu, du, au0); }
-            else if (i == 1) { ag1 = fma(scg, dg, ag1); au1 = fma(scu, du, au1); }
-            else if (i == 2) { ag2 = fma(scg, dg, ag2); au2 = fma(scu, du, au2); }
-            else { ag3 = fma(scg, dg, ag3); au3 = fma(scu, du, au3); }
+            ag[i] = fma(scg, dg, ag[i]);
+            au[i] = fma(scu, du, au[i]);
         }
     }
 }
 
 // sk_w13_chunk<F>: F is the gu_code (2..8). gu rows at body+2304, rowb = 9*SB
-void sk_w13(int c, uint body, int r, int F, uint tk0, uint tk1, uint tk2, uint tk3,
-            int mm, int lane, inout float ag0, inout float ag1, inout float ag2, inout float ag3,
-            inout float au0, inout float au1, inout float au2, inout float au3) {
+void sk_w13(int c, uint body, int r, int F, uint tk[MOE_TB], int mm, int lane,
+            inout float ag[MOE_TB], inout float au[MOE_TB]) {
     const uint SB = uint(sk_sb_bytes(F));
     const uint rowb = 9u * SB;
     const uint gu = body + 2304;
@@ -146,26 +146,23 @@ void sk_w13(int c, uint body, int r, int F, uint tk0, uint tk1, uint tk2, uint t
         SK_W8(S4C(c).d, bg + 6, j, F, wg0, wg1)
         SK_W8(S4C(c).d, bu + 6, j, F, wu0, wu1)
         const uint col = uint(sbi) * 256 + j;
-        for (int i = 0; i < mm; ++i) {
-            const uint tk = (i == 0) ? tk0 : (i == 1) ? tk1 : (i == 2) ? tk2 : tk3;
-            const uint xb = tk * 2304 + col;
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const uint xb = tk[i] * 2304 + col;
             const vec4 x0 = vec4(x_in[xb], x_in[xb+1], x_in[xb+2], x_in[xb+3]);
             const vec4 x1 = vec4(x_in[xb+4], x_in[xb+5], x_in[xb+6], x_in[xb+7]);
             const float dg = dot(wg0, x0) + dot(wg1, x1);
             const float du = dot(wu0, x0) + dot(wu1, x1);
-            if (i == 0) { ag0 = fma(effg, dg, ag0); au0 = fma(effu, du, au0); }
-            else if (i == 1) { ag1 = fma(effg, dg, ag1); au1 = fma(effu, du, au1); }
-            else if (i == 2) { ag2 = fma(effg, dg, ag2); au2 = fma(effu, du, au2); }
-            else { ag3 = fma(effg, dg, ag3); au3 = fma(effu, du, au3); }
+            ag[i] = fma(effg, dg, ag[i]);
+            au[i] = fma(effu, du, au[i]);
         }
     }
 }
 
 // ---- down-projection helpers (h_act is a float SSBO, separate global) ----
 
-void sf4_w2(int c, uint body, uint dn_off, int rp, uint p0_, uint p1_, uint p2_, uint p3_,
-            int mm, int lane, inout float a00, inout float a01, inout float a02, inout float a03,
-            inout float a10, inout float a11, inout float a12, inout float a13) {
+void sf4_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
+            inout float a0[MOE_TB], inout float a1[MOE_TB]) {
     const float outer = SEC4F32(c, body + 8) / SEC4F32(c, body + 12);
     const uint p_base = body + dn_off;
     const uint s_base = p_base + 1327104;
@@ -183,26 +180,23 @@ void sf4_w2(int c, uint body, uint dn_off, int rp, uint p0_, uint p1_, uint p2_,
         const vec4 w10 = sf4_e2m1x4(b1.x), w11 = sf4_e2m1x4_hi(b1.x);
         const vec4 w12 = sf4_e2m1x4(b1.y), w13 = sf4_e2m1x4_hi(b1.y);
         const uint col = uint(b) * 16;
-        for (int i = 0; i < mm; ++i) {
-            const uint pid = (i == 0) ? p0_ : (i == 1) ? p1_ : (i == 2) ? p2_ : p3_;
-            const uint xb = pid * 1152 + col;
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const uint xb = pid[i] * 1152 + col;
             const vec4 x0 = vec4(h_act[xb], h_act[xb+1], h_act[xb+2], h_act[xb+3]);
             const vec4 x1 = vec4(h_act[xb+4], h_act[xb+5], h_act[xb+6], h_act[xb+7]);
             const vec4 x2 = vec4(h_act[xb+8], h_act[xb+9], h_act[xb+10], h_act[xb+11]);
             const vec4 x3 = vec4(h_act[xb+12], h_act[xb+13], h_act[xb+14], h_act[xb+15]);
             const float d0 = dot(w00, x0) + dot(w01, x1) + dot(w02, x2) + dot(w03, x3);
             const float d1 = dot(w10, x0) + dot(w11, x1) + dot(w12, x2) + dot(w13, x3);
-            if (i == 0) { a00 = fma(sc0, d0, a00); a10 = fma(sc1, d1, a10); }
-            else if (i == 1) { a01 = fma(sc0, d0, a01); a11 = fma(sc1, d1, a11); }
-            else if (i == 2) { a02 = fma(sc0, d0, a02); a12 = fma(sc1, d1, a12); }
-            else { a03 = fma(sc0, d0, a03); a13 = fma(sc1, d1, a13); }
+            a0[i] = fma(sc0, d0, a0[i]);
+            a1[i] = fma(sc1, d1, a1[i]);
         }
     }
 }
 
-void mx8_w2(int c, uint body, uint dn_off, int rp, uint p0_, uint p1_, uint p2_, uint p3_,
-            int mm, int lane, inout float a00, inout float a01, inout float a02, inout float a03,
-            inout float a10, inout float a11, inout float a12, inout float a13) {
+void mx8_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
+            inout float a0[MOE_TB], inout float a1[MOE_TB]) {
     const uint w_base = body + dn_off;
     const uint s_base = w_base + 2654208;
     const uint w0b = w_base + uint(2 * rp) * 1152;
@@ -224,24 +218,21 @@ void mx8_w2(int c, uint body, uint dn_off, int rp, uint p0_, uint p1_, uint p2_,
         const vec4 v1 = vec4(e4m3_to_f32(vw.y & 255u), e4m3_to_f32((vw.y >> 8) & 255u),
                              e4m3_to_f32((vw.y >> 16) & 255u), e4m3_to_f32(vw.y >> 24));
         const uint col = uint(u) * 8;
-        for (int i = 0; i < mm; ++i) {
-            const uint pid = (i == 0) ? p0_ : (i == 1) ? p1_ : (i == 2) ? p2_ : p3_;
-            const uint xb = pid * 1152 + col;
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const uint xb = pid[i] * 1152 + col;
             const vec4 x0 = vec4(h_act[xb], h_act[xb+1], h_act[xb+2], h_act[xb+3]);
             const vec4 x1 = vec4(h_act[xb+4], h_act[xb+5], h_act[xb+6], h_act[xb+7]);
             const float d0 = dot(u0, x0) + dot(u1, x1);
             const float d1 = dot(v0, x0) + dot(v1, x1);
-            if (i == 0) { a00 = fma(sc0, d0, a00); a10 = fma(sc1, d1, a10); }
-            else if (i == 1) { a01 = fma(sc0, d0, a01); a11 = fma(sc1, d1, a11); }
-            else if (i == 2) { a02 = fma(sc0, d0, a02); a12 = fma(sc1, d1, a12); }
-            else { a03 = fma(sc0, d0, a03); a13 = fma(sc1, d1, a13); }
+            a0[i] = fma(sc0, d0, a0[i]);
+            a1[i] = fma(sc1, d1, a1[i]);
         }
     }
 }
 
-void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint p0_, uint p1_, uint p2_, uint p3_,
-           int mm, int lane, inout float a00, inout float a01, inout float a02, inout float a03,
-           inout float a10, inout float a11, inout float a12, inout float a13) {
+void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint pid[MOE_TB], int mm, int lane,
+           inout float a0[MOE_TB], inout float a1[MOE_TB]) {
     const uint SB = uint(sk_sb_bytes(F));
     const uint pr = body + dn_off + uint(rp) * 9u * SB;
     for (int unit = lane; unit < 288; unit += 32) {
@@ -253,26 +244,21 @@ void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint p0_, uint p1_, uin
         SK_W8(S4C(c).d, blk + 6, j, F, w0, w1)
         const bool is_r1 = (unit >= 144);
         const uint col = uint(is_r1 ? (unit - 144) : unit) << 3;
-        for (int i = 0; i < mm; ++i) {
-            const uint pid = (i == 0) ? p0_ : (i == 1) ? p1_ : (i == 2) ? p2_ : p3_;
-            const uint xb = pid * 1152 + col;
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const uint xb = pid[i] * 1152 + col;
             const vec4 x0 = vec4(h_act[xb], h_act[xb+1], h_act[xb+2], h_act[xb+3]);
             const vec4 x1 = vec4(h_act[xb+4], h_act[xb+5], h_act[xb+6], h_act[xb+7]);
             const float val = eff * (dot(w0, x0) + dot(w1, x1));
-            if (is_r1) {
-                if (i == 0) a10 += val; else if (i == 1) a11 += val; else if (i == 2) a12 += val; else a13 += val;
-            } else {
-                if (i == 0) a00 += val; else if (i == 1) a01 += val; else if (i == 2) a02 += val; else a03 += val;
-            }
+            if (is_r1) a1[i] += val;
+            else a0[i] += val;
         }
     }
 }
 
 // GGUF_RAW (fmt 20) experts are not used by the engine's Inkling-2-Mini assets
 // (SQ-15/SQ-10 ship SF4/MX8/S_K only); port deferred - emits zeros if reached.
-void gguf_w13(int c, uint body, int r, uint tk0, uint tk1, uint tk2, uint tk3,
-              int mm, int lane, inout float ag0, inout float ag1, inout float ag2, inout float ag3,
-              inout float au0, inout float au1, inout float au2, inout float au3) {}
-void gguf_w2(int c, uint body, uint dn_off, int rp, uint p0_, uint p1_, uint p2_, uint p3_,
-             int mm, int lane, inout float a00, inout float a01, inout float a02, inout float a03,
-             inout float a10, inout float a11, inout float a12, inout float a13) {}
+void gguf_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
+              inout float ag[MOE_TB], inout float au[MOE_TB]) {}
+void gguf_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
+             inout float a0[MOE_TB], inout float a1[MOE_TB]) {}

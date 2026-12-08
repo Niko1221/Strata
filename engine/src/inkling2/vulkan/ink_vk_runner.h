@@ -115,7 +115,8 @@ struct InkVulkanRunner {
     InkVulkanModel* mod = nullptr;
     InkVulkanVision vis;
 
-    int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1;
+    int lib_codecs = -1, lib_ops = -1, lib_dspark = -1, lib_vis = -1, lib_mpp = -1, lib_dflash2 = -1, lib_moe = -1,
+        lib_moe_pf = -1;
     M5MaxCfg m5;
     InkVulkanDFlash2 df2;
     bool use_dflash2 = false;
@@ -158,6 +159,11 @@ struct InkVulkanRunner {
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
     vk::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
     vk::Pipeline p_moe_plan, p_moe_gu, p_moe_dn, p_moe_gu_sk23, p_moe_dn_sk23, p_moe_red8;
+    // MOE_TB 8 build of the generic pair, for M >= kMoePfMinM. Bound only on Apple GPUs, where it is measured
+    // faster (16-inch M1 Max prefill +6.9%); elsewhere these alias the 4-token pipelines.
+    vk::Pipeline p_moe_gu_pf, p_moe_dn_pf;
+    // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
+    static constexpr int kMoePfMinM = 128;
     vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
     vk::Pipeline p_moe_gu_sk2, p_moe_dn_sk2, p_moe_gu_sk3, p_moe_dn_sk3, p_moe_gu_sk4, p_moe_dn_sk4, p_moe_gu_sk5, p_moe_dn_sk5;
     vk::Pipeline p_moe_gu_mm_sf4, p_moe_dn_mm_sf4, p_moe_gu_mm_mx8, p_moe_dn_mm_mx8, p_moe_gu_mm_gen, p_moe_dn_mm_gen;
@@ -335,6 +341,8 @@ struct InkVulkanRunner {
         p_moe_plan      = cx->pipeline(lib_codecs, "ink_moe_plan");
         p_moe_gu        = cx->pipeline(lib_moe, "ink_moe_gu_situ");
         p_moe_dn        = cx->pipeline(lib_moe, "ink_moe_dn");
+        p_moe_gu_pf     = is_apple10 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
+        p_moe_dn_pf     = is_apple10 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
@@ -2413,7 +2421,7 @@ struct InkVulkanRunner {
                     } else {
                         vk::Dispatch d;
                         // vk V1: generic situ kernel covers every codec.
-                        { d.p = &p_moe_gu;      d.ind_off = 2 * sizeof(uint32_t); }
+                        { d.p = M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
                         d.args = {vk::Arg::BArr(mod->sec4_bufs, (int)mod->n_sec4_chunks, 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
@@ -2438,7 +2446,7 @@ struct InkVulkanRunner {
                     } else {
                         vk::Dispatch d;
                         // vk V1: generic situ dn kernel covers every codec.
-                        d.p = &p_moe_dn;      d.ind_off = 2 * sizeof(uint32_t);
+                        d.p = M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                         d.tg[0] = 256; d.indirect = &b_moe_meta;
                         d.args = {vk::Arg::BArr(mod->sec4_bufs, (int)mod->n_sec4_chunks, 0),
                                   vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),

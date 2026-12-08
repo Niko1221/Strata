@@ -21,29 +21,26 @@ void main() {
     const uint body = ED_BODY(exb, e);
     const uint dn_off = ED_DNOFF(exb, e);
 
-    for (int t0 = 0; t0 < n; t0 += 4) {
-        const int mm = min(4, n - t0);
-        uint pid[4];
-        for (int i = 0; i < mm; ++i) pid[i] = uint(pair_list[off + t0 + i]);
-        float a00 = 0.0, a01 = 0.0, a02 = 0.0, a03 = 0.0;
-        float a10 = 0.0, a11 = 0.0, a12 = 0.0, a13 = 0.0;
+    for (int t0 = 0; t0 < n; t0 += MOE_TB) {
+        const int mm = min(MOE_TB, n - t0);
+        uint pid[MOE_TB];
+        float a0[MOE_TB], a1[MOE_TB];
+        for (int i = 0; i < MOE_TB; ++i) {
+            pid[i] = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
+            a0[i] = 0.0; a1[i] = 0.0;
+        }
         if (dn_code == 15u)
-            sf4_w2(c, body, dn_off, rp, pid[0], pid[1], pid[2], pid[3], mm, int(lane),
-                   a00, a01, a02, a03, a10, a11, a12, a13);
+            sf4_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
         else if (dn_code == 16u)
-            mx8_w2(c, body, dn_off, rp, pid[0], pid[1], pid[2], pid[3], mm, int(lane),
-                   a00, a01, a02, a03, a10, a11, a12, a13);
+            mx8_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
         else if (dn_code == 20u)
-            gguf_w2(c, body, dn_off, rp, pid[0], pid[1], pid[2], pid[3], mm, int(lane),
-                    a00, a01, a02, a03, a10, a11, a12, a13);
+            gguf_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
         else
-            sk_w2(c, body, dn_off, rp, int(dn_code), pid[0], pid[1], pid[2], pid[3], mm, int(lane),
-                  a00, a01, a02, a03, a10, a11, a12, a13);
-        for (int i = 0; i < mm; ++i) {
-            const float a0i = (i == 0) ? a00 : (i == 1) ? a01 : (i == 2) ? a02 : a03;
-            const float a1i = (i == 0) ? a10 : (i == 1) ? a11 : (i == 2) ? a12 : a13;
-            const float v0 = simd_sum(a0i);
-            const float v1 = simd_sum(a1i);
+            sk_w2(c, body, dn_off, rp, int(dn_code), pid, mm, int(lane), a0, a1);
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const float v0 = simd_sum(a0[i]);
+            const float v1 = simd_sum(a1[i]);
             if (lane == 0) {
                 const float rw = topk_w[pid[i]];
                 const uint yb = pid[i] * 2304 + uint(2 * rp);

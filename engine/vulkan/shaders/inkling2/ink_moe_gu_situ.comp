@@ -24,32 +24,27 @@ void main() {
     const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u);
     const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
 
-    for (int t0 = 0; t0 < n; t0 += 4) {
-        const int mm = min(4, n - t0);
-        uint pid[4], tk[4];
-        for (int i = 0; i < mm; ++i) {
-            const uint p = uint(pair_list[off + t0 + i]);
+    for (int t0 = 0; t0 < n; t0 += MOE_TB) {
+        const int mm = min(MOE_TB, n - t0);
+        uint pid[MOE_TB], tk[MOE_TB];
+        float ag[MOE_TB], au[MOE_TB];
+        for (int i = 0; i < MOE_TB; ++i) {
+            const uint p = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
             pid[i] = p; tk[i] = p >> 3;
+            ag[i] = 0.0; au[i] = 0.0;
         }
-        float ag0 = 0.0, ag1 = 0.0, ag2 = 0.0, ag3 = 0.0;
-        float au0 = 0.0, au1 = 0.0, au2 = 0.0, au3 = 0.0;
         if (gu_code == 15u)
-            sf4_w13(c, body, r, tk[0], tk[1], tk[2], tk[3], mm, int(lane),
-                    ag0, ag1, ag2, ag3, au0, au1, au2, au3);
+            sf4_w13(c, body, r, tk, mm, int(lane), ag, au);
         else if (gu_code == 16u)
-            mx8_w13(c, body, r, tk[0], tk[1], tk[2], tk[3], mm, int(lane),
-                    ag0, ag1, ag2, ag3, au0, au1, au2, au3);
+            mx8_w13(c, body, r, tk, mm, int(lane), ag, au);
         else if (gu_code == 20u)
-            gguf_w13(c, body, r, tk[0], tk[1], tk[2], tk[3], mm, int(lane),
-                     ag0, ag1, ag2, ag3, au0, au1, au2, au3);
+            gguf_w13(c, body, r, tk, mm, int(lane), ag, au);
         else
-            sk_w13(c, body, r, int(gu_code), tk[0], tk[1], tk[2], tk[3], mm, int(lane),
-                   ag0, ag1, ag2, ag3, au0, au1, au2, au3);
-        for (int i = 0; i < mm; ++i) {
-            const float ai_g = (i == 0) ? ag0 : (i == 1) ? ag1 : (i == 2) ? ag2 : ag3;
-            const float ai_u = (i == 0) ? au0 : (i == 1) ? au1 : (i == 2) ? au2 : au3;
-            const float g = simd_sum(ai_g);
-            const float u = simd_sum(ai_u);
+            sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
+        for (int i = 0; i < MOE_TB; ++i) {
+            if (i >= mm) break;
+            const float g = simd_sum(ag[i]);
+            const float u = simd_sum(au[i]);
             if (lane == 0) h_act[pid[i] * 1152 + uint(r)] = situ_act(g, u) * inv_sq;
         }
     }
