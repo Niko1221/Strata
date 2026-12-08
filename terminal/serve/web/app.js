@@ -223,6 +223,7 @@ async function poll() {
     const r = await fetch(reqShowAll ? "metrics?requests=all" : "metrics", {headers: headers()});
     if (r.status === 401) {
       setPill("error", tr("pill.keyNeeded", "API key needed"));
+      modelButton({});
       if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + keyFrom(), 12000); }
     } else if (r.ok) {
       const m = await r.json();
@@ -238,7 +239,7 @@ async function poll() {
       throw new Error(`HTTP ${r.status}`);
     }
   } catch (e) {
-    if (++metricsFailures === 3) setPill("error", tr("pill.unreachable", "Server not reachable"));
+    if (++metricsFailures === 3) { setPill("error", tr("pill.unreachable", "Server not reachable")); modelButton({}); }
   }
   if (tab === "monitor" && ++mcpTick % 10 === 0) loadMcp();       // server states change rarely: every 10 s
   setTimeout(poll, 1000);
@@ -297,12 +298,13 @@ function modelButton(live) {
     return setModelButton(tr("model.load", "Load"), tr("model.loadTitle", "Load the model now. A message also loads it."), false);
   }
   if (imageNow) return setModelButton(unload, tr("model.imageBusy", "An image is generating. It finishes on its own."), true);
-  if (!state) return setModelButton("…", tr("model.waiting", "Waiting for the server"), true);
+  if (!state) return setModelButton("…", tr("model.settingsTitle", "Server not ready. Open About settings"), false);
   if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
   return setModelButton(unload, tr("model.unloadTitle", "Unload the model and free the GPU"), false);
 }
 $("unload-btn").onclick = async () => {
   if (modelOp) return;
+  if (!((lastMetrics && lastMetrics.live) || {}).state) { showTab("about"); return; }
   const live = (lastMetrics && lastMetrics.live) || {};
   const loading = live.state === "unloaded";
   const busyCopy = (sample, stillLoading) => stillLoading

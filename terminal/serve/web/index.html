@@ -35,7 +35,12 @@
   <span class="st-header__spacer"></span>
   <span class="st-pill" id="pill" data-state="idle" role="status" aria-live="polite">
     <span class="st-pill__dot"></span><span id="pill-text" data-i18n="pill.connecting">Connecting&hellip;</span></span>
-  <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Waiting for the server" disabled>&hellip;</button>
+  <button class="st-btn st-btn--secondary" id="unload-btn" type="button" title="Open About settings while the server is not ready">&hellip;</button>
+  <script>
+    document.getElementById("unload-btn").addEventListener("click", function () {
+      if (this.textContent.trim() === "…" || this.textContent.trim() === "...") location.hash = "about";
+    });
+  </script>
   <button class="st-btn st-btn--icon" id="theme-btn" title="Light / dark" aria-label="Switch between light and dark" data-i18n-title="theme.title" data-i18n-label="theme.label">
     <svg class="st-icon"><use id="theme-icon" href="web/sprite.svg#i-moon"/></svg></button>
 </header>
@@ -349,6 +354,6 @@
 <script src="web/ime.js"></script>
 <script src="web/experts.js"></script>
 <script src="web/chats-ui.js"></script>
-<script src="web/app.js"></script>
+<script src="web/app.js?v=3"></script>
 </body>
 </html>

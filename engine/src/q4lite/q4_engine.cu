@@ -1979,6 +1979,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (!ok) return false;
         if (n_logits > 0 && logits) {
             logits->resize(static_cast<size_t>(n_logits) * c.V);
+            if (!cu_ok(cudaStreamSynchronize(s), "logits sync", err)) return false;
             if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
         }
         if (n_logits > 0 && argmax_out) {
@@ -2191,7 +2192,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     sec("hc_final");
     if (n_logits > 0 && logits) {
         logits->resize(static_cast<size_t>(n_logits) * c.V);
-        if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
+        if (!cu_ok(cudaStreamSynchronize(s), "logits sync", err)) return false;
+            if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
     }
     if (n_logits > 0 && argmax_out) {
         if (!use_vhead_bp) gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
@@ -2344,6 +2346,7 @@ bool Q4Engine::spec_launch(const int* ids, int N, std::string& err, bool sample)
 
 bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
     Impl& I = *p_;
+    if (!cu_ok(cudaStreamSynchronize(I.s), "window logits sync", err)) return false;
     return cu_ok(cudaMemcpyAsync(host, I.lg, static_cast<size_t>(N) * m_->cfg.V * sizeof(float), cudaMemcpyDeviceToHost, I.s), "window logits D2H", err) && cu_ok(cudaStreamSynchronize(I.s), "window logits", err);
 }
 

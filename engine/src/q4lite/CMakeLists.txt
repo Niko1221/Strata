@@ -64,7 +64,6 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/artifact/strata_reader.cpp
   ${engine_root}/src/artifact/gguf_reader.cpp
   ${engine_root}/src/artifact/dequant.cpp
-  ${engine_root}/src/quant/sk_codecs.cpp
   ${engine_root}/src/platform/direct_file.cpp
   ${engine_root}/src/platform/memory.cpp
   ${engine_root}/src/kernels/ngram.cpp
@@ -78,8 +77,21 @@ add_library(q4lite_core STATIC
   ${engine_root}/src/spec/suffix_drafter.cpp)
 target_include_directories(q4lite_core PUBLIC ${engine_root}/include ${_zstd_inc})
 target_link_libraries(q4lite_core PUBLIC ${_zstd_link} Threads::Threads)
+set(STRATA_ISA_FLOOR "" CACHE STRING "experimental older-CPU build: empty (AVX2 release), avx, or none")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$" AND NOT MSVC)
-  set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  if(STRATA_ISA_FLOOR)
+    # Runtime dispatch keeps AVX2/FMA instructions behind caps().avx2; the base tier runs on Sandy Bridge (AVX, no AVX2).
+    target_sources(q4lite_core PRIVATE ${engine_root}/src/quant/sk_dispatch.cpp ${engine_root}/src/quant/isa.cpp
+                                       ${engine_root}/src/quant/sk_codecs_base.cpp ${engine_root}/src/quant/x86/sk_codecs_avx2.cpp
+                                       ${engine_root}/src/quant/x86/sk_codecs_avx512.cpp)
+    target_compile_definitions(q4lite_core PRIVATE STRATA_SK_X86_TIERS=1)
+    set_source_files_properties(${engine_root}/src/quant/sk_codecs_base.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off;-mno-avx;-mno-avx2;-mno-fma;-mno-f16c")
+    set_source_files_properties(${engine_root}/src/quant/x86/sk_codecs_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c;-ffp-contract=off")
+    set_source_files_properties(${engine_root}/src/quant/x86/sk_codecs_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vnni;-mavx2;-mfma;-mf16c;-ffp-contract=off")
+  else()
+    target_sources(q4lite_core PRIVATE ${engine_root}/src/quant/sk_codecs.cpp)
+    set_source_files_properties(${engine_root}/src/quant/sk_codecs.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
+  endif()
   if(Q4LITE_RDNA23_AVX512)
     # #795: only the kernel file gets the AVX-512 flags (no STL, no shared inline code in it); the pool, the CPU check and the self-test
     # (q4_moe_cpu_rdna23.cpp) stay on the baseline ISA, because every q4lite build reaches them, CUDA included.
