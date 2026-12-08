@@ -8,6 +8,10 @@ import strata_graph_agent as A
 def graph_result():
     return {
         "schema": "repository-adaptive-context.v1", "resolved_seed": "anchor-1",
+        "collection_provenance": {"independent_host_attestation_verified": False,
+                                  "receipt_claims_independently_verified": False,
+                                  "transports": [{"host": "x1-370", "observations": 3,
+                                                  "transport_claim": "local_process"}]},
         "retrieval": {"pages": 2, "pending_literal_queues": 0, "retrieval_queue_exhausted": True,
                       "prefix_sha256": "a" * 64, "previous_prefix_verified": False,
                       "projection_modes": ["read_only_legacy_fts_fallback"]},
@@ -46,6 +50,8 @@ class GraphAgentTests(unittest.TestCase):
         value = json.loads(A.compact_context(graph_result()))
         self.assertEqual(value["traversal"]["returned_nodes"], 2)
         self.assertEqual(value["retrieval"]["projection_modes"], ["read_only_legacy_fts_fallback"])
+        self.assertFalse(value["collection_provenance"]["independent_host_attestation_verified"])
+        self.assertEqual(value["collection_provenance"]["transports"][0]["host"], "x1-370")
         self.assertEqual(value["traversal"]["nodes"][1]["properties"]["worktree"], "/repo")
         self.assertFalse(value["verification_claims_supported"])
         self.assertFalse(value["archive_complete"])
@@ -77,6 +83,20 @@ class GraphAgentTests(unittest.TestCase):
         tool_messages = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
         self.assertEqual(tool_messages[0]["tool_call_id"], "call-1")
         self.assertIn("strata-repository-context-tool-result.v1", tool_messages[0]["content"])
+
+    def test_live_api_preflight_refuses_busy_or_unknown_activity(self):
+        def status(*args, **kwargs):
+            return {"loaded": True, "activity": {"in_flight": 2}}
+        with patch.object(A, "http_json", status):
+            with self.assertRaisesRegex(A.GraphAgentError, "busy"):
+                A.run_agent("Investigate src/main.rs", enable_repository_context=True,
+                            model="strata/test", bridge_call=lambda args: graph_result())
+        def unknown(*args, **kwargs):
+            return {"loaded": True, "activity": {}}
+        with patch.object(A, "http_json", unknown):
+            with self.assertRaisesRegex(A.GraphAgentError, "busy"):
+                A.run_agent("Investigate src/main.rs", enable_repository_context=True,
+                            model="strata/test", bridge_call=lambda args: graph_result())
 
     def test_context_tool_requires_explicit_opt_in(self):
         with self.assertRaises(A.GraphAgentError):

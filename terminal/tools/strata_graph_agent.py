@@ -113,6 +113,15 @@ def compact_context(result: object) -> str:
     summary = {
         "schema": "strata-repository-context-tool-result.v1",
         "resolved_seed": result.get("resolved_seed"),
+        "collection_provenance": {
+            "independent_host_attestation_verified": (result.get("collection_provenance") or {}).get("independent_host_attestation_verified", False),
+            "receipt_claims_independently_verified": (result.get("collection_provenance") or {}).get("receipt_claims_independently_verified", False),
+            "transports": [
+                {"host": t.get("host"), "observations": t.get("observations"),
+                 "transport_claim": t.get("transport_claim")}
+                for t in (result.get("collection_provenance") or {}).get("transports", [])
+            ],
+        },
         "retrieval": {"pages": retrieval.get("pages"), "pending_literal_queues": retrieval.get("pending_literal_queues"),
                       "projection_modes": retrieval.get("projection_modes"),
                       "retrieval_queue_exhausted": retrieval.get("retrieval_queue_exhausted"),
@@ -187,6 +196,14 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
         raise GraphAgentError("repository context requires the explicit --enable-repository-context opt-in")
     if not 1 <= max_rounds <= 4 or not 64 <= max_tokens <= 2048 or not 5 <= timeout <= 300:
         raise GraphAgentError("invalid agent execution budget")
+    if model_call is None:
+        status = http_json(base_url + "/v1/status", timeout=5)
+        activity = status.get("activity") if isinstance(status.get("activity"), dict) else {}
+        in_flight = activity.get("in_flight")
+        if status.get("loaded") is not True:
+            raise GraphAgentError("Strata model is not loaded")
+        if type(in_flight) is not int or in_flight != 0:
+            raise GraphAgentError("Strata is busy or its activity state is unavailable; retry when idle")
     api = model_call or (lambda body: http_json(base_url + "/v1/chat/completions", body, timeout))
     bridge = bridge_call or call_repository_bridge
     if model is None:
