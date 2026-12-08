@@ -313,7 +313,10 @@ def engine_args(pack: Path, shards: list, rt: Path, ctx: int, stream: bool = Fal
     if shards[0].name.endswith("-metal.gguf"):         # the repacked file: it is its own dense GGUF
         args += ["--native-dense-gguf", str(shards[0])]
     args += [
-            "--expert-profile", str(profile), "--expert-cache", "64",
+            # A resident Mac wasted a fixed 64 slots (#5176, #8830): let the engine size the
+            # cache from the memory it can get; it keeps its own reserve (700 MiB here).
+            "--expert-profile", str(profile), "--expert-cache",
+            "64" if stream else "auto",
             "--prefill", "auto", *spec_args(model, stream, mtp)]
     args += ["--suffix-draft", "0"] if stream else []
     args += ["--mtp", str(rt)] if mtp else []
