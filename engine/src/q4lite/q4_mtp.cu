@@ -12,6 +12,7 @@
 #include "q4_tree_bw.hpp"
 #include "q4_vhead_bw.hpp"
 #include "q4_rdna23.hpp"
+#include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
 #include "q4_mtp_q4math.hpp"
 #include "ling32_kernels.hpp"
@@ -1737,6 +1738,10 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
         gpu_suf.ingest_host(seq.data(), static_cast<int>(seq.size()), eng_.stream());
     }
     const bool halo_pld_on = !host_src && halo_pld_ != nullptr;
+    const bool dyn_k_on = !host_src && lk_.mtp_tau <= 0.0f && specmoeoff::dyn_draft_k_on() &&
+                          (eng_.host_experts() > 0 || std::getenv("STRATA_Q4_DYN_DRAFT_K") != nullptr) && K >= 2;
+    specmoeoff::DynDraftKController dyn_k(/*is_block_drafter=*/false);
+    if (dyn_k_on) dyn_k.reset(K);
     const int maxN = host_src ? std::max(K + 1, lk_.max_t) : ((gpu_suf.d_ring || halo_pld_ != nullptr) ? std::max(K + 1, 16) : K + 1);
     static const bool gpu_sample_on = strata::core::q4_arch_flag("STRATA_Q4_SPEC_GPU");
     const bool use_gpu_sample = use_graph && sampled && !force_host && gpu_sample_on && maxN <= gpu::SpecGpuSamplerWs::kMaxN;
@@ -1804,6 +1809,12 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 while (use < K && cum * dconf_[use] >= lk_.mtp_tau) cum *= dconf_[use++];
                 use = std::max<int>(1, use);
                 N = use + 1;
+            } else if (dyn_k_on) {
+                const int k_cap = std::min<int>(K, std::max<int>(2, room - 1));
+                int k_pick = dyn_k.choose_k(eng_.pos(), k_cap);
+                while (k_pick > 2 && !win_cap_ok(k_pick + 1)) --k_pick;
+                use = std::min<int>(k_pick, k_cap);
+                N = use + 1;
             }
             for (int j = 0; j < use; ++j) win[1 + j] = dr_[j];
             mtp_used = use;
@@ -1818,6 +1829,9 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 }
             }
         }
+        // SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH=1): all k+1 candidate tokens [t_0..t_k] are known right now!
+        // Kick off ONE batched NVMe Direct-IO prefetch for Layer-2 PLE BEFORE Layer 0 starts!
+        if (specmoeoff::ple_spec_batch_on()) eng_.ple_spec_prefetch(win, N);
         const int nd = N - 1;
         int keep = 1, next_tok = -1;
         if (use_graph) {
@@ -1935,9 +1949,13 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
                 mtp_pos_ = eng_.pos();
             }
         }
+        const double round_ms = std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+        if (dyn_k_on && src == kSrcMtp) {
+            dyn_k.observe(mtp_used, keep, 0.0, round_ms, eng_.pos());
+        }
         if (st) {
             ++st->rounds;
-            st->verify_ms += std::chrono::duration<double, std::milli>(clk::now() - t0).count();
+            st->verify_ms += round_ms;
             st->tokens += keep;
             st->width_sum += N;
             st->src_rounds[src]++;
@@ -1967,8 +1985,8 @@ bool SpecDecoder::decode(std::vector<int>& seq, int& made, int limit, const Spec
 bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, int gen, int K, std::vector<int>& out, SpecStats& st, std::string& err, bool graphs) {
     using clk = std::chrono::steady_clock;
     auto ms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-    // K up to 8 with the NVIDIA MTP tree (owner/gpu-rtxpro6000) or STRATA_RDNA23 MTP (owner/gpu-rdna23); 3 otherwise, as before
-    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0) ? 8 : 3;
+    // K up to 8 with the NVIDIA MTP tree (owner/gpu-rtxpro6000), STRATA_RDNA23 MTP (owner/gpu-rdna23), Halo, or STRATA_Q4_DYN_DRAFT_K; 3 otherwise, as before
+    const int max_k = (bw::mtp_tree_on(eng.opt.device) || gpu::rdna23_mtp_on(eng.opt.device) || eng.halo_mode() != 0 || specmoeoff::dyn_draft_k_on() || specmoeoff::specmoeoff_on()) ? 8 : 3;
     if (P < 1 || K < 1 || K > max_k) { err = "spec: P >= 1 and 1 <= K <= " + std::to_string(max_k); return false; }
     // Blackwell adaptive confidence-gated MTP boost: when user didn't force --spec 1, expand K -> 4
     // with cumulative confidence threshold tau=0.25 (stops early on hard tokens, hits 4-5 tok/rd on confident spans;
@@ -1978,6 +1996,8 @@ bool spec_generate_greedy(Q4Engine& eng, Q4Mtp& mtp, const int* prompt, int P, i
     if (bw::spec_boost_on(eng.opt.device) && graphs && K >= 2 && K < 4 && eng.window_ok(5)) {
         eff_K = 4;
         adaptive_boost = true;
+    } else if (specmoeoff::dyn_draft_k_on() && (eng.host_experts() > 0 || std::getenv("STRATA_Q4_DYN_DRAFT_K") != nullptr) && graphs && K >= 2 && K < 6 && eng.window_ok(7)) {
+        eff_K = 6;
     }
     st = SpecStats();
     st.K = eff_K;

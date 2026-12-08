@@ -2,6 +2,7 @@
 #include "q4_model.hpp"
 #include "q4_bw.hpp"
 #include "q4_rdna23.hpp"
+#include "q4_specmoeoff.hpp"
 #include "q4_tier.hpp"
 #include "q4_halo.hpp"
 #include "strata/core/q4_arch_switch.hpp"
@@ -420,7 +421,7 @@ bool GpuModel::build_bw_vhead(uint64_t keep_free, std::string& err) {
 }
 
 bool GpuModel::sync_rdna23_slab_split(std::string& err) {
-    if (!gpu::rdna23_cpu_moe_on(device_)) return true;
+    if (!gpu::rdna23_cpu_moe_on(device_) && !specmoeoff::specmoeoff_on() && !specmoeoff::more_prefetch_on()) return true;
     const size_t n = rdna23_vram_slabs.size();
     if (n == 0) return true;
     if (!vram_slab_tab_) {

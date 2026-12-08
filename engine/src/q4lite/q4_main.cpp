@@ -33,6 +33,7 @@
 #include "q4_mtp_reserve.hpp"
 #include "q4_rdna23.hpp"
 #include "q4_moe_cpu_rdna23.hpp"
+#include "q4_specmoeoff.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "q4_halo.hpp"
 
@@ -77,7 +78,7 @@ struct Opts {
     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
     int mtp_tail = 0;                   // --mtp-tail T: drafter refresh of the last T kept rows only
     int lookup = 0, lookup_max_t = 16, num_digit0 = -1;   // --lookup N (suffix lookup min match, 0 = off), --lookup-max-t T, --num-draft DIGIT0 (numeric progression drafter)
-    bool lookup_set = false, rdna23_selftest = false;
+    bool lookup_set = false, rdna23_selftest = false, specmoeoff_selftest = false;
     std::string loop_file, loop_coda = "auto";   // the owner's Loop (--loop N --loop-file PATH [--loop-coda auto|universal|compact]); auto: compact on the Compact tier, universal otherwise
     int loop_passes = 0;
     // pictures (q4_vision.hpp): --vision Vision.strata; the weights go to the card at the first picture (a picture that does not fit is read by the CPU encoder)
@@ -212,6 +213,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--rdna23-selftest") o.rdna23_selftest = true;
+        else if (a == "--specmoeoff-selftest") o.specmoeoff_selftest = true;
         else if (a == "--mtp-screen") o.mtp_screen = 1;
         else if (a == "--no-mtp-screen") o.mtp_screen = 0;
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
@@ -315,6 +317,12 @@ int main(int argc, char** argv) {
     if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
         const bool ok = cpu::rdna23_cpu_moe_selftest(rep);
+        std::printf("%s\n", rep.c_str());
+        return ok ? 0 : 1;
+    }
+    if (o.specmoeoff_selftest) {
+        std::string rep;
+        const bool ok = specmoeoff::specmoeoff_selftest(o.device, rep);
         std::printf("%s\n", rep.c_str());
         return ok ? 0 : 1;
     }
@@ -506,6 +514,12 @@ int main(int argc, char** argv) {
         o.vram_reserve_mb += st_mib;
         std::fprintf(stderr, "strata-q4-lite: note: VRAM reserve +%llu MiB for the STRATA_RDNA23 prefill stage buffer (now %llu MiB)\n", static_cast<unsigned long long>(st_mib),
                      static_cast<unsigned long long>(o.vram_reserve_mb));
+    }
+    if (!o.vram_reserve_set && (specmoeoff::specmoeoff_on() || specmoeoff::more_prefetch_on())) {
+        const uint64_t sm_mib = 64;   // double-buffered 2x24 MiB staging slab + MoRE/table scratch
+        o.vram_reserve_mb += sm_mib;
+        std::fprintf(stderr, "strata-q4-lite: note: VRAM reserve +%llu MiB for SpecMoEOff++ staging (now %llu MiB)\n",
+                     static_cast<unsigned long long>(sm_mib), static_cast<unsigned long long>(o.vram_reserve_mb));
     }
     // ---- pictures: the file's header only (a missing / foreign / truncated file = one line, pictures off, the model runs text).  The card keeps the reader's weights + one picture free of experts.
     Q4Vision vision;

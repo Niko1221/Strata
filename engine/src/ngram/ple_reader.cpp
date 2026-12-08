@@ -458,7 +458,8 @@ PleReader::Ticket PleReader::issue(const uint32_t* rows, size_t n, uint8_t* out_
         ts.pending = 0;
         return Ticket{id};
     }
-    constexpr size_t kStackMisses = 64;
+    // SpecMoEOff++: up to 16 * 16 = 256 speculative verify rows fold in the zero-alloc stack path (dedup + sort -> 1 QD64 Direct-IO scatter batch).
+    constexpr size_t kStackMisses = 256;
     uint32_t n_jobs = 0;
     if (n <= kStackMisses) {
         Miss misses[kStackMisses];
