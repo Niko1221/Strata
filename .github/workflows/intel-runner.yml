@@ -31,7 +31,9 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
       - name: Probe
-        run: bash .github/ci/intel0178/probe.sh
+        run: |
+          bash .github/ci/intel0178/probe.sh
+          bash .github/ci/intel0178/probe2.sh
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
