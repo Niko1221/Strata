@@ -2698,16 +2698,11 @@ dense_i8_tc_q8_multi_k512_kernel(DenseI8TcQ8MultiArgs args, const uint8_t* __res
     dense_i8_tc_q8_k512_body(w, x_bytes, y, n_in, n_out, T, local_bid * 16);
 }
 
-static bool dense_i8_tc_k512_ok() {
-    static const int env_mode = [] {
-        const char* e = std::getenv("STRATA_DENSE_I8_TC_K512");
-        if (e == nullptr || e[0] == '\0') return -1;
-        return e[0] == '0' ? 0 : 1;
-    }();
-    if (env_mode == 0) return false;
+static bool dense_i8_tc_k512_hw_ok(int& out_dev) {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
-    static std::atomic<int> ready[64];
+    out_dev = dev;
+    static std::atomic<int> ready[64]{};
     int v = ready[dev].load(std::memory_order_acquire);
     if (v == 0) {
         cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
@@ -2720,7 +2715,18 @@ static bool dense_i8_tc_k512_ok() {
         v = ok ? 1 : -1;
         ready[dev].store(v, std::memory_order_release);
     }
-    if (v <= 0) return false;
+    return v > 0;
+}
+
+static bool dense_i8_tc_k512_ok() {
+    static const int env_mode = [] {
+        const char* e = std::getenv("STRATA_DENSE_I8_TC_K512");
+        if (e == nullptr || e[0] == '\0') return -1;
+        return e[0] == '0' ? 0 : 1;
+    }();
+    if (env_mode == 0) return false;
+    int dev = 0;
+    if (!dense_i8_tc_k512_hw_ok(dev)) return false;
     if (env_mode < 0) {
         cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
         const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
@@ -2971,7 +2977,8 @@ bool dense_i8_tc_prefill(const uint16_t* X_f16, int ggml_type, const void* W_blo
 bool dense_i8_tc_q8_multi_mmvq(const void* x_q8_1, int n_in, int T, const DenseI8TcQ8Out* outs, int n_outs,
                                void* stream) {
 #if !defined(__HIPCC__)
-    if (!dense_i8_tc_supported() || !dense_i8_tc_k512_ok()) return false;
+    int dev_unused = 0;
+    if (!dense_i8_tc_supported() || !dense_i8_tc_k512_hw_ok(dev_unused)) return false;
     if (x_q8_1 == nullptr || outs == nullptr || n_outs < 2 || n_outs > 3 || T < 1 || T > 8 || n_in <= 0 ||
         (n_in % 512) != 0 || (((uintptr_t) x_q8_1 & 15u) != 0))
         return false;

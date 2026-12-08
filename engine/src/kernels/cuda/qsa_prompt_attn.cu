@@ -1096,8 +1096,8 @@ __global__ void __launch_bounds__(HD) decode_attn_merge_gated_q8_kernel(const fl
     // q_full was written prior to split attention: prefetch gate & compute sigmoid before pdl_wait()!
     const float raw = __ldg(q_full + ((size_t) qi * n_head + h) * (2 * HD) + HD + d);
     const float sig = 1.0f / (1.0f + expf(-raw));
-    pdl_trigger();   // allow subsequent wo projection to launch & prefetch weights
     pdl_wait();
+    pdl_trigger();   // allow subsequent wo projection to launch & prefetch weights (REVIEW-NV S4: wait before trigger)
     const size_t qs = (size_t) qi * nsp * n_head * (HD + 2);
     float M = -INFINITY;
     for (int s = 0; s < nsp; ++s) M = fmaxf(M, part[qs + (size_t) s * n_head * (HD + 2) + (size_t) n_head * HD + 2 * h]);
@@ -1527,6 +1527,7 @@ bool launch_i8v3(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     return true;
 }
 
+#if !defined(__HIPCC__)
 // ---- v3-p2 (STRATA_PROMPT_ATTN_P2=1|2|3, sm_80+): 2-pass 16-bit signed Q.K + G<=8 half-register elimination + L1-cached cp.async.ca.
 //   PV_U8=false (P2=1): 2-pass 16-bit signed P.V (32 IMMAs/chunk vs 48 in i8v3)
 //   PV_U8=true  (P2=2,3): 1-pass 8-bit unsigned u8 x s8 P.V (24 IMMAs/chunk = 2x fewer IMMAs than i8v3, matches INT8 V precision)
@@ -1919,12 +1920,11 @@ bool launch_i8v3_p2_inst(const float* q, const QsaAttnPools& pools, const int32_
 
 bool launch_i8v3_p2(int mode, const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                     int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
-    if (mode == 2) return launch_i8v3_p2_inst<true, 3>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    if (mode >= 2) return launch_i8v3_p2_inst<true, 3>(q, pools, ids, steps, cap, s, attn, n_q, st);
     return launch_i8v3_p2_inst<false, 3>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 
 
-#if !defined(__HIPCC__)
 // ---- v3 (FP16 KV, G == 8, sm_80+): transposed 1-warp-per-query m16n8k16 with cp.async.ca 2 KiB K/V ring ----
 // Placing 16 KV cells on m16n8k16 A-rows and all G = 8 query heads on B-cols eliminates the 2x M-row padding
 // waste of prompt_attn_kernel<0>, keeps zero __syncthreads() in the K/V loop, transposes V in hardware via
@@ -2350,7 +2350,7 @@ bool launch_fp16_v3(const float* q, const QsaAttnPools& pools, const int32_t* id
             cudaGetLastError();
             return false;
         }
-        int st_dev = ready[dev].load(std::memory_order_relaxed);
+        int st_dev = ready[dev].load(std::memory_order_acquire);
         if (st_dev == 0) {
             cudaFuncAttributes fa{};
             const bool ok = cudaFuncGetAttributes(&fa, prompt_attn_fp16_v3_kernel<GATE, OZAKI>) == cudaSuccess &&
@@ -2361,7 +2361,7 @@ bool launch_fp16_v3(const float* q, const QsaAttnPools& pools, const int32_t* id
             }
             cudaGetLastError();
             st_dev = ok ? 1 : -1;
-            ready[dev].store(st_dev, std::memory_order_relaxed);
+            ready[dev].store(st_dev, std::memory_order_release);
         }
         if (st_dev < 0 || n_q < V3_MIN_Q) return false;
         const int bytes = (int) sizeof(SmemFp16V3<OZAKI>);
@@ -2387,7 +2387,7 @@ bool launch_fp16_v3(const float* q, const QsaAttnPools& pools, const int32_t* id
 // ---- i8v3-p2t (INT8 KV, G == 8, sm_80+, STRATA_PROMPT_ATTN_P2=3): 4-warp parallel cp.async.ca + transposed M=16xN=8 IMMA + fused gate ----
 // Combines 4-warp parallel K/V slice staging (2 global waits per 32 cells, 22.3 KiB SMEM -> 4 blocks/SM) with:
 //   - Transposed Q.K (M=16 K cells x N=8 G heads, ldmatrix.m8n8.x4 on K): 8 IMMAs/warp/chunk (3x fewer than i8v3, 2x fewer than P2=2)
-//   - Transposed P.V (M=16 V dims x N=8 G heads, u8x s8 imma16832_su): 4 IMMAs/warp/chunk (6x fewer than i8v3, 2x fewer than P2=2)
+//   - Transposed P.V (M=16 V dims x N=8 G heads, u8x s8 imma16832_us): 8 IMMAs/warp/chunk (3x fewer than i8v3)
 //   - 0-bank-conflict XOR swizzle for cp.async, ldmatrix.x4, and V^T loads
 //   - Coalesced epilogue with fused qsa_gate_apply (GATE=true -> FP16 o16, skipping separate gate_attn + 5.1 GB FP32 attn round-trip).
 [[maybe_unused]] __device__ __forceinline__ uint32_t swz_p2t(int row, int c16) {
@@ -2675,7 +2675,7 @@ bool launch_i8_v4(const float* q, const QsaAttnPools& pools, const int32_t* ids,
             return false;
         }
         const int bytes = (int) sizeof(Smem3);
-        int st_dev = ready[dev].load(std::memory_order_relaxed);
+        int st_dev = ready[dev].load(std::memory_order_acquire);
         if (st_dev == 0) {
             cudaFuncAttributes fa{};
             const bool ok = cudaFuncGetAttributes(&fa, prompt_attn_i8v3_p2t_kernel<GATE>) == cudaSuccess &&
@@ -2688,7 +2688,7 @@ bool launch_i8_v4(const float* q, const QsaAttnPools& pools, const int32_t* ids,
             }
             cudaGetLastError();
             st_dev = ok ? 1 : -1;
-            ready[dev].store(st_dev, std::memory_order_relaxed);
+            ready[dev].store(st_dev, std::memory_order_release);
         }
         if (st_dev < 0) return false;
         const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
@@ -3215,10 +3215,11 @@ decode_attn_i8_split_ozaki_g8_kernel(const float* __restrict__ q, QsaAttnPools p
 }
 
 [[maybe_unused]] inline int pa_device_cc_v3() {
-    static int cc[64] = {};
+    static std::atomic<int> cc[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return 0; }
-    if (cc[dev] == 0) {
+    int cur = cc[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
         int major = 0, minor = 0;
         if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
@@ -3227,9 +3228,10 @@ decode_attn_i8_split_ozaki_g8_kernel(const float* __restrict__ q, QsaAttnPools p
         }
         const char* w = std::getenv("STRATA_QSA_WARP");
         const int real_cc = strata::cc_of(major, minor);
-        cc[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
+        cur = w && (!std::strcmp(w, "1") || !std::strcmp(w, "attn")) && real_cc >= 75 ? 75 : real_cc;
+        cc[dev].store(cur, std::memory_order_release);
     }
-    return cc[dev];
+    return cur;
 }
 #endif  // !__HIPCC__
 
@@ -4593,20 +4595,24 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
         qsa_pools_fp8(pools) || pools.k_q == nullptr || pools.v_q == nullptr || pools.k_scale == nullptr || pools.v_scale == nullptr ||
         pools.k_q4 != nullptr || pools.v_q4 != nullptr)
         return false;
-    static int cc[64] = {}, sms[64] = {};
+    static std::atomic<int> cc[64]{}, sms[64]{};
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
-    if (cc[dev] == 0) {
+    int cur_cc = cc[dev].load(std::memory_order_acquire);
+    if (cur_cc == 0) {
         cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
         const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-        int major = 0, minor = 0;
+        int major = 0, minor = 0, dev_sms = 0;
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
         cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev);
-        cudaDeviceGetAttribute(&sms[dev], cudaDevAttrMultiProcessorCount, dev);
+        cudaDeviceGetAttribute(&dev_sms, cudaDevAttrMultiProcessorCount, dev);
         if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
-        cc[dev] = strata::cc_of(major, minor);
+        sms[dev].store(dev_sms, std::memory_order_relaxed);
+        cur_cc = strata::cc_of(major, minor);
+        cc[dev].store(cur_cc, std::memory_order_release);
     }
-    if (cc[dev] < 80) return false;
+    if (cur_cc < 80) return false;
+    const int dev_sms = sms[dev].load(std::memory_order_relaxed);
     static const int split_mode = [] {
         const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN");
         return v ? std::atoi(v) : 1;
@@ -4616,83 +4622,100 @@ static bool qsa_decode_attn_split_impl(const float* q, const QsaAttnPools& pools
         const int x = v ? std::atoi(v) : 32;
         return (int64_t) std::max(1, std::min(32, x));
     }();
-    const bool use_p2t = (split_mode >= 2 && G == 8);
-    const bool use_oz_g8 = (!use_p2t && split_mode == 1 && G == 8);
-    static int attr_oz[64] = {}, attr_oz8[64] = {}, attr_p2t[64] = {};
+    static std::atomic<int> attr_oz[64]{};
     int bytes = (int) sizeof(Smem2);
     int kernel_kind = 0;   // 0 = Smem2 Ozaki, 1 = Smem3 Ozaki G=8, 2 = Smem3 p2t
-    if (use_p2t) {
-        if (attr_p2t[dev] == 0) {
-            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-            cudaFuncAttributes fa{};
-            const int b3 = (int) sizeof(Smem3);
-            const bool ok = cudaFuncGetAttributes(&fa, decode_attn_i8_split_p2t_kernel) == cudaSuccess &&
-                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
-                            cudaFuncSetAttribute(decode_attn_i8_split_p2t_kernel,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, b3) == cudaSuccess;
-            if (ok) {
-                cudaFuncSetAttribute(decode_attn_i8_split_p2t_kernel,
-                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+    if constexpr (G == 8) {
+        static std::atomic<int> attr_oz8[64]{}, attr_p2t[64]{};
+        const bool use_p2t = (split_mode >= 2);
+        const bool use_oz_g8 = (!use_p2t && split_mode == 1);
+        if (use_p2t) {
+            int st_p2t = attr_p2t[dev].load(std::memory_order_acquire);
+            if (st_p2t == 0) {
+                cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+                const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+                cudaFuncAttributes fa{};
+                const int b3 = (int) sizeof(Smem3);
+                const bool ok = cudaFuncGetAttributes(&fa, decode_attn_i8_split_p2t_kernel) == cudaSuccess &&
+                                fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
+                                cudaFuncSetAttribute(decode_attn_i8_split_p2t_kernel,
+                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, b3) == cudaSuccess;
+                if (ok) {
+                    cudaFuncSetAttribute(decode_attn_i8_split_p2t_kernel,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                }
+                cudaGetLastError();
+                if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+                st_p2t = ok ? 1 : -1;
+                attr_p2t[dev].store(st_p2t, std::memory_order_release);
             }
-            cudaGetLastError();
-            if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
-            attr_p2t[dev] = ok ? 1 : -1;
-        }
-        if (attr_p2t[dev] > 0) {
-            kernel_kind = 2;
-            bytes = (int) sizeof(Smem3);
-        }
-    } else if (use_oz_g8) {
-        if (attr_oz8[dev] == 0) {
-            cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
-            const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-            cudaFuncAttributes fa{};
-            const int b3 = (int) sizeof(Smem3);
-            const bool ok = cudaFuncGetAttributes(&fa, decode_attn_i8_split_ozaki_g8_kernel) == cudaSuccess &&
-                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
-                            cudaFuncSetAttribute(decode_attn_i8_split_ozaki_g8_kernel,
-                                                 cudaFuncAttributeMaxDynamicSharedMemorySize, b3) == cudaSuccess;
-            if (ok) {
-                cudaFuncSetAttribute(decode_attn_i8_split_ozaki_g8_kernel,
-                                     cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+            if (st_p2t > 0) {
+                kernel_kind = 2;
+                bytes = (int) sizeof(Smem3);
             }
-            cudaGetLastError();
-            if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
-            attr_oz8[dev] = ok ? 1 : -1;
-        }
-        if (attr_oz8[dev] > 0) {
-            kernel_kind = 1;
-            bytes = (int) sizeof(Smem3);
+        } else if (use_oz_g8) {
+            int st_oz8 = attr_oz8[dev].load(std::memory_order_acquire);
+            if (st_oz8 == 0) {
+                cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+                const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+                cudaFuncAttributes fa{};
+                const int b3 = (int) sizeof(Smem3);
+                const bool ok = cudaFuncGetAttributes(&fa, decode_attn_i8_split_ozaki_g8_kernel) == cudaSuccess &&
+                                fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
+                                cudaFuncSetAttribute(decode_attn_i8_split_ozaki_g8_kernel,
+                                                     cudaFuncAttributeMaxDynamicSharedMemorySize, b3) == cudaSuccess;
+                if (ok) {
+                    cudaFuncSetAttribute(decode_attn_i8_split_ozaki_g8_kernel,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout, 100);
+                }
+                cudaGetLastError();
+                if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+                st_oz8 = ok ? 1 : -1;
+                attr_oz8[dev].store(st_oz8, std::memory_order_release);
+            }
+            if (st_oz8 > 0) {
+                kernel_kind = 1;
+                bytes = (int) sizeof(Smem3);
+            }
         }
     }
     if (kernel_kind == 0) {
-        if (attr_oz[dev] == 0) {
+        int st_oz = attr_oz[dev].load(std::memory_order_acquire);
+        if (st_oz == 0) {
             cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
             const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
-            const bool ok = cudaFuncSetAttribute(decode_attn_i8_split_kernel,
+            cudaFuncAttributes fa{};
+            const bool ok = cudaFuncGetAttributes(&fa, decode_attn_i8_split_kernel) == cudaSuccess &&
+                            fa.binaryVersion >= 80 && fa.ptxVersion >= 80 &&
+                            cudaFuncSetAttribute(decode_attn_i8_split_kernel,
                                                  cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) == cudaSuccess;
             cudaGetLastError();
             if (swapped) cudaThreadExchangeStreamCaptureMode(&prev_mode);
-            attr_oz[dev] = ok ? 1 : -1;
+            st_oz = ok ? 1 : -1;
+            attr_oz[dev].store(st_oz, std::memory_order_release);
         }
-        if (attr_oz[dev] < 0) return false;
+        if (st_oz < 0) return false;
     }
     const uint64_t per_sp = (uint64_t) n_q * (uint64_t) s.n_head * (uint64_t) (HD + 2);
     if (per_sp == 0 || scratch_floats < per_sp) return false;
     const int64_t max_sp_scratch = (int64_t) (scratch_floats / per_sp);
     const int64_t chunks_cap = (cap + CH2 - 1) / CH2;
     const int64_t wave_mult = kernel_kind > 0 ? 3 : 2;
-    int64_t nsp = (wave_mult * (int64_t) sms[dev] + n_q * s.n_head_kv - 1) / (n_q * s.n_head_kv);
+    int64_t nsp = (wave_mult * (int64_t) dev_sms + n_q * s.n_head_kv - 1) / (n_q * s.n_head_kv);
     nsp = std::max<int64_t>(1, std::min<int64_t>({nsp, max_sp_env, chunks_cap, max_sp_scratch}));
     const float scale_log2 = 1.4426950408889634f / sqrtf((float) HD);
     cudaStream_t st = (cudaStream_t) stream;
-    if (kernel_kind == 2) {
-        decode_attn_i8_split_p2t_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
-    } else if (kernel_kind == 1) {
-        decode_attn_i8_split_ozaki_g8_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
-            q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
+    if constexpr (G == 8) {
+        if (kernel_kind == 2) {
+            decode_attn_i8_split_p2t_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
+        } else if (kernel_kind == 1) {
+            decode_attn_i8_split_ozaki_g8_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
+        } else {
+            decode_attn_i8_split_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
+                q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
+        }
     } else {
         decode_attn_i8_split_kernel<<<dim3((unsigned) n_q, (unsigned) s.n_head_kv, (unsigned) nsp), THREADS, bytes, st>>>(
             q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size, scale_log2, scratch, (int) cap);
@@ -4908,8 +4931,10 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
             if constexpr (G == 8) {
                 if (p2_mode >= 3 && launch_i8_v4<false>(q, pools, ids, steps, cap, s, attn, n_q, st)) return true;
             }
+            if (p2_mode > 0 && launch_i8v3_p2(p2_mode, q, pools, ids, steps, cap, s, attn, n_q, st)) return true;
+#else
+            (void) p2_mode;
 #endif
-            if (p2_mode > 0) return launch_i8v3_p2(p2_mode, q, pools, ids, steps, cap, s, attn, n_q, st);
             return launch_i8v3(q, pools, ids, steps, cap, s, attn, n_q, st);
         }
         return launch_i8(q, pools, ids, steps, cap, s, attn, n_q, st);
