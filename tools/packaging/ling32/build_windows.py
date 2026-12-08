@@ -53,7 +53,7 @@ def vc_redist_dirs(vcvars: str) -> list[str]:
 
 def default_cuda_archs(variant: str) -> str:
     """The CUDA architectures of a package: the CUDA 12 build adds Pascal (sm_61) and Volta (sm_70), which CUDA 13 cannot compile for; both ran the real model (L32-SMALL: GTX 1070 Ti, V100)."""
-    return "61;70;75;80;86;89;120" if variant == "cuda12" else "75;80;86;89;120"
+    return "61;70;75;80;86;120;89" if variant == "cuda12" else "75;80;86;89;120"
 
 
 def main(argv=None) -> int:
