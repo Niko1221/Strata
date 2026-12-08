@@ -106,6 +106,12 @@ class GraphAgentTests(unittest.TestCase):
         self.assertEqual(result["tool_events"][0]["pages"], 2)
         self.assertEqual(result["tool_events"][0]["trace_anchors"], 1)
         self.assertFalse(result["tool_events"][0]["archive_complete"])
+        snapshot = result["tool_events"][0]["context_snapshot"]
+        self.assertEqual(
+            result["tool_events"][0]["context_sha256"],
+            __import__("hashlib").sha256(snapshot.encode("utf-8")).hexdigest(),
+        )
+        self.assertIn("strata-repository-context-tool-result.v1", snapshot)
         self.assertEqual(bridge_args[0]["literals"], ["src/main.rs"])
         self.assertEqual(requests[0]["tools"][0]["function"]["name"], "repository_context")
         tool_messages = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
@@ -160,6 +166,42 @@ class GraphAgentTests(unittest.TestCase):
             with self.assertRaisesRegex(A.GraphAgentError, "busy"):
                 A.run_agent("Investigate src/main.rs", enable_repository_context=True,
                             model="strata/test", bridge_call=lambda args: graph_result())
+
+    def test_adaptive_agent_rechecks_admission_before_second_model_round(self):
+        calls = {"status": 0, "models": 0, "completion": 0, "bridge": 0}
+
+        def http_json(url, body=None, timeout=10.0):
+            if url.endswith("/v1/status"):
+                calls["status"] += 1
+                inflight = 1 if calls["status"] == 3 else 0
+                return {"loaded": True, "activity": {"in_flight": inflight}}
+            if url.endswith("/v1/models"):
+                calls["models"] += 1
+                return {"data": [{"id": "strata/test"}]}
+            if url.endswith("/v1/chat/completions"):
+                calls["completion"] += 1
+                return {"choices": [{"finish_reason": "tool_calls", "message": {
+                    "role": "assistant", "content": None, "tool_calls": [{
+                        "id": "adaptive-call", "type": "function",
+                        "function": {"name": "repository_context",
+                                     "arguments": json.dumps({"literals": ["src/main.rs"]})}
+                    }]
+                }}]}
+            raise AssertionError(url)
+
+        def bridge(args):
+            calls["bridge"] += 1
+            return graph_result()
+
+        with patch.object(A, "http_json", side_effect=http_json):
+            with self.assertRaisesRegex(A.GraphAgentError, "became busy"):
+                A.run_agent(
+                    "Investigate src/main.rs",
+                    enable_repository_context=True,
+                    model="strata/test",
+                    bridge_call=bridge,
+                )
+        self.assertEqual(calls, {"status": 3, "models": 1, "completion": 1, "bridge": 1})
 
     def test_real_http_wire_round_trip_uses_status_models_and_chat_endpoints(self):
         requests = []

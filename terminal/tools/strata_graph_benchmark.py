@@ -103,6 +103,8 @@ def run_static_agent(
             "profile": validated["profile"],
             "page_budget": validated["page_budget"],
             "latency_ms": bridge_ms,
+            "context_sha256": hashlib.sha256(context_text.encode("utf-8")).hexdigest(),
+            "context_snapshot": context_text,
             "pages": retrieval.get("pages"),
             "projection_modes": retrieval.get("projection_modes"),
             "nodes": traversal.get("returned_nodes"),
