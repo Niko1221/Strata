@@ -485,6 +485,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   # Host-only: a GPU wait on the host that runs out fails its window (window_wait.hpp; #5160). --legacy replays the old
   # protocol (a wait that runs out just returns) and must fail.
   find_package(Threads REQUIRED)
+  add_executable(aux_cpus_test ${STRATA_ROOT}/tests/platform/aux_cpus_test.cpp)
+  target_include_directories(aux_cpus_test PRIVATE ${STRATA_ROOT}/include)
+  target_link_libraries(aux_cpus_test PRIVATE strata_core Threads::Threads)
+  add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
   add_executable(window_wait_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/window_wait_test.cpp)
   target_include_directories(window_wait_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(window_wait_test PRIVATE Threads::Threads)
@@ -780,6 +784,24 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(esimd_moe_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_moe_parity.cpp)   # 151-b70: fused int8 expert products vs dequant+oneMKL and FP64
   target_link_libraries(esimd_moe_parity PRIVATE strata_kernels strata_prefill)
   add_test(NAME esimd_moe_parity COMMAND esimd_moe_parity 60 8 2)   # 151-b70: skips (exit 0) on a device without the s8 8x16x32 DPAS
+  foreach(down_type IN ITEMS 20 42)
+    add_test(NAME esimd_moe_iq2xxs_${down_type} COMMAND esimd_moe_parity 60 8 2 1 16 ${down_type})
+    set_tests_properties(esimd_moe_iq2xxs_${down_type} PROPERTIES
+      ENVIRONMENT "STRATA_SYCL_IQ2_XXS_I8=1;SYCL_CACHE_PERSISTENT=0"
+      SKIP_REGULAR_EXPRESSION "SKIP \\(no ESIMD")
+  endforeach()
+  add_executable(esimd_iq2xxs_optin_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_iq2xxs_optin_test.cpp)
+  target_link_libraries(esimd_iq2xxs_optin_test PRIVATE strata_prefill)
+  add_test(NAME esimd_iq2xxs_unset COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_SYCL_IQ2_XXS_I8 $<TARGET_FILE:esimd_iq2xxs_optin_test> 0)
+  foreach(value IN ITEMS 0 false 01 11 1)
+    if(value STREQUAL "1")
+      set(expected 1)
+    else()
+      set(expected 0)
+    endif()
+    add_test(NAME esimd_iq2xxs_flag_${value} COMMAND esimd_iq2xxs_optin_test ${expected})
+    set_tests_properties(esimd_iq2xxs_flag_${value} PROPERTIES ENVIRONMENT "STRATA_SYCL_IQ2_XXS_I8=${value}")
+  endforeach()
   add_executable(esimd_moe_mode_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_moe_mode_test.cpp)   # 151-b70: the default choice of the expert chain (no GPU)
   target_include_directories(esimd_moe_mode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME esimd_moe_mode_test COMMAND esimd_moe_mode_test)

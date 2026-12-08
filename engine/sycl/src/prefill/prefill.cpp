@@ -11,6 +11,7 @@
 #endif
 #include "strata/prefill/esimd_moe.hpp"
 #include "strata/prefill_copy_queue.hpp"
+#include "strata/platform/aux_cpus.hpp"
 #include "strata/prefill/prefill.hpp"
 #include "strata/core/tap_plan.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -552,7 +553,16 @@ struct Stager {
                 0) return false;
         }
         device = dpct::get_current_device_id();
-        for (int t = 0; t < nthreads; ++t) threads.emplace_back([this] { work(); });
+        for (int t = 0; t < nthreads; ++t) threads.emplace_back([this] {
+            strata::platform::name_this_thread("strata-stage");
+            static const bool keep = [] {
+                const char* value = std::getenv("STRATA_AUX_STAGER");
+                return value && std::atoi(value) == 0;
+            }();
+            if (keep) strata::aux_cpus::note_owned_thread();
+            else strata::aux_cpus::pin_current_thread();
+            work();
+        });
         return true;
     }
     ~Stager() {
@@ -1071,9 +1081,9 @@ I8Cross i8_calibrate(M& m, const strata::kernels::cpu::NativeFmt& f) {
         auto rnd = [&] { s = s * 1664525u + 1013904223u; return s >> 8; };
         for (size_t i = 0; i < hb.size(); ++i) hb[i] = (uint8_t) rnd();
         auto stamp_scales = [&](size_t beg, size_t end, int ty) {
-            const int bb = ty == 14 ? 210 : ty == 13 ? 176 : ty == 12 ? 144 :
-                           ty == 21 ? 110 : ty == 18 ? 98  : ty == 22 ? 82  :
-                           ty == 8  ? 34  : 18;
+            const int bb = ty == 14 ? 210 : ty == 13 ? 176 : ty == 12 ? 144 : ty == 23 ? 136 :
+                           ty == 21 ? 110 : ty == 18 ? 98  : ty == 22 ? 82  : ty == 16 ? 66  :
+                           ty == 8  ? 34  : ty == 7  ? 24  : 18;
             for (size_t o = beg; o + (size_t) bb <= end && o + (size_t) bb <= hb.size(); o += (size_t) bb) {
                 if (ty == 14) {
                     hb[o + 208] = 0x00; hb[o + 209] = 0x2C;
@@ -4837,10 +4847,12 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                         const int i8m = i8_mode(m.cs);
                         const auto& f_i8 = lay.fmt[(size_t) l];
                         const bool ok_i8_fmt = strata::core::kCompiledGeometry.n_embd == 2560
-                            ? ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22) &&
+                            ? ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 ||
+                                (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled())) &&
                                (f_i8.d_type == 20 || f_i8.d_type == 42) &&
                                f_i8.n_ff == 640 && f_i8.n_embd == 2560)
                             : ((f_i8.gu_type == 21 || f_i8.gu_type == 18 || f_i8.gu_type == 22 || f_i8.gu_type == 23 ||
+                                (f_i8.gu_type == 16 && strata::prefill::i8::iq2_xxs_enabled()) ||
                                 f_i8.gu_type == 12 || f_i8.gu_type == 13 || f_i8.gu_type == 14 || f_i8.gu_type == 8 || f_i8.gu_type == 7) &&
                                (f_i8.d_type == 20 || f_i8.d_type == 42 || f_i8.d_type == 23 ||
                                 f_i8.d_type == 12 || f_i8.d_type == 13 || f_i8.d_type == 14 || f_i8.d_type == 8 || f_i8.d_type == 7) &&

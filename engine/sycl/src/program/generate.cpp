@@ -88,6 +88,7 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/dflash2.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/platform/aux_cpus.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -564,6 +565,7 @@ struct Options {
     strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::All;
     /// --host-core first|last (STRATA_HOST_CORE): the host thread's core (see HostCore in pool.hpp)
     std::string host_core;
+    std::string aux_cpus;
     /// --pool-cores LIST (STRATA_POOL_CORES; experimental, off by default): the logical processors the pool workers are pinned to
     std::string pool_cores;
     /// R2.2's first half, as an A/B arm.  **ON by default**, because the measurement that justifies it is the
@@ -1025,6 +1027,9 @@ void usage() {
                  "                       except the one the host loop spins on (with --pool-affinity auto or\n"
                  "                       p-cores on a hybrid CPU: P-cores minus 1).  A sweep is how the pool's\n"
                  "                       deviation from `cpu_s2` is attributed.\n"
+                 "  --aux-cpus SET       Place helper threads on spare CPUs (auto), a CPU list, or off (default).\n"
+                 "                       STRATA_AUX_CPUS sets the start-up policy. Override it per request with\n"
+                 "                       strata_tune.aux_cpus=0|1.\n"
                  "  --host-core WHERE    The host thread's core: first (the default: the first physical core, as always) or\n"
                  "                       last (the last physical core, the workers on the others).  Windows sends a GPU's\n"
                  "                       interrupts to one logical processor, usually the first, and every copy that lands\n"
@@ -1436,7 +1441,9 @@ int adapt_lag() {
 /// it over, `idle` says whether it has finished; the owner never posts while a job runs.
 class JobThread {
 public:
-    JobThread() : th_([this] { loop(); }) {}
+    JobThread() : th_([this] { loop(); }) {
+        wait();   // finish CPU placement before a request can sweep or restore this thread
+    }
     ~JobThread() {
         { std::lock_guard<std::mutex> lk(mu_); quit_ = true; }
         cv_.notify_one();
@@ -1483,10 +1490,14 @@ private:
     }
     void loop() {
         // the job's memcpys stay off the host's core and the pool's: by default the spare SMT sibling of the last
-        // two-thread core (Windows); STRATA_ADAPT_JOB_CPU=<logical cpu>, or -1 for no pinning
+        // two-thread core (Windows). An explicit STRATA_ADAPT_JOB_CPU, including -1 for no pinning, takes precedence.
+        strata::platform::name_this_thread("strata-adapt-job");
         const char* c = std::getenv("STRATA_ADAPT_JOB_CPU");
         const int cpu = c != nullptr ? std::atoi(c) : smt_spare_cpu();
         if (cpu >= 0) (void) strata::kernels::cpu::pin_current_thread(cpu);
+        if (c != nullptr) strata::aux_cpus::note_owned_thread();
+        else if (cpu < 0) strata::aux_cpus::pin_current_thread();
+        done_.store(true, std::memory_order_release);
         for (;;) {
             std::function<void()> f;
             {
@@ -1504,7 +1515,7 @@ private:
     std::condition_variable cv_;
     std::function<void()> job_;
     bool has_ = false, quit_ = false;
-    std::atomic<bool> done_{true};
+    std::atomic<bool> done_{false};
     std::thread th_;   // last: started once the members above exist
 };
 
@@ -2016,6 +2027,7 @@ int main(int argc, char **argv) try {
         else if (a == "--graph-only") o.graph_only = true;
         else if (a == "--gpu-only-full") o.gpu_only_full = true;
         else if (a == "--pool-workers") o.pool_workers = std::atoi(next("--pool-workers"));
+        else if (a == "--aux-cpus") o.aux_cpus = next("--aux-cpus");
         else if (a == "--pool-cores") o.pool_cores = next("--pool-cores");
         else if (a == "--host-core") {
             o.host_core = next("--host-core");
@@ -2281,6 +2293,15 @@ int main(int argc, char **argv) try {
     }
 #endif
     strata::core::set_coupled_draft(o.coupled_draft);
+    if (o.aux_cpus.empty())
+        if (const char* value = std::getenv("STRATA_AUX_CPUS")) o.aux_cpus = value;
+    {
+        std::string error;
+        if (!strata::aux_cpus::configure(o.aux_cpus, error)) {
+            std::fprintf(stderr, "strata generate: %s\n", error.c_str());
+            return 2;
+        }
+    }
     {   // --host-core / STRATA_HOST_CORE, before the pool and the session pin any thread
         std::string hc = o.host_core;
         if (hc.empty())
@@ -4881,7 +4902,12 @@ int main(int argc, char **argv) try {
                      strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Last ? "last" : "first");
         // the same facts in plain words, and whether each worker has a physical core of its own
         std::fprintf(stderr, "strata generate: %s\n", pool.placement_line().c_str());
+        const auto& cores = pool.worker_cores();
+        const auto n = std::min<size_t>(pool.workers(), cores.size());
+        std::fprintf(stderr, "%s\n", strata::aux_cpus::set_topology(
+            ht.host_core, std::vector<int>(cores.begin(), cores.begin() + n)).c_str());
     }
+    const bool aux_start = strata::aux_cpus::enabled();
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
@@ -5518,13 +5544,18 @@ int main(int argc, char **argv) try {
         const int64_t mirror_end = multi_gpu && !split_at.empty() ? split_at[0] : g.n_layers;
         std::vector<std::pair<int64_t, int64_t>> miss;
         size_t n_true_miss = 0;   // the experts no slot holds; what follows them in `miss` are the lend candidates (below)
+        // `seen` is indexed by layer * n_expert + expert, so the sweep below asks "already listed" in O(1) instead of a
+        // std::find over the list; the list and its order are unchanged
+        std::vector<uint8_t> seen((size_t) (mirror_end * g.n_expert), 0);
         for (const auto& pr : profile)   // the profile's order: the most-routed misses first, if the cap is reached
-            if (pr.first < mirror_end && xcache.slot_of(pr.first, pr.second) == strata::core::kNotResident)
+            if (pr.first < mirror_end && xcache.slot_of(pr.first, pr.second) == strata::core::kNotResident) {
                 miss.push_back({pr.first, pr.second});
+                if (pr.first >= 0 && pr.second >= 0 && pr.second < g.n_expert)
+                    seen[(size_t) (pr.first * g.n_expert + pr.second)] = 1;
+            }
         for (int64_t l = 0; l < mirror_end; ++l)                     // pairs the profile does not list at all
             for (int64_t e = 0; e < g.n_expert; ++e)
-                if (xcache.slot_of(l, e) == strata::core::kNotResident &&
-                    std::find(miss.begin(), miss.end(), std::pair<int64_t, int64_t>{l, e}) == miss.end())
+                if (xcache.slot_of(l, e) == strata::core::kNotResident && !seen[(size_t) (l * g.n_expert + e)])
                     miss.push_back({l, e});
         n_true_miss = miss.size();
         // 0.1.43: the experts in the last slots - the ones a prompt's loan takes (Prefill::relayout lends the TAIL of the
@@ -5624,6 +5655,71 @@ int main(int argc, char **argv) try {
             o.adapt_every = 0;
         }
     }
+    // STRATA_MIRROR_STATS=1: the device-built verify plan (resident_plan) counts per layer, in a device buffer of
+    // [n_layers][4] uint32, the routed entries it served from a VRAM slot, from the pinned host mirror (read over
+    // PCIe) and from neither (the error case), plus the groups it formed. The host-side counters (multi_misses,
+    // cache_hits, pcie_experts) belong to the CPU pool path the device plan bypasses, so they say nothing about the
+    // mirror. Read back and zeroed after each request, one summary line per request; =2 adds every layer. Off: no
+    // buffer, no kernel code.
+    const int mirror_stats = [] { const char* v = std::getenv("STRATA_MIRROR_STATS"); return v ? std::atoi(v) : 0; }();
+    uint32_t* mirror_stats_d = nullptr;   // [n_layers][4]: VRAM, mirror, neither, groups (lives as long as the process)
+    const size_t mirror_stats_n = (size_t) g.n_layers * 4;
+    if (mirror_stats > 0) {
+        mirror_stats_d = sycl::malloc_device<uint32_t>(mirror_stats_n, dpct::get_in_order_queue());
+        if (mirror_stats_d == nullptr) {
+            std::fprintf(stderr, "strata generate: the STRATA_MIRROR_STATS counter allocation failed\n");
+            return 1;
+        }
+        dpct::get_in_order_queue().memset(mirror_stats_d, 0, mirror_stats_n * sizeof(uint32_t)).wait();
+    }
+    // the counters since the last call, read back on `q` (the verifier's in-order compute queue, so after every
+    // window graph queued on it) and zeroed; `windows` is the request's verify windows (0: totals only). Returns the
+    // summary line's body and, with STRATA_MIRROR_STATS=2, every layer as L<l> <VRAM>/<mirror>/<neither>/<groups per
+    // window> in `per_layer`.
+    auto mirror_stats_report = [&](sycl::queue* q, int64_t windows, std::string& per_layer) -> std::string {
+        per_layer.clear();
+        std::vector<uint32_t> h(mirror_stats_n, 0u);
+        q->memcpy(h.data(), mirror_stats_d, mirror_stats_n * sizeof(uint32_t)).wait();
+        q->memset(mirror_stats_d, 0, mirror_stats_n * sizeof(uint32_t)).wait();
+        unsigned long long vram = 0, mirror = 0, neither = 0, groups = 0;
+        int64_t layers_seen = 0;
+        std::vector<int> order;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const uint32_t* c = h.data() + (size_t) l * 4;
+            vram += c[0]; mirror += c[1]; neither += c[2]; groups += c[3];
+            if (c[0] + c[1] + c[2] > 0) { ++layers_seen; order.push_back((int) l); }
+        }
+        auto share = [&](int l) {   // the layer's mirror share of its routed entries
+            const uint32_t* c = h.data() + (size_t) l * 4;
+            const double tot = (double) c[0] + (double) c[1] + (double) c[2];
+            return tot > 0 ? (double) c[1] / tot : 0.0;
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return share(a) > share(b); });
+        char buf[512];
+        int off = std::snprintf(buf, sizeof buf, "VRAM %llu, mirror %llu, neither %llu routed entries over %lld windows",
+                                vram, mirror, neither, (long long) windows);
+        if (!order.empty()) {
+            off += std::snprintf(buf + off, sizeof buf - (size_t) off, "; worst layers by mirror share:");
+            for (size_t i = 0; i < order.size() && i < 3; ++i) {
+                const uint32_t* c = h.data() + (size_t) order[i] * 4;
+                off += std::snprintf(buf + off, sizeof buf - (size_t) off, " L%d %.1f%% (%u/%u)", order[i],
+                                     100.0 * share(order[i]), c[1], c[0] + c[1] + c[2]);
+            }
+        }
+        const double per_win = windows > 0 && layers_seen > 0 ? (double) groups / ((double) windows * (double) layers_seen) : 0.0;
+        std::snprintf(buf + off, sizeof buf - (size_t) off, "; %.2f groups per window per layer (%lld layers planned)",
+                      per_win, (long long) layers_seen);
+        if (mirror_stats >= 2) {
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const uint32_t* c = h.data() + (size_t) l * 4;
+                char lb[96];
+                std::snprintf(lb, sizeof lb, "%sL%lld %u/%u/%u/%.1f", l > 0 ? " " : "", (long long) l, c[0], c[1], c[2],
+                              windows > 0 ? (double) c[3] / (double) windows : (double) c[3]);
+                per_layer += lb;
+            }
+        }
+        return std::string(buf);
+    };
 
     if (sycl_mirror_adapt()) {
         if (!o.serve || !o.stream_experts || srcp != &gguf_src || !stages.empty() ||
@@ -7778,6 +7874,8 @@ int main(int argc, char **argv) try {
             dpct::get_in_order_queue().memset(usage_dev_srv, 0, (size_t) (g.n_layers * g.n_expert) * 4).wait();
         }
         if (mirror_table_d) strata::kernels::resident_plan_set_mirror(thits.d_res, mirror_table_d, usage_dev_srv, (long long) (g.n_layers * g.n_expert));
+        if (mirror_stats_d != nullptr && thits.d_res != nullptr)   // STRATA_MIRROR_STATS: before the windows are captured
+            strata::kernels::resident_plan_set_stats(thits.d_res, mirror_stats_d, (long long) g.n_layers, (long long) g.n_expert);
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
@@ -10646,6 +10744,7 @@ int main(int argc, char **argv) try {
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash), in
             // prompt order; the conversation cache matches a picture by it and its grid instead of its embedding floats
             std::vector<uint64_t> req_img_keys;
+            bool req_aux_cpus = aux_start;
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
@@ -10683,6 +10782,7 @@ int main(int argc, char **argv) try {
                             p = c + 1;
                         }
                     }
+                    else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "img_keys") {
@@ -11209,6 +11309,13 @@ int main(int argc, char **argv) try {
             pp_from = read_from;
             pp_reached = read_from;
             pp_t0 = r0;
+            const bool aux_was_on = strata::aux_cpus::enabled();
+            if (req_aux_cpus || aux_was_on) strata::aux_cpus::set_enabled(req_aux_cpus);
+            if (req_aux_cpus != aux_was_on) {
+                const bool on = strata::aux_cpus::enabled();
+                std::fprintf(stderr, "strata serve: aux cpus %s for this request%s\n", on ? "ON" : "off",
+                             req_aux_cpus && !on ? " (asked for, but no CPU is spare: see the start-up line)" : "");
+            }
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
             {
@@ -13299,6 +13406,14 @@ int main(int argc, char **argv) try {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            // STRATA_MIRROR_STATS: what the device-built plan served from VRAM, the mirror or neither this request
+            // (read on the verifier's compute queue, so after this request's window graphs; the counters restart)
+            if (mirror_stats_d != nullptr) {
+                std::string per_layer;
+                const std::string body = mirror_stats_report(ver.stream(), dec_windows, per_layer);
+                std::fprintf(stderr, "strata serve: mirror stats: %s\n", body.c_str());
+                if (!per_layer.empty()) std::fprintf(stderr, "strata serve: mirror stats per layer: %s\n", per_layer.c_str());
+            }
             // the resident RAM mode, cumulative: experts read from experts.bin since the copy was made (what the plain
             // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
             if (src.complement_ready())
@@ -13372,6 +13487,11 @@ int main(int argc, char **argv) try {
         // reclaims them). Their destructors ran against a runtime already shutting down and aborted (exit 139).
         try {
             dpct::get_current_device().queues_wait_and_throw();
+            if (mirror_stats_d != nullptr) {
+                strata::kernels::resident_plan_set_stats(nullptr, nullptr, 0, 0);
+                sycl::free(mirror_stats_d, dpct::get_in_order_queue());
+                mirror_stats_d = nullptr;
+            }
             // Release the direct-access USM host mirror before process teardown.
             gguf_src.close();
         } catch (const std::exception& e) {
@@ -13838,6 +13958,8 @@ int main(int argc, char **argv) try {
             dpct::get_in_order_queue().memset(usage_dev, 0, (size_t) (g.n_layers * g.n_expert) * 4).wait();
         }
         if (mirror_table_d) strata::kernels::resident_plan_set_mirror(thits.d_res, mirror_table_d, usage_dev, (long long) (g.n_layers * g.n_expert));
+        if (mirror_stats_d != nullptr && thits.d_res != nullptr)   // STRATA_MIRROR_STATS: before the windows are captured
+            strata::kernels::resident_plan_set_stats(thits.d_res, mirror_stats_d, (long long) g.n_layers, (long long) g.n_expert);
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
@@ -14431,6 +14553,12 @@ int main(int argc, char **argv) try {
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
+        if (mirror_stats_d != nullptr) {   // STRATA_MIRROR_STATS: the device-built plan's VRAM / mirror / neither counts
+            std::string per_layer;
+            const std::string body = mirror_stats_report(ver.stream(), rounds, per_layer);
+            std::printf("%-24s %s\n", "mirror stats", body.c_str());
+            if (!per_layer.empty()) std::printf("%-24s %s\n", "mirror stats per layer", per_layer.c_str());
+        }
         (void) pool_ms0;
         if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
@@ -14625,6 +14753,11 @@ int main(int argc, char **argv) try {
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);
+    if (mirror_stats_d != nullptr) {
+        strata::kernels::resident_plan_set_stats(nullptr, nullptr, 0, 0);
+        sycl::free(mirror_stats_d, dpct::get_in_order_queue());
+        mirror_stats_d = nullptr;
+    }
     sycl::free(d_next, dpct::get_in_order_queue());
     sycl::free(d_logits, dpct::get_in_order_queue());
     sycl::free(d_emb, dpct::get_in_order_queue());
