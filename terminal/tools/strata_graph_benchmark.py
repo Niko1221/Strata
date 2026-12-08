@@ -98,6 +98,7 @@ def run_static_agent(
         nodes = traversal.get("nodes") or []
         tool_events.append({
             "tool": "repository_context",
+            "retrieval_status": result.get("retrieval_status", "retrieved"),
             "literals": validated["literals"],
             "profile": validated["profile"],
             "page_budget": validated["page_budget"],
