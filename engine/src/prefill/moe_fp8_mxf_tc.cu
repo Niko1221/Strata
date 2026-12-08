@@ -45,11 +45,14 @@ constexpr int T_Q8_0 = (int) strata::quant::Type::Q8_0;
 constexpr int T_Q4_K = (int) strata::quant::Type::Q4_K;
 constexpr int T_Q5_K = (int) strata::quant::Type::Q5_K;
 constexpr int T_Q6_K = (int) strata::quant::Type::Q6_K;
+constexpr int T_IQ2_XXS = (int) strata::quant::Type::IQ2_XXS;
+constexpr int T_IQ2_XS = (int) strata::quant::Type::IQ2_XS;
 constexpr int T_IQ3_XXS = (int) strata::quant::Type::IQ3_XXS;
 constexpr int T_IQ4_NL = (int) strata::quant::Type::IQ4_NL;
 constexpr int T_IQ3_S = (int) strata::quant::Type::IQ3_S;
 constexpr int T_IQ2_S = (int) strata::quant::Type::IQ2_S;
 constexpr int T_IQ4_XS = (int) strata::quant::Type::IQ4_XS;
+constexpr int T_IQ1_M = (int) strata::quant::Type::IQ1_M;
 
 constexpr int AB = 80;       // 64 E4M3 bytes + 2 UE8M0 bytes + 14 pad (matches fused::act_bytes!)
 constexpr int K_STEP = 64;   // 2 blocks of 32 per stage
@@ -99,6 +102,9 @@ __host__ __device__ constexpr int grid_words() {
     if constexpr (WT == T_IQ3_S) return 512;
     else if constexpr (WT == T_IQ3_XXS) return 256;
     else if constexpr (WT == T_IQ2_S) return 2048;
+    else if constexpr (WT == T_IQ2_XXS) return 512;
+    else if constexpr (WT == T_IQ2_XS) return 1024;
+    else if constexpr (WT == T_IQ1_M) return 2048;
     else return 4;
 }
 
@@ -272,6 +278,16 @@ __device__ __forceinline__ void load_grid(uint32_t* s_grid, int tid) {
     } else if constexpr (WT == T_IQ2_S) {
         const uint32_t* src = reinterpret_cast<const uint32_t*>(iq2s_grid);
         for (int i = tid; i < 2048; i += NT) s_grid[i] = src[i];
+    } else if constexpr (WT == T_IQ2_XXS) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(iq2xxs_grid);
+        if (tid < 512) s_grid[tid] = src[tid];
+    } else if constexpr (WT == T_IQ2_XS) {
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(iq2xs_grid);
+        for (int i = tid; i < 1024; i += NT) s_grid[i] = src[i];
+    } else if constexpr (WT == T_IQ1_M) {
+        for (int i = tid; i < 2048; i += NT) s_grid[i] = iq1s_grid_gpu[i];
+    } else if constexpr (WT == T_IQ4_XS) {
+        if (tid < 16) reinterpret_cast<int8_t*>(s_grid)[tid] = kvalues_iq4nl[tid];
     }
 }
 
@@ -516,7 +532,137 @@ __device__ __forceinline__ void decode_half16_mxfp8(const uint8_t* row, int ib_g
             dst4[k] = pack_e4m3x4(fmaf(ds, (float) q0, ms), fmaf(ds, (float) q1, ms),
                                   fmaf(ds, (float) q2, ms), fmaf(ds, (float) q3, ms));
         }
+    } else if constexpr (WT == T_IQ2_XXS) {
+        const block_iq2_xxs* b = reinterpret_cast<const block_iq2_xxs*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const float d = __half2float(__ushort_as_half(ld16_g(reinterpret_cast<const uint8_t*>(&b->d))));
+        const uint8_t* qp = reinterpret_cast<const uint8_t*>(b->qs + 4 * ib);
+        const uint32_t aux0 = ld32_g(qp);
+        const uint32_t aux1 = ld32_g(qp + 4);
+        float m_d = 0.0f;
+        split_scale_ue8m0(d * (0.5f + (float) (aux1 >> 28)) * 0.25f, out_ue8m0, m_d);
+        const uint2* g2 = reinterpret_cast<const uint2*>(s_grid);
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const int l = 2 * half + ll;
+            const uint2 gv = g2[(aux0 >> (8 * l)) & 0xFFu];
+            const uint32_t sg = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            const uint32_t e0 = pack_e4m3x4(m_d * (float) (gv.x & 0xFFu), m_d * (float) ((gv.x >> 8) & 0xFFu),
+                                            m_d * (float) ((gv.x >> 16) & 0xFFu), m_d * (float) ((gv.x >> 24) & 0xFFu));
+            const uint32_t e1 = pack_e4m3x4(m_d * (float) (gv.y & 0xFFu), m_d * (float) ((gv.y >> 8) & 0xFFu),
+                                            m_d * (float) ((gv.y >> 16) & 0xFFu), m_d * (float) ((gv.y >> 24) & 0xFFu));
+            dst4[2 * ll + 0] = e0 ^ sign4_to_e4m3_mask(sg);
+            dst4[2 * ll + 1] = e1 ^ sign4_to_e4m3_mask(sg >> 4);
+        }
+    } else if constexpr (WT == T_IQ2_XS) {
+        const block_iq2_xs* b = reinterpret_cast<const block_iq2_xs*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const float d = __half2float(__ushort_as_half(ld16_g(reinterpret_cast<const uint8_t*>(&b->d))));
+        const uint8_t sc = __ldg(&b->scales[ib]);
+        const float d0 = d * (0.5f + (float) (sc & 0xF)) * 0.25f;
+        const float d1 = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+        const float amax = fmaxf(fabsf(d0), fabsf(d1)) * 43.0f;
+        float inv = 0.0f;
+        amax_to_ue8m0(amax, out_ue8m0, inv);
+        const float m = (half == 0 ? d0 : d1) * inv;
+        const uint32_t q2 = ld32_g(reinterpret_cast<const uint8_t*>(b->qs + 4 * ib + 2 * half));
+        const uint2* g2 = reinterpret_cast<const uint2*>(s_grid);
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const uint32_t q16 = (q2 >> (16 * ll)) & 0xFFFFu;
+            const uint2 gv = g2[q16 & 511u];
+            const uint32_t sg = ksigns_iq2xs[q16 >> 9];
+            const uint32_t e0 = pack_e4m3x4(m * (float) (gv.x & 0xFFu), m * (float) ((gv.x >> 8) & 0xFFu),
+                                            m * (float) ((gv.x >> 16) & 0xFFu), m * (float) ((gv.x >> 24) & 0xFFu));
+            const uint32_t e1 = pack_e4m3x4(m * (float) (gv.y & 0xFFu), m * (float) ((gv.y >> 8) & 0xFFu),
+                                            m * (float) ((gv.y >> 16) & 0xFFu), m * (float) ((gv.y >> 24) & 0xFFu));
+            dst4[2 * ll + 0] = e0 ^ sign4_to_e4m3_mask(sg);
+            dst4[2 * ll + 1] = e1 ^ sign4_to_e4m3_mask(sg >> 4);
+        }
+    } else if constexpr (WT == T_IQ1_M) {
+        const block_iq1_m* b = reinterpret_cast<const block_iq1_m*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const uint16_t sc0 = ld16_g(b->scales + 0);
+        const uint16_t sc1 = ld16_g(b->scales + 2);
+        const uint16_t sc2 = ld16_g(b->scales + 4);
+        const uint16_t sc3 = ld16_g(b->scales + 6);
+        const uint16_t d_u16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                                           ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        const float d = __half2float(__ushort_as_half(d_u16));
+        const uint16_t sc_w = (ib < 4) ? ((ib < 2) ? sc0 : sc1) : ((ib < 6) ? sc2 : sc3);
+        const uint32_t tmp = (uint32_t) sc_w >> (6 * (ib & 1));
+        const float dl0 = d * (float) (2u * (tmp & 7u) + 1u);
+        const float dl1 = d * (float) (2u * ((tmp >> 3) & 7u) + 1u);
+        const float amax = 1.125f * fmaxf(fabsf(dl0), fabsf(dl1));
+        float inv = 0.0f;
+        amax_to_ue8m0(amax, out_ue8m0, inv);
+        const float m = (half == 0 ? dl0 : dl1) * inv;
+        const uint32_t qs2 = (uint32_t) ld16_g(b->qs + 4 * ib + 2 * half);
+        const uint32_t qh1 = (uint32_t) __ldg(&b->qh[2 * ib + half]);
+#pragma unroll
+        for (int ll = 0; ll < 2; ++ll) {
+            const uint32_t qhl = (qh1 >> (4 * ll)) & 0xFu;
+            const uint32_t idx = ((qs2 >> (8 * ll)) & 0xFFu) | ((qhl & 7u) << 8);
+            const uint32_t gw = s_grid[idx];
+            const float off = (qhl & 8u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+            dst4[2 * ll + 0] = pack_e4m3x4(
+                m * ((float) (int) ((gw >> 0) & 0xFu) + off), m * ((float) (int) ((gw >> 8) & 0xFu) + off),
+                m * ((float) (int) ((gw >> 16) & 0xFu) + off), m * ((float) (int) ((gw >> 24) & 0xFu) + off));
+            dst4[2 * ll + 1] = pack_e4m3x4(
+                m * ((float) (int) ((gw >> 4) & 0xFu) + off), m * ((float) (int) ((gw >> 12) & 0xFu) + off),
+                m * ((float) (int) ((gw >> 20) & 0xFu) + off), m * ((float) (int) ((gw >> 28) & 0xFu) + off));
+        }
     }
+}
+
+__device__ __forceinline__ void prefetch_iq4xs(const uint8_t* row, int ib_global, uint32_t& pf_d_ls, uint4& pf_qs) {
+    const block_iq4_xs* b = reinterpret_cast<const block_iq4_xs*>(row) + (ib_global >> 3);
+    const int ib = ib_global & 7;
+    const uint8_t* qs = b->qs + 16 * ib;
+    if ((((uintptr_t) row) & 7u) == 0u) {
+        // sizeof(block_iq4_xs) == 136 (multiple of 8): 3x LDG.64 loads header + scales + 16B qs.
+        const uint2 hdr = __ldg(reinterpret_cast<const uint2*>(b));
+        const uint32_t d_u16 = hdr.x & 0xFFFFu;
+        const uint32_t sh = hdr.x >> 16;
+        const uint32_t sl_nib = (hdr.y >> (4 * ib)) & 0xFu;
+        const uint32_t ls = sl_nib | (((sh >> (2 * ib)) & 3u) << 4);
+        pf_d_ls = d_u16 | (ls << 16);
+        const uint2 u0 = __ldg(reinterpret_cast<const uint2*>(qs));
+        const uint2 u1 = __ldg(reinterpret_cast<const uint2*>(qs + 8));
+        pf_qs = make_uint4(u0.x, u0.y, u1.x, u1.y);
+    } else {
+        const uint32_t d_u16 = (uint32_t) ld16_g(reinterpret_cast<const uint8_t*>(&b->d));
+        const uint32_t sh = (uint32_t) ld16_g(reinterpret_cast<const uint8_t*>(&b->scales_h));
+        const uint32_t sl = (uint32_t) __ldg(&b->scales_l[ib >> 1]);
+        const uint32_t ls = ((sl >> (4 * (ib & 1))) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4);
+        pf_d_ls = d_u16 | (ls << 16);
+        pf_qs = ld_u4_unaligned(qs);
+    }
+}
+
+__device__ __forceinline__ void decode_iq4xs_pf(uint32_t pf_d_ls, uint4 pf_qs, const uint32_t* s_grid,
+                                                uint4& q0, uint4& q1, uint8_t& out_ue8m0) {
+    const float d = __half2float(__ushort_as_half((uint16_t) (pf_d_ls & 0xFFFFu)));
+    const int ls = (int) (pf_d_ls >> 16);
+    float m_d = 0.0f;
+    split_scale_ue8m0(d * (float) (ls - 32), out_ue8m0, m_d);
+    const int8_t* lut = reinterpret_cast<const int8_t*>(s_grid);
+    const uint32_t raws[4] = {pf_qs.x, pf_qs.y, pf_qs.z, pf_qs.w};
+    uint32_t lo[4], hi[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        const uint32_t raw = raws[k];
+        lo[k] = pack_e4m3x4(m_d * (float) lut[(raw >> 0) & 15u],
+                            m_d * (float) lut[(raw >> 8) & 15u],
+                            m_d * (float) lut[(raw >> 16) & 15u],
+                            m_d * (float) lut[(raw >> 24) & 15u]);
+        hi[k] = pack_e4m3x4(m_d * (float) lut[(raw >> 4) & 15u],
+                            m_d * (float) lut[(raw >> 12) & 15u],
+                            m_d * (float) lut[(raw >> 20) & 15u],
+                            m_d * (float) lut[(raw >> 28) & 15u]);
+    }
+    q0 = make_uint4(lo[0], lo[1], lo[2], lo[3]);
+    q1 = make_uint4(hi[0], hi[1], hi[2], hi[3]);
 }
 
 template <int WT>
@@ -572,6 +718,175 @@ __device__ __forceinline__ void decode_block32_mxfp8(const uint8_t* row, int ib_
         }
         q0 = make_uint4(out[0], out[1], out[2], out[3]);
         q1 = make_uint4(out[4], out[5], out[6], out[7]);
+    } else if constexpr (WT == T_IQ3_XXS) {
+        const block_iq3_xxs* b = reinterpret_cast<const block_iq3_xxs*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const float d = __half2float(__ushort_as_half(ld16_g(reinterpret_cast<const uint8_t*>(&b->d))));
+        const uint32_t aux32 = ld32_g(b->qs + QK_K / 4 + 4 * ib);
+        const uint32_t q_lo = ld32_g(b->qs + 8 * ib);
+        const uint32_t q_hi = ld32_g(b->qs + 8 * ib + 4);
+        float m_d = 0.0f;
+        split_scale_ue8m0(d * (0.5f + (float) (aux32 >> 28)) * 0.5f, out_ue8m0, m_d);
+        uint32_t out[8];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t q4 = (l < 2) ? q_lo : q_hi;
+            const int sh = 16 * (l & 1);
+            const uint32_t g0 = s_grid[(q4 >> sh) & 0xFFu];
+            const uint32_t g1 = s_grid[(q4 >> (sh + 8)) & 0xFFu];
+            const uint32_t sg = ksigns_iq2xs[(aux32 >> (7 * l)) & 127u];
+            const uint32_t e0 = pack_e4m3x4(m_d * (float) (g0 & 0xFFu), m_d * (float) ((g0 >> 8) & 0xFFu),
+                                            m_d * (float) ((g0 >> 16) & 0xFFu), m_d * (float) ((g0 >> 24) & 0xFFu));
+            const uint32_t e1 = pack_e4m3x4(m_d * (float) (g1 & 0xFFu), m_d * (float) ((g1 >> 8) & 0xFFu),
+                                            m_d * (float) ((g1 >> 16) & 0xFFu), m_d * (float) ((g1 >> 24) & 0xFFu));
+            out[2 * l + 0] = e0 ^ sign4_to_e4m3_mask(sg);
+            out[2 * l + 1] = e1 ^ sign4_to_e4m3_mask(sg >> 4);
+        }
+        q0 = make_uint4(out[0], out[1], out[2], out[3]);
+        q1 = make_uint4(out[4], out[5], out[6], out[7]);
+    } else if constexpr (WT == T_IQ2_S) {
+        const block_iq2_s* b = reinterpret_cast<const block_iq2_s*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const float d = __half2float(__ushort_as_half(ld16_g(reinterpret_cast<const uint8_t*>(&b->d))));
+        const uint8_t sc = __ldg(&b->scales[ib]);
+        const uint32_t qh = __ldg(&b->qh[ib]);
+        const uint32_t q4 = ld32_g(b->qs + 4 * ib);
+        const uint32_t sg4 = ld32_g(b->qs + QK_K / 8 + 4 * ib);
+        const float d0 = d * (0.5f + (float) (sc & 0xFu)) * 0.25f;
+        const float d1 = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+        const float amax = fmaxf(fabsf(d0), fabsf(d1)) * 43.0f;
+        float inv = 0.0f;
+        amax_to_ue8m0(amax, out_ue8m0, inv);
+        const float m0 = d0 * inv;
+        const float m1 = d1 * inv;
+        const uint2* g2 = reinterpret_cast<const uint2*>(s_grid);
+        uint32_t out[8];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float m = (l < 2) ? m0 : m1;
+            const uint32_t idx = ((q4 >> (8 * l)) & 0xFFu) | ((qh << (8 - 2 * l)) & 0x300u);
+            const uint2 gv = g2[idx];
+            const uint32_t sg = (sg4 >> (8 * l)) & 0xFFu;
+            const uint32_t e0 = pack_e4m3x4(m * (float) (gv.x & 0xFFu), m * (float) ((gv.x >> 8) & 0xFFu),
+                                            m * (float) ((gv.x >> 16) & 0xFFu), m * (float) ((gv.x >> 24) & 0xFFu));
+            const uint32_t e1 = pack_e4m3x4(m * (float) (gv.y & 0xFFu), m * (float) ((gv.y >> 8) & 0xFFu),
+                                            m * (float) ((gv.y >> 16) & 0xFFu), m * (float) ((gv.y >> 24) & 0xFFu));
+            out[2 * l + 0] = e0 ^ sign4_to_e4m3_mask(sg);
+            out[2 * l + 1] = e1 ^ sign4_to_e4m3_mask(sg >> 4);
+        }
+        q0 = make_uint4(out[0], out[1], out[2], out[3]);
+        q1 = make_uint4(out[4], out[5], out[6], out[7]);
+    } else if constexpr (WT == T_IQ2_XXS) {
+        const block_iq2_xxs* b = reinterpret_cast<const block_iq2_xxs*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const float d = __half2float(__ushort_as_half(ld16_g(reinterpret_cast<const uint8_t*>(&b->d))));
+        const uint8_t* qp = reinterpret_cast<const uint8_t*>(b->qs + 4 * ib);
+        const uint32_t aux0 = ld32_g(qp);
+        const uint32_t aux1 = ld32_g(qp + 4);
+        float m_d = 0.0f;
+        split_scale_ue8m0(d * (0.5f + (float) (aux1 >> 28)) * 0.25f, out_ue8m0, m_d);
+        const uint2* g2 = reinterpret_cast<const uint2*>(s_grid);
+        uint32_t out[8];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint2 gv = g2[(aux0 >> (8 * l)) & 0xFFu];
+            const uint32_t sg = ksigns_iq2xs[(aux1 >> (7 * l)) & 127u];
+            const uint32_t e0 = pack_e4m3x4(m_d * (float) (gv.x & 0xFFu), m_d * (float) ((gv.x >> 8) & 0xFFu),
+                                            m_d * (float) ((gv.x >> 16) & 0xFFu), m_d * (float) ((gv.x >> 24) & 0xFFu));
+            const uint32_t e1 = pack_e4m3x4(m_d * (float) (gv.y & 0xFFu), m_d * (float) ((gv.y >> 8) & 0xFFu),
+                                            m_d * (float) ((gv.y >> 16) & 0xFFu), m_d * (float) ((gv.y >> 24) & 0xFFu));
+            out[2 * l + 0] = e0 ^ sign4_to_e4m3_mask(sg);
+            out[2 * l + 1] = e1 ^ sign4_to_e4m3_mask(sg >> 4);
+        }
+        q0 = make_uint4(out[0], out[1], out[2], out[3]);
+        q1 = make_uint4(out[4], out[5], out[6], out[7]);
+    } else if constexpr (WT == T_IQ2_XS) {
+        const block_iq2_xs* b = reinterpret_cast<const block_iq2_xs*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const float d = __half2float(__ushort_as_half(ld16_g(reinterpret_cast<const uint8_t*>(&b->d))));
+        const uint8_t sc = __ldg(&b->scales[ib]);
+        const uint8_t* qp = reinterpret_cast<const uint8_t*>(b->qs + 4 * ib);
+        const uint32_t q01 = ld32_g(qp);
+        const uint32_t q23 = ld32_g(qp + 4);
+        const float d0 = d * (0.5f + (float) (sc & 0xFu)) * 0.25f;
+        const float d1 = d * (0.5f + (float) (sc >> 4)) * 0.25f;
+        const float amax = fmaxf(fabsf(d0), fabsf(d1)) * 43.0f;
+        float inv = 0.0f;
+        amax_to_ue8m0(amax, out_ue8m0, inv);
+        const float m0 = d0 * inv;
+        const float m1 = d1 * inv;
+        const uint2* g2 = reinterpret_cast<const uint2*>(s_grid);
+        uint32_t out[8];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float m = (l < 2) ? m0 : m1;
+            const uint32_t qpair = (l < 2) ? q01 : q23;
+            const uint32_t q16 = (qpair >> (16 * (l & 1))) & 0xFFFFu;
+            const uint2 gv = g2[q16 & 511u];
+            const uint32_t sg = ksigns_iq2xs[q16 >> 9];
+            const uint32_t e0 = pack_e4m3x4(m * (float) (gv.x & 0xFFu), m * (float) ((gv.x >> 8) & 0xFFu),
+                                            m * (float) ((gv.x >> 16) & 0xFFu), m * (float) ((gv.x >> 24) & 0xFFu));
+            const uint32_t e1 = pack_e4m3x4(m * (float) (gv.y & 0xFFu), m * (float) ((gv.y >> 8) & 0xFFu),
+                                            m * (float) ((gv.y >> 16) & 0xFFu), m * (float) ((gv.y >> 24) & 0xFFu));
+            out[2 * l + 0] = e0 ^ sign4_to_e4m3_mask(sg);
+            out[2 * l + 1] = e1 ^ sign4_to_e4m3_mask(sg >> 4);
+        }
+        q0 = make_uint4(out[0], out[1], out[2], out[3]);
+        q1 = make_uint4(out[4], out[5], out[6], out[7]);
+    } else if constexpr (WT == T_IQ1_M) {
+        const block_iq1_m* b = reinterpret_cast<const block_iq1_m*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        uint32_t s_lo, s_hi, qs4;
+        if ((((uintptr_t) row) & 7u) == 0u) {
+            // sizeof(block_iq1_m) == 56 (multiple of 8): 1x LDG.64 scales + 1x LDG.32 qs.
+            const uint2 sc_all = __ldg(reinterpret_cast<const uint2*>(b->scales));
+            s_lo = sc_all.x;
+            s_hi = sc_all.y;
+            qs4 = __ldg(reinterpret_cast<const uint32_t*>(b->qs + 4 * ib));
+        } else {
+            s_lo = ld32_g(b->scales);
+            s_hi = ld32_g(b->scales + 4);
+            qs4 = ld32_g(b->qs + 4 * ib);
+        }
+        const uint32_t sc0 = s_lo & 0xFFFFu;
+        const uint32_t sc1 = s_lo >> 16;
+        const uint32_t sc2 = s_hi & 0xFFFFu;
+        const uint32_t sc3 = s_hi >> 16;
+        const uint16_t d_u16 = (uint16_t) ((sc0 >> 12) | ((sc1 >> 8) & 0x00F0u) |
+                                           ((sc2 >> 4) & 0x0F00u) | (sc3 & 0xF000u));
+        const float d = __half2float(__ushort_as_half(d_u16));
+        const uint32_t sc_w = (ib < 4) ? ((ib < 2) ? sc0 : sc1) : ((ib < 6) ? sc2 : sc3);
+        const uint32_t sc6 = (sc_w >> (6 * (ib & 1))) & 0x3Fu;
+        const float dl0 = d * (float) (2u * (sc6 & 7u) + 1u);
+        const float dl1 = d * (float) (2u * ((sc6 >> 3) & 7u) + 1u);
+        const float amax = 1.125f * fmaxf(fabsf(dl0), fabsf(dl1));
+        float inv = 0.0f;
+        amax_to_ue8m0(amax, out_ue8m0, inv);
+        const float m0 = dl0 * inv;
+        const float m1 = dl1 * inv;
+        const uint32_t qh2 = (uint32_t) ld16_g(b->qh + 2 * ib);
+        uint32_t out[8];
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const float m = (l < 2) ? m0 : m1;
+            const uint32_t qhl = (qh2 >> (4 * l)) & 0xFu;
+            const uint32_t idx = ((qs4 >> (8 * l)) & 0xFFu) | ((qhl & 7u) << 8);
+            const uint32_t gw = s_grid[idx];
+            const float off = (qhl & 8u) ? (-1.0f - IQ1M_DELTA) : (-1.0f + IQ1M_DELTA);
+            out[2 * l + 0] = pack_e4m3x4(
+                m * ((float) (int) ((gw >> 0) & 0xFu) + off), m * ((float) (int) ((gw >> 8) & 0xFu) + off),
+                m * ((float) (int) ((gw >> 16) & 0xFu) + off), m * ((float) (int) ((gw >> 24) & 0xFu) + off));
+            out[2 * l + 1] = pack_e4m3x4(
+                m * ((float) (int) ((gw >> 4) & 0xFu) + off), m * ((float) (int) ((gw >> 12) & 0xFu) + off),
+                m * ((float) (int) ((gw >> 20) & 0xFu) + off), m * ((float) (int) ((gw >> 28) & 0xFu) + off));
+        }
+        q0 = make_uint4(out[0], out[1], out[2], out[3]);
+        q1 = make_uint4(out[4], out[5], out[6], out[7]);
+    } else if constexpr (WT == T_IQ4_XS) {
+        uint32_t pf_d_ls = 0u;
+        uint4 pf_qs = {};
+        prefetch_iq4xs(row, ib_global, pf_d_ls, pf_qs);
+        decode_iq4xs_pf(pf_d_ls, pf_qs, s_grid, q0, q1, out_ue8m0);
     } else {
         uint32_t d0[4], d1[4];
         uint8_t sc_unused = 1u;
@@ -867,6 +1182,7 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
     constexpr int NFB = ROWS_N / WR3;
     constexpr size_t ACT_ROW_BYTES = GU ? X_ROW_BYTES : H_ROW_BYTES;
     constexpr bool FAST_K45 = (WT == T_Q4_K || WT == T_Q5_K);
+    constexpr bool FAST_IQ4XS = (WT == T_IQ4_XS);
     constexpr size_t BS_K45 = (WT == T_Q4_K) ? 144u : 176u;
 
     static_assert((size_t) (NT / 32) * kDownEpBytes <= (size_t) (2 * WR3 * W_STRIDE3),
@@ -1013,8 +1329,10 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
 
             if (st + 1 < NS) issue_act(st + 1, nxt);
 
-            // Lean LDG.128 prefetch of next stage's Q4_K/Q5_K bytes BEFORE h=0 MMAs (latency hidden behind 16 MMAs!)
+            // Lean LDG.128/LDG.64 prefetch of next stage's weight bytes BEFORE h=0 MMAs (hidden behind 16 MMAs)
             uint4 r_hdr = {}, r_my = {}, r_qh = {};
+            uint32_t pf_iq4_d_ls = 0u;
+            uint4 pf_iq4_qs = {};
             int ib_n = 0;
             if constexpr (FAST_K45) {
                 if (st + 1 < NS) {
@@ -1030,6 +1348,10 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
                         if constexpr (WT == T_Q5_K) r_qh = ld_u4_unaligned(bp + 16 + 16 * dec_sb);
                         r_my = ld_u4_unaligned(bp + qs_off);
                     }
+                }
+            } else if constexpr (FAST_IQ4XS) {
+                if (st + 1 < NS) {
+                    prefetch_iq4xs(my_wrow, (st + 1) * 2 + dec_sb, pf_iq4_d_ls, pf_iq4_qs);
                 }
             }
 
@@ -1078,6 +1400,8 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
                                                   __shfl_xor_sync(0xffffffffu, r_my.w, 1));
                     decode_q5k_regs(r_hdr, dec_sb ? r_qho : r_qh, dec_sb ? r_qh : r_qho,
                                     dec_sb ? r_ot : r_my, dec_sb ? r_my : r_ot, ib_n, q0, q1, scv);
+                } else if constexpr (FAST_IQ4XS) {
+                    decode_iq4xs_pf(pf_iq4_d_ls, pf_iq4_qs, s_grid, q0, q1, scv);
                 } else {
                     decode_block32_mxfp8<WT>(my_wrow, (st + 1) * 2 + dec_sb, s_grid, q0, q1, scv);
                 }
@@ -1201,9 +1525,11 @@ __global__ void __launch_bounds__(NT, 1) fp8_mxf_tc_v3_kernel(Batch b, NativeGeo
 struct DevState {
     bool ok = false;
     bool v3_ok = false;
+    bool v3_iqd_ok = false;
     int sms = 0;
     int occ = 1;
     int occ_v3 = 1;
+    int occ_v3_iqd = 1;
 };
 
 template <int WT, bool GU, bool DM16 = false>
@@ -1274,6 +1600,23 @@ const DevState& dev_state() {
                         if (ok_v3) {
                             st.v3_ok = true;
                             st.occ_v3 = min_occ;
+                            int min_occ_iqd = min_occ;
+                            const bool ok_iqd =
+                                setup_v3_inst<T_IQ2_XXS, true>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ2_XS, true>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ1_M, true>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ3_S, false, false>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ3_S, false, true>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ3_XXS, false, false>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ3_XXS, false, true>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ2_S, false, false>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ2_S, false, true>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ4_XS, false, false>(min_occ_iqd) &&
+                                setup_v3_inst<T_IQ4_XS, false, true>(min_occ_iqd);
+                            if (ok_iqd) {
+                                st.v3_iqd_ok = true;
+                                st.occ_v3_iqd = min_occ_iqd;
+                            }
                         }
                     }
                 }
@@ -1290,14 +1633,38 @@ const DevState& dev_state() {
 static thread_local bool g_dm16_want = false;
 static thread_local bool g_dm16_used = false;
 
-bool gu_covered(int t) {
+bool use_v2_env() {
+    static const bool v2 = [] {
+        const char* v = std::getenv("STRATA_PF_MXFP8_MOE_V2");
+        return v != nullptr && v[0] == '1';
+    }();
+    return v2;
+}
+
+bool iqd_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PF_MXFP8_IQD");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+bool gu_covered_base(int t) {
     return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ2_S || t == T_IQ4_XS ||
            t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q8_0;
 }
 
-bool d_covered(int t) {
+bool gu_covered_iqd(int t) {
+    return t == T_IQ2_XXS || t == T_IQ2_XS || t == T_IQ1_M;
+}
+
+bool d_covered_base(int t) {
     return t == T_IQ4_NL || t == T_Q5_1 || t == T_Q8_0 ||
            (D_ROWS_K % 256 == 0 && (t == T_Q4_K || t == T_Q5_K || t == T_Q6_K));
+}
+
+bool d_covered_iqd(int t) {
+    return D_ROWS_K % 256 == 0 && (t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ2_S || t == T_IQ4_XS);
 }
 
 }  // namespace
@@ -1307,13 +1674,23 @@ bool built() { return true; }
 bool available() { return dev_state().ok; }
 
 bool wanted(int gu_type, int d_type) {
-    static const int env = [] {
+    static const int moe_env = [] {
         const char* v = std::getenv("STRATA_PF_MXFP8_MOE");
-        if (v == nullptr || v[0] == '\0') return 0;   // opt-in: TR=128 wins at >=8K prompts; keep lossless W4A8 default for 2K prompts
+        if (v == nullptr || v[0] == '\0') return -1;   // unset
         return std::atoi(v) != 0 ? 1 : 0;
     }();
-    if (env == 0) return false;
-    return available() && gu_covered(gu_type) && d_covered(d_type);
+    const bool iqd = iqd_enabled();
+    if (moe_env == 0) return false;
+    if (moe_env < 0 && !iqd) return false;
+    const DevState& d = dev_state();
+    if (!d.ok) return false;
+    const bool base_gu = gu_covered_base(gu_type);
+    const bool base_d = d_covered_base(d_type);
+    if (base_gu && base_d) return true;
+    if (iqd && d.v3_iqd_ok && !use_v2_env()) {
+        return (base_gu || gu_covered_iqd(gu_type)) && (base_d || d_covered_iqd(d_type));
+    }
+    return false;
 }
 
 void quantize_act(const float* x, int64_t rows, int64_t cols, void* xa, void* stream) {
@@ -1346,23 +1723,25 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
     g_dm16_used = false;
     if (b.e1 <= b.e0 || n <= 0) return;
     const DevState& d = dev_state();
-    if (!d.ok || !gu_covered(g.gu_type) || !d_covered(g.d_type)) {
+    const bool use_v2 = use_v2_env();
+    const bool base_ok = gu_covered_base(g.gu_type) && d_covered_base(g.d_type);
+    const bool iqd_ok = d.v3_iqd_ok && !use_v2 &&
+                        (gu_covered_base(g.gu_type) || gu_covered_iqd(g.gu_type)) &&
+                        (d_covered_base(g.d_type) || d_covered_iqd(g.d_type));
+    if (!d.ok || (!base_ok && !iqd_ok)) {
         std::fprintf(stderr, "fp8_mxf_tc::experts: unsupported types %d / %d\n", g.gu_type, g.d_type);
         std::exit(1);
     }
     const cudaStream_t s = (cudaStream_t) stream;
     const Tables tb = tables_of(scratch, n_expert);
     const int64_t tiles = (n + kTileRows - 1) / kTileRows + (b.e1 - b.e0);
-    static const bool use_v2 = [] {
-        const char* v = std::getenv("STRATA_PF_MXFP8_MOE_V2");
-        return v != nullptr && v[0] == '1';
-    }();
     if constexpr (kShapeOk256) {
         if (d.v3_ok && !use_v2) {
+            const int occ_v3 = base_ok ? d.occ_v3 : d.occ_v3_iqd;
             const unsigned grid_gu = (unsigned) std::max<int64_t>(
-                1, std::min<int64_t>(tiles * (GU_ROWS_N / WR3), (int64_t) d.sms * d.occ_v3));
+                1, std::min<int64_t>(tiles * (GU_ROWS_N / WR3), (int64_t) d.sms * occ_v3));
             const unsigned grid_d = (unsigned) std::max<int64_t>(
-                1, std::min<int64_t>(tiles * (D_ROWS_N / WR3), (int64_t) d.sms * d.occ_v3));
+                1, std::min<int64_t>(tiles * (D_ROWS_N / WR3), (int64_t) d.sms * occ_v3));
             const bool d16 = g_dm16_want;
             g_dm16_used = d16;
 #define STRATA_MXF_V3_GU(T) \
@@ -1371,6 +1750,9 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
                 case T_IQ3_S:   STRATA_MXF_V3_GU(T_IQ3_S); break;
                 case T_IQ3_XXS: STRATA_MXF_V3_GU(T_IQ3_XXS); break;
                 case T_IQ2_S:   STRATA_MXF_V3_GU(T_IQ2_S); break;
+                case T_IQ2_XXS: STRATA_MXF_V3_GU(T_IQ2_XXS); break;
+                case T_IQ2_XS:  STRATA_MXF_V3_GU(T_IQ2_XS); break;
+                case T_IQ1_M:   STRATA_MXF_V3_GU(T_IQ1_M); break;
                 case T_IQ4_XS:  STRATA_MXF_V3_GU(T_IQ4_XS); break;
                 case T_Q4_K:    STRATA_MXF_V3_GU(T_Q4_K); break;
                 case T_Q5_K:    STRATA_MXF_V3_GU(T_Q5_K); break;
@@ -1384,6 +1766,10 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
 } while (0)
             switch (g.d_type) {
                 case T_IQ4_NL:  STRATA_MXF_V3_D(T_IQ4_NL); break;
+                case T_IQ3_S:   STRATA_MXF_V3_D(T_IQ3_S); break;
+                case T_IQ3_XXS: STRATA_MXF_V3_D(T_IQ3_XXS); break;
+                case T_IQ2_S:   STRATA_MXF_V3_D(T_IQ2_S); break;
+                case T_IQ4_XS:  STRATA_MXF_V3_D(T_IQ4_XS); break;
                 case T_Q4_K:    STRATA_MXF_V3_D(T_Q4_K); break;
                 case T_Q5_K:    STRATA_MXF_V3_D(T_Q5_K); break;
                 case T_Q6_K:    STRATA_MXF_V3_D(T_Q6_K); break;

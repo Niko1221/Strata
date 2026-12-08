@@ -541,10 +541,17 @@ struct State {
             const char* v = std::getenv("STRATA_PF_MXFP8_HCDOWN");
             return v != nullptr && v[0] == '1';
         }();
+        static const bool n512_q86_on = [] {
+            const char* v = std::getenv("STRATA_PF_MXFP8_N512");
+            return v != nullptr && v[0] == '1';
+        }();
         uint8_t* p_wfp8 = nullptr;
         uint8_t* p_wsf = nullptr;
         const bool hit = find_cached(w_key, w_type, N, K, p_wfp8, p_wsf);
-        const bool ok_n = (N >= min_n) || (hcdown_on && N >= 256 && K >= 8192);
+        const bool direct_q86 = (w_type == 8) || (w_type == 14 && (K & 255) == 0);
+        const bool ok_n = (N >= min_n) ||
+                          (n512_q86_on && direct_q86 && N >= 512) ||
+                          (hcdown_on && N >= 256 && K >= 8192);
         if (failed || T < (hit ? 512 : min_t) || !ok_n || K < 256 || (N & 15) != 0 || (K & 31) != 0) return false;
         const int64_t T_al = T & ~15ll;
         const int64_t T_rem = T - T_al;
