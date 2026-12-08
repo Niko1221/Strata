@@ -174,7 +174,7 @@ public:
     int64_t rounds = 0;
 
 private:
-    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; };
+    struct Tensor { std::string name, dtype; int64_t rows = 0, cols = 0; uint64_t off = 0, bytes = 0; bool q4_repack = false; };
     const Tensor& find(const std::string& name) const;
     const void* q8(const std::string& name) const { return blob_ + find(name).off; }
     const float* f32(const std::string& name) const { return reinterpret_cast<const float*>(blob_ + find(name).off); }
@@ -184,6 +184,7 @@ private:
     bool record_block(cudaStream_t cs, std::string& err, bool rope = true);
     bool capture(int n, const float* taps, std::string& err);
     bool alloc(std::string& err);
+    bool run_v5_selftests(std::string& err);
     struct Prof;
     Prof* prof_ = nullptr;
     void stamp(const char* name);
@@ -217,9 +218,14 @@ private:
     int64_t n_dvocab_ = 0;
     int32_t* dvocab_ = nullptr;
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
+    uint8_t* head_q_ = nullptr;     ///< repacked Wave32 SoA Q4_K head nibbles (STRATA_DF2_HEAD_REPACK=1)
+    uint32_t* head_dm_ = nullptr;   ///< repacked Wave32 SoA Q4_K head __half2 (d*sc, dmin*m)
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+    bool head_repack_shared_ = false;
     bool bound_ = false;
+    bool head_repack_active() const { return head_q_ != nullptr && head_dm_ != nullptr && N_ == 2048 && ndraft_ >= 1 && ndraft_ <= kDrafts; }
+    static bool full_lse_env();
 
     // device buffers
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
@@ -229,6 +235,7 @@ private:
     float* hp_out_ = nullptr;
     void *kring_[kMaxLayers] = {}, *vring_[kMaxLayers] = {};
     bool ring_bf16_ = false;        ///< CUDA sm_80+ BF16 KV ring (halves KV ring VRAM & bandwidth, bit-exact with TC attention)
+    bool half_kv_ = false;          ///< STRATA_DF2_ATTN_V2 / ATTN_V5_F16KV: kring_ / vring_ hold fp16 elements (half size)
     float *rt_ctx_ = nullptr, *rt_blk_ = nullptr;   ///< rope tables of the context rows and of the block rows: one allocation, rt_blk_ = rt_ctx_ + 8 * 128
     double* rope_inv_ = nullptr;   ///< theta^(-2 i / 128), once
     cudaEvent_t ev_hs_[2] = {};     ///< the selector's projection runs beside the head
@@ -242,9 +249,14 @@ private:
     cudaEvent_t ev_fork_ = nullptr, ev_join_ = nullptr, ev_ctx_[kMaxLayers] = {};
     bool fork_ = false;             ///< recording the forked graph: layer l's attention waits for ev_ctx_[l]
     float *fcy_ = nullptr, *hctx_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
+    uint8_t* ctx_kv_all_ = nullptr;        ///< fused [2 * L_ * kv_dim, N_] K+V weights (STRATA_DF2_CTX_FUSE=1)
+    float* ctx_kv_out_ = nullptr;          ///< fused context K+V projection output buffer
+    bool ctx_kv_q4_ = false;
+    bool ctx_kv_repack_ = false;
     float *h_ = nullptr, *xn_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *q_ = nullptr, *qn_ = nullptr, *k_ = nullptr, *v_ = nullptr, *kblk_ = nullptr;
     float *ao_ = nullptr, *o_ = nullptr, *gate_ = nullptr, *up_ = nullptr, *mlp_ = nullptr, *part_ = nullptr, *fn_ = nullptr;
-    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr;
+    float *logits_ = nullptr, *topval_ = nullptr, *hsel_ = nullptr, *out_prob_ = nullptr, *full_lse_ = nullptr;
+    bool full_lse_on_ = false;
     int32_t *toptok_ = nullptr, *out_tok_ = nullptr;
     uint32_t* topscratch_ = nullptr;
     cudaGraphExec_t exec_[kRows + 1] = {};
