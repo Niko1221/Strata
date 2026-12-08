@@ -55,8 +55,7 @@ from the tools perspective.
 The harness performs a preflight against /v1/status and refuses to submit a
 model request unless the model is loaded and the server reports exactly zero
 in-flight requests. This is a point-in-time guard, not a reservation against
-another client racing to use the endpoint. The tool loop is a standalone CLI;
-it is not automatically enabled in the Strata web UI, Hermes or other clients.
+another client racing to use the endpoint. The standalone CLI is one execution path. A stdio MCP adapter exposes the same read-only tool to configured Hermes and OpenCode clients; it does not enable MCP inside the Strata engine or its web UI.
 
 ## Validation status
 
@@ -67,3 +66,31 @@ busy preflight, parallel-call rejection and pinned SSH invocation without
 inference. The real SSH bridge has also been qualified separately from
 X-Wing. A live Qwen4 tool-call benchmark is still pending; do not inject one
 while the shared inference endpoint is busy.
+
+## Hermes and OpenCode MCP clients
+
+The same repository lookup is available as a stdio MCP server at
+terminal/tools/strata_repository_context_mcp.py. It uses the Hermes MCP SDK
+already installed in the Hermes virtual environment and delegates to the
+same validated x1 bridge. It performs no model inference itself.
+
+The X-Wing Hermes config now contains an enabled
+strata-repository-context entry under mcp_servers. The OpenCode global
+opencode.jsonc now contains mcp.servers.strata-repository-context with a
+local command, explicit STRATA_REPOSITORY_CONTEXT_ENABLE=1 environment
+setting, and codemode=false so the tool is exposed directly.
+
+Both clients have been checked without an inference request:
+
+- hermes mcp list reports the server enabled.
+- hermes mcp test strata-repository-context connects and discovers one tool.
+- opencode mcp list reports strata-repository-context connected.
+- A direct MCP SDK stdio client invoked repository_context against the live
+  x1 bridge and received one page, eight bounded graph nodes, and
+  archive_complete=false.
+
+Backups of both user config files were made before editing. The standalone
+Strata graph-agent CLI remains available for direct OpenAI-compatible
+tool-loop experiments. The OpenCode and Hermes MCP integrations let those
+agent harnesses call the same graph tool when Strata Qwen4 is selected as
+their model; they do not cause the Strata server itself to spawn MCP tools.
