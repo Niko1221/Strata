@@ -5,6 +5,7 @@
 //   1. Hardware Copy Engine (`bcs0`) immediate command lists (`copy_queue.cpp`),
 //   2. Uncached host doorbell memory (`ZE_HOST_MEM_ALLOC_FLAG_BIAS_UNCACHED`, `sycl_queue.hpp`),
 //   3. Level Zero Virtual Memory Management (`zeVirtualMemReserve` / `zePhysicalMemCreate` / `zeVirtualMemMap`, `vmm.cpp`),
+//   4. Expert-parallel cross-context IPC device memory (`zeMemAllocDevice` / `zeMemGetIpcHandle` / `zeMemOpenIpcHandle`, `ep_mem.hpp`),
 // with zero compile-time dependency on an external Level Zero SDK and zero direct PE/ELF link imports.
 #pragma once
 
@@ -57,6 +58,7 @@ enum {
 typedef uint32_t ze_structure_type_t;
 enum {
     ZE_STRUCTURE_TYPE_COMMAND_QUEUE_DESC = 0x0000000f,
+    ZE_STRUCTURE_TYPE_DEVICE_MEM_ALLOC_DESC = 0x00000013,
     ZE_STRUCTURE_TYPE_HOST_MEM_ALLOC_DESC = 0x00000014,
     ZE_STRUCTURE_TYPE_PHYSICAL_MEM_DESC = 0x00000017,
     ZE_STRUCTURE_TYPE_COMMAND_QUEUE_GROUP_PROPERTIES = 0x00020006,
@@ -106,6 +108,19 @@ typedef struct _ze_command_queue_desc_t {
     ze_command_queue_priority_t priority;
 } ze_command_queue_desc_t;
 
+typedef uint32_t ze_device_mem_alloc_flags_t;
+enum {
+    ZE_DEVICE_MEM_ALLOC_FLAG_BIAS_CACHED = (1u << 0),
+    ZE_DEVICE_MEM_ALLOC_FLAG_BIAS_UNCACHED = (1u << 1),
+};
+
+typedef struct _ze_device_mem_alloc_desc_t {
+    ze_structure_type_t stype;
+    const void* pNext;
+    ze_device_mem_alloc_flags_t flags;
+    uint32_t ordinal;
+} ze_device_mem_alloc_desc_t;
+
 typedef uint32_t ze_host_mem_alloc_flags_t;
 enum {
     ZE_HOST_MEM_ALLOC_FLAG_BIAS_CACHED = (1u << 0),
@@ -118,6 +133,20 @@ typedef struct _ze_host_mem_alloc_desc_t {
     const void* pNext;
     ze_host_mem_alloc_flags_t flags;
 } ze_host_mem_alloc_desc_t;
+
+#ifndef ZE_MAX_IPC_HANDLE_SIZE
+#define ZE_MAX_IPC_HANDLE_SIZE 64
+#endif
+
+typedef struct _ze_ipc_mem_handle_t {
+    char data[ZE_MAX_IPC_HANDLE_SIZE];
+} ze_ipc_mem_handle_t;
+
+typedef uint32_t ze_ipc_memory_flags_t;
+enum {
+    ZE_IPC_MEMORY_FLAG_BIAS_CACHED = (1u << 0),
+    ZE_IPC_MEMORY_FLAG_BIAS_UNCACHED = (1u << 1),
+};
 
 typedef uint32_t ze_physical_mem_flags_t;
 typedef struct _ze_physical_mem_desc_t {
@@ -152,11 +181,19 @@ struct Api {
     ze_result_t (STRATA_ZE_CALL *commandListHostSynchronize)(
         ze_command_list_handle_t, uint64_t) = nullptr;
 
-    // Uncached host memory
+    // Uncached host memory & cross-context IPC device memory
+    ze_result_t (STRATA_ZE_CALL *memAllocDevice)(
+        ze_context_handle_t, const ze_device_mem_alloc_desc_t*, size_t, size_t, ze_device_handle_t, void**) = nullptr;
     ze_result_t (STRATA_ZE_CALL *memAllocHost)(
         ze_context_handle_t, const ze_host_mem_alloc_desc_t*, size_t, size_t, void**) = nullptr;
     ze_result_t (STRATA_ZE_CALL *memFree)(
         ze_context_handle_t, void*) = nullptr;
+    ze_result_t (STRATA_ZE_CALL *memGetIpcHandle)(
+        ze_context_handle_t, const void*, ze_ipc_mem_handle_t*) = nullptr;
+    ze_result_t (STRATA_ZE_CALL *memOpenIpcHandle)(
+        ze_context_handle_t, ze_device_handle_t, ze_ipc_mem_handle_t, ze_ipc_memory_flags_t, void**) = nullptr;
+    ze_result_t (STRATA_ZE_CALL *memCloseIpcHandle)(
+        ze_context_handle_t, const void*) = nullptr;
 
     // Level Zero Core Virtual Memory Management
     ze_result_t (STRATA_ZE_CALL *virtualMemQueryPageSize)(
@@ -200,10 +237,18 @@ inline const Api& api() {
             reinterpret_cast<decltype(a.commandListAppendMemoryCopy)>(sym("zeCommandListAppendMemoryCopy"));
         a.commandListHostSynchronize =
             reinterpret_cast<decltype(a.commandListHostSynchronize)>(sym("zeCommandListHostSynchronize"));
+        a.memAllocDevice =
+            reinterpret_cast<decltype(a.memAllocDevice)>(sym("zeMemAllocDevice"));
         a.memAllocHost =
             reinterpret_cast<decltype(a.memAllocHost)>(sym("zeMemAllocHost"));
         a.memFree =
             reinterpret_cast<decltype(a.memFree)>(sym("zeMemFree"));
+        a.memGetIpcHandle =
+            reinterpret_cast<decltype(a.memGetIpcHandle)>(sym("zeMemGetIpcHandle"));
+        a.memOpenIpcHandle =
+            reinterpret_cast<decltype(a.memOpenIpcHandle)>(sym("zeMemOpenIpcHandle"));
+        a.memCloseIpcHandle =
+            reinterpret_cast<decltype(a.memCloseIpcHandle)>(sym("zeMemCloseIpcHandle"));
         a.virtualMemQueryPageSize =
             reinterpret_cast<decltype(a.virtualMemQueryPageSize)>(sym("zeVirtualMemQueryPageSize"));
         a.virtualMemReserve =
