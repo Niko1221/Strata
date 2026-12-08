@@ -540,7 +540,9 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
 
+    // #8914: not on integrated Xe2 (Lunar Lake): the cached Q8 copies halved MTP acceptance on an Arc 140V
     if(owns_weights_&&!q4_&&strata::kernels::b60_mtp_q8_cache_requested()&&
+       !dpct::get_in_order_queue().get_device().has(sycl::aspect::ext_oneapi_is_integrated_gpu)&&
        (strata::core::kCompiledGeometry.n_embd==2560||
         strata::intel_gpu_gen(dpct::get_in_order_queue().get_device())==strata::IntelGpuGen::Battlemage)){
       size_t cache_bytes=0;int cache_count=0;
