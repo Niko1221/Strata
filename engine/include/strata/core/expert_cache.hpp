@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 
+#include "strata/core/expert_repack.hpp"
 #include "strata/core/vmm.hpp"
 
 namespace strata::core {
@@ -245,10 +246,16 @@ public:
     /// (null otherwise, or for a bad slot).  Uniform slots too: their stride is the largest blob.
     uint8_t* slot_tail(int32_t s, uint64_t blob, uint64_t need) const {
         if (s < 0 || s >= slots_ || base_ == nullptr) return nullptr;
+        if (repack_mode_ != 0 && (size_t) s < slot_d_type_.size() && slot_d_type_[(size_t) s] != 0) return nullptr;
         return slot_room(s) >= blob + need ? base_ + slot_offset(s) + blob : nullptr;
     }
 
+    /// Active Wave64 SoA repack mode (0 = off, 1 = W64_TILED4).
+    int repack_mode() const noexcept { return repack_mode_; }
+
 private:
+    bool slot_is_repacked(int32_t slot, uint8_t& d_type, size_t& raw_bytes) const noexcept;
+    bool ensure_repack_stage(std::size_t bytes, std::string& err);
 #if defined(STRATA_USE_HIP)
     bool ensure_blocking_staging(std::size_t bytes, std::string& err);
     uint8_t* blocking_staging_ = nullptr;
@@ -282,6 +289,13 @@ private:
     std::vector<uint64_t> off_;         ///< plan v0.3 P6: slot offsets (slots + 1 entries) when sized
     int64_t admitted_ = 0;
     bool sealed_ = false;               ///< STRATA_EXPERT_NIBBLE: `seal` was called (no slot is written after it)
+    int repack_mode_ = 0;               ///< Wave64 SoA repack mode (0 = off, 1 = W64_TILED4)
+    uint8_t* repack_stage_dev_ = nullptr;
+    std::size_t repack_stage_bytes_ = 0;
+    std::vector<int64_t> slot_raw_bytes_;
+    std::vector<uint8_t> slot_d_type_;
+    bool checked_repack_q4k_ = false;
+    bool checked_repack_q6k_ = false;
 };
 
 }  // namespace strata::core

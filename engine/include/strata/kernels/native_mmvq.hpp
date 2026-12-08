@@ -136,6 +136,20 @@ bool native_q6_k_packed_enabled();
 bool native_q6_k_pack(const void* weights, int n_in, int n_out, const char* what);
 void native_q6_k_unpack(const void* weights);
 
+/// STRATA_Q6K_REPACK_W64=1 / STRATA_Q4K_REPACK_W64=1 (opt-in, default 0, Wave64 gfx906):
+/// register/unregister 0-ULP Wave64 repacked copies of Q6_K / Q4_K weight matrices.
+void register_q6k_repack_w64(const void* w, int n_in, int n_out);
+void unregister_q6k_repack_w64(const void* w);
+void register_q4k_repack_w64(const void* w, int n_in, int n_out);
+void unregister_q4k_repack_w64(const void* w);
+
+/// STRATA_W64_HEAD_V2=1 (opt-in, default 0, Wave64 gfx906 + STRATA_Q6K_REPACK_W64=1):
+/// fused Q6_K LM head MMVQ + greedy argmax on Wave64 repacked output weights.
+bool native_q6k_w64_head_argmax_enabled() noexcept;
+bool native_q6k_w64_head_argmax(const void* weights, const void* x_q8_1, int32_t* out_ids,
+                                uint32_t* out_nonfinite, unsigned long long* scratch_u64,
+                                int n_in, int n_out, int ncols, void* stream);
+
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream);
 

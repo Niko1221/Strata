@@ -10,8 +10,10 @@
 #include <string>
 
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/megakernel.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
@@ -53,6 +55,21 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int
                                   const QsaShapes&, float*, void*) {
     return false;
 }
+
+void register_expert_cache_repack(const void*, size_t, int, int) {}
+void unregister_expert_cache_repack(const void*) {}
+bool repack_expert_slot(int, int, int, int64_t, int64_t, const void*, void*, void*) { return false; }
+bool unrepack_expert_slot(int, int, int, int64_t, int64_t, const void*, void*, void*) { return false; }
+bool unrepack_blobs_to_gguf(int, int, int64_t, int64_t, const uint8_t* const*, const uint8_t**, int,
+                            void*, size_t, void*) { return false; }
+
+void register_q6k_repack_w64(const void*, int, int) {}
+void unregister_q6k_repack_w64(const void*) {}
+void register_q4k_repack_w64(const void*, int, int) {}
+void unregister_q4k_repack_w64(const void*) {}
+bool native_q6k_w64_head_argmax_enabled() noexcept { return false; }
+bool native_q6k_w64_head_argmax(const void*, const void*, int32_t*, uint32_t*, unsigned long long*,
+                                int, int, int, void*) { return false; }
 
 }  // namespace strata::kernels
 
