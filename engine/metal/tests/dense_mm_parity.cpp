@@ -5,6 +5,7 @@
 //   dense_mm_parity --bench    speed
 #include "mtl_rt.h"
 #include "ref_quant.h"
+#include "engine/prompt_dq.h"
 
 #include <algorithm>
 #include <cmath>
@@ -18,12 +19,6 @@ struct DqArgs { uint32_t n_in, n_out, row_bytes, perm; };
 struct GemmArgs { int M, N, K, pad; };
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
 float h16(float v) { return ref::f16_to_f32(ref::f32_to_f16(v)); }
-int unit_of(int t) {
-    switch (t) {
-        case ref::Q2_0: case ref::NVFP4: case ref::IQ3_XXS: case ref::IQ3_S: case ref::BF16: case ref::F32: return 16;
-        default: return 32;
-    }
-}
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -50,7 +45,7 @@ int main(int argc, char** argv) {
         if (which & 2) {
             DqArgs a{(uint32_t)n_in, (uint32_t)n_out, (uint32_t)ref::row_bytes(ty, n_in)};
             mtl::Dispatch d; d.p = pdq; d.args = {mtl::Arg::B(W, woff), mtl::Arg::B(wh), mtl::Arg::V(a)};
-            d.grid[0] = (n_in / unit_of(ty) + 63) / 64; d.grid[1] = n_out; d.tg[0] = 64; ds.push_back(d);
+            d.grid[0] = (n_in / strata_metal::prompt_dq_unit(ty) + 63) / 64; d.grid[1] = n_out; d.tg[0] = 64; ds.push_back(d);
         }
         if (which & 4) {
             GemmArgs g{T, n_out, n_in, 0};

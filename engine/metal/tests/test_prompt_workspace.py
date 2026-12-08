@@ -67,6 +67,11 @@ def main():
         else:
             names.append(name)
 
+    # Native scratch is a nested buffer struct, not in the legacy top-level declaration.
+    has_native = "NativePromptScratch sx;" in buffers
+    if has_native:
+        names += ["sx.xr", "sx.gu", "sx.act", "sx.ye", "sx.group"]
+
     harness = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -74,6 +79,8 @@ def main():
 #include "gguf_lite.h"
 #include "ref_quant.h"
 #include "engine/msl_libs.h"
+#include "engine/native_prompt.h"
+#include "../tests/coop_probe.h"
 #include "strata/kernels/ngram.hpp"   // NG_HIST, in the geometry block
 #include <mach/mach.h>
 #include <array>
@@ -103,7 +110,7 @@ struct Window {
     int nexp_ = 512;
     bool mtp_on_ = false;
     bool mtp_ovl_ = false;
-    bool sx_on_ = false;   // the .strata expert chain (q4m_mm.metal): off in this fixture
+    bool sx_on_ = false;
     int lmm_ = -1;
     int lsx_ = -1;
     gguf::Tensor gate;
@@ -135,11 +142,13 @@ double footprint_mib() {
     return info.phys_footprint / 1048576.0;
 }
 
-bool scenario(mtl::Context& cx, bool had, bool k4, int type) {
+bool scenario(mtl::Context& cx, bool had, bool k4, int type, bool native = false) {
     Window w{&cx};
     w.had_on_ = had;
     w.layout_k4 = k4;
     w.gate.type = type;
+    w.sx_on_ = native;
+    if (native) { setenv("COOP_K4", "0", 1); setenv("Q4M_PF_MM", "0", 1); }
     std::array<mtl::Buffer*, @COUNT@> all{@REFERENCES@};
     if (!setup(w, 64)) return false;
     std::vector<mtl::Buffer*> buffers;
@@ -150,8 +159,8 @@ bool scenario(mtl::Context& cx, bool had, bool k4, int type) {
         buffers.push_back(buffer);
     }
     if (!require(allocated, "every required workspace member allocated")) return false;
-    std::printf("fixture had=%d k4=%d type=%d; %zu live prompt buffers; footprint %.1f MiB\n",
-                had, k4, type, buffers.size(), footprint_mib());
+    std::printf("fixture had=%d k4=%d type=%d native=%d; %zu live prompt buffers; footprint %.1f MiB\n",
+                had, k4, type, native, buffers.size(), footprint_mib());
     const std::array<int, 3> libraries{w.pb_.lib, w.pb_.lgdn, w.pb_.lqsa};
     for (int capacity : {96, 128, 192}) {
         __weak id<MTLBuffer> previous[@COUNT@] = {};
@@ -219,6 +228,7 @@ int main() {
                 cx.device_name().c_str(), @DRAIN@);
     if (!scenario(cx, false, false, 0) || !scenario(cx, true, false, 144) ||
         !scenario(cx, false, true, 0) || !scenario(cx, true, true, 144)) return 1;
+    @NATIVE_SCENARIO@
     std::puts("prompt workspace lifetime: PASS");
 }
 '''
@@ -235,7 +245,12 @@ int main() {
         "@OPTIONAL_MIXR@": " ".join(
             f"if ({cond}buffer == &w.pb_.{name}) continue;"
             for name, cond in (("mixr", "!had && "), ("R2", ""), ("yf", ""), ("Wcat", ""), ("GU", ""))   # GU: only with the .strata matmul2d experts (sxmm)
-            if name in names),
+            if name in names) + (
+            " " + " ".join(f"if (native && buffer == &w.pb_.{name}) {{ allocated = allocated && !buffer->handle; continue; }}"
+                for name in ("bcnt", "boff", "eoff", "tiles", "meta", "stok", "sw", "pos", "XS", "HS", "YE"))
+            + " " + " ".join(f"if (!native && buffer == &w.pb_.{name}) {{ allocated = allocated && !buffer->handle; continue; }}"
+                for name in ("sx.xr", "sx.gu", "sx.act", "sx.ye", "sx.group")) if has_native else ""),
+        "@NATIVE_SCENARIO@": "if (!scenario(cx, false, false, 0, true)) return 1;" if has_native else "",
         "@LAYOUT_CHECK@": layout_check,
     }
     for marker, value in replacements.items():

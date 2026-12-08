@@ -64,13 +64,16 @@ foreach(src ${STRATA_METAL_TESTS})
   add_executable(${t} ${src})
   target_link_libraries(${t} PRIVATE mtl_rt)
   # moe_tile_grid_test is a host test: no device, no model, nothing to load, so it is the one the others cannot be -
-  # registered with ctest, and it runs on a configured tree whether or not there is a Metal device to run on
+  # registered with ctest; host-only checks run on a configured tree even without a Metal device
   if(t STREQUAL "moe_tile_grid_test")
     add_test(NAME moe_tile_grid COMMAND moe_tile_grid_test)
   endif()
   # arena_budget_test: the streaming arena's size rule (src/engine/arena_budget.h) on the sizes of the Macs it was measured on; plain arithmetic, no device
   if(t STREQUAL "arena_budget_test")
     add_test(NAME arena_budget COMMAND arena_budget_test)
+  endif()
+  if(t STREQUAL "native_prompt_config_test")
+    add_test(NAME native_prompt_config COMMAND native_prompt_config_test)
   endif()
 endforeach()
 
@@ -97,6 +100,17 @@ if(Python3_Interpreter_FOUND)
       --cxx "${CMAKE_OBJCXX_COMPILER}" --runtime "$<TARGET_FILE:mtl_rt>" --runtime-core "$<TARGET_FILE:mtl_rt_core>"
       --build-dir "${CMAKE_BINARY_DIR}/prompt-workspace-test")
   set_tests_properties(prompt_workspace_growth PROPERTIES TIMEOUT 180 SKIP_RETURN_CODE 77)
+  # Opt-in real-model smoke against a dedicated, freshly started local server.
+  set(STRATA_METAL_PREFILL_SMOKE_URL "" CACHE STRING "Native .strata smoke server URL (empty disables)")
+  set(STRATA_METAL_PREFILL_SMOKE_LOG "" CACHE FILEPATH "Native .strata smoke engine log with STRATA_METAL_TRACE=1")
+  set(STRATA_METAL_PREFILL_SMOKE_PATH "streaming-matrix" CACHE STRING "Expected native prompt path")
+  if(STRATA_METAL_PREFILL_SMOKE_URL AND STRATA_METAL_PREFILL_SMOKE_LOG)
+    add_test(NAME strata_native_prefill_smoke
+      COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/strata_stream_prefill_smoke.py"
+        --url "${STRATA_METAL_PREFILL_SMOKE_URL}" --engine-log "${STRATA_METAL_PREFILL_SMOKE_LOG}"
+        --path "${STRATA_METAL_PREFILL_SMOKE_PATH}")
+    set_tests_properties(strata_native_prefill_smoke PROPERTIES TIMEOUT 600 RUN_SERIAL TRUE)
+  endif()
 endif()
 
 if(STRATA_BUILD_HY4_FLASH_METAL)

@@ -22,6 +22,7 @@
 #include "gguf_lite.h"
 #include "mtl_rt.h"
 #include "ref_quant.h"
+#include "engine/prompt_dq.h"
 
 #include <algorithm>
 #include <cmath>
@@ -50,7 +51,6 @@ struct MmArgs { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32
 struct ArgArgs { uint32_t n_vocab, parts; };
 
 double median(std::vector<double> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; }
-int unit_of(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 ? 16 : 32; }
 
 }  // namespace
 
@@ -238,7 +238,7 @@ int main(int argc, char** argv) {
         const int n_in = (int)t.shape[0], n_out = t.shape.size() > 1 ? (int)t.shape[1] : 1;
         DqArgs a{(uint32_t)n_in, (uint32_t)n_out, (uint32_t)ref::row_bytes(t.type, n_in), perm};
         D(P(lib, "dq_f16_" + std::to_string(t.type)), {mtl::Arg::B(W, t.offset), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
-          (n_in / unit_of(t.type) + 63) / 64, n_out, 64, "dq");
+          (n_in / strata_metal::prompt_dq_unit(t.type) + 63) / 64, n_out, 64, "dq");
     };
     auto act16 = [&](const mtl::Buffer& x, const mtl::Buffer& xh, size_t n, const std::string& c) {
         const uint32_t nn = (uint32_t)n;
