@@ -86,6 +86,22 @@ void coupled_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const
 void spec_draft_sample(float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub, int id_vocab,
                        const SamplerParams* params, int32_t* ring, int cap, int j, const int32_t* step_rec,
                        void* scratch, int32_t* out_id, float* out_prob, int32_t* qrows, int gate_pick, float tscale, void* stream);
+// Opt-in 2-kernel fast path (STRATA_MTP_FAST_PROB_SAMPLE=1, CUDA): reads top_k dynamically from *params, applies
+// penalties inline without modifying logits, and fuses R_src -> R_dst + tok_dst + mapped m_out/m_prob publish with a
+// single __threadfence_system(). Returns false where unavailable (HIP), so caller falls back to spec_draft_sample.
+bool spec_draft_sample_select(const float* logits, int nv, const int32_t* sub_to_id, const int32_t* id_to_sub,
+                              int id_vocab, const SamplerParams* params, int32_t* ring, int cap, int j,
+                              const int32_t* step_rec, void* scratch, const float* R_src, int64_t R_stride,
+                              const int32_t* row_dev, float* R_dst, int32_t* tok_dst, int32_t* out_id,
+                              float* out_prob, int32_t* qrows, int32_t* m_out, float* m_prob, int gate_pick,
+                              float tscale, void* stream);
+// CUDA 12.4+ conditional graph helper (STRATA_MTP_COND_GRAPH=1): adds a 1-thread kernel node to `graph` depending on
+// `dep_node` that updates running cumulative probability in `cum_dev[0]` from `probs_dev[0]`, sets conditional handle
+// `handle_bits` (0 or 1) using runtime thresholds `(min_p, cum_tau)` from mapped `m_gate[0..1]`, and writes early-stop
+// sentinel -2 to `m_out[next_j]` if stopping. Returns cudaError_t (0 == cudaSuccess; -1 if unsupported).
+int mtp_cond_add_gate_node(void* graph, void* dep_node, void** out_node, const float* probs_dev, float* cum_dev,
+                           const float* m_gate, int32_t* m_out, int next_j, int is_init,
+                           unsigned long long handle_bits);
 // The verify window's head under rejection sampling: row t (< n_tokens - 1) judges the draft dtok[t] (n_tokens - 1
 // ids, device); rows < n_q have the drafter's list at qbuf + t * kSpecQStride (device), the others are point masses.
 // out[t] = the draft when kept, the residual sample when not, a plain sample on the last row; `p.counter` is the

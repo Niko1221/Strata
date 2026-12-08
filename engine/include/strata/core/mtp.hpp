@@ -289,9 +289,16 @@ private:
     void norm_rope(float* data, const float* gamma, int rows, int cols, const int32_t* p, cudaStream_t cs);
     bool capture_prefill(int T, std::string& err);
     bool capture_prefill_dev(int T, std::string& err);   ///< E-4: without the mapped staging (inputs copied on device)
+    bool record_round_body(int T, bool coupled, cudaStream_t cs, std::string& err);
+    bool record_step_body(int j, bool coupled, cudaStream_t cs, std::string& err);
     bool capture_round(int T, bool coupled, std::string& err);
     bool capture_step(int j, bool coupled, std::string& err);
+    bool capture_cond_chain(int T, int max_steps, bool coupled, cudaGraphExec_t& out_exec, std::string& err);
     cudaGraphExec_t step_exec_[9] = {};
+    // STRATA_MTP_COND_GRAPH=1 (CUDA 12.4+, opt-in): lazily captured single-graph conditional draft chains
+    std::map<int, cudaGraphExec_t> cond_exec_;
+    float *h_gate_ = nullptr, *m_gate_ = nullptr, *d_cum_ = nullptr;
+    bool cond_disabled_ = false;
     // coupled draft sampling: its own round/step graphs (the argmax ones stay as they were), the request's
     // parameters and the penalty ring (mapped staging + device copies), the split scratch, token id -> subset index
     bool setup_coupled(std::string& err);

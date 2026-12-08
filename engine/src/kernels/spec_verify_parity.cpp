@@ -8,6 +8,7 @@
 // ties to the lowest index, top_p's cut in double, min_p in logit space, temperature), the Philox draws of the kernel
 // (u_pick = pos, u_accept = pos | 1<<62, u_resid = pos | 1<<63), and judges every row with spec_verify_row /
 // spec_sample.  Every out[t] must match, accepted or not.  Needs a GPU.
+#include "strata/core/coupled_draft.hpp"
 #include "strata/core/spec_prob.hpp"
 #include "strata/kernels/sampler.hpp"
 
@@ -243,5 +244,254 @@ int main(int argc, char** argv) {
     std::printf("spec_verify_parity: %lld rows (%lld drafts kept, %lld rejected, %lld plain last rows, %lld with a q list): %lld mismatches\n",
                 rows, accepted, rejected, plain, qrows_total, bad);
     cudaFree(d_logits); cudaFree(d_out); cudaFree(d_hist); cudaFree(d_dtok); cudaFree(d_q);
-    return bad == 0 ? 0 : 1;
+    if (bad != 0) return 1;
+
+    // ---- Bit-exact parity of STRATA_MTP_FAST_PROB_SAMPLE (spec_draft_sample_select vs spec_draft_sample)
+    {
+        constexpr int kCap = 64;
+        constexpr int kStepJ = 2;
+        constexpr int64_t kRStride = 8192;
+        constexpr int kFullV = 248320;
+        const int cases_nv[] = {1000, 40960, kFullV};
+        const int tk[] = {1, 5, 20, 64, 0};
+        float *d_lref = nullptr, *d_lfast = nullptr, *d_Rsrc = nullptr, *d_Rdst = nullptr;
+        float *d_pref = nullptr, *d_pfast = nullptr;
+        int32_t *d_iref = nullptr, *d_ifast = nullptr, *d_tok = nullptr, *d_row = nullptr, *d_step = nullptr;
+        int32_t *d_rref = nullptr, *d_rfast = nullptr, *d_qref = nullptr, *d_qfast = nullptr;
+        int32_t *d_sub = nullptr, *d_inv = nullptr;
+        SamplerParams* d_sp = nullptr;
+        void* d_sc = nullptr;
+        int32_t *h_mout = nullptr, *m_mout = nullptr;
+        float *h_mprob = nullptr, *m_mprob = nullptr;
+        check(cudaMalloc((void**) &d_lref, (size_t) kFullV * sizeof(float)), "malloc lref");
+        check(cudaMalloc((void**) &d_lfast, (size_t) kFullV * sizeof(float)), "malloc lfast");
+        check(cudaMalloc((void**) &d_Rsrc, (size_t) 2 * kRStride * sizeof(float)), "malloc Rsrc");
+        check(cudaMalloc((void**) &d_Rdst, (size_t) kRStride * sizeof(float)), "malloc Rdst");
+        check(cudaMalloc((void**) &d_pref, sizeof(float)), "malloc pref");
+        check(cudaMalloc((void**) &d_pfast, sizeof(float)), "malloc pfast");
+        check(cudaMalloc((void**) &d_iref, sizeof(int32_t)), "malloc iref");
+        check(cudaMalloc((void**) &d_ifast, sizeof(int32_t)), "malloc ifast");
+        check(cudaMalloc((void**) &d_tok, sizeof(int32_t)), "malloc tok");
+        check(cudaMalloc((void**) &d_row, sizeof(int32_t)), "malloc row");
+        check(cudaMalloc((void**) &d_step, 4 * sizeof(int32_t)), "malloc step");
+        check(cudaMalloc((void**) &d_rref, (size_t) (kCap + 8) * sizeof(int32_t)), "malloc rref");
+        check(cudaMalloc((void**) &d_rfast, (size_t) (kCap + 8) * sizeof(int32_t)), "malloc rfast");
+        check(cudaMalloc((void**) &d_qref, (size_t) 4 * strata::core::kSpecQStride * sizeof(int32_t)), "malloc qref");
+        check(cudaMalloc((void**) &d_qfast, (size_t) 4 * strata::core::kSpecQStride * sizeof(int32_t)), "malloc qfast");
+        check(cudaMalloc((void**) &d_sub, (size_t) 40960 * sizeof(int32_t)), "malloc sub");
+        check(cudaMalloc((void**) &d_inv, (size_t) kFullV * sizeof(int32_t)), "malloc inv");
+        check(cudaMalloc((void**) &d_sp, sizeof(SamplerParams)), "malloc sp");
+        check(cudaMalloc(&d_sc, strata::kernels::coupled_draft_scratch_bytes(kFullV)), "malloc sc");
+        check(cudaHostAlloc((void**) &h_mout, 64, cudaHostAllocMapped), "host mout");
+        check(cudaHostAlloc((void**) &h_mprob, 64, cudaHostAllocMapped), "host mprob");
+        check(cudaHostGetDevicePointer((void**) &m_mout, h_mout, 0), "dev mout");
+        check(cudaHostGetDevicePointer((void**) &m_mprob, h_mprob, 0), "dev mprob");
+
+        std::vector<int32_t> h_sub(40960), h_inv(kFullV, -1);
+        for (int i = 0; i < 40960; ++i) {
+            const int32_t id = (i * 5 + 3) % kFullV;
+            h_sub[(size_t) i] = id;
+            h_inv[(size_t) id] = i;
+        }
+        check(cudaMemcpy(d_sub, h_sub.data(), h_sub.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up sub");
+        check(cudaMemcpy(d_inv, h_inv.data(), h_inv.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up inv");
+
+        std::vector<float> h_Rsrc((size_t) 2 * kRStride);
+        for (size_t i = 0; i < h_Rsrc.size(); ++i) h_Rsrc[i] = (float) ((int) (i % 97) - 48) * 0.125f;
+        check(cudaMemcpy(d_Rsrc, h_Rsrc.data(), h_Rsrc.size() * sizeof(float), cudaMemcpyHostToDevice), "up Rsrc");
+        const int32_t h_row = 1;
+        check(cudaMemcpy(d_row, &h_row, sizeof(int32_t), cudaMemcpyHostToDevice), "up row");
+
+        long long fast_cases = 0, fast_bad = 0;
+        std::normal_distribution<float> nd(0.0f, 2.5f);
+        for (int nv : cases_nv) {
+            const bool use_sub = (nv == 40960);
+            std::vector<float> lhost((size_t) nv);
+            for (int rep = 0; rep < 10; ++rep) {
+                for (int v = 0; v < nv; ++v) lhost[(size_t) v] = nd(g);
+                for (int b = 0; b < 6; ++b) lhost[g() % (size_t) nv] += 4.5f;
+                SamplerParams p;
+                p.top_k = tk[rep % 5];
+                p.top_p = (rep % 2 == 0) ? 0.95f : 0.6f;
+                p.min_p = (rep % 3 == 0) ? 0.05f : 0.0f;
+                p.temperature = (rep % 2 == 0) ? 0.6f : 1.0f;
+                p.seed = g();
+                const bool pen = (rep % 2 == 1);
+                if (pen) { p.penalty_last_n = 24; p.penalty_repeat = 1.15f; p.penalty_freq = 0.08f; p.penalty_present = 0.15f; }
+                const int gate_pick = rep % 2;
+                const float tscale = (rep % 3 == 1) ? 0.8f : 1.0f;
+                std::vector<int32_t> h_ring(kCap + 8, -1);
+                for (int i = 0; i < 32; ++i)
+                    h_ring[(size_t) (kCap - 32 + i)] = use_sub ? h_sub[g() % 40960] : (int32_t) (g() % nv);
+                h_ring[kCap] = use_sub ? h_sub[17] : 17;
+                h_ring[kCap + 1] = use_sub ? h_sub[29] : 29;
+                const int32_t h_step[4] = {(int32_t) (100 + rep), 101 + rep, 25, 101 + rep};
+                check(cudaMemcpy(d_sp, &p, sizeof(SamplerParams), cudaMemcpyHostToDevice), "up sp");
+                check(cudaMemcpy(d_step, h_step, sizeof(h_step), cudaMemcpyHostToDevice), "up step");
+                check(cudaMemcpy(d_lref, lhost.data(), lhost.size() * sizeof(float), cudaMemcpyHostToDevice), "up lref");
+                check(cudaMemcpy(d_lfast, lhost.data(), lhost.size() * sizeof(float), cudaMemcpyHostToDevice), "up lfast");
+                check(cudaMemcpy(d_rref, h_ring.data(), h_ring.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up rref");
+                check(cudaMemcpy(d_rfast, h_ring.data(), h_ring.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "up rfast");
+                check(cudaMemset(d_qref, 0, (size_t) 4 * strata::core::kSpecQStride * sizeof(int32_t)), "clr qref");
+                check(cudaMemset(d_qfast, 0, (size_t) 4 * strata::core::kSpecQStride * sizeof(int32_t)), "clr qfast");
+                check(cudaMemset(d_Rdst, 0, (size_t) kRStride * sizeof(float)), "clr Rdst");
+                h_mout[kStepJ] = -1;
+                h_mprob[kStepJ] = -1.0f;
+
+                strata::kernels::spec_draft_sample(d_lref, nv, use_sub ? d_sub : nullptr, use_sub ? d_inv : nullptr,
+                                                   use_sub ? kFullV : nv, d_sp, d_rref, kCap, kStepJ, d_step, d_sc,
+                                                   d_iref, d_pref, d_qref, gate_pick, tscale, nullptr);
+                const bool ok_fast = strata::kernels::spec_draft_sample_select(
+                    d_lfast, nv, use_sub ? d_sub : nullptr, use_sub ? d_inv : nullptr, use_sub ? kFullV : nv,
+                    d_sp, d_rfast, kCap, kStepJ, d_step, d_sc, d_Rsrc, kRStride, d_row, d_Rdst, d_tok,
+                    d_ifast, d_pfast, d_qfast, m_mout, m_mprob, gate_pick, tscale, nullptr);
+                check(cudaDeviceSynchronize(), "sync fast prob");
+                if (!ok_fast) continue;
+
+                int32_t iref = 0, ifast = 0, tok_out = 0, rref_j = 0, rfast_j = 0;
+                float pref = 0.0f, pfast = 0.0f;
+                std::vector<int32_t> qref(strata::core::kSpecQStride), qfast(strata::core::kSpecQStride);
+                std::vector<float> Rdst((size_t) kRStride);
+                check(cudaMemcpy(&iref, d_iref, sizeof(int32_t), cudaMemcpyDeviceToHost), "down iref");
+                check(cudaMemcpy(&ifast, d_ifast, sizeof(int32_t), cudaMemcpyDeviceToHost), "down ifast");
+                check(cudaMemcpy(&tok_out, d_tok, sizeof(int32_t), cudaMemcpyDeviceToHost), "down tok");
+                check(cudaMemcpy(&pref, d_pref, sizeof(float), cudaMemcpyDeviceToHost), "down pref");
+                check(cudaMemcpy(&pfast, d_pfast, sizeof(float), cudaMemcpyDeviceToHost), "down pfast");
+                check(cudaMemcpy(&rref_j, d_rref + kCap + kStepJ, sizeof(int32_t), cudaMemcpyDeviceToHost), "down rref");
+                check(cudaMemcpy(&rfast_j, d_rfast + kCap + kStepJ, sizeof(int32_t), cudaMemcpyDeviceToHost), "down rfast");
+                check(cudaMemcpy(qref.data(), d_qref + (size_t) kStepJ * strata::core::kSpecQStride,
+                                 qref.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "down qref");
+                check(cudaMemcpy(qfast.data(), d_qfast + (size_t) kStepJ * strata::core::kSpecQStride,
+                                 qfast.size() * sizeof(int32_t), cudaMemcpyDeviceToHost), "down qfast");
+                check(cudaMemcpy(Rdst.data(), d_Rdst, Rdst.size() * sizeof(float), cudaMemcpyDeviceToHost), "down Rdst");
+                const bool r_ok = std::memcmp(Rdst.data(), h_Rsrc.data() + kRStride, (size_t) kRStride * sizeof(float)) == 0;
+                const bool q_ok = std::memcmp(qref.data(), qfast.data(), qref.size() * sizeof(int32_t)) == 0;
+                const bool p_ok = std::memcmp(&pref, &pfast, sizeof(float)) == 0 &&
+                                  std::memcmp(&pref, &h_mprob[kStepJ], sizeof(float)) == 0;
+                const bool i_ok = (iref == ifast && iref == tok_out && iref == h_mout[kStepJ] && iref == rref_j && iref == rfast_j);
+                ++fast_cases;
+                if (!r_ok || !q_ok || !p_ok || !i_ok) {
+                    ++fast_bad;
+                    std::printf("FAST_PROB MISMATCH nv=%d rep=%d i_ok=%d p_ok=%d q_ok=%d r_ok=%d\n",
+                                nv, rep, i_ok ? 1 : 0, p_ok ? 1 : 0, q_ok ? 1 : 0, r_ok ? 1 : 0);
+                }
+            }
+        }
+        std::printf("spec_draft_sample_select parity: %lld cases, %lld mismatches\n", fast_cases, fast_bad);
+        cudaFree(d_lref); cudaFree(d_lfast); cudaFree(d_Rsrc); cudaFree(d_Rdst);
+        cudaFree(d_pref); cudaFree(d_pfast); cudaFree(d_iref); cudaFree(d_ifast);
+        cudaFree(d_tok); cudaFree(d_row); cudaFree(d_step); cudaFree(d_rref); cudaFree(d_rfast);
+        cudaFree(d_qref); cudaFree(d_qfast); cudaFree(d_sub); cudaFree(d_inv);
+        cudaFree(d_sp); cudaFree(d_sc); cudaFreeHost(h_mout); cudaFreeHost(h_mprob);
+        if (fast_bad != 0) return 1;
+    }
+
+#if !defined(STRATA_USE_HIP) && defined(CUDART_VERSION) && CUDART_VERSION >= 12040
+    // ---- CUDA 12.4+ conditional graph early-stop gate parity (STRATA_MTP_COND_GRAPH)
+    {
+        float *d_probs = nullptr, *d_cum = nullptr, *h_gate = nullptr, *m_gate = nullptr;
+        int32_t *h_mout = nullptr, *m_mout = nullptr;
+        int32_t *d_val = nullptr;
+        check(cudaMalloc((void**) &d_probs, 4 * sizeof(float)), "malloc cprobs");
+        check(cudaMalloc((void**) &d_cum, 4 * sizeof(float)), "malloc ccum");
+        check(cudaMalloc((void**) &d_val, 4 * sizeof(int32_t)), "malloc cval");
+        check(cudaHostAlloc((void**) &h_gate, 64, cudaHostAllocMapped), "host gate");
+        check(cudaHostAlloc((void**) &h_mout, 64, cudaHostAllocMapped), "host cmout");
+        check(cudaHostGetDevicePointer((void**) &m_gate, h_gate, 0), "dev gate");
+        check(cudaHostGetDevicePointer((void**) &m_mout, h_mout, 0), "dev cmout");
+        const float h_probs[4] = {0.80f, 0.25f, 0.90f, 0.90f};
+        const int32_t h_vals[4] = {10, 20, 30, 40};
+        check(cudaMemcpy(d_probs, h_probs, sizeof(h_probs), cudaMemcpyHostToDevice), "up cprobs");
+        check(cudaMemcpy(d_val, h_vals, sizeof(h_vals), cudaMemcpyHostToDevice), "up cvals");
+
+        cudaGraph_t root_g = nullptr;
+        check(cudaGraphCreate(&root_g, 0), "create cond root");
+        cudaGraphConditionalHandle h1{}, h2{};
+        check(cudaGraphConditionalHandleCreate(&h1, root_g, 0, cudaGraphCondAssignDefault), "cond h1");
+        check(cudaGraphConditionalHandleCreate(&h2, root_g, 0, cudaGraphCondAssignDefault), "cond h2");
+
+        // Step 0 writes m_mout[0] = 10, gate 0 checks probs[0] = 0.80 -> sets h1
+        cudaGraphNode_t n0 = nullptr;
+        cudaMemcpy3DParms cp0{};
+        cp0.srcPtr = make_cudaPitchedPtr((void*) (d_val + 0), sizeof(int32_t), 1, 1);
+        cp0.dstPtr = make_cudaPitchedPtr((void*) (m_mout + 0), sizeof(int32_t), 1, 1);
+        cp0.extent = make_cudaExtent(sizeof(int32_t), 1, 1);
+        cp0.kind = cudaMemcpyDeviceToDevice;
+        check(cudaGraphAddMemcpyNode(&n0, root_g, nullptr, 0, &cp0), "add cp0");
+        void* g0_v = nullptr;
+        check((cudaError_t) strata::kernels::mtp_cond_add_gate_node(
+                  root_g, n0, &g0_v, d_probs + 0, d_cum, m_gate, m_mout, 1, 1, (unsigned long long) h1),
+              "add g0");
+        cudaGraphNode_t prev = static_cast<cudaGraphNode_t>(g0_v);
+
+        // IF(h1): copy 20 -> m_mout[1], gate 1 checks probs[1] = 0.25 -> sets h2
+        cudaGraphNodeParams p1{};
+        p1.type = cudaGraphNodeTypeConditional;
+        p1.conditional.handle = h1;
+        p1.conditional.type = cudaGraphCondTypeIf;
+        p1.conditional.size = 1;
+        cudaGraphNode_t c1 = nullptr;
+#if CUDART_VERSION >= 13000
+        check(cudaGraphAddNode(&c1, root_g, &prev, nullptr, 1, &p1), "add c1");
+#else
+        check(cudaGraphAddNode(&c1, root_g, &prev, 1, &p1), "add c1");
+#endif
+        cudaGraphNode_t n1 = nullptr;
+        cudaMemcpy3DParms cp1 = cp0;
+        cp1.srcPtr = make_cudaPitchedPtr((void*) (d_val + 1), sizeof(int32_t), 1, 1);
+        cp1.dstPtr = make_cudaPitchedPtr((void*) (m_mout + 1), sizeof(int32_t), 1, 1);
+        check(cudaGraphAddMemcpyNode(&n1, p1.conditional.phGraph_out[0], nullptr, 0, &cp1), "add cp1");
+        void* g1_v = nullptr;
+        check((cudaError_t) strata::kernels::mtp_cond_add_gate_node(
+                  p1.conditional.phGraph_out[0], n1, &g1_v, d_probs + 1, d_cum, m_gate, m_mout, 2, 0,
+                  (unsigned long long) h2),
+              "add g1");
+
+        // IF(h2): copy 30 -> m_mout[2]
+        cudaGraphNodeParams p2{};
+        p2.type = cudaGraphNodeTypeConditional;
+        p2.conditional.handle = h2;
+        p2.conditional.type = cudaGraphCondTypeIf;
+        p2.conditional.size = 1;
+        cudaGraphNode_t c2 = nullptr;
+#if CUDART_VERSION >= 13000
+        check(cudaGraphAddNode(&c2, root_g, &c1, nullptr, 1, &p2), "add c2");
+#else
+        check(cudaGraphAddNode(&c2, root_g, &c1, 1, &p2), "add c2");
+#endif
+        cudaGraphNode_t n2 = nullptr;
+        cudaMemcpy3DParms cp2 = cp0;
+        cp2.srcPtr = make_cudaPitchedPtr((void*) (d_val + 2), sizeof(int32_t), 1, 1);
+        cp2.dstPtr = make_cudaPitchedPtr((void*) (m_mout + 2), sizeof(int32_t), 1, 1);
+        check(cudaGraphAddMemcpyNode(&n2, p2.conditional.phGraph_out[0], nullptr, 0, &cp2), "add cp2");
+
+        cudaGraphExec_t exec = nullptr;
+        check(cudaGraphInstantiate(&exec, root_g, 0), "instantiate cond");
+        cudaGraphDestroy(root_g);
+
+        int cond_bad = 0;
+        auto run_case = [&](float min_p, float tau, int32_t e0, int32_t e1, int32_t e2, const char* label) {
+            h_mout[0] = h_mout[1] = h_mout[2] = -1;
+            h_gate[0] = min_p; h_gate[1] = tau;
+            check(cudaGraphLaunch(exec, nullptr), "launch cond");
+            check(cudaDeviceSynchronize(), "sync cond");
+            if (h_mout[0] != e0 || h_mout[1] != e1 || h_mout[2] != e2) {
+                ++cond_bad;
+                std::printf("COND_GATE MISMATCH (%s): got [%d, %d, %d] want [%d, %d, %d]\n",
+                            label, h_mout[0], h_mout[1], h_mout[2], e0, e1, e2);
+            }
+        };
+        // probs = [0.80, 0.25, 0.90]
+        run_case(0.0f, 0.25f, 10, 20, -2, "cum_tau=0.25 stops after step 1 (0.80*0.25=0.20)");
+        run_case(0.0f, 0.15f, 10, 20, 30, "cum_tau=0.15 runs all 3 steps (0.20>=0.15)");
+        run_case(0.90f, 0.0f, 10, -2, -1, "min_p=0.90 stops after step 0 (0.80<0.90)");
+        run_case(0.0f, 0.0f, 10, 20, 30, "min_p=0 tau=0 runs all 3 steps");
+        std::printf("mtp_cond_add_gate_node parity: 4 cases, %d mismatches\n", cond_bad);
+        cudaGraphExecDestroy(exec);
+        cudaFree(d_probs); cudaFree(d_cum); cudaFree(d_val);
+        cudaFreeHost(h_gate); cudaFreeHost(h_mout);
+        if (cond_bad != 0) return 1;
+    }
+#endif
+    return 0;
 }

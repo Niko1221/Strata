@@ -116,6 +116,75 @@ int main() {
         check(skip_draft_for_shadow_lookup(true, 0, -8, 24, 8, 3), "shadow skip: negative -8 skips json source=3");
         check(!skip_draft_for_shadow_lookup(true, 0, -8, 24, 16, 4), "shadow skip: negative -8 does not skip diff source=4");
     }
+    {   // 5. Cumulative MTP confidence early-stop (STRATA_MTP_CONF_TAU / STRATA_MTP_STOCH_TAU)
+        // Verify producer (mtp_continue_draft) and consumer (choose_window_with_cum_tau) agree across
+        // all boundary cases, and cum_tau == 0 matches choose_window bit-for-bit.
+        auto sim_draft = [](const float* raw_p, int max_steps, float min_p, float cum_tau, float* out_p) {
+            for (int j = 0; j < 8; ++j) out_p[j] = 0.0f;
+            if (max_steps <= 0) return 0;
+            float cum = 1.0f;
+            int n = 0;
+            for (int j = 0; j < max_steps; ++j) {
+                out_p[j] = raw_p[j];
+                n = j + 1;
+                if (j + 1 >= max_steps || !mtp_continue_draft(raw_p[j], min_p, cum_tau, cum)) break;
+            }
+            return n;
+        };
+        float dp[8];
+        // Case A: p = [0.15, 0.9, 0.9, 0.9], tau = 0.25 -> drafts 1 token, verifies T = 2 (never discards draft 0)
+        const float pa[4] = {0.15f, 0.9f, 0.9f, 0.9f};
+        const int na = sim_draft(pa, 4, 0.5f, 0.25f, dp);
+        WindowRuleIn in;
+        in.use_mtp = true; in.draft_on = true; in.cap = 5; in.start = 5; in.spec_min_p = 0.5; in.dprob = dp;
+        check(na == 1 && choose_window_with_cum_tau(in, 0.25f) == 2,
+              "cum_tau 0.25 low p0=0.15: drafts 1 token and keeps T=2");
+        // Case B: p = [0.80, 0.25, 0.95, 0.95], tau = 0.25 -> 0.80>=0.25 (draft 1), 0.80*0.25=0.20<0.25 (stop, n=2, T=3)
+        const float pb[4] = {0.80f, 0.25f, 0.95f, 0.95f};
+        const int nb = sim_draft(pb, 4, 0.5f, 0.25f, dp);
+        check(nb == 2 && choose_window_with_cum_tau(in, 0.25f) == 3,
+              "cum_tau 0.25 [0.80, 0.25]: drafts 2 tokens and keeps T=3");
+        // Case C: p = [0.99, 0.48, 0.95, 0.95], tau = 0.25 -> beats per-step min_p=0.5 (cum 0.99, 0.475, 0.451 -> n=4, T=5)
+        const float pc[4] = {0.99f, 0.48f, 0.95f, 0.95f};
+        const int nc = sim_draft(pc, 4, 0.5f, 0.25f, dp);
+        check(nc == 4 && choose_window_with_cum_tau(in, 0.25f) == 5,
+              "cum_tau 0.25 [0.99, 0.48, 0.95, 0.95]: keeps full chain despite p1<0.5");
+        // Case D: p = [0.70, 0.70, 0.70, 0.70], tau = 0.35 -> 0.70, 0.49, 0.343<0.35 -> stops at n=3, T=4 (vs per-step T=5)
+        const float pd[4] = {0.70f, 0.70f, 0.70f, 0.70f};
+        const int nd = sim_draft(pd, 4, 0.5f, 0.35f, dp);
+        check(nd == 3 && choose_window_with_cum_tau(in, 0.35f) == 4,
+              "cum_tau 0.35 [0.70 x4]: stops at n=3 (cum 0.343) and keeps T=4");
+        // Case E: context-end cap (max_steps = 2 < cap - 1 = 4) never verifies uncomputed zeroed slots
+        const int ne = sim_draft(pc, 2, 0.5f, 0.25f, dp);
+        check(ne == 2 && choose_window_with_cum_tau(in, 0.25f) == 3,
+              "cum_tau with max_steps=2 < cap-1: stops at dprob[2]==0 -> T=3");
+        // Case F: DFlash2 active ignores MTP cum_tau and keeps its own --draft-conf rule
+        in.df2_active = true; in.draft_conf = 0.35; in.dprob = p; in.cap = 6; in.start = 6;
+        check(choose_window_with_cum_tau(in, 0.10f) == 3,
+              "cum_tau does not override DFlash2 --draft-conf");
+        // Case G: first_window untouched (matches cum_tau == 0)
+        in.df2_active = false; in.draft_conf = 0.0; in.first_window = true; in.spec_min_p = 0.0;
+        check(choose_window_with_cum_tau(in, 0.25f) == 6,
+              "cum_tau leaves first_window to caller");
+        in.spec_min_p = 0.5;
+        check(choose_window_with_cum_tau(in, 0.25f) == choose_window_with_cum_tau(in, 0.0f),
+              "cum_tau on first_window matches default rule");
+        // Case H: producer/consumer exact agreement over 2,000 random probability chains
+        long mismatch = 0;
+        for (int trial = 0; trial < 2000; ++trial) {
+            const int cap = 2 + (std::rand() % 7);   // 2..8
+            const int max_s = 1 + (std::rand() % (cap - 1));
+            float raw[8];
+            for (int j = 0; j < max_s; ++j) raw[j] = 0.01f + 0.99f * (float) (std::rand() % 1000) / 1000.0f;
+            const float tau = 0.05f + 0.85f * (float) (std::rand() % 100) / 100.0f;
+            const int n_prod = sim_draft(raw, max_s, 0.5f, tau, dp);
+            WindowRuleIn wi;
+            wi.use_mtp = true; wi.draft_on = true; wi.cap = cap; wi.start = cap; wi.spec_min_p = 0.5; wi.dprob = dp;
+            const int T_cons = choose_window_with_cum_tau(wi, tau);
+            if (T_cons != n_prod + 1) ++mismatch;
+        }
+        check(mismatch == 0, "cum_tau producer/consumer exact agreement across 2000 random chains");
+    }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
 }
