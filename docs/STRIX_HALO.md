@@ -167,6 +167,9 @@ The Strix Halo chip usually draws your desktop, and its graphics memory is your 
 - **One memory, counted once.** The automatic expert cache size is the smaller of what the GPU reports free and what the OS reports
   available, less a reserve for the desktop (the larger of 8 GiB and 8% of the RAM; the start-up line says so when it changes the
   size). `STRATA_UMA_RESERVE_GIB=N` sets the reserve (`0` = nothing kept back). `--expert-cache N` is never changed.
+- **What comes after the cache is counted too.** On a GPU that shares the RAM, the automatic size also leaves room for what the
+  load allocates after the cache (the verify windows' capture and the prompt path), 2,560 MiB, measured on a Radeon 890M where it
+  was 2.4 to 2.5 GiB. `STRATA_UMA_LATE_MIB=N` sets it.
 - **A card of its own beside the chip** (for example a Radeon AI PRO R9700). That card is the recommended Main card and the chip
   stays Off in the card roles. If you name the chip in a layer split anyway (`--gpus 0,1`, or the config's `"gpu": [0, 1]`), the
   split runs as asked, the chip takes the first layers and never the last stage, the picture reader starts on the card of its own,
