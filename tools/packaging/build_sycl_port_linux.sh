@@ -3,7 +3,9 @@
 #
 #   tools/packaging/build_sycl_port_linux.sh                              # portable SPIR-V JIT build (runs on Arc A-series Alchemist AND B-series Battlemage)
 #   AOT=bmg-g31,spir64 tools/packaging/build_sycl_port_linux.sh           # Battlemage AOT + SPIR-V fallback
-#   AOT=bmg-g21,bmg-g31 tools/packaging/build_sycl_port_linux.sh          # Battlemage-only AOT
+#   AOT=bmg-g21,bmg-g31 tools/packaging/build_sycl_port_linux.sh          # Battlemage-only AOT (needs MIN_RUNTIME, below)
+#   AOT=bmg-g31 MIN_RUNTIME=0.1.78 tools/packaging/build_sycl_port_linux.sh   # pure AOT for the Arc Pro B70 / B65: no SPIR-V fallback, so only a Control that knows the card rule (0.1.78) may install it
+#   (a build with no spir64 in AOT refuses to run without MIN_RUNTIME; the value lands in the signed manifest `min_runtime` and in the feed row)
 #
 # Run inside an ubuntu:22.04 container (GLIBC <= 2.35) with Intel oneAPI DPC++ 2026.x mounted at $ONEAPI (default /opt/intel/oneapi) and `patchelf` on PATH.
 # Nothing is uploaded or signed.
@@ -115,11 +117,20 @@ else
 fi
 variant_args=""
 [ -n "$variant" ] && variant_args="--variant $variant"
+# A package built ahead of time with NO SPIR-V fallback (AOT=bmg-g31) runs on those cards only, and Control 0.1.77 knows no card rule: the package must say which Control may install it
+# (MIN_RUNTIME=0.1.78 goes into the signed manifest and from there into the feed row; the updater refuses a row and a manifest that disagree).  With a fallback (spir64 in AOT) it is optional.
+case ",$aot," in *,spir64,*) pure_aot=0 ;; *) pure_aot=$([ -n "$aot" ] && echo 1 || echo 0) ;; esac
+if [ "$pure_aot" = 1 ] && [ -z "${MIN_RUNTIME:-}" ]; then
+  echo "build_sycl_port_linux.sh: AOT=$aot has no SPIR-V fallback: set MIN_RUNTIME (the Control version that knows the card rule, 0.1.78) so Control 0.1.77 never installs it" >&2
+  exit 2
+fi
+min_runtime_args=""
+[ -n "${MIN_RUNTIME:-}" ] && min_runtime_args="--min-runtime $MIN_RUNTIME"
 mkdir -p "$out"
 # shellcheck disable=SC2086
 "$py" tools/packaging/package_engine.py --src "$stage" --backend sycl --version "$ver" --out "$out" $arch_args \
     --platform linux-x86_64 --build-id "${commit}-oneapi${iccver}-port" --include SYSTEM-LIBS.txt --include 'licenses/*' \
-    --include strata-q4-lite $shape_pkg $variant_args
+    --include strata-q4-lite $shape_pkg $variant_args $min_runtime_args
 
 folder="$out/${ver}-linux-x86_64-sycl${variant:+-$variant}"
 [ -d "$folder" ] || { echo "build_sycl_port_linux.sh: $folder was not made" >&2; exit 1; }

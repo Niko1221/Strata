@@ -117,6 +117,21 @@ class SelectionOnLinux(unittest.TestCase):
             self.assertEqual(got.version, "0.1.76", archs)
         self.assertEqual(feedmod.select_engine([pkg("0.1.78", variant="jit")], hw(["acm-g10"]))[0].version, "0.1.78")        # a new JIT row ("intel-arc") is not gated either
 
+    def test_a_package_with_a_spirv_fallback_is_not_gated(self):
+        both = pkg("0.1.78", variant="aot", archs=("bmg-g31", "spir64"))                                 # AOT=bmg-g31,spir64: runs everywhere, no card rule on either platform
+        for plat in ("linux-x86_64", "windows-x86_64"):
+            row = pkg("0.1.78", platform=plat, variant="aot", archs=("bmg-g31", "spir64"))
+            for archs in (["acm-g10"], [], None):
+                self.assertEqual(feedmod.engine_fit_reasons(row, hw(archs, plat)), [], (plat, archs))
+        self.assertEqual(feedmod.engine_fit_reasons(both, hw(["bmg-g21"])), [])
+
+    def test_the_build_script_makes_min_runtime_explicit_for_a_pure_aot_build(self):
+        text = (Path(__file__).resolve().parents[2] / "tools" / "packaging" / "build_sycl_port_linux.sh").read_text(encoding="utf-8")
+        self.assertIn("--min-runtime $MIN_RUNTIME", text)
+        self.assertIn("has no SPIR-V fallback: set MIN_RUNTIME", text)
+        self.assertIn('case ",$aot," in *,spir64,*) pure_aot=0', text)
+        self.assertLess(text.index("set MIN_RUNTIME"), text.index("package_engine.py --src"))                 # the refusal comes before the package is made
+
     def test_an_older_ahead_of_time_row_is_judged_as_before(self):
         old = pkg("0.1.74", archs=("bmg-g31",))                                                          # the gate starts at 0.1.78
         self.assertIsNotNone(feedmod.select_engine([old], hw(["acm-g10"]))[0])

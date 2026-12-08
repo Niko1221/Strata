@@ -761,7 +761,7 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
                        + (f" (the integrated {', '.join(skipped)} next to it is not what the model runs on)" if skipped else ""))
     here = [str(a) for a in (hardware.get("intel_archs") or [])]
     built = [a for a in pkg.archs if a.startswith(("bmg-", "acm-"))]
-    if pkg.backend == "sycl" and built and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM):
+    if pkg.backend == "sycl" and built and "spir64" not in pkg.archs and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM):
         if pkg.platform.startswith("windows") and here and not any(a in built for a in here):
             reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package
         elif pkg.platform.startswith("linux") and not here:
