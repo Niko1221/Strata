@@ -979,6 +979,10 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             bool planar_gathered = false;
+            if (q4_ && q4_head_ && head->type() == 14 && strata::kernels::native_q6_k_is_planar(head->weights())) {
+                std::fprintf(stderr, "strata mtp: --mtp-q4 all: keeping planar Q6_K draft head on SYCL (projections use Q4_0)\n");
+                q4_head_ = false;
+            }
             if (head->type() == 14 && strata::kernels::native_q6_k_is_planar(head->weights()) && !q4_head_) {
                 // STRATA_Q6_PLANAR: the LM head is stored as planes; the subset is gathered from them, planar
                 void* pd = strata::kernels::native_q6_k_planar_gather(head->weights(), (int) (row_bytes / 210) * 256, dvocab_,

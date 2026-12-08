@@ -23,6 +23,7 @@
 #include <set>
 #include <cmath>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 namespace strata::core {
@@ -81,6 +82,65 @@ std::vector<uint8_t> q8_0_of(const float* x, uint64_t n) {
         for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(x[b * 32 + j] * id);
     }
     return out;
+}
+float f16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t mant = h & 0x03ffu;
+    uint32_t u = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            uint32_t m = mant;
+            int32_t e = -14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03ffu;
+            u = sign | ((uint32_t) (e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7f800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.0f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+std::vector<uint8_t> q8_0_of_half16(const uint16_t* x, uint64_t n, bool is_bf16) {
+    std::vector<uint8_t> out((size_t) (n / 32 * 34));
+    const uint64_t nb = n / 32;
+    auto work = [&](uint64_t b0, uint64_t b1) {
+        for (uint64_t b = b0; b < b1; ++b) {
+            float v[32], amax = 0.0f;
+            for (int j = 0; j < 32; ++j) {
+                if (is_bf16) {
+                    const uint32_t u = (uint32_t) x[b * 32 + j] << 16;
+                    std::memcpy(&v[j], &u, 4);
+                } else {
+                    v[j] = f16_bits_to_f32(x[b * 32 + j]);
+                }
+                amax = (std::max)(amax, std::fabs(v[j]));
+            }
+            const float d = amax / 127.0f, id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint8_t* o = out.data() + b * 34;
+            const uint16_t hb = half_bits(d);
+            std::memcpy(o, &hb, 2);
+            for (int j = 0; j < 32; ++j) o[2 + j] = (uint8_t) (int8_t) std::lround(v[j] * id);
+        }
+    };
+    const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+    std::vector<std::thread> pool;
+    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    for (auto& th : pool) th.join();
+    return out;
+}
+bool float_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
+    return (tensor.type == 30 || tensor.type == 1) && tensor.name != "blk.1.ple_key.weight" &&
+           tensor.shape.size() == 2 && !ref.quantized() &&
+           (ref.kind == WeightKind::Bf16InF32 || ref.kind == WeightKind::F16InF32 || ref.kind == WeightKind::Verbatim) &&
+           ref.ne0 > 0 && ref.ne0 <= INT_MAX && ref.ne1 > 0 && ref.ne1 <= INT_MAX && ref.ne0 % 32 == 0 &&
+           tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1;
 }
 bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     const auto& name = tensor.name;
@@ -318,6 +378,23 @@ bool NativeDense::load(const std::vector<std::string> &shards,
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
+                if (float_as_q8_0(tensor, ref)) {   // #4741: a BF16/F16 projection of the pack (GSQ-RCO / UD-Q8_K_XL), served as Q8_0
+                    const uint64_t n = (uint64_t) ref.ne0 * (uint64_t) ref.ne1;
+                    const std::vector<uint8_t> q8 = q8_0_of_half16((const uint16_t*) gguf.tensor_data(tensor), n, tensor.type == 30);
+                    void* allocation = dense_alloc(q8.size());
+                    if (allocation == nullptr) {
+                        err = "native dense upload " + tensor.name + ": allocation failed";
+                        return false;
+                    }
+                    DevicePtr data(allocation);
+                    dpct::get_in_order_queue().memcpy(data.get(), q8.data(), q8.size()).wait();
+                    max_in = (std::max)(max_in, (int) ref.ne0);
+                    total += q8.size();
+                    std::fprintf(stderr, "native dense: %s is %s in the file: served as Q8_0 like its siblings (#4741)\n",
+                                 tensor.name.c_str(), tensor.type == 30 ? "BF16" : "F16");
+                    pending.push_back(Pending{&ref, 8, (uint64_t) q8.size(), std::move(data), DevicePtr()});
+                    continue;
+                }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
