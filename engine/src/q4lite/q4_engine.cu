@@ -1061,6 +1061,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
                                I.rot, I.t, I.raw, I.x, st);
         } else {
+            static const bool upmix = [] { const char* e = std::getenv("STRATA_Q4_HC_UPMIX"); return e && e[0] == '1'; }();   // STRATA_Q4_HC_UPMIX=1 (HIP prompt batches)
             bool fast_hc_done = false;
 #if !defined(STRATA_USE_HIP)
             if (!no_fuse && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
@@ -1092,8 +1093,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #endif
                     if (!rot_q) gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
                     gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
-                    gemv_dense(hw.up, I.trot, N, I.u, HD, st);
-                    gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+                    if (!(upmix && N > 4 && gpu::hc_upmix_prefill(hw.up.qp, hw.up.ep, c.hc, D, c.hc_rank, I.trot, I.hn, N, I.x, st))) {   // opt-in: up projection + mix in one WMMA kernel
+                        gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+                        gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+                    }
                     if (!rot_q && hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 } else {
                     gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
@@ -1101,8 +1104,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
                     gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
                     L::fwht128(I.t, I.trot, N, c.hc_rank, st);
-                    gemv_dense(hw.up, I.trot, N, I.u, HD, st);
-                    gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+                    if (!(upmix && N > 4 && gpu::hc_upmix_prefill(hw.up.qp, hw.up.ep, c.hc, D, c.hc_rank, I.trot, I.hn, N, I.x, st))) {   // opt-in: up projection + mix in one WMMA kernel
+                        gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+                        gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
+                    }
                     if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 }
             }

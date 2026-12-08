@@ -62068,6 +62068,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_Q4_HC_UPMIX",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/q4lite/q4_engine.cu",
+     "line": 490,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": "082c361ea6",
+   "first_date": "2026-12-05",
+   "since": null,
+   "last_commit": "082c361ea6",
+   "last_date": "2026-12-05",
+   "status": "opt-in",
+   "owner": "q4lite",
+   "note": "strata-q4-lite HIP (gfx11 prompt batches): 1 runs the hyper-connection read's up projection on WMMA with hc_mix as its epilogue (u is not written). Radeon 780M, 4K prompt: 28.6 s -> 27.2 s. FP16 operands; bit-identical to the STRATA_Q4_TRUNK_TILE path.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_Q4_HIP_NO_CHUNK",
    "backends": [
     "hip"
