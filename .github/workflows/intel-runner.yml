@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters]
   push:
     branches: [ci/intel-runner]
 
@@ -342,6 +342,60 @@ jobs:
       - name: Cleanup
         if: always()
         run: rm -rf "$RUNNER_TEMP/r0178d" || true
+
+  qwen4-0178-drafters:
+    name: "Intel Linux: plain vs MTP vs DFlash2 (Compact, UD-Q4_K_XL, GSQ-RCO-IQ3_S) on the RC package, then the determinism cells"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'qwen4-0178-drafters' }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 240
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Drafter cells (RC JIT package)
+        timeout-minutes: 120
+        run: |
+          set -uo pipefail
+          CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178f/results"; mkdir -p "$RES"
+          NAME=$(cat "$CACHE/pkg/current/NAME"); echo "package $NAME $(cat "$CACHE/pkg/current/COMMIT")"; (cd "$CACHE/pkg/current" && cat ./*.sha256)
+          export STRATA_SRC="$PWD" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" STRATA_PKG="$CACHE/pkg/current/$NAME" PYTHONPATH="$PWD/.github/ci/intel0178"
+          cd .github/ci/intel0178
+          for k in compact ud gsq; do
+            echo "== $k"
+            timeout 2400 "$PY" chk_drafters.py "$k" 2>&1 | tee -a "$RES/chk-drafters.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
+          done
+          "$PY" summarize.py "$RES" | tail -n 14
+      - name: Determinism cells (JIT, then AOT if one was built)
+        if: always()
+        timeout-minutes: 90
+        run: |
+          set -uo pipefail
+          CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178f/results"; mkdir -p "$RES"
+          JIT="$CACHE/pkg/current/$(cat "$CACHE/pkg/current/NAME")"
+          AOT=$(ls -d "$CACHE"/pkg/aot/*/ 2>/dev/null | head -1); AOT=${AOT%/}
+          export STRATA_SRC="$PWD" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" PYTHONPATH="$PWD/.github/ci/intel0178"
+          cd .github/ci/intel0178
+          for cellspec in "JIT|$JIT" "AOT|$AOT"; do
+            label=${cellspec%%|*}; pkg=${cellspec#*|}
+            [ -x "$pkg/strata-q4-lite" ] || { echo "RESULT SKIPPED [$label] no package"; continue; }
+            STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 3000 "$PY" chk_det.py 2>&1 | tee -a "$RES/chk-det.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
+          done
+          "$PY" summarize.py "$RES" | tail -n 30
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sycl-linux-drafters-0.1.78
+          path: ${{ runner.temp }}/r0178f/results
+          retention-days: 14
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/r0178f" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
