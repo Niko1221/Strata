@@ -1,6 +1,8 @@
 // src/q4lite/q4_loop.cu - see q4_loop.hpp.  Self-contained: a safetensors reader (BF16 -> fp32), the weights on the device and five small kernels.
 #include "q4_loop.hpp"
 
+#include <cuda_fp16.h>
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -134,51 +136,66 @@ __global__ void k_dual_norm(const float* __restrict__ x, const float* __restrict
     }
 }
 
-// tmp[t, r] = sum_k x[t, k] * A[r, k]     grid (rank, N)
-__global__ void k_proj_a(const float* __restrict__ x, const float* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank) {
+// tmp[t, r] = sum_k x[t, k] * A[r, k]     grid (rank, N)   (A stored in FP16)
+__global__ void k_proj_a(const float* __restrict__ x, const uint16_t* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank) {
     __shared__ float sm[8];
     const int r = blockIdx.x, t = blockIdx.y;
     const float* xr = x + static_cast<size_t>(t) * in_dim;
-    const float* ar = a + static_cast<size_t>(r) * in_dim;
+    const uint16_t* ar = a + static_cast<size_t>(r) * in_dim;
     float s = 0.0f;
-    for (int k = threadIdx.x; k < in_dim; k += blockDim.x) s += xr[k] * ar[k];
+    if ((in_dim & 3) == 0) {
+        const int in4 = in_dim >> 2;
+        const float4* x4 = reinterpret_cast<const float4*>(xr);
+        const uint2* a4 = reinterpret_cast<const uint2*>(ar);
+        for (int k = threadIdx.x; k < in4; k += blockDim.x) {
+            const float4 xv = x4[k];
+            const uint2 av = a4[k];
+            const float2 af0 = __half22float2(*reinterpret_cast<const __half2*>(&av.x));
+            const float2 af1 = __half22float2(*reinterpret_cast<const __half2*>(&av.y));
+            s += xv.x * af0.x + xv.y * af0.y + xv.z * af1.x + xv.w * af1.y;
+        }
+    } else {
+        for (int k = threadIdx.x; k < in_dim; k += blockDim.x) s += xr[k] * __half2float(__ushort_as_half(ar[k]));
+    }
     s = block_sum(s, sm);
     if (threadIdx.x == 0) tmp[static_cast<size_t>(t) * rank + r] = s;
 }
 
-// Tiled prefill projection: reads A[r, :] ONCE for up to NT tokens (NTx less DRAM weight traffic) with float4 coalesced loads.
+// Tiled prefill projection: reads FP16 A[r, :] ONCE for up to NT tokens (NTx less DRAM weight traffic) with vectorized loads.
 // Optionally fuses silu() on the output when SILU = true.  grid (rank, ceil(N / NT)), block 256.
 template <int NT, bool SILU>
-__global__ void __launch_bounds__(256) k_proj_a_tiled(const float* __restrict__ x, const float* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank, int N) {
+__global__ void __launch_bounds__(256) k_proj_a_tiled(const float* __restrict__ x, const uint16_t* __restrict__ a, float* __restrict__ tmp, int in_dim, int rank, int N) {
     __shared__ float sm[8][NT];
     const int r = blockIdx.x;
     const int t0 = static_cast<int>(blockIdx.y) * NT;
     const int nt = (N - t0) < NT ? (N - t0) : NT;
-    const float* ar = a + static_cast<size_t>(r) * in_dim;
+    const uint16_t* ar = a + static_cast<size_t>(r) * in_dim;
     float s[NT];
 #pragma unroll
     for (int i = 0; i < NT; ++i) s[i] = 0.0f;
     if ((in_dim & 3) == 0) {
         const int in4 = in_dim >> 2;
-        const float4* a4 = reinterpret_cast<const float4*>(ar);
+        const uint2* a4 = reinterpret_cast<const uint2*>(ar);
         for (int k = threadIdx.x; k < in4; k += blockDim.x) {
-            const float4 av = a4[k];
+            const uint2 av = a4[k];
+            const float2 af0 = __half22float2(*reinterpret_cast<const __half2*>(&av.x));
+            const float2 af1 = __half22float2(*reinterpret_cast<const __half2*>(&av.y));
             if (nt == NT) {
 #pragma unroll
                 for (int i = 0; i < NT; ++i) {
                     const float4 xv = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + i) * in_dim)[k];
-                    s[i] += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
+                    s[i] += xv.x * af0.x + xv.y * af0.y + xv.z * af1.x + xv.w * af1.y;
                 }
             } else {
                 for (int i = 0; i < nt; ++i) {
                     const float4 xv = reinterpret_cast<const float4*>(x + static_cast<size_t>(t0 + i) * in_dim)[k];
-                    s[i] += xv.x * av.x + xv.y * av.y + xv.z * av.z + xv.w * av.w;
+                    s[i] += xv.x * af0.x + xv.y * af0.y + xv.z * af1.x + xv.w * af1.y;
                 }
             }
         }
     } else {
         for (int k = threadIdx.x; k < in_dim; k += blockDim.x) {
-            const float av = ar[k];
+            const float av = __half2float(__ushort_as_half(ar[k]));
             for (int i = 0; i < nt; ++i) s[i] += x[static_cast<size_t>(t0 + i) * in_dim + k] * av;
         }
     }
@@ -207,38 +224,66 @@ __global__ void k_silu(float* __restrict__ v, int n) {
     if (i < n) { const float a = v[i]; v[i] = a / (1.0f + expf(-a)); }
 }
 
+__global__ void k_set_flag1(float* __restrict__ flag, float v) {
+    if (threadIdx.x == 0) flag[0] = v;
+}
+
 // tmp[t, :] *= cd where flag[t] > 0.5     (the coda LoRA after </think>; the LoRA is linear in tmp)
 __global__ void k_scale_flag(float* __restrict__ tmp, int rank, int rows, const float* __restrict__ flag, float cd) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < rows * rank && flag[i / rank] > 0.5f) tmp[i] *= cd;
 }
 
-// y[t, o] += sum_r tmp[t, r] * B[o, r]     grid (ceil(out / 256), N)
-__global__ void k_proj_b_add(const float* __restrict__ tmp, const float* __restrict__ b, float* __restrict__ y, int out_dim, int rank) {
+// y[t, o] += sum_r tmp[t, r] * B[o, r]     grid (ceil(out / 256), N)   (B stored in FP16)
+__global__ void k_proj_b_add(const float* __restrict__ tmp, const uint16_t* __restrict__ b, float* __restrict__ y, int out_dim, int rank) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (o >= out_dim) return;
     const float* tr = tmp + static_cast<size_t>(t) * rank;
-    const float* br = b + static_cast<size_t>(o) * rank;
+    const uint16_t* br = b + static_cast<size_t>(o) * rank;
     float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    if ((rank & 1) == 0) {
+        const int r2 = rank >> 1;
+        const float2* t2 = reinterpret_cast<const float2*>(tr);
+        const uint32_t* b2 = reinterpret_cast<const uint32_t*>(br);
+        for (int r = 0; r < r2; ++r) {
+            const float2 tv = t2[r];
+            const uint32_t bv = b2[r];
+            const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
+            acc += tv.x * bf.x + tv.y * bf.y;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) acc += tr[r] * __half2float(__ushort_as_half(br[r]));
+    }
     y[static_cast<size_t>(t) * out_dim + o] += acc;
 }
 
-// h[t, j] += g[j] * sum_r tmp[t, r] * B[j, r]     grid (ceil(hd / 256), N)
-__global__ void k_mix_add(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ h, int hd, int rank) {
+// h[t, j] += g[j] * sum_r tmp[t, r] * B[j, r]     grid (ceil(hd / 256), N)   (B stored in FP16)
+__global__ void k_mix_add(const float* __restrict__ tmp, const uint16_t* __restrict__ b, const float* __restrict__ g, float* __restrict__ h, int hd, int rank) {
     const int j = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y;
     if (j >= hd) return;
     const float* tr = tmp + static_cast<size_t>(t) * rank;
-    const float* br = b + static_cast<size_t>(j) * rank;
+    const uint16_t* br = b + static_cast<size_t>(j) * rank;
     float acc = 0.0f;
-    for (int r = 0; r < rank; ++r) acc += tr[r] * br[r];
+    if ((rank & 1) == 0) {
+        const int r2 = rank >> 1;
+        const float2* t2 = reinterpret_cast<const float2*>(tr);
+        const uint32_t* b2 = reinterpret_cast<const uint32_t*>(br);
+        for (int r = 0; r < r2; ++r) {
+            const float2 tv = t2[r];
+            const uint32_t bv = b2[r];
+            const float2 bf = __half22float2(*reinterpret_cast<const __half2*>(&bv));
+            acc += tv.x * bf.x + tv.y * bf.y;
+        }
+    } else {
+        for (int r = 0; r < rank; ++r) acc += tr[r] * __half2float(__ushort_as_half(br[r]));
+    }
     h[static_cast<size_t>(t) * hd + j] += g[j] * acc;
 }
 
-// Tiled prefill B projection + residual add (with optional gate g): loads B[o, :] and g[o] ONCE for NT tokens
+// Tiled prefill B projection + residual add (with optional gate g): loads FP16 B[o, :] and g[o] ONCE for NT tokens
 // while reading tmp[t0..t0+nt-1, :] from shared memory (NTx less DRAM weight traffic).  grid (ceil(out / 256), ceil(N / NT)).
 template <int NT, bool GATED>
-__global__ void __launch_bounds__(256) k_proj_b_add_tiled(const float* __restrict__ tmp, const float* __restrict__ b, const float* __restrict__ g, float* __restrict__ y, int out_dim, int rank, int N) {
+__global__ void __launch_bounds__(256) k_proj_b_add_tiled(const float* __restrict__ tmp, const uint16_t* __restrict__ b, const float* __restrict__ g, float* __restrict__ y, int out_dim, int rank, int N) {
     __shared__ float s_tmp[NT][kMaxRank];
     const int t0 = static_cast<int>(blockIdx.y) * NT;
     const int nt = (N - t0) < NT ? (N - t0) : NT;
@@ -249,12 +294,12 @@ __global__ void __launch_bounds__(256) k_proj_b_add_tiled(const float* __restric
     __syncthreads();
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
     if (o >= out_dim) return;
-    const float* br = b + static_cast<size_t>(o) * rank;
+    const uint16_t* br = b + static_cast<size_t>(o) * rank;
     float acc[NT];
 #pragma unroll
     for (int i = 0; i < NT; ++i) acc[i] = 0.0f;
     for (int r = 0; r < rank; ++r) {
-        const float bv = br[r];
+        const float bv = __half2float(__ushort_as_half(br[r]));
         if (nt == NT) {
 #pragma unroll
             for (int i = 0; i < NT; ++i) acc[i] += s_tmp[i][r] * bv;
@@ -275,6 +320,19 @@ float* LoopAdapter::up(const std::vector<float>& v, std::string& err) {
     if (cudaMalloc(reinterpret_cast<void**>(&p), v.size() * sizeof(float)) != cudaSuccess) { err = "loop: cudaMalloc failed"; return nullptr; }
     allocs_.push_back(p);
     if (cudaMemcpy(p, v.data(), v.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) { err = "loop: cudaMemcpy failed"; return nullptr; }
+    return p;
+}
+
+uint16_t* LoopAdapter::up_f16(const std::vector<float>& v, std::string& err) {
+    std::vector<uint16_t> h(v.size());
+    for (size_t i = 0; i < v.size(); ++i) {
+        const __half hv = __float2half(v[i]);
+        std::memcpy(&h[i], &hv, 2);
+    }
+    uint16_t* p = nullptr;
+    if (cudaMalloc(reinterpret_cast<void**>(&p), h.size() * sizeof(uint16_t)) != cudaSuccess) { err = "loop: cudaMalloc failed"; return nullptr; }
+    allocs_.push_back(p);
+    if (cudaMemcpy(p, h.data(), h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice) != cudaSuccess) { err = "loop: cudaMemcpy failed"; return nullptr; }
     return p;
 }
 
@@ -338,7 +396,7 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
         if (rank_mix_ > kMaxRank) { err = "loop: mixer rank too large"; return false; }
         for (float& v : w1) v += 1.0f;                           // rms_norm_f32(delta, 1 + norm)
         for (float& v : g) v = 1.0f / (1.0f + std::exp(-v));     // g = sigmoid(gate)
-        mix_[i].norm1 = up(w1, err); mix_[i].a = up(a, err); mix_[i].b = up(b, err); mix_[i].gate = up(g, err);
+        mix_[i].norm1 = up(w1, err); mix_[i].a = up_f16(a, err); mix_[i].b = up_f16(b, err); mix_[i].gate = up(g, err);
         if (!mix_[i].norm1 || !mix_[i].a || !mix_[i].b || !mix_[i].gate) return false;
     }
     auto pair = [&](const std::string& base, Lora& dst) -> bool {
@@ -347,7 +405,7 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
         if (!get(base + "_a.weight", a, &sa) || !get(base + "_b.weight", b, &sb)) return false;
         if (sa.size() != 2 || sb.size() != 2 || sa[0] != sb[1] || sa[0] > kMaxRank || sa[1] != D || sb[0] != D) { err = "loop: bad LoRA shapes for " + base; return false; }
         for (float& v : b) v *= kLoraScale;
-        dst.a = up(a, err); dst.b = up(b, err);
+        dst.a = up_f16(a, err); dst.b = up_f16(b, err);
         dst.in = static_cast<int>(sa[1]); dst.out = static_cast<int>(sb[0]); dst.rank = static_cast<int>(sa[0]);
         return dst.a && dst.b;
     };
@@ -380,12 +438,30 @@ bool LoopAdapter::load(const std::string& path, const std::string& coda, int pas
 
 void LoopAdapter::set_flags(const int* ids, int N, int pos0, cudaStream_t s) {
     if (pos0 == 0 || pos0 <= close_pos_) close_pos_ = INT64_MAX;   // a new sequence, or a rewind to / before the first </think>
+    if (N == 1) {
+        if (close_pos_ == INT64_MAX && ids[0] == kThinkEnd) close_pos_ = static_cast<int64_t>(pos0);
+        const float fv = static_cast<int64_t>(pos0) >= close_pos_ ? 1.0f : 0.0f;
+        k_set_flag1<<<1, 1, 0, s>>>(d_flag_, fv);
+        return;
+    }
     for (int t = 0; t < N; ++t) {
         if (close_pos_ == INT64_MAX && ids[t] == kThinkEnd) close_pos_ = static_cast<int64_t>(pos0) + t;
         h_flag_[t] = static_cast<int64_t>(pos0) + t >= close_pos_ ? 1.0f : 0.0f;
     }
     cudaMemcpyAsync(d_flag_, h_flag_.data(), static_cast<size_t>(N) * sizeof(float), cudaMemcpyHostToDevice, s);
     cudaStreamSynchronize(s);   // h_flag_ is reused by the next call
+}
+
+bool LoopAdapter::has_lora(int kind, int pass, int il) const {
+    if (pass >= 1 && is_core(il)) {
+        const size_t idx = (static_cast<size_t>(pass - 1) * (core_end_ - core_start_) + (il - core_start_)) * 2 + kind;
+        return idx < core_.size() && core_[idx].a != nullptr;
+    }
+    if (pass == 0 && il >= core_end_ && il < core_end_ + coda_n_) {
+        const size_t idx = static_cast<size_t>(il - core_end_) * 2 + kind;
+        return idx < coda_.size() && coda_[idx].a != nullptr;
+    }
+    return false;
 }
 
 void LoopAdapter::mixer(int il, float* h, const float* mprev, int N, cudaStream_t s) {

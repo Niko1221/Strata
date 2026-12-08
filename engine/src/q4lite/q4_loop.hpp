@@ -30,6 +30,7 @@ public:
     int core_start() const { return core_start_; }
     int core_end() const { return core_end_; }
     bool is_core(int il) const { return il >= core_start_ && il < core_end_; }
+    bool has_lora(int kind, int pass, int il) const;
     const std::string& summary() const { return summary_; }
 
     // the after-</think> flags of the N tokens at positions pos0 ..: call once per forward() (before the layers)
@@ -40,8 +41,8 @@ public:
     void lora_add(int kind, int pass, int il, const float* x, float* y, int N, cudaStream_t s);
 
 private:
-    struct Lora { float *a = nullptr, *b = nullptr; int in = 0, out = 0, rank = 0; };
-    struct Mix { float *norm1 = nullptr, *a = nullptr, *b = nullptr, *gate = nullptr; };
+    struct Lora { uint16_t *a = nullptr, *b = nullptr; int in = 0, out = 0, rank = 0; };
+    struct Mix { float *norm1 = nullptr, *gate = nullptr; uint16_t *a = nullptr, *b = nullptr; };
     std::vector<void*> allocs_;
     std::vector<Mix> mix_;                 // [core layer]
     std::vector<Lora> core_;               // [(pass - 1) * core_len + core layer][2]
@@ -54,6 +55,7 @@ private:
     int64_t close_pos_ = INT64_MAX;        // position of the first </think> token of the sequence (INT64_MAX: none yet)
     std::string summary_;
     float* up(const std::vector<float>& v, std::string& err);
+    uint16_t* up_f16(const std::vector<float>& v, std::string& err);
 };
 
 }  // namespace strata::q4lite

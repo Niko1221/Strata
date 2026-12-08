@@ -301,6 +301,7 @@ struct Q4Engine::Impl {
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points (slot 0; the graphs capture the slot's state pointers, so every slot has its own set)
     std::vector<cudaGraphExec_t> gexec_bp;   // Blackwell bit-plane lm_head greedy decode graphs (logits == nullptr)
+    cudaGraphExec_t gexec_loop = nullptr;    // N = 1 Loop decode graph (all passes + coda + f_final)
     // Blackwell sm_120 runtime state (all null/inactive when STRATA_BW_Q4=0)
     gpu::Q8Blk *xr_q8 = nullptr, *act_q8 = nullptr;
     gpu::BwVheadScratch vhead_sc;
@@ -629,7 +630,6 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
-        I.graphs = false;   // the decode graphs know nothing of the extra passes
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
     I.mix = make_mixers();
@@ -705,6 +705,7 @@ void Q4Engine::destroy() {
     I.gexec.clear();
     for (cudaGraphExec_t g : I.gexec_bp) if (g) cudaGraphExecDestroy(g);
     I.gexec_bp.clear();
+    if (I.gexec_loop) { cudaGraphExecDestroy(I.gexec_loop); I.gexec_loop = nullptr; }
     for (size_t k = 1; k < I.slots.size(); ++k) {
         for (cudaGraphExec_t g : I.slots[k].gexec) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec.clear();
@@ -1967,7 +1968,95 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
         return ok;
     }
-    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
+    const bool loop_run_g = I.loop != nullptr && !I.loop_bypass;
+    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager && (!loop_run_g || I.mix->decode_graph_ok());   // the SSD tier syncs the stream at every MoE layer
+    if (graphs && loop_run_g) {
+        // ---- N = 1 Loop decode in ONE captured graph (sync-free set_flags + device pos + all passes + coda + f_final)
+        if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+        if (I.ple && I.has_ple && !ple_collected) {
+            const auto tg1 = std::chrono::steady_clock::now();
+            if (!I.ple->collect(I.ple_uma ? I.ple_uma : I.ple_host.data(), err)) { err = "PLE collect: " + err; return false; }
+            if (!I.ple_uma && !cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
+            g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
+            ple_collected = true;
+        }
+        LoopAdapter& LA = *I.loop;
+        LA.set_flags(ids, 1, pos_, s);
+        if (!I.mix->set_decode_pos(pos_, s, err)) return false;
+        if (!I.gexec_loop) {
+            if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "loop graph begin", err)) return false;
+            bool bok = true;
+            f_embed(s);
+            const size_t hb = static_cast<size_t>(HD) * sizeof(float);
+            static const bool mi_l = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+            auto run_loop_layer = [&](int l, int lp) -> bool {
+                const Layer& Ly = m_->layers[l];
+                if (Ly.ple.present && I.ple) f_ple(l, s);
+                f_hc_read(Ly.hc_attn, true, s);
+                if (Ly.is_full) {
+                    if (!I.mix->attn_decode(l, I.x, I.xr, I.y, s, err)) return false;
+                } else if (!I.mix->gdn(l, I.x, I.xr, 1, pos_, I.y, s, err)) {
+                    return false;
+                }
+                LA.lora_add(0, lp, l, I.x, I.y, 1, s);
+#if defined(STRATA_USE_HIP)
+                const bool fuse_inj_l = !no_fuse && Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, 1) && !I.halo && !gpu::rdna23_hc_on(opt.device);
+                if (!fuse_inj_l) f_inject(s);
+                f_hc_read(Ly.hc_mlp, false, s, fuse_inj_l);
+#else
+                f_inject(s);
+                f_hc_read(Ly.hc_mlp, false, s);
+#endif
+                const bool fuse_mi_l = mi_l && !LA.has_lora(1, lp, l) && Ly.hc_mlp.inject.p;
+                f_moe(l, s, fuse_mi_l);
+                if (!stage_err.empty()) { err = stage_err; return false; }
+                if (!fuse_mi_l) {
+                    LA.lora_add(1, lp, l, I.x, I.y, 1, s);
+                    f_inject(s);
+                }
+                return true;
+            };
+            for (int l = 0; l < LA.core_end() && bok; ++l) {
+                bok = run_loop_layer(l, 0);
+                if (bok && l == LA.core_start() - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            }
+            if (bok) cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            for (int p = 1; p < LA.passes() && bok; ++p) {
+                I.mix->set_pass(p);
+                cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+                for (int l = LA.core_start(); l < LA.core_end() && bok; ++l) {
+                    LA.mixer(l, I.h, I.loop_mprev, 1, s);
+                    bok = run_loop_layer(l, p);
+                }
+                if (bok) cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            }
+            I.mix->set_pass(0);
+            for (int l = LA.core_end(); l < c.n_layers && bok; ++l) bok = run_loop_layer(l, 0);
+            if (bok) f_final(s);
+            cudaGraph_t g = nullptr;
+            cudaError_t e = cudaStreamEndCapture(s, &g);
+            if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("loop graph end: ") + cudaGetErrorString(e); return false; }
+            e = cudaGraphInstantiate(&I.gexec_loop, g, 0);
+            cudaGraphDestroy(g);
+            if (e != cudaSuccess) { err = std::string("loop graph instantiate: ") + cudaGetErrorString(e); return false; }
+        }
+        if (!cu_ok(cudaGraphLaunch(I.gexec_loop, s), "loop graph launch", err)) return false;
+        if (n_logits > 0 && logits) {
+            logits->resize(static_cast<size_t>(n_logits) * c.V);
+            if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
+        }
+        if (n_logits > 0 && argmax_out) {
+            gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
+            if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+        }
+        if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+        I.graph_ready = true;
+        I.gdn_pos_dirty = true;
+        I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[0];
+        pos_ += 1;
+        last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
@@ -2194,7 +2283,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             capture(il, "after_ple", I.h, HD);
         }
         sec("ple");
-        const bool mix_fwht_fused = !loop_run && !opt.capture && !I.seg && !I.batch && !I.win_mode && N > d_gemv_nmax() && N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::g_pf_i8_dense > 0;
+        const bool mix_fwht_fused = !opt.capture && !I.seg && !I.batch && !I.win_mode && N > d_gemv_nmax() && N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::g_pf_i8_dense > 0;
         f_hc_read(Ly.hc_attn, !mix_fwht_fused, s);
         if (I.d_taps && il < 64 && I.tap_slot[il] >= 0) {
             gpu::df2_capture_tap(I.x, I.d_taps, N, D, I.n_taps, I.tap_slot[il], s);
@@ -2209,7 +2298,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
         capture(il, "mixer_y", I.y, D);
         sec(Ly.is_full ? "attn" : "gdn");
+#if defined(STRATA_USE_HIP)
+        const bool fuse_inj_nr = !no_fuse && !opt.capture && D == 2048 && N >= 1 && N <= 65535 &&
+            (N > 16 || (Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && !I.halo && !gpu::rdna23_hc_on(opt.device)));
+#else
         const bool fuse_inj_nr = !no_fuse && !opt.capture && D == 2048 && N > 16 && N <= 65535;
+#endif
         if (!fuse_inj_nr) {
             f_inject(s);
             capture(il, "h_attn", I.h, HD);
@@ -2217,7 +2311,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         f_hc_read(Ly.hc_mlp, false, s, fuse_inj_nr);
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_mi = (!no_fuse || bw::enabled(opt.device)) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p && N <= 65535;
+        const bool fuse_mi = (!no_fuse || bw::enabled(opt.device)) && (!loop_run || !I.loop->has_lora(1, loop_pass, il)) && !opt.capture && Ly.hc_mlp.inject.p && N <= 65535;
         f_moe(il, s, fuse_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output

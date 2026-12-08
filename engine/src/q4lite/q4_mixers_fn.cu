@@ -751,7 +751,7 @@ public:
     // attn() for N = 1 at the device position: capturable (see q4_attn.hpp), the host position argument is gone
     bool attn_decode(int il, const float* x, const float* xr, float* y, cudaStream_t s, std::string& err) override {
         namespace L = strata::ling32::gpu;
-        A& a = attn_[il + base_];
+        A& a = attn_[il + pass_ * nl_ + base_];
         if (!attn_state_present(a.st)) { err = "attn_decode: layer " + std::to_string(il) + " is not an attention layer"; return false; }
         const AttnLayer& W = m_->layers[il % nl_].attn;
         const Q4Cfg& c = m_->cfg;
