@@ -544,26 +544,28 @@ test('Qwen4 Compact on CUDA, Control says the engine has no reader (an older eng
   } finally { await f.native.close(); f.cleanup(); }
 });
 
-test('Qwen4 Compact on AMD (hip) takes Control\x27s word too (the R9700 answered pictures correctly); an unmeasured make (sycl) stays off', async () => {
-  let f = fixture({ q4: { backend: 'hip', images: true } });
-  try {
-    const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
-    assert.equal(row.images, true);
-    const job = await finish(f.native, loadOp(f, { vision: 'yes' }).id);
-    assert.equal(job.state, 'done', job.error);
-    assert.ok(f.saved[0].args.includes('--vision'));
-    assert.equal(f.native.state().instances[0].visionReady, true);
-  } finally { await f.native.close(); f.cleanup(); }
-  f = fixture({ q4: { backend: 'sycl', images: true } });
-  try {
-    const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
-    assert.equal(row.images, false, 'a make nobody measured is not offered pictures');
-    assert.equal(row.imagesCapable, true);
-    const job = await finish(f.native, loadOp(f, { vision: 'yes', visionUnavailable: true }).id);
-    assert.equal(job.state, 'done', job.error);
-    assert.ok(!f.saved[0].args.includes('--vision'));
-    assert.equal(f.native.state().instances[0].visionReady, false);
-  } finally { await f.native.close(); f.cleanup(); }
+test('Qwen4 Compact on AMD (hip): Read pictures is not offered and the start carries no --vision, even when the saved config has it and the load asks for pictures (an AMD user who ticked it in 0.2.28); sycl the same', async () => {
+  /* AMD-CHECK, RX 7900 XT 20 GB, Ultra, rx7900 0.1.76: with --vision the engine reserves card memory for the reader at START (no --vision-reserve-mib on hip): experts on the card 97.3% -> 78.8%, decode 70.3 -> 22.9 tok/s, before any picture is sent. HIP stays as in 0.2.28. */
+  for (const backend of ['hip', 'sycl']) {
+    for (const ask of [{ vision: 'yes' }, { vision: 'cpu' }, {}, { vision: 'no' }]) {
+      const f = fixture({ q4: { backend, images: true } });          // the saved run config of this fixture holds --vision <Vision.strata>, as 0.2.28 wrote it when the person ticked Read pictures
+      try {
+        assert.ok(f.config().args.includes('--vision'), 'the saved config has the reader');
+        const row = (await f.native.refresh(true)).catalog.families[0].sizes[0];
+        assert.equal(row.images, false, `${backend}: the page does not offer Read pictures`);
+        assert.equal(row.imagesCapable, true);
+        const job = await finish(f.native, loadOp(f, ask).id);
+        assert.equal(job.state, 'done', `${backend} ${JSON.stringify(ask)}: ${job.error}`);
+        assert.equal(f.saved.length, 1, 'one start');
+        assert.ok(!f.saved[0].args.includes('--vision'), `${backend} ${JSON.stringify(ask)}: the engine arguments carry no --vision: ${JSON.stringify(f.saved[0].args)}`);
+        assert.ok(!f.saved[0].args.includes('--vision-device') && !f.saved[0].args.includes('--vision-reserve-mib'));
+        assert.equal(f.fetches().length, 0, 'nothing is fetched for pictures');
+        const instance = f.native.state().instances[0];
+        assert.equal(instance.vision, false);
+        assert.equal(instance.visionReady, false);
+      } finally { await f.native.close(); f.cleanup(); }
+    }
+  }
 });
 
 test('a start with the picture reader that the engine stops on is tried once more without it, in plain words, and never fails the load', async () => {

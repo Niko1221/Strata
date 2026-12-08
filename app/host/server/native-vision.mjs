@@ -33,7 +33,7 @@ export function markPictures(catalog,visionReader){
  if(!catalog||!Array.isArray(catalog.families))return catalog;
  return {...catalog,families:catalog.families.map(f=>{
   const builtin=isNativeStrataFamily(f.family);
-  /* A .strata tier reads pictures only where the released engine does it, measured (QWEN4_STRATA_VISION_BACKENDS: cuda and hip, each measured; Intel Arc has no .strata tier yet): Control's `images` says the engine has the reader, this says the app may turn it on for that make of card. A Mac and the GGUF builds are not in the list (they read through their own path). */
+  /* A .strata tier reads pictures only where the released engine does it, measured (QWEN4_STRATA_VISION_BACKENDS: cuda only; hip reads pictures but costs the card its experts at start, see qwen4.mjs): Control's `images` says the engine has the reader, this says the app may turn it on for that make of card. A Mac and the GGUF builds are not in the list (they read through their own path). */
   const blockedBackend=s=>{if(f.family!=='qwen4-35b-a3b'||!['compact','balanced','ultra'].includes(String(s.model??'').toLowerCase()))return false;const b=String(s.qwen4?.backend??'').toLowerCase();return !!b&&b!=='metal'&&QWEN4_STRATA_VISION_BACKENDS[b]!==true;};
   const ready=(s)=>!!s.images&&(builtin||visionReader===true)&&!(f.family==='qwen4-35b-a3b'&&s.qwen4?.engine_images===false)&&!blockedBackend(s);   // Qwen4: only when the engine says it reads pictures (images=1): the catalog's qwen4.engine_images
   const sizes=(f.sizes??[]).map(s=>({...s,imagesCapable:!!s.images,images:ready(s)}));
