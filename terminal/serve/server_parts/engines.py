@@ -1151,6 +1151,51 @@ def pick_hip_devices(devices: list[dict]) -> tuple[list[int] | None, str | None]
     return [best["index"]], None
 
 
+def _norm_hip_card_name(name: str) -> str:
+    """Normalize a GPU display name (or `gpu_cards` entry like `RX 9060 XT|0000:03:00.0`) for OS-to-HIP matching."""
+    n = str(name or "").split("|", 1)[0].strip()
+    for junk in ("NVIDIA GeForce ", "NVIDIA ", "GeForce ", "AMD Radeon ", "AMD ", "Intel(R) ", "Intel "):
+        if n.lower().startswith(junk.lower()):
+            n = n[len(junk):]
+            break
+    n = re.sub(r"\((?:tm|r)\)|[™®]", "", n, flags=re.IGNORECASE)
+    return " ".join(n.lower().split())
+
+
+def map_hip_devices_by_cards(indices: list[int], gpu_cards: dict | None, devices: list[dict]) -> list[int] | None:
+    """Translate OS/UI card indices (Windows WMI/DXGI order in `gpu_cards`) to HIP runtime ordinals from `strata-device --list-devices`.
+    Returns mapped HIP ordinals in the same stage order as `indices`, or None when `gpu_cards` is absent or any selected card cannot be matched."""
+    if not indices or not isinstance(gpu_cards, dict) or not gpu_cards or not devices:
+        return None
+    card_keys: list[tuple[int, str]] = []
+    for k, v in gpu_cards.items():
+        try:
+            card_keys.append((int(str(k).strip()), _norm_hip_card_name(str(v or ""))))
+        except ValueError:
+            continue
+    if not card_keys:
+        return None
+    card_keys.sort(key=lambda item: item[0])
+    dev_names = [(int(d["index"]), _norm_hip_card_name(str(d.get("name") or ""))) for d in devices if "index" in d]
+    used: set[int] = set()
+    os_to_hip: dict[int, int] = {}
+    for os_idx, want in card_keys:
+        if not want:
+            continue
+        exact = [hip_idx for hip_idx, dn in dev_names if hip_idx not in used and dn == want]
+        if exact:
+            os_to_hip[os_idx] = exact[0]
+            used.add(exact[0])
+            continue
+        sub = [hip_idx for hip_idx, dn in dev_names if hip_idx not in used and dn and (want in dn or dn in want)]
+        if len(sub) == 1:
+            os_to_hip[os_idx] = sub[0]
+            used.add(sub[0])
+    if not all(i in os_to_hip for i in indices):
+        return None
+    return [os_to_hip[i] for i in indices]
+
+
 def parallel_slots(cfg: dict) -> int:
     """How many batch slots the config asks for (0 = none): the args' own --batch/--slots/--parallel, else "parallel"."""
     args = list(cfg.get("args") or [])
