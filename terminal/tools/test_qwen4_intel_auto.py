@@ -212,6 +212,31 @@ class NamedDrafterNeedsTheBuildOnTheCard(unittest.TestCase):
         self.assertEqual(qwen4_fit.mtp_mode_resolved("on", 31.79, True, "UD-Q6_K_XL", None, "sycl"), "on")             # a shared-memory pool: not judged here
 
 
+class NoKvResidentOnIntel(unittest.TestCase):
+    """GATE-INTEL (B70, 0.1.78 engine, UD-Q4_K_XL, 4K prompt, 64 greedy tokens): the default `--kv-resident 32768` at 128K changes the answer from the first token (0/64 against the 20K reference) and decodes 15%
+    slower (137 against 161 tok/s); the same 128K and 64K starts without it are 64/64.  Intel Arc gets no --kv-resident from setup; CUDA, HIP and Metal keep it."""
+
+    def test_the_function(self):
+        self.assertEqual(F.kv_resident_args(24, 64, 131072), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="cuda"), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="hip"), ["--kv-resident", "32768"])
+        self.assertEqual(F.kv_resident_args(24, 64, 131072, backend="sycl"), [])
+        self.assertEqual(F.kv_resident_args(31.79, 64, 131072, kv="int8", backend="SYCL"), [])
+
+    def test_the_run_config_arguments(self):
+        for be in ("cuda", "hip", "metal", None):                      # the other backends write what they wrote before (the identity run compares the bytes)
+            args = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/m/pack", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=24.0, ram_gb=64.0, backend=be)
+            self.assertEqual(args[args.index("--kv-resident") + 1] if "--kv-resident" in args else None, "32768", be)
+        cuda =F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/m/pack", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=24.0, ram_gb=64.0, backend="cuda")
+        self.assertIn("--kv-resident", cuda)
+        sycl = F.gguf_engine_args("/m/trunk40.gguf", "/m/shard2.gguf", pack="/m/pack", profile="/m/profile.bin", ctx=131072, kv="int8", vram_gb=31.79, ram_gb=64.0, backend="sycl")
+        self.assertNotIn("--kv-resident", sycl)
+        self.assertIn("--max-context", sycl)
+        self.assertEqual(sycl[sycl.index("--max-context") + 1], "131072")
+        tier = F.engine_args("/m/Qwen4-35B-A3B-Compact.strata", ple="/m/ple.gguf", ctx=131072, device=0, kv="int8", backend="sycl")
+        self.assertNotIn("--kv-resident", tier)
+
+
 class Q2KXLisIntelOnly(unittest.TestCase):
     def test_hidden_everywhere_but_sycl(self):
         for be in ("cuda", "hip", "metal", None):
