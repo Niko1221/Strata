@@ -118,6 +118,46 @@ inline int i8_tile_volta(int two_block_tile, int64_t avg, bool h_ok) { return h_
 /// STRATA_I8_SM70 read as a state (1 / 0 / -1 not set): the Volta tile rule above and the global grid are on unless it is 0.
 inline bool i8_volta_rule_on(int state) { return state != 0; }
 
+// Tile 6 (src/kernels/cuda/i8t_ampere.cuh: the int8 products on the m16n8k32 tensor cores, bit-identical output) runs only in the configurations it was measured in: an
+// sm_86 card (RTX 3090), the Qwen4-35B-A3B expert format pairs of i8t_pair at its shape (n_embd 2048, n_ff 512; the q4_lite build, whose compiled geometry is
+// 256 experts / top 8), in the q4_lite CUDA build with the q4_opt changes on (strata/core/q4_opt.hpp: STRATA_Q4_OPT defined, not 0 at run time).
+// On request only (STRATA_I8_MMA=1); anywhere else, and with the switch unset, the stock tiles run.
+inline constexpr int64_t kI8tEmbd = 2048, kI8tFf = 512;
+/// entries an expert a launch needs on average before tile 6 takes it (below that the dp4a tiles are as fast)
+inline constexpr int64_t kI8tMinAvg = 24;
+/// The expert format pairs tile 6 was measured on, both projections.
+struct I8tPair { int gu, d; };
+inline constexpr I8tPair kI8tPairs[] = {
+    {23, 12},   // UD-IQ4_XS: IQ4_XS gate/up, Q4_K down
+    {12, 12},   // ggml-org Q4_K_M, 20 of its 40 layers: Q4_K gate/up and down
+    {12, 14},   // ggml-org Q4_K_M, the other 20: Q4_K gate/up, Q6_K down (its two-scale form)
+    {12, 13},   // Unsloth UD-Q4_K_XL: Q4_K gate/up, Q5_K down
+    {13, 14},   // Unsloth UD-Q4_K_XL: Q5_K gate/up, Q6_K down
+    {21, 12},   // Unsloth UD-Q3_K_XL: IQ3_S gate/up, Q4_K down
+    {14, 14},   // Unsloth UD-Q5_K_XL: Q6_K gate/up and down (the two-scale form on both)
+};
+constexpr bool i8t_pair(int gu_type, int d_type) {
+    for (const I8tPair& p : kI8tPairs)
+        if (p.gu == gu_type && p.d == d_type) return true;
+    return false;
+}
+/// The formats kI8tPairs names, per projection: the only tile-6 instances compiled (i8_launch).
+constexpr bool i8t_built(int type, bool gate_up) {
+    for (const I8tPair& p : kI8tPairs)
+        if ((gate_up ? p.gu : p.d) == type) return true;
+    return false;
+}
+/// A compute capability 8.6 card that emulates no other one (`cc` = strata::cc_of(major, minor)).
+inline bool i8t_card(int major, int minor, int cc) { return major == 8 && minor == 6 && cc == 86; }
+/// `sm86` i8t_card, with sm_80+ code in the binary (HIP never); `q4_opt` strata::core::q4_opt_enabled().  The q4_lite build fixes the expert count (256, top 8).
+inline bool i8t_allowed(bool sm86, int gu_type, int d_type, int64_t n_embd, int64_t n_ff, bool q4_opt) {
+    return sm86 && q4_opt && i8t_pair(gu_type, d_type) && n_embd == kI8tEmbd && n_ff == kI8tFf;
+}
+/// STRATA_I8_MMA: on only when it starts with 1.
+inline bool i8t_switch_on(const char* v) { return v != nullptr && v[0] == '1'; }
+/// The pick with the switch `on`: from kI8tMinAvg entries an expert (`avg`); STRATA_I8_TM (`tm_req`, 0 not set) = 6 drops that floor, another tile keeps it out.
+inline bool i8t_takes(bool on, bool allowed, int tm_req, int64_t avg) { return on && allowed && (tm_req > 0 ? tm_req == 6 : avg >= kI8tMinAvg); }
+
 // The Tesla P100 (compute capability 6.0) in a build without MMQ.  There the build WITH MMQ takes the FP16 prompt path by default (prefill.cpp gp100_fp16_default: GP100 has no
 // dp4a), so the unset-switch int8 default of a build without MMQ (i8_switch_effective) must not replace it where the int8 kernel loses to it.  Measured on the P100 (OUT build,
 // prompt read ms int8 / FP16, par/RESULTS-P100-GATE.md): 300 0.874, 600 0.865, 1,000 0.844, then 1,200 1.196, 1,500 1.142, 2,048 1.085, 8,192 1.081: the step sits at the chunk size from

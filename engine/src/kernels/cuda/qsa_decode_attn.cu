@@ -1,6 +1,8 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/rdna23_opt.hpp"
+#include "strata/core/q4_opt.hpp"   // STRATA_ATTN_PF's gate
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -649,7 +651,7 @@ __device__ __forceinline__ float load_v1(const QsaAttnPools& p, long long row, i
     }
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VC_ = 4>
 __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ q, const QsaAttnPools& p,
                                                       const int32_t* __restrict__ ids,
                                                       const int32_t* __restrict__ step, int n_kv_heads,
@@ -776,6 +778,22 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
         fold_cell<G>(acc, spt[c], v);
     };
     int c = 0;
+    if constexpr (VC_ > 4) {
+        // STRATA_ATTN_PF (sm_86): VC_ cells' V loads in flight together, then folded one by one in ascending
+        // order - the same sums as the four-cell loop below, with a quarter of its waits for memory
+        for (; c + VC_ <= n_here; c += VC_) {
+            long long r[VC_];
+            long long any = 0;
+#pragma unroll
+            for (int j = 0; j < VC_; ++j) { r[j] = srow[c + j]; any |= r[j]; }
+            if (any < 0) break;
+            float v[VC_];
+#pragma unroll
+            for (int j = 0; j < VC_; ++j) v[j] = load_v1<KV_MODE>(p, r[j], t);
+#pragma unroll
+            for (int j = 0; j < VC_; ++j) fold(c + j, v[j]);
+        }
+    }
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
     for (; c + 4 <= n_here; c += 4) {
@@ -796,7 +814,7 @@ __device__ __forceinline__ void attn_chunk_pre75_body(const float* __restrict__ 
     for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
 }
 
-template <int KV_MODE, int NC_ = 2, bool DPP_ = false>
+template <int KV_MODE, int NC_ = 2, bool DPP_ = false, int VC_ = 4>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* __restrict__ q, QsaAttnPools p,
                                                                    const int32_t* __restrict__ ids,
                                                                    const int32_t* __restrict__ step, int n_kv_heads,
@@ -805,8 +823,17 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
                                                                    float* __restrict__ part_m,
                                                                    float* __restrict__ part_l, int n_chunks,
                                                                    int cap = 0, long long scratch_stride = 0) {
-    attn_chunk_pre75_body<KV_MODE, NC_, DPP_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
-                                              n_chunks, cap, scratch_stride);
+#if defined(__CUDA_ARCH__) && !defined(__HIPCC__)
+    // STRATA_ATTN_PF's instance (VC_ != 4) is launched on sm_86 in the q4_lite build only: its body is compiled for that alone
+    // (at 247 registers it would spill elsewhere)
+    if constexpr (VC_ != 4) {
+#if __CUDA_ARCH__ != 860 || !defined(STRATA_Q4_OPT)
+        return;
+#endif
+    }
+#endif
+    attn_chunk_pre75_body<KV_MODE, NC_, DPP_, VC_>(q, p, ids, step, n_kv_heads, page_size, scale, part_acc, part_m, part_l,
+                                                   n_chunks, cap, scratch_stride);
 }
 
 // Multi-slot batched form of attn_chunk_kernel_pre75: query blockIdx.z attends over ps.p[blockIdx.z]
@@ -1070,6 +1097,33 @@ bool pre75_attn() {
 #endif
 
 #if defined(STRATA_ATTN_PRE75_BUILT)
+bool attn_pf_dev() {   // the current card runs the STRATA_ATTN_PF kernels: a CUDA sm_86 device, the q4_lite build and sm_86 code in the binary
+#if defined(__HIPCC__) || !defined(STRATA_Q4_OPT)
+    return false;
+#else
+    static strata::core::PerDeviceFlag<> flag;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    return flag.get(dev, [](int d) {
+        int ma = 0, mi = 0;
+        cudaFuncAttributes fa{};
+        const bool ok = cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mi, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && ma == 8 && mi == 6 &&
+                        cudaFuncGetAttributes(&fa, (const void*) attn_chunk_kernel_pre75<1, 8, false, 16>) == cudaSuccess &&
+                        fa.ptxVersion == 86;   // (a compute_80 PTX JIT reads binaryVersion 86, with the empty body)
+        if (!ok) (void) cudaGetLastError();
+        return ok;
+    });
+#endif
+}
+// STRATA_ATTN_PF=1 (opt-in, the q4_lite build; see launch_chunks_batch)
+[[maybe_unused]] bool attn_pf_on() {   // (no caller on HIP) per device: a layer split can mix cards
+    static const bool env = [] {
+        const char* v = std::getenv("STRATA_ATTN_PF");
+        return v != nullptr && std::atoi(v) != 0 && strata::core::q4_opt_enabled();
+    }();
+    return env && attn_pf_dev();
+}
 // Opt-in (default OFF): unlock batched multi-slot / multi-row pre75 attention when STRATA_ATTN_DAILY=1 / pre75_attn()
 // is active. Explicit STRATA_ATTN_PRE75_SLOTS=0/1 wins; otherwise follows STRATA_BATCH_QSA_STREAM_OPT or STRATA_QSA_ATTN_BATCH64=1.
 bool pre75_slots_on() {
@@ -1194,6 +1248,15 @@ void launch_chunks_batch(const float* q, const QsaAttnPools& pools, const int32_
         launch_pdl(attn_chunk_q8_v3_kernel, grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
                    (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
+#endif
+#if defined(STRATA_ATTN_PRE75_BUILT) && !defined(__HIPCC__)
+    // STRATA_ATTN_PF (INT8 pools on PR #540's kernel): more K cells a score step (NC) and more V loads in flight (VC),
+    // the same expressions in the same order.  Tried and dropped: all 64 V values loaded before the scores (20.0 us against
+    // 12.8, RTX 3090).  The parity harness names this form as kernel 2.
+    if (kv_mode == 1 && ((kernel < 0 && pre && attn_pf_on()) || kernel == 2)) {
+        attn_chunk_kernel_pre75<1, 8, false, 16><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv,
+            (int) s.page_size, scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
+    } else
 #endif
     if (kv_mode == 3)
         launch_pdl(STRATA_ATTN_CHUNK_SEL(3, pre), grid, dim3(THREADS), 0, st, q, pools, ids, steps, (int) s.n_head_kv,
@@ -1483,6 +1546,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     }
 }
 
+bool qsa_decode_attn_pf_built() {
+#if defined(STRATA_ATTN_PRE75_BUILT)
+    return attn_pf_dev();
+#else
+    return false;
+#endif
+}
 // qsa_merge_daily_parity: qsa_decode_attn_batch's two passes apart, the chunk kernel and the merge named by the
 // arguments (never the environment), so the Daily's kernels and upstream's can be run on the same inputs and the
 // outputs compared bit for bit.  The engine never calls these.
@@ -1490,7 +1560,8 @@ void qsa_decode_attn_chunks_only(const float* q, const QsaAttnPools& pools, cons
                                  int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk,
                                  void* stream) {
     if (n_q <= 0 || n_q > 65535 || s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch ||
-        !q || !ids || !steps || !pools.page_table || (daily_chunk != 0 && daily_chunk != 1)) {
+        !q || !ids || !steps || !pools.page_table || daily_chunk < 0 || daily_chunk > 2 ||
+        (daily_chunk == 2 && (!qsa_decode_attn_pf_built() || pools.k_q == nullptr || pools.k_q4 != nullptr || pools.v_q4 != nullptr))) {
         std::fprintf(stderr, "qsa_decode_attn_chunks_only: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

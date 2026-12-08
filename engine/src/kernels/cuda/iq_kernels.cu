@@ -8,6 +8,7 @@
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/core/q4_opt.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/halo_q4.hpp"
@@ -7391,6 +7392,39 @@ bool native_expert_i8_put_record(void* dst, const void* src, size_t bytes, void*
     return cudaGetLastError() == cudaSuccess;
 }
 
+// the current device is sm_86 and runs tile 6 from sm_80+ code (compute_75 PTX holds a trap in its place)
+bool i8t_sm86() {
+#ifndef I8T_BUILT   // (i8_expert.cuh: the q4_lite CUDA build only)
+    return false;
+#else
+    static strata::core::PerDeviceFlag<> yes;
+    int dev = -1;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    return yes.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        cudaFuncAttributes fa{};
+        const auto ok = [](cudaError_t e) { if (e != cudaSuccess) cudaGetLastError(); return e == cudaSuccess; };   // (clears a failed query's own error only)
+        return ok(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d)) &&
+               ok(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d)) &&
+               strata::kernels::i8t_card(major, minor, strata::cc_of(major, minor)) &&
+               ok(cudaFuncGetAttributes(&fa, i8t_kernel<12, false>)) && fa.ptxVersion >= 80;
+    });
+#endif
+}
+// Does tile 6 (i8t_ampere.cuh; bit-identical output) take this launch?  STRATA_I8_MMA=1 only (i8_expert_rule.hpp); unset: no device probe, the stock tiles.
+bool i8t_pick(const NativeExpertLayout& L, int tm_req, int64_t avg) {
+    const bool on = strata::kernels::i8t_switch_on(std::getenv("STRATA_I8_MMA"));
+    if (!on) return false;
+    const bool allowed = strata::kernels::i8t_allowed(i8t_sm86(), L.gu_type, L.d_type, L.n_embd, L.n_ff, strata::core::q4_opt_enabled());
+    if (!allowed) {   // asked for outside its measured configuration: the stock tile, said once
+        static std::atomic<bool> said_no{false};
+        if (!said_no.exchange(true))
+            std::fprintf(stderr, "strata i8: tile 6 runs only in its measured configuration (sm_86, the measured expert format pairs at 2048 x 512, the q4_lite build with "
+                                 "sm_80+ code and STRATA_Q4_OPT on); here gate/up %d, down %d at %lld x %lld take the stock tile\n", L.gu_type, L.d_type, (long long) L.n_embd, (long long) L.n_ff);
+    }
+    return strata::kernels::i8t_takes(on, allowed, tm_req, avg);
+}
+
 void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
                       const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1,
                       void* scratch, float* out, void* stream) {
@@ -7423,9 +7457,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const bool h_ok = vo.on && i8h_type(L.gu_type) && i8h_type(L.d_type) && L.n_ff % 32 == 0 && L.n_embd % 64 == 0;
 #endif
     if (tm == 5 && !h_ok) tm = 4;
+    const bool t6 = i8t_pick(L, tm_set ? tm : 0, avg);
     const bool rdna23_t8 = strata::core::rdna23_active() && b_ok &&
                            i8_smem_bytes(L.gu_type, L.d_type, 8) <= i8_smem_limit();
     if (tm != 5) tm = tm <= 2 ? 2 : tm == 3 ? 3 : tm >= 8 && b_ok && ((i8_tile8_type(L.gu_type) && i8_tile8_type(L.d_type)) || rdna23_t8) ? 8 : 4;
+    if (t6) tm = 6;
     // Volta (i8_expert_rule.hpp, i8_tile_two_blocks): the big-grid formats read their grid from global memory, and the pick is lowered to the largest tile that keeps two blocks
     // per multiprocessor (a tile set by STRATA_I8_TM is kept; STRATA_I8_SM70=0 turns both off)
     bool gg = vo.on && i8_gg_type(L.gu_type);
@@ -7436,7 +7472,7 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     const auto fitting_tile = [&](bool global_grid) {
         int t = tm;
         while (t > 2 && i8_smem_bytes(L.gu_type, L.d_type, t, global_grid) > smem_limit)
-            t = t == 8 || t == 5 ? 4 : t - 1;
+            t = t == 8 || t == 5 || t == 6 ? 4 : t - 1;
         return t;
     };
     const int stock_tile = fitting_tile(gg);
@@ -7452,7 +7488,11 @@ void native_expert_i8(const NativeExpertLayout& L, const unsigned long long* grp
     } else {
         tm = stock_tile;
     }
-    const int bm = tm == 8 ? 128 : tm == 5 ? 64 : 16 * tm;
+    const int bm = tm == 8 ? 128 : tm == 5 || tm == 6 ? 64 : 16 * tm;
+    if (tm == 6) {   // once per process: the log names the form (the gates read it)
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true)) std::fprintf(stderr, "strata i8: prompt experts on the int8 tensor-core form (tile 6; bit-identical to the dp4a tiles)\n");
+    }
     i8_tiles_kernel<<<1, 256, 0, s>>>(grp_start, n_groups, bm, tile_off);
     I8Args a{grp_ptr, grp_start, n_groups, tile_off, ent_tok, ent_dst, (const block_q8_1*) x_q8_1, hq, out, L,
              cap_entries / bm + cap_groups, i8_env_int("STRATA_I8_BISECT", 0), i8_n8_takes(i8_switch_parse(std::getenv("STRATA_I8_N8")), tm), gg};   // 8-entry slices: tile 2 by default, 2-4 with STRATA_I8_N8=1, none with 0
@@ -7564,8 +7604,11 @@ bool native_expert_sh9_supported(int gu_type, int d_type, int64_t n_embd, int64_
         }
     }
     if (dev_cc < 75) return false;   // kernel bodies are guarded for __CUDA_ARCH__ >= 750 (Pascal/Volta safe)
-    return n_embd == 2048 && n_ff == 512 && moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) &&
-           !g_grouped_v1 && exp_mode() == 8 && gu_nt512() && g_exp_phase == 0;
+    // UD-IQ4_XS (IQ4_XS gate/up, Q4_K down): sm_86 only, and no card takes it by default (STRATA_MOE_SH9=1).  Its routed
+    // kernels have 8 warps a block there; the 16-warp blocks here give the same bits (native_grouped_parity).
+    const bool iq4_xs_86 = dev_cc == 86 && gu_type == 23 && d_type == 12 && strata::core::q4_opt_enabled();
+    return n_embd == 2048 && n_ff == 512 && (iq4_xs_86 || (moe_sh9_type_ok(gu_type) && moe_sh9_type_ok(d_type) && gu_nt512())) &&
+           !g_grouped_v1 && exp_mode() == 8 && g_exp_phase == 0;
 #else
     (void) gu_type; (void) d_type; (void) n_embd; (void) n_ff;
     return false;
@@ -7597,6 +7640,7 @@ bool native_expert_grouped_sh9(const NativeExpertLayout& L, const unsigned long 
     switch (L.gu_type) {
         case 8:  launch_pdl(native_gu_fused_sh9_kernel<8>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
         case 12: launch_pdl(native_gu_fused_sh9_kernel<12>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
+        case 23: launch_pdl(native_gu_fused_sh9_kernel<23>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;   // IQ4_XS
         case 13: launch_pdl(native_gu_fused_sh9_kernel<13>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;
 #ifdef STRATA_Q6K_EXPERTS
         case 14: launch_pdl(native_gu_fused_sh9_kernel<14>, gl_gu, dim3(512), sh_gu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, sh_g, sh_u, sh_hq_p, sh_ntok); break;

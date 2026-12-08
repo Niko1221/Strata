@@ -410,7 +410,7 @@ void check_moe_sh9(cudaStream_t s, std::mt19937& rng, bool do_bench) {
 #ifdef STRATA_Q6K_EXPERTS
         {13, 14}, {12, 14}, {14, 14},
 #endif
-        {13, 13}, {8, 8},
+        {13, 13}, {8, 8}, {23, 12},
     };
     const int n_embd = 2048, n_ff = 512, cap_groups = 64, cap_entries = 64;
     std::uniform_real_distribution<float> u(-0.5f, 0.5f);

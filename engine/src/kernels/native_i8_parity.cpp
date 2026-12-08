@@ -10,6 +10,9 @@
 // maps to are untouched (the NaN pattern is still there), and three runs of the same call give the same bits (the tile order never changes a sum).
 // Every gate/up format of the kernel with both down formats; groups of 0, 1, 31..33, 47..49, 63..65 and 130 entries (zero-entry groups too),
 // the three tile sizes (STRATA_I8_TM = 2, 3, 4), scattered destinations, random tokens, stale scratch.
+#include "strata/core/emulate.hpp"
+#include "strata/core/q4_opt.hpp"
+#include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <cuda_runtime.h>
@@ -29,6 +32,7 @@ namespace k = strata::kernels;
 namespace {
 
 int g_fail = 0, g_run = 0, g_skipped = 0;
+int g_tile6_skipped = 0;
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -397,6 +401,41 @@ void check(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& 
     g_fail += bad;
 }
 
+// Tile 6 (i8t_ampere.cuh) against tile 4: the same bits for every format pair it is built for, at its shape.  Where it may not run (not sm_86, not the q4_lite
+// build) the call takes the stock tile and says so in native_expert_i8_last_launch: the rows are skipped.  On an sm_86 card in the q4_lite build that is a failure,
+// a binary without sm_80+ code included.
+void check_tile6(int gu, int dt, cudaStream_t s, std::mt19937& rng) {
+    set_env("STRATA_I8_SMEM_LIMIT", "0");
+    set_env("STRATA_I8_N8", "0");
+    set_env("STRATA_I8_MMA", "1");
+    if (!k::native_expert_i8_supported(k::native_expert_layout(gu, dt, 2048, 512))) { g_tile6_skipped++; return; }
+    Setup S(gu, dt, 2048, 512, 40, 8, 12, rng, s);
+    int dev = 0, mj = 0, mn = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev);
+    cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev);
+    const bool must_run = k::i8t_allowed(k::i8t_card(mj, mn, strata::cc_of(mj, mn)), gu, dt, 2048, 512, strata::core::q4_opt_enabled());
+    int calls = 0, bad = 0;
+    for (const int base : {0, 9})
+        for (const auto& sizes : std::vector<std::vector<int>>{{1, 0, 31, 32, 33}, {47, 48, 49, 0, 63, 64}, {65, 130, 5}, {200, 5, 63, 0, 33}, {311}}) {
+            S.plan_sizes(sizes, base, rng, s);   // (at most 320 entries, S.cap)
+            set_env("STRATA_I8_TM", "4");
+            const auto a = S.result(true, 0x00, s);
+            set_env("STRATA_I8_TM", "6");
+            const auto b = S.result(true, 0x7F, s);
+            if (k::native_expert_i8_last_launch().tile != 6) {
+                if (must_run) { std::printf("%-8s/%-7s  2048 x  512  tile 6 did not run on an sm_86 card  FAIL\n", name_of(gu), name_of(dt)); ++g_fail; return; }
+                std::printf("%-8s/%-7s  2048 x  512  tile 6 skipped: it does not run on this device or in this build\n", name_of(gu), name_of(dt));
+                g_tile6_skipped++;
+                return;
+            }
+            ++calls;
+            if (hash_bits(a) != hash_bits(b)) { std::printf("  tile 6 base %d: not tile 4's bits  FAIL\n", base); ++bad; }
+        }
+    std::printf("%-8s/%-7s  2048 x  512  tile 6, %d calls: %s\n", name_of(gu), name_of(dt), calls, bad ? "FAIL" : "tile 4's bits");
+    g_fail += bad;
+}
+
 }  // namespace
 
 int main() {
@@ -447,6 +486,8 @@ int main() {
         check(pr.first, pr.second, 512, 256, s, rng);
         check(pr.first, pr.second, 2048, 512, s, rng);
     }
+    for (const auto& p : k::kI8tPairs) check_tile6(p.gu, p.d, s, rng);
+    if (g_tile6_skipped) std::printf("native_i8_parity: tile 6 not checked (%d pairs skipped)\n", g_tile6_skipped);
     if (g_run == 0) { std::printf("native_i8_parity: nothing ran (%d skipped: not covered on this device)\n", g_skipped); return 77; }
     if (g_skipped) std::printf("native_i8_parity: %d format rows skipped: not covered on this device\n", g_skipped);
     std::printf("native_i8_parity: %s\n", g_fail ? "FAILED" : "all ok");

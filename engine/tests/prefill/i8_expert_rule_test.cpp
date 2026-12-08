@@ -194,6 +194,28 @@ int main() {
         CHECK(i8_tile_volta(3, 508, false) == 3);
         CHECK(i8_tile_volta(2, 40, true) == 2);
     }
+    {
+        // tile 6: only the measured configurations (sm_86, the 7 measured format pairs at 2048 x 512, the q4_lite build with STRATA_Q4_OPT on), and only with STRATA_I8_MMA=1
+        CHECK(i8t_allowed(true, 23, 12, 2048, 512, true));        // UD-IQ4_XS: IQ4_XS / Q4_K
+        CHECK(i8t_allowed(true, 12, 12, 2048, 512, true) && i8t_allowed(true, 12, 14, 2048, 512, true));   // Q4_K_M: Q4_K / Q4_K, Q4_K / Q6_K
+        CHECK(i8t_allowed(true, 12, 13, 2048, 512, true) && i8t_allowed(true, 13, 14, 2048, 512, true));   // UD-Q4_K_XL: Q4_K / Q5_K, Q5_K / Q6_K
+        CHECK(i8t_allowed(true, 21, 12, 2048, 512, true) && i8t_allowed(true, 14, 14, 2048, 512, true));   // UD-Q3_K_XL: IQ3_S / Q4_K; UD-Q5_K_XL: Q6_K / Q6_K
+        CHECK(!i8t_allowed(false, 23, 12, 2048, 512, true));      // sm_80 / sm_89 / sm_120, below sm_80, HIP
+        CHECK(!i8t_allowed(true, 23, 12, 2048, 512, false));      // another build, or STRATA_Q4_OPT=0
+        CHECK(!i8t_allowed(true, 12, 8, 2048, 512, true));        // an unmeasured pair: Q4_K / Q8_0
+        CHECK(!i8t_allowed(true, 13, 13, 2048, 512, true));       // an unmeasured pair: Q5_K / Q5_K
+        CHECK(!i8t_allowed(true, 23, 8, 2048, 512, true));        // UD-IQ4_XS's Q8_0 downs elsewhere
+        CHECK(!i8t_allowed(true, 21, 20, 2048, 512, true));       // the IQ3_S / IQ4_NL packs
+        CHECK(!i8t_allowed(true, 23, 12, 2560, 640, true));       // the same formats at Flash-Next's shape
+        CHECK(!i8t_allowed(true, 23, 12, 2048, 768, true));
+        CHECK(!i8t_allowed(true, 14, 12, 2048, 512, true) && !i8t_allowed(true, 18, 12, 2048, 512, true));   // Q6_K / Q4_K, IQ3_XXS / Q4_K
+        CHECK(i8t_built(23, true) && !i8t_built(23, false) && i8t_built(14, true) && i8t_built(14, false) && !i8t_built(18, true) && !i8t_built(8, false));
+        CHECK(i8t_card(8, 6, 86) && !i8t_card(8, 6, 75) && !i8t_card(8, 9, 86) && !i8t_card(8, 0, 80));   // no emulated card, either way
+        CHECK(!i8t_switch_on(nullptr) && !i8t_switch_on("") && !i8t_switch_on("0") && i8t_switch_on("1"));
+        CHECK(i8t_takes(true, true, 0, kI8tMinAvg) && !i8t_takes(true, true, 0, kI8tMinAvg - 1));   // =1: from kI8tMinAvg entries
+        CHECK(i8t_takes(true, true, 6, 1) && !i8t_takes(true, true, 4, 4096));                      // STRATA_I8_TM=6 drops the floor, another tile keeps it out
+        for (int tm : {0, 4, 6}) CHECK(!i8t_takes(false, true, tm, 4096) && !i8t_takes(true, false, tm, 4096));   // switch off, or outside: never
+    }
     if (failed) {
         std::fprintf(stderr, "i8_expert_rule_test: %d check(s) failed\n", failed);
         return 1;
