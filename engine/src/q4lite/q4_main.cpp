@@ -35,6 +35,7 @@
 #include "q4_moe_cpu_rdna23.hpp"
 #include "q4_specmoeoff.hpp"
 #include "strata/core/rdna23_opt.hpp"
+#include "strata/kernels/qsa_select.hpp"
 #include "q4_halo.hpp"
 
 #ifdef _WIN32
@@ -93,7 +94,7 @@ struct Opts {
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, spec = 2, kv_format = 0;
 #endif
     bool chunk_set = false;   // --chunk / --max-tokens given: the card-size default below does not apply
-    bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false;
+    bool spec_host = false, spec_eager = false, info = false, version = false, capture = false, nan_check = true, profile = false, qsa_lsa = false;
     // --serve (q4_serve.hpp) and the flags of features that are not built yet (accepted, ignored, noted on stderr)
     bool serve = false;
     std::string eos_csv, bench_win;
@@ -236,6 +237,7 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
         else if (a == "--profile") o.profile = true;
+        else if (a == "--qsa-lsa") o.qsa_lsa = true;
         else if (a == "--version") o.version = true;
         else if (a == "--features") o.features = true;
         else if (a == "--mtp-q4-selftest") o.mtp_q4_selftest = true;
@@ -314,6 +316,7 @@ int main(int argc, char** argv) {
 #endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
+    if (o.qsa_lsa) strata::kernels::qsa_ward_lsa_set(true);
     if (o.rdna23_selftest || (gpu::rdna23_master_enabled() && std::getenv("STRATA_RDNA23_SELFTEST") && std::getenv("STRATA_RDNA23_SELFTEST")[0] == '1')) {   // the variable only with STRATA_RDNA23=1 (a server with it set must not exit)
         std::string rep;
         const bool ok = cpu::rdna23_cpu_moe_selftest(rep);

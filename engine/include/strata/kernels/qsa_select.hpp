@@ -155,4 +155,35 @@ bool qsa_block_select_lsa(const float* pooled, const float* dead, const float* q
                           int64_t nq, int64_t max_blocks, int64_t cap, const QsaShapes& s, int32_t* ids,
                           void* stream, int64_t active_blocks, void* scratch = nullptr, uint64_t scratch_bytes = 0);
 
+/// PR 3.3 (--qsa-lsa / STRATA_QSA_WARD_LSA): Opt-in Semantic Mutual-NN Ward Clustering.
+/// Explicitly opt-in ONLY (default OFF even under STRATA_Q4_ARCH=1; disabled in EXACT mode).
+/// Every completed 512-token window (128 4-token blocks) merges mutual-NN blocks via parallel Ward clustering
+/// into 64 BF16 semantic centroids (max 8 blocks/centroid), keeping the first 4 sink blocks and most recent
+/// 512 tokens (128 blocks) exact.
+inline constexpr int kWardWinBlocks = 128;      // 512 tokens per completed window
+inline constexpr int kWardCentroids = 64;       // 64 BF16 semantic centroids per window
+inline constexpr int kWardMaxMembers = 8;       // max 8 blocks per centroid
+inline constexpr int kWardSinkBlocks = 4;       // first 4 blocks kept exact (never merged)
+inline constexpr int kWardExactTailBlocks = 128; // most recent 512 tokens kept exact
+
+struct QsaWardState {
+    uint16_t* centroids = nullptr;     // BF16 [max_wins * 64][128]
+    int32_t* members = nullptr;        // [max_wins * 64][8] member block IDs (-1 unused)
+    uint8_t* member_cnt = nullptr;     // [max_wins * 64] count 1..8
+    int32_t* clustered_wins = nullptr; // [1] device count of clustered windows
+    int max_wins = 0;
+};
+
+bool qsa_ward_lsa_enabled();
+void qsa_ward_lsa_set(bool on);
+uint64_t qsa_ward_state_bytes(int max_ctx);
+bool qsa_ward_state_assign(int max_ctx, void* base, QsaWardState& out);
+void qsa_ward_state_reset(const QsaWardState& st, void* stream);
+void qsa_ward_cluster_range(const float* ix_pooled, int n_blocks_completed, const QsaWardState& st, void* stream);
+void qsa_ward_cluster_dev_step(const float* ix_pooled, const int32_t* d_step, const QsaWardState& st, void* stream);
+bool qsa_block_select_ward_lsa(const QsaWardState& ward, const float* ix_pooled, const float* dead,
+                               const float* q_idx, const int32_t* steps, int64_t nq, int64_t max_blocks,
+                               int64_t cap, const QsaShapes& s, int32_t* ids, void* stream,
+                               int64_t active_blocks = -1);
+
 }  // namespace strata::kernels

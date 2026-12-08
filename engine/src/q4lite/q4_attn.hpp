@@ -23,6 +23,7 @@
 #include <string>
 
 #include "q4_sealkv_bw.hpp"
+#include "strata/kernels/qsa_select.hpp"
 
 namespace strata::q4lite {
 
@@ -64,6 +65,8 @@ struct AttnState {
     void* ix_env = nullptr;
     // STRATA_HALO_Q4: true when KV pools & page_table are owned by StrixRadixPagedArena (non-identity page table)
     bool paged = false;
+    // PR 3.3 (--qsa-lsa / STRATA_QSA_WARD_LSA): opt-in semantic Ward clustering state (null/0 bytes when off)
+    strata::kernels::QsaWardState ward;
 };
 inline bool attn_state_present(const AttnState& s) { return s.k_pool != nullptr || s.k_q != nullptr || s.k_q4 != nullptr || s.seal.k_seal != nullptr; }   // a carved attention layer (any KV format)
 enum AttnKvFormat : int { kKvFp16 = 0, kKvInt8 = 1, kKvFp8 = 2, kKvK8V4 = 3, kKvQ4 = 4, kKvSeal4 = 5, kKvSeal2 = 6 };
