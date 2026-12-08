@@ -316,6 +316,27 @@ def _candidate_by_header(shards: list[Path], tensors: int, payload: int, experts
     return None
 
 
+_QWEN4_XL_HEADER = (912, 36_228_357_632, frozenset({"Q4_K", "Q5_K", "Q6_K"}))  # Unsloth 85a51187, both shard headers
+
+
+def _qwen4_published_gguf(shards: list[Path], tensors: int, payload: int, experts: set[str]) -> dict | None:
+    """Recognize the pinned Qwen4 XL pair by its names, sizes and validated header layout, not by checksum."""
+    from strata_control import qwen4_family
+    model = "UD-Q4_K_XL"
+    files = qwen4_family.gguf_files(model)
+    if len(shards) != 2 or (tensors, payload, frozenset(experts)) != _QWEN4_XL_HEADER:
+        return None
+    try:
+        if any(p.name != files[role][0] or p.stat().st_size != files[role][1]
+               for p, role in zip(shards, ("shard1", "shard2"))):
+            return None
+    except OSError:
+        return None
+    return {"family": qwen4_family.FAMILY, "model": model, "basis": "header_size_and_tensors",
+            "expected_expert_types": sorted(_QWEN4_XL_HEADER[2]), "expected_tensor_count": _QWEN4_XL_HEADER[0],
+            "setup_args_hint": ["--family", qwen4_family.FAMILY, "--model", model, "--gguf-dir", str(shards[0].parent)]}
+
+
 def _qwen36_candidate(shards: list[Path], issues: list[str], notes: list[str]) -> dict | None:
     """A qwen35moe file set (#5869): every tensor's type checked against what the Qwen3.6 engine's loader takes (strata_control/q36_types.py);
     any tensor it would refuse makes the set unsupported (the existing words), otherwise family qwen36 at the size setup installs it as.
@@ -1144,7 +1165,9 @@ def plan_import(raw_path: str) -> dict:
             candidate["launch_only"] = True
             messages.append(f'Hy4-Flash GGUF runs from the terminal in this release: strata launch --family hy4-flash --model-path "{shards[0]}"')
     if candidate is None and metadata is not None and not issues and metadata["architecture"] == "qwen4exp":
-        candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
+        candidate = _qwen4_published_gguf(shards, observed_tensor_count, observed_payload, observed_experts)
+        if candidate is None:
+            candidate = _candidate_by_header(shards, observed_tensor_count, observed_payload, observed_experts)
         if candidate is None:
             candidate = _candidate_by_layout(shards, observed_tensor_count, observed_payload, observed_experts)
             if candidate is not None:
