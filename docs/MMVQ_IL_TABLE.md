@@ -49,7 +49,7 @@ for every type and shape (A/B only).
 sm_86 (RTX 3090) has cells for the Qwen4-35B-A3B UD-IQ4_XS dense Q5_K shapes (`kIlPf_86_q4`: attn_gate 2048 -> 4096 and
 attn_qkv 2048 -> 8192; variant 4 at 2 tokens, variant 6 at 4 tokens, rows 1; 3 tokens keeps the plain kernel) and the verify LM head (Q6_K 2048 -> 248320: variant 3 at 2 rows a warp for 2-4 tokens, the 2-token cell
 taking the interleaved kernel in place of b6_mmvq_rows: one call 555 -> 483 us, 534 -> 490, 561 -> 511 us). `STRATA_MMVQ_IL_86Q=1`
-(opt-in) takes them in q4_lite builds, with the 5-8 token cells of `kIlPf58_86_q4`, while `STRATA_MMVQ_IL_PF` is unset. Back-to-back calls: qkv 19.5 -> 17.0 us (2 tokens), 22.2 -> 20.4 us (4 tokens); gate 10.6 -> 9.8, 13.6 -> 12.3 us.
+(opt-in) takes them in q4_lite builds, with the 5-8 token cells of `kIlPf58_86_q4` (the plain interleaved kernel), while `STRATA_MMVQ_IL_PF` is unset; a matching `STRATA_MMVQ_IL_ROWS` cell wins, and `STRATA_MMVQ_IL_WIDE=0` turns the 5-8 token cells off. Back-to-back calls: qkv 19.5 -> 17.0 us (2 tokens), 22.2 -> 20.4 us (4 tokens); gate 10.6 -> 9.8, 13.6 -> 12.3 us.
 
 To measure a card: `build/mmvq_il_parity --bench --emit-table --pf 0,3,4` (`--emit-table` must come right after `--bench`).
 Every listed variant is bit-checked against native_mmvq first, then timed interleaved per case (`--rounds N` rounds of 100

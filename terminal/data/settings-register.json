@@ -17071,7 +17071,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Qwen4 shape (q4_lite) on sm_86, Q8_0 hyper-connection read: the up kernel with 32 columns a block; the same bits as STRATA_HC_Q8_FAST=0. Per device, other cards keep their read.",
+   "note": "Qwen4 shape (q4_lite) on sm_86, Q8_0 hyper-connection read: the up kernel with 32 columns a block. Alone it gives the bits of STRATA_HC_Q8_FAST=0; with STRATA_HC_Q8_FAST=1 / 2 or STRATA_HC_Q8_Q4=1 it runs behind their down kernel and gives their bits. Off with STRATA_HC_Q8_TC=0 / 2 or STRATA_Q4_OPT=0. Per device, other cards keep their read.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23716,7 +23716,7 @@
    "last_date": null,
    "status": "opt-in",
    "owner": "kernels",
-   "note": "CUDA, sm_86 cards, the Qwen4-35B-A3B build (q4_lite). =1 runs the prompt experts that take our int8 kernels on the int8 tensor cores (tile 6, the same bits), for the K-quant and i-quant format pairs of kI8tPairs (include/strata/kernels/i8_expert_rule.hpp). Unset or =0: the dp4a tiles.",
+   "note": "CUDA, sm_86 cards, the Qwen4-35B-A3B build (q4_lite). =1 runs the prompt experts that take our int8 kernels on the int8 tensor cores (tile 6, the same bits), for the K-quant and i-quant format pairs of kI8tPairs (include/strata/kernels/i8_expert_rule.hpp). It acts only on layers that STRATA_EXPERT_I8's kernels take: in a build with llama.cpp's MMQ that needs STRATA_EXPERT_I8=1, and the fused prompt kernels go first. Off with STRATA_Q4_OPT=0 or a STRATA_I8_TM other than 6. Unset or =0: the dp4a tiles.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23965,7 +23965,7 @@
    "last_date": "2026-11-17",
    "status": "research",
    "owner": "kernels",
-   "note": "Research: the tile of STRATA_EXPERT_I8's kernels, 2, 3 or 4 rows of 16 entries per thread (32, 48 or 64 entries a block), 8 = the 128-entry tile. Unset: chosen by the entries per expert.",
+   "note": "Research: the tile of STRATA_EXPERT_I8's kernels, 2, 3 or 4 rows of 16 entries per thread (32, 48 or 64 entries a block), 8 = the 128-entry tile. With STRATA_I8_MMA=1: 6 = tile 6 at any number of entries, another tile keeps tile 6 out. Unset: chosen by the entries per expert.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -45186,7 +45186,7 @@
    ],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Qwen4 shape (q4_lite) on sm_86: interleaved GEMV cells for the UD-IQ4_XS Q5_K projections and the Q6_K head at 2-8 tokens, while STRATA_MMVQ_IL_PF is unset; bitwise.",
+   "note": "Qwen4 shape (q4_lite) on sm_86: interleaved GEMV cells for the UD-IQ4_XS Q5_K projections and the Q6_K head at 2-8 tokens, while STRATA_MMVQ_IL_PF is unset; bitwise. A matching STRATA_MMVQ_IL_ROWS cell wins, STRATA_MMVQ_IL_WIDE=0 turns the 5-8 token cells off, STRATA_Q4_OPT=0 all of them.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46033,7 +46033,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07. =1 on sm_86 (opt-in): also UD-IQ4_XS (IQ4_XS gate/up, Q4_K down).",
+   "note": "9th-route Q8_0 shared expert folded into the q4_lite MoE fused gate/up and down PDL launches (0-ULP to shared_expert_multi; only for a 2048 -> 512 shared expert). =1 forces, =0 off. Unset: off unless a desktop sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp). REVIEW-NV 2026-12-07. =1 on sm_86 (opt-in): also UD-IQ4_XS (IQ4_XS gate/up, Q4_K down); the other format pairs need STRATA_GU_NT512=1 there. Needs STRATA_LFUSE=1 and STRATA_EXP_MODE=8 (sm_86 defaults, not with STRATA_SM86_PERF=0).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -75803,7 +75803,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "prefill",
-   "note": "Qwen4 shape (q4_lite) on sm_86, prompt reads: the gated mix takes its column tiles in groups of 8; the same bits.",
+   "note": "Qwen4 shape (q4_lite) on sm_86, prompt reads: the gated mix takes its column tiles in groups of 8; the same bits. It acts where STRATA_HC_UPMIX=1 runs (an sm_86 default, not with STRATA_SM86_PERF=0), on chunks of 33 tokens and more. Off with STRATA_Q4_OPT=0.",
    "retire_after": "",
    "retired_in": ""
   },

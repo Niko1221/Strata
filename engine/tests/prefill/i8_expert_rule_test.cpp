@@ -195,7 +195,7 @@ int main() {
         CHECK(i8_tile_volta(2, 40, true) == 2);
     }
     {
-        // tile 6: only the measured configurations (sm_86, the 7 measured format pairs at 2048 x 512, the q4_lite build with STRATA_Q4_OPT on), default and switches alike
+        // tile 6: only the measured configurations (sm_86, the 7 measured format pairs at 2048 x 512, the q4_lite build with STRATA_Q4_OPT on), and only with STRATA_I8_MMA=1
         CHECK(i8t_allowed(true, 23, 12, 2048, 512, true));        // UD-IQ4_XS: IQ4_XS / Q4_K
         CHECK(i8t_allowed(true, 12, 12, 2048, 512, true) && i8t_allowed(true, 12, 14, 2048, 512, true));   // Q4_K_M: Q4_K / Q4_K, Q4_K / Q6_K
         CHECK(i8t_allowed(true, 12, 13, 2048, 512, true) && i8t_allowed(true, 13, 14, 2048, 512, true));   // UD-Q4_K_XL: Q4_K / Q5_K, Q5_K / Q6_K
