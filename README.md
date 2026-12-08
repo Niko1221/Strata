@@ -47,10 +47,13 @@ records no TTFT, so the Spark side of this row was not measured, not guessed:
 | Qwen4-35B-A3B `Compact` (`.strata`, `0.1.75.2`) | 0.41 s | 4.43 s | 18.8 s |
 | Qwen3.8-Flash-Next IQ3_S | 0.96 s | 5.37 s | 16.4 s |
 | Inkling-2-Mini SQ-20 (`.strata`) | 0.40 s | 4.10 s | 16.4 s¹ |
-| Hy4-Flash SQ-64 (`.strata`, serial) | 0.62 s | - | - |
+| Hy4-Flash SQ-64 (`.strata`, serial) | 0.62 s | 10.5 s² | 41.8 s² |
 
 ¹ the suite's 16K cell is not trustworthy on Inkling-2-Mini (the completion returns `truncated` and no prompt-token
 count comes back); the 16.4 s here is that same cell's own TTFT, which the tool does report.
+² `strata-hy4` refuses `standard-v1`'s fixed `reasoning_effort=max` with HTTP 400; 4K (~3,349 tok, 10.43–10.54 s) and
+16K (~13,609 tok, 41.75–41.83 s) TTFT were measured separately with `tools/thor/hy4_long_prompt_probe.py`
+(`reasoning_effort=no_think`, serial, 3 repeats).
 
 What this fork adds for the Thor: `sm_110` machine code next to `sm_121`, the `580.00` driver floor L4T R38
 actually reports, the CPU-pool and unified-memory fixes the SoC needs, and arm64 builds of the shape engines
