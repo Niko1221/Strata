@@ -111,3 +111,32 @@ test('the picker has no maker groups, and the technical lines sit behind Show de
   assert.ok(!/\(GSQ-RCO\)/.test(source), 'the maker is not part of the main name');
   assert.match(source, /details \? <span className="version-row__tech">/, 'maker, RAM + VRAM and the SSD figure are shown only with details on');
 });
+
+test('#8779: every row names who published the version; with details on, its Hugging Face repository is linked under the row', () => {
+  assert.match(source, /export const publisherOf = \(v: CatalogVersion\): string \| undefined => v\.custom \? undefined : v\.publisher\?\.name/, "the catalog's publisher, never for the person's own files");
+  assert.match(source, /`https:\/\/huggingface\.co\/\$\{v\.publisher\.repo\}`/, 'the link is the repository page on Hugging Face');
+  assert.match(source, /tr\(!details && plain \? <span className="version-row__hint">\{plain\}<\/span> : null\)/, 'the plain line carries the publisher');
+  assert.match(source, /\[\.\.\.makerWords\(v\), need\(v, true\)/, 'the Details line names the publisher too');
+  assert.match(source, /const source = details \? sourceUrl\(v\) : null;/, 'the link only with details on');
+  assert.match(source, /<a role="menuitem" className="version-row__source"[^>]*onClick=\{e => \{ e\.preventDefault\(\); void openExternal\(source\); \}\}>/, "a sibling of the row's button (no link inside a button), opened in the person's browser");
+  assert.match(source, /<\/button>\s*\{tr\(source \? <a role="menuitem"/, "the link comes after the row's button closes: never nested in it");
+});
+
+test('#8779: the publisher is not said twice where the name or the hint already starts with it', async () => {
+  const { code: vp } = await transform(source.replace(/^import .*$/gm, ''), { loader: 'tsx', format: 'esm', jsx: 'automatic' });
+  const stub = `const tr = x => x; const nvfp4Version = () => null; const versionNote = () => '';`;
+  const mod = await import(`data:text/javascript;base64,${Buffer.from(stub + vp.replace(/^import .*$/gm, '')).toString('base64')}`);
+  const { plainLine, makerWords } = mod;
+  const ud = { sourceFamily: 'unsloth', model: 'UD-Q4_K_XL', publisher: { name: 'Unsloth', repo: 'unsloth/Qwen3.8-Flash-Next-GGUF' } };
+  assert.deepEqual(plainLine(ud, 'High accuracy'), ['High accuracy'], '"Unsloth UD-Q4_K_XL" already says it');
+  const iq3 = { sourceFamily: 'qwen', model: 'IQ3_S', publisher: { name: 'ISTA-DASLab', repo: 'ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF' } };
+  assert.deepEqual(plainLine(iq3, 'Balanced speed & quality'), ['ISTA-DASLab', 'Balanced speed & quality']);
+  assert.deepEqual(makerWords(iq3), ['ISTA-DASLab', 'GSQ-RCO'], 'publisher and quantization method');
+  const ink = { sourceFamily: 'inkling-2-mini', model: 'UD-Q4_K_XL', publisher: { name: 'Unsloth', repo: 'unsloth/Inkling-2-Mini-GGUF' } };
+  assert.deepEqual(plainLine(ink, 'Unsloth GGUF · High accuracy'), ['Unsloth GGUF · High accuracy']);
+  assert.deepEqual(makerWords(ink), ['Unsloth GGUF']);
+  const own = { sourceFamily: 'qwen', model: 'IQ3_S', custom: true, displayName: 'Mine', publisher: { name: 'ISTA-DASLab', repo: 'x/y' } };
+  assert.deepEqual(plainLine(own, 'Local files'), ['Local files'], 'the person\'s own files: no publisher');
+  assert.deepEqual(makerWords(own), ['Local files']);
+  assert.deepEqual(plainLine({ sourceFamily: 'feed-x', model: 'A' }, ''), [], 'no publisher known, no hint: no line, as before');
+});
