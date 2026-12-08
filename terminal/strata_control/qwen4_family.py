@@ -829,14 +829,14 @@ def mtp_ready(build, backend=None) -> bool:
 
 def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
     """Is DFlash2 speculative drafting offered for this Qwen4 build on this PC?
-    Offered on NVIDIA (`cuda`, `sm_75+`) and Intel Arc (`sycl`), gated on the capability reported by the installed engine binary
+    Offered on NVIDIA (`cuda`, `sm_75+`), Intel Arc (`sycl`) and, for the GGUF builds, on the measured AMD cards (drafting.QWEN4_HIP_GGUF_ARCHS), gated on the capability reported by the installed engine binary
     (`strata-q4-lite --features` -> `dflash2=1` for .strata tiers; `strata` Qwen4 DF2P + `--draft-tap` for GGUF builds).
     When no engine component is installed yet, True on NVIDIA `sm_75+` and Intel `sycl` (the install fetches the current engine)."""
     if build not in ALL_BUILDS:
         return False
     from strata_control import drafting, engine_component as ec, shape_engine
     be = str(backend or "cuda").strip().lower()
-    if not drafting.qwen4_arch_ok(be, archs):
+    if not drafting.qwen4_arch_ok(be, archs, strata_tier=program_for(build, be) == STRATA_PROGRAM):
         return False
     try:
         have = shape_engine.installed(SHAPE, components)
