@@ -38,6 +38,14 @@ static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "verify_kerne
 constexpr int RG = 4;
 constexpr int RPG = S / RG;
 
+[[maybe_unused]] bool coherent_spin_backoff_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_COHERENT_SPIN_BACKOFF");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e)); std::exit(1); }
@@ -2182,31 +2190,113 @@ __global__ void wait_handoff_kernel(const volatile uint32_t* flag, uint32_t valu
     __threadfence_system();
 }
 
-__global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, int64_t na, const float* __restrict__ b,
-                                       int64_t nb, const float* __restrict__ c, int64_t nc, uint32_t* counter,
-                                       uint32_t* flag, const volatile uint32_t* drop) {
-    const int64_t n = na + nb + nc;
-    volatile float* const out = dst;
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
-        out[i] = i < na ? a[i] : i < na + nb ? b[i - na] : c[i - na - nb];
+template <bool COHERENT_SPIN = false>
+__global__ void wait_handoff_gen_kernel(const uint32_t* flag, const uint32_t* expected_val, uint32_t* err,
+                                        unsigned long long timeout_ns) {
+#if defined(__HIPCC__) && defined(_WIN32)
+    constexpr unsigned long long kWddmCapNs = 1'200'000'000ull;
+    if (timeout_ns == 0ull || timeout_ns > kWddmCapNs) timeout_ns = kWddmCapNs;
+#endif
+#if defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t target = __hip_atomic_load(expected_val, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+    const uint32_t target = *(const volatile uint32_t*) expected_val;
+#endif
+    const unsigned long long t0 = timeout_ns ? strata_now_ns() : 0ull;
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    unsigned sleep_ns = 100u;
+#endif
+    uint32_t iter = 0;
+    for (;;) {
+#if defined(__HIP_DEVICE_COMPILE__)
+        // Relaxed system load avoids per-poll scalar/L1 invalidation instructions in the tight spin;
+        // __threadfence_system() on exit establishes ordering for the subsequent handoff_unpack payload read.
+        const uint32_t cur = __hip_atomic_load(flag, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
+#else
+        const uint32_t cur = *(const volatile uint32_t*) flag;
+#endif
+        if (cur >= target) break;
+#if !defined(__HIPCC__) && defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+        __nanosleep(sleep_ns);
+        if (sleep_ns < 4000u) sleep_ns = sleep_ns < 2000u ? (sleep_ns << 1) : 4000u;
+#elif defined(__HIP_DEVICE_COMPILE__)
+        if constexpr (COHERENT_SPIN) {
+            __builtin_amdgcn_s_sleep(8);
+        } else {
+            __builtin_amdgcn_s_sleep(4);
+        }
+#else
+        strata_spin_pause();
+#endif
+        if (timeout_ns && (++iter & 255u) == 0u && strata_now_ns() - t0 > timeout_ns) {
+#if defined(__HIP_DEVICE_COMPILE__)
+            __builtin_nontemporal_store(1u, err);
+#else
+            *(volatile uint32_t*) err = 1u;
+#endif
+            __threadfence_system();
+            return;
+        }
+    }
+    __threadfence_system();
+}
+
+template <bool HAS_GEN>
+__device__ __forceinline__ void handoff_publish_finish(uint32_t* counter, uint32_t* flag,
+                                                       const uint32_t* expected_val,
+                                                       const volatile uint32_t* drop) {
     __threadfence_system();   // this thread's stores reach host memory before the block counts itself done
     __syncthreads();
     if (threadIdx.x == 0) {
         const uint32_t prev = atomicAdd(counter, 1u);
         if (prev == gridDim.x - 1) {   // every block's payload is out: raise the next stage's flag
+#if defined(__HIP_DEVICE_COMPILE__)
+            (void) atomicExch(counter, 0u);
+#else
             *(volatile uint32_t*) counter = 0u;
+#endif
             __threadfence_system();
             if (drop == nullptr || *drop == 0u) {   // test hook (STRATA_TEST_HANDOFF_DROP): a lost publish
-                *(volatile uint32_t*) flag = 1u;
-                __threadfence_system();
+                if constexpr (HAS_GEN) {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    const uint32_t gen = __hip_atomic_load(expected_val, __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_SYSTEM);
+                    __threadfence_system();
+                    __builtin_nontemporal_store(gen, flag);
+                    __threadfence_system();
+#else
+                    const uint32_t gen = *(const volatile uint32_t*) expected_val;
+                    __threadfence_system();
+                    *(volatile uint32_t*) flag = gen;
+                    __threadfence_system();
+#endif
+                } else {
+#if defined(__HIP_DEVICE_COMPILE__)
+                    __builtin_nontemporal_store(1u, flag);
+#else
+                    *(volatile uint32_t*) flag = 1u;
+#endif
+                    __threadfence_system();
+                }
             }
         }
     }
 }
 
+template <bool HAS_GEN = false>
+__global__ void handoff_publish_kernel(float* dst, const float* __restrict__ a, int64_t na, const float* __restrict__ b,
+                                       int64_t nb, const float* __restrict__ c, int64_t nc, uint32_t* counter,
+                                       uint32_t* flag, const uint32_t* expected_val, const volatile uint32_t* drop) {
+    const int64_t n = na + nb + nc;
+    volatile float* const out = dst;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        out[i] = i < na ? a[i] : i < na + nb ? b[i - na] : c[i - na - nb];
+    handoff_publish_finish<HAS_GEN>(counter, flag, expected_val, drop);
+}
+
+template <bool HAS_GEN = false>
 __global__ void handoff_publish_f4_kernel(float* dst, const float4* __restrict__ a4, int64_t na4,
                                           const float4* __restrict__ b4, int64_t nb4, const float4* __restrict__ c4,
-                                          int64_t nc4, uint32_t* counter, uint32_t* flag,
+                                          int64_t nc4, uint32_t* counter, uint32_t* flag, const uint32_t* expected_val,
                                           const volatile uint32_t* drop) {
     const int64_t n4 = na4 + nb4 + nc4;
 #if defined(__HIPCC__)
@@ -2224,19 +2314,7 @@ __global__ void handoff_publish_f4_kernel(float* dst, const float4* __restrict__
         out4[i] = v;
     }
 #endif
-    __threadfence_system();   // this thread's stores reach host memory before the block counts itself done
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        const uint32_t prev = atomicAdd(counter, 1u);
-        if (prev == gridDim.x - 1) {   // every block's payload is out: raise the next stage's flag
-            *(volatile uint32_t*) counter = 0u;
-            __threadfence_system();
-            if (drop == nullptr || *drop == 0u) {   // test hook (STRATA_TEST_HANDOFF_DROP): a lost publish
-                *(volatile uint32_t*) flag = 1u;
-                __threadfence_system();
-            }
-        }
-    }
+    handoff_publish_finish<HAS_GEN>(counter, flag, expected_val, drop);
 }
 
 __global__ void handoff_unpack_f4_kernel(float4* __restrict__ R4, float4* __restrict__ bo4, float4* __restrict__ inj4,
@@ -2289,11 +2367,28 @@ void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned 
     check("wait_handoff");
 }
 
-void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
-                     uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop) {
+void wait_handoff_gen(const uint32_t* flag, const uint32_t* expected_val, uint32_t* err,
+                      unsigned long long timeout_ns, void* stream) {
+    if (flag == nullptr || expected_val == nullptr || err == nullptr) {
+        std::fprintf(stderr, "wait_handoff_gen: invalid arguments\n");
+        std::exit(1);
+    }
+    if (coherent_spin_backoff_on()) {
+        wait_handoff_gen_kernel<true><<<1, 1, 0, (cudaStream_t) stream>>>(flag, expected_val, err, timeout_ns);
+    } else {
+        wait_handoff_gen_kernel<false><<<1, 1, 0, (cudaStream_t) stream>>>(flag, expected_val, err, timeout_ns);
+    }
+    check("wait_handoff_gen");
+}
+
+namespace {
+template <bool HAS_GEN>
+void handoff_publish_impl(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
+                          uint32_t* counter, uint32_t* flag, const uint32_t* expected_val, void* stream,
+                          const uint32_t* drop, const char* tag) {
     const int64_t n = na + nb + nc;
-    if (n <= 0 || dst == nullptr || counter == nullptr || flag == nullptr) {
-        std::fprintf(stderr, "handoff_publish: invalid arguments\n");
+    if (n <= 0 || dst == nullptr || counter == nullptr || flag == nullptr || (HAS_GEN && expected_val == nullptr)) {
+        std::fprintf(stderr, "%s: invalid arguments\n", tag);
         std::exit(1);
     }
     const bool f4_ok = ((na & 3) == 0 && (nb & 3) == 0 && (nc & 3) == 0) &&
@@ -2302,15 +2397,28 @@ void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int
         const int64_t n4 = n / 4;
         const int64_t nb256 = (n4 + 255) / 256;
         const int blocks = (int) (nb256 < 1 ? 1 : (nb256 < 64 ? nb256 : 64));
-        handoff_publish_f4_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(
+        handoff_publish_f4_kernel<HAS_GEN><<<blocks, 256, 0, (cudaStream_t) stream>>>(
             dst, reinterpret_cast<const float4*>(a), na / 4, reinterpret_cast<const float4*>(b), nb / 4,
-            reinterpret_cast<const float4*>(c), nc / 4, counter, flag, drop);
+            reinterpret_cast<const float4*>(c), nc / 4, counter, flag, expected_val, drop);
     } else {
         const int64_t nb256 = (n + 255) / 256;
         const int blocks = (int) (nb256 < 1 ? 1 : (nb256 < 64 ? nb256 : 64));
-        handoff_publish_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(dst, a, na, b, nb, c, nc, counter, flag, drop);
+        handoff_publish_kernel<HAS_GEN><<<blocks, 256, 0, (cudaStream_t) stream>>>(
+            dst, a, na, b, nb, c, nc, counter, flag, expected_val, drop);
     }
-    check("handoff_publish");
+    check(tag);
+}
+}  // namespace
+
+void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
+                     uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop) {
+    handoff_publish_impl<false>(dst, a, na, b, nb, c, nc, counter, flag, nullptr, stream, drop, "handoff_publish");
+}
+
+void handoff_publish_gen(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
+                         uint32_t* counter, uint32_t* flag, const uint32_t* expected_val, void* stream,
+                         const uint32_t* drop) {
+    handoff_publish_impl<true>(dst, a, na, b, nb, c, nc, counter, flag, expected_val, stream, drop, "handoff_publish_gen");
 }
 
 void handoff_unpack(float* R, float* bo, float* inj2, const float* hin, int64_t nr, int64_t nb, int64_t ni,

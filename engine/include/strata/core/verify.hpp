@@ -248,6 +248,19 @@ public:
     void set_handoff_flags(uint32_t* in_host, uint32_t* in_dev, uint32_t* out_host, uint32_t* out_dev) {
         hflag_in_h_ = in_host; hflag_in_d_ = in_dev; hflag_out_h_ = out_host; hflag_out_d_ = out_dev;
     }
+    /// Monotonic generation hand-off words (STRATA_OSP_COHERENT_FLAGS=1): mapped device pointers read by
+    /// wait_handoff_gen / handoff_publish_gen inside captured graphs.
+    void set_handoff_gen_ptrs(uint32_t* in_exp_dev, uint32_t* out_exp_dev, uint32_t* out_exp_host = nullptr) {
+        hflag_in_exp_d_ = in_exp_dev;
+        hflag_out_exp_d_ = out_exp_dev;
+        hflag_out_exp_h_ = out_exp_host;
+    }
+    void set_expected_handoff_gen(uint32_t in_gen, uint32_t out_gen) {
+        expected_in_gen_ = in_gen;
+        expected_out_gen_ = out_gen;
+    }
+    void set_expected_in_gen(uint32_t in_gen) { expected_in_gen_ = in_gen; }
+    void set_expected_out_gen(uint32_t out_gen) { expected_out_gen_ = out_gen; }
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
@@ -716,6 +729,11 @@ private:
     uint32_t* hflag_in_d_ = nullptr;
     uint32_t* hflag_out_h_ = nullptr;    ///< ... and the outgoing one's
     uint32_t* hflag_out_d_ = nullptr;
+    uint32_t* hflag_in_exp_d_ = nullptr; ///< set_handoff_gen_ptrs: mapped expected gen word (incoming / outgoing)
+    uint32_t* hflag_out_exp_d_ = nullptr;
+    uint32_t* hflag_out_exp_h_ = nullptr;
+    uint32_t expected_in_gen_ = 0;
+    uint32_t expected_out_gen_ = 0;
     uint32_t* hcount_d_ = nullptr;       ///< handoff_publish's block counter (device memory)
     uint32_t* herr_h_ = nullptr;         ///< the bounded hand-off wait gave up (mapped; the reading stage's)
     uint32_t* herr_d_ = nullptr;
@@ -763,7 +781,7 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff = true);
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);

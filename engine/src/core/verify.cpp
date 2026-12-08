@@ -407,6 +407,7 @@ bool batch_qsa_stream_opt_on() { static const bool v = env_on("STRATA_BATCH_QSA_
 // STRATA_BATCH_SIDE_MIXER=1 (opt-in, default OFF): enable STRATA_SIDE_MIXER=1/2 branches in batch windows
 // (GDN gates + wg on side_/side2_; QSA indexer + scores + top-k on side_, q_chain on side2_).
 bool batch_side_mixer_on() { static const bool v = env_on("STRATA_BATCH_SIDE_MIXER"); return v; }
+bool osp_coherent_flags_on() { static const bool v = env_on("STRATA_OSP_COHERENT_FLAGS"); return v; }
 // STRATA_BATCH_ATTN_ROWS=1 / STRATA_BATCH_GDN_GROUPS=1 (opt-in, #2234): see record_window and capture_commit_batch.  Read at the
 // first use, like the switches above (main() sets platform defaults after the namespace-scope constants are initialised).
 bool env_nonzero(const char* name) {
@@ -619,6 +620,19 @@ bool mapped(size_t bytes, void** h, void** d) {
     if (strata::core::host_alloc_guarded(h, bytes, cudaHostAllocMapped | (peer_portable() ? cudaHostAllocPortable : 0)) != cudaSuccess) return false;   // multi-GPU: portable only with a peer - the peer card writes its rows into them
     std::memset(*h, 0, bytes);
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+}
+
+bool mapped_flag_word(size_t bytes, void** h, void** d) {
+#if defined(STRATA_USE_HIP)
+    if (osp_coherent_flags_on()) {
+        if (hipHostMalloc(h, bytes, hipHostMallocMapped | hipHostMallocCoherent |
+                                        (peer_portable() ? hipHostMallocPortable : 0)) != hipSuccess)
+            return false;
+        std::memset(*h, 0, bytes);
+        return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
+    }
+#endif
+    return mapped(bytes, h, d);
 }
 
 strata::kernels::QsaShapes shapes_of(const ModelGeometry& g) { return qsa_shapes(g); }
@@ -1157,14 +1171,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
               mapped(strata::spec::TreePlan::kMaxT * 4, (void**) &h_tree_anc_, (void**) &m_tree_anc_) &&
               mapped(16 * 4, (void**) &h_tree_commit_, (void**) &m_tree_commit_) &&
               mapped(T * N * 4, (void**) &h_ple_, (void**) &m_ple_) &&
-              mapped(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
+              mapped_flag_word(T * 4 + 16, (void**) &h_out_, (void**) &m_out_) &&
               mapped((size_t) strata::kernels::kVerifyLongT * strata::kernels::kNonfiniteBlocks * 4, (void**) &h_nf_,
                      (void**) &m_nf_) &&
               mapped(T * N * 4, (void**) &h_x_, (void**) &m_x_) &&
               mapped(T * K * 4, (void**) &h_ids_, (void**) &m_ids_) &&
               mapped(T * K * 4, (void**) &h_w_, (void**) &m_w_) &&
               mapped(64, (void**) &h_seq_, (void**) &m_seq_) &&
-              mapped(64, (void**) &h_flag_, (void**) &m_flag_) &&
+              mapped_flag_word(64, (void**) &h_flag_, (void**) &m_flag_) &&
               mapped(64, (void**) &h_flagA_, (void**) &m_flagA_) &&
               mapped(64, (void**) &h_flagB_, (void**) &m_flagB_) &&
               mapped(64, (void**) &h_plan_err_, (void**) &m_plan_err_) &&
@@ -1418,10 +1432,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (hflag_out_d_ != nullptr && hcount_d_ == nullptr) {   // the overlapped split's hand-off counter
         if (cudaMalloc((void**) &hcount_d_, 64) != cudaSuccess) { err = "verify: hand-off counter allocation failed"; return false; }
         cudaMemset(hcount_d_, 0, 64);
-        if (!mapped(64, (void**) &hdrop_h_, (void**) &hdrop_d_)) { err = "verify: hand-off test word allocation failed"; return false; }
+        if (!mapped_flag_word(64, (void**) &hdrop_h_, (void**) &hdrop_d_)) { err = "verify: hand-off test word allocation failed"; return false; }
     }
     if (hflag_in_d_ != nullptr && herr_h_ == nullptr &&
-        !mapped(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
+        !mapped_flag_word(64, (void**) &herr_h_, (void**) &herr_d_)) { err = "verify: hand-off error word allocation failed"; return false; }
     if (g_trace && trace_h_ == nullptr) {   // #649: the breadcrumbs, mapped so they read while the GPU hangs
         trace_n_ = (size_t) (g.n_layers + 1) * kProfPer * 2;
         if (!mapped(trace_n_ * 8, (void**) &trace_h_, (void**) &trace_m_)) {
@@ -1959,9 +1973,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         // the overlapped split: this graph was launched before the previous stage finished - wait for its hand-off
 #ifdef STRATA_WITH_LOOP
-        if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+        if (hflag_in_d_ != nullptr && !batch_rec_ && !cyc) {
+            if (hflag_in_exp_d_ != nullptr)
+                wait_handoff_gen(hflag_in_d_, hflag_in_exp_d_, herr_d_, g_split_wait_ns, cs);
+            else
+                wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+        }
 #else
-        if (hflag_in_d_ != nullptr && !batch_rec_) wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+        if (hflag_in_d_ != nullptr && !batch_rec_) {
+            if (hflag_in_exp_d_ != nullptr)
+                wait_handoff_gen(hflag_in_d_, hflag_in_exp_d_, herr_d_, g_split_wait_ns, cs);
+            else
+                wait_handoff(hflag_in_d_, 1u, herr_d_, g_split_wait_ns, cs);
+        }
 #endif
 #if !defined(STRATA_GPU_METAL)
 #ifdef STRATA_WITH_LOOP
@@ -3989,8 +4013,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
         float* hout = hand_out_ + (size_t) hrow0 * HB;
         if (hflag_out_d_ != nullptr && !batch_rec_) {   // the overlapped split: payload + the next stage's flag
-            handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
-                            hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
+            if (hflag_out_exp_d_ != nullptr)
+                handoff_publish_gen(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC,
+                                    hcount_d_, hflag_out_d_, hflag_out_exp_d_, cs,
+                                    g_test_drop > 0 ? hdrop_d_ : nullptr);
+            else
+                handoff_publish(hout, R_, (int64_t) T * HC * N, bo_, (int64_t) T * N, inj2_, (int64_t) T * HC, hcount_d_,
+                                hflag_out_d_, cs, g_test_drop > 0 ? hdrop_d_ : nullptr);   // the test word only with the hook on
             return true;
         }
         copy_from_mapped(hout, R_, (int64_t) T * HC * N, cs);
@@ -4639,7 +4668,7 @@ bool Verifier::capture_commit(std::string& err) {
     return true;
 }
 
-void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
+void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     const QsaShapes s = shapes_of(g);
@@ -4687,9 +4716,18 @@ void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) {
     *(volatile uint32_t*) h_flagA_ = 0;
     *(volatile uint32_t*) h_flagB_ = 0;
     // the overlapped split: the next stage's graph is launched after this, and must see THIS window's raise
-    if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0;
-    if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
-    if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
+    if (reset_handoff) {
+        if (hflag_out_exp_d_ != nullptr && hflag_out_exp_h_ != nullptr) {
+            const uint32_t next_g = *(volatile uint32_t*) hflag_out_exp_h_ + 1u;
+            *(volatile uint32_t*) hflag_out_exp_h_ = next_g;
+            expected_out_gen_ = next_g;
+            if (next_ != nullptr && next_->hflag_in_exp_d_ != nullptr) next_->expected_in_gen_ = next_g;
+        } else if (hflag_out_h_ != nullptr && hflag_out_exp_d_ == nullptr) {
+            *(volatile uint32_t*) hflag_out_h_ = 0;
+        }
+        if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0;
+        if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
+    }
     std::atomic_thread_fence(std::memory_order_seq_cst);
     strata_store_fence();
     last_t_ = T;
@@ -7548,7 +7586,7 @@ bool Verifier::capture_all(std::string& err) {
 // prefetched (they are gathered into the mapped rows when layer 0 is served, as run() does).
 void Verifier::pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]) {
     using namespace strata::kernels;
-    stage_inputs(T, tokens, pos0);
+    stage_inputs(T, tokens, pos0, false);
     staged_ = false;   // a later run() stages its own window
     SessionState& ss = *ss_;
     fl_ple_ = ss.ple.ready() && ple_stage();
@@ -7657,7 +7695,7 @@ bool Verifier::pl_launch(int T, const int32_t* tokens, int64_t pos0, std::string
 #endif
     if (sentinel_armed_) ((volatile int32_t*) h_out_)[T - 1] = -1;
     if (hflag_out_h_ != nullptr || herr_h_ != nullptr || hdrop_h_ != nullptr || sentinel_armed_) {
-        if (hflag_out_h_ != nullptr) *(volatile uint32_t*) hflag_out_h_ = 0u;
+        if (hflag_out_h_ != nullptr && hflag_out_exp_d_ == nullptr) *(volatile uint32_t*) hflag_out_h_ = 0u;
         if (herr_h_ != nullptr) *(volatile uint32_t*) herr_h_ = 0u;
         if (hdrop_h_ != nullptr) *(volatile uint32_t*) hdrop_h_ = (g_test_drop > 0 && windows + 1 == g_test_drop) ? 1u : 0u;
         std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -7702,7 +7740,11 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
     // and the device switch (OnDevice: cudaGetDevice and two cudaSetDevice) made that a few driver calls each time:
     // 919 million passes before the host stalled inside one of those cudaSetDevice calls with both stages waiting
     // on it (0.1.41, Windows, an RTX 3060 + RTX 5070 Ti split).  The same answer as the loop below gives.
-    if (fl_k_ == 0 && hflag_in_h_ != nullptr && *(volatile uint32_t*) hflag_in_h_ == 0u &&
+    const uint32_t sv_exp_in_gen = expected_in_gen_ != 0u ? expected_in_gen_ : 1u;
+    if (fl_k_ == 0 && hflag_in_h_ != nullptr &&
+        (hflag_in_exp_d_ != nullptr
+             ? *(volatile uint32_t*) hflag_in_h_ < sv_exp_in_gen
+             : *(volatile uint32_t*) hflag_in_h_ == 0u) &&
         (herr_h_ == nullptr || *(volatile uint32_t*) herr_h_ == 0u)) {
         if (now_ms() - fl_since_ms_ <= 20000.0) return 0;
     }
@@ -7737,7 +7779,10 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
         progress_tick();
         return 1;
     }
-    if (fl_k_ == 0 && hflag_in_h_ != nullptr && *(volatile uint32_t*) hflag_in_h_ == 0u &&
+    if (fl_k_ == 0 && hflag_in_h_ != nullptr &&
+        (hflag_in_exp_d_ != nullptr
+             ? *(volatile uint32_t*) hflag_in_h_ < sv_exp_in_gen
+             : *(volatile uint32_t*) hflag_in_h_ == 0u) &&
         (herr_h_ == nullptr || *(volatile uint32_t*) herr_h_ == 0u)) {
         if (now_ms() - fl_since_ms_ <= 20000.0) return 0;
     }
@@ -7822,8 +7867,16 @@ int Verifier::service(PoolMultiFn pool, void* user, std::string& err) {
 
 bool Verifier::done(std::string& err) {
     if (!fl_active_ || fl_k_ < fl_total_) return false;
-    const bool wait_flag_out = hflag_out_h_ != nullptr && *(volatile uint32_t*) hflag_out_h_ == 0u;
-    const bool wait_flag_in = hflag_in_h_ != nullptr && *(volatile uint32_t*) hflag_in_h_ == 0u &&
+    const uint32_t exp_out_gen = expected_out_gen_ != 0u ? expected_out_gen_ : 1u;
+    const uint32_t exp_in_gen = expected_in_gen_ != 0u ? expected_in_gen_ : 1u;
+    const bool wait_flag_out = hflag_out_h_ != nullptr &&
+                               (hflag_out_exp_d_ != nullptr
+                                    ? *(volatile uint32_t*) hflag_out_h_ < exp_out_gen
+                                    : *(volatile uint32_t*) hflag_out_h_ == 0u);
+    const bool wait_flag_in = hflag_in_h_ != nullptr &&
+                              (hflag_in_exp_d_ != nullptr
+                                   ? *(volatile uint32_t*) hflag_in_h_ < exp_in_gen
+                                   : *(volatile uint32_t*) hflag_in_h_ == 0u) &&
                               (herr_h_ == nullptr || *(volatile uint32_t*) herr_h_ == 0u);
     const bool wait_out = sentinel_armed_ && fl_T_ > 0 && h_out_ != nullptr &&
                           ((volatile int32_t*) h_out_)[fl_T_ - 1] < 0;

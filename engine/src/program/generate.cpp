@@ -14219,10 +14219,46 @@ int main(int argc, char** argv) {
         strata::core::Verifier& ver_b = *ver_b_own;
         SplitDrive split_drive_b;
         std::vector<cudaStream_t> pl_stream(pipe ? (size_t) n_stages : 0, nullptr);
+        static const bool osp_coherent_flags = [] {
+            const char* v = std::getenv("STRATA_OSP_COHERENT_FLAGS");
+            return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+        }();
+        std::vector<uint32_t*> hflag_exp_h, hflag_b_exp_h;
+        uint32_t hflag_gen[2] = {0u, 0u};
+        auto alloc_hflag_word = [&](uint32_t** out_h) -> bool {
+#if defined(STRATA_USE_HIP)
+            if (osp_coherent_flags) {
+                return hipHostMalloc((void**) out_h, 64,
+                                     hipHostMallocMapped | hipHostMallocCoherent |
+                                         (distinct_stage_devs ? hipHostMallocPortable : 0)) == hipSuccess;
+            }
+#endif
+            return cudaHostAlloc((void**) out_h, 64, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess;
+        };
         // stage st's verifier of one parity (0: the even windows, 1: the odd ones)
         auto stage_ver_p = [&](int st, int par) -> strata::core::Verifier& {
             if (st == 0) return par == 0 ? ver : ver_b;
             return par == 0 ? stages[(size_t) st - 1]->ver : stages[(size_t) st - 1]->ver_b;
+        };
+        auto arm_pl_handoff_stage0 = [&](int par, uint32_t& out_gen) {
+            if (!osp_coherent_flags || n_stages <= 1) return;
+            uint32_t cur = hflag_gen[par];
+            const auto& vec = (par == 0) ? hflag_exp_h : hflag_b_exp_h;
+            for (uint32_t* p : vec) {
+                if (p != nullptr) {
+                    const uint32_t pv = *(volatile uint32_t*) p;
+                    if (pv > cur) cur = pv;
+                }
+            }
+            const uint32_t gen = cur + 1u;
+            hflag_gen[par] = gen;
+            out_gen = gen;
+            for (uint32_t* p : vec) {
+                if (p != nullptr) *(volatile uint32_t*) p = gen;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            strata_store_fence();
+            stage_ver_p(0, par).set_expected_out_gen(gen);
         };
         if (pipe) {
             bool ok_p = true;
@@ -14332,12 +14368,15 @@ int main(int argc, char** argv) {
                              o.pipeline_windows, strata::core::kMaxOverlapStages);
             std::vector<uint32_t*> hflag_h((size_t) n_stages - 1, nullptr),
                                    hflag_d_out((size_t) n_stages - 1, nullptr),
-                                   hflag_d_in((size_t) n_stages - 1, nullptr);
+                                   hflag_d_in((size_t) n_stages - 1, nullptr),
+                                   hflag_exp_d_out((size_t) n_stages - 1, nullptr),
+                                   hflag_exp_d_in((size_t) n_stages - 1, nullptr);
+            if (osp_coherent_flags) hflag_exp_h.assign((size_t) n_stages - 1, nullptr);
             if (overlap || pl_overlap)
                 for (size_t i = 0; i < hflag_h.size(); ++i) {
                     const int dev_from = i == 0 ? strata::core::primary_device() : stages[i - 1]->dev;
                     const int dev_to = split_same ? dev_from : stages[i]->dev;
-                    if (cudaHostAlloc((void**) &hflag_h[i], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                    if (!alloc_hflag_word(&hflag_h[i])) {
                         std::fprintf(stderr, "strata serve: the layer-split hand-off flag allocation failed\n");
                         return 1;
                     }
@@ -14358,6 +14397,29 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                     }
+                    if (osp_coherent_flags) {
+                        if (!alloc_hflag_word(&hflag_exp_h[i])) {
+                            std::fprintf(stderr, "strata serve: the layer-split hand-off gen word allocation failed\n");
+                            return 1;
+                        }
+                        std::memset(hflag_exp_h[i], 0, 64);
+                        {
+                            const strata::core::OnDevice on_src(dev_from);
+                            if (cudaHostGetDevicePointer((void**) &hflag_exp_d_out[i], hflag_exp_h[i], 0) != cudaSuccess) {
+                                std::fprintf(stderr, "strata serve: the layer-split hand-off gen source pointer bind failed\n");
+                                return 1;
+                            }
+                        }
+                        if (dev_to == dev_from) {
+                            hflag_exp_d_in[i] = hflag_exp_d_out[i];
+                        } else {
+                            const strata::core::OnDevice on_dst(dev_to);
+                            if (cudaHostGetDevicePointer((void**) &hflag_exp_d_in[i], hflag_exp_h[i], 0) != cudaSuccess) {
+                                std::fprintf(stderr, "strata serve: the layer-split hand-off gen destination pointer bind failed\n");
+                                return 1;
+                            }
+                        }
+                    }
                 }
             split_drive.base = &drive;
             split_drive.n = n_stages;
@@ -14369,11 +14431,16 @@ int main(int argc, char** argv) {
                 if (use_df2 && st > 0) stage_ver(st).set_taps(df2.tap_layers(), o.draft_tap_block);   // (stage 0 gets its taps below, as on one card)
                 if (batch_df2 && st > 0) stage_ver(st).set_batch_taps(true);
 #endif
-                if (overlap || pl_overlap)
+                if (overlap || pl_overlap) {
                     stage_ver(st).set_handoff_flags(st == 0 ? nullptr : hflag_h[(size_t) st - 1],
                                                     st == 0 ? nullptr : hflag_d_in[(size_t) st - 1],
                                                     st + 1 < n_stages ? hflag_h[(size_t) st] : nullptr,
                                                     st + 1 < n_stages ? hflag_d_out[(size_t) st] : nullptr);
+                    if (osp_coherent_flags)
+                        stage_ver(st).set_handoff_gen_ptrs(st == 0 ? nullptr : hflag_exp_d_in[(size_t) st - 1],
+                                                           st + 1 < n_stages ? hflag_exp_d_out[(size_t) st] : nullptr,
+                                                           st + 1 < n_stages ? hflag_exp_h[(size_t) st] : nullptr);
+                }
                 split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;
                 split_drive.cache_base[st] = drive.d.cache_base;
                 split_drive.cache_slot_off[st] = drive.d.cache_slot_off;
@@ -14494,12 +14561,15 @@ int main(int argc, char** argv) {
             ver_b.set_stage(0, split_at[0], nullptr, hand_b_out[0]);
             std::vector<uint32_t*> hflag_b_h((size_t) n_stages - 1, nullptr),
                                    hflag_b_d_out((size_t) n_stages - 1, nullptr),
-                                   hflag_b_d_in((size_t) n_stages - 1, nullptr);
+                                   hflag_b_d_in((size_t) n_stages - 1, nullptr),
+                                   hflag_b_exp_d_out((size_t) n_stages - 1, nullptr),
+                                   hflag_b_exp_d_in((size_t) n_stages - 1, nullptr);
+            if (osp_coherent_flags) hflag_b_exp_h.assign((size_t) n_stages - 1, nullptr);
             if (pl_overlap) {
                 for (size_t si = 0; si < hflag_b_h.size(); ++si) {
                     const int dev_from = si == 0 ? strata::core::primary_device() : stages[si - 1]->dev;
                     const int dev_to = stages[si]->dev;
-                    if (cudaHostAlloc((void**) &hflag_b_h[si], 64, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                    if (!alloc_hflag_word(&hflag_b_h[si])) {
                         std::fprintf(stderr, "strata serve: --pipeline-windows: parity-1 hand-off flag allocation failed\n");
                         return 1;
                     }
@@ -14520,17 +14590,46 @@ int main(int argc, char** argv) {
                             return 1;
                         }
                     }
+                    if (osp_coherent_flags) {
+                        if (!alloc_hflag_word(&hflag_b_exp_h[si])) {
+                            std::fprintf(stderr, "strata serve: --pipeline-windows: parity-1 hand-off gen word allocation failed\n");
+                            return 1;
+                        }
+                        std::memset(hflag_b_exp_h[si], 0, 64);
+                        {
+                            const strata::core::OnDevice on_src(dev_from);
+                            if (cudaHostGetDevicePointer((void**) &hflag_b_exp_d_out[si], hflag_b_exp_h[si], 0) != cudaSuccess) {
+                                std::fprintf(stderr, "strata serve: --pipeline-windows: parity-1 hand-off gen source pointer bind failed\n");
+                                return 1;
+                            }
+                        }
+                        if (dev_to == dev_from) {
+                            hflag_b_exp_d_in[si] = hflag_b_exp_d_out[si];
+                        } else {
+                            const strata::core::OnDevice on_dst(dev_to);
+                            if (cudaHostGetDevicePointer((void**) &hflag_b_exp_d_in[si], hflag_b_exp_h[si], 0) != cudaSuccess) {
+                                std::fprintf(stderr, "strata serve: --pipeline-windows: parity-1 hand-off gen destination pointer bind failed\n");
+                                return 1;
+                            }
+                        }
+                    }
                 }
-                for (int st = 0; st < n_stages; ++st)
+                for (int st = 0; st < n_stages; ++st) {
                     stage_ver_p(st, 1).set_handoff_flags(st == 0 ? nullptr : hflag_b_h[(size_t) st - 1],
                                                          st == 0 ? nullptr : hflag_b_d_in[(size_t) st - 1],
                                                          st + 1 < n_stages ? hflag_b_h[(size_t) st] : nullptr,
                                                          st + 1 < n_stages ? hflag_b_d_out[(size_t) st] : nullptr);
+                    if (osp_coherent_flags)
+                        stage_ver_p(st, 1).set_handoff_gen_ptrs(st == 0 ? nullptr : hflag_b_exp_d_in[(size_t) st - 1],
+                                                                st + 1 < n_stages ? hflag_b_exp_d_out[(size_t) st] : nullptr,
+                                                                st + 1 < n_stages ? hflag_b_exp_h[(size_t) st] : nullptr);
+                }
                 const bool async_l1_cfg = strata::core::pl_async_l1_enabled(pl_overlap, pl_async_l1_env_mode, pl_is_windows);
-                std::fprintf(stderr, "strata serve: --pipeline-windows 2: overlapped speculative pipeline enabled (2-parity hand-off across %d stages, STRATA_SPLIT_OVERLAP=1; AsyncL1=%s [%s], high_prio=%s [%s])\n",
+                std::fprintf(stderr, "strata serve: --pipeline-windows 2: overlapped speculative pipeline enabled (2-parity hand-off across %d stages, STRATA_SPLIT_OVERLAP=1; AsyncL1=%s [%s], high_prio=%s [%s], coherent_flags=%s)\n",
                              n_stages,
                              async_l1_cfg ? "on" : "off", pl_async_l1_env_mode < 0 ? (pl_is_windows ? "auto/Windows" : "auto/POSIX") : "env",
-                             pl_high_prio ? "on" : "off", pl_high_prio_env_mode < 0 ? (pl_is_windows ? "auto/Windows" : "auto/POSIX") : "env");
+                             pl_high_prio ? "on" : "off", pl_high_prio_env_mode < 0 ? (pl_is_windows ? "auto/Windows" : "auto/POSIX") : "env",
+                             osp_coherent_flags ? "on" : "off");
             }
             for (int st = 1; st < n_stages; ++st) {
                 GpuStage& gs = *stages[(size_t) st - 1];
@@ -22033,6 +22132,7 @@ int main(int argc, char** argv) {
                 const size_t N = wins.size();
                 std::vector<int32_t> w0((size_t) S), w1((size_t) S), nx((size_t) S);
                 size_t l0 = 0, f0 = 0, l1 = 0, f1 = 0;   // stage 0 launched / finished, stage 1 launched / finished
+                uint32_t prompt_hgen[2] = {0u, 0u};
                 drive.d.layers = 0;
                 drive.d.experts = 0;
                 drive.d.failed = false;
@@ -22067,6 +22167,7 @@ int main(int argc, char** argv) {
                         const Win& w = wins[l0];
                         for (int t = 0; t < w.T; ++t) w0[(size_t) t] = (int32_t) cur[(size_t) (w.q + t)];
                         strata::core::Verifier& v = *PV[0][l0 & 1];
+                        arm_pl_handoff_stage0((int) (l0 & 1), prompt_hgen[l0 & 1]);
                         if (!v.pl_launch(w.T, w0.data(), w.q, e) || !v.pl_commit_async(w.T, e)) return fail(e);
                         ++l0;
                     }
@@ -22090,6 +22191,7 @@ int main(int argc, char** argv) {
                                 cudaStreamWaitEvent(v.stream(), pl_mtp_ev[l1 & 1], 0);
                             }
                         }
+                        if (osp_coherent_flags) v.set_expected_in_gen(prompt_hgen[l1 & 1]);
                         if (!v.pl_launch(w.T, w1.data(), w.q, e) || !v.pl_commit_async(w.T, e)) return fail(e);
                         ++l1;
                     }
@@ -23602,6 +23704,7 @@ int main(int argc, char** argv) {
                     bool sfx = false;      // a lookup window (the suffix drafter's drafts)
                     int sfx_match = 0;
                     int a_keep = -1;       // prefix-branched keep index within predecessor A (-1: whole A)
+                    uint32_t handoff_gen = 0;   // STRATA_OSP_COHERENT_FLAGS=1: monotonic hand-off gen for this window
                 };
                 // front stage `st`'s verifier of w's parity, and the last stage's
                 auto VF = [&](int st, const PW& w) -> strata::core::Verifier& { return stage_ver_p(st, w.seq & 1); };
@@ -24076,6 +24179,8 @@ int main(int argc, char** argv) {
                         if (st == 0 && A.p + A.T > o.max_context) { ending = true; progressed = true; break; }
                         if (ajob && (pl_overlap ? true : st == 0)) a_gap(st);
                         if (!snap_take(st, A.seq)) { err = "the GDN snapshot failed"; return false; }
+                        if (st == 0) arm_pl_handoff_stage0(A.seq & 1, A.handoff_gen);
+                        else if (osp_coherent_flags) VF(st, A).set_expected_handoff_gen(A.handoff_gen, A.handoff_gen);
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return false;
                         strata::core::pl_mark_front_launched(A.fl_mask, A.fl_next, st);
                         if (st == 0) A.launched = true;
@@ -24091,6 +24196,7 @@ int main(int argc, char** argv) {
                                                                                last_adapt_busy())) {
                         if (A.finished && chain_kind == 1 && !B.ready) ++pl_late;
                         if (ajob) a_gap(n_stages - 1);
+                        if (osp_coherent_flags) V1(A).set_expected_in_gen(A.handoff_gen);
                         if (!V1(A).pl_launch(A.T, A.tok, A.p, err)) return false;
                         A.s1 = true;
                         progressed = true;
@@ -24370,8 +24476,11 @@ int main(int argc, char** argv) {
                             undo_ple[1] = ss.ple_prev[1];
                         }
                         const int a_commit_n = B.a_keep >= 0 ? (B.a_keep + 1) : A.T;
-                        if (!VF(st, A).pl_commit_async(a_commit_n, err, !pl_overlap) || !snap_take(st, B.seq) ||
-                            !VF(st, B).pl_launch(B.T, B.tok, B.p, err))
+                        if (!VF(st, A).pl_commit_async(a_commit_n, err, !pl_overlap) || !snap_take(st, B.seq))
+                            return die(err.empty() ? std::string("the GDN snapshot failed") : err);
+                        if (st == 0) arm_pl_handoff_stage0(B.seq & 1, B.handoff_gen);
+                        else if (osp_coherent_flags) VF(st, B).set_expected_handoff_gen(B.handoff_gen, B.handoff_gen);
+                        if (!VF(st, B).pl_launch(B.T, B.tok, B.p, err))
                             return die(err.empty() ? std::string("the GDN snapshot failed") : err);
                         if (st < strata::core::kMaxOverlapStages) {
                             spec_committed_w_seq[st] = A.seq;
@@ -24524,6 +24633,7 @@ int main(int argc, char** argv) {
                             pl_overlap, B.s1, B.fl_next, pl_nf, B.done_mask, last_adapt_busy());
                         auto launch_l1_sync = [&]() -> bool {
                             if (ajob) a_gap(n_stages - 1);
+                            if (osp_coherent_flags) V1(B).set_expected_in_gen(B.handoff_gen);
                             if (!V1(B).pl_launch(B.T, B.tok, B.p, err)) return false;
                             B.s1 = true;
                             tre("L1", B.seq, B.T);
@@ -24580,6 +24690,7 @@ int main(int argc, char** argv) {
                             } else if (async_l1_on) {
                                 if (need_l1) {
                                     if (ajob) a_gap(n_stages - 1);
+                                    if (osp_coherent_flags) V1(B).set_expected_in_gen(B.handoff_gen);
                                     async_l1.start(&V1(A), a + 1, &V1(B), B.T, B.tok, B.p);
                                     l1_pending = true;
                                     l1_launch_seq = B.seq;

@@ -155,6 +155,11 @@ void wait_copy_i32_from_mapped(const uint32_t* flag, uint32_t value, int32_t* ds
 /// `drop` (mapped, may be null): a test hook - nonzero leaves the flag down, as if the publish were lost.
 void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
                      uint32_t* counter, uint32_t* flag, void* stream, const uint32_t* drop = nullptr);
+/// Coherent monotonic generation hand-off publish (STRATA_OSP_COHERENT_FLAGS=1): same payload copy and block counter
+/// as handoff_publish, reading *expected_val at launch finish and publishing *flag = *expected_val without resetting *flag.
+void handoff_publish_gen(float* dst, const float* a, int64_t na, const float* b, int64_t nb, const float* c, int64_t nc,
+                         uint32_t* counter, uint32_t* flag, const uint32_t* expected_val, void* stream,
+                         const uint32_t* drop = nullptr);
 /// Inverse of handoff_publish: unpack [R | bo | inj2] from mapped hand-off memory into three device buffers in one
 /// vectorized launch instead of three separate copy_from_mapped launches.
 void handoff_unpack(float* R, float* bo, float* inj2, const float* hin, int64_t nr, int64_t nb, int64_t ni,
@@ -162,6 +167,9 @@ void handoff_unpack(float* R, float* bo, float* inj2, const float* hin, int64_t 
 /// The reading stage's hand-off wait, bounded: spin until *flag >= value, or after timeout_ns (0: no bound) set
 /// *err = 1 (mapped) and return, so the window's graph completes and the host fails the window cleanly.
 void wait_handoff(const uint32_t* flag, uint32_t value, uint32_t* err, unsigned long long timeout_ns, void* stream);
+/// Coherent monotonic generation hand-off wait: reads *expected_val once and spins until *flag >= target.
+void wait_handoff_gen(const uint32_t* flag, const uint32_t* expected_val, uint32_t* err,
+                      unsigned long long timeout_ns, void* stream);
 /// wait_flag_ge, also writing the GPU's clock (ns, gpu_stamp's) as the kernel starts into *t_in and as it returns
 /// into *t_out (either may be null): the verify window's PCIe-share balance, at no extra launch.
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
