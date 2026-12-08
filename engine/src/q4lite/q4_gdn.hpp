@@ -91,9 +91,10 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
 // STRATA_HALO_Q4: single-stream batched 1-token decode across B active slots (supports both FP32 exact and BF16 fast states)
 bool gdn_run_batch(const GdnShape& s, const GdnWeights& w, const GdnState* const* sts, int B, GdnScratch& sc, const float* qkv, const float* z, const float* a,
                    const float* b, float* y, cudaStream_t stream, std::string& err);
-// STRATA_HALO_Q4 (fast form): zero-spill FP16-h WMMA prefill returning y16_out (inside sc.oc) directly for dense_gemm_fwht_h16
+// STRATA_HALO_Q4 (fast form) / HIP gfx11-12: zero-spill FP16-h WMMA prefill returning y16_out (inside sc.oc) directly for dense_gemm_fwht_h16
+bool gdn_prefill_y16_ok(const GdnShape& s, const GdnScratch& sc, int N);
 bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv, const float* z, const float* a,
-                         const float* b, int N, const uint16_t*& y16_out, cudaStream_t stream, std::string& err);
+                         const float* b, int N, const uint16_t*& y16_out, cudaStream_t stream, std::string& err, bool qkv_h16 = false, bool z_h16 = false);
 
 // speculative window (2 <= N <= kGdnVerifyMax; N = 1 allowed): outputs only, the state and the history are NOT written; the inputs are kept in vb.
 bool gdn_verify(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, GdnVerifyBuf& vb, const float* qkv, const float* z, const float* a,

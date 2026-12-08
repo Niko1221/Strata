@@ -145,7 +145,7 @@ struct AttnOptions {
 // N tokens at pos0 .. pos0 + N - 1; N <= sc.max_n; pos0 + N <= st.max_ctx.  With vb: the window can be undone by attn_rollback (N <= kAttnVerifyMax).
 bool attn_run(const AttnShape& s, const AttnWeights& w, const AttnState& st, AttnScratch& sc, const float* q_proj, const float* k_proj, const float* v_proj,
               const float* idx_qk, int N, int pos0, float* out, cudaStream_t stream, std::string& err, const AttnOptions& opt = AttnOptions(),
-              AttnVerifyBuf* vb = nullptr);
+              AttnVerifyBuf* vb = nullptr, const uint16_t** o16_out = nullptr);
 // ---- graph-capturable single-token decode.  Everything that depends on the position lives in DEVICE memory (a step record {pos, n_kv, n_bid, width} and the rope
 // positions of the rows), written by attn_decode_set_pos BEFORE each graph launch (one 1-thread kernel launch outside the graph); attn_decode_dev then launches
 // only kernels whose arguments and grids are constant for the whole context (capacity-sized grids, counts read from the step record), so it can be captured once

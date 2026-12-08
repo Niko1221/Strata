@@ -119,26 +119,42 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
-                const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false) {
+                const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false, bool fwht_x = false,
+                unsigned gu_mask_in = 0, unsigned dn_mask_in = 0, bool* ye_h16_used = nullptr) {
+    if (ye_h16_used) *ye_h16_used = false;
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
     const uint8_t* const* slabs = slab_override ? slab_override : m.d_slab_ptrs;
     static const bool use_fused = std::getenv("STRATA_Q4_FUSED") != nullptr;   // the three-kernel chain is faster at N = 1 (KEXP: 33-43 us vs 52-58 us)
-    if (use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
+    if (!fwht_x && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
     } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
+        const unsigned gu_mask = gu_mask_in ? gu_mask_in : ms.tc_mask;
+        const unsigned dn_mask = dn_mask_in ? dn_mask_in : ms.tc_mask;
+#if defined(STRATA_USE_HIP)
+        if (c.n_exp <= 256 && !halo_q4_on()) gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, slabs, P, s);
+        else gpu::grouped_tc_route(ms.gw, d_idx, P, s);
+#else
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
-        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s);
-        gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
-        gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
+#endif
+        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, gu_mask, s, fwht_x);
+        uint16_t* ye_h16 = (ye_h16_used && (c.D & 3) == 0) ? reinterpret_cast<uint16_t*>(d_ye) : nullptr;
+        if (gpu::moe_act_i8(ms.gw, m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, s, slabs)) {
+            gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, nullptr, d_ye, ms.tc_mode, dn_mask, s, true, ye_h16, ye_h16_used);
+        } else {
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
+            gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, dn_mask, s, false, ye_h16, ye_h16_used);
+        }
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
-        if (d_xr_q8 && d_act_q8) {
-            gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
-            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s);
-            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
-            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s);
+        const gpu::Q8Blk* qx = d_xr_q8 ? d_xr_q8 : (ms.q8_max > 0 && N <= ms.q8_max ? ms.q8x : nullptr);
+        gpu::Q8Blk* qa = d_act_q8 ? d_act_q8 : (ms.q8_max > 0 && N <= ms.q8_max ? ms.q8a : nullptr);
+        if (qx && qa) {
+            if (!xr_q8_ready) gpu::quant_q8(d_xr, const_cast<gpu::Q8Blk*>(qx), N, c.D, false, s);
+            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, qx, d_gu, s);
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, qa, true, s, slabs);
+            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, qa, d_ye, s);
         } else {
             gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
             gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
@@ -285,6 +301,7 @@ struct Q4Engine::Impl {
     bool graphs = true, graph_ready = false, gdn_pos_dirty = false, has_ple = false;
     std::vector<cudaGraphExec_t> gexec;   // decode graphs: one per segment between two eager points (slot 0; the graphs capture the slot's state pointers, so every slot has its own set)
     std::vector<cudaGraphExec_t> gexec_bp;   // Blackwell bit-plane lm_head greedy decode graphs (logits == nullptr)
+    cudaGraphExec_t gexec_loop = nullptr;    // N = 1 Loop decode graph (all passes + coda + f_final)
     // Blackwell sm_120 runtime state (all null/inactive when STRATA_BW_Q4=0)
     gpu::Q8Blk *xr_q8 = nullptr, *act_q8 = nullptr;
     gpu::BwVheadScratch vhead_sc;
@@ -347,6 +364,7 @@ struct Q4Engine::Impl {
     bool seg = false;
     std::vector<int> sg_slot, sg_row0, sg_n, sg_pos, sg_lrow;
     std::vector<float> ple_host;
+    float* ple_uma = nullptr;          // HIP UMA (integrated APU): mapped host memory aliased by ple_emb (zero H2D copy)
     std::vector<uint32_t> ple_rows;
     // the PLE rows of the NEXT prefill chunk, gathered on the host while the GPU runs this one (hint_next): valid for exactly these ids and this context
     std::vector<int32_t> hint, pre_ids;
@@ -524,12 +542,27 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
 #endif
     if (has_ple) {
         const size_t pe = static_cast<size_t>(c.ple_dim);
-        ok = dalloc(&I.ple_emb, M * pe, "ple_emb", err) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
+        bool ple_emb_ok = false;
+#if defined(STRATA_USE_HIP)
+        {
+            hipDeviceProp_t dp{};
+            if (hipGetDeviceProperties(&dp, opt.device) == hipSuccess && dp.integrated &&
+                hipHostMalloc(reinterpret_cast<void**>(&I.ple_uma), M * pe * sizeof(float), hipHostMallocMapped) == hipSuccess &&
+                hipHostGetDevicePointer(reinterpret_cast<void**>(&I.ple_emb), I.ple_uma, 0) == hipSuccess) {
+                ple_emb_ok = true;
+            } else if (I.ple_uma) {
+                (void)hipHostFree(I.ple_uma);
+                I.ple_uma = nullptr;
+                I.ple_emb = nullptr;
+            }
+        }
+#endif
+        ok = (ple_emb_ok || dalloc(&I.ple_emb, M * pe, "ple_emb", err)) && dalloc(&I.ple_embr, M * pe, "ple_embr", err) && dalloc(&I.ple_key, M * HD, "ple_key", err) && dalloc(&I.ple_kn, M * HD, "ple_kn", err) && dalloc(&I.ple_qn, M * HD, "ple_qn", err) &&
              dalloc(&I.ple_val, M * D, "ple_val", err) && dalloc(&I.ple_gv, M * HD, "ple_gv", err) && dalloc(&I.ple_gvn, M * HD, "ple_gvn", err) &&
              dalloc(&I.ple_hist, HD * (c.ple_conv_k - 1) * c.ngram, "ple_hist", err) && dalloc(&I.ple_tmp, HD * (c.ple_conv_k - 1) * c.ngram, "ple_tmp", err) &&
              dalloc(&I.ple_snap, HD * (c.ple_conv_k - 1) * c.ngram, "ple_snap", err);
         if (!ok) return false;
-        I.ple_host.resize(M * pe);
+        if (!I.ple_uma) I.ple_host.resize(M * pe);
         I.ple_rows.resize(M * c.ngram_heads * (c.ngram - 1));
         I.pre_rows.resize(I.ple_rows.size());
         I.hash.init(c.ngram, c.ngram_heads, c.ngram_vocab_base, c.V, c.ngram_seed, 0, c.eos_id);
@@ -568,6 +601,16 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             I.h_ple_seed_idx.resize(nh);
         }
     }
+#if defined(STRATA_USE_HIP)
+    if (!I.halo && I.moe.q8_max == 0) {
+        const char* eq8 = std::getenv("STRATA_Q4_MOE_Q8");
+        if (eq8 && eq8[0] == '1') {
+            const int qm = static_cast<int>(std::min<size_t>(M, 16));
+            if (!dalloc(&I.moe.q8x, static_cast<size_t>(qm) * (D / 64), "moe q8 x", err) || !dalloc(&I.moe.q8a, static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64), "moe q8 act", err)) return false;
+            I.moe.q8_max = qm;
+        }
+    }
+#endif
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -587,7 +630,6 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         opt.loop_core_start = I.loop->core_start();
         opt.loop_core_end = I.loop->core_end();
         if (!dalloc(&I.loop_anchor, M * HD, "loop anchor", err) || !dalloc(&I.loop_mprev, M * HD, "loop mprev", err)) return false;
-        I.graphs = false;   // the decode graphs know nothing of the extra passes
         std::fprintf(stderr, "q4lite: %s\n", I.loop->summary().c_str());
     }
     I.mix = make_mixers();
@@ -663,6 +705,7 @@ void Q4Engine::destroy() {
     I.gexec.clear();
     for (cudaGraphExec_t g : I.gexec_bp) if (g) cudaGraphExecDestroy(g);
     I.gexec_bp.clear();
+    if (I.gexec_loop) { cudaGraphExecDestroy(I.gexec_loop); I.gexec_loop = nullptr; }
     for (size_t k = 1; k < I.slots.size(); ++k) {
         for (cudaGraphExec_t g : I.slots[k].gexec) if (g) cudaGraphExecDestroy(g);
         I.slots[k].gexec.clear();
@@ -742,6 +785,9 @@ void Q4Engine::destroy() {
     }
     I.halo = 0;
     if (I.rctr) { cudaFree(I.rctr); I.rctr = nullptr; }
+#if defined(STRATA_USE_HIP)
+    if (I.ple_uma) { I.ple_emb = nullptr; (void)hipHostFree(I.ple_uma); I.ple_uma = nullptr; }
+#endif
     float** fp[] = {&I.h, &I.hn, &I.u, &I.x, &I.y, &I.t, &I.raw, &I.xr, &I.rlog, &I.rw, &I.sh_a, &I.sh_y, &I.sg, &I.gu, &I.act, &I.ye, &I.ple_emb, &I.ple_key, &I.ple_kn, &I.ple_qn, &I.ple_val,
                     &I.ple_gv, &I.ple_gvn, &I.ple_hist, &I.ple_tmp, &I.lg, &I.xlast, &I.rot, &I.trot, &I.shr, &I.ple_embr, &I.ple_snap};
     for (float** p : fp) if (*p) { cudaFree(*p); *p = nullptr; }
@@ -1031,19 +1077,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     // hyper-connection read: h -> x (the mixed input of the sub-layer) and raw (the inject weights); optionally xr = fwht128(x)
     static const bool no_fuse = std::getenv("STRATA_Q4_NOFUSE") != nullptr;
-    auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st) {
+    auto f_hc_read = [&](const HcWeights& hw, bool want_xr, cudaStream_t st, bool fuse_prev_inject = false) {
         const bool use_win_tc = I.win_mode && N >= bw::win_tc_min_n(opt.device) && N <= 16 && bw::win_tc_on(opt.device) && c.hc == 4 && D == 2048 && c.hc_rank == 256;
         static const bool halo_hc_pf = halo_q4_env_sub("STRATA_HALO_Q4_HC_PF", true);
         static const bool halo_hc_q8 = halo_q4_env_sub("STRATA_HALO_Q4_HC_Q8", true);
-        if (!no_fuse && N >= 1 && N <= 16 && gpu::rdna23_hc_on(opt.device) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        if (!no_fuse && !fuse_prev_inject && N >= 1 && N <= 16 && gpu::rdna23_hc_on(opt.device) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) &&
             (N == 1 || !gpu::rdna23_exact_enabled())) {   // EXACT: N = 2..16 run the switch-off path's unfused chain (hc_norm, fwht128, gemv_dense, hc_down_act, hc_mix): this fused read's arithmetic differs there (mixed input x, RX 7900 XT, N = 3); N = 1 is the switch-off path's own kernel family
             gpu::hc_read_fused_f_rdna23(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (I.halo == 2 && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        } else if ((I.halo == 2 || (gpu::g_pf_i8_dense > 0 && gpu::grouped_tc_available(opt.device))) && !no_fuse && halo_hc_pf && N >= 128 && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || hw.inject.code == 8) &&
-            gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st)) {
-            // STRATA_HALO_Q4 fast form (HIP gfx11/gfx12): fused prefill HC read (~112 GB -> ~31 GB DRAM per 4K chunk)
-        } else if (I.halo && !no_fuse && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+            gpu::hc_read_prefill_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.rot, I.u, I.t, I.trot, I.raw, I.x, st,
+                                      hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.qp, hw.inject.ep,
+                                      fuse_prev_inject ? I.y : nullptr, fuse_prev_inject ? I.raw : nullptr)) {
+            // HIP gfx11/gfx12: fused prefill HC read (~112 GB -> ~31 GB DRAM per 4K chunk; fuses prev hc_inject when requested)
+        } else if (I.halo && !no_fuse && !fuse_prev_inject && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
             (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok_halo(c.hc, D, c.hc_rank, HD, N) &&
             (N <= 4 || I.win_mode || (I.batch && !I.seg))) {
             // STRATA_HALO_Q4 (no packed copies on Strix Halo): 1..64 rows over file-form S8_K using weight-reusing k_hc_up_mix_mfn<4, NT>; fast form uses Q8_1 + v_dot4 down/inject
@@ -1051,19 +1099,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 gpu::hc_read_fused_fn_q8(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
             else
                 gpu::hc_read_fused_fn_halo(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (!no_fuse && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
+        } else if (!no_fuse && !fuse_prev_inject && N == 1 && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 && (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) &&
             gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N)) {
             gpu::hc_read_fused_f(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, I.hn, I.rot, I.t, I.raw, I.x, st);   // file-form S8_K, no packed copy
-        } else if (!no_fuse && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
+        } else if (!no_fuse && !fuse_prev_inject && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
         } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a verify/batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
-                               I.rot, I.t, I.raw, I.x, st);
+                               I.rot, I.t, I.raw, I.x, st, fuse_prev_inject ? I.y : nullptr, fuse_prev_inject ? I.raw : nullptr);
         } else {
             bool fast_hc_done = false;
 #if !defined(STRATA_USE_HIP)
-            if (!no_fuse && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
+            if (!no_fuse && !fuse_prev_inject && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
                 bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
                 hw.down.p && hw.down.code == 8 && hw.up.p && hw.up.code == 8 && (!hw.inject.p || hw.inject.code == 8)) {
@@ -1076,7 +1124,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
 #endif
             if (!fast_hc_done) {
-                if (!no_fuse && (N >= 16 || use_win_tc) && (bw::hc_prefill_on(opt.device) || use_win_tc) && D == 2048 && c.hc_rank == 256) {
+                if (!no_fuse && !fuse_prev_inject && (N >= 16 || use_win_tc) && (bw::hc_prefill_on(opt.device) || use_win_tc) && D == 2048 && c.hc_rank == 256) {
                     gpu::hc_norm_rot_prefill(I.h, hw.norm, c.hc, D, c.eps, N, I.hn, I.rot, st);
                     bool rot_q = false;
 #if !defined(STRATA_USE_HIP)
@@ -1096,12 +1144,12 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
                     if (!rot_q && hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 } else {
-                    gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st);
-                    L::fwht128(I.hn, I.rot, N, HD, st);
+                    if (fuse_prev_inject) gpu::hc_inject_norm_rot(I.h, I.y, I.raw, hw.norm, N, c.hc, D, c.eps, I.hn, I.rot, st);
+                    else if (!no_fuse && D == 2048 && N <= 65535) gpu::hc_norm_rot(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, I.rot, st);
+                    else { gpu::hc_norm(I.h, hw.norm, N, c.hc, D, c.eps, I.hn, st); L::fwht128(I.hn, I.rot, N, HD, st); }
                     gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
                     gpu::hc_down_act(I.t, N, c.hc_rank, c.hc, st);
-                    L::fwht128(I.t, I.trot, N, c.hc_rank, st);
-                    gemv_dense(hw.up, I.trot, N, I.u, HD, st);
+                    gemv_dense_fwht(hw.up, I.t, I.trot, N, I.u, HD, st);
                     gpu::hc_mix(I.u, I.hn, N, c.hc, D, I.x, st);
                     if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                 }
@@ -1197,17 +1245,19 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     auto f_moe = [&](int il, cudaStream_t st, bool fuse_inject = false) {
         const MoeLayer& e = m_->layers[il].moe;
         const bool is_verify = I.win_mode || I.spec_verify;
-        L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
         // the shared expert on a second stream (fork / join with events: also inside a captured graph) beside the router and the routed experts
         const bool halo_one_stream = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
         const bool two = !opt.profile && I.s2 && !std::getenv("STRATA_Q4_ONE_STREAM") && !halo_one_stream;
         cudaStream_t s2 = two ? I.s2 : st;
-        if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
 #if defined(STRATA_USE_HIP)
         const bool sh_min = (gpu::g_pf_i8_dense > 0 && N >= 32) || (N >= 16 && !is_verify && !gpu::rdna23_exact_enabled() && gpu::rdna23_rdna2_pf_on(opt.device));
 #else
         const bool sh_min = gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
 #endif
+        const bool moe_fwht_fused = !I.win_mode && !is_verify && !gpu::rdna23_check_device(opt.device).active && N > 1 && sh_min && gpu::g_pf_i8_dense > 0 && gpu::g_pf_i8_moe > 0 &&
+                                    I.moe.tc && N >= I.moe.tc_min_n && I.moe.gw.perm && tc_codes_ok(*m_, I.moe);
+        if (!moe_fwht_fused) L::fwht128(I.x, I.xr, N, D, st);   // x in the FWHT-128 domain: the shared expert's dense weights and the routed experts read it
+        if (two) { cudaEventRecord(I.ev_fork, st); cudaStreamWaitEvent(s2, I.ev_fork, 0); }
         bool sh_win_tc = false;
 #if !defined(STRATA_USE_HIP)
         if (I.win_mode && N >= bw::win_tc_min_n(opt.device) && (N <= 16 || bw::exact_mode(opt.device)) && bw::win_tc_on(opt.device)) {
@@ -1220,20 +1270,22 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
         }
 #endif
-        const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, I.xr, N, I.sh_a, c.I_shared, s2) &&
-                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, I.xr, N, I.shr, c.I_shared, s2);
+        const float* x_sh = moe_fwht_fused ? I.x : I.xr;
+        const bool sh_tc = !sh_win_tc && N > 1 && sh_min && gpu::dense_gemm(e.sh_gate.p, e.sh_gate.code, e.sh_gate.rows, e.sh_gate.cols, e.sh_gate.qp, e.sh_gate.ep, x_sh, N, I.sh_a, c.I_shared, s2, false, moe_fwht_fused) &&
+                           gpu::dense_gemm(e.sh_up.p, e.sh_up.code, e.sh_up.rows, e.sh_up.cols, e.sh_up.qp, e.sh_up.ep, x_sh, N, I.shr, c.I_shared, s2, true);
         bool xr_q8_ready = false;
         if (sh_win_tc || sh_tc) {
             gpu::swiglu_mul(I.sh_a, I.shr, I.sh_a, static_cast<size_t>(N) * c.I_shared, s2);   // verify & prefill batches: tensor-core GEMMs + SwiGLU
         } else if (I.halo == 2 && !two && g_halo_dense_q8 && I.moe.q8_max > 0 && N <= I.moe.q8_max && e.sh_gate.code == 8 && e.sh_up.code == 8) {
+            if (moe_fwht_fused) L::fwht128(I.x, I.xr, N, D, st);
             gpu::quant_q8(I.xr, I.moe.q8x, N, D, false, st);
             xr_q8_ready = true;
             gpu::gemv2_swiglu_s8_q8_halo(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.moe.q8x, N, I.sh_a, c.I_shared, st);
         } else {
+            if (moe_fwht_fused) L::fwht128(I.x, I.xr, N, D, s2);
             L::gemv2_swiglu_s8(e.sh_gate.p, e.sh_up.p, c.I_shared, D, I.xr, N, 0.0f, false, I.sh_a, c.I_shared, s2);
         }
-        L::fwht128(I.sh_a, I.shr, N, c.I_shared, s2);
-        gemv_dense(e.sh_down, I.shr, N, I.sh_y, D, s2);
+        gemv_dense_fwht(e.sh_down, I.sh_a, I.shr, N, I.sh_y, D, s2);
         const bool fused_router_wide = I.win_mode && N > 16 && N <= 64 && bw::exact_mode(opt.device) && !std::getenv("STRATA_Q4_NOFUSE") && gpu::router_fused_ok(c.n_exp, D, c.top_k, 16);
         const bool fused_router = fused_router_wide || (!std::getenv("STRATA_Q4_NOFUSE") &&
                                   ((gpu::router_fused_ok(c.n_exp, D, c.top_k, N) && (N <= 4 || (I.win_mode && N <= 16) || I.spec_verify)) ||
@@ -1466,10 +1518,24 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             }
 #endif
             if (!moe_win_tc_done) {
+#if defined(STRATA_USE_HIP)
+                int eff_grp_min = opt.moe_tc_min_n > 0 ? std::min(opt.moe_tc_min_n, 2) : 0;   // HIP: grouped experts deduplicate shared experts across verify-window tokens (N >= 2); STRATA_Q4_D_GRP=0 turns off
+#else
                 int eff_grp_min = (I.win_mode && N >= 2 && N <= 16 && bw::win_group_on(opt.device)) ? 2 : ((I.win_mode && (N <= 16 || bw::exact_mode(opt.device))) ? 0 : opt.moe_tc_min_n);
+#endif
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
-                moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready);
+                const unsigned gm = (il < 64) ? I.layer_gu_mask[il] : 0u;
+                const unsigned dm = (il < 64) ? I.layer_dn_mask[il] : 0u;
+                bool ye_is_h16 = false;
+                moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, moe_fwht_fused ? I.x : I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready, moe_fwht_fused, gm, dm,
+                           (fuse_inject && N >= 64) ? &ye_is_h16 : nullptr);
+                if (ye_is_h16) {
+                    if (opt.profile) sec("moe_routed");
+                    if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
+                    gpu::moe_merge_inject_n_h16(reinterpret_cast<const uint16_t*>(I.ye), I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);
+                    return;
+                }
             }
 #if !defined(STRATA_USE_HIP)
             if (pf_stage_active) {
@@ -1506,8 +1572,10 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
     };
     // PLE: host hash + SSD gather + upload (eager), then kernels
     auto e_ple_gather = [&](bool& ok) {
+        float* dst_h = I.ple_uma ? I.ple_uma : I.ple_host.data();
         if (I.pre_valid && static_cast<int>(I.pre_ids.size()) == N && std::equal(I.pre_ids.begin(), I.pre_ids.end(), ids) && I.pre_ctx[0] == I.ple_ctx[0] && I.pre_ctx[1] == I.ple_ctx[1]) {
-            I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
+            if (I.ple_uma) std::memcpy(I.ple_uma, I.pre_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float));
+            else I.ple_host.swap(I.pre_host);   // gathered during the previous chunk
         } else {
             if (I.seg) {   // consecutive tokens of several sequences: each segment hashes with the context of its slot
                 const size_t stride = static_cast<size_t>(c.ngram_heads) * (c.ngram - 1);
@@ -1569,17 +1637,16 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                     return;
                 }
             }
-            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), I.ple_host.data(), err)) { err = "PLE gather: " + err; ok = false; return; }
+            if (!I.ple->gather_batch(I.ple_rows.data(), static_cast<size_t>(N), dst_h, err)) { err = "PLE gather: " + err; ok = false; return; }
         }
         I.pre_valid = false;
-        if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
+        if (!I.ple_uma && !cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(N) * c.ple_dim * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) { ok = false; return; }
     };
     auto f_ple = [&](int il, cudaStream_t st) {
         const Layer& Ly = m_->layers[il];
-        L::fwht128(I.ple_emb, I.ple_embr, N, c.ple_dim, st);
-        gemv_dense(Ly.ple.key, I.ple_embr, N, I.ple_key, HD, st);
+        const bool ple_fused = gemv_dense_fwht(Ly.ple.key, I.ple_emb, I.ple_embr, N, I.ple_key, HD, st);
         gpu::hc_norm(I.ple_key, Ly.ple.norm_key, N, c.hc, D, c.eps, I.ple_kn, st);
-        gemv_dense(Ly.ple.value, I.ple_embr, N, I.ple_val, D, st);
+        gemv_dense(Ly.ple.value, ple_fused ? I.ple_emb : I.ple_embr, N, I.ple_val, D, st, true);
         gpu::hc_norm(I.h, Ly.ple.norm_query, N, c.hc, D, c.eps, I.ple_qn, st);
         gpu::ple_gate(I.ple_kn, I.ple_qn, I.ple_val, N, c.hc, D, I.ple_gv, st);
         gpu::hc_norm(I.ple_gv, Ly.ple.norm_conv, N, c.hc, D, c.eps, I.ple_gvn, st);
@@ -1817,10 +1884,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (opt.profile) sec("hc_pre");
                 if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
                 if (opt.profile) sec(Ly.is_full ? "attn" : "gdn");
+#if defined(STRATA_USE_HIP)
+                const bool fuse_inj_v = !no_fuse && Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && !I.halo && !gpu::rdna23_hc_on(opt.device);
+                if (!fuse_inj_v) f_inject(st);
+                f_hc_read(Ly.hc_mlp, false, st, fuse_inj_v);
+#else
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
+#endif
                 if (opt.profile) sec("hc_pre");
-                if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+                static const bool mi_v = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+                if ((mi_v || bw::enabled(opt.device)) && Ly.hc_mlp.inject.p) {
                     f_moe(il, st, true);
                     if (!stage_err.empty()) { err = stage_err; return false; }
                 } else {
@@ -1894,7 +1968,95 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         I.win_mode = false; g_win_gemv = false; g_win_dev = -1;
         return ok;
     }
-    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager;   // the SSD tier syncs the stream at every MoE layer
+    const bool loop_run_g = I.loop != nullptr && !I.loop_bypass;
+    const bool graphs = I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager && (!loop_run_g || I.mix->decode_graph_ok());   // the SSD tier syncs the stream at every MoE layer
+    if (graphs && loop_run_g) {
+        // ---- N = 1 Loop decode in ONE captured graph (sync-free set_flags + device pos + all passes + coda + f_final)
+        if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
+        if (I.ple && I.has_ple && !ple_collected) {
+            const auto tg1 = std::chrono::steady_clock::now();
+            if (!I.ple->collect(I.ple_uma ? I.ple_uma : I.ple_host.data(), err)) { err = "PLE collect: " + err; return false; }
+            if (!I.ple_uma && !cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
+            g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
+            ple_collected = true;
+        }
+        LoopAdapter& LA = *I.loop;
+        LA.set_flags(ids, 1, pos_, s);
+        if (!I.mix->set_decode_pos(pos_, s, err)) return false;
+        if (!I.gexec_loop) {
+            if (!cu_ok(cudaStreamBeginCapture(s, cudaStreamCaptureModeThreadLocal), "loop graph begin", err)) return false;
+            bool bok = true;
+            f_embed(s);
+            const size_t hb = static_cast<size_t>(HD) * sizeof(float);
+            static const bool mi_l = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+            auto run_loop_layer = [&](int l, int lp) -> bool {
+                const Layer& Ly = m_->layers[l];
+                if (Ly.ple.present && I.ple) f_ple(l, s);
+                f_hc_read(Ly.hc_attn, true, s);
+                if (Ly.is_full) {
+                    if (!I.mix->attn_decode(l, I.x, I.xr, I.y, s, err)) return false;
+                } else if (!I.mix->gdn(l, I.x, I.xr, 1, pos_, I.y, s, err)) {
+                    return false;
+                }
+                LA.lora_add(0, lp, l, I.x, I.y, 1, s);
+#if defined(STRATA_USE_HIP)
+                const bool fuse_inj_l = !no_fuse && Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, 1) && !I.halo && !gpu::rdna23_hc_on(opt.device);
+                if (!fuse_inj_l) f_inject(s);
+                f_hc_read(Ly.hc_mlp, false, s, fuse_inj_l);
+#else
+                f_inject(s);
+                f_hc_read(Ly.hc_mlp, false, s);
+#endif
+                const bool fuse_mi_l = mi_l && !LA.has_lora(1, lp, l) && Ly.hc_mlp.inject.p;
+                f_moe(l, s, fuse_mi_l);
+                if (!stage_err.empty()) { err = stage_err; return false; }
+                if (!fuse_mi_l) {
+                    LA.lora_add(1, lp, l, I.x, I.y, 1, s);
+                    f_inject(s);
+                }
+                return true;
+            };
+            for (int l = 0; l < LA.core_end() && bok; ++l) {
+                bok = run_loop_layer(l, 0);
+                if (bok && l == LA.core_start() - 1) cudaMemcpyAsync(I.loop_anchor, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            }
+            if (bok) cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            for (int p = 1; p < LA.passes() && bok; ++p) {
+                I.mix->set_pass(p);
+                cudaMemcpyAsync(I.h, I.loop_anchor, hb, cudaMemcpyDeviceToDevice, s);
+                for (int l = LA.core_start(); l < LA.core_end() && bok; ++l) {
+                    LA.mixer(l, I.h, I.loop_mprev, 1, s);
+                    bok = run_loop_layer(l, p);
+                }
+                if (bok) cudaMemcpyAsync(I.loop_mprev, I.h, hb, cudaMemcpyDeviceToDevice, s);
+            }
+            I.mix->set_pass(0);
+            for (int l = LA.core_end(); l < c.n_layers && bok; ++l) bok = run_loop_layer(l, 0);
+            if (bok) f_final(s);
+            cudaGraph_t g = nullptr;
+            cudaError_t e = cudaStreamEndCapture(s, &g);
+            if (!bok || e != cudaSuccess) { if (g) cudaGraphDestroy(g); if (e != cudaSuccess) err = std::string("loop graph end: ") + cudaGetErrorString(e); return false; }
+            e = cudaGraphInstantiate(&I.gexec_loop, g, 0);
+            cudaGraphDestroy(g);
+            if (e != cudaSuccess) { err = std::string("loop graph instantiate: ") + cudaGetErrorString(e); return false; }
+        }
+        if (!cu_ok(cudaGraphLaunch(I.gexec_loop, s), "loop graph launch", err)) return false;
+        if (n_logits > 0 && logits) {
+            logits->resize(static_cast<size_t>(n_logits) * c.V);
+            if (!cu_ok(cudaMemcpyAsync(logits->data(), I.lg, logits->size() * sizeof(float), cudaMemcpyDeviceToHost, s), "logits D2H", err)) return false;
+        }
+        if (n_logits > 0 && argmax_out) {
+            gpu::argmax_rows_q4(I.lg, n_logits, c.V, I.d_argmax, 0, s);
+            if (!cu_ok(cudaMemcpyAsync(argmax_out, I.d_argmax, n_logits * sizeof(int), cudaMemcpyDeviceToHost, s), "argmax D2H", err)) return false;
+        }
+        if (!cu_ok(cudaStreamSynchronize(s), "forward", err)) return false;
+        I.graph_ready = true;
+        I.gdn_pos_dirty = true;
+        I.ple_ctx[0] = I.ple_ctx[1]; I.ple_ctx[1] = ids[0];
+        pos_ += 1;
+        last_forward_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        return true;
+    }
     if (graphs) {
         // ---- decode with CUDA graphs: the GDN / MoE / hyper-connection work between two eager points (the PLE gather, an attention mixer) is one captured graph
         if (I.gdn_pos_dirty || !I.graph_ready) { I.mix->sync_gdn_pos(pos_); I.gdn_pos_dirty = false; }
@@ -1930,8 +2092,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             const bool is_ple = m_->layers[il].ple.present && I.ple && !(il == 0 && false);
             if (is_ple && !ple_collected) {   // the rows issued at the top of forward: wait for them now (the GPU is busy with the segments launched so far), upload, go on
                 const auto tg1 = std::chrono::steady_clock::now();
-                if (!I.ple->collect(I.ple_host.data(), err)) { err = "PLE collect: " + err; return false; }
-                if (!cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
+                if (!I.ple->collect(I.ple_uma ? I.ple_uma : I.ple_host.data(), err)) { err = "PLE collect: " + err; return false; }
+                if (!I.ple_uma && !cu_ok(cudaMemcpyAsync(I.ple_emb, I.ple_host.data(), static_cast<size_t>(c.ple_dim) * sizeof(float), cudaMemcpyHostToDevice, s), "ple H2D", err)) return false;
                 g_ple_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg1).count();
                 ple_collected = true;
             }
@@ -1961,8 +2123,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                             return false;
                         }
                     }
+#if defined(STRATA_USE_HIP)
+                    const bool fuse_inj_d = !no_fuse && Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && !I.halo && !gpu::rdna23_hc_on(opt.device);
+                    if (!fuse_inj_d) f_inject(st);
+                    f_hc_read(Ly.hc_mlp, false, st, fuse_inj_d);
+#else
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);
+#endif
                     static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
                     if (mi && Ly.hc_mlp.inject.p) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
@@ -2115,7 +2283,8 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             capture(il, "after_ple", I.h, HD);
         }
         sec("ple");
-        f_hc_read(Ly.hc_attn, true, s);
+        const bool mix_fwht_fused = !opt.capture && !I.seg && !I.batch && !I.win_mode && N > d_gemv_nmax() && N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::g_pf_i8_dense > 0;
+        f_hc_read(Ly.hc_attn, !mix_fwht_fused, s);
         if (I.d_taps && il < 64 && I.tap_slot[il] >= 0) {
             gpu::df2_capture_tap(I.x, I.d_taps, N, D, I.n_taps, I.tap_slot[il], s);
         }
@@ -2129,13 +2298,21 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (loop_run) I.loop->lora_add(0, loop_pass, il, I.x, I.y, N, s);   // the owner's Loop: attn LoRA on the token mixer's output
         capture(il, "mixer_y", I.y, D);
         sec(Ly.is_full ? "attn" : "gdn");
-        f_inject(s);
-        capture(il, "h_attn", I.h, HD);
-        f_hc_read(Ly.hc_mlp, false, s);
+#if defined(STRATA_USE_HIP)
+        const bool fuse_inj_nr = !no_fuse && !opt.capture && D == 2048 && N >= 1 && N <= 65535 &&
+            (N > 16 || (Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && !I.halo && !gpu::rdna23_hc_on(opt.device)));
+#else
+        const bool fuse_inj_nr = !no_fuse && !opt.capture && D == 2048 && N > 16 && N <= 65535;
+#endif
+        if (!fuse_inj_nr) {
+            f_inject(s);
+            capture(il, "h_attn", I.h, HD);
+        }
+        f_hc_read(Ly.hc_mlp, false, s, fuse_inj_nr);
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_pf_mi = bw::enabled(opt.device) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p;
-        f_moe(il, s, fuse_pf_mi);
+        const bool fuse_mi = (!no_fuse || bw::enabled(opt.device)) && (!loop_run || !I.loop->has_lora(1, loop_pass, il)) && !opt.capture && Ly.hc_mlp.inject.p && N <= 65535;
+        f_moe(il, s, fuse_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output
         if (opt.capture) {
@@ -2149,7 +2326,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             cap_["L" + std::to_string(il) + ".route_idx"] = std::move(rf);
             cap_["L" + std::to_string(il) + ".route_w"] = std::move(rwv);
         }
-        if (!fuse_pf_mi) f_inject(s);
+        if (!fuse_mi) f_inject(s);
         capture(il, "h_out", I.h, HD);
         return true;
     };
@@ -2187,7 +2364,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         const int n2 = static_cast<int>(I.hint.size());
         if (n2 <= opt.max_tokens) {
             int32_t ctx[2] = {N >= 2 ? ids[N - 2] : I.ple_ctx[1], ids[N - 1]};
-            I.pre_host.resize(I.ple_host.size());
+            I.pre_host.resize(static_cast<size_t>(opt.max_tokens) * c.ple_dim);
             I.hash.rows(I.hint.data(), n2, ctx, I.pre_rows.data());
             std::string gerr;
             I.pre_valid = I.ple->gather_batch(I.pre_rows.data(), static_cast<size_t>(n2), I.pre_host.data(), gerr);

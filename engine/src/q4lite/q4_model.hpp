@@ -83,7 +83,7 @@ inline int d_gemv_nmax() { static const int on = [] { const char* e = std::geten
 // STRATA_HALO_Q4 fast form: barrier-free WPR=1 Q8_1 + v_dot4 dense S8_K / S6_K decode & verify GEMVs (default false; set by Q4Engine::init only under halo == 2).
 inline bool g_halo_dense_q8 = false;
 inline bool g_halo_s6_q8 = false;
-inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s) {
+inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x = false) {
     if (g_win_gemv && N >= 2 && N <= 64 && g_win_dev >= 0 &&
         gpu::bw_verify_dense(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, g_win_dev, s)) return;
     if (N <= d_gemv_nmax() && m.qp && m.ep) gpu::gemv_s8_split(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s);
@@ -93,8 +93,18 @@ inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int o
         ling32::gpu::quant_q8(x, gpu::halo_dense_q8_buf(), N, m.cols, false, s);
         ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, gpu::halo_dense_q8_buf(), true, N, out, out_stride, false, s);
     }
-    else if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
+    else if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s, reuse_x)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
+}
+
+// Fused FWHT-128 + dense_gemm for prefill batches when the int8 tensor-core path is active; falls back to separate fwht128 + gemv_dense otherwise.
+// Returns true if the fused path ran (so a back-to-back gemv_dense on the same x_unrot can pass reuse_x=true).
+inline bool gemv_dense_fwht(const DevMat& m, const float* x_unrot, float* x_rot_tmp, int N, float* out, int out_stride, cudaStream_t s) {
+    if (N > d_gemv_nmax() && N > 1 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+        gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x_unrot, N, out, out_stride, s, false, true)) return true;
+    ling32::gpu::fwht128(x_unrot, x_rot_tmp, N, m.cols, s);
+    gemv_dense(m, x_rot_tmp, N, out, out_stride, s);
+    return false;
 }
 
 struct LoadOptions {

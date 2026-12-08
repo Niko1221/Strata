@@ -15,7 +15,8 @@ bool hc_fused_ok(int hc, int D, int rank, int K, int N);
 // N tokens.  h [N][hc*D] -> x [N][D] (mixed input), raw [N][hc] (inject weights, when q_inj != null), through packed S8_K matrices (q int8 + ep fp32 scales).
 // scratch: hn [N][hc*D], rot [N][hc*D], t [N][rank].  Same math as hc_norm + fwht128 + down GEMV + hc_down_act + fwht128 + up GEMV + hc_mix + inject GEMV.
 void hc_read_fused(const float* h, const float* norm_w, const int8_t* q_down, const float* e_down, const int8_t* q_up, const float* e_up, const int8_t* q_inj, const float* e_inj, int hc, int D, int rank,
-                   float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s);
+                   float eps, int N, float* hn, float* rot, float* t, float* raw, float* x, cudaStream_t s,
+                   const float* prev_y = nullptr, const float* prev_raw = nullptr);
 
 // one token, the same read over the FILE form of the three S8_K matrices (262-byte superblocks): cards without packed copies (STRATA_Q4_D_S8F=1); w_inj may be null (the final mixer)
 void hc_read_fused_f(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, float* hn, float* rot, float* t, float* raw,
@@ -57,8 +58,12 @@ void hc_read_fused_fn_q8(const float* h, const float* norm_w, const uint8_t* w_d
 // STRATA_HALO_Q4 fast form (HIP gfx11/gfx12): fused prefill HC read for N >= 128 using 1-slice INT8 WMMA.
 // Eliminates I.hn [N, 8192], FP32 I.rot [N, 8192], I.u [N, 8192], and redundant inject passes (~112 GB -> ~31 GB DRAM per 4K chunk; zero extra VRAM, reuses rot/u/trot scratch).
 // Returns false on non-HIP or unsupported shapes (caller falls back cleanly).
-bool hc_read_prefill_halo(const float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
-                          float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s);
+bool hc_read_prefill_halo(float* h, const float* norm_w, const uint8_t* w_down, const uint8_t* w_up, const uint8_t* w_inj, int hc, int D, int rank, float eps, int N, float* rot_scratch,
+                          float* u_scratch, float* t, float* trot_scratch, float* raw, float* x, cudaStream_t s,
+                          const int8_t* down_qp = nullptr, const float* down_ep = nullptr,
+                          const int8_t* up_qp = nullptr, const float* up_ep = nullptr,
+                          const int8_t* inj_qp = nullptr, const float* inj_ep = nullptr,
+                          const float* prev_y = nullptr, const float* prev_raw = nullptr);
 
 // STRATA_HALO_Q4 fast form: barrier-free WPR=1 (K <= 2048) Q8_1 + v_dot4 dense S8_K GEMVs and fused SwiGLU (N = 1..16).
 void halo_dense_q8_init(int max_n, int max_k);

@@ -17,13 +17,13 @@ extern int g_dense_tc_mode;    // activation split: 0 / 1 / 4 (see above)
 extern int g_pf_i8_moe;        // STRATA_Q4_PF_I8: routed experts of prefill batches on the int8 tensor cores (CUDA sm_80+): 0 = off (fp16 tensor cores), 1 = one int8 activation slice, 2 = two slices
 extern int g_pf_i8_dense;      // the same for the dense projections (dense_gemm)
 
-bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
+bool dense_gemm(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s, bool reuse_x = false, bool fwht_x = false, uint16_t* out_h16 = nullptr, bool* out_h16_used = nullptr);
 // STRATA_HALO_Q4: dense_gemm reusing the activation split already in stream s's workspace (same x, N, K as the immediately preceding dense_gemm call)
 bool dense_gemm_reuse(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
 // STRATA_HALO_Q4: fused FWHT-128 + INT8 activation split + dense_gemm (eliminates intermediate rotated float buffer)
 bool dense_gemm_fwht(const uint8_t* W, int code, int rows, int K, const int8_t* qp, const float* ep, const float* x, int N, float* out, int out_stride, cudaStream_t s);
-// STRATA_HALO_Q4 (fast form): fused FP16->FWHT-128->INT8 activation split + dense_gemm (consumes GDN y16 directly)
-bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint16_t* y16, int N, float* out, int out_stride, cudaStream_t s);
+// STRATA_HALO_Q4 (fast form) / HIP gfx11-12: fused FP16->FWHT-128->INT8 activation split + dense_gemm (consumes GDN y16 directly)
+bool dense_gemm_fwht_h16(const uint8_t* W, int code, int rows, int K, const uint16_t* y16, int N, float* out, int out_stride, cudaStream_t s, const int8_t* qp = nullptr, const float* ep = nullptr);
 // out[i] = silu(g[i]) * u[i] (the shared expert's SwiGLU after two dense_gemm calls)
 void swiglu_mul(const float* g, const float* u, float* out, size_t n, cudaStream_t s);
 void dense_release();          // frees the per-stream workspaces (before the CUDA context goes away)
