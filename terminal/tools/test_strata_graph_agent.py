@@ -10,6 +10,19 @@ import strata_graph_agent as A
 def graph_result():
     return {
         "schema": "repository-adaptive-context.v1", "resolved_seed": "anchor-1",
+        "requested_literals": ["src/main.rs"],
+        "resolved_seed_literal": "src/main.rs",
+        "literal_resolution": [{
+            "literal": "src/main.rs", "status": "scoped_file_candidate_observed",
+            "pages": 1, "returned_records": 1, "scoped_file_candidates": 1,
+            "observed_worktree_path_matches": 1, "project_context_matches": 0,
+            "anchors": [{
+                "session_id": "s1", "span_id": "p:1", "trace_anchor_node_id": "anchor-1",
+                "anchor_state": "OBSERVED_PATH_MATCH", "file_scope_state": "SCOPED_CANDIDATE",
+                "path_attribution": "observed_worktree_path_match",
+                "relative_path": "src/main.rs", "worktree": "/repo",
+            }],
+        }],
         "collection_provenance": {"independent_host_attestation_verified": False,
                                   "receipt_claims_independently_verified": False,
                                   "transports": [{"host": "x1-370", "observations": 3,
@@ -37,6 +50,12 @@ def no_anchor_result():
     result["resolved_seed"] = None
     result["retrieval_status"] = "no_native_trace_anchor"
     result["requested_literals"] = ["hermes_cli/runtime_provider.py"]
+    result["resolved_seed_literal"] = None
+    result["literal_resolution"] = [{
+        "literal": "hermes_cli/runtime_provider.py", "status": "no_native_trace_anchor",
+        "pages": None, "returned_records": None, "scoped_file_candidates": 0,
+        "observed_worktree_path_matches": 0, "project_context_matches": 0, "anchors": [],
+    }]
     result["note"] = "No native trace anchor was available; this does not prove the archive is empty."
     result["retrieval"] = {
         "pages": None, "pending_literal_queues": None, "projection_modes": [],
@@ -72,6 +91,10 @@ class GraphAgentTests(unittest.TestCase):
         self.assertFalse(value["collection_provenance"]["independent_host_attestation_verified"])
         self.assertEqual(value["collection_provenance"]["transports"][0]["host"], "x1-370")
         self.assertEqual(value["traversal"]["nodes"][1]["properties"]["worktree"], "/repo")
+        self.assertEqual(value["resolved_seed_literal"], "src/main.rs")
+        self.assertEqual(value["literal_resolution"][0]["status"], "scoped_file_candidate_observed")
+        self.assertEqual(value["literal_resolution"][0]["anchors"][0]["relative_path"], "src/main.rs")
+        self.assertIn("does not resolve a file path", value["literal_resolution_note"])
         self.assertFalse(value["verification_claims_supported"])
         self.assertFalse(value["archive_complete"])
         self.assertNotIn("body", json.dumps(value))
@@ -122,6 +145,8 @@ class GraphAgentTests(unittest.TestCase):
         value = json.loads(A.compact_context(no_anchor_result()))
         self.assertEqual(value["retrieval_status"], "no_native_trace_anchor")
         self.assertEqual(value["requested_literals"], ["hermes_cli/runtime_provider.py"])
+        self.assertEqual(value["literal_resolution"][0]["status"], "no_native_trace_anchor")
+        self.assertIsNone(value["resolved_seed_literal"])
         self.assertIsNone(value["resolved_seed"])
         self.assertIsNone(value["retrieval"]["pages"])
         self.assertEqual(value["traversal"]["returned_nodes"], 0)

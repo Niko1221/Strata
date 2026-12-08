@@ -48,6 +48,7 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             "runs": 0, "completed_runs": 0, "held_runs": 0, "cases": set(), "prompt_tokens": [], "completion_tokens": [],
             "total_tokens": [], "model_latency_ms": [], "retrieval_latency_ms": [],
             "pages": [], "nodes": [], "trace_anchors": [], "tool_rounds": [],
+            "literal_status_counts": {}, "literal_resolution_rows": 0,
         })
         group["runs"] += 1
         status = row.get("status", "completed")
@@ -84,6 +85,14 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
                     value = event.get(key)
                     if isinstance(value, (int, float)):
                         group[target].append(value)
+                for literal_row in event.get("literal_resolution") or []:
+                    if not isinstance(literal_row, dict):
+                        continue
+                    status = literal_row.get("status")
+                    if isinstance(status, str):
+                        counts = group["literal_status_counts"]
+                        counts[status] = counts.get(status, 0) + 1
+                        group["literal_resolution_rows"] += 1
         tool_rounds = result.get("tool_rounds")
         if isinstance(tool_rounds, int):
             group["tool_rounds"].append(tool_rounds)
@@ -104,6 +113,8 @@ def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
             "retrieval_nodes": _stats(group["nodes"]),
             "trace_anchors": _stats(group["trace_anchors"]),
             "tool_rounds": _stats(group["tool_rounds"]),
+            "literal_resolution_rows": group["literal_resolution_rows"],
+            "literal_status_counts": dict(sorted(group["literal_status_counts"].items())),
         }
     for case_id, modes in sorted(case_modes.items()):
         output["case_coverage"][case_id] = sorted(modes)

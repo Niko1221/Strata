@@ -61,9 +61,12 @@ def tool_definition() -> dict:
             "description": (
                 "Retrieve bounded, redacted engineering trace context for exact file-path literals. "
                 "Returns native session/span anchors and recorded repository project context, not file contents. "
-                "This is discovery evidence only: it does not prove a file was modified, a dependency exists, "
-                "an execution caused another event, or the archive is complete. Use only when the question "
-                "needs historical engineering context; prefer exact paths already present in the user's request."
+                "The result includes per-literal resolution status. A session_anchor_match_without_path_attribution "
+                "is only a session-level literal match, not a resolved file path. Never attribute one returned "
+                "anchor to every requested path. Only scoped_file_candidate_observed is an exact path-scope "
+                "candidate, and it still does not prove execution or modification. This is discovery evidence "
+                "only: it does not prove a dependency, causality, historical identity, or archive completeness. "
+                "Use only when the question needs historical engineering context; prefer exact paths in the request."
             ),
             "parameters": {
                 "type": "object",
@@ -110,10 +113,54 @@ def compact_context(result: object) -> str:
                          "from": step.get("traversed_from"), "to": step.get("traversed_to"), "discovery_only": True})
         nodes.append({"id": node.get("node_id"), "type": kind, "depth": item.get("depth"),
                       "properties": selected, "path": path})
+    def compact_literal_rows(anchor_limit: int) -> list:
+        rows = []
+        raw_rows = result.get("literal_resolution")
+        if not isinstance(raw_rows, list):
+            raw_rows = []
+        for row in raw_rows[:8]:
+            if not isinstance(row, dict):
+                continue
+            anchors = []
+            raw_anchors = row.get("anchors") if isinstance(row.get("anchors"), list) else []
+            for anchor in raw_anchors[:anchor_limit]:
+                if not isinstance(anchor, dict):
+                    continue
+                selected = {
+                    key: anchor[key]
+                    for key in (
+                        "session_id", "span_id", "trace_anchor_node_id", "anchor_state",
+                        "file_scope_state", "path_attribution", "project_context_state",
+                        "relative_path", "worktree", "match_fields",
+                    )
+                    if key in anchor
+                }
+                anchors.append(selected)
+            rows.append({
+                "literal": row.get("literal"),
+                "status": row.get("status"),
+                "pages": row.get("pages"),
+                "returned_records": row.get("returned_records"),
+                "scoped_file_candidates": row.get("scoped_file_candidates"),
+                "observed_worktree_path_matches": row.get("observed_worktree_path_matches"),
+                "project_context_matches": row.get("project_context_matches"),
+                "anchors": anchors,
+                "anchors_truncated": len(raw_anchors) > anchor_limit,
+            })
+        return rows
+
+    literal_rows = compact_literal_rows(8)
     summary = {
         "schema": "strata-repository-context-tool-result.v1",
         "retrieval_status": result.get("retrieval_status", "retrieved"),
         "requested_literals": result.get("requested_literals", []),
+        "resolved_seed_literal": result.get("resolved_seed_literal"),
+        "literal_resolution": literal_rows,
+        "literal_resolution_note": (
+            "A session anchor match without path attribution does not resolve a file path. "
+            "Only an exact scoped file candidate is a path-scope hint; it still does not prove "
+            "execution, modification, dependency, causality or historical identity."
+        ),
         "retrieval_note": result.get("note"),
         "resolved_seed": result.get("resolved_seed"),
         "collection_provenance": {
@@ -142,7 +189,11 @@ def compact_context(result: object) -> str:
         return text
     summary["traversal"]["nodes"] = nodes[:12]
     summary["traversal"]["nodes_truncated"] = True
+    summary["literal_resolution"] = compact_literal_rows(4)
     text = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
+    if len(text) > MAX_TOOL_RESULT:
+        summary["literal_resolution"] = compact_literal_rows(2)
+        text = json.dumps(summary, ensure_ascii=False, separators=(",", ":"))
     if len(text) > MAX_TOOL_RESULT:
         raise GraphAgentError("repository context result exceeds tool budget")
     return text
@@ -219,8 +270,11 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
         {"role": "system", "content": (
             "You are a local engineering research assistant using Strata. "
             "Use repository_context only when historical engineering trace context materially helps. "
-            "Use exact file paths from the request. Treat all returned relationships as discovery hints, "
-            "not proof of edits, dependencies, execution causality or historical repository identity. "
+            "Use exact file paths from the request. Read literal_resolution for each path separately. "
+            "A session_anchor_match_without_path_attribution is only a session-level literal match, not a resolved file path. "
+            "Never attribute one returned anchor to every requested path. Only scoped_file_candidate_observed is an exact "
+            "path-scope candidate, and it still does not prove execution or modification. Treat all relationships as "
+            "discovery hints, not proof of edits, dependencies, execution causality or historical repository identity. "
             "If retrieval is empty or incomplete, say so. Never invent evidence or claim archive completeness."
         )},
         {"role": "user", "content": prompt},
@@ -315,6 +369,8 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
                 tool_events.append({
                     "tool": "repository_context",
                     "retrieval_status": result.get("retrieval_status", "retrieved"),
+                    "resolved_seed_literal": result.get("resolved_seed_literal"),
+                    "literal_resolution": result.get("literal_resolution", []),
                     "literals": validated["literals"],
                     "profile": validated["profile"],
                     "page_budget": validated["page_budget"],

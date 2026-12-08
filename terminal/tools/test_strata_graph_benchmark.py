@@ -180,7 +180,11 @@ class GraphBenchmarkTests(unittest.TestCase):
                 "usage": {"prompt_tokens": 180, "completion_tokens": 25, "total_tokens": 205},
                 "model_rounds": [{"latency_ms": 250}], "tool_rounds": 0,
                 "tool_events": [{"tool": "repository_context", "latency_ms": 40, "pages": 2,
-                                 "nodes": 8, "trace_anchors": 3}],
+                                 "nodes": 8, "trace_anchors": 3,
+                                 "literal_resolution": [
+                                     {"literal": "a.py", "status": "session_anchor_match_without_path_attribution"},
+                                     {"literal": "b.py", "status": "no_anchor_match"},
+                                 ]}],
             }},
         ]
         report = S.summarize(rows)
@@ -196,6 +200,10 @@ class GraphBenchmarkTests(unittest.TestCase):
         self.assertEqual(
             report["by_case"]["one"]["fixed_context"]["total_tokens"]["mean"],
             205,
+        )
+        self.assertEqual(
+            report["by_case"]["one"]["fixed_context"]["literal_status_counts"],
+            {"no_anchor_match": 1, "session_anchor_match_without_path_attribution": 1},
         )
         self.assertIn("does not score correctness", report["quality_note"])
         self.assertNotIn("accuracy", report)

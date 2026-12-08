@@ -99,6 +99,8 @@ def run_static_agent(
         tool_events.append({
             "tool": "repository_context",
             "retrieval_status": result.get("retrieval_status", "retrieved"),
+            "resolved_seed_literal": result.get("resolved_seed_literal"),
+            "literal_resolution": result.get("literal_resolution", []),
             "literals": validated["literals"],
             "profile": validated["profile"],
             "page_budget": validated["page_budget"],
@@ -125,8 +127,11 @@ def run_static_agent(
     system = (
         "You are a local engineering research assistant. Answer only from the "
         "user's question and any supplied evidence. Distinguish observed facts, "
-        "discovery hints and unknowns. Never invent trace evidence, source changes, "
-        "dependencies, causality or archive completeness."
+        "discovery hints and unknowns. Read literal_resolution for each requested path separately. "
+        "A session_anchor_match_without_path_attribution is only a session-level literal match, not a resolved file path. "
+        "Never attribute one returned anchor to every requested path. Only scoped_file_candidate_observed is an exact "
+        "path-scope candidate, and it still does not prove execution or modification. Never invent trace evidence, "
+        "source changes, dependencies, causality or archive completeness."
     )
     if context_text is not None:
         system += (
