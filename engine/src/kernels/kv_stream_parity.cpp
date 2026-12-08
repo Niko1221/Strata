@@ -313,6 +313,12 @@ bool run(int fmt) {
         k::kv_ring_restore(ring.attn(rt), lazy.p, fmt, b0, b1, R, s, nullptr);
         ck(cudaDeviceSynchronize(), "lazy");
         int wrong = 0;
+        // Also exercise the D2H write direction across the 8 registered host ranges via kv_unstage_to_host.
+        Pools lazy_dst;
+        lazy_dst.lazy = true;
+        lazy_dst.alloc(n_blocks, s, fmt, true);
+        k::kv_unstage_to_host(stage.attn(ident), lazy_dst.p, fmt, 0, n_blocks, s, nullptr);
+        ck(cudaDeviceSynchronize(), "lazy_unstage");
         for (size_t i = 0; i < lazy.arrays.size(); ++i) {
             const size_t bytes = lazy.arrays[i].second, len = bytes / static_cast<size_t>(n_blocks);
             const uint8_t* h = lazy.arrays[i].first;
@@ -320,13 +326,14 @@ bool run(int fmt) {
             ck(cudaMemcpy(st.data(), stage.arrays[i].first, bytes, cudaMemcpyDeviceToHost), "stage");
             ck(cudaMemcpy(rg.data(), ring.arrays[i].first, rg.size(), cudaMemcpyDeviceToHost), "ring");
             wrong += std::memcmp(st.data(), h, bytes) != 0;
+            wrong += std::memcmp(lazy_dst.arrays[i].first, h, bytes) != 0;
             for (int64_t b = b0; b < b1; ++b)
                 if (std::memcmp(rg.data() + static_cast<size_t>(b % R) * len, h + static_cast<size_t>(b) * len, len) != 0) {
                     ++wrong;
                     break;
                 }
         }
-        std::printf("  %s lazy host copy in 8 registered ranges: stage + ring restore %s\n", name,
+        std::printf("  %s lazy host copy in 8 registered ranges: stage + unstage + ring restore %s\n", name,
                     wrong ? "DIFFER" : "identical");
         if (wrong) ++bad;
     }

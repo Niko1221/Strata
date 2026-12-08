@@ -8395,11 +8395,20 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
-            std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
-                                 "%.2f GiB of pinned RAM\n",
-                         (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
-                         (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1) {
+            if (strata::core::qsa_kv_host_lazy())
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, lazy host K/V "
+                                     "pinned to %lld cells (%.2f GiB of %.2f GiB reserved)\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (long long) strata::core::qsa_kv_host_pinned_cells(),
+                             (double) strata::core::qsa_kv_host_lazy_pinned_bytes() / 1073741824.0,
+                             (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+            else
+                std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
+                                     "%.2f GiB of pinned RAM\n",
+                             (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
+                             (long long) o.max_context, (double) strata::core::qsa_kv_host_bytes() / 1073741824.0);
+        }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
         // (#167) generate mode starts from an empty sequence, and nothing else zeroes this state before the prompt
@@ -8761,10 +8770,24 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --batch: %d slot sessions on CUDA%d (%.2f GiB each); %.2f GiB free\n",
                          (int) bslot_ss[k].size(), dev, (double) bytes / 1073741824.0, (double) fb / 1073741824.0);
         }
-        for (auto& v : bslot_ss) if ((int) v.size() > fit) v.resize((size_t) fit);   // the same count on every stage
+        auto release_bslot_tail = [&](size_t keep_n) {
+            for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                auto& v = bslot_ss[k];
+                if (v.size() <= keep_n) continue;
+                const strata::core::OnDevice on_r(k == 0 ? 0 : stages[k - 1]->dev);
+                for (size_t b = keep_n; b < v.size(); ++b) {
+                    if (!v[b] || v[b]->qsa_states == nullptr) continue;
+                    for (int64_t j = 0; j < v[b]->qsa_alloc; ++j)
+                        strata::core::qsa_kv_host_release(v[b]->qsa_states[v[b]->qsa_ord0 + j]);
+                }
+                v.resize(keep_n);
+            }
+        };
+        release_bslot_tail((size_t) std::max(0, fit));   // the same count on every stage
         if (fit < 2) {
             std::fprintf(stderr, "strata generate: WARNING: --batch is off: not two slot sessions fit (a smaller "
                                  "--max-context or KV streaming, --kv-resident, makes them smaller)\n");
+            release_bslot_tail(0);
             bslot_ss.clear();
             o.batch = 0;
         } else {
@@ -8772,7 +8795,7 @@ int main(int argc, char** argv) {
             if (n < fit) {
                 std::fprintf(stderr, "strata generate: WARNING: --batch: %d slot sessions fit, and a batch window holds "
                                      "at most %d rows, so %d slots\n", fit, (int) strata::kernels::kVerifyMaxT, n);
-                for (auto& v : bslot_ss) v.resize((size_t) n);
+                release_bslot_tail((size_t) std::max(0, n));
                 fit = n;
             }
             o.batch = fit;
@@ -18453,6 +18476,15 @@ int main(int argc, char** argv) {
                 const int64_t from = std::max<int64_t>(ps.reply0, (int64_t) ps.ids.size() - ps.pen_n);
                 ver.set_slot_history(rows[t], ps.ids.data() + from, (int64_t) ps.ids.size() - from);
             }
+            if (strata::core::qsa_kv_host_lazy()) {
+                int64_t max_pos = 0;
+                for (int t = 0; t < S; ++t) max_pos = std::max<int64_t>(max_pos, (int64_t) pos[t]);
+                if (max_pos + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                    !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, max_pos + 64))) {
+                    std::printf("ERR the K/V cannot grow: no pinned RAM is left\n");
+                    return false;
+                }
+            }
             const Clock::time_point w0 = Clock::now();
             if (!ver.run_slot_rows(rows, S, tok, pos, win_pool_fn, win_pool_user, outb, err) || drive.d.failed) {
                 if (batch_df2 && !drive.d.failed && S > A && err.find("out of memory") != std::string::npos) {
@@ -19645,6 +19677,15 @@ int main(int argc, char** argv) {
                         idle_prev[(size_t) t] = {p[0], p[1]};
                     }
                 }
+                if (strata::core::qsa_kv_host_lazy()) {
+                    int64_t max_pos = 0;
+                    for (int t = 0; t < G.S; ++t) max_pos = std::max<int64_t>(max_pos, (int64_t) G.pos[t]);
+                    if (max_pos + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                        !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, max_pos + 64))) {
+                        std::printf("ERR the K/V cannot grow: no pinned RAM is left\n");
+                        return false;
+                    }
+                }
                 if (!(pmtp ? stage_verifier(k).batch_launch_rows(G.rows, G.S, G.hbase, G.tok, G.pos, err)
                            : stage_verifier(k).batch_launch(pick * GS, G.S, G.tok, G.pos, err))) {
                     std::printf("ERR %s\n", err.c_str());
@@ -20145,9 +20186,11 @@ int main(int argc, char** argv) {
                         refuse(err);
                         continue;
                     }
-                    // the elastic K/V (--kv-grow) maps only the cells it has grown to: make room for the file's cells
+                    // the elastic K/V (--kv-grow) or lazy host copy maps only the cells it has grown to: make room for the file's cells
                     if (!kvg_ensure((int64_t) image.live.ids.size() + 256, adapt_quiesce)) {
-                        refuse("the K/V cannot grow to the saved conversation: no VRAM is left", strata::core::SessionError::memory);
+                        refuse(kvg.on ? "the K/V cannot grow to the saved conversation: no VRAM is left"
+                                      : "the K/V cannot grow to the saved conversation: no pinned RAM is left",
+                               strata::core::SessionError::memory);
                         continue;
                     }
                     conversations.take_reuse();   // retained K/V described the outgoing session
@@ -21436,7 +21479,8 @@ int main(int argc, char** argv) {
             if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce) &&
                 (strata::core::conversation_park_vram_release_all() == 0 ||
                  !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce))) {
-                std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
+                std::printf("ERR the K/V cannot grow to the parked conversation: %s\n",
+                            kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                 return 1;
             }
             if (borrow) {
@@ -21589,10 +21633,21 @@ int main(int argc, char** argv) {
             if (strata::core::qsa_kv_host_shrink_on() && bslot_ss.empty()) {
                 const int64_t keep = std::max<int64_t>(n + 256, kv_hold_on ? conversations.longest_tokens() + 256 : 0);
                 if (strata::core::qsa_kv_host_shrinkable(keep) > 0) {
-                    cudaDeviceSynchronize();
+                    const cudaError_t sync0 = cudaDeviceSynchronize();
+                    if (sync0 != cudaSuccess) {
+                        std::printf("ERR synchronizing before K/V host shrink: %s\n", cudaGetErrorString(sync0));
+                        std::fflush(stdout);
+                        return 1;
+                    }
                     for (auto& st : stages) {
                         const strata::core::OnDevice on(st->dev);
-                        cudaDeviceSynchronize();
+                        const cudaError_t synck = cudaDeviceSynchronize();
+                        if (synck != cudaSuccess) {
+                            std::printf("ERR synchronizing stage CUDA%d before K/V host shrink: %s\n", st->dev,
+                                        cudaGetErrorString(synck));
+                            std::fflush(stdout);
+                            return 1;
+                        }
                     }
                     if (strata::core::qsa_kv_host_shrink(keep) < 0) {
                         std::printf("ERR the K/V host copy could not be pinned again after a shrink\n");
@@ -23882,6 +23937,9 @@ int main(int argc, char** argv) {
                     if (A.ready && !A.fl && A.fr < pl_nf && !doomed) {
                         const int st = A.fr;
                         if (st == 0 && A.p + A.T > o.max_context) { ending = true; continue; }
+                        if (strata::core::qsa_kv_host_lazy() && A.p + A.T + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                            !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, A.p + A.T + 64)))
+                            return die("the K/V cannot grow: no pinned RAM is left");
                         if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
                         if (!snap_take(st, A.seq)) return die("the GDN snapshot failed");
                         if (!VF(st, A).pl_launch(A.T, A.tok, A.p, err)) return die(err);
@@ -23899,6 +23957,9 @@ int main(int argc, char** argv) {
                     if (B.ready && !B.fl && B.fr < pl_nf && B.fr < pl_spec_depth && A.fr > B.fr && !doomed) {
                         const int st = B.fr;
                         if (st > 0 || (B.go && B.p + B.T <= o.max_context)) {
+                            if (strata::core::qsa_kv_host_lazy() && B.p + B.T + 64 > strata::core::qsa_kv_host_pinned_cells() &&
+                                !strata::core::qsa_kv_host_ensure(std::min<int64_t>(o.max_context, B.p + B.T + 64)))
+                                return die("the K/V cannot grow: no pinned RAM is left");
                             if (ajob && st == 0) a_gap(0);   // --adapt-async: stage 0 is idle until this launch
                             PlSnap& sn = pl_snaps[(size_t) st];
                             cudaStream_t cs = pl_stream[(size_t) st];

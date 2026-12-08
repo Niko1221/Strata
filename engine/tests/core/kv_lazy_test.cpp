@@ -1,7 +1,7 @@
 // tests/core/kv_lazy_test.cpp - unit test for lazy KV host pinning/shrinking (kv_lazy.hpp) and
-// registered host-range boundary splitting (host_ranges.hpp), on a real POSIX anonymous reservation.
+// registered host-range boundary splitting + lock-free envelope (host_ranges.hpp), on real POSIX reservations.
 // No GPU required; uses the host OS page size (4 KiB x86_64, 16 KiB macOS ARM64, 64 KiB ARM64 Linux)
-// and also exercises simulated 64 KiB page step arithmetic.
+// and also exercises simulated 64 KiB page step arithmetic and non-step-multiple max_context tails.
 #define STRATA_HOST_RANGES_NO_GPU 1
 #include "strata/core/host_ranges.hpp"
 #include "strata/core/kv_lazy.hpp"
@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <map>
 #include <vector>
 
@@ -69,16 +70,16 @@ uint8_t pattern(size_t array, uint64_t at) {
 bool ledger_matches(const sc::KvLazy& l, const Ledger& g) {
     size_t n = 0;
     for (const auto& a : l.arrays) {
-        uintptr_t at = reinterpret_cast<uintptr_t>(a.first);
+        int64_t prev = 0;
         for (const int64_t e : l.ends) {
+            const uintptr_t at = reinterpret_cast<uintptr_t>(a.first) + static_cast<uintptr_t>(prev) * static_cast<uintptr_t>(a.second);
+            const uint64_t len = sc::kv_lazy_reg_bytes(l, a.second, prev, e, g.pg);
             auto it = g.regs.find(at);
-            if (it == g.regs.end() || it->second != reinterpret_cast<uintptr_t>(a.first) + static_cast<uintptr_t>(e) * static_cast<uintptr_t>(a.second))
-                return false;
-            at = it->second;
+            if (it == g.regs.end() || it->second != at + static_cast<uintptr_t>(len)) return false;
+            prev = e;
             ++n;
         }
-        if (at != reinterpret_cast<uintptr_t>(a.first) + static_cast<uintptr_t>(l.done) * static_cast<uintptr_t>(a.second))
-            return false;
+        if (prev != l.done) return false;
     }
     return n == g.regs.size();
 }
@@ -103,8 +104,9 @@ size_t resident(const sc::KvLazy& l, int64_t b, int64_t e) {
         const uintptr_t lo =
             ((reinterpret_cast<uintptr_t>(a.first) + static_cast<uintptr_t>(b) * static_cast<uintptr_t>(a.second)) + pg - 1) &
             ~(pg - 1);
-        const uintptr_t hi =
-            (reinterpret_cast<uintptr_t>(a.first) + static_cast<uintptr_t>(e) * static_cast<uintptr_t>(a.second)) & ~(pg - 1);
+        const uintptr_t raw_hi =
+            reinterpret_cast<uintptr_t>(a.first) + static_cast<uintptr_t>(e) * static_cast<uintptr_t>(a.second);
+        const uintptr_t hi = e >= l.pages ? (raw_hi + pg - 1) & ~(pg - 1) : raw_hi & ~(pg - 1);
         if (lo >= hi) continue;
         std::vector<Vec> v(static_cast<size_t>((hi - lo) / pg));
         if (mincore(reinterpret_cast<void*>(lo), static_cast<size_t>(hi - lo), v.data()) != 0) return SIZE_MAX;
@@ -146,19 +148,17 @@ struct Reservation {
     }
 };
 
-sc::KvLazy make_copy(std::vector<Reservation>& owned) {
-    // 3 arrays of different bytes-per-block (mimicking hybrid K8V4: data, scale, Q4) over 4096 blocks x 64 cells = 262,144 cells.
+sc::KvLazy make_copy(std::vector<Reservation>& owned, int64_t pages = 4096) {
+    // 3 arrays of different bytes-per-block (mimicking hybrid K8V4: data, scale, Q4) over `pages` blocks x 64 cells.
     const uint64_t pg = sc::kv_lazy_page_size();
     const uint64_t per[3] = {4096, 128, 2304};
-    const int64_t pages = 4096;
     uint64_t total = 0;
     uint64_t offs[3] = {};
     for (int i = 0; i < 3; ++i) {
         total = (total + pg - 1) & ~(pg - 1);
         offs[i] = total;
-        total += static_cast<uint64_t>(pages) * per[i];
+        total += (static_cast<uint64_t>(pages) * per[i] + pg - 1) & ~(pg - 1);
     }
-    total = (total + pg - 1) & ~(pg - 1);
 #ifdef MAP_NORESERVE
     constexpr int kFlags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
 #else
@@ -169,10 +169,12 @@ sc::KvLazy make_copy(std::vector<Reservation>& owned) {
         std::fprintf(stderr, "kv_lazy_test: mmap failed\n");
         std::exit(2);
     }
-    owned.push_back({static_cast<uint8_t*>(m), static_cast<size_t>(total)});
+    owned.emplace_back(static_cast<uint8_t*>(m), static_cast<size_t>(total));
     sc::KvLazy l;
     l.pages = pages;
     l.page_cells = 64;
+    l.base = static_cast<uint8_t*>(m);
+    l.alloc_bytes = static_cast<size_t>(total);
     for (int i = 0; i < 3; ++i) l.arrays.push_back({static_cast<uint8_t*>(m) + offs[i], per[i]});
     return l;
 }
@@ -194,20 +196,31 @@ void test_host_ranges() {
     // Starting past all noted ranges: full transfer allowed.
     CHECK(sc::host_range_room(r, 0x70000, 0x4000) == 0x4000);
 
-    // Registry note/forget toggles `any` cleanly back to false once empty.
+    // Lock-free address envelope checks (including wraparound guard).
+    CHECK(!sc::host_range_overlaps(0x10000, 0x60000, 0x08000, 0x8000));
+    CHECK(sc::host_range_overlaps(0x10000, 0x60000, 0x08000, 0x8001));
+    CHECK(!sc::host_range_overlaps(0x10000, 0x60000, 0x60000, 0x4000));
+    CHECK(sc::host_range_overlaps(0x10000, 0x60000, 0x5ffff, 0x4000));
+
+    // Registry note/forget updates envelope and clears `any` cleanly back to false once empty.
     const auto* p1 = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x100000));
     const auto* p2 = reinterpret_cast<const void*>(static_cast<uintptr_t>(0x200000));
     CHECK(!sc::host_range_state().any.load());
     sc::note_registered_range(p1, 0x4000);
-    sc::note_registered_range(p2, 0x4000);
+    sc::note_registered_range(p2, 0x8000);
     CHECK(sc::host_range_state().any.load());
+    CHECK(sc::host_range_state().env_lo.load() == 0x100000);
+    CHECK(sc::host_range_state().env_hi.load() == 0x208000);
     sc::forget_registered_range(p1);
     CHECK(sc::host_range_state().any.load());
+    CHECK(sc::host_range_state().env_lo.load() == 0x200000);
+    CHECK(sc::host_range_state().env_hi.load() == 0x208000);
     sc::forget_registered_range(p2);
     CHECK(!sc::host_range_state().any.load());
+    CHECK(sc::host_range_state().env_hi.load() == 0);
 }
 
-void test_64k_page_step_math() {
+void test_64k_page_step_and_overflow_math() {
     sc::KvLazy l;
     l.pages = 8192;
     l.page_cells = 64;
@@ -215,14 +228,45 @@ void test_64k_page_step_math() {
     const int64_t step64k = sc::kv_lazy_step(l, 65536);
     CHECK(step64k >= 128);
     for (const auto& a : l.arrays) CHECK((static_cast<uint64_t>(step64k) * a.second) % 65536 == 0);
+    // Overflow-safe capping for extreme `cells`.
+    CHECK(sc::kv_lazy_blocks(l, std::numeric_limits<int64_t>::max(), 65536) == l.pages);
+    CHECK(sc::kv_lazy_blocks(l, 0, 65536) == step64k);
+}
+
+void test_non_step_multiple_pages(std::vector<Reservation>& owned) {
+    // Regression test for M1: `pages` not a multiple of `step` (e.g. 160,192 cells = 2503 blocks).
+    // Final registration must still be page-aligned (rounded up into array tail slack) and shrink must remap
+    // the partial tail page so zero resident pages leak.
+    Ledger g;
+    auto pin = [&](uint8_t* p, uint64_t n) { return g.pin(p, n); };
+    auto unpin = [&](uint8_t* p, uint64_t n) { g.unpin(p, n); };
+
+    sc::KvLazy l = make_copy(owned, 2503);
+    const int64_t first = sc::kv_lazy_blocks(l, sc::kKvLazyFirstCells);
+    CHECK(sc::kv_lazy_pin(l, sc::kKvLazyFirstCells, pin, unpin));
+    CHECK(sc::kv_lazy_pin(l, l.pages * l.page_cells, pin, unpin));
+    CHECK(l.done == 2503 && ledger_matches(l, g));
+    fill(l, 0, l.done);
+
+    CHECK(sc::kv_lazy_shrink(l, sc::kKvLazyFirstCells, pin, unpin) == 2503 - first);
+    CHECK(l.done == first && l.drop_errno == 0 && ledger_matches(l, g));
+    CHECK(resident(l, first, 2503) == 0);
+    CHECK(bytes_are(l, 0, first, true));
+    CHECK(bytes_are(l, first, 2503, false));
+
+    // Full teardown helper clears all registrations cleanly.
+    sc::kv_lazy_unpin_all(l, unpin);
+    CHECK(l.done == 0 && l.ends.empty() && g.regs.empty());
 }
 }  // namespace
 
 int main() {
     test_host_ranges();
-    test_64k_page_step_math();
+    test_64k_page_step_and_overflow_math();
 
     std::vector<Reservation> owned;
+    test_non_step_multiple_pages(owned);
+
     Ledger g;
     auto pin = [&](uint8_t* p, uint64_t n) { return g.pin(p, n); };
     auto unpin = [&](uint8_t* p, uint64_t n) { g.unpin(p, n); };

@@ -638,6 +638,7 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
 // ---- lazy K/V host copy (STRATA_KV_HOST_LAZY=1, STRATA_KV_HOST_SHRINK=1; strata/core/kv_lazy.hpp)
 // A streamed state's host copy is reserved whole via anonymous mmap and pinned in page-aligned steps as requests grow.
 std::vector<strata::core::KvLazy> g_kv_lazy;
+uint64_t g_kv_lazy_reserved_bytes = 0;
 int64_t g_kv_lazy_min_cells = std::numeric_limits<int64_t>::max();
 
 void kv_lazy_refresh_min_cells() {
@@ -861,6 +862,13 @@ int64_t qsa_kv_resident_min() {
 }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes; }
 
+uint64_t qsa_kv_host_lazy_pinned_bytes() {
+    uint64_t pinned = 0;
+    for (const auto& l : g_kv_lazy)
+        for (const auto& a : l.arrays) pinned += strata::core::kv_lazy_reg_bytes(l, a.second, 0, l.done);
+    return pinned;
+}
+
 bool qsa_kv_host_ensure(int64_t cells) {
     if (g_kv_lazy.empty()) return true;
     int64_t before = 0, after = 0;
@@ -872,19 +880,41 @@ bool qsa_kv_host_ensure(int64_t cells) {
             return false;
         }
         after += l.done;
-        for (const auto& a : l.arrays) pinned += static_cast<uint64_t>(l.done) * a.second;
+        for (const auto& a : l.arrays) pinned += strata::core::kv_lazy_reg_bytes(l, a.second, 0, l.done);
     }
     kv_lazy_refresh_min_cells();
     if (after > before)
-        std::fprintf(stderr, "strata: KV streaming: the lazy host copy is pinned to %lld cells, %.2f GiB of %.2f\n",
+        std::fprintf(stderr, "strata: KV streaming: the lazy host copy is pinned to %lld cells, %.2f GiB of %.2f reserved\n",
                      static_cast<long long>(g_kv_lazy[0].done * g_kv_lazy[0].page_cells),
-                     static_cast<double>(pinned) / 1073741824.0, static_cast<double>(g_kv_host_bytes) / 1073741824.0);
+                     static_cast<double>(pinned) / 1073741824.0,
+                     static_cast<double>(g_kv_lazy_reserved_bytes) / 1073741824.0);
     return true;
 }
 
 bool qsa_kv_host_lazy() { return !g_kv_lazy.empty(); }
 
 int64_t qsa_kv_host_pinned_cells() { return g_kv_lazy_min_cells; }
+
+void qsa_kv_host_release(QsaState& st) {
+    if (st.host_cpu_base == nullptr || g_kv_lazy.empty()) return;
+    for (size_t i = 0; i < g_kv_lazy.size(); ++i) {
+        if (g_kv_lazy[i].base != st.host_cpu_base) continue;
+        strata::core::kv_lazy_unpin_all(g_kv_lazy[i], kv_lazy_unregister);
+        const size_t n = g_kv_lazy[i].alloc_bytes;
+        if (g_kv_host_bytes >= n) g_kv_host_bytes -= n;
+        if (g_kv_lazy_reserved_bytes >= n) g_kv_lazy_reserved_bytes -= n;
+#if defined(__linux__)
+        if (n > 0) (void) munmap(g_kv_lazy[i].base, n);
+#endif
+        g_kv_lazy.erase(g_kv_lazy.begin() + static_cast<std::ptrdiff_t>(i));
+        st.host = strata::kernels::KvHostPools{};
+        st.host_cpu_base = nullptr;
+        st.host_device_base = nullptr;
+        st.host_allocation_bytes = 0;
+        kv_lazy_refresh_min_cells();
+        return;
+    }
+}
 
 bool qsa_kv_host_shrink_on() {
     static const bool on = [] {
@@ -902,8 +932,11 @@ bool qsa_kv_host_shrink_on() {
 
 uint64_t qsa_kv_host_shrinkable(int64_t cells) {
     uint64_t n = 0;
-    for (const auto& l : g_kv_lazy)
-        for (const auto& a : l.arrays) n += static_cast<uint64_t>(l.done - strata::core::kv_lazy_keep(l, cells)) * a.second;
+    for (const auto& l : g_kv_lazy) {
+        const int64_t keep = strata::core::kv_lazy_keep(l, cells);
+        if (keep < l.done)
+            for (const auto& a : l.arrays) n += strata::core::kv_lazy_reg_bytes(l, a.second, keep, l.done);
+    }
     return n;
 }
 
@@ -923,16 +956,17 @@ int64_t qsa_kv_host_shrink(int64_t cells) {
             return -1;
         }
         for (const auto& a : l.arrays) {
-            back += static_cast<uint64_t>(was - l.done) * a.second;
-            pinned += static_cast<uint64_t>(l.done) * a.second;
+            if (l.done < was) back += strata::core::kv_lazy_reg_bytes(l, a.second, l.done, was);
+            pinned += strata::core::kv_lazy_reg_bytes(l, a.second, 0, l.done);
         }
     }
     kv_lazy_refresh_min_cells();
     if (back > 0)
         std::fprintf(stderr,
-                     "strata: KV streaming: the lazy host copy is unpinned to %lld cells, %.2f GiB of %.2f (%.2f GiB back)\n",
+                     "strata: KV streaming: the lazy host copy is unpinned to %lld cells, %.2f GiB of %.2f reserved (%.2f GiB back)\n",
                      static_cast<long long>(g_kv_lazy[0].done * g_kv_lazy[0].page_cells),
-                     static_cast<double>(pinned) / 1073741824.0, static_cast<double>(g_kv_host_bytes) / 1073741824.0,
+                     static_cast<double>(pinned) / 1073741824.0,
+                     static_cast<double>(g_kv_lazy_reserved_bytes) / 1073741824.0,
                      static_cast<double>(back) / 1073741824.0);
     return static_cast<int64_t>(back);
 }
@@ -1078,8 +1112,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         const uint64_t hrows = (uint64_t) pages * s.n_head_kv * s.page_size;
         const bool lazy = p.mode == 1 && kv_host_lazy_env();
         const uint64_t pg = strata::core::kv_lazy_page_size();
-        const uint64_t bytes =
-            (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st)) + (lazy ? 4 * pg : 4 * 256);
+        const uint64_t raw_bytes = (uint64_t) pages * strata::kernels::kv_block_bytes(s, qsa_kv_format(st));
+        const uint64_t bytes = lazy ? ((raw_bytes + 4 * pg + pg - 1) / pg * pg) : (raw_bytes + 4 * 256);
         uint8_t* h = nullptr;
         uint8_t* d = nullptr;
 #if defined(__linux__)
@@ -1103,11 +1137,12 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             return 0;
         }
         g_kv_host_bytes += bytes;   // full worst-case copy size kept for RAM accounting
+        if (lazy) g_kv_lazy_reserved_bytes += bytes;
         st.host_cpu_base = h;
         st.host_device_base = d;
         st.host_allocation_bytes = (size_t) bytes;
         Cursor hc{d};
-        if (lazy) g_kv_lazy.push_back(strata::core::KvLazy{{}, {}, 0, pages, s.page_size, 0});
+        if (lazy) g_kv_lazy.push_back(strata::core::KvLazy{{}, {}, 0, pages, s.page_size, 0, h, (size_t) bytes});
         // A lazy copy registers each array's prefix independently, so every array starts on an OS page boundary.
         auto take = [&](auto*& dst, uint64_t count) {
             using T = std::remove_reference_t<decltype(*dst)>;
@@ -1135,6 +1170,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
             if (!kv_lazy_pin_state(g_kv_lazy.back(), strata::core::kKvLazyFirstCells)) {
                 g_kv_lazy.pop_back();
                 g_kv_host_bytes -= bytes;
+                g_kv_lazy_reserved_bytes -= bytes;
                 st.host = strata::kernels::KvHostPools{};
                 st.host_cpu_base = nullptr;
                 st.host_device_base = nullptr;
