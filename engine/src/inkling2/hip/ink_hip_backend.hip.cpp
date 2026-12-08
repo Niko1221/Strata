@@ -7088,8 +7088,6 @@ public:
         const int merged_dim = merge * merge * D;
         const size_t vit_xbf_need = static_cast<size_t>(std::max(S, n_tok)) * std::max({D, vc.inter, merged_dim, vc.proj_hidden}) * sizeof(uint16_t);
         if (blaslt_.ready() && sc_x_bf16_.bytes < vit_xbf_need) {
-            // The captured graphs (decode, verify, the DFlash2 drafter's) hold sc_x_bf16_'s address: drop them before it moves, or the
-            // next decode replays one on freed memory (an illegal memory access at the first token).
             (void)hipStreamSynchronize(stream_);
             invalidate_graph();
             free_gpu_buffer(sc_x_bf16_);
