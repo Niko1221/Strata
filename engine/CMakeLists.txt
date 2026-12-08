@@ -93,6 +93,10 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(STRATA_ENABLE_CUDA "Build the CUDA targets (Phase 2+)" OFF)
+# gfx906 platinum graft: llama.cpp's MMQ prompt kernels (the vendored ggml-cuda subset) + the graft's repacked-GEMM
+# prompt path, which rides on MMQ's gather and planning infrastructure (cmake/backends/cuda.cmake's strata_cuda_mmq)
+option(STRATA_MMQ "Build llama.cpp's MMQ prompt kernels (the gfx906 platinum graft)" OFF)
+option(STRATA_MMQ_KQUANTS "Build the MMQ prompt kernels for Q4_K / Q5_K / Q5_1 / Q6_K: the dense GGUF projections (STRATA_DENSE_MMQ)" ON)
 # AMD gfx906 (MI50, wave64): the same .cu sources compiled as HIP through the gfx906 compat layer.  The CUDA runtime and
 # cuBLAS names are mapped by the headers in include/strata/platform/hip_compat/, which go first on the include path,
 # and CUDA::cudart / CUDA::cublas become aliases of HIP's targets, so every CUDA target below stays as it is.  This is
@@ -798,7 +802,7 @@ if(STRATA_NATIVE_EXPERTS)
   # (the Hy4 GGUF engine needs no ggml: its CPU experts run on its own row kernels, src/hy4flash_gguf/cpu/own_rows*)
   # ggml-base / ggml-cpu only where something links them: the tests (ggml as the oracle) and the ggml-cpu pool (STRATA_OWN_CPU_QUANT=OFF).
   # A release engine (tests off, Strata's own pool) configures, builds and links no ggml; the ggml tools below exist only with it.
-  if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT)
+  if(STRATA_BUILD_TESTS OR NOT STRATA_OWN_CPU_QUANT OR STRATA_MMQ)
     strata_ggml_configure_root()
   else()
     set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)   # (what strata_ggml_configure_root sets for the whole project)
@@ -807,7 +811,11 @@ if(STRATA_NATIVE_EXPERTS)
   strata_cpu_native_experts()
   strata_quant_layer()
   if(STRATA_ENABLE_CUDA)
-    strata_cuda_pf_own()   # Strata's own prompt kernels
+    if(STRATA_MMQ)
+      strata_cuda_mmq()    # gfx906 platinum graft: MMQ prompt kernels + the repacked GEMM
+    else()
+      strata_cuda_pf_own()   # Strata's own prompt kernels
+    endif()
     if(STRATA_BUILD_HY4_FLASH)
       include(cmake/hy4_flash_gguf.cmake)
     endif()

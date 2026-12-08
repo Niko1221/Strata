@@ -159,7 +159,65 @@ macro(strata_cuda_pf_own)
     message(STATUS "Strata: Strata's own prompt kernels and the FP16 path")
 endmacro()
 
-# the prompt kernels' tests: the fused experts' (linked to ${_strata_pf_tests_lib})
+# gfx906 platinum graft: llama.cpp's MMQ prompt kernels re-vendored for the gfx906 build.  Upstream removed MMQ from
+# the tree in 0.2.16 (the absent stubs answer moe_mmq.hpp); the graft's repacked-GEMM prompt path (src/prefill/rp/)
+# rides on MMQ's gather and planning infrastructure, so -DSTRATA_MMQ=ON restores the pinned MMQ sources from
+# third_party/strata-ggml/ggml/src/ggml-cuda (MIT, the frozen llama.cpp) next to Strata's own prompt kernels.
+# The gfx906 branch only: no trellis overlay, no pointer-table MMQ, no weight-stationary experts, no W4A4, and the
+# K-quant instances link in place of the strata_kq DSO (as strata_hip_mmq did for native HIP).
+macro(strata_cuda_mmq)
+    set(_strata_gg ${_strata_ggml_root}/ggml)
+    set(_strata_mmq ${_strata_gg}/src/ggml-cuda)
+    if(NOT EXISTS "${_strata_mmq}/common.cuh" OR NOT EXISTS "${_strata_mmq}/quantize.cu")
+      message(FATAL_ERROR "STRATA_MMQ: the vendored ggml has no ggml-cuda MMQ sources: ${_strata_mmq}")
+    endif()
+    # the Blackwell FP4 kernels: the graft is a gfx906 branch, so always the absent stubs
+    add_library(strata_pf_fp4 STATIC src/prefill/moe_fp4_tc_absent.cpp src/prefill/dense_fp4_tc_absent.cpp
+                src/prefill/moe_fp8_mxf_tc_absent.cpp src/kernels/cuda/nvfp4_decode_sm120_absent.cpp)
+    target_include_directories(strata_pf_fp4 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(strata_pf_fp4 PUBLIC strata_quant ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_kernels PUBLIC strata_pf_fp4)
+    # Strata's own prompt kernels exactly as strata_cuda_pf_own compiles them, minus mmq_absent.cpp (the real MMQ
+    # answers the MMQ half of moe_mmq.hpp)
+    add_library(strata_pf_own STATIC src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_helpers.cu
+                src/prefill/moe_fused_iq_q36.cu)
+    target_include_directories(strata_pf_own PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(strata_pf_own PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    target_link_libraries(strata_pf_own PUBLIC strata_pf_fp4 strata_quant ${_strata_gpu_runtime_target})
+    if(TARGET CUDA::cuda_driver)
+      target_link_libraries(strata_pf_own PUBLIC CUDA::cuda_driver)
+    endif()
+    if(STRATA_HIP_GFX906)   # (moe_fused_iq.cu calls them; gfx906 compiles every .cu as HIP)
+      target_sources(strata_pf_own PRIVATE src/prefill/moe_f16_kq.cu)
+      target_sources(strata_pf_own PRIVATE src/prefill/moe_p1a.cu)
+      target_compile_definitions(strata_pf_own PRIVATE GGML_USE_HIP)
+    endif()
+    # llama.cpp's MMQ (the vendored ggml-cuda subset), the graft's repacked GEMM (rp_moe.cu) and the activation quantizer
+    add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_iq4_w4a8.cu
+                src/prefill/mmq_nvfp4_w4a8.cu
+                src/prefill/ggml_cuda_host.cu src/prefill/rp_moe.cu
+                ${_strata_mmq}/quantize.cu)
+    set(_strata_mmq_types q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0)
+    if(STRATA_MMQ_KQUANTS)
+      # the K-quant MMQ instances link in place of the strata_kq DSO: on gfx906 they serve Gemm::native
+      # (STRATA_DENSE_MMQ=1) and the mixed-quant packs' dense GGUF projections
+      list(APPEND _strata_mmq_types q4_k q5_k q5_1 q6_k)
+      target_compile_definitions(strata_mmq PRIVATE STRATA_MMQ_KQUANTS=1)
+    endif()
+    foreach(_t IN LISTS _strata_mmq_types)
+      target_sources(strata_mmq PRIVATE ${_strata_mmq}/template-instances/mmq-instance-${_t}.cu)
+    endforeach()
+    target_include_directories(strata_mmq PRIVATE ${_strata_gg}/include ${_strata_gg}/src ${_strata_mmq}
+                               PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_options(strata_mmq PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda -use_fast_math>)
+    target_link_libraries(strata_mmq PUBLIC strata_pf_own ggml-base ${_strata_gpu_runtime_target})
+    target_link_libraries(strata_prefill PUBLIC strata_mmq)
+    target_compile_definitions(strata_prefill PUBLIC STRATA_PREFILL_MMQ=1 STRATA_PREFILL_FUSED=1)
+    set(_strata_pf_tests_lib strata_mmq)
+    message(STATUS "Strata: llama.cpp MMQ prompt kernels + the graft's repacked GEMM (STRATA_MMQ=ON)")
+endmacro()
+
+# the prompt kernels' tests: the fused experts' (linked to ${_strata_pf_tests_lib}) and, with MMQ, MMQ's own
 macro(strata_cuda_prompt_tests)
     if(STRATA_BUILD_TESTS)
       # P4-SPLIT: the engine and Strata's prompt library hold none of llama.cpp's MMQ (names in the bytes, nm, cuobjdump; tools/check_no_mmq.py)
