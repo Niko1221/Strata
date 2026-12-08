@@ -118,6 +118,15 @@ class Tables(unittest.TestCase):
 
 
 class Fit(unittest.TestCase):
+    def test_native_parallel_estimator_explains_why_it_cannot_estimate_gguf(self):
+        message = r"GGUF build UD-IQ4_XS.*only supports \.strata builds"
+        with self.assertRaisesRegex(ValueError, message):
+            T.max_parallel("UD-IQ4_XS", 15.9, 29.7, ctx=196608, kv="int8")
+        with self.assertRaisesRegex(ValueError, message):
+            T.max_parallel("UD-IQ4_XS", 15.9, 29.7, choices=())
+        with self.assertRaisesRegex(ValueError, message):
+            T.parallel_fits("UD-IQ4_XS", 15.9, 29.7, n=1)
+
     def test_a_slot_costs_the_state_and_its_own_kv(self):
         self.assertEqual(T.PARALLEL_SLOT_GDN_BYTES, 30 * 32 * 128 * 128 * 4)
         self.assertAlmostEqual(T.PARALLEL_SLOT_GDN_BYTES / (1 << 20), 60.0)
