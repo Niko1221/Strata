@@ -120,7 +120,7 @@ const card = readFileSync(join(import.meta.dirname, '../src/components/NativeMod
 test('(a) the Loop select starts from the saved value and follows it', () => {
   assert.match(card, /setQ4Loop\(installed\.q4Loop === 'on' \? 'on' : 'off'\);/, 'an installed model: the saved Loop');
   assert.match(card, /setQ4Loop\('off'\);\s*\/\/ a model that is not installed/, 'a model that is not installed: Off, never the last model\'s');
-  assert.match(card, /installed\?\.drafting, installed\?\.q4Loop, installed\?\.resourceProfile\]\)/, 'the effect follows a saved Loop that changes (a Load or a Settings save wrote it)');
+  assert.match(card, /installed\?\.drafting, (?:installed\?\.lingMtp, )?installed\?\.q4Loop, installed\?\.resourceProfile\]\)/, 'the effect follows a saved Loop that changes (a Load or a Settings save wrote it)');
 });
 
 test('(a) what the page sends: the Load only when the choice differs from the saved one, the download with loop on only when On', () => {

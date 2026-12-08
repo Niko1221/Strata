@@ -44,7 +44,7 @@ Logs: `<state>/log/<stage>.log`.
 ## Stages
 
 1. `preflight`: host OS, free disk, tools (installs debootstrap, git, squashfs-tools, ...), state dir.
-2. `jammy`: debootstrap of Ubuntu 22.04 (probes the manifest's mirror and the host's own mirror, takes the faster; `--mirror` or `--base-tarball` overrides), `/s` -> `bin/bash` link (the wrappers start with `#!/s`).
+2. `jammy`: debootstrap of Ubuntu 22.04 (probes the manifest's mirror candidates, accepting one only if its `dists/jammy/InRelease` answers 200 and says `Codename: jammy`, takes the fastest; the host's apt files are never read; `--mirror URL` is probed the same way and used alone; `--base-tarball` skips debootstrap), `/s` -> `bin/bash` link (the wrappers start with `#!/s`).
 3. `chroot-pkgs`: build tools and the webkit2gtk-4.1 / gtk-3 / appindicator / soup-3 / ssl / xdo development packages.
 4. `rust`: rustup-init (sha256 from the same release server) run on the host into `/opt/jammy/opt/rust`; toolchain from `--rust-toolchain` or the manifest.
 5. `node`: node 24.12.0 from nodejs.org, archive sha256 pinned (same value as `app/desktop/scripts/fetch-node.sh`); `bin/node` is both the npm toolchain and the private runtime the app bundles (its sha256 is pinned too).

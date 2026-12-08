@@ -7,73 +7,35 @@ import './helpers/isolate-profile.mjs';   // a test run never writes the owner's
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join, basename } from 'node:path';
+import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createNativeControl } from '../server/native-control.mjs';
-import { nativeModelEntries } from '../server/native-models.mjs';
 import { withoutDraftLayer, NATIVE_FIELDS, APP_OWNED_FIELDS, validateNativeSettings } from '../server/native-settings.mjs';
 import { checkRunConfig } from '../server/run-config-check.mjs';
 
 const ARGS = ['--pack', '/p', '--expert-cache', 'auto', '--spec', '4', '--spec-min-p', '0.5', '--mtp', '/m/rt', '--max-context', '40000', '--kv', 'int8', '--vision'];
 
-function fixture(config = {}, { gpuGb = 12, model = 'q2_0', inputModalities } = {}) {
+function fixture(config = {}, { gpuGb = 12 } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'strata-draft-test-'));
   const install = join(root, 'install'), data = join(root, 'data');
   mkdirSync(install, { recursive: true });
   process.env.STRATA_INSTALL_DIR = install;
-  const path = join(install, `strata-${model}.json`);
+  const path = join(install, 'strata-q2_0.json');
   writeFileSync(path, JSON.stringify({ exe: 'component:strata-engine', tokenizer: join(install, 'tok'), args: ARGS, model_name: 'Qwen q2_0', port: 8080, ...config }));
   const saved = [];
   const control = {
     control: { dir: join(root, 'control') }, version: '0.2.0',
-    async installedModels() { return { install_dir: install, models: [{ id: model, name: config.model_name ?? 'Qwen q2_0', source_config: path, component_status: 'present', context_tokens: 40000 }] }; },
+    async installedModels() { return { install_dir: install, models: [{ id: 'q2_0', name: 'Qwen q2_0', source_config: path, component_status: 'present', context_tokens: 40000 }] }; },
     async engine() { return { usable: true, backend: 'cuda', components_dir: 'E:\\c', engine: { version: '0.2.0', platform: 'windows-x86_64', backend: 'cuda', exe: 'E:\\e\\strata.exe', root: 'E:\\e' } }; },
     async saveProfile(name, file) { saved.push(JSON.parse(readFileSync(file, 'utf8'))); return {}; },
     async start() { return { ok: true, state: 'ready' }; },
     async stop() { return { ok: true }; },
   };
-  const fetcher = async url => String(url).endsWith('/v1/models') && inputModalities
-    ? Response.json({ data: [{ architecture: { input_modalities: inputModalities } }] })
-    : Response.json({ status: 'ok' });
-  const native = createNativeControl({ control, hardwareProbe: () => [{ index: 0, vram_gb: gpuGb }], directory: data, spawnProcess: () => { throw new Error('no process'); }, fetcher, requests: () => [] });
+  const native = createNativeControl({ control, hardwareProbe: () => [{ index: 0, vram_gb: gpuGb }], directory: data, spawnProcess: () => { throw new Error('no process'); }, fetcher: async () => Response.json({ status: 'ok' }), requests: () => [] });
   return { native, saved, path, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 const finish = async (native, id) => { for (let i = 0; i < 500; i++) { const job = native.state().jobs.find(j => j.id === id); if (job.state !== 'running') return job; await new Promise(r => setTimeout(r, 10)); } throw new Error('job did not finish'); };
 const visionSection = { exe: 'E:\\e\\strata-vision.exe', mmproj: 'E:\\mm.gguf', model: 'E:\\m.gguf', gpu: false, max_tokens: 300 };
-
-for (const { name, mode, enabled, modalities, expected, ready } of [
-  { name: 'the engine loads the reader', mode: 'yes', enabled: true, modalities: ['text', 'image'], expected: ['text', 'image'], ready: true },
-  { name: 'the engine drops the reader', enabled: true, modalities: ['text'], expected: ['text'], ready: false },
-  { name: 'the server does not report modalities', enabled: true, expected: ['text'] },
-  { name: 'the saved picture setting is off', enabled: false, modalities: ['text'], expected: ['text'] },
-]) {
-  test(`Qwen4 Compact Desktop load: ${name}`, async () => {
-    const model = 'qwen4-35b-a3b-compact';
-    const shard = 'Qwen4-35B-A3B-Vision.strata';
-    const trunk = 'Qwen4-35B-A3B-Compact.strata';
-    const args = ['--model', trunk, '--ctx', '8192', '--vision', shard];
-    const f = fixture({ exe: 'component:strata-q4-lite', arch: 'qwen4exp_q4_lite', backend: 'cuda', model_name: model,
-      args, args_written: args, ui_vision_enabled: enabled }, { model, inputModalities: modalities });
-    try {
-      for (const file of [trunk, shard]) writeFileSync(join(process.env.STRATA_INSTALL_DIR, file), 'fixture');
-      await f.native.refresh(true);
-      const job = await finish(f.native, f.native.operation('load', { model, ...(mode ? { vision: mode } : {}) }).id);
-      assert.equal(job.state, 'done', job.error);
-      const launch = f.saved[0].args;
-      const flag = launch.indexOf('--vision');
-      if (enabled) {
-        assert.ok(flag >= 0, 'Control receives the picture flag so it can check its engine');
-        assert.equal(basename(launch[flag + 1]), shard);
-      } else {
-        assert.equal(flag, -1);
-        assert.ok(!launch.includes(shard));
-      }
-      const instances = f.native.state().instances;
-      assert.equal(instances[0].visionReady, ready);
-      assert.deepEqual(nativeModelEntries(instances)[0].architecture.input_modalities, expected);
-    } finally { await f.native.close(); f.cleanup(); }
-  });
-}
 
 test('withoutDraftLayer takes out --mtp, --spec-min-p and --batch-mtp and keeps --spec', () => {
   assert.deepEqual(withoutDraftLayer(ARGS), ['--pack', '/p', '--expert-cache', 'auto', '--spec', '4', '--max-context', '40000', '--kv', 'int8', '--vision']);

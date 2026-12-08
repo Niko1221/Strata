@@ -7,6 +7,7 @@
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/ngram/ple_reader.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cerrno>
@@ -567,7 +568,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         return;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -647,7 +648,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         return true;
     }
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
@@ -723,6 +724,72 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             }
         }
         wait_prefetches();
+        if (strata::core::rdna23_cpu_active() && n >= 512) {   // (false on a refused card and in a CUDA build: generate.cpp clears the gate)
+            std::vector<uint32_t> unique_rows;
+            unique_rows.reserve(n);
+            std::vector<uint32_t> row_map(n);
+            size_t cap = 1024;
+            while (cap < n * 2) cap <<= 1;
+            const uint32_t mask = (uint32_t) (cap - 1);
+            std::vector<uint32_t> ht_key(cap, 0xFFFFFFFFu), ht_val(cap, 0u);
+            uint32_t sentinel_idx = 0xFFFFFFFFu;
+            for (size_t i = 0; i < n; ++i) {
+                const uint32_t r = rows[i];
+                if (r == 0xFFFFFFFFu) {
+                    if (sentinel_idx == 0xFFFFFFFFu) {
+                        sentinel_idx = (uint32_t) unique_rows.size();
+                        unique_rows.push_back(r);
+                    }
+                    row_map[i] = sentinel_idx;
+                    continue;
+                }
+                uint32_t h = (r * 0x9e3779b1u) & mask;
+                for (;;) {
+                    const uint32_t k = ht_key[h];
+                    if (k == 0xFFFFFFFFu) {
+                        const uint32_t idx = (uint32_t) unique_rows.size();
+                        ht_key[h] = r;
+                        ht_val[h] = idx;
+                        unique_rows.push_back(r);
+                        row_map[i] = idx;
+                        break;
+                    }
+                    if (k == r) {
+                        row_map[i] = ht_val[h];
+                        break;
+                    }
+                    h = (h + 1u) & mask;
+                }
+            }
+            std::vector<uint8_t> raw(unique_rows.size() * impl_->rb);
+            const auto ticket = impl_->reader.issue(unique_rows.data(), unique_rows.size(), raw.data());
+            if (!impl_->reader.collect(ticket, err)) return false;
+            if (!Impl::check_on() && n >= 2048) {
+                const unsigned n_thr = std::min(8u, std::max(1u, std::thread::hardware_concurrency()));
+                std::vector<std::thread> workers;
+                workers.reserve(n_thr);
+                const size_t chunk = (n + n_thr - 1) / n_thr;
+                for (unsigned t = 0; t < n_thr; ++t) {
+                    const size_t i0 = (size_t) t * chunk;
+                    if (i0 >= n) break;
+                    const size_t i1 = std::min(n, i0 + chunk);
+                    workers.emplace_back([&, i0, i1]() {
+                        for (size_t i = i0; i < i1; ++i) {
+                            impl_->decode(raw.data() + (size_t) row_map[i] * impl_->rb, out + i * PLE_HEAD_DIM);
+                        }
+                    });
+                }
+                for (auto& w : workers) w.join();
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    const uint8_t* src = raw.data() + (size_t) row_map[i] * impl_->rb;
+                    impl_->decode(src, out + i * PLE_HEAD_DIM);
+                    if (Impl::check_on()) impl_->check_row("gather_batch", rows[i], src, out + i * PLE_HEAD_DIM);
+                }
+            }
+            impl_->bytes_read += (uint64_t) unique_rows.size() * impl_->rb;
+            return true;
+        }
         std::vector<uint8_t> raw(n * impl_->rb);
         const auto ticket = impl_->reader.issue(rows, n, raw.data());
         if (!impl_->reader.collect(ticket, err)) return false;
@@ -741,7 +808,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     // MADV_WILLNEED, a hint that cannot change a value: an unfetched page is faulted by the read) while this window is read.
     constexpr size_t kWin = 4096;   // rows a window
     auto hint = [&](size_t a, size_t b) {
-        if (impl_->data == nullptr || !g_ple_prefetch) return;
+        if (impl_->data == nullptr || !g_ple_prefetch || impl_->locked || impl_->faulted) return;
 #if defined(_WIN32)
         WIN32_MEMORY_RANGE_ENTRY ranges[kWin];
         ULONG_PTR k = 0;
@@ -768,7 +835,11 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
     const unsigned max_thr = std::thread::hardware_concurrency();
     const unsigned n_thr = (impl_->data != nullptr && n >= 2048 && max_thr > 1) ? std::min(8u, max_thr) : 1u;
     if (n_thr > 1u) {
-        const bool in_ram = impl_->locked || impl_->faulted;
+        // Only a LOCKED table is sure to be in RAM. One touched at open but not locked (RLIMIT_MEMLOCK too small) is
+        // reclaimable, and on a unified-memory box the expert fill right after open evicts most of it: skipping the
+        // WILLNEED hints then turns every row into a synchronous major fault (Strix Halo: 1.6-8 GB of faults per
+        // prompt for the first minutes after a start, 16K prompt 14.2 s vs 9.3 s). Keep the hinted path for it.
+        const bool in_ram = impl_->locked;
         const uint8_t* data = impl_->data;
         const uint64_t n_rows = impl_->n_rows;
         const size_t rb = impl_->rb;
@@ -828,6 +899,28 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
             strata::core::progress_beat();
         }
         impl_->bytes_read += valid_rows.load(std::memory_order_relaxed) * (uint64_t) rb;
+        return true;
+    }
+    if (impl_->data != nullptr && (impl_->locked || impl_->faulted)) {
+        const uint8_t* data = impl_->data;
+        const uint64_t n_rows = impl_->n_rows;
+        const size_t rb = impl_->rb;
+        uint64_t valid_rows = 0;
+        const size_t pf = n >= 64 ? 16 : 4;
+        for (size_t i = 0; i < n; ++i) {
+#if defined(__GNUC__) || defined(__clang__)
+            if (i + pf < n && rows[i + pf] < n_rows)
+                __builtin_prefetch(data + (size_t) rows[i + pf] * rb, 0, 0);
+#endif
+            if (rows[i] >= n_rows) {
+                std::memset(out + i * PLE_HEAD_DIM, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
+                continue;
+            }
+            impl_->decode(data + (size_t) rows[i] * rb, out + i * PLE_HEAD_DIM);
+            ++valid_rows;
+        }
+        strata::core::progress_beat();
+        impl_->bytes_read += valid_rows * (uint64_t) rb;
         return true;
     }
     hint(0, std::min(n, kWin));
@@ -905,7 +998,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
     // and cannot change the answer - a range it does not fetch is simply faulted in by the read that follows -
     // so the only risk is that it does nothing.
 #if defined(_WIN32)
-    if (impl_->data != nullptr && g_ple_prefetch) {
+    if (impl_->data != nullptr && g_ple_prefetch && !impl_->locked && !impl_->faulted) {
         WIN32_MEMORY_RANGE_ENTRY ranges[PLE_N_HEADS];
         ULONG_PTR n = 0;
         for (int h = 0; h < PLE_N_HEADS; ++h) {
