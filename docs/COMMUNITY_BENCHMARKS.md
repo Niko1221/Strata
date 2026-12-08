@@ -1,4 +1,4 @@
-# Community benchmark results
+﻿# Community benchmark results
 
 Share measurements from your own hardware so other users can judge how Strata
 might run on a similar machine. This guide suggests a report format and a pull
@@ -19,6 +19,14 @@ includes hardware, settings, and per-run JSON. The
 and their limits. Report what you actually measured and label estimates separately.
 
 ## Community reports
+
+- [2026-12-08: NVIDIA RTX 3060 12 GB (sm_86), Xeon E5-2699 v3, 126 GiB RAM, Linux](bench-results/2026-12-08-community-rtx-3060-qwen4-35b-a3b-iq3-xxs-q4lite/README.md):
+  upstream `main` (`3f72fa2`), engine `0.1.77` built for sm_86 (`-DSTRATA_GEOMETRY=q4_lite -DSTRATA_ENABLE_CUDA=ON`),
+  `Qwen4-35B-A3B` `UD-IQ3_XXS` GGUF on the `q4_lite` path (a custom BF16-compat pack built with the project's pack tooling, an expert profile
+  generated per the project's profiling guidance, and an MTP runtime pack regenerated from a Q8_0 Qwen4 MTP source), 16,384-token context,
+  1 slot, `--kv int8`, `--ple-io ram`, `--expert-cache auto`, MTP spec 4; short chat decode 77.4 tok/s (TTFT 0.49 s), 4K prompt 1,945.3 tok/s,
+  agent decode 87.0 tok/s with 71.3 % cache hit; the DFlash2 arm did not complete (see the PR notes); `tools/strata_bench.py --runs 2`,
+  per-request `results.json`; engine log excerpt omitted, `results.json` carries the per-request timings.
 
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
