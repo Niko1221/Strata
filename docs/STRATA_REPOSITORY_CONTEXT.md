@@ -260,3 +260,56 @@ across cases, waits for zero in-flight requests and confirms the loaded model
 identity before each run. A held attempt is retained in the ledger and retried;
 a case that remains held stops the suite instead of silently marking the
 benchmark complete.
+
+## Per-literal attribution contract — December 8
+
+The x1 Trace Explorer now returns three additional fields:
+- requested_literals: the exact path literals submitted.
+- resolved_seed_literal: the first literal page that supplied the automatic
+  traversal seed. This identifies seed selection only; it does not prove the
+  file was executed or modified.
+- literal_resolution: one row per literal, with pages, returned records,
+  exact scoped-file candidates, observed-worktree path matches, project
+  context matches and the individual session/span anchors.
+
+The statuses are intentionally distinct:
+- no_anchor_match: a page was queried but returned no anchor records.
+- session_anchor_match_without_path_attribution: one or more session/span
+  records mention the literal, but no exact ScopedFileCandidate path was
+  resolved.
+- scoped_file_candidate_observed: an exact relative-path candidate was
+  associated with the anchor. This remains discovery evidence, not execution
+  or modification proof.
+- not_queried_within_budget: the retrieval budget did not reach that literal.
+- no_native_trace_anchor: the bounded lookup could not produce any automatic
+  seed; page-level outcomes are unknown, not fabricated as zero.
+
+Live x1 probes against the current index:
+
+| Case | Literal | Returned records | Status |
+|---|---|---:|---|
+| Provider | hermes_cli/model_switch.py | 5 | session anchor, no path attribution |
+| Provider | hermes_cli/runtime_provider.py | 0 | no anchor match |
+| MCP | tools/mcp_tool.py | 8 | session anchor, no path attribution |
+| MCP | hermes_cli/model_switch.py | 5 | session anchor, no path attribution |
+| Gateway | tui_gateway/server.py | 2 | session anchor, no path attribution |
+| Gateway | hermes_cli/runtime_provider.py | 0 | no anchor match |
+| Delegation | tools/delegate_tool.py | 1 | session anchor, no path attribution |
+| Delegation | hermes_cli/runtime_provider.py | 0 | no anchor match |
+
+None of these records produced an exact scoped-file candidate or an
+observed-worktree path match. Match fields (command, input, output, reasoning
+or text) identify where a literal was mentioned in the indexed evidence;
+they do not establish file execution. The resolved_seed_literal is never
+promoted into a file-involvement claim.
+
+The previous v1 live answers exposed the need for this contract: the adaptive
+gateway and delegation answers incorrectly described both requested paths as
+co-occurring, although only one literal had matching session records and
+neither had path-level attribution. The new compact context and system
+instructions explicitly prohibit that inference. The old v1 result ledger is
+preserved as a pre-attribution baseline; re-run the full suite into a fresh
+v2 ledger after the X-Wing service is restored.
+
+The review exporter uses the rubric captured in each run record, not a
+subsequently edited dataset rubric, so historical reviews remain reproducible.

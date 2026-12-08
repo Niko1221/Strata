@@ -53,6 +53,7 @@ class BlindedReviewTests(unittest.TestCase):
             sample_record(case, "fixed_context"),
             sample_record(case, "adaptive"),
         ]
+        records[0]["rubric"] = ["rubric captured at run time"]
         # Make result identities distinct as they would be in separate runs.
         records[1]["timestamp_utc"] = "2026-12-08T23:01:00+00:00"
         records[2]["timestamp_utc"] = "2026-12-08T23:02:00+00:00"
@@ -68,10 +69,11 @@ class BlindedReviewTests(unittest.TestCase):
             self.assertNotIn("condition", packet)
             self.assertNotIn("model", packet)
             self.assertEqual(packet["prompt"], case["prompt"])
-            self.assertEqual(packet["rubric"], case["rubric"])
         no_context = next(p for p, k in zip(packets, key) if k["condition"] == "no_context")
         fixed = next(p for p, k in zip(packets, key) if k["condition"] == "fixed_context")
         self.assertEqual(no_context["evidence_snapshots"], [])
+        self.assertEqual(no_context["rubric"], ["rubric captured at run time"])
+        self.assertEqual(fixed["rubric"], case["rubric"])
         self.assertEqual(len(fixed["evidence_snapshots"]), 1)
 
     def test_held_runs_are_excluded_from_review(self):
