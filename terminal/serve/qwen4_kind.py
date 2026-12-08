@@ -213,11 +213,13 @@ def _sycl_card_mib(cfg: dict) -> float | None:
         return None
 
 
-def sycl_drafter_cfg(cfg: dict, announce: bool = True) -> dict:
+def sycl_drafter_cfg(cfg: dict, announce: bool = True, exe: str | None = None) -> dict:
     """Intel Arc only (Control 0.1.78): the config with the draft layer OFF where no drafter may start (everything else is `cfg` itself).
     * a drafter the person NAMED (Drafting MTP or DFlash2, or the sidecar mode On) for a Qwen4 build that does not fit the card with that drafter: plain + lookup and one plain note (GATE-INTEL B2: the verify with a
       drafter is not lossless where the build spills out of video memory; qwen4_fit.sycl_drafter_unfit); a card whose video memory is not known keeps what it did before;
-    * Auto (nothing named): drafting.qwen4_auto_plain, the Intel rule of qwen4_fit.mtp_auto_off_build (GSQ-RCO builds and Compact / Balanced that fit the card get the draft layer; every other build starts plain)."""
+    * Auto (nothing named): drafting.qwen4_auto_plain, the Intel rule of qwen4_fit.mtp_auto_off_build (GSQ-RCO builds and Compact / Balanced that fit the card get the draft layer; every other build starts plain);
+    * DFlash2 named for a .strata tier whose engine program (`exe`) has no DFlash2-alone flags (the SYCL strata-q4-lite takes no `--draft-fallback` / `--mtp-draft-vocab`: "unknown option", exit 2): the start is what Auto
+      starts for that build (drafting.sycl_tier_df2_unflagged, QWEN4_SYCL_TIER_DF2)."""
     if str(cfg.get("backend") or "").lower() != "sycl" or not is_qwen4(cfg) or draft_layer_off(cfg):
         return cfg
     from strata_control import drafting, qwen4_family, qwen4_fit
@@ -235,9 +237,18 @@ def sycl_drafter_cfg(cfg: dict, announce: bool = True) -> dict:
             note = drafting.QWEN4_SYCL_NOFIT
     elif drafting.qwen4_auto_plain("sycl", name or qwen4_family.model_key(build), vram):
         return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}      # Auto means plain here: no note (it is what Auto means), as drafting.intel_plain
+    if not note and named == "dflash2" and is_strata_build(cfg) and drafting.sycl_tier_df2_unflagged("sycl", _resolve_exe_path(exe, cfg), True):
+        if drafting.qwen4_auto_plain("sycl", name or qwen4_family.model_key(build), vram):
+            note = drafting.QWEN4_SYCL_TIER_DF2_PLAIN                               # Auto starts this build plain
+        else:
+            note = drafting.QWEN4_SYCL_TIER_DF2_MTP                                 # Auto starts it with the draft layer: the config is Auto's, no DFlash2 flag is written
+            if announce:
+                drafting.remember_note(note)
+                print(f"[strata] {drafting.line('mtp', note)}", flush=True)
+            return {**cfg, "drafting": "auto"}
     if not note:
         return cfg
-    if announce:
+    if announce and is_strata_build(cfg):                  # (a GGUF build: the generic start's drafting.apply says it, once; a .strata tier does not go through it)
         drafting.remember_note(note)
         print(f"[strata] {drafting.line('off', note)}", flush=True)
     return {**cfg, "mtp": False, "drafting": "off", qwen4_family.MTP_MODE_KEY: "off"}
@@ -247,7 +258,7 @@ def extra_args(cfg: dict, base_args: list, exe: str | None = None, *, announce: 
     """The flags to add to the generic start's arguments, and the arguments `base_args` without a picture reader the engine cannot use: returns the full list.  The sidecar (Auto and On
     pass it; Off or no key: nothing) and the Loop file (only when its key is there) go in as qwen4_family says; pictures stay only on an engine that reads them."""
     from strata_control import qwen4_family
-    cfg = sycl_drafter_cfg(cfg, announce)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
+    cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
     args = list(base_args)
     info = probe(exe, args, cfg) if exe and ("--vision" in args or cfg.get(qwen4_family.MTP_CONFIG_KEY)) else None
     build = qwen4_family.build_of_config(cfg, args)                         # (#8403: the file the start names says the build when the config's model_name is a name of the person's)
@@ -562,7 +573,7 @@ def strata_engine_args(cfg: dict, exe: str | None = None, *, announce: bool = Tr
     """The arguments of a `strata-q4-lite --serve` start: the config's (setup wrote --model, --ple-gguf, --max-ctx), the options the person set by hand over them, `--pool-workers` dropped, only the flags the engine
     takes (qwen4_family.STRATA_SERVE_FLAGS), and the ones it accepts and ignores left out.  Any other flag would end the start with exit 2, so it is dropped with one line, never passed."""
     from strata_control import qwen4_family, user_args
-    cfg = sycl_drafter_cfg(cfg, announce)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
+    cfg = sycl_drafter_cfg(cfg, announce, exe)                                   # Intel Arc: no drafter where the rules of qwen4_fit say plain (every other backend: cfg itself)
     args = [str(a) for a in cfg.get("args") or []]
     mine = user_args.capture(cfg)
     if mine:
