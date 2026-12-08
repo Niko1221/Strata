@@ -134,6 +134,15 @@ TTFT −14–18%, decode flat. The other three knobs tested were neutral or wors
 All A/B arms left `hermes-gateway.service` and `xwing-strata-qwen4.service`
 restored and active.
 
+Higher-confidence three-run A/B (`STRATA_RUNS=3`) confirmed the prefill gain:
+control 4K/16K **580.8/559.7**, fast **688.3/673.4** (+18.5%/+20.3%);
+chat decode 38.7 vs 38.6, agent 37.9 vs 38.4, 4 clients 68.8 vs 67.8.
+
+`nice0` / `fastnice` (removing the `nice +5` the server sets for iGPU machines):
+chat 39.8/40.9, agent 39.7/40.0, prefill 576/547 and 702/691 — no clear gain,
+so keep the default priority that protects the desktop. MTP was rejected from
+existing logs (0.86x at K=2, 0.66x at K=3).
+
 ## Tuning plan (gfx1151, Linux)
 
 Defaults already on for gfx1151 are in `docs/STRIX_HALO.md` §4. Opt-in switches
