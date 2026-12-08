@@ -3988,12 +3988,12 @@ static void gdn_recurrence_impl(int variant, float* state, const float* h, const
                 wanted = kGdnTc;
                 cudaError_t e = gdn_rec_tc(state, h, gate, beta, y, T, cs);
                 if (e == cudaSuccess) sel = kGdnTc;
-                {   // once a process: which scan STRATA_GDN_TC=1 got (a scratch allocation can fail on a full card)
+                {   // once a process: whether the tensor-core scan ran (a scratch allocation can fail on a full card)
                     static bool said = false;
                     if (!said && (e == cudaSuccess || e == cudaErrorMemoryAllocation)) {
                         said = true;
-                        if (e == cudaSuccess) std::fprintf(stderr, "strata: prompt GDN scan on the tensor cores (STRATA_GDN_TC=1)\n");
-                        else std::fprintf(stderr, "strata: STRATA_GDN_TC=1: the scan's scratch did not fit on the card, the recurrence kernels run\n");
+                        if (e == cudaSuccess) std::fprintf(stderr, "strata: prompt GDN scan on the tensor cores (STRATA_GDN_TC=0 turns it off)\n");
+                        else std::fprintf(stderr, "strata: the GDN tensor-core scan's scratch did not fit on the card, the recurrence kernels run\n");
                     }
                     if (e == cudaErrorMemoryAllocation) cudaGetLastError();
                 }
