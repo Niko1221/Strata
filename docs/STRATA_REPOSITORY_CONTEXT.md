@@ -51,3 +51,9 @@ The existing production entity-mentions projection is not yet initialized,
 so the current index uses a read-only legacy FTS fallback. Each retrieval
 receipt reports its projection mode. The archive remains explicitly partial
 from the tools perspective.
+
+The harness performs a preflight against /v1/status and refuses to submit a
+model request unless the model is loaded and the server reports exactly zero
+in-flight requests. This is a point-in-time guard, not a reservation against
+another client racing to use the endpoint. The tool loop is a standalone CLI;
+it is not automatically enabled in the Strata web UI, Hermes or other clients.
