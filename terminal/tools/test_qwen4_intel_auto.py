@@ -218,7 +218,10 @@ class WhatTheLinesSay(unittest.TestCase):
     B70 = 31.79 * 1024.0
 
     def test_the_words_of_an_auto_that_starts_plain(self):
-        self.assertEqual(drafting.qwen4_plain_note("sycl"), drafting.QWEN4_PLAIN_SYCL)
+        self.assertEqual(drafting.qwen4_plain_note("sycl"), drafting.QWEN4_PLAIN_SYCL_UNKNOWN)
+        self.assertEqual(drafting.qwen4_plain_note("sycl", name("UD-Q4_K_XL"), self.B70), drafting.QWEN4_PLAIN_SYCL)
+        self.assertEqual(drafting.qwen4_plain_note("sycl", name("UD-Q6_K_XL"), self.B70), drafting.QWEN4_SYCL_NOFIT)
+        self.assertEqual(drafting.QWEN4_PLAIN_SYCL, "On Intel Arc, plain decoding with lookup is as fast as the draft layer for this build; Drafting MTP turns it on")
         for be in ("cuda", "hip", "metal", None):
             self.assertEqual(drafting.qwen4_plain_note(be), drafting.QWEN4_PLAIN)
         d = drafting.decide("auto", model_name=name("UD-Q4_K_XL"), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=self.B70)
@@ -246,7 +249,7 @@ class WhatTheLinesSay(unittest.TestCase):
     def test_the_plan_line_follows_the_real_decision(self):
         auto_q4 = self.plan_line("UD-Q4_K_XL", "auto", self.B70)
         self.assertTrue(auto_q4.startswith("Drafting: off ("), auto_q4)
-        self.assertIn("plain decoding with the lookup drafter", auto_q4)
+        self.assertIn("plain decoding with lookup is as fast as the draft layer", auto_q4)
         self.assertTrue(self.plan_line("UD-Q6_K_XL", "mtp", self.B70).startswith("Drafting: off (the draft layer is off for this build on this card"))
         self.assertEqual(self.plan_line("UD-Q4_K_XL", "mtp", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")        # it fits: the draft layer stays
         self.assertEqual(self.plan_line("GSQ-RCO-IQ3_S", "auto", self.B70), "Drafting: MTP sidecar (on; --mtp off turns it off)")
