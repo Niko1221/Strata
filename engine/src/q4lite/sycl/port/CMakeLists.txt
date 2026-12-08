@@ -105,6 +105,7 @@ if(Q4LITE_SYCL)
     ${_sy_kc}/qsa_prompt_attn.dp.cpp
     ${_sy_kc}/qsa_prompt_attn_esimd.dp.cpp
     ${_sy_kc}/qsa_prompt_attn_xmx.dp.cpp
+    ${_sy_kc}/qsa_prompt_attn_union.dp.cpp
     ${_sy_kc}/kv_q8.dp.cpp
     ${_sy_kc}/kv_q4.dp.cpp
     ${_sy_kc}/kv_stream.dp.cpp)
