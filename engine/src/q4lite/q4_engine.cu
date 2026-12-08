@@ -275,6 +275,7 @@ struct Q4Engine::Impl {
     float *rot = nullptr, *trot = nullptr, *shr = nullptr, *ple_embr = nullptr;   // FWHT-128 domain copies (all dense S_K weights live in that domain)
     // embed_tokens on the host (12 GB cards): the S8_K rows of the N tokens are copied to d_embrows, embed_s8k then reads them with the ids 0..N-1 (d_iota)
     uint8_t *d_embrows = nullptr, *h_embstage = nullptr;
+    const uint8_t* d_h_embed = nullptr;   // UVA device alias of model.h_embed (used only by DFlash2 tree windows when ids == nullptr)
     int* d_iota = nullptr;
     size_t embrow_bytes = 0;
     MoeScratch moe;
@@ -488,6 +489,14 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
         ok = cu_ok(cudaMalloc(reinterpret_cast<void**>(&I.d_embrows), M * I.embrow_bytes), "embed rows", err) && cu_ok(cudaMallocHost(reinterpret_cast<void**>(&I.h_embstage), M * I.embrow_bytes), "embed stage", err) &&
              dalloc(&I.d_iota, M, "iota", err) && cu_ok(cudaMemcpy(I.d_iota, iota.data(), M * sizeof(int), cudaMemcpyHostToDevice), "iota H2D", err);
         if (!ok) return false;
+#if !defined(STRATA_USE_HIP)
+        void* mapped_emb = nullptr;
+        if (cudaHostGetDevicePointer(&mapped_emb, const_cast<uint8_t*>(model.h_embed), 0) == cudaSuccess) {
+            I.d_h_embed = static_cast<const uint8_t*>(mapped_emb);
+        } else {
+            (void)cudaGetLastError();
+        }
+#endif
     }
     bool has_ple = false;
     for (const Layer& l : model.layers) has_ple = has_ple || l.ple.present;
@@ -1006,6 +1015,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             return;
         }
         if (m_->embed.p) L::embed_s8k(m_->embed.p, D, I.d_ids, N, I.x, st);
+        else if (ids == nullptr && I.d_h_embed) L::embed_s8k(I.d_h_embed, D, I.d_ids, N, I.x, st);
         else L::embed_s8k(I.d_embrows, D, I.d_iota, N, I.x, st);
         L::fwht128(I.x, I.xr, N, D, st);   // the embedding rows are stored in the FWHT-128 domain
         if (embd_in) {   // pictures: the encoder's rows are in the true domain already: they replace the rotated rows (eager path only: the decode graphs never see this)

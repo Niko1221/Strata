@@ -278,7 +278,9 @@ test('Loop and the Qwen4 rows are hidden for every other family and for a custom
   assert.equal(nativeFieldShown('port', who(false, false)), true);
   const settings = src('src/components/NativeSettings.tsx');
   assert.match(settings, /ownField\(f\.id\)/);
-  assert.match(settings, /!\(native\?\.catalog\?\.families \?\? \[\]\)\.some\(f => f\.sizes\.some\(s => s\.id === model && s\.custom\)\)/, 'a custom build never shows Loop');
+  // the lookup is in the catalog with the custom builds merged in (the raw catalog never lists one, so the old check could not see a custom build: #8588)
+  assert.match(settings, /const withCustom = nativeCatalogModels\(native\?\.catalog\?\.families \?\? \[\], native\?\.installed\?\.models\)/);
+  assert.match(settings, /!withCustom\.some\(f => f\.sizes\.some\(s => s\.id === model && s\.custom\)\)/, 'a custom build never shows Loop');
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4Own = isQ4Selected && !selectedSize\?\.custom/);
   assert.match(models, /q4NoEngine = !!q4 && q4\.engine_exists === false/);
@@ -490,7 +492,11 @@ test('a .strata build: the engine takes the draft layer and the Loop, not pictur
   // the server: no key, no flag where the engine takes none; the screens: disabled select, the coming label and sentence, nothing sent to Download
   const control = src('server/native-control.mjs');
   assert.match(control, /isQwen4\(cfg\)&&!qwen4MtpReadyFor\(cfg\)\)\{delete cfg\.q4_mtp;delete cfg\[QWEN4_MTP_KEY\];delete cfg\[QWEN4_MTP_MODE_KEY\];\}/);
-  assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);
+  assert.match(control, /isQwen4\(cfg\)&&!qwen4VisionReadyFor\(cfg,undefined,controlPictures\(args\.model\)\)&&Array\.isArray\(cfg\.args\)\)cfg\.args=withoutQwen4Vision\(cfg\.args\)/);   // 0.2.29: the table is the default, Control's word (the catalog row's images) wins
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'cuda' }, undefined, true), true, 'Control says the engine reads pictures: a .strata tier on cuda reads them');
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'hip' }, undefined, true), false, 'hip: the engine reserves card memory for the reader at start (RX 7900 XT: decode 70.3 -> 22.9 tok/s), so the app keeps it off');
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'sycl' }, undefined, true), false, 'a make nobody measured stays off');
+  assert.equal(qwen4VisionReadyFor({ args: ['--model', '/m/Qwen4-35B-A3B-Ultra.strata'], backend: 'cuda' }, undefined, false), false);
   const models = src('src/components/NativeModels.tsx');
   assert.match(models, /q4MtpReady = !!q4 && qwen4MtpReady\(selectedSize\?\.model, undefined, q4\.backend\)/);
   assert.match(models, /draftLayerLocked = !!q4 && \(!q4MtpReady \|\| q4MtpPaused\)/);
@@ -765,4 +771,21 @@ test('qwen4 Effort saved from the settings writes the level and the thinking swi
   assert.deepEqual(qwen4EffortPatch('X-High'), { effort: 'xhigh', thinking: 'on' });
   assert.deepEqual(qwen4EffortPatch(null), { effort: null, thinking: null });
   for (const word of ['off', 'low', 'high', 'xhigh']) assert.equal(qwen4EffortChoice(qwen4EffortPatch(word)), word);
+});
+
+test('qwen4 opt-in DFlash2 choice is gated on dflash2_ready and round-trips cleanly', async () => {
+  const { validateNativeSettings } = await import('../server/native-settings.mjs');
+  assert.equal(qwen4MtpChoice({ drafting: 'dflash2' }), 'dflash2');
+  assert.equal(qwen4MtpChoice({ drafting: 'dflash2', mtp: false }), 'off', 'explicit Off still wins');
+  assert.equal(qwen4MtpChoice({ drafting: 'off' }), 'auto', 'setup default drafting:off still reads as Auto');
+  assert.deepEqual(qwen4MtpPatch('dflash2'), { drafting: 'dflash2', mtp: null, qwen4_mtp_mode: null });
+  assert.deepEqual(validateNativeSettings({ q4_mtp: 'dflash2' }), { q4_mtp: 'dflash2' });
+  assert.throws(() => validateNativeSettings({ q4_mtp: 'unknown' }));
+  const models = src('src/components/NativeModels.tsx');
+  assert.match(models, /q4Dflash2Ready = !!q4 && q4\.dflash2_ready === true/);
+  assert.match(models, /draftLayerChoices = q4Dflash2Ready \? \['auto', 'on', 'dflash2', 'off'\] : \['auto', 'on', 'off'\]/);
+  const settings = src('src/components/NativeSettings.tsx');
+  assert.match(settings, /dflash2Ready=\{q4Size\?\.qwen4\?\.dflash2_ready === true\}/);
+  assert.match(src('src/lib/native.ts'), /dflash2_ready\?:boolean;/);
+  assert.match(src('server/native-control.mjs'), /next\.drafting='off'/, 'switching away from DFlash2 restores setup default');
 });

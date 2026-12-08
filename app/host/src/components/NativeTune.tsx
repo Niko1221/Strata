@@ -82,12 +82,14 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
         </>;
     } else {
         const stale = active && status?.state && status.state !== 'fresh';
+        // A tuning measured on an older engine is not applied on its own (Control, state hard); the same short check the soft case offers makes it usable again (A19).
+        const olderEngine = !!active && status?.state === 'hard' && (status.reasons ?? []).some(r => /tuned on an older engine/i.test(r));
         body = <div className="stack">
             {error ? <p className="small inline-error" role="alert">{error}</p> : null}
             {block === 'loading' ? <p className="small muted">{tr("Checking for saved tunings\u2026")}</p> : active ? <div><p className="strong">{tr("Saved tuning in use: {0}", [active.name])}</p>
                 {active.gain_pct ? <p className="small muted">{tr("+{0}% faster answers", [Math.round(active.gain_pct)])}</p> : null}
                 {notice(active.answers?.class, active.answers?.default_repeatable)}
-                {stale ? <p className="small">{status?.state === 'hard' ? tr("This PC changed since it was tuned, so these settings are not used until you tune again.") : tr("This PC or the engine changed since it was tuned. A short check takes about 2 minutes.")}</p> : null}</div>
+                {stale ? <p className="small">{olderEngine ? tr("These settings were tuned on an older engine, so they are not used yet. A short check (about 2 minutes) lets them be used again.") : status?.state === 'hard' ? tr("This PC changed since it was tuned, so these settings are not used until you tune again.") : tr("This PC or the engine changed since it was tuned. A short check takes about 2 minutes.")}</p> : null}</div>
                 : status ? <p className="small muted">{tr("No saved tuning for these choices yet.")}</p> : null}
             <p className="small muted">{tr("Strata tries different settings on this PC and keeps the ones that make answers faster. Your model is unloaded while this runs, and the computer will be busy.")}</p>
             <label className="input-field"><span>{tr("How long to spend")}</span><Select value={mode} ariaLabel={tr("How long to spend")} options={[{ value: 'quick', label: 'Quick (about 20 minutes)' }, { value: 'thorough', label: 'Thorough (up to 2 hours)' }]} onChange={v => setMode(v as 'quick' | 'thorough')}/></label>
@@ -105,7 +107,7 @@ export function NativeTune({ open, onClose, model, resourceProfile, vision, visi
         actions = <>
             {why}
             {status?.can_undo ? <Btn disabled={busy || !!other} onClick={() => void act(async () => { await tuneUndo(model, resourceProfile, vision); })}>{tr("Undo")}</Btn> : null}
-            {active && status?.state === 'soft' ? <Btn disabled={busy || !!other} onClick={() => void start('recheck')}>{tr("Check again")}</Btn> : null}
+            {active && (status?.state === 'soft' || olderEngine) ? <Btn disabled={busy || !!other} onClick={() => void start('recheck')}>{tr("Check again")}</Btn> : null}
             <Btn variant="primary" icon="gauge" disabled={block !== null} onClick={() => void start('autotune')}>{tr(active ? "Tune again" : "Start tuning")}</Btn></>;
     }
     return <Dialog open={open} wide={phase !== 'idle'} title={phase === 'result' && readOutcome(result, job?.state).code === 'faster' ? tr("Tuned and saved") : tr("Tune this model")} onClose={close} actions={actions}>{body}</Dialog>;

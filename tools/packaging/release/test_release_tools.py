@@ -418,6 +418,12 @@ class Plan(unittest.TestCase):
         self.assertEqual(names["windows"], "Strata-%s-windows-x64-setup.exe" % plan["app_version"])
         self.assertIn(names["appimage"] + ".sig", rp.plain_files(plan))
         self.assertNotIn(names["dmg"] + ".sig", rp.plain_files(plan))
+        self.assertIn(names["mac_app"], rp.plain_files(plan))
+        nomac = dict(plan, without=["dmg", "macapp"])          # 0.2.29: the Mac app stays on the earlier release; Windows and Linux installers and latest.json ship
+        self.assertNotIn(names["mac_app"], rp.plain_files(nomac))
+        self.assertNotIn(names["mac_app"] + ".sig", rp.plain_files(nomac))
+        self.assertIn("latest.json", rp.plain_files(nomac))
+        self.assertIn(names["windows"] + ".sig", rp.plain_files(nomac))
         lean = dict(plan, without=["installers", "aarch64"])
         self.assertNotIn("latest.json", rp.plain_files(lean))
         self.assertNotIn("strata-feed-linux-aarch64.json", rp.plain_files(lean))

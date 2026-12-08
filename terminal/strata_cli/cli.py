@@ -1064,6 +1064,17 @@ def _serve(a: argparse.Namespace) -> int:
         raise
     if a.plan:
         return _success({"plan": plan}, machine=a.output == "json")
+    # (#7418) `serve` starts the server in this process, not through the runtime start that points a run config's paths at the current Control / engine folder
+    # after an update removed the old one: llama-swap and every other `strata serve --profile` start failed with FileNotFoundError until one `strata launch`.
+    from strata_control import cfg_paths
+    notes, problems = cfg_paths.repair([plan["source_config"], *cfg_paths.saved_configs()])
+    if notes and not a.quiet:
+        for note in notes:
+            print(note, file=sys.stderr if a.output == "jsonl" else sys.stdout, flush=True)
+    own = Path(plan["source_config"]).name + ":"
+    for problem in problems:
+        if problem.startswith(own):
+            return _serve_error(a, problem, 6)
     from serve.server import main as server_main
     if os.name not in ("posix", "nt"):
         return _serve_foreground(server_main, args, plan, output=a.output, quiet=a.quiet)
