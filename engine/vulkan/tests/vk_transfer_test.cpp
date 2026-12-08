@@ -40,6 +40,26 @@ int main() {
         std::fprintf(stderr, "FAIL: %d mismatches\n", bad);
         return 1;
     }
+
+    // Large staging: a write bigger than the reserved stage forces the
+    // per-call own_stage alloc + host copy through stage_rw. On a stack where
+    // the staging alloc falls to the piece grid (eGPU GTT cap), this also
+    // exercises the chunked-pieces copy path (wB4 review).
+    {
+        const size_t big = 96ull << 20;
+        std::vector<uint8_t> wbuf(big), rbuf(big);
+        for (size_t i = 0; i < big; ++i) wbuf[i] = (uint8_t)(i * 61 + 3);
+        ctx.transfer({vk::Context::write(a, 4096, wbuf.data(), big)});
+        ctx.transfer({vk::Context::read(a, 4096, rbuf.data(), big)});
+        int bbad = 0;
+        for (size_t i = 0; i < big; ++i)
+            if (rbuf[i] != wbuf[i] && ++bbad < 5)
+                std::fprintf(stderr, "stage mismatch at %zu: %u != %u\n", i, rbuf[i], wbuf[i]);
+        if (bbad) {
+            std::fprintf(stderr, "FAIL: %d staged mismatches\n", bbad);
+            return 1;
+        }
+    }
     std::fprintf(stderr, "ok\n");
     return 0;
 }

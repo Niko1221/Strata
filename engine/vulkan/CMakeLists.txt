@@ -37,6 +37,8 @@ add_executable(vk_hello tests/vk_hello.cpp)
 target_link_libraries(vk_hello PRIVATE vk_rt)
 add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
 target_link_libraries(vk_transfer_test PRIVATE vk_rt)
+add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
+target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
 
 # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
 # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated

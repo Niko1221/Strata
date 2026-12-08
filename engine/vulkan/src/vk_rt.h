@@ -12,8 +12,10 @@
 // stubs that report "not available" until proven needed.
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -32,6 +34,25 @@ struct Buffer {
     size_t bias = 0;
     std::shared_ptr<std::vector<size_t>> starts;  // wrap_ranges region starts
     template <class T> T* as() const { return static_cast<T*>(ptr); }
+};
+
+// Shared drain-wait budget for alloc retries. One instance is threaded
+// through alloc()'s internal recursion so a big refusal cannot stack a fresh
+// 120 s window per retry level (wB4 review): a successful alloc clears it
+// (progress resets the clock); a refusal under an expired window fails fast
+// instead of waiting. `now` is the fake-clock seam for tests.
+struct DrainBudget {
+    std::chrono::steady_clock::time_point deadline =
+        std::chrono::steady_clock::time_point::max();
+    std::chrono::seconds window{120};
+    std::function<std::chrono::steady_clock::time_point()> now =
+        [] { return std::chrono::steady_clock::now(); };
+    bool waiting() const {
+        return deadline != std::chrono::steady_clock::time_point::max();
+    }
+    void refuse() { if (!waiting()) deadline = now() + window; }
+    void progress() { deadline = std::chrono::steady_clock::time_point::max(); }
+    bool expired() { return waiting() && now() >= deadline; }
 };
 
 struct Pipeline {
@@ -259,6 +280,7 @@ public:
 
 private:
     struct Impl;
+    Buffer alloc(size_t bytes, DrainBudget& drain);
     Impl* impl_ = nullptr;
     uint64_t allocated_ = 0;
     SegTiming seg_tm_;
