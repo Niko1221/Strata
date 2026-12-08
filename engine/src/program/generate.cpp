@@ -8733,6 +8733,7 @@ int main(int argc, char** argv) {
             }
         }
         uint64_t bytes0 = 0;
+        std::vector<std::vector<void*>> slot_buf(bslot_ss.size());   // each session's VRAM, which the session does not own
         for (size_t k = 0; k < bslot_ss.size(); ++k) {
             const int dev = k == 0 ? 0 : stages[k - 1]->dev;
             const int64_t lo = k == 0 ? 0 : stages[k - 1]->lb;
@@ -8756,6 +8757,7 @@ int main(int argc, char** argv) {
                 }
                 strata::core::session_zero(*u, g, nullptr, nullptr);
                 bslot_ss[k].push_back(std::move(u));
+                slot_buf[k].push_back(buf);
             }
             cudaDeviceSynchronize();
             size_t fb = 0, tb = 0;
@@ -8784,6 +8786,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: --batch %d: the slot sessions take %.2f GiB of VRAM on CUDA0 that the "
                                  "expert cache would otherwise hold\n", o.batch,
                          (double) bytes0 * o.batch / 1073741824.0);
+        }
+        for (size_t k = 0; k < slot_buf.size(); ++k) {   // the sessions not kept: their VRAM is the expert cache's
+            const strata::core::OnDevice on_k(k == 0 ? 0 : stages[k - 1]->dev);
+            for (size_t b = (size_t) o.batch; b < slot_buf[k].size(); ++b) cudaFree(slot_buf[k][b]);
+            // STRATA_ROPE_TABLE=1: the last session built holds the device's angle table, and it may be gone now; the solo session has the same one
+            const strata::core::SessionState& solo = k == 0 ? ss : stages[k - 1]->ss;
+            if (strata::kernels::rope_table_for(strata::kernels::rope_scaling()).cos != nullptr)
+                for (int64_t j = 0; j < solo.qsa_alloc; ++j)
+                    if (solo.qsa_states[j].owns_rope)
+                        strata::kernels::rope_table_set(solo.qsa_states[j].cos_tab, solo.qsa_states[j].sin_tab, (int) o.max_context, strata::kernels::rope_scaling());
         }
     }
 
