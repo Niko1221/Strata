@@ -3349,6 +3349,9 @@ struct PgEpi { uint32_t n_tok, n_embd, hc, hc_lr; };
 struct PgGdnP { uint32_t n_tok, h_k, h_v, channels; float eps; uint32_t f32; };
 struct PgPlan { uint32_t n_ent, topk, n_expert, tm, n_blocks, gu_gx, dn_gx; };   // moe_mm.metal's MmPlanArgs
 struct PgMm { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32_t gu_row, d_row, n_embd, n_ff; };
+// The native pack's dense dequant uses the same block units and rotation as the resident prompt chain.
+bool pc_rotated(const std::string& name);
+int pc_unit_of(int t);
 int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 ? 16 : 32; }
 }  // namespace
 
@@ -3356,11 +3359,14 @@ struct Window::PromptGemm {
     int MT = 0, QS = 256, TM = 16, maxrows = 0, nblk_max = 0;
     int lib = -1, lgdn = -1, lqsa = -1;
     bool k4 = false, gu_v3 = false, dn_v3 = false, flash = false;
+    bool sxmm = false, sxhl = false;  // native .strata matrix / hi-lo activations
+    int ms = 4, gu3[4] = {16, 16, 32, 4}, dn3[4] = {16, 32, 32, 4};
     mtl::Buffer R, bo, inj[2], xnh, V, loh, mixed, mixh, qkv, z, al, be, ygh, gqn, gkn, gvc, ggb, gkq, go, yg, qfull, kcur, vcur,
         iqr, ikr, qcur, qcurh, qidx, scores, qids, part, XQ, xqh, logits, ids, wts, bcnt, boff, eoff, tiles, meta, stok, sw, pos,
         XS, HS, YE, yr, gsh, ush, hh, ys, sgv, emb, embh, pkey, pval, keyn, qn, gated, normW;
     mtl::Buffer WD, WU, Wqkv, Wz, Wal, Wbe, Wout, Wq, Wk, Wv, Wiq, Wik, Wr, Wsg, Wshg, Wshu, Wshd, Wpk, Wpv;
     mtl::Buffer mixr;   // Gyro: the rotated gate/up input rows [MT][N]
+    mtl::Buffer sx_xr, sx_gu, sx_act, sx_ye, sx_g, GU;  // native expert scratch, measured with the prompt arena
 };
 
 int Window::prompt_chunk_rows() const { return pg_ ? pg_->MT : 0; }
@@ -3407,6 +3413,38 @@ bool Window::prompt_gemm_init(std::string& err) {
     if (T("blk.0.ffn_gate_exps.weight").type >= 144) p.gu_v3 = p.dn_v3 = false;   // the trellis experts have the v2 kernels only
     const char* eq = std::getenv("STRATA_METAL_PROMPT_QSA");       // v1 | flash (default: flash with the M5's layout)
     p.flash = eq ? std::string(eq) == "flash" : p.k4;
+    // Native packs store real routed experts in sx4_/sxd_; the GGUF expert tensors are placeholders.
+    // Use the same kernel selection and tile overrides as pc_setup for the resident prompt path.
+    if (sx_on_ && p.k4 && !(std::getenv("Q4M_PF_MM") && std::string(std::getenv("Q4M_PF_MM")) == "0")) {
+        p.sxmm = true;
+        const auto ti = f_.meta_str.find("qwen4exp.strata_tier");
+        const bool hl_def = ti != f_.meta_str.end() && ti->second == "balanced";
+        p.sxhl = std::getenv("Q4M_PF_HL") ? std::atoi(std::getenv("Q4M_PF_HL")) != 0 : hl_def;
+        // Only instantiate the tile combinations exported by q4m_mm.metal. Invalid
+        // experimental overrides fall back to the supported defaults instead of a missing pipeline.
+        if (const char* e = std::getenv("Q4M_PF_MS")) {
+            const int ms = std::atoi(e);
+            if (ms == 2 || ms == 4) p.ms = ms;
+            else std::fprintf(stderr, "strata metal: unsupported Q4M_PF_MS=%s; using 4\n", e);
+        }
+        if (const char* e = std::getenv("Q4M_PF_GU")) {
+            int tn, tk, sg;
+            if (std::sscanf(e, "%d,%d,%d", &tn, &tk, &sg) == 3 && (tn == 16 || tn == 32) && tk == 32 && sg == 4) {
+                p.gu3[1] = tn; p.gu3[2] = tk; p.gu3[3] = sg;
+            } else std::fprintf(stderr, "strata metal: unsupported Q4M_PF_GU=%s; using 16,32,4\n", e);
+        }
+        if (const char* e = std::getenv("Q4M_PF_DN")) {
+            int tn, tk, sg;
+            if (std::sscanf(e, "%d,%d,%d", &tn, &tk, &sg) == 3 && tk == 32 &&
+                ((tn == 32 && sg == 4) || (p.ms == 4 && tn == 32 && sg == 2) || (p.ms == 2 && tn == 64 && sg == 2))) {
+                p.dn3[1] = tn; p.dn3[2] = tk; p.dn3[3] = sg;
+            } else std::fprintf(stderr, "strata metal: unsupported Q4M_PF_DN=%s; using 32,32,4\n", e);
+        }
+        if (lmm_ < 0) {
+            const auto L = strata_metal::lib_q4m_mm();
+            lmm_ = cx_->compile(L.files, L.prelude);
+        }
+    }
     const size_t MT = (size_t) C;
     p.maxrows = C * TOPK + nexp_ * p.TM;
     p.nblk_max = (C * TOPK + 1023) / 1024;
@@ -3441,7 +3479,18 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.logits = F32(MT * nexp_); p.ids = AB(4 * MT * TOPK); p.wts = F32(MT * TOPK);
         p.bcnt = AB(4 * (size_t) p.nblk_max * nexp_); p.boff = AB(4 * (size_t) p.nblk_max * nexp_);
         p.eoff = AB(4 * nexp_); p.tiles = AB(8 * (mr / p.TM + 1)); p.meta = AB(64);
-        p.stok = AB(4 * mr); p.sw = F32(mr); p.pos = AB(4 * MT * TOPK); p.XS = F16(mr * N); p.HS = F16(mr * NFF);
+        p.stok = AB(4 * mr); p.sw = F32(mr); p.pos = AB(4 * MT * TOPK);
+        p.XS = F16(mr * N * (p.sxhl ? 2 : 1)); p.HS = F16(mr * NFF * (p.sxhl ? 2 : 1));
+        if (sx_on_) {
+            p.sx_xr = F32(MT * N);
+            if (p.sxmm) p.GU = F32(mr * NFF);
+            else {
+                p.sx_gu = F32(MT * TOPK * 2 * NFF);
+                p.sx_act = F32(MT * TOPK * NFF);
+                p.sx_ye = F32(MT * TOPK * N);
+                p.sx_g = AB(4 * (776 + MT * TOPK));
+            }
+        }
         p.YE = F32(mr * N); p.yr = F32(MT * N); p.gsh = F32(MT * NFF); p.ush = F32(MT * NFF); p.hh = F16(MT * NFF);
         p.ys = F32(MT * N); p.sgv = F32(MT);
         if (had_on_) p.mixr = F32(MT * N);
@@ -3465,7 +3514,9 @@ bool Window::prompt_gemm_init(std::string& err) {
     make();
     pg_ = pg.release();
     std::fprintf(stderr, "strata metal: prompts on the matrix units in chunks of %d (experts %s, QSA %s, matmul2d layout %s; "
-                         "%.2f GB of buffers%s)\n", C, p.gu_v3 ? "v3" : "v2", p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
+                         "%.2f GB of buffers%s)\n", C,
+                 sx_on_ ? (p.sxmm ? "native .strata matrix" : "native .strata pairs") : (p.gu_v3 ? "v3" : "v2"),
+                 p.flash ? "flash" : "v1", p.k4 ? "K4" : "other",
                  need / 1e9, stream_ ? ", in the expert arena while a prompt runs" : "");
     (void) err;
     return true;
@@ -3535,12 +3586,17 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                    uint32_t perm = 0) {
         PgDq a{(uint32_t) n_in, (uint32_t) n_out, (uint32_t) ref::row_bytes(type, n_in), perm};
         D(PP(p.lib, "dq_f16_" + std::to_string(type)), {mtl::Arg::B(src, off), mtl::Arg::B(out, out_off), mtl::Arg::V(a)},
-          (n_in / pg_unit(type) + 63) / 64, n_out, 64);
+          (n_in / (sx_on_ ? pc_unit_of(type) : pg_unit(type)) + 63) / 64, n_out, 64);
     };
     auto dq = [&](const gguf::Tensor& t, const mtl::Buffer& out, size_t out_off = 0, uint32_t perm = 0) {
         const int n_in = (int) t.shape[0], n_out = t.shape.size() > 1 ? (int) t.shape[1] : 1;
         if (hc_q8_ && q8off_.count(t.name)) dqb(Q8_, q8off_.at(t.name), ref::Q8_0, n_in, n_out, out, out_off, perm);
         else dqb(W_, t.offset, t.type, n_in, n_out, out, out_off, perm);
+        if (rot_ && pc_rotated(t.name)) {
+            const uint32_t nk = (uint32_t) n_in;
+            D(PP(lsx_, "q4m_unrot_f16"), {mtl::Arg::B(out, out_off), mtl::Arg::V(nk)},
+              (uint32_t) ((n_in / 128 + 3) / 4), (uint32_t) n_out, 128);
+        }
     };
     auto act16 = [&](const mtl::Buffer& x, const mtl::Buffer& xh, size_t n) {
         const uint32_t nn = (uint32_t) n;
@@ -3667,6 +3723,83 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         gemm(p.mixh, p.Wr, p.logits, T, nexp_, N);
         const uint32_t nt = (uint32_t) T;
         D(PP(p.lib, "route_topk"), {mtl::Arg::B(p.logits), mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::V(nt), mtl::Arg::V((uint32_t) nexp_)}, (T + 7) / 8, 1, 256);
+        if (sx_on_) {
+            // Native routed experts: dispatch the same FWHT, matrix/pair and weighted-combine kernels
+            // as pc_chunk, instead of fetching the dummy GGUF expert tensors from the streaming arena.
+            struct SxArgs { int32_t layer_base, topk, n_embd, n_ff, n_tok, sxd; } sa{l * nexp_, TOPK, N, NFF, T, 1};
+            const uint32_t npair = (uint32_t) T * TOPK;
+            const int nn = N;
+            D(PP(lsx_, "q4m_fwht128"), {mtl::Arg::B(p.mixed), mtl::Arg::B(p.sx_xr), mtl::Arg::V(nn)}, (uint32_t) ((N / 128 + 3) / 4), (uint32_t) T, 128);
+            if (p.sxmm) {
+                // the matrix-unit chunk: moe_mm.metal's plan (ragged tiles of one expert), the FWHT'd rows gathered as fp16, S_K gate/up (q4m_mm_gu),
+                // the S_xd division + FWHT-128 of the activation (q4m_mm_act), S_K down (q4m_mm_dn), then mm_combine's weighted sum into yr
+                const int nent = T * TOPK, nblk = (nent + 1023) / 1024;
+                PgPlan pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, (uint32_t) p.ms, (uint32_t) nblk,
+                                (uint32_t) moe_grid_x(NFF, p.gu3[1], p.gu3[3]), (uint32_t) moe_grid_x(N, p.dn3[1], p.dn3[3])};
+                const uint32_t nclr = (uint32_t) p.maxrows;
+                D(PP(p.lib, "mm_clear"), {mtl::Arg::B(p.stok), mtl::Arg::V(nclr)}, (p.maxrows + 255) / 256, 1, 256);
+                D(PP(p.lib, "mm_hist"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                D(PP(p.lib, "mm_scan6"), {mtl::Arg::B(p.bcnt), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff), mtl::Arg::B(p.tiles), mtl::Arg::B(p.meta),
+                                          mtl::Arg::V(pa)}, 1, 1, nexp_);
+                D(PP(p.lib, "mm_place"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.wts), mtl::Arg::B(p.boff), mtl::Arg::B(p.eoff), mtl::Arg::B(p.stok),
+                                          mtl::Arg::B(p.sw), mtl::Arg::B(p.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                struct QmArgs { int32_t layer_base, n_embd, n_ff, hl; } qa{l * nexp_, N, NFF, p.sxhl ? p.maxrows : 0};
+                {
+                    mtl::Dispatch g;
+                    g.p = PP(lmm_, "q4m_mm_gather");
+                    g.args = {mtl::Arg::B(p.sx_xr), mtl::Arg::B(p.stok), mtl::Arg::B(p.XS), mtl::Arg::V(qa)};
+                    g.tg[0] = 256;
+                    g.indirect = &p.meta;
+                    g.ind_off = 8 * 4;
+                    push(ds, g);
+                }
+                auto tl4 = [](const char* what, const int* t, int ms) { return std::string(what) + std::to_string(ms) + "_" + std::to_string(t[1]) + "_" + std::to_string(t[2]) + "_" + std::to_string(t[3]); };
+                {
+                    mtl::Dispatch gu;
+                    const std::string fn = tl4("q4m_mm_gu_", p.gu3, p.ms);
+                    gu.p = PP(lmm_, fn);
+                    gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(p.XS), mtl::Arg::B(p.GU), mtl::Arg::B(p.tiles), mtl::Arg::V(qa)};
+                    gu.tg[0] = 32 * p.gu3[3];
+                    gu.indirect = &p.meta;
+                    gu.ind_off = 2 * 4;
+                    push(ds, gu);
+                }
+                {
+                    mtl::Dispatch ac;
+                    ac.p = PP(lmm_, "q4m_mm_act");
+                    ac.args = {mtl::Arg::B(p.GU), mtl::Arg::B(p.HS), mtl::Arg::V(qa)};
+                    ac.tg[0] = 32 * (NFF / 128);
+                    ac.indirect = &p.meta;
+                    ac.ind_off = 8 * 4;
+                    push(ds, ac);
+                }
+                {
+                    mtl::Dispatch dn;
+                    const std::string fn = tl4("q4m_mm_dn_", p.dn3, p.ms);
+                    dn.p = PP(lmm_, fn);
+                    dn.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(p.HS), mtl::Arg::B(p.YE), mtl::Arg::B(p.tiles), mtl::Arg::V(qa)};
+                    dn.tg[0] = 32 * p.dn3[3];
+                    dn.indirect = &p.meta;
+                    dn.ind_off = 5 * 4;
+                    push(ds, dn);
+                }
+                const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
+                D(PP(p.lib, "mm_combine"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.yr), mtl::Arg::V(ca)}, (T * N + 255) / 256, 1, 256);
+            } else {
+                // the pairs grouped by expert: counts, offsets, order; then each expert's weights are decoded once for 8 pairs at a time
+                D(PP(lsx_, "q4m_g_clear"), {mtl::Arg::B(p.sx_g)}, 4, 1, 256);
+                D(PP(lsx_, "q4m_g_hist"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.sx_g), mtl::Arg::V(sa)}, (npair + 255) / 256, 1, 256);
+                D(PP(lsx_, "q4m_g_scan"), {mtl::Arg::B(p.sx_g)}, 1, 1, 256);
+                D(PP(lsx_, "q4m_g_scatter"), {mtl::Arg::B(p.ids), mtl::Arg::B(p.sx_g), mtl::Arg::V(sa)}, (npair + 255) / 256, 1, 256);
+                D(PP(lsx_, "q4m_moe_gu_t"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(p.sx_g), mtl::Arg::B(p.sx_xr), mtl::Arg::B(p.sx_gu), mtl::Arg::V(sa)},
+                  (uint32_t) ((2 * NFF + 3) / 4), (uint32_t) nexp_, 128);
+                D(PP(lsx_, "q4m_moe_act"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(p.ids), mtl::Arg::B(p.sx_gu), mtl::Arg::B(p.sx_act), mtl::Arg::V(sa)},
+                  npair, 1, (uint32_t) (32 * (NFF / 128)));
+                D(PP(lsx_, "q4m_moe_dn_t"), {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(p.sx_g), mtl::Arg::B(p.sx_act), mtl::Arg::B(p.sx_ye), mtl::Arg::V(sa)},
+                  (uint32_t) ((N + 3) / 4), (uint32_t) nexp_, 128);
+                D(PP(lsx_, "q4m_wsum"), {mtl::Arg::B(p.sx_ye), mtl::Arg::B(p.wts), mtl::Arg::B(p.yr), mtl::Arg::V(sa)}, (uint32_t) ((T * N + 255) / 256), 1, 256);
+            }
+        } else {
         const int nent = T * TOPK, nblk = (nent + 1023) / 1024;
         // this layer's tiles and the grid x each one is dispatched over, computed together (src/moe_tiles.h): the
         // tile is the layer's own quant type's, so a K-quant layer's gate/up grid is 640 / 16 and not 640 / 64
@@ -3738,6 +3871,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         const uint32_t ca[4] = {(uint32_t) T, N, TOPK, 0};
         D(PP(p.lib, "mm_combine"), {mtl::Arg::B(p.YE), mtl::Arg::B(p.pos), mtl::Arg::B(p.sw), mtl::Arg::B(p.yr), mtl::Arg::V(ca)},
           (T * N + 255) / 256, 1, 256);
+        }   // ordinary GGUF routed experts
         gemm(p.mixh, p.Wshg, p.gsh, T, NFF, N);
         gemm(p.mixh, p.Wshu, p.ush, T, NFF, N);
         const uint32_t nh = (uint32_t) T * NFF;
@@ -3796,7 +3930,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             std::fprintf(stderr, "strata metal: #879 chunk start: cleared %zu non-finite words from the running GDN state\n", sbad);
     }
     const double t0 = now_ms();
-    if (stream_) {
+    if (stream_ && !sx_on_) {
         seg_T_ = T;
         cut_ids_ = p.ids.as<int32_t>();
         cx_->run_graph_seg(ds, cuts, [](void* u, int s) { ((Window*) u)->at_cut(s); }, this);
