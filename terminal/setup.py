@@ -10034,6 +10034,8 @@ def intel_control_setup(a) -> int:
     step(1, "checking this computer")
     family = a.family or "qwen"
     kind = "inkling" if family in INKLING_FAMILIES else "hy4" if family in HY4_FAMILIES else "qwen4" if family in QWEN4_FAMILIES else "qwen"
+    if kind == "qwen4" and sys.platform.startswith("win") and not intel_app.route_here(kind):             # Windows: Qwen4 runs on Arc Pro B70 / B65 (bmg-g31) only; every other Intel card keeps the 0.2.29 answer
+        fail("Qwen4-35B-A3B is not offered on Intel Arc cards in this release", "choose another model, or use a PC with an NVIDIA or AMD card (or a Mac)")
     if not intel_app.route_here(kind, model=a.model if kind == "qwen" else None, family=family if kind == "qwen" else None):
         fail("this model has no Intel Arc engine for this computer yet", "Linux runs every Intel route; Windows runs Qwen4-35B-A3B, Ling-3.2-Air, Inkling-2-Mini and the Qwen3.8-Flash-Next Coder IQ1_M, IQ2_XS and IQ3_S sizes; there is no Mac Intel engine")
     if family in HY4_FAMILIES or family in INKLING_FAMILIES or family in QWEN4_FAMILIES:
@@ -12878,6 +12880,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if mtp_mode == "auto" and not qwen4_fit.mtp_auto_on(vram_gib, unified, model, (gpu or {}).get("name"), backend):       # MTP Auto: on for a card of 6 GB or more and a unified pool, off below (qwen4_fit.MTP_AUTO_*)
         mtp_mode = "off"
         say("  " + qwen4_fit.mtp_auto_note(vram_gib, (gpu or {}).get("name"), model, backend))
+    elif mtp_mode == "on" and backend == "sycl" and not unified and qwen4_fit.sycl_drafter_unfit(model, vram_gib, "mtp"):          # Intel Arc: a draft layer asked for by name that does not fit the card changes the answers: off
+        mtp_mode = "off"
+        say("  " + qwen4_fit.SYCL_NOFIT_NOTE)
     if model in qwen4_family.BUILDS and (vision or mtp_mode != "off") and not (qwen4_family.vision_ready(model, backend) and qwen4_family.mtp_ready(model, backend)):
         if not qwen4_family.vision_ready(model, backend):         # a .strata build on the standalone host: the engine takes neither --vision nor --mtp yet (it would exit 2): no flag, no key, no file
             vision = False

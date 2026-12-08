@@ -2009,6 +2009,22 @@ def qwen4_auto_plain(backend: str | None, model_name: str | None, vram_mib: floa
         return False
 
 
+QWEN4_SYCL_NOFIT = "the draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers"
+
+
+def qwen4_sycl_nofit(backend: str | None, model_name: str | None, vram_mib: float | None, drafter: str) -> bool:
+    """Intel Arc only: a drafter the person NAMED (MTP or DFlash2) is not started for a Qwen4 build that does not fit the card with that drafter (qwen4_fit.sycl_drafter_unfit; the verify with a drafter is not
+    lossless there: GATE-INTEL 2026-12-08).  The start is plain + lookup, as Auto.  Unknown video memory: False (what it did before).  Never raises."""
+    if str(backend or "").strip().lower() != "sycl" or not vram_mib:
+        return False
+    try:
+        from strata_control import qwen4_family, qwen4_fit
+        build = qwen4_family.build_of_model_name(model_name)
+        return build is not None and qwen4_fit.sycl_drafter_unfit(build, float(vram_mib) / 1024.0, "dflash2" if drafter == "dflash2" else "mtp")
+    except Exception:                                      # noqa: BLE001
+        return False
+
+
 def intel_plain(backend: str | None, model_name: str | None) -> bool:
     """Does Auto mean no drafter for this model on this engine (INTEL_PLAIN_BY_DEFAULT): the SYCL engine, one of INTEL_PLAIN_PACKS, on a platform of INTEL_PLAIN_PLATFORMS."""
     return bool(INTEL_PLAIN_BY_DEFAULT and str(backend or "").strip().lower() == "sycl" and _host_platform().startswith(INTEL_PLAIN_PLATFORMS)
@@ -2025,6 +2041,8 @@ def choice_of(mode: Any, *, model_name: str | None = None, family: str | None = 
     asked = normalize(mode)
     if asked == "off":
         return "off"
+    if asked in ("mtp", "dflash2") and pack is None and is_qwen4_model(model_name, family, args=args) and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
+        return "off"                                          # Intel Arc, the build does not fit the card with that drafter: plain + lookup (QWEN4_SYCL_NOFIT)
     if asked == "mtp":
         return "mtp"
     if pack is None and is_qwen4_model(model_name, family, args=args):
@@ -2064,6 +2082,8 @@ def decide(mode: Any, *, klass: str = "other", model_name: str | None = None, fa
         return Decision(asked, "off")
     if pack is None and is_qwen4_model(model_name, family, args=args):
         have_mtp = mtp_here is not False
+        if asked in ("mtp", "dflash2") and qwen4_sycl_nofit(backend, model_name, vram_mib, asked):
+            return Decision(asked, "off", QWEN4_SYCL_NOFIT)       # Intel Arc: the build does not fit the card with that drafter: plain + lookup, and the person is told
         if asked != "dflash2":
             if asked == "auto" and qwen4_auto_plain(backend, model_name, vram_mib):
                 return Decision(asked, "off", QWEN4_PLAIN)
@@ -2358,6 +2378,10 @@ def apply(cfg: dict[str, Any], *, klass: str = "other", data_dir: str | Path | N
             # "mtp": false: the server's own draft-layer step takes the layer out (and says so); "drafting": "off" alone: taken out here
             cfg["args"] = strip_draft_flags(args) if cfg.get("mtp") is False else strip_mtp_flags(strip_draft_flags(args))
             return Decision(asked, "off")
+        if asked in ("mtp", "dflash2") and is_qwen4_model(name, family, args=args, cfg=cfg) and qwen4_sycl_nofit(backend, name, vram_mib, asked):
+            cfg["mtp"] = False                                    # Intel Arc: the build does not fit the card with the drafter the person named: plain + lookup, never a drafter that changes the answers
+            cfg["args"] = strip_mtp_flags(strip_draft_flags(args))
+            return Decision(asked, "off", QWEN4_SYCL_NOFIT)
         if asked == "dflash2" and is_qwen4_model(name, family, args=args, cfg=cfg):
             data = Path(data_dir) if data_dir else (data_dir_of(args) or default_data_dir())
             tier = is_qwen4_strata_tier(name, args=args, cfg=cfg, backend=backend)

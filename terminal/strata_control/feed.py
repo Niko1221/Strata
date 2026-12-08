@@ -729,6 +729,11 @@ def gfx_covers(archs, present: list[str], main: str = "") -> bool:
     return any(str(a).split(":", 1)[0].lower() in have for a in archs)
 
 
+#: Control 0.1.78 (the Intel engine update): the Windows SYCL packages of this version and newer are built ahead of time for the architectures in their `archs` (bmg-g31) and have no SPIR-V fallback, so
+#: a Windows PC whose Intel GPUs are none of those is not offered them and stays on the older package (0.1.74).  Rows older than this are judged as before (no arch rule for SYCL).  Linux rows say "intel-arc" (JIT): no rule.
+SYCL_WINDOWS_ARCH_GATED_FROM = "0.1.78"
+
+
 def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
     """Why `pkg` cannot run on the machine `hardware` describes; empty when it fits. `hardware` is what
     `updater.detect_hardware()` returns: platform, backend, nvidia driver, cuda archs, gfx names, runtime version."""
@@ -752,6 +757,11 @@ def engine_fit_reasons(pkg: EnginePackage, hardware: dict) -> list[str]:
         skipped = sorted({str(g).split(":", 1)[0].lower() for g in hardware["gfx"]} - set(counted))
         reasons.append(f"{pkg.label} has code for {', '.join(pkg.archs)}, this PC's GPU is {', '.join(counted)}"
                        + (f" (the integrated {', '.join(skipped)} next to it is not what the model runs on)" if skipped else ""))
+    here = [str(a) for a in (hardware.get("intel_archs") or [])]
+    built = [a for a in pkg.archs if a.startswith(("bmg-", "acm-"))]
+    if (pkg.backend == "sycl" and pkg.platform.startswith("windows") and here and built and ec._version_key(pkg.version) >= ec._version_key(SYCL_WINDOWS_ARCH_GATED_FROM)
+            and not any(a in built for a in here)):
+        reasons.append(f"{pkg.label} has code for {', '.join(built)}, this PC's Intel GPU is {', '.join(here)}")      # a Windows Intel PC with no card the package was built for keeps the older package
     need, have = pkg.min_driver.get("nvidia"), hardware.get("nvidia_driver")
     if pkg.backend == "cuda" and need and have and ec._version_key(have) < ec._version_key(need):
         reasons.append(f"{pkg.label} needs NVIDIA driver {need} or newer, this PC has {have}")
