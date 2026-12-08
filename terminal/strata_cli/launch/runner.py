@@ -535,6 +535,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     never more than the table's number."""
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
+        if str(backend or "").lower() == "sycl":
+            return 1                                         # Intel Arc (both .strata and GGUF): single-slot decode avoids multi-slot KV/GDN VRAM pressure on 8..32 GB cards
         from strata_control import qwen4_family
         build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
         if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
@@ -2236,7 +2238,7 @@ class Runner:
             from strata_control import intel_app
             s = self.s
             fd = self.catalog.tables()[1].get(s.family or "", {})
-            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4()} if self.is_native_strata_family() else fd)
+            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4(), "qwen4": self.is_qwen4()} if self.is_native_strata_family() else fd)
             return bool(intel_app.route_here(kind, model=str(s.model) if kind == "qwen" else None, family=str(s.family) if kind == "qwen" else None))
         except Exception:                                    # noqa: BLE001
             return False

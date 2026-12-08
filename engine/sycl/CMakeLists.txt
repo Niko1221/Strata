@@ -71,11 +71,22 @@ if(STRATA_SYCL_SPIN_MAX)
   add_compile_definitions(STRATA_SYCL_SPIN_MAX=${STRATA_SYCL_SPIN_MAX}u)
 endif()
 set(_sycl_flags -fsycl)
-if(STRATA_SYCL_AOT MATCHES "^(bmg|lnl)")
-  add_compile_definitions(STRATA_XMX_SG16=1)   # the grouped XMX kernels on sub-group 16, joint_matrix 8x16x16 (Xe2)
-elseif(STRATA_SYCL_AOT MATCHES "^pvc")
-  add_compile_definitions(STRATA_NO_DG2_XMX=1)   # the grouped XMX kernels (sub-group 8, 8x8x16) do not compile for Xe2 / Xe-HPC
+set(_sycl_aot_devs "${STRATA_SYCL_AOT}")
+set(_sycl_with_spir64 OFF)
+if(_sycl_aot_devs MATCHES "(^|,)spir64(,|$)")
+  set(_sycl_with_spir64 ON)
+  string(REGEX REPLACE "(^|,)spir64" "" _sycl_aot_devs "${_sycl_aot_devs}")
+  string(REGEX REPLACE "^,|,+$" "" _sycl_aot_devs "${_sycl_aot_devs}")
 endif()
+if(_sycl_aot_devs MATCHES "^(bmg|lnl)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(acm|dg2)")
+  add_compile_definitions(STRATA_XMX_SG16=1)   # pure Xe2 AOT: SG16 joint_matrix 8x16x16 + ESIMD DPAS only
+elseif(_sycl_aot_devs MATCHES "^(acm|dg2)" AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(bmg|lnl)")
+  add_compile_definitions(STRATA_XMX_SG8_ONLY=1)   # pure Alchemist AOT: SG8 joint_matrix 8x8x16 only
+elseif(_sycl_aot_devs MATCHES "^pvc")
+  add_compile_definitions(STRATA_NO_DG2_XMX=1)   # Xe-HPC
+endif()
+# When _sycl_aot_devs is empty (SPIR-V universal build) or includes spir64 (+ AOT), BOTH SG16 (Xe2) and SG8 (Alchemist)
+# per-kernel modules are compiled and dispatched at run time via strata::intel_gpu_gen().
 # The fused int8 DPAS expert kernels (src/prefill/esimd_moe.dp.cpp, ESIMD, s8 8x16x32).  AUTO: built for the JIT build and for an AOT build of
 # Xe2 (bmg, lnl); stubs for an AOT build of any other device.  OFF: stubs everywhere, available() is false and the prompt's experts take the
 # grouped XMX path instead (slower prompts on Battlemage, same answers).  #3219: IGC 2.36.3 (Compute Runtime 26.22.38646.4, in an old
@@ -89,18 +100,25 @@ endif()
 set(_i8_esimd ON)
 if(STRATA_SYCL_I8_ESIMD STREQUAL "OFF")
   set(_i8_esimd OFF)
-elseif(STRATA_SYCL_I8_ESIMD STREQUAL "AUTO" AND STRATA_SYCL_AOT AND NOT STRATA_SYCL_AOT MATCHES "^(bmg|lnl)")
-  set(_i8_esimd OFF)   # 151-b70: DPAS s8 8x16x32 is Xe2-only: no AOT build for Alchemist / Xe-HPC
+elseif(STRATA_SYCL_I8_ESIMD STREQUAL "AUTO" AND _sycl_aot_devs AND NOT _sycl_with_spir64 AND NOT _sycl_aot_devs MATCHES "(bmg|lnl)")
+  set(_i8_esimd OFF)   # 151-b70: DPAS s8 8x16x32 is Xe2-only: no AOT build for pure Alchemist / Xe-HPC
 endif()
 if(NOT _i8_esimd)
   add_compile_definitions(STRATA_I8_NO_ESIMD=1)
   message(STATUS "Strata SYCL: the fused int8 ESIMD expert kernels are off (STRATA_SYCL_I8_ESIMD=${STRATA_SYCL_I8_ESIMD}): stubs, the XMX path serves the prompt's experts")
 endif()
-if(STRATA_SYCL_AOT)
-  list(APPEND _sycl_flags -fsycl-targets=spir64_gen)
-  # the divide/sqrt rounding option (below) must reach ocloc here: an AOT build has no spir64 backend to take it
-  set(_sycl_link -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen
-      "-device ${STRATA_SYCL_AOT} -options -cl-fp32-correctly-rounded-divide-sqrt")
+if(_sycl_aot_devs)
+  if(_sycl_with_spir64)
+    list(APPEND _sycl_flags -fsycl-targets=spir64_gen,spir64)
+    set(_sycl_link -fsycl -fsycl-targets=spir64_gen,spir64
+        -Xsycl-target-backend=spir64_gen "-device ${_sycl_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt"
+        -Xsycl-target-backend=spir64 "-cl-fp32-correctly-rounded-divide-sqrt -ze-opt-greater-than-4GB-buffer-required")
+  else()
+    list(APPEND _sycl_flags -fsycl-targets=spir64_gen)
+    # the divide/sqrt rounding option (below) must reach ocloc here: an AOT build has no spir64 backend to take it
+    set(_sycl_link -fsycl -fsycl-targets=spir64_gen -Xsycl-target-backend=spir64_gen
+        "-device ${_sycl_aot_devs} -options -cl-fp32-correctly-rounded-divide-sqrt")
+  endif()
 else()
   set(_sycl_link -fsycl)
 endif()
@@ -109,7 +127,7 @@ endif()
 # properly; measured: quantize_act_parity goes from 303k mismatches to byte-exact. (Same as
 # SYCL_PROGRAM_COMPILE_OPTIONS=-cl-fp32-correctly-rounded-divide-sqrt at run time.) The AOT build passes it to
 # ocloc above; without that the 303k mismatches came back on 2026-09-30, unnoticed since the AOT switch.
-if(NOT STRATA_SYCL_AOT)
+if(NOT _sycl_aot_devs)
   # The JIT build is the Alchemist (Arc A-series) build. There IGC turns a kernel's pointer arguments into surface
   # accesses with a 32-bit offset from the allocation's base, so a kernel misreads bytes more than 4 GiB into an
   # allocation while copies of the same bytes are right. Measured on an Arc A770 (Coder IQ1_M, 4.46 GiB expert cache):
@@ -136,6 +154,10 @@ list(APPEND _sycl_link -fsycl-device-code-split=per_kernel)
 list(APPEND _sycl_flags -fsycl-device-code-split=per_kernel)
 add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${_sycl_flags}>" -fp-model=precise -Wno-unused-parameter
                     -Wno-unused-variable -Wno-deprecated-declarations)
+if(WIN32)
+  set_property(SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/iq_kernels.dp.cpp
+               APPEND PROPERTY COMPILE_OPTIONS /fp:precise /clang:-ffp-contract=off)
+endif()
 add_link_options(${_sycl_link})
 
 # --- source resolution: the migrated copy when there is one, the original otherwise -------------------------------
@@ -285,8 +307,10 @@ if(STRATA_WITH_LOOP_BUILD)   # q4_lite only: the generic engine sources name the
 endif()
 strata_resolve(_kernels ${_kernel_files} src/kernels/ngram.cpp src/ngram/ple_reader.cpp src/platform/direct_file.cpp)
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_xmx.dp.cpp)   # port-only: the XMX prompt attention
-list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp)   # port-only: the int8 DPAS (ESIMD) prompt attention
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_union.dp.cpp) # port-only: the same over 8-query selection unions
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_esimd.dp.cpp) # port-only: the int8 DPAS (ESIMD) prompt attention
 list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/weight_permute.dp.cpp)
+list(APPEND _kernels ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/ep_kernels.dp.cpp)            # port-only: expert parallelism over two cards (#3273)
 add_library(strata_kernels STATIC ${_kernels})
 target_include_directories(strata_kernels PRIVATE ${STRATA_ROOT}/third_party/ggml)
 target_link_libraries(strata_kernels PUBLIC strata_core)
@@ -329,25 +353,57 @@ else()
 endif()
 target_link_libraries(strata_prefill PUBLIC strata_engine)
 
-# Optional TLA data movement for exact FP32 sparse prompt attention on B70.
-# A caller-provided header checkout avoids adding a download to default builds.
-option(STRATA_SYCL_TLA_ATTN "Build opt-in TLA FP32 prompt attention for B70" OFF)
+# AUTO checks the build target and the local headers on every configure.
+# STRATA_SYCL_TLA_DIR overrides the local sycl-tla directory when present.
+# At run time, TLA prompt attention remains strictly opt-in behind STRATA_SYCL_TLA_ATTN=1.
+get_property(_tla_attn_type CACHE STRATA_SYCL_TLA_ATTN PROPERTY TYPE)
+if(_tla_attn_type STREQUAL "BOOL")
+  get_property(_tla_attn_help CACHE STRATA_SYCL_TLA_ATTN PROPERTY HELPSTRING)
+  if(STRATA_SYCL_TLA_ATTN)
+    set(_tla_attn_value ON)
+  elseif(_tla_attn_help STREQUAL "Build opt-in TLA FP32 prompt attention for B70")
+    set(_tla_attn_value AUTO)
+  else()
+    set(_tla_attn_value OFF)
+  endif()
+  set(STRATA_SYCL_TLA_ATTN "${_tla_attn_value}" CACHE STRING "Battlemage FP32 TLA prompt attention: AUTO, ON or OFF" FORCE)
+endif()
+set(STRATA_SYCL_TLA_ATTN "AUTO" CACHE STRING "Battlemage FP32 TLA prompt attention: AUTO, ON or OFF")
+set_property(CACHE STRATA_SYCL_TLA_ATTN PROPERTY STRINGS AUTO ON OFF)
+set(_tla_default_dir "${STRATA_ROOT}/third_party/sycl-tla")
 set(STRATA_SYCL_TLA_DIR "" CACHE PATH "sycl-tla checkout containing include/cute/tensor.hpp")
-if(STRATA_SYCL_TLA_ATTN)
-  if(NOT STRATA_SYCL_AOT STREQUAL "bmg-g31")
-    message(FATAL_ERROR "STRATA_SYCL_TLA_ATTN requires STRATA_SYCL_AOT=bmg-g31")
+set(_tla_attn_dir "${STRATA_SYCL_TLA_DIR}")
+if(NOT _tla_attn_dir)
+  set(_tla_attn_dir "${_tla_default_dir}")
+endif()
+if(NOT STRATA_SYCL_TLA_ATTN MATCHES "^(AUTO|ON|OFF)$")
+  message(FATAL_ERROR "STRATA_SYCL_TLA_ATTN must be AUTO, ON or OFF")
+endif()
+set(_tla_attn_enabled OFF)
+if(NOT STRATA_SYCL_TLA_ATTN STREQUAL "OFF")
+  set(_tla_missing "")
+  foreach(_header IN ITEMS cute/tensor.hpp cute/atom/copy_traits_xe_2d.hpp)
+    if(NOT _tla_attn_dir OR NOT EXISTS "${_tla_attn_dir}/include/${_header}")
+      list(APPEND _tla_missing "${_header} under STRATA_SYCL_TLA_DIR/include")
+    endif()
+  endforeach()
+  if(_tla_missing)
+    list(JOIN _tla_missing ", " _tla_reason)
+    if(STRATA_SYCL_TLA_ATTN STREQUAL "ON")
+      message(FATAL_ERROR "Cannot enable TLA prompt attention: missing ${_tla_reason}")
+    endif()
+  elseif(NOT _sycl_aot_devs OR _sycl_aot_devs MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$")
+    set(_tla_attn_enabled ON)
+  elseif(STRATA_SYCL_TLA_ATTN STREQUAL "ON")
+    message(FATAL_ERROR "TLA prompt attention requires a portable or Battlemage build")
   endif()
-  if(NOT EXISTS "${STRATA_SYCL_TLA_DIR}/include/cute/tensor.hpp" OR
-     NOT EXISTS "${STRATA_SYCL_TLA_DIR}/include/cute/atom/copy_traits_xe_2d.hpp")
-    message(FATAL_ERROR "STRATA_SYCL_TLA_DIR must name a sycl-tla header checkout")
-  endif()
-  if(NOT STRATA_ZE_LOADER)
-    message(FATAL_ERROR "STRATA_SYCL_TLA_ATTN requires Level Zero")
-  endif()
+endif()
+message(STATUS "Strata SYCL: Battlemage TLA prompt attention: ${_tla_attn_enabled}")
+if(_tla_attn_enabled)
   set(_tla_attn ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cuda/qsa_prompt_attn_tla.dp.cpp)
   target_sources(strata_kernels PRIVATE ${_tla_attn})
   set_property(SOURCE ${_tla_attn} APPEND PROPERTY COMPILE_OPTIONS
-    "-isystem" "${STRATA_SYCL_TLA_DIR}/include")
+    "-isystem" "${_tla_attn_dir}/include")
   set_property(SOURCE ${_tla_attn} APPEND PROPERTY COMPILE_DEFINITIONS
     CUTLASS_ENABLE_SYCL SYCL_INTEL_TARGET CUTLASS_ENABLE_HEADERS_ONLY)
   target_compile_definitions(strata_prefill PRIVATE STRATA_SYCL_TLA_ATTN=1)
@@ -367,7 +423,7 @@ if(NOT _expert_tla_dir)
   set(_expert_tla_dir "${STRATA_ROOT}/third_party/sycl-tla")
 endif()
 set(_expert_tla_enabled OFF)
-if(NOT _expert_tla_mode STREQUAL "OFF" AND STRATA_ZE_LOADER AND (NOT STRATA_SYCL_AOT OR STRATA_SYCL_AOT MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$"))
+if(NOT _expert_tla_mode STREQUAL "OFF" AND STRATA_ZE_LOADER AND (NOT _sycl_aot_devs OR _sycl_aot_devs MATCHES "^bmg-g(21|31)(,bmg-g(21|31))*$"))
   set(_expert_tla_enabled ON)
   foreach(_header IN ITEMS cute/layout.hpp cute/numeric/numeric_types.hpp cute/util/type_traits.hpp
                            cute/arch/mma_xe_legacy.hpp cute/arch/copy_xe_legacy_builtin.hpp)
@@ -387,6 +443,9 @@ if(_expert_tla_enabled)
   set_property(SOURCE ${_expert_gu} APPEND PROPERTY COMPILE_OPTIONS "-isystem" "${_expert_tla_dir}/include")
   set_property(SOURCE ${_expert_gu} APPEND PROPERTY COMPILE_DEFINITIONS
     CUTLASS_ENABLE_SYCL SYCL_INTEL_TARGET CUTLASS_ENABLE_HEADERS_ONLY CUTLASS_SYCL_BUILTIN_ENABLE)
+  if(_sycl_aot_devs MATCHES "bmg-g31")
+    set_property(SOURCE ${_expert_gu} APPEND PROPERTY COMPILE_DEFINITIONS STRATA_SYCL_TLA_AOT=1)
+  endif()
   target_compile_definitions(strata_prefill PRIVATE STRATA_HAS_TLA_EXPERT_GU=1)
 endif()
 message(STATUS "Strata SYCL: Battlemage TLA routed experts: ${_expert_tla_enabled}")
@@ -431,6 +490,10 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   # Host-only: a GPU wait on the host that runs out fails its window (window_wait.hpp; #5160). --legacy replays the old
   # protocol (a wait that runs out just returns) and must fail.
   find_package(Threads REQUIRED)
+  add_executable(aux_cpus_test ${STRATA_ROOT}/tests/platform/aux_cpus_test.cpp)
+  target_include_directories(aux_cpus_test PRIVATE ${STRATA_ROOT}/include)
+  target_link_libraries(aux_cpus_test PRIVATE strata_core Threads::Threads)
+  add_test(NAME aux_cpus_test COMMAND aux_cpus_test)
   add_executable(window_wait_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/window_wait_test.cpp)
   target_include_directories(window_wait_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   target_link_libraries(window_wait_test PRIVATE Threads::Threads)
@@ -504,7 +567,7 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     set_tests_properties(bmg_gate_up_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   foreach(p IN ITEMS dequant_s2 s2_gemv shared_expert gr gdn s2_gemv_q8 sampler rope quantize_act router_top10
-                     s_gemv elementwise bf16_gemv s_gemv_q8k qsa kv_q8 kv_stream kv_q4 cvec)
+                     s_gemv elementwise bf16_gemv s_gemv_q8k qsa kv_q8 kv_stream kv_q4 cvec mmvq_kreg gr_q8 gr_fused)
     strata_resolve(_src src/kernels/${p}_parity.cpp)
     add_executable(${p}_parity ${_src})
     target_include_directories(${p}_parity PRIVATE ${STRATA_ROOT}/src/kernels)   # the oracle .inc fixtures
@@ -584,14 +647,27 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(native_grouped_parity ${_src})
   target_link_libraries(native_grouped_parity PRIVATE strata_kernels)
   add_test(NAME native_grouped_parity COMMAND native_grouped_parity)
+  # STRATA_IQ_DECODE_FAST: the cheaper IQ decodes in the grouped expert kernels against the current ones, bitwise
+  add_test(NAME native_grouped_parity_iq_decode COMMAND native_grouped_parity --iq)
   # 0.1.40 (#783): the batched verify-window kernels against the ones they replace, bitwise (synthetic, no model)
-  foreach(p IN ITEMS verify native_multi kv_steps resident_plan gr_multi)
+  foreach(p IN ITEMS verify native_multi kv_steps resident_plan gr_multi resident_plan_ep)   # resident_plan_ep: port-only (#3273)
     strata_resolve(_src src/kernels/${p}_parity.cpp)
     add_executable(${p}_parity ${_src})
     target_include_directories(${p}_parity PRIVATE ${STRATA_ROOT}/src/kernels)
     target_link_libraries(${p}_parity PRIVATE strata_kernels)
     add_test(NAME ${p}_parity COMMAND ${p}_parity)
   endforeach()
+  # the opt-in decode QSA paths (STRATA_BATCH_QSA_ATTN, STRATA_QSA_TOPK_SCAN, STRATA_QSA_SCORES_TRANSPOSED,
+  # STRATA_ATTN_MERGE_ACTIVE) against the default ones, bitwise
+  strata_resolve(_src src/kernels/qsa_verify_batch_parity.cpp)
+  add_executable(qsa_verify_batch_parity ${_src})
+  target_link_libraries(qsa_verify_batch_parity PRIVATE strata_kernels)
+  set(_qvb_ref ${CMAKE_CURRENT_BINARY_DIR}/qsa_verify_batch_ref.txt)
+  add_test(NAME qsa_verify_batch_parity COMMAND qsa_verify_batch_parity --selftest --write-ref ${_qvb_ref})
+  set_tests_properties(qsa_verify_batch_parity PROPERTIES FIXTURES_SETUP qsa_verify_batch_ref)
+  add_test(NAME qsa_verify_batch_parity_switches COMMAND qsa_verify_batch_parity --selftest --ref ${_qvb_ref})
+  set_tests_properties(qsa_verify_batch_parity_switches PROPERTIES FIXTURES_REQUIRED qsa_verify_batch_ref
+                       ENVIRONMENT "STRATA_QSA_TOPK_SCAN=1;STRATA_QSA_SCORES_TRANSPOSED=1;STRATA_ATTN_MERGE_ACTIVE=1")
   # not built here: qsa_topk_parity / qsa_topk_active_parity (the sm_90 thread-block-cluster QSA top-k has no SYCL
   # counterpart: the callers take the plain kernels), route_window_parity and fused_gr_bench (no migrated copy yet)
   # (upstream PR #413's gdn_rec_parity is an SM-holding NVIDIA bench - PTX timers, __nanosleep - not built here; the
@@ -608,6 +684,27 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(qsa_prompt_attn_parity ${_src})
   target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels)
   add_test(NAME qsa_prompt_attn_parity COMMAND qsa_prompt_attn_parity 8192 512 2)
+  if(_tla_attn_enabled)
+    target_compile_definitions(qsa_prompt_attn_parity PRIVATE STRATA_SYCL_TLA_ATTN=1)
+    add_test(NAME qsa_bmg_default_prefill_parity COMMAND ${CMAKE_COMMAND} -E env
+      STRATA_SYCL_TLA_ATTN=1 --unset=STRATA_PROMPT_ATTN_ESIMD --unset=STRATA_PROMPT_ATTN_XMX
+      $<TARGET_FILE:qsa_prompt_attn_parity> 8192 65 1 --bmg-default)
+    target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_prefill)
+    add_test(NAME qsa_bmg_tla_pipeline_parity COMMAND ${CMAKE_COMMAND} -E env
+      STRATA_SYCL_TLA_ATTN=1 --unset=STRATA_PROMPT_ATTN_ESIMD --unset=STRATA_PROMPT_ATTN_XMX
+      $<TARGET_FILE:qsa_prompt_attn_parity> 4099 257 1 --bmg-pipeline)
+    add_test(NAME qsa_bmg_tla_prefix_parity COMMAND ${CMAKE_COMMAND} -E env
+      STRATA_SYCL_TLA_ATTN=1 --unset=STRATA_PROMPT_ATTN_ESIMD --unset=STRATA_PROMPT_ATTN_XMX
+      $<TARGET_FILE:qsa_prompt_attn_parity> 1021 257 1 --bmg-pipeline)
+    set_tests_properties(qsa_bmg_default_prefill_parity qsa_bmg_tla_pipeline_parity
+                         qsa_bmg_tla_prefix_parity PROPERTIES SKIP_RETURN_CODE 77)
+  endif()
+  # port-only: the union-tile XMX prompt attention (STRATA_PROMPT_ATTN_UNION=1) against the FP32 kernel and FP64, then
+  # the time of both; skipped (77) on a card other than Battlemage
+  add_executable(qsa_prompt_attn_union_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/qsa_prompt_attn_union_parity.cpp)
+  target_link_libraries(qsa_prompt_attn_union_parity PRIVATE strata_kernels)
+  add_test(NAME qsa_prompt_attn_union_parity COMMAND qsa_prompt_attn_union_parity --selftest)
+  set_tests_properties(qsa_prompt_attn_union_parity PROPERTIES SKIP_RETURN_CODE 77)
   # the hybrid K8V4 KV test (upstream 0.1.27) passes its appends, gathers and attention here and fails only its
   # last step, the same tensor-core prompt kernel. Built, not registered, until that kernel is ported.
   strata_resolve(_src src/kernels/kv_hybrid_parity.cpp)
@@ -616,6 +713,9 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_link_libraries(kv_hybrid_parity PRIVATE strata_kernels)
   add_executable(dequant_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/dequant_bench.cpp)   # prompt-path expert dequant timing + output hash
   target_link_libraries(dequant_bench PRIVATE strata_kernels)
+  # prompt QSA selection per stage (block scores: the warp kernel and the opt-in STRATA_SELECT_XMX=1 XMX one, then top-k)
+  add_executable(qsa_select_bench ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/qsa_select_bench.cpp)
+  target_link_libraries(qsa_select_bench PRIVATE strata_kernels)
   add_executable(iq2xxs_fused_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/iq2xxs_fused_parity.cpp)
   target_link_libraries(iq2xxs_fused_parity PRIVATE strata_kernels)
   add_test(NAME iq2xxs_fused_parity COMMAND ${CMAKE_COMMAND} -E env
@@ -637,7 +737,7 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   target_include_directories(short_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME short_cache_test COMMAND short_cache_test)
   add_executable(spin_bound_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/spin_bound_test.cpp)   # the choice of the device-spin bound (CPU, no device)
-  target_include_directories(spin_bound_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(spin_bound_test PRIVATE strata_includes)
   add_test(NAME spin_bound_test COMMAND spin_bound_test)
   add_executable(verify_env_test ${CMAKE_CURRENT_SOURCE_DIR}/src/core/verify_env_test.cpp)   # #6250: NO_HOST=1 alone gets the device plan (CPU, no device)
   target_include_directories(verify_env_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -689,6 +789,24 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
   add_executable(esimd_moe_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_moe_parity.cpp)   # 151-b70: fused int8 expert products vs dequant+oneMKL and FP64
   target_link_libraries(esimd_moe_parity PRIVATE strata_kernels strata_prefill)
   add_test(NAME esimd_moe_parity COMMAND esimd_moe_parity 60 8 2)   # 151-b70: skips (exit 0) on a device without the s8 8x16x32 DPAS
+  foreach(down_type IN ITEMS 20 42)
+    add_test(NAME esimd_moe_iq2xxs_${down_type} COMMAND esimd_moe_parity 60 8 2 1 16 ${down_type})
+    set_tests_properties(esimd_moe_iq2xxs_${down_type} PROPERTIES
+      ENVIRONMENT "STRATA_SYCL_IQ2_XXS_I8=1;SYCL_CACHE_PERSISTENT=0"
+      SKIP_REGULAR_EXPRESSION "SKIP \\(no ESIMD")
+  endforeach()
+  add_executable(esimd_iq2xxs_optin_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_iq2xxs_optin_test.cpp)
+  target_link_libraries(esimd_iq2xxs_optin_test PRIVATE strata_prefill)
+  add_test(NAME esimd_iq2xxs_unset COMMAND ${CMAKE_COMMAND} -E env --unset=STRATA_SYCL_IQ2_XXS_I8 $<TARGET_FILE:esimd_iq2xxs_optin_test> 0)
+  foreach(value IN ITEMS 0 false 01 11 1)
+    if(value STREQUAL "1")
+      set(expected 1)
+    else()
+      set(expected 0)
+    endif()
+    add_test(NAME esimd_iq2xxs_flag_${value} COMMAND esimd_iq2xxs_optin_test ${expected})
+    set_tests_properties(esimd_iq2xxs_flag_${value} PROPERTIES ENVIRONMENT "STRATA_SYCL_IQ2_XXS_I8=${value}")
+  endforeach()
   add_executable(esimd_moe_mode_test ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/esimd_moe_mode_test.cpp)   # 151-b70: the default choice of the expert chain (no GPU)
   target_include_directories(esimd_moe_mode_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
   add_test(NAME esimd_moe_mode_test COMMAND esimd_moe_mode_test)
@@ -725,12 +843,19 @@ if(STRATA_SYCL_PARITY)   # (the option is declared above, next to STRATA_OWN_CPU
     # Gyro (APR) trellis experts on real GGUF tensors: tq_sycl_parity <pack> <model.gguf> [layer ...]
     add_executable(tq_sycl_parity ${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/tq_sycl_parity.cpp)
     target_include_directories(tq_sycl_parity PRIVATE ${STRATA_ROOT}/third_party/ggml)
-    target_compile_options(tq_sycl_parity PRIVATE -ffp-contract=off)
+    if(WIN32)
+      target_compile_options(tq_sycl_parity PRIVATE /fp:precise /clang:-ffp-contract=off)
+    else()
+      target_compile_options(tq_sycl_parity PRIVATE -ffp-contract=off)
+    endif()
     target_link_libraries(tq_sycl_parity PRIVATE strata_engine strata_kernels strata_kernels_cpu)
     # random trellis codes (every bit pattern is valid): the GPU kernels against a host replay of their own arithmetic, bit for bit,
     # the prompt-path dequantizers against the fp16 codebook, and the Hadamard rotations against the CPU's
     add_test(NAME tq_sycl_parity_synthetic COMMAND tq_sycl_parity --synthetic 145/146 144/144 144/146 145/144)
     add_test(NAME tq_sycl_parity_synthetic_hadamard COMMAND tq_sycl_parity --synthetic --hadamard 145/146 144/144)
+    # Gyro-L's pair trellis: the three layer pairs its file uses (TQP5, TQP6, TQP7 for gate/up and down) and one mixed pair
+    add_test(NAME tq_sycl_parity_synthetic_tqp COMMAND tq_sycl_parity --synthetic 147/147 148/148 149/149 148/149)
+    add_test(NAME tq_sycl_parity_synthetic_tqp_hadamard COMMAND tq_sycl_parity --synthetic --hadamard 147/147 149/149)
     # MODEL-UPDATE: the CPU pool's expert rows per format against the RAM bandwidth (as the top-level build's)
     add_executable(kq_cpu_bench ${STRATA_ROOT}/src/kernels/cpu/kq_cpu_bench.cpp)
     target_link_libraries(kq_cpu_bench PRIVATE strata_kernels_cpu)

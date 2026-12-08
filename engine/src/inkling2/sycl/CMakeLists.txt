@@ -16,7 +16,7 @@ target_include_directories(strata_inkling_sycl PRIVATE
 
 set(STRATA_SYCL_TARGETS "spir64,intel_gpu_acm_g10,intel_gpu_bmg_g21,intel_gpu_bmg_g31"
     CACHE STRING "SYCL AOT/JIT targets for Intel Arc Alchemist + Battlemage")
-option(STRATA_SYCL_NO_ONEMKL "Build Intel Arc SYCL with zero oneMKL linkage (native SG16 joint_matrix XMX)" OFF)
+option(STRATA_SYCL_NO_ONEMKL "Build Intel Arc SYCL with zero oneMKL linkage (native SG16 joint_matrix XMX)" ON)
 
 if(MSVC OR WIN32)
   target_compile_options(strata_inkling_sycl PRIVATE /fsycl /O2 /clang:-fno-fast-math "-fsycl-targets=${STRATA_SYCL_TARGETS}")

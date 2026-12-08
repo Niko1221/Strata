@@ -1,0 +1,111 @@
+"""Intel Arc Auto drafter rule (INT-0178, REVIEW-INTEL B1): on sycl Auto = the draft layer (MTP) only for a GSQ-RCO build or Compact / Balanced AND a discrete card that holds the whole build with
+the drafter (qwen4_fit.vram_need_gib(build, DEFAULT_CONTEXT, mtp=True) for a tier, the quant's vram_min_gib for a GSQ-RCO build); every UD build, Ultra, a card that does not hold it, a shared-memory iGPU and
+a card that cannot be read start plain + lookup.  MTP and DFlash2 by name stay selectable.  CUDA, HIP and Metal are unchanged."""
+from __future__ import annotations
+
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from strata_control import drafting, qwen4_family as F, qwen4_fit  # noqa: E402
+
+
+def name(build):
+    return "qwen4-35b-a3b-" + build.lower()
+
+
+class SyclAutoRule(unittest.TestCase):
+    def test_the_numbers_come_from_the_fit_table(self):
+        for b in ("Compact", "Balanced"):
+            self.assertEqual(qwen4_fit.sycl_auto_mtp_need_gib(b), qwen4_fit.vram_need_gib(b, qwen4_fit.DEFAULT_CONTEXT, mtp=True, kv="int8"))
+        for b in F.GSQ_BUILDS:
+            self.assertEqual(qwen4_fit.sycl_auto_mtp_need_gib(b), qwen4_fit.gguf_vram_min_gib(b))
+        for b in ("Ultra", *[g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS], "nonsense", None):
+            self.assertIsNone(qwen4_fit.sycl_auto_mtp_need_gib(b), b)
+
+    def test_ud_builds_and_ultra_are_plain_on_every_card(self):
+        for b in ("Ultra", *[g for g in F.GGUF_BUILDS if g not in F.GSQ_BUILDS]):
+            for vram in (6.0, 8.0, 16.0, 24.0, 32.0, 48.0, 96.0):
+                self.assertFalse(qwen4_fit.mtp_auto_on(vram, False, b, None, "sycl"), (b, vram))
+                self.assertTrue(drafting.qwen4_auto_plain("sycl", name(b), vram * 1024.0), (b, vram))
+                self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=vram * 1024.0), "off", (b, vram))
+
+    def test_tiers_and_gsq_need_the_whole_build_on_the_card(self):
+        for b in ("Compact", "Balanced", *F.GSQ_BUILDS):
+            need = qwen4_fit.sycl_auto_mtp_need_gib(b)
+            self.assertFalse(qwen4_fit.mtp_auto_on(need - 0.5, False, b, None, "sycl"), b)
+            self.assertTrue(drafting.qwen4_auto_plain("sycl", name(b), (need - 0.5) * 1024.0), b)
+            self.assertTrue(qwen4_fit.mtp_auto_on(need + 0.5, False, b, None, "sycl"), b)
+            self.assertFalse(drafting.qwen4_auto_plain("sycl", name(b), (need + 0.5) * 1024.0), b)
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=(need + 0.5) * 1024.0), "mtp", b)
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=(need - 0.5) * 1024.0), "off", b)
+
+    def test_an_8_gb_card_and_a_card_nobody_can_read_are_plain(self):
+        for b in ("Compact", "GSQ-RCO-IQ2_S"):
+            self.assertFalse(qwen4_fit.mtp_auto_on(8.0, False, b, None, "sycl"))
+            self.assertFalse(qwen4_fit.mtp_auto_on(None, False, b, None, "sycl"))
+            self.assertTrue(drafting.qwen4_auto_plain("sycl", name(b), None))
+            self.assertEqual(drafting.choice_of("auto", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=None), "off")
+
+    def test_a_shared_memory_igpu_is_plain(self):
+        for b in ("Compact", "Balanced", "GSQ-RCO-IQ3_S"):
+            self.assertFalse(qwen4_fit.mtp_auto_on(None, True, b, None, "sycl"))
+            self.assertFalse(qwen4_fit.mtp_auto_on(64.0, True, b, None, "sycl"))
+
+    def test_by_name_the_drafter_still_starts(self):
+        for b in ("UD-Q4_K_XL", "Ultra", "Compact"):
+            self.assertEqual(drafting.choice_of("mtp", model_name=name(b), family="qwen4-35b-a3b", backend="sycl", archs=[], vram_mib=8 * 1024.0), "mtp", b)
+        self.assertEqual(qwen4_fit.mtp_mode_resolved("on", 8.0, False, "Ultra", None, "sycl"), "on")
+        self.assertEqual(qwen4_fit.mtp_mode_resolved("auto", 8.0, False, "UD-Q4_K_XL", None, "sycl"), "off")
+        self.assertEqual(qwen4_fit.mtp_mode_resolved("auto", 48.0, False, "GSQ-RCO-IQ3_S", None, "sycl"), "auto")
+        self.assertIn("plain decoding", qwen4_fit.mtp_auto_note(8.0, None, "Compact", "sycl"))
+
+    def test_cuda_hip_and_metal_are_unchanged(self):
+        # the same answers as before the Intel rule: a unified pool is on, a discrete card of 6 GB or more is on, Ultra is off only on a CUDA card that does not hold it
+        for be in ("cuda", "hip", "metal", None):
+            self.assertTrue(qwen4_fit.mtp_auto_on(None, True, "UD-Q4_K_XL", None, be))
+            self.assertTrue(qwen4_fit.mtp_auto_on(8.0, False, "UD-Q4_K_XL", None, be))
+            self.assertFalse(qwen4_fit.mtp_auto_on(4.0, False, "Compact", None, be))
+            self.assertTrue(qwen4_fit.mtp_auto_on(16.0, False, "GSQ-RCO-IQ2_S", None, be))
+        self.assertFalse(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "cuda"))
+        self.assertTrue(qwen4_fit.mtp_auto_on(16.0, False, "Ultra", None, "hip"))
+        for be in ("cuda", "hip", "metal"):
+            for b in ("UD-Q4_K_XL", "Compact", "GSQ-RCO-IQ2_S"):
+                self.assertFalse(drafting.qwen4_auto_plain(be, name(b), 24 * 1024.0), (be, b))
+            self.assertFalse(drafting.qwen4_auto_plain(be, name("UD-Q4_K_XL"), None))
+        self.assertTrue(drafting.qwen4_auto_plain("cuda", name("Ultra"), 16 * 1024.0))
+        self.assertFalse(drafting.qwen4_auto_plain("cuda", name("Ultra"), 48 * 1024.0))
+
+
+class Q2KXLisIntelOnly(unittest.TestCase):
+    def test_hidden_everywhere_but_sycl(self):
+        for be in ("cuda", "hip", "metal", None):
+            self.assertIsNotNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", be), be)
+            self.assertNotIn("GSQ-RCO-Q2_K_XL", F.offered_builds(be))
+        self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", "sycl"))
+        self.assertIn("GSQ-RCO-Q2_K_XL", F.offered_builds("sycl"))
+
+    def test_the_0_2_29_app_never_sees_it(self):
+        import os
+        from unittest import mock
+        with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": "0.2.29"}):
+            self.assertIn("needs Strata app", F.gsq_hidden("GSQ-RCO-Q2_K_XL", "sycl") or "")
+            self.assertNotIn("GSQ-RCO-Q2_K_XL", F.offered_builds("sycl"))
+            self.assertIsNone(F.gsq_hidden("GSQ-RCO-IQ2_S", "sycl"))              # the three older GSQ builds are shown to the 0.2.29 app as before
+        with mock.patch.dict(os.environ, {"STRATA_APP_VERSION": "0.2.30"}):
+            self.assertIsNone(F.gsq_hidden("GSQ-RCO-Q2_K_XL", "sycl"))
+
+    def test_the_three_older_rows_are_v0_2_29s(self):
+        for b in ("GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S"):
+            row = F.GGUF_QUANTS[b]
+            self.assertEqual(row["revision"], "57c1c9fe6aeb68330d48cbe970f17e514896ba88")
+            self.assertIn("offset", row["mtp_patch"])
+            self.assertEqual(row["backends"], ("cuda", "hip", "sycl"))
+        self.assertNotIn("mtp_patch", F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"])
+        self.assertEqual(F.GGUF_QUANTS["GSQ-RCO-Q2_K_XL"]["backends"], ("sycl",))
+
+
+if __name__ == "__main__":
+    unittest.main()

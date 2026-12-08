@@ -5,7 +5,9 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <numeric>
 
 namespace strata::q4lite {
 
@@ -14,6 +16,93 @@ constexpr size_t kAlign = 256;
 constexpr size_t kStage = 64ull << 20;
 inline size_t align_up(size_t n, size_t a = kAlign) { return (n + a - 1) / a * a; }
 std::string cuda_err(cudaError_t e, const std::string& what) { return what + ": " + cudaGetErrorString(e); }
+
+struct StrpRank {
+    std::vector<uint32_t> order;
+    std::vector<float> p_hit;
+    std::string how;
+};
+
+StrpRank compute_expert_order(const Q4File& f, const std::string& mode) {
+    const int L = f.cfg().n_layers, E = f.cfg().n_exp;
+    const size_t n = static_cast<size_t>(L) * E;
+    StrpRank res;
+    res.p_hit.assign(n, static_cast<float>(f.cfg().top_k) / static_cast<float>(std::max(1, E)));
+
+    if (mode == "id") {
+        res.order.resize(n);
+        std::iota(res.order.begin(), res.order.end(), 0u);
+        res.how = "expert id order";
+        return res;
+    }
+
+    if (const TensorInfo* t = f.man().find("sq.expert_profile_strp")) {
+        std::vector<uint8_t> v;
+        std::string err;
+        if (f.read_tensor(*t, 1, v, err) && v.size() >= 8 && std::memcmp(v.data(), "STRP", 4) == 0) {
+            uint32_t cnt = 0;
+            std::memcpy(&cnt, v.data() + 4, 4);
+            if (cnt == n && v.size() == 8 + static_cast<size_t>(cnt) * 16) {
+                struct Rec { float score; uint32_t k; };
+                std::vector<Rec> r(n);
+                std::vector<uint8_t> seen(n, 0);
+                bool ok = true;
+                for (size_t i = 0; i < n; ++i) {
+                    const uint8_t* p = v.data() + 8 + i * 16;
+                    uint16_t il = 0, eid = 0;
+                    float ph = 0.0f, sc = 0.0f;
+                    uint32_t bytes = 0;
+                    std::memcpy(&il, p, 2);
+                    std::memcpy(&eid, p + 2, 2);
+                    std::memcpy(&ph, p + 4, 4);
+                    std::memcpy(&sc, p + 8, 4);
+                    std::memcpy(&bytes, p + 12, 4);
+                    if (il >= L || eid >= E) { ok = false; break; }
+                    const uint32_t k = static_cast<uint32_t>(il) * E + eid;
+                    if (seen[k] || bytes != f.expert(il, eid).body_bytes) { ok = false; break; }
+                    seen[k] = 1;
+                    res.p_hit[k] = ph;
+                    r[i] = {sc, k};
+                }
+                if (ok) {
+                    std::stable_sort(r.begin(), r.end(), [](const Rec& a, const Rec& b) { return a.score > b.score; });
+                    res.order.resize(n);
+                    for (size_t i = 0; i < n; ++i) res.order[i] = r[i].k;
+                    res.how = "STRP profile";
+                    return res;
+                }
+            }
+        }
+    }
+
+    if (const TensorInfo* t = f.man().find("sq.rank_map")) {
+        std::vector<uint8_t> v;
+        std::string err;
+        if (f.read_tensor(*t, 1, v, err) && v.size() == n * 2) {
+            const uint16_t* rm = reinterpret_cast<const uint16_t*>(v.data());
+            res.order.clear();
+            res.order.reserve(n);
+            bool ok = true;
+            for (int r = 0; r < E && ok; ++r) {
+                for (int il = 0; il < L; ++il) {
+                    const int eid = rm[static_cast<size_t>(il) * E + r];
+                    if (eid < 0 || eid >= E) { ok = false; break; }
+                    res.order.push_back(static_cast<uint32_t>(il) * E + eid);
+                }
+            }
+            if (ok && res.order.size() == n) {
+                res.how = "rank map";
+                return res;
+            }
+        }
+    }
+
+    res.order.resize(n);
+    std::iota(res.order.begin(), res.order.end(), 0u);
+    res.how = "expert id order (no usable profile)";
+    return res;
+}
+
 }  // namespace
 
 struct LoaderImpl {
@@ -22,13 +111,26 @@ struct LoaderImpl {
     const LoadOptions& opt;
     std::string& err;
     bool dry = true;
+    bool do_pack = true;
+    bool embed_host_active = false;
     size_t cursor = 0;
     uint8_t* stage = nullptr;
+    uint8_t* d_repack_tmp = nullptr;
     uint64_t verify_fail = 0;
 
-    LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e) : m(mm), f(ff), opt(o), err(e) {}
+    LoaderImpl(GpuModel& mm, const Q4File& ff, const LoadOptions& o, std::string& e)
+        : m(mm), f(ff), opt(o), err(e) {
+#if defined(STRATA_USE_SYCL)
+        const char* pf = std::getenv("STRATA_Q4_PACK_FORCE");
+        do_pack = opt.pack_in_place && (std::getenv("STRATA_Q4_NO_PACK") == nullptr) && !(pf && pf[0] == '0');
+#else
+        do_pack = false;
+#endif
+        embed_host_active = opt.embed_on_host;
+    }
 
     size_t slot(size_t bytes) { const size_t at = cursor; cursor += align_up(bytes); return at; }
+    uint8_t* dev_mut(size_t at) const { return dry ? nullptr : m.arena_ + at; }
     const uint8_t* dev(size_t at) const { return dry ? nullptr : m.arena_ + at; }
 
     bool put_bytes(size_t at, const void* host, size_t n) {
@@ -74,14 +176,53 @@ struct LoaderImpl {
         return ok;
     }
 
-    // S_K matrix [rows, cols]
-    bool mat(const std::string& name, int rows, int cols, DevMat& out) {
+    // S_K matrix [rows, cols]; when keep_raw is false and do_pack is true on SYCL, repacks directly into (qp, ep)
+    // inside the trunk arena (eliminating ~1.66 GiB of duplicate unpacked S8_K/S6_K VRAM).
+    bool mat(const std::string& name, int rows, int cols, DevMat& out, bool keep_raw = false) {
         const TensorInfo* t = find(name);
         if (!t || !shape_is(*t, {rows, cols})) return false;
         if (!ling32::fmt_is_sk(t->fmt)) { err = "tensor " + name + " is not an S_K matrix (" + t->fmt_str + ")"; return false; }
         if (cols % 256) { err = "tensor " + name + ": cols not a multiple of 256"; return false; }
         const int code = ling32::fmt_sk_code(t->fmt);
-        if (t->bytes != static_cast<uint64_t>(rows) * (cols / 256) * sk_bytes(code)) { err = "tensor " + name + ": byte count"; return false; }
+        const size_t row_raw = static_cast<size_t>(cols / 256) * sk_bytes(code);
+        if (t->bytes != static_cast<uint64_t>(rows) * row_raw) { err = "tensor " + name + ": byte count"; return false; }
+
+#if defined(STRATA_USE_SYCL)
+        if (!keep_raw && do_pack && (code == 8 || code == 6) && (cols % 64 == 0)) {
+            const size_t qb = static_cast<size_t>(rows) * cols;
+            const size_t eb = static_cast<size_t>(rows) * (cols / 64) * 4;
+            const size_t q_at = slot(qb);
+            const size_t e_at = slot(eb);
+            if (!dry) {
+                int8_t* q_dst = reinterpret_cast<int8_t*>(dev_mut(q_at));
+                float* e_dst = reinterpret_cast<float*>(dev_mut(e_at));
+                const uint64_t base = f.section_offset(1) + t->off;
+                const int batch_rows = std::max(1, static_cast<int>(kStage / row_raw));
+                for (int r0 = 0; r0 < rows; r0 += batch_rows) {
+                    const int nr = std::min(batch_rows, rows - r0);
+                    const size_t nb = static_cast<size_t>(nr) * row_raw;
+                    if (!f.reader().read_at(base + static_cast<uint64_t>(r0) * row_raw, stage, nb, err)) return false;
+                    cudaError_t ce = cudaMemcpy(d_repack_tmp, stage, nb, cudaMemcpyHostToDevice);
+                    if (ce != cudaSuccess) { err = cuda_err(ce, "cudaMemcpy H2D (repack)"); return false; }
+                    gpu::repack_sk_s8(d_repack_tmp, code, nr, cols,
+                                      q_dst + static_cast<size_t>(r0) * cols,
+                                      e_dst + static_cast<size_t>(r0) * (cols / 64), nullptr);
+                    cudaDeviceSynchronize();
+                }
+                out.p = nullptr;
+                out.qp = q_dst;
+                out.ep = e_dst;
+                m.packed_bytes += align_up(qb) + align_up(eb);
+            }
+            out.code = code;
+            out.rows = rows;
+            out.cols = cols;
+            m.trunk_bytes += align_up(qb) + align_up(eb);
+            return true;
+        }
+#else
+        (void)keep_raw;
+#endif
         const size_t at = slot(t->bytes);
         if (!upload_raw(*t, 1, at)) return false;
         out.p = dev(at);
@@ -92,7 +233,6 @@ struct LoaderImpl {
         return true;
     }
 
-    // float32 vector / matrix on the device (F32 as is; BF16 / F16 / S_K widened on the host).  shape (optional): checked when non-empty.
     bool f32(const std::string& name, int64_t numel, const float*& out) {
         const TensorInfo* t = find(name);
         if (!t) return false;
@@ -122,19 +262,25 @@ struct LoaderImpl {
         const int D = c.D;
         const std::string lm = "model.language_model.";
         if (!mat("lm_head.weight", c.V, D, m.head)) return false;
-        if (opt.embed_on_host) {
+        if (embed_host_active) {
             const TensorInfo* t = find(lm + "embed_tokens.weight");
             if (!t) return false;
             if (!dry) {
-                void* hp = nullptr;
-                cudaError_t e = cudaMallocHost(&hp, static_cast<size_t>(t->bytes));
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (embed_tokens)"); return false; }
-                m.h_embed_buf_ = static_cast<uint8_t*>(hp);
-                if (!f.read_tensor(*t, 1, hp, err)) return false;
+                if (!m.h_embed_buf_) {
+                    err = "internal: h_embed_buf_ not preallocated";
+                    return false;
+                }
+                if (!f.read_tensor(*t, 1, m.h_embed_buf_, err)) return false;
                 m.h_embed = m.h_embed_buf_;
+#if defined(STRATA_USE_SYCL)
+                // SYCL USM host memory is directly readable by device kernels (embed_s8k fetches only N rows over PCIe).
+                m.embed.p = m.h_embed_buf_;
+#endif
             }
-            m.embed.code = 8; m.embed.rows = c.V; m.embed.cols = D;
-        } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed)) {
+            m.embed.code = ling32::fmt_sk_code(t->fmt);
+            m.embed.rows = c.V;
+            m.embed.cols = D;
+        } else if (!mat(lm + "embed_tokens.weight", c.V, D, m.embed, /*keep_raw=*/true)) {
             return false;
         }
         if (m.embed.code != 8) { err = "embed_tokens is not S8_K"; return false; }
@@ -181,7 +327,6 @@ struct LoaderImpl {
         return true;
     }
 
-    // Section 4 -> one device block (chunked reads through the staging buffer)
     bool experts() {
         const uint64_t total = f.section_bytes(4), base = f.section_offset(4);
         cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&m.sec4_), static_cast<size_t>(total));
@@ -204,29 +349,65 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
     cfg = f.cfg();
     if (cudaSetDevice(opt.device) != cudaSuccess) { err = "cudaSetDevice failed"; return false; }
     LoaderImpl L(*this, f, opt, err);
-    // pass 1: size
+
+    // Pre-allocate pinned USM host buffer for embed_tokens if requested; gracefully fall back to VRAM if host pinning fails.
+    if (L.embed_host_active) {
+        const TensorInfo* te = f.man().find("model.language_model.embed_tokens.weight");
+        if (!te) { err = "the file has no tensor model.language_model.embed_tokens.weight"; return false; }
+        void* hp = nullptr;
+        if (cudaMallocHost(&hp, static_cast<size_t>(te->bytes)) == cudaSuccess && hp) {
+            h_embed_buf_ = static_cast<uint8_t*>(hp);
+        } else {
+            std::fprintf(stderr, "q4lite: note: pinned host allocation for embed_tokens (%llu MiB) unavailable; keeping embed_tokens in VRAM\n",
+                         static_cast<unsigned long long>(te->bytes >> 20));
+            L.embed_host_active = false;
+        }
+    }
+
+    // Pass 1: compute trunk arena size
     L.dry = true;
     if (!L.trunk()) return false;
     arena_size_ = align_up(L.cursor);
     trunk_bytes = 0;
+    packed_bytes = 0;
     layers.clear();
+
     size_t freeb = 0, totalb = 0;
     cudaMemGetInfo(&freeb, &totalb);
+#if defined(STRATA_USE_SYCL)
+    const uint64_t min_vram_need = arena_size_ + opt.reserve_bytes + (L.do_pack ? kStage : 0);
+    if (min_vram_need > freeb) {
+        err = "not enough device memory for trunk + reserve: need " + std::to_string(min_vram_need >> 20) +
+              " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + reserve " + std::to_string(opt.reserve_bytes >> 20) +
+              "), free " + std::to_string(freeb >> 20) + " MiB";
+        return false;
+    }
+#else
     const uint64_t need = arena_size_ + (opt.load_experts ? f.section_bytes(4) : 0) + opt.reserve_bytes;
     if (need > freeb) {
         err = "not enough device memory: need " + std::to_string(need >> 20) + " MiB (trunk " + std::to_string(arena_size_ >> 20) + " + experts " +
               std::to_string((opt.load_experts ? f.section_bytes(4) : 0) >> 20) + " + reserve), free " + std::to_string(freeb >> 20) + " MiB";
         return false;
     }
+#endif
+
     cudaError_t e = cudaMalloc(reinterpret_cast<void**>(&arena_), arena_size_);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (trunk arena)"); return false; }
     void* st = nullptr;
     e = cudaMallocHost(&st, kStage);
     if (e != cudaSuccess) { err = cuda_err(e, "cudaMallocHost (stage)"); return false; }
     L.stage = static_cast<uint8_t*>(st);
+#if defined(STRATA_USE_SYCL)
+    if (L.do_pack) {
+        e = cudaMalloc(reinterpret_cast<void**>(&L.d_repack_tmp), kStage);
+        if (e != cudaSuccess) { err = cuda_err(e, "cudaMalloc (repack stage)"); cudaFreeHost(st); return false; }
+    }
+#endif
     L.dry = false;
     L.cursor = 0;
-    if (!L.trunk()) { cudaFreeHost(st); return false; }
+    const bool trunk_ok = L.trunk();
+    if (L.d_repack_tmp) { cudaFree(L.d_repack_tmp); L.d_repack_tmp = nullptr; }
+    if (!trunk_ok) { cudaFreeHost(st); return false; }
     if (L.verify_fail) { err = std::to_string(L.verify_fail) + " tensor chunks differ after upload"; cudaFreeHost(st); return false; }
 
     // Upload sq.e8p_tables from Section 1 if present in manifest (2048 B E8 lattice codebook)
@@ -250,11 +431,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         experts.resize(n);
         std::vector<const uint8_t*> slabs(n, nullptr);
 #if defined(STRATA_USE_SYCL)
-        // Allocate Section 4 in <= 2 GiB expert-aligned chunks on SYCL / Level Zero so no single USM buffer
-        // exceeds 4 GiB (avoids 32-bit stateful surface wrap and >20 GiB 2 MiB page-alias driver issues on B70).
-        struct ExpLoc { uint64_t off, bytes; size_t k; };
-        std::vector<ExpLoc> order;
-        order.reserve(n);
+        const uint64_t total_exp_bytes = f.section_bytes(4);
+        std::vector<uint64_t> file_off(n, 0);
+        uint64_t check_sum = 0;
         for (int il = 0; il < cfg.n_layers; ++il) {
             for (int eid = 0; eid < cfg.n_exp; ++eid) {
                 const auto& en = f.expert(il, eid);
@@ -266,43 +445,180 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 d.body_bytes = static_cast<int>(en.body_bytes);
                 const size_t k = static_cast<size_t>(il) * cfg.n_exp + eid;
                 experts[k] = d;
+                file_off[k] = en.body_offset;
+                check_sum += en.body_bytes;
                 min_code = std::min({min_code, d.gu_code, d.dn_code});
                 has_code[d.gu_code & 15] = has_code[d.dn_code & 15] = true;
-                order.push_back({en.body_offset, en.body_bytes, k});
             }
         }
-        std::sort(order.begin(), order.end(), [](const ExpLoc& a, const ExpLoc& b) { return a.off < b.off; });
-        constexpr uint64_t kMaxChunk = 2ull << 30;
+        if (check_sum != total_exp_bytes) {
+            err = "expert directory bytes do not match Section 4";
+            cudaFreeHost(st);
+            return false;
+        }
+
+        // Query live remaining VRAM after trunk allocation
+        size_t free_after_trunk = 0, tot_now = 0;
+        cudaMemGetInfo(&free_after_trunk, &tot_now);
+        // Leave extra 32 MiB margin for d_experts + slab_tab_ + alignment
+        const uint64_t table_margin = 32ull << 20;
+        uint64_t auto_budget = (free_after_trunk > opt.reserve_bytes + table_margin)
+                               ? (free_after_trunk - opt.reserve_bytes - table_margin)
+                               : 0;
+        uint64_t vram_budget = auto_budget;
+        if (opt.expert_frac >= 0.0) {
+            vram_budget = std::min<uint64_t>(auto_budget, static_cast<uint64_t>(opt.expert_frac * static_cast<double>(total_exp_bytes)));
+        } else if (opt.vram_budget_bytes >= 0) {
+            vram_budget = std::min<uint64_t>(auto_budget, static_cast<uint64_t>(opt.vram_budget_bytes));
+        }
+
+        const StrpRank sr = compute_expert_order(f, opt.expert_order);
+        order_source = sr.how;
+        std::vector<uint8_t> in_vram(n, 0);
+        uint64_t planned_vram = 0;
+        if (vram_budget >= total_exp_bytes) {
+            std::fill(in_vram.begin(), in_vram.end(), 1);
+            planned_vram = total_exp_bytes;
+        } else {
+            for (uint32_t k : sr.order) {
+                const uint64_t b = static_cast<uint64_t>(experts[k].body_bytes);
+                if (planned_vram + b > vram_budget) continue;
+                in_vram[k] = 1;
+                planned_vram += b;
+            }
+        }
+
+        // Order all experts by file offset for sequential streaming reads, and pack VRAM experts into <= 512 MiB
+        // device chunks and host experts into <= 128 MiB USM pinned host chunks (safe on i915 8 GB GTT & WDDM).
+        std::vector<uint32_t> by_file(n);
+        std::iota(by_file.begin(), by_file.end(), 0u);
+        std::sort(by_file.begin(), by_file.end(), [&](uint32_t a, uint32_t b) { return file_off[a] < file_off[b]; });
+
+        constexpr size_t kVramChunkCap = 512ull << 20;
+        constexpr size_t kHostChunkCap = 128ull << 20;
+
+        uint8_t* cur_vchunk = nullptr;
+        size_t cur_voff = 0, cur_vcap = 0;
+        uint8_t* cur_hchunk = nullptr;
+        size_t cur_hoff = 0, cur_hcap = 0;
+
+        // Pre-compute total remaining VRAM/host bytes from each index so trailing chunks aren't over-allocated
+        std::vector<uint64_t> rem_vram(n + 1, 0), rem_host(n + 1, 0);
+        for (size_t idx = n; idx > 0; --idx) {
+            const uint32_t k = by_file[idx - 1];
+            const uint64_t b = align_up(static_cast<size_t>(experts[k].body_bytes), 64);
+            rem_vram[idx - 1] = rem_vram[idx] + (in_vram[k] ? b : 0);
+            rem_host[idx - 1] = rem_host[idx] + (in_vram[k] ? 0 : b);
+        }
+
+        std::vector<uint8_t*> host_dst(n, nullptr);
+        std::vector<uint8_t*> dev_dst(n, nullptr);
+        std::vector<int> vram_chunk_id(n, -1);
+        for (size_t idx = 0; idx < n; ++idx) {
+            const uint32_t k = by_file[idx];
+            const size_t eb = align_up(static_cast<size_t>(experts[k].body_bytes), 64);
+            if (in_vram[k]) {
+                if (!cur_vchunk || cur_voff + eb > cur_vcap) {
+                    const size_t alloc_sz = static_cast<size_t>(std::min<uint64_t>(kVramChunkCap, std::max<uint64_t>(eb, rem_vram[idx])));
+                    uint8_t* vp = nullptr;
+                    if (cudaMalloc(reinterpret_cast<void**>(&vp), alloc_sz) == cudaSuccess && vp) {
+                        sec4_chunks_.push_back(vp);
+                        cur_vchunk = vp;
+                        cur_voff = 0;
+                        cur_vcap = alloc_sz;
+                    } else {
+                        // Fail-soft: demote remaining overflow experts to pinned USM host memory instead of aborting load
+                        in_vram[k] = 0;
+                    }
+                }
+                if (in_vram[k]) {
+                    dev_dst[k] = cur_vchunk + cur_voff;
+                    vram_chunk_id[k] = static_cast<int>(sec4_chunks_.size()) - 1;
+                    slabs[k] = dev_dst[k];
+                    cur_voff += eb;
+                    expert_vram_bytes += experts[k].body_bytes;
+                    ++experts_vram;
+                    continue;
+                }
+            }
+            // Host USM pinned slab (<= 128 MiB per allocation)
+            if (!cur_hchunk || cur_hoff + eb > cur_hcap) {
+                const size_t alloc_sz = static_cast<size_t>(std::min<uint64_t>(kHostChunkCap, std::max<uint64_t>(eb, rem_host[idx] + eb)));
+                void* hp = nullptr;
+                e = cudaMallocHost(&hp, alloc_sz);
+                if (e != cudaSuccess || !hp) {
+                    err = cuda_err(e, ("cudaMallocHost (pinned USM expert slab " + std::to_string(alloc_sz >> 20) + " MiB)").c_str());
+                    cudaFreeHost(st);
+                    return false;
+                }
+                host_sec4_chunks_.push_back(hp);
+                cur_hchunk = static_cast<uint8_t*>(hp);
+                cur_hoff = 0;
+                cur_hcap = alloc_sz;
+            }
+            host_dst[k] = cur_hchunk + cur_hoff;
+            slabs[k] = host_dst[k];   // USM host pointer is directly readable on device
+            cur_hoff += eb;
+            expert_host_bytes += experts[k].body_bytes;
+            ++experts_host;
+        }
+
+        // Stream Section 4 sequentially in <= 64 MiB windows and scatter to VRAM / pinned USM host chunks
         const uint64_t s4_base = f.section_offset(4);
         size_t i0 = 0;
-        while (i0 < order.size()) {
-            const uint64_t c_off = order[i0].off;
-            uint64_t c_end = c_off;
+        while (i0 < n) {
+            const uint64_t w0 = file_off[by_file[i0]];
+            uint64_t w1 = w0;
             size_t i1 = i0;
-            while (i1 < order.size() && (order[i1].off + order[i1].bytes - c_off <= kMaxChunk || i1 == i0)) {
-                c_end = order[i1].off + order[i1].bytes;
+            while (i1 < n && file_off[by_file[i1]] == w1 && (w1 + experts[by_file[i1]].body_bytes - w0 <= kStage || i1 == i0)) {
+                w1 += experts[by_file[i1]].body_bytes;
                 ++i1;
             }
-            const uint64_t c_len = c_end - c_off;
-            uint8_t* c_ptr = nullptr;
-            e = cudaMalloc(reinterpret_cast<void**>(&c_ptr), static_cast<size_t>(c_len));
-            if (e != cudaSuccess) {
-                err = cuda_err(e, ("cudaMalloc (expert chunk " + std::to_string(c_len >> 20) + " MiB)").c_str());
+            if (!f.reader().read_at(s4_base + w0, L.stage, static_cast<size_t>(w1 - w0), err)) {
                 cudaFreeHost(st);
                 return false;
             }
-            sec4_chunks_.push_back(c_ptr);
-            for (uint64_t done = 0; done < c_len; done += kStage) {
-                const size_t nb = static_cast<size_t>(std::min<uint64_t>(kStage, c_len - done));
-                if (!f.reader().read_at(s4_base + c_off + done, L.stage, nb, err)) { cudaFreeHost(st); return false; }
-                e = cudaMemcpy(c_ptr + done, L.stage, nb, cudaMemcpyHostToDevice);
-                if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (expert chunk)"); cudaFreeHost(st); return false; }
+            size_t a = i0;
+            while (a < i1) {
+                const uint32_t k = by_file[a];
+                const size_t len0 = static_cast<size_t>(experts[k].body_bytes);
+                const uint8_t* src = L.stage + (file_off[k] - w0);
+                if (in_vram[k]) {
+                    // Coalesce contiguous VRAM destinations within the same VRAM chunk
+                    size_t b = a + 1;
+                    size_t run_src = len0;
+                    uint8_t* dst0 = dev_dst[k];
+                    uint8_t* expected_next = dst0 + align_up(len0, 64);
+                    if (align_up(len0, 64) == len0) {
+                        const int cid0 = vram_chunk_id[k];
+                        while (b < i1) {
+                            const uint32_t kb = by_file[b];
+                            const size_t lb = static_cast<size_t>(experts[kb].body_bytes);
+                            if (!in_vram[kb] || vram_chunk_id[kb] != cid0 || dev_dst[kb] != expected_next || align_up(lb, 64) != lb) break;
+                            run_src += lb;
+                            expected_next += lb;
+                            ++b;
+                        }
+                    }
+                    e = cudaMemcpy(dst0, src, run_src, cudaMemcpyHostToDevice);
+                    if (e != cudaSuccess) { err = cuda_err(e, "cudaMemcpy H2D (experts)"); cudaFreeHost(st); return false; }
+                    a = b;
+                } else {
+                    std::memcpy(host_dst[k], src, len0);
+                    ++a;
+                }
             }
-            for (size_t j = i0; j < i1; ++j) slabs[order[j].k] = c_ptr + (order[j].off - c_off);
-            expert_bytes += c_len;
             i0 = i1;
         }
-        d_sec4 = sec4_chunks_.empty() ? nullptr : sec4_chunks_[0];
+
+        double h2d_bytes_tok = 0.0;
+        for (size_t k = 0; k < n; ++k) {
+            if (!in_vram[k]) h2d_bytes_tok += static_cast<double>(sr.p_hit[k]) * static_cast<double>(experts[k].body_bytes);
+        }
+        est_h2d_mb_per_tok = h2d_bytes_tok / 1048576.0;
+        tier_mode = (experts_host == 0) ? "A" : "B";
+        expert_bytes = total_exp_bytes;
+        d_sec4 = !sec4_chunks_.empty() ? sec4_chunks_[0] : (!host_sec4_chunks_.empty() ? static_cast<const uint8_t*>(host_sec4_chunks_[0]) : nullptr);
 #else
         if (!L.experts()) { cudaFreeHost(st); return false; }
         for (int il = 0; il < cfg.n_layers; ++il)
@@ -320,6 +636,9 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 min_code = std::min({min_code, d.gu_code, d.dn_code});
                 has_code[d.gu_code & 15] = has_code[d.dn_code & 15] = true;
             }
+        expert_vram_bytes = expert_bytes;
+        experts_vram = static_cast<int>(n);
+        tier_mode = "A";
 #endif
         e = cudaMalloc(reinterpret_cast<void**>(&d_experts), n * sizeof(ExpertDesc));
         if (e == cudaSuccess) e = cudaMemcpy(d_experts, experts.data(), n * sizeof(ExpertDesc), cudaMemcpyHostToDevice);
@@ -335,11 +654,12 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 }
 
 bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
+    // When pack_in_place already packed all S8_K/S6_K trunk matrices into (qp, ep) during load(), nothing remains to duplicate!
     std::vector<DevMat*> mats;
 #if defined(STRATA_USE_SYCL)
-    auto add = [&](DevMat& m) { if (m.p && (m.code == 8 || m.code == 6) && m.cols % 64 == 0) mats.push_back(&m); };
+    auto add = [&](DevMat& m) { if (m.p && !m.qp && (m.code == 8 || m.code == 6) && m.cols % 64 == 0) mats.push_back(&m); };
 #else
-    auto add = [&](DevMat& m) { if (m.p && m.code == 8 && m.cols % 64 == 0) mats.push_back(&m); };
+    auto add = [&](DevMat& m) { if (m.p && !m.qp && m.code == 8 && m.cols % 64 == 0) mats.push_back(&m); };
 #endif
     add(head);
     add(mixer.down); add(mixer.up);
@@ -351,15 +671,13 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
         add(L.moe.sh_gate); add(L.moe.sh_up); add(L.moe.sh_down);
         add(L.ple.key); add(L.ple.value);
     }
+    if (mats.empty()) return true;
     auto al256 = [](size_t x) { return (x + 255) & ~size_t(255); };
     uint64_t need = 0;
     for (DevMat* m : mats) need += al256(static_cast<size_t>(m->rows) * m->cols) + al256(static_cast<size_t>(m->rows) * (m->cols / 64) * 4);
     size_t freeb = 0, totalb = 0;
     cudaMemGetInfo(&freeb, &totalb);
-    if (need + keep_free > freeb) return true;   // not enough room: keep plain S8_K GEMV
-#if defined(STRATA_USE_SYCL)
-    if (!std::getenv("STRATA_Q4_PACK_FORCE") && (trunk_bytes + expert_bytes + need > (25600ull << 20))) return true;
-#endif
+    if (need + keep_free > freeb) return true;
     constexpr size_t kSlabCap = 1ull << 30;
     size_t i0 = 0;
     while (i0 < mats.size()) {
@@ -405,6 +723,8 @@ void GpuModel::release() {
     if (sec4_) cudaFree(sec4_);
     for (uint8_t* p : sec4_chunks_) if (p) cudaFree(p);
     sec4_chunks_.clear();
+    for (void* p : host_sec4_chunks_) if (p) cudaFreeHost(p);
+    host_sec4_chunks_.clear();
     if (d_experts) cudaFree(d_experts);
     if (slab_tab_) cudaFree(const_cast<uint8_t**>(slab_tab_));
     if (h_embed_buf_) cudaFreeHost(h_embed_buf_);
@@ -415,13 +735,39 @@ void GpuModel::release() {
     h_embed = nullptr;
     d_sec4 = nullptr;
     d_slab_ptrs = nullptr;
+    trunk_bytes = expert_bytes = expert_vram_bytes = expert_host_bytes = 0;
+    experts_vram = experts_host = 0;
+    est_h2d_mb_per_tok = 0.0;
+    tier_mode = "A";
+    order_source.clear();
     layers.clear();
     experts.clear();
 }
 
 std::string GpuModel::report() const {
+    char b[384];
+    if (experts_host > 0) {
+        std::snprintf(b, sizeof b,
+                      "q4lite: tier %s (%s), trunk %.2f GiB%s, experts %.2f GiB VRAM (%d) + %.2f GiB USM-host (%d, est %.1f MiB/tok PCIe), %zu layers, load %.1f s",
+                      tier_mode.c_str(), order_source.c_str(), trunk_bytes / 1073741824.0,
+                      h_embed ? " (+0.48 GiB host embed)" : "",
+                      expert_vram_bytes / 1073741824.0, experts_vram,
+                      expert_host_bytes / 1073741824.0, experts_host, est_h2d_mb_per_tok,
+                      layers.size(), load_seconds);
+    } else {
+        std::snprintf(b, sizeof b,
+                      "q4lite: tier A, trunk %.2f GiB%s, experts %.2f GiB (%d VRAM), %zu layers, load %.1f s",
+                      trunk_bytes / 1073741824.0,
+                      h_embed ? " (+0.48 GiB host embed)" : "",
+                      expert_bytes / 1073741824.0, experts_vram, layers.size(), load_seconds);
+    }
+    return b;
+}
+
+std::string GpuModel::describe_expert_profile(const Q4File& f) const {
+    const StrpRank sr = compute_expert_order(f, "strp");
     char b[256];
-    std::snprintf(b, sizeof b, "q4lite: trunk %.2f GiB, experts %.2f GiB, %zu layers, load %.1f s", trunk_bytes / 1073741824.0, expert_bytes / 1073741824.0, layers.size(), load_seconds);
+    std::snprintf(b, sizeof b, "expert ranking: %s (%zu experts)\n", sr.how.c_str(), sr.order.size());
     return b;
 }
 

@@ -537,7 +537,7 @@ public:
 
     bool selfcheck(std::string& err) override {
         ink_sycl::apply_gpu_index(pending_gpu_index_, pending_gpus_);
-        if (mod_.path.empty() && runner_.mod == nullptr) {
+        if ((mod_.path.empty() && mod_.man.c.n_phys == 0) || runner_.mod == nullptr) {
             return selfcheck_device(err);
         }
         StepBatch b;
