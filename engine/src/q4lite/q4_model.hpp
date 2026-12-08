@@ -93,6 +93,7 @@ inline void gemv_dense(const DevMat& m, const float* x, int N, float* out, int o
         ling32::gpu::quant_q8(x, gpu::halo_dense_q8_buf(), N, m.cols, false, s);
         ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, gpu::halo_dense_q8_buf(), true, N, out, out_stride, false, s);
     }
+    else if (gpu::g_small_rows_tok && m.rows <= 4 && m.qp && m.ep && gpu::gemv_s8_rows_tok(m.qp, m.ep, m.rows, m.cols, x, N, out, out_stride, s)) return;   // opt-in: the hc inject (4 rows) over a prompt batch
     else if (N > 1 && !(g_win_gemv && g_win_dev >= 0 && bw::exact_mode(g_win_dev)) && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n && gpu::dense_gemm(m.p, m.code, m.rows, m.cols, m.qp, m.ep, x, N, out, out_stride, s)) return;   // prefill batches: tensor cores (q4_prefill.hpp)
     else ling32::gpu::gemv_sk(m.p, m.code, m.rows, m.cols, x, false, N, out, out_stride, false, s);
 }
