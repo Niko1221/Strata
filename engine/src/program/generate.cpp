@@ -24250,13 +24250,17 @@ int main(int argc, char** argv) {
                             solo_dfr_cnt += dfr_n;
                         } else {
                             if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
-                            if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            const float* dfr_ctx = df2_win_taps(dfr_n, err);
+                            if (dfr_ctx == nullptr) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                            if (!df2.context(dfr_ctx, dfr_n, dfr_pos, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         }
                     } else {
                         if (!flush_solo_df2(dfr_pos)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                         float pp[strata::core::Dflash2Drafter::kDrafts];
-                        if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        const float* dfr_taps = df2_win_taps(dfr_n, err);
+                        if (dfr_taps == nullptr) { std::printf("ERR %s\n", err.c_str()); return 1; }
+                        if (!df2.draft(dfr_taps, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::printf("ERR %s\n", err.c_str()); return 1; }
                         for (size_t i = 0; i < drafts.size() && i < (size_t) strata::core::Dflash2Drafter::kDrafts; ++i) { drafts[i] = dd[i]; dprob[i] = pp[i]; }
                     }
                 }
@@ -26193,7 +26197,17 @@ int main(int argc, char** argv) {
             }
         }
 #endif
-        if (use_df2 && !df2.prepare(ver.tap_dev(), err)) {
+        // On a layer split the drafter's graphs are captured against its own landing buffer, because every stage's
+        // taps are gathered there (see the split setup above: prepare(df2_chain ? df2.landing() : ver.tap_dev())).
+        // This call used to pass ver.tap_dev() unconditionally, so the two disagreed about the pointer baked into
+        // the graphs and one of them always looked like "the taps buffer moved after capture".
+        const bool df2_taps_are_landing = multi_gpu;
+        auto df2_win_taps = [&](int rows, std::string& e) -> const float* {
+            if (!multi_gpu) return ver.tap_dev();   // one card: the verifier's buffer is the drafter's
+            if (!ver.gather_taps(df2.landing(), df2.device(), 0, rows, 0, df2.stream(), e)) return nullptr;
+            return df2.landing();
+        };
+        if (use_df2 && !df2.prepare(df2_taps_are_landing ? df2.landing() : ver.tap_dev(), err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. It needs about 1.2 GiB of VRAM in all (the pack 0.76 GiB, buffers and K/V ring "
                                  "0.25 GiB, a draft head 0.2 GiB); --vram-reserve-mib 1900 keeps it (the expert cache gives up about 2.5%% of its experts "
                                  "to the CPU). The MTP drafts instead.\n", err.c_str());
@@ -26661,7 +26675,8 @@ int main(int argc, char** argv) {
                 if (wait_commit_first && !ver.wait_commit(err)) return false;
                 int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                 float pp[strata::core::Dflash2Drafter::kDrafts];
-                if (!df2.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                const float* solo_taps = df2_win_taps(a_ + 1, err);
+                if (solo_taps == nullptr || !df2.draft(solo_taps, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
 #if !defined(STRATA_GPU_METAL)
                 if (ubtree_mode > 0 && ubtree_mode != 4 && df2.tree_mode()) { df2.last_tree(cur_tree); have_tree = true; }
                 else { have_tree = false; }
@@ -26726,11 +26741,13 @@ int main(int argc, char** argv) {
                 const strata::spec::DraftPolicy::Pick pk = kd > 0 ? policy.choose(S_mtp, kd, md) : strata::spec::DraftPolicy::Pick{};
                 if (kd > 0 && pk.lookup) {
                     dfr_lookup = true; dfr_T = pk.t; dfr_match = md;
-                    if (!df2.context(ver.tap_dev(), dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    const float* dfr_ctx2 = df2_win_taps(dfr_n, err);
+                    if (dfr_ctx2 == nullptr || !df2.context(dfr_ctx2, dfr_n, dfr_pos, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
                 } else {
                     int32_t dd[strata::core::Dflash2Drafter::kDrafts];
                     float pp[strata::core::Dflash2Drafter::kDrafts];
-                    if (!df2.draft(ver.tap_dev(), dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
+                    const float* dfr_taps2 = df2_win_taps(dfr_n, err);
+                    if (dfr_taps2 == nullptr || !df2.draft(dfr_taps2, dfr_n, dfr_pos, dfr_anchor, dd, pp, err)) { std::fprintf(stderr, "strata generate: %s\n", err.c_str()); return 1; }
 #if !defined(STRATA_GPU_METAL)
                     if (ubtree_mode > 0 && ubtree_mode != 4 && df2.tree_mode()) { df2.last_tree(cur_tree); have_tree = true; }
                     else { have_tree = false; }
