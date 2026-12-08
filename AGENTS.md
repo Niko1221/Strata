@@ -63,6 +63,12 @@ documented in [docs/SOURCE_INSTALL.md](docs/SOURCE_INSTALL.md). Those wrappers e
 released app. Do not tell an app user to find a `.bat` file.
 Source setup does not make an unsupported model or backend compatible. Strata's MCP server ([docs/MCP_SERVER.md](docs/MCP_SERVER.md)) offers the same steps as tools.
 
+## Stradata (`stradata ui`)
+
+`terminal/stradata/` is a simpler front end over the same engines and server: it pairs model files by content (a renamed Qwen4 `.strata`
+pack with its PLE table), plans the start for the machine's cards (two cards: one `strata-q4-lite` replica per card), writes a run config
+and starts `serve/server.py`, and shows an in-terminal app. Guide: [docs/STRADATA.md](docs/STRADATA.md). Tests: `terminal/tests/terminal/test_stradata_*.py`.
+
 ## Working on the code
 
 - How the engine works, every measured number, the API and all settings: [docs/DETAILS.md](docs/DETAILS.md) and

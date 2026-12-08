@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 from strata_control import qwen4_fit
@@ -1462,12 +1463,41 @@ def build_of_config(cfg, args=None) -> str | None:
     return None
 
 
+#: words in a .strata file name that mark a companion file, never a tier (the draft layer, the picture reader, the Loop file, an n-gram table)
+_COMPANION_WORDS = ("mtp", "vision", "loop", "engram", "ple", "ngram")
+
+
 def build_of_file(path) -> str | None:
-    """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced", None for anything else."""
-    name = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
+    """"Qwen4-35B-A3B-Balanced.strata" -> "Balanced"; None for anything that is not a tier (the sidecar, the Vision shard, a GGUF).
+
+    A tier that was renamed or re-made keeps its tier: "Qwen4-35B-A3B-Ultra-abliterated.strata" (a community build that patches the published file
+    in place, so it has the same size and another SHA-256) is Ultra.  The rule, first match wins: the published name; one tier word (compact, balanced,
+    ultra) as a separate word of a name that says qwen4; the exact byte size of a published tier (only when the file is on the disk).  Before this, every
+    decision that depends on the tier (the engine program, Loop, the draft layer, pictures) took such a file for an unknown build: the server started
+    it on the GGUF engine path, which then read the PLE table as a second model file."""
+    text = str(path or "").replace("\\", "/")
+    name = text.rsplit("/", 1)[-1]
     for b, f in MODEL_FILES.items():
         if name == f:
             return b
+    low = name.lower()
+    if not low.endswith(".strata"):
+        return None
+    words = [w for w in re.split(r"[^a-z0-9]+", low[: -len(".strata")]) if w]
+    if any(w in _COMPANION_WORDS for w in words):
+        return None
+    if "qwen4" in low.replace("-", "").replace("_", ""):
+        hits = [b for b in BUILDS if b.lower() in words]
+        if len(hits) == 1:
+            return hits[0]
+    try:
+        size = os.stat(text).st_size if text else None
+    except (OSError, ValueError):
+        size = None
+    if size:
+        for b, f in MODEL_FILES.items():
+            if FILES.get(f, (None,))[0] == size:
+                return b
     return None
 
 
@@ -1707,6 +1737,18 @@ def qwen4_ram_reserve_mib(profile=None, ram_gib=None, user_gib=None) -> int:
 
 def ram_reserve_flag_ready() -> bool:
     return bool(STRATA_BUILD_FLAG_READY.get("ram_reserve", False)) or engine_has("ram_reserve")
+
+
+#: The RAM placement flags of the elastic strata-q4-lite (0.1.75 and newer, the same release as --ram-reserve-mib): `--ple-io auto|direct|ram|mmap` (where the PLE table lives) and
+#: `--ram-budget-mib N` (the pinned RAM the expert tier may hold).  serve passes them ONLY when the person's run config names them and the installed engine has them (an older engine
+#: exits 2 on --ram-budget-mib and ignores --ple-io): two replicas of one .strata tier on two cards need both, or each engine pins its own copy of the experts and locks its own PLE table
+#: and together they ask for more RAM than the PC has.  Nothing writes them by default, so every start that does not name them is unchanged.
+ELASTIC_SERVE_FLAGS = {"--ple-io": 1, "--ram-budget-mib": 1}
+
+
+def elastic_serve_flags() -> dict:
+    """The flags of ELASTIC_SERVE_FLAGS the installed engine takes ({} for a released 0.1.74 engine or no engine)."""
+    return dict(ELASTIC_SERVE_FLAGS) if ram_reserve_flag_ready() else {}
 
 
 def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:

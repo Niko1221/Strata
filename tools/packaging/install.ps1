@@ -9,6 +9,10 @@
 #   4. checks the release's signed feed with the Terminal it just unpacked (`strata update --check`); if that fails it removes what it
 #      unpacked and stops;
 #   5. adds  %LOCALAPPDATA%\Strata\terminal\current\bin  to your user PATH and prints:  Installed. Run: strata launch
+#   6. installs Stradata, the simple loader and endpoint (`stradata ui`), from its GitHub repository into
+#      %LOCALAPPDATA%\Strata\stradata\app (run by the Terminal's own Python) and adds its bin folder to your user PATH.
+#      $env:STRADATA_REPO (default thisismynewfmail-ui/stradata), $env:STRADATA_REF (branch or tag, default main), $env:STRADATA_URL (another
+#      archive), $env:STRADATA_SKIP='1' (leave step 6 out).
 #
 # The engine and the model are not part of this: `strata launch` fetches the engine for your graphics card the first time you choose
 # a model, from the same release folder, signed.
@@ -222,6 +226,47 @@ try {
     Write-Host 'Installed. Run: strata launch'
     if ($env:STRATA_NO_PATH -eq '1') { Write-Host "  (the program is $bin\strata.cmd)" }
     else { Write-Host '  (open a new terminal window if the command is not found yet)' }
+
+    # ---- 6. Stradata, from its repository, run by the Terminal's own Python
+    if ($env:STRADATA_SKIP -ne '1' -and ($env:STRATA_INSTALL_TEST_TRUST -ne '1' -or $env:STRADATA_URL)) {
+        $repo = if ($env:STRADATA_REPO) { $env:STRADATA_REPO } else { 'thisismynewfmail-ui/stradata' }
+        $ref = if ($env:STRADATA_REF) { $env:STRADATA_REF } else { 'main' }
+        $url = if ($env:STRADATA_URL) { $env:STRADATA_URL } else { "https://codeload.github.com/$repo/zip/$ref" }
+        Write-Host "Installing Stradata ($repo, $ref)..."
+        $szip = Join-Path $work 'stradata.zip'
+        try { Fetch $url $szip }
+        catch { Die "Stradata could not be downloaded from github.com ($repo, $ref): $($_.Exception.Message). The Strata Terminal is installed; run this line again to add Stradata." }
+        $sx = Join-Path $work 'sx'
+        New-Item -ItemType Directory -Path $sx | Out-Null
+        $tarS = Get-Command (Join-Path $env:SystemRoot 'System32\tar.exe') -ErrorAction SilentlyContinue
+        $unpacked = $false
+        if ($tarS) {
+            $prevEap2 = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            $null = & $tarS.Source -xf $szip -C $sx 2>&1
+            $unpacked = ($LASTEXITCODE -eq 0)
+            $ErrorActionPreference = $prevEap2
+        }
+        if (-not $unpacked) {
+            try { Expand-Archive -LiteralPath $szip -DestinationPath $sx -Force }
+            catch { Die "the Stradata archive could not be unpacked ($($_.Exception.Message)). $tooLong" }
+        }
+        $top = Get-ChildItem $sx -Directory | Where-Object { Test-Path (Join-Path $_.FullName 'terminal\stradata.py') } | Select-Object -First 1
+        if (-not $top) { Die "the archive from $repo ($ref) has no Stradata in it (terminal\stradata.py)." }
+        $sapp = Join-Path $data 'stradata\app'
+        if (Test-Path $sapp) {
+            try { Remove-Item -Recurse -Force $sapp }
+            catch { Die "Stradata is running (a stradata window or its server): close it (stradata stop), then run this again." }
+        }
+        New-Item -ItemType Directory -Force -Path $sapp | Out-Null
+        Copy-Item -Recurse -Force -LiteralPath (Join-Path $top.FullName 'terminal') -Destination (Join-Path $sapp 'terminal')     # (a move fails across drives in Windows PowerShell 5.1)
+        $sbin = Join-Path $sapp 'terminal\bin'
+        if ($env:STRATA_NO_PATH -ne '1') {
+            try { [void](Add-ToUserPath $sbin) } catch { Write-Host "  (your user PATH could not be changed; run $sbin\stradata.cmd)" }
+            $env:Path = "$env:Path;$sbin"
+        }
+        New-Item -ItemType Directory -Force -Path (Join-Path $env:USERPROFILE 'stradata\models') | Out-Null
+        Write-Host 'Stradata installed. Put each model in its own folder in %USERPROFILE%\stradata\models, then run: stradata ui'
+    }
 }
 finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue

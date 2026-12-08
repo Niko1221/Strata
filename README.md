@@ -127,7 +127,7 @@ downloads the engine for your graphics card. [Help with the installer](docs/INST
 
 ### Terminal app
 
-Prefer the terminal? Install Strata, then run **`strata launch`**.
+Prefer the terminal? Install Strata and **Stradata**, then run **`stradata ui`** (or `strata launch`).
 
 <details open>
 <summary><b>Install commands</b></summary>
@@ -135,22 +135,36 @@ Prefer the terminal? Install Strata, then run **`strata launch`**.
 **Linux / Mac**
 
 ```sh
-curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+curl -fsSL --connect-timeout 15 --max-time 120 https://raw.githubusercontent.com/thisismynewfmail-ui/stradata/main/tools/packaging/install.sh -o install.sh && sh install.sh
 ```
 
 **Windows PowerShell**
 
 ```powershell
-irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+irm -TimeoutSec 120 https://raw.githubusercontent.com/thisismynewfmail-ui/stradata/main/tools/packaging/install.ps1 | iex
 ```
 
 On Windows, open a new terminal afterwards. Then:
 
 ```sh
-strata launch
+stradata ui
 ```
 
-Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+**Stradata** is an in-terminal app: put each model in its own folder in `~/stradata/models`, press `l` to load it, and
+it is served at `http://<this machine>:8080/v1` (OpenAI and LM Studio compatible, pictures included) on all your
+graphics cards. Settings, themes, live speed and logs are in the app. [Stradata guide](docs/STRADATA.md).
+
+`strata launch` is Strata's own guided setup, which downloads a model for you. [Terminal guide](docs/TERMINAL_LAUNCH.md).
+
+Strata only, without Stradata (the official release's installer):
+
+```sh
+curl -fsSL --connect-timeout 15 --max-time 120 https://github.com/Niko1221/Strata/releases/latest/download/install.sh -o install.sh && sh install.sh
+```
+
+```powershell
+irm -TimeoutSec 120 https://github.com/Niko1221/Strata/releases/latest/download/install.ps1 | iex
+```
 
 </details>
 

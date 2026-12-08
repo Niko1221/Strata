@@ -10,6 +10,10 @@
 #   4. checks the release's signed feed with the Terminal it just unpacked (`strata update --check`); if that check fails, it removes
 #      what it unpacked and stops;
 #   5. puts a `strata` link in ~/.local/bin and prints:  Installed. Run: strata launch
+#   6. installs Stradata, the simple loader and endpoint (`stradata ui`), from its GitHub repository into
+#      ${XDG_DATA_HOME:-~/.local/share}/strata/stradata/app, using the Terminal's own Python, and puts a `stradata` link beside `strata`.
+#      STRADATA_REPO (default thisismynewfmail-ui/stradata) and STRADATA_REF (a branch or tag, default main) choose the source;
+#      STRADATA_ONLY=1 skips steps 1-5 (update Stradata alone); STRADATA_SKIP=1 skips step 6.
 #
 # The engine (the part that talks to your graphics card) and the model are NOT part of this: `strata launch` fetches the engine for
 # your card the first time you choose a model, from the same release folder, signed.
@@ -55,6 +59,10 @@ main() {
     die "no sha256sum or shasum was found, so the download cannot be checked. Install coreutils and run this again."
   fi
   command -v tar >/dev/null 2>&1 || die "tar is not installed; install it and run this again."
+  if [ "${STRADATA_ONLY:-}" = 1 ]; then          # Stradata alone, beside a Strata Terminal that is already installed
+    install_stradata
+    return 0
+  fi
 
   # ---- 1. this computer
   os=$(uname -s); arch=$(uname -m)
@@ -182,6 +190,51 @@ main() {
     *":$BIN_DIR:"*) say "Installed. Run: strata launch" ;;
     *) say "Installed. Run: $BIN_DIR/strata launch"
        say "  (To type just 'strata', add this line to your shell profile: export PATH=\"$BIN_DIR:\$PATH\")" ;;
+  esac
+  # a test feed (STRATA_INSTALL_TEST_TRUST=1) installs no Stradata unless an archive is named; a Stradata step that fails leaves the Terminal installed
+  if [ "${STRADATA_SKIP:-}" != 1 ] && { [ "${STRATA_INSTALL_TEST_TRUST:-}" != 1 ] || [ -n "${STRADATA_URL:-}" ]; }; then
+    ( install_stradata ) || say "  Stradata was not installed (see the line above). The Strata Terminal is installed; run this line again with STRADATA_ONLY=1 to add Stradata."
+  fi
+}
+
+# ---- 6. Stradata: the simple loader and endpoint, from its repository, run by the Terminal's own Python
+install_stradata() {
+  repo="${STRADATA_REPO:-thisismynewfmail-ui/stradata}"
+  ref="${STRADATA_REF:-main}"
+  url="${STRADATA_URL:-https://codeload.github.com/$repo/tar.gz/$ref}"     # STRADATA_URL: another archive of the repository (a mirror, a test)
+  swork=$(mktemp -d "${TMPDIR:-/tmp}/stradata-install.XXXXXX") || die "cannot make a temporary folder"
+  say "Installing Stradata ($repo, $ref)..."
+  if ! fetch "$url" "$swork/src.tar.gz"; then
+    rm -rf "$swork"
+    die "Stradata could not be downloaded from github.com ($repo, $ref). The Strata Terminal is installed; run this line again to add Stradata."
+  fi
+  top=$(tar -tzf "$swork/src.tar.gz" 2>/dev/null | head -1 | cut -d/ -f1)
+  [ -n "$top" ] || { rm -rf "$swork"; die "the Stradata download is not a readable archive; run this line again."; }
+  app="$DATA_DIR/stradata/app"
+  mkdir -p "$DATA_DIR/stradata"
+  rm -rf "$app.incoming"; mkdir -p "$app.incoming"
+  tar -xzf "$swork/src.tar.gz" -C "$app.incoming" --strip-components=1 "$top/terminal" || { rm -rf "$swork" "$app.incoming"; die "the Stradata archive could not be unpacked (is the disk full?)."; }
+  rm -rf "$swork"
+  [ -f "$app.incoming/terminal/stradata.py" ] && [ -f "$app.incoming/terminal/bin/stradata" ] || { rm -rf "$app.incoming"; die "the archive from $repo ($ref) has no Stradata in it (terminal/stradata.py)."; }
+  chmod +x "$app.incoming/terminal/bin/stradata" "$app.incoming/terminal/bin/strata" 2>/dev/null || true
+  if [ -x "$DATA_DIR/terminal/current/python/bin/python3" ]; then
+    ln -sfn "$DATA_DIR/terminal/current/python" "$app.incoming/terminal/python"
+  fi
+  rm -rf "$app.old"
+  [ -d "$app" ] && mv "$app" "$app.old"
+  mv "$app.incoming" "$app"
+  rm -rf "$app.old"
+  mkdir -p "$BIN_DIR"
+  ln -sf "$app/terminal/bin/stradata" "$BIN_DIR/stradata"
+  if ! "$BIN_DIR/stradata" --version >/dev/null 2>&1; then
+    say "  Stradata is unpacked but could not start: run '$BIN_DIR/stradata --version' to see why."
+    return 0
+  fi
+  mkdir -p "$HOME/stradata/models"
+  say "Stradata installed. Put each model in its own folder in ~/stradata/models, then run: stradata ui"
+  case ":$PATH:" in
+    *":$BIN_DIR:"*) ;;
+    *) say "  (or $BIN_DIR/stradata ui until $BIN_DIR is on your PATH)" ;;
   esac
 }
 

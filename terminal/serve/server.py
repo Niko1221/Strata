@@ -8255,6 +8255,17 @@ def make_handler(svc: Service):
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
+            elif path == "/api/v0/models" or path.startswith("/api/v0/models/"):
+                if self._authorized():                    # LM Studio's REST API: the model, with "type": "vlm" when it reads pictures (serve/lmstudio.py)
+                    from serve import lmstudio
+                    listing = lmstudio.models_payload(svc) if svc.loaded() or svc.idle_unload_s or getattr(svc.engine, "unloaded", False) else {"object": "list", "data": []}
+                    if path == "/api/v0/models":
+                        self._json(200, listing)
+                    else:
+                        asked = unquote(path[len("/api/v0/models/"):])
+                        item = next((m for m in listing["data"] if m["id"] == asked), None)
+                        self._json(200, item) if item is not None else self._json(404, {"error": {"message": f"The model '{asked}' does not exist",
+                                                                                                    "type": "invalid_request_error", "code": "model_not_found"}})
             elif path in ("/health", "/api/health"):
                 self._json(200, {"status": "ok", "max_context": svc.reported_ctx(), "model": svc.model,
                                  "family": svc.family,
@@ -8279,6 +8290,8 @@ def make_handler(svc: Service):
                     return
                 with svc.status_lock:
                     s = dict(svc.status)
+                    if svc.live_reqs:                       # parallel slots or replicas: the newest running request's own state (phase, tokens, the end of its text)
+                        s = {**s, **dict(list(svc.live_reqs.values())[-1][0]), "queued": s.get("queued", 0), "running": len(svc.live_reqs)}
                 now = time.time()
                 if s.get("busy"):
                     s["elapsed_s"] = round(now - s["started"], 1)
@@ -8370,6 +8383,11 @@ def make_handler(svc: Service):
                 return
             path = self.path.split("?")[0].rstrip("/")   # issue #55: Claude Code posts /v1/messages?beta=true
             path = V1_V1_ALIASES.get(path, path)         # an Anthropic client given ".../v1" as its base posts /v1/v1/messages
+            from serve import lmstudio
+            path = lmstudio.POST_ALIASES.get(path, path)  # LM Studio's /api/v0/chat/completions is /v1/chat/completions
+            if path in lmstudio.NOT_OFFERED:
+                self._json(501, {"error": {"type": "not_implemented", "message": lmstudio.NOT_OFFERED_MESSAGE}})
+                return
             if (path.startswith("/v1/") or path == "/completion") and self._foreign_page():
                 return
             if path == "/settings":

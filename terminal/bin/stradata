@@ -1,0 +1,75 @@
+#!/bin/sh
+# Stradata launcher: `stradata ui` opens the in-terminal app (see terminal/stradata/cli.py for every command).
+#
+# It finds a Python in a fixed order and hands over to stradata.py; it installs nothing and downloads nothing.
+#   1. $STRADATA_PYTHON or $STRATA_PYTHON           an explicit override, always wins
+#   2. <this dir>/../python/bin/python3             a runtime beside the code (the installer links the Strata Terminal's own here)
+#   3. the Strata Terminal's bundled runtime        ${STRATA_DATA_DIR:-$XDG_DATA_HOME/strata}/terminal/current/python/bin/python3
+#   4. a Python 3.10+ on PATH that has the packages (textual, jinja2, numpy, ...)
+set -eu
+
+self=$0
+while [ -L "$self" ]; do
+  dir=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
+  target=$(readlink "$self")
+  case $target in
+    /*) self=$target ;;
+    *) self=$dir/$target ;;
+  esac
+done
+HERE=$(CDPATH= cd -- "$(dirname -- "$self")" && pwd -P)
+APP=$(CDPATH= cd -- "$HERE/.." && pwd -P)
+[ -f "$APP/stradata.py" ] || { echo "stradata: cannot find stradata.py beside $HERE; the installation looks incomplete" >&2; exit 5; }
+
+runnable() {
+  [ -f "$1" ] || return 1
+  [ -x "$1" ] && return 0
+  "$1" -c 'pass' 2>/dev/null
+}
+
+has_packages() {
+  "$1" - <<'PROBE' 2>/dev/null
+import importlib.util, sys
+if sys.version_info[:2] < (3, 10):
+    raise SystemExit(1)
+need = ("textual", "jinja2", "yaml", "regex", "psutil", "numpy", "PIL")
+raise SystemExit(1 if any(importlib.util.find_spec(m) is None for m in need) else 0)
+PROBE
+}
+
+pick() {
+  for override in "${STRADATA_PYTHON:-}" "${STRATA_PYTHON:-}"; do
+    if [ -n "$override" ]; then
+      if runnable "$override"; then printf '%s\n' "$override"; return 0; fi
+      echo "stradata: $override is not a runnable Python" >&2
+      return 1
+    fi
+  done
+  data=${STRATA_DATA_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/strata}
+  for candidate in "$APP/python/bin/python3" "$APP/python/bin/python" "$data/terminal/current/python/bin/python3" \
+                   "$HOME/Library/Application Support/Strata/terminal/current/python/bin/python3"; do
+    if runnable "$candidate"; then printf '%s\n' "$candidate"; return 0; fi
+  done
+  for candidate in "$(command -v python3 2>/dev/null || true)" "$(command -v python 2>/dev/null || true)" /usr/bin/python3; do
+    [ -n "$candidate" ] || continue
+    runnable "$candidate" || continue
+    if has_packages "$candidate"; then printf '%s\n' "$candidate"; return 0; fi
+  done
+  return 1
+}
+
+if ! PY=$(pick); then
+  cat >&2 <<'MSG'
+stradata: no Python with the packages Stradata needs was found.
+
+  * Install it with the one-line installer (it brings the Strata Terminal and its own Python), or
+  * set STRADATA_PYTHON=/path/to/python3 (3.10 or newer, with: pip install -r terminal/requirements.txt textual)
+MSG
+  exit 5
+fi
+
+case $PY in
+  "$APP"/python/*|*/strata/terminal/*) PYTHONNOUSERSITE=1; export PYTHONNOUSERSITE; unset PYTHONHOME PYTHONPATH ;;
+esac
+PYTHONUTF8=1; export PYTHONUTF8
+exec "$PY" "$APP/stradata.py" "$@"
