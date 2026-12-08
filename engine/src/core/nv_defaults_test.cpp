@@ -274,8 +274,14 @@ int main() {
         CHECK(find(a, "STRATA_GR_UP75") && *find(a, "STRATA_GR_UP75") == "1");
 #ifdef STRATA_Q4_OPT
         CHECK(find(a, "STRATA_QFUSE") && *find(a, "STRATA_QFUSE") == "1");
+        CHECK(find(a, "STRATA_PF_HC_REGION") && *find(a, "STRATA_PF_HC_REGION") == "1");
+        CHECK(find(a, "STRATA_PF_FUSE_COMBINE_WRITE") && *find(a, "STRATA_PF_FUSE_COMBINE_WRITE") == "1");
+        CHECK(find(a, "STRATA_PF_FUSE_INJECT") && *find(a, "STRATA_PF_FUSE_INJECT") == "1");
+        CHECK(!find(a, "STRATA_SELECT_F16"));   // FP16 QSA scorer stays opt-in
+        CHECK(!find(a, "STRATA_HC_Q8_FAST"));   // Q8 HC verify fast path stays opt-in
 #else
         CHECK(!find(a, "STRATA_QFUSE"));   // #6583: opt-in on sm_86 (conflicts with GR_UP75 + 1-token self_commit)
+        CHECK(!find(a, "STRATA_PF_HC_REGION") && !find(a, "STRATA_PF_FUSE_COMBINE_WRITE") && !find(a, "STRATA_PF_FUSE_INJECT"));
 #endif
         CHECK(find(p, "STRATA_ADAPT_NOWAIT") && *find(p, "STRATA_ADAPT_NOWAIT") == "1");
         CHECK(find(p, "STRATA_ADAPT_LAG") && *find(p, "STRATA_ADAPT_LAG") == "2");
