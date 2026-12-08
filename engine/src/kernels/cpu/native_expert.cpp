@@ -16,6 +16,30 @@
 #include "strata/kernels/cpu/row_prefetch.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/cpu/tq_cpu.hpp"
+#include "q4_codec.hpp"
+#include "q4_moe_cpu.hpp"
+#include "q4_moe_cpu_rdna23.hpp"
+#include "q4_moe_cpu_rdna23_kern.hpp"
+
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__GNUC__) || defined(__clang__)) && !defined(_MSC_VER)
+#include <immintrin.h>
+#define STRATA_Q4S_HAVE_AVX2_TARGET 1
+#else
+#define STRATA_Q4S_HAVE_AVX2_TARGET 0
+#endif
+
+#if defined(Q4LITE_HAVE_RDNA23_AVX512) && (defined(__x86_64__) || defined(_M_X64)) && (!defined(_MSC_VER) || defined(__clang__))
+#define STRATA_Q4S_HAVE_AVX512 1
+#else
+#define STRATA_Q4S_HAVE_AVX512 0
+#endif
+
+#if defined(__aarch64__) || defined(_M_ARM64)
+#include <arm_neon.h>
+#define STRATA_Q4S_HAVE_NEON 1
+#else
+#define STRATA_Q4S_HAVE_NEON 0
+#endif
 
 // The weight types' dot products, the activation quantizers and the row geometry: the Strata quant layer (STRATA_OWN_CPU_QUANT, the default build, no
 // ggml-cpu in the pool) or, as before, ggml-cpu's type traits (pool_quant.hpp).
@@ -388,6 +412,32 @@ bool kq512_ok(int type, bool direct) {
 
 bool native_fmt(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, NativeFmt& f, std::string& err) {
     init_once();
+    // Q4S (.strata v1.1/v1.2 per-expert S_K + FWHT-128 float activations): synthetic type id kNativeTypeQ4s (150),
+    // bypassing ggml type tables (like tq_supported). Per-expert codes and offsets live in Q4sBlobHeader.
+    if (gu_type == strata::core::kNativeTypeQ4s || d_type == strata::core::kNativeTypeQ4s) {
+        if (gu_type != strata::core::kNativeTypeQ4s || d_type != strata::core::kNativeTypeQ4s) {
+            err = "native experts: Q4S type 150 must be used for both gate/up and down";
+            return false;
+        }
+        if (n_embd <= 0 || n_ff <= 0 || (n_embd % 256) != 0 || (n_ff % 256) != 0) {
+            err = "native experts: Q4S geometry must be multiples of 256";
+            return false;
+        }
+        f = NativeFmt{};
+        f.gu_type = strata::core::kNativeTypeQ4s;
+        f.d_type = strata::core::kNativeTypeQ4s;
+        f.gu_act = strata::core::kNativeTypeQ4s;
+        f.d_act = strata::core::kNativeTypeQ4s;
+        f.n_embd = n_embd;
+        f.n_ff = n_ff;
+        f.act_bytes = (size_t) n_embd * sizeof(float);
+        f.h_bytes = (size_t) n_ff * sizeof(float);
+        if (f.act_bytes > kNativeActBytes || f.h_bytes > kNativeHBytes) {
+            err = "native experts: Q4S float activation larger than the pool's buffers";
+            return false;
+        }
+        return true;
+    }
     // The trellis types (Gyro, ggml types 144-146) are not in a ggml built from upstream (and an upstream ggml indexes its
     // type table by the id, so asking it about 144 reads past the table): their geometry and activation format (Q8_0)
     // are known here, and their rows run on tq_cpu.hpp.
@@ -559,6 +609,11 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
 }  // namespace
 
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
+    if (f.gu_type == strata::core::kNativeTypeQ4s) {
+        if (act_dump().on) act_dump_record(f.layer, 0, x, f.n_embd);
+        strata::q4lite::cpu::fwht128(x, static_cast<float*>(dst), (int) f.n_embd);
+        return;
+    }
     if (f.had_gu) {   // Hadamard-folded gate/up: quantize H (s * x), never x itself (hadamard.hpp)
         thread_local std::vector<float> tmp;
         tmp.assign(x, x + f.n_embd);
@@ -577,6 +632,11 @@ void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 }
 
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
+    if (f.d_type == strata::core::kNativeTypeQ4s) {
+        if (act_dump().on) act_dump_record(f.layer, 1, h, f.n_ff);
+        strata::q4lite::cpu::fwht128(h, static_cast<float*>(dst), (int) f.n_ff);
+        return;
+    }
     if (f.had_d) {
         thread_local std::vector<float> tmp;
         tmp.assign(h, h + f.n_ff);
@@ -616,6 +676,12 @@ int native_gu_mt_min(int gu_type) {
 template <NativeArithmetic Arithmetic>
 void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* act, int nt, float* const* ff,
                     int r0, int r1) {
+    if (f.gu_type == strata::core::kNativeTypeQ4s) {
+        strata::core::Q4sBlobHeader hdr{};
+        std::memcpy(&hdr, blob, sizeof hdr);
+        q4s_gu_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, act, nt, ff, r0, r1);
+        return;
+    }
     // the multi-token kernels decode the weights once for all tokens: 2.0-2.4x ggml-cpu at three tokens, no faster
     // at one (all are bound by the codebook lookups, ~5 GB/s per core), measured by native_expert_parity.  AVX-512
     // first, then the AVX-2 one (Zen 2/3, Intel 12th-14th gen).  STRATA_NO_IQ512 drops an AVX-512 CPU to the
@@ -855,6 +921,12 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
 template <NativeArithmetic Arithmetic>
 void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1) {
+    if (f.d_type == strata::core::kNativeTypeQ4s) {
+        strata::core::Q4sBlobHeader hdr{};
+        std::memcpy(&hdr, blob, sizeof hdr);
+        q4s_down_rows(f, hdr, blob + strata::core::kQ4sHeaderBytes, hq, nt, out, r0, r1);
+        return;
+    }
     // IQ4_NL down rows: the AVX-2 multi-token kernel decodes the nibbles and absolutises the weights once per
     // block instead of once per token; ggml-cpu's dot is single-token.  STRATA_NO_IQ4NL falls back to it.
     static const bool iq4nl_mt = std::getenv("STRATA_NO_IQ4NL") == nullptr;
@@ -983,6 +1055,492 @@ void native_gu_rows_invariant(const NativeFmt& f, const uint8_t* blob, const voi
 void native_down_rows_invariant(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt,
                                 float* const* out, int r0, int r1) {
     native_down_rows_impl<NativeArithmetic::WindowInvariant>(f, blob, hq, nt, out, r0, r1);
+}
+
+namespace {
+
+inline float q4s_div255_exact(uint32_t u) {
+    const float uf = static_cast<float>(u);
+    const float rcp = 1.0f / 255.0f;
+    const float q = uf * rcp;
+    const float r = std::fmaf(-q, 255.0f, uf);
+    return std::fmaf(r, rcp, q);
+}
+
+const strata::q4lite::cpu::Rdna23Tables& q4s_tables() {
+    static const strata::q4lite::cpu::Rdna23Tables t = [] {
+        strata::q4lite::cpu::Rdna23Tables tbl{};
+        for (uint32_t u = 0; u < 256; ++u) tbl.div255[u] = q4s_div255_exact(u);
+        const uint8_t* tab = strata::q4lite::cpu::e8p_table();
+        for (int i = 0; i < 256; ++i) {
+            uint64_t v = 0;
+            for (int j = 0; j < 8; ++j) v |= static_cast<uint64_t>(tab[i * 8 + j]) << (8 * j);
+            tbl.e8p_u64[i] = v;
+        }
+        for (int b = 0; b < 256; ++b) {
+            uint64_t v = 0;
+            if (b < 243) {
+                int x = b;
+                for (int j = 0; j < 5; ++j) {
+                    const uint8_t tr = static_cast<uint8_t>((x % 3) - 1);
+                    v |= static_cast<uint64_t>(tr) << (8 * j);
+                    x /= 3;
+                }
+            }
+            tbl.s15_u64[b] = v;
+        }
+        return tbl;
+    }();
+    return t;
+}
+
+inline void q4s_unpack_sb_transposed(int code, const uint8_t* pl, const strata::q4lite::cpu::Rdna23Tables& tab,
+                                     const uint8_t* e8p, int32_t qt[8][32]) {
+    switch (code) {
+    case 1: {
+        int8_t tmp[260];
+        for (int k = 0; k < 52; ++k) {
+            const uint64_t v = tab.s15_u64[pl[k]];
+            tmp[5 * k + 0] = static_cast<int8_t>(v & 0xFFu);
+            tmp[5 * k + 1] = static_cast<int8_t>((v >> 8) & 0xFFu);
+            tmp[5 * k + 2] = static_cast<int8_t>((v >> 16) & 0xFFu);
+            tmp[5 * k + 3] = static_cast<int8_t>((v >> 24) & 0xFFu);
+            tmp[5 * k + 4] = static_cast<int8_t>((v >> 32) & 0xFFu);
+        }
+        for (int l = 0; l < 32; ++l) {
+            const int8_t* p = tmp + 8 * l;
+            for (int j = 0; j < 8; ++j) qt[j][l] = static_cast<int32_t>(p[j]);
+        }
+        break;
+    }
+    case 2:
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t b0 = pl[2 * l], b1 = pl[2 * l + 1];
+            qt[0][l] = b0 & 3;         qt[1][l] = (b0 >> 2) & 3;
+            qt[2][l] = (b0 >> 4) & 3;  qt[3][l] = (b0 >> 6) & 3;
+            qt[4][l] = b1 & 3;         qt[5][l] = (b1 >> 2) & 3;
+            qt[6][l] = (b1 >> 4) & 3;  qt[7][l] = (b1 >> 6) & 3;
+        }
+        break;
+    case 3:
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t b0 = pl[2 * l], b1 = pl[2 * l + 1], hi = pl[64 + l];
+            qt[0][l] = (b0 & 3) | ((hi & 1) << 2);
+            qt[1][l] = ((b0 >> 2) & 3) | (((hi >> 1) & 1) << 2);
+            qt[2][l] = ((b0 >> 4) & 3) | (((hi >> 2) & 1) << 2);
+            qt[3][l] = ((b0 >> 6) & 3) | (((hi >> 3) & 1) << 2);
+            qt[4][l] = (b1 & 3) | (((hi >> 4) & 1) << 2);
+            qt[5][l] = ((b1 >> 2) & 3) | (((hi >> 5) & 1) << 2);
+            qt[6][l] = ((b1 >> 4) & 3) | (((hi >> 6) & 1) << 2);
+            qt[7][l] = ((b1 >> 6) & 3) | (((hi >> 7) & 1) << 2);
+        }
+        break;
+    case 4:
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t* p = pl + 4 * l;
+            qt[0][l] = p[0] & 15; qt[1][l] = p[0] >> 4;
+            qt[2][l] = p[1] & 15; qt[3][l] = p[1] >> 4;
+            qt[4][l] = p[2] & 15; qt[5][l] = p[2] >> 4;
+            qt[6][l] = p[3] & 15; qt[7][l] = p[3] >> 4;
+        }
+        break;
+    case 5:
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t* p = pl + 4 * l;
+            const uint8_t hi = pl[128 + l];
+            qt[0][l] = (p[0] & 15) | ((hi & 1) << 4);
+            qt[1][l] = (p[0] >> 4) | (((hi >> 1) & 1) << 4);
+            qt[2][l] = (p[1] & 15) | (((hi >> 2) & 1) << 4);
+            qt[3][l] = (p[1] >> 4) | (((hi >> 3) & 1) << 4);
+            qt[4][l] = (p[2] & 15) | (((hi >> 4) & 1) << 4);
+            qt[5][l] = (p[2] >> 4) | (((hi >> 5) & 1) << 4);
+            qt[6][l] = (p[3] & 15) | (((hi >> 6) & 1) << 4);
+            qt[7][l] = (p[3] >> 4) | (((hi >> 7) & 1) << 4);
+        }
+        break;
+    case 6:
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t* p = pl + 4 * l;
+            const uint8_t h0 = pl[128 + 2 * l], h1 = pl[128 + 2 * l + 1];
+            qt[0][l] = (p[0] & 15) | ((h0 & 3) << 4);
+            qt[1][l] = (p[0] >> 4) | (((h0 >> 2) & 3) << 4);
+            qt[2][l] = (p[1] & 15) | (((h0 >> 4) & 3) << 4);
+            qt[3][l] = (p[1] >> 4) | (((h0 >> 6) & 3) << 4);
+            qt[4][l] = (p[2] & 15) | ((h1 & 3) << 4);
+            qt[5][l] = (p[2] >> 4) | (((h1 >> 2) & 3) << 4);
+            qt[6][l] = (p[3] & 15) | (((h1 >> 4) & 3) << 4);
+            qt[7][l] = (p[3] >> 4) | (((h1 >> 6) & 3) << 4);
+        }
+        break;
+    case 7: {
+        const uint8_t* et = e8p ? e8p : strata::q4lite::cpu::e8p_table();
+        for (int l = 0; l < 32; ++l) {
+            const int idx = pl[2 * l], sg = pl[2 * l + 1];
+            const uint8_t* m = et + idx * 8;
+            for (int j = 0; j < 8; ++j) {
+                const int v = m[j];
+                qt[j][l] = ((sg >> j) & 1) ? -v : v;
+            }
+        }
+        break;
+    }
+    case 8:
+        for (int l = 0; l < 32; ++l) {
+            const uint8_t* p = pl + 8 * l;
+            for (int j = 0; j < 8; ++j) qt[j][l] = static_cast<int8_t>(p[j]);
+        }
+        break;
+    default:
+        for (int j = 0; j < 8; ++j)
+            for (int l = 0; l < 32; ++l) qt[j][l] = 0;
+        break;
+    }
+}
+
+#if STRATA_Q4S_HAVE_AVX2_TARGET
+__attribute__((target("avx2,fma,f16c")))
+void q4s_avx2_transpose_vec(const float* src, int K, float* dst) {
+    const int nsb = K >> 8;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float* s = src + sb * 256;
+        float* d = dst + sb * 256;
+        for (int b = 0; b < 4; ++b) {
+            const float* p = s + b * 64;
+            __m256 r0 = _mm256_loadu_ps(p + 0);
+            __m256 r1 = _mm256_loadu_ps(p + 8);
+            __m256 r2 = _mm256_loadu_ps(p + 16);
+            __m256 r3 = _mm256_loadu_ps(p + 24);
+            __m256 r4 = _mm256_loadu_ps(p + 32);
+            __m256 r5 = _mm256_loadu_ps(p + 40);
+            __m256 r6 = _mm256_loadu_ps(p + 48);
+            __m256 r7 = _mm256_loadu_ps(p + 56);
+            __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+            __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+            __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+            __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+            __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+            __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+            __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+            __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+            __m256 u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+            __m256 u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+            __m256 u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+            __m256 u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+            __m256 u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+            __m256 u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+            __m256 u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+            __m256 u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+            _mm256_store_ps(d + 0 * 32 + b * 8, _mm256_permute2f128_ps(u0, u4, 0x20));
+            _mm256_store_ps(d + 1 * 32 + b * 8, _mm256_permute2f128_ps(u1, u5, 0x20));
+            _mm256_store_ps(d + 2 * 32 + b * 8, _mm256_permute2f128_ps(u2, u6, 0x20));
+            _mm256_store_ps(d + 3 * 32 + b * 8, _mm256_permute2f128_ps(u3, u7, 0x20));
+            _mm256_store_ps(d + 4 * 32 + b * 8, _mm256_permute2f128_ps(u0, u4, 0x31));
+            _mm256_store_ps(d + 5 * 32 + b * 8, _mm256_permute2f128_ps(u1, u5, 0x31));
+            _mm256_store_ps(d + 6 * 32 + b * 8, _mm256_permute2f128_ps(u2, u6, 0x31));
+            _mm256_store_ps(d + 7 * 32 + b * 8, _mm256_permute2f128_ps(u3, u7, 0x31));
+        }
+    }
+}
+
+__attribute__((target("avx2,fma,f16c")))
+void q4s_avx2_dot_rows(int code, const uint8_t* wbase, int r0, int r1, int nsb,
+                       const float* const* x_t_ptrs, int nt, const strata::q4lite::cpu::Rdna23Tables& tab,
+                       const uint8_t* e8p, float* out_base, int out_stride, int out_row_base) {
+    const int sbb = strata::q4lite::sb_bytes(code);
+    const size_t row_bytes = static_cast<size_t>(nsb) * sbb;
+    const float half = strata::q4lite::sk_half(code);
+    const bool has_half = (half != 0.0f);
+    const __m256 vhalf = _mm256_set1_ps(half);
+
+    alignas(32) int32_t qt[8][32];
+    __m256 acc[16][4];
+
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = wbase + static_cast<size_t>(r) * row_bytes;
+        for (int t = 0; t < nt; ++t) {
+            acc[t][0] = _mm256_setzero_ps();
+            acc[t][1] = _mm256_setzero_ps();
+            acc[t][2] = _mm256_setzero_ps();
+            acc[t][3] = _mm256_setzero_ps();
+        }
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = row + static_cast<size_t>(sb) * sbb;
+            const uint16_t dh = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
+            const float D = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(dh))));
+            const __m256 eff[4] = {
+                _mm256_set1_ps(D * tab.div255[blk[2]]),
+                _mm256_set1_ps(D * tab.div255[blk[3]]),
+                _mm256_set1_ps(D * tab.div255[blk[4]]),
+                _mm256_set1_ps(D * tab.div255[blk[5]]),
+            };
+            q4s_unpack_sb_transposed(code, blk + 6, tab, e8p, qt);
+
+            __m256 qf[4][8];
+            for (int g = 0; g < 4; ++g) {
+                for (int j = 0; j < 8; ++j) {
+                    __m256 v = _mm256_cvtepi32_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(&qt[j][g * 8])));
+                    if (has_half) v = _mm256_sub_ps(v, vhalf);
+                    qf[g][j] = v;
+                }
+            }
+            const int sb_off = sb * 256;
+            for (int t = 0; t < nt; ++t) {
+                const float* xt = x_t_ptrs[t] + sb_off;
+                for (int g = 0; g < 4; ++g) {
+                    __m256 s = _mm256_setzero_ps();
+                    s = _mm256_fmadd_ps(qf[g][0], _mm256_load_ps(xt + 0 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][1], _mm256_load_ps(xt + 1 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][2], _mm256_load_ps(xt + 2 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][3], _mm256_load_ps(xt + 3 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][4], _mm256_load_ps(xt + 4 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][5], _mm256_load_ps(xt + 5 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][6], _mm256_load_ps(xt + 6 * 32 + g * 8), s);
+                    s = _mm256_fmadd_ps(qf[g][7], _mm256_load_ps(xt + 7 * 32 + g * 8), s);
+                    acc[t][g] = _mm256_fmadd_ps(eff[g], s, acc[t][g]);
+                }
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            const __m256 v16_lo = _mm256_add_ps(acc[t][0], acc[t][2]);
+            const __m256 v16_hi = _mm256_add_ps(acc[t][1], acc[t][3]);
+            const __m256 v8 = _mm256_add_ps(v16_lo, v16_hi);
+            const __m128 v4 = _mm_add_ps(_mm256_castps256_ps128(v8), _mm256_extractf128_ps(v8, 1));
+            const __m128 v2 = _mm_add_ps(v4, _mm_movehl_ps(v4, v4));
+            const __m128 v1 = _mm_add_ss(v2, _mm_shuffle_ps(v2, v2, 1));
+            out_base[static_cast<size_t>(t) * out_stride + (r - out_row_base)] = _mm_cvtss_f32(v1);
+        }
+    }
+}
+#endif  // STRATA_Q4S_HAVE_AVX2_TARGET
+
+#if STRATA_Q4S_HAVE_NEON
+void q4s_transpose_vec_scalar(const float* src, int K, float* dst) {
+    const int nsb = K >> 8;
+    for (int sb = 0; sb < nsb; ++sb) {
+        const float* s = src + sb * 256;
+        float* d = dst + sb * 256;
+        for (int l = 0; l < 32; ++l)
+            for (int j = 0; j < 8; ++j) d[j * 32 + l] = s[8 * l + j];
+    }
+}
+
+void q4s_neon_dot_rows(int code, const uint8_t* wbase, int r0, int r1, int nsb,
+                       const float* const* x_t_ptrs, int nt, const strata::q4lite::cpu::Rdna23Tables& tab,
+                       const uint8_t* e8p, float* out_base, int out_stride, int out_row_base) {
+    const int sbb = strata::q4lite::sb_bytes(code);
+    const size_t row_bytes = static_cast<size_t>(nsb) * sbb;
+    const float half = strata::q4lite::sk_half(code);
+    const bool has_half = (half != 0.0f);
+    const float32x4_t vhalf = vdupq_n_f32(half);
+
+    alignas(16) int32_t qt[8][32];
+    float32x4_t acc[16][8];
+
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = wbase + static_cast<size_t>(r) * row_bytes;
+        for (int t = 0; t < nt; ++t)
+            for (int k = 0; k < 8; ++k) acc[t][k] = vdupq_n_f32(0.0f);
+        for (int sb = 0; sb < nsb; ++sb) {
+            const uint8_t* blk = row + static_cast<size_t>(sb) * sbb;
+            const uint16_t dh = static_cast<uint16_t>(blk[0] | (blk[1] << 8));
+            const float D = strata::q4lite::cpu::half_to_float(dh);
+            const float32x4_t eff[4] = {
+                vdupq_n_f32(D * tab.div255[blk[2]]),
+                vdupq_n_f32(D * tab.div255[blk[3]]),
+                vdupq_n_f32(D * tab.div255[blk[4]]),
+                vdupq_n_f32(D * tab.div255[blk[5]]),
+            };
+            q4s_unpack_sb_transposed(code, blk + 6, tab, e8p, qt);
+            float32x4_t qf[8][8];
+            for (int k = 0; k < 8; ++k) {
+                for (int j = 0; j < 8; ++j) {
+                    float32x4_t v = vcvtq_f32_s32(vld1q_s32(&qt[j][k * 4]));
+                    if (has_half) v = vsubq_f32(v, vhalf);
+                    qf[k][j] = v;
+                }
+            }
+            const int sb_off = sb * 256;
+            for (int t = 0; t < nt; ++t) {
+                const float* xt = x_t_ptrs[t] + sb_off;
+                for (int k = 0; k < 8; ++k) {
+                    float32x4_t s = vdupq_n_f32(0.0f);
+                    for (int j = 0; j < 8; ++j) s = vfmaq_f32(s, qf[k][j], vld1q_f32(xt + j * 32 + k * 4));
+                    acc[t][k] = vfmaq_f32(acc[t][k], eff[k >> 1], s);
+                }
+            }
+        }
+        for (int t = 0; t < nt; ++t) {
+            float32x4_t v16[4];
+            for (int k = 0; k < 4; ++k) v16[k] = vaddq_f32(acc[t][k], acc[t][k + 4]);
+            float32x4_t v8_0 = vaddq_f32(v16[0], v16[2]);
+            float32x4_t v8_1 = vaddq_f32(v16[1], v16[3]);
+            float32x4_t v4 = vaddq_f32(v8_0, v8_1);
+            alignas(16) float tmp[4];
+            vst1q_f32(tmp, v4);
+            out_base[static_cast<size_t>(t) * out_stride + (r - out_row_base)] = (tmp[0] + tmp[2]) + (tmp[1] + tmp[3]);
+        }
+    }
+}
+#endif  // STRATA_Q4S_HAVE_NEON
+
+// 3 = AVX-512, 2 = AVX2+FMA+F16C, 1 = NEON, 0 = Scalar (all 0-ULP bit-exact to q4_moe_cpu.cpp::dot_row)
+int q4s_active_isa() {
+    static const int isa = [] {
+#if STRATA_Q4S_HAVE_AVX512
+        const char* f2 = std::getenv("STRATA_FORCE_AVX2");
+        if (cpu_isa_cap() >= 3 && (f2 == nullptr || f2[0] != '1') && strata::q4lite::cpu::rdna23_avx512_supported())
+            return 3;
+#endif
+#if STRATA_Q4S_HAVE_AVX2_TARGET
+        if (cpu_avx2_ok()) return 2;
+#endif
+#if STRATA_Q4S_HAVE_NEON
+        return 1;
+#endif
+        return 0;
+    }();
+    return isa;
+}
+
+float* q4s_tl_aligned_xt(size_t floats) {
+    thread_local std::vector<float> raw;
+    if (raw.size() < floats + 16) raw.resize(floats + 16);
+    uintptr_t p = reinterpret_cast<uintptr_t>(raw.data());
+    p = (p + 63ull) & ~63ull;
+    return reinterpret_cast<float*>(p);
+}
+
+void q4s_dot_rows_batch(int code, const uint8_t* wbase, int r0, int r1, int K,
+                        const float* const* x_ptrs, const float* const* x_t_ptrs, int nt, int isa,
+                        float* out_base, int out_stride, int out_row_base) {
+    const int nsb = K >> 8;
+#if STRATA_Q4S_HAVE_AVX512
+    if (isa == 3) {
+        strata::q4lite::cpu::r23_avx512_dot_rows(code, wbase, r0, r1, nsb, x_t_ptrs, nt,
+                                                 q4s_tables(), nullptr, out_base, out_stride, out_row_base);
+        return;
+    }
+#endif
+#if STRATA_Q4S_HAVE_AVX2_TARGET
+    if (isa == 2) {
+        q4s_avx2_dot_rows(code, wbase, r0, r1, nsb, x_t_ptrs, nt,
+                          q4s_tables(), nullptr, out_base, out_stride, out_row_base);
+        return;
+    }
+#endif
+#if STRATA_Q4S_HAVE_NEON
+    if (isa == 1) {
+        q4s_neon_dot_rows(code, wbase, r0, r1, nsb, x_t_ptrs, nt,
+                          q4s_tables(), nullptr, out_base, out_stride, out_row_base);
+        return;
+    }
+#endif
+    (void) x_t_ptrs;
+    (void) isa;
+    const size_t row_bytes = static_cast<size_t>(nsb) * static_cast<size_t>(strata::q4lite::sb_bytes(code));
+    for (int r = r0; r < r1; ++r) {
+        const uint8_t* row = wbase + static_cast<size_t>(r) * row_bytes;
+        for (int t = 0; t < nt; ++t)
+            out_base[static_cast<size_t>(t) * out_stride + (r - out_row_base)] =
+                strata::q4lite::cpu::dot_row(code, row, K, x_ptrs[t], nullptr);
+    }
+}
+
+void q4s_transpose_batch(const void* const* act_ptrs, int t0, int bnt, int K, int isa,
+                         const float** x_ptrs, const float** x_t_ptrs) {
+    float* xt_buf = isa != 0 ? q4s_tl_aligned_xt(static_cast<size_t>(bnt) * static_cast<size_t>(K)) : nullptr;
+    for (int t = 0; t < bnt; ++t) {
+        x_ptrs[t] = static_cast<const float*>(act_ptrs[t0 + t]);
+        if (isa != 0) {
+            float* dst = xt_buf + static_cast<size_t>(t) * static_cast<size_t>(K);
+#if STRATA_Q4S_HAVE_AVX512
+            if (isa == 3) strata::q4lite::cpu::r23_avx512_transpose_vec(x_ptrs[t], K, dst);
+            else
+#endif
+#if STRATA_Q4S_HAVE_AVX2_TARGET
+            if (isa == 2) q4s_avx2_transpose_vec(x_ptrs[t], K, dst);
+            else
+#endif
+#if STRATA_Q4S_HAVE_NEON
+            if (isa == 1) q4s_transpose_vec_scalar(x_ptrs[t], K, dst);
+            else
+#endif
+            (void) dst;
+            x_t_ptrs[t] = dst;
+        } else {
+            x_t_ptrs[t] = nullptr;
+        }
+    }
+}
+
+}  // namespace
+
+void q4s_gu_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, const uint8_t* body,
+                 const void* const* act_rot, int nt, float* const* ff, int r0, int r1) {
+    if (nt <= 0 || r1 <= r0) return;
+    const int D = (int) f.n_embd, I = (int) f.n_ff;
+    const uint8_t* w_gu = body + hdr.gu_off;
+    const bool has_sxd = (hdr.flags & strata::core::kQ4sFlagHasSxd) != 0 && hdr.sxd_off >= 0;
+    const uint8_t* sxd = has_sxd ? (body + hdr.sxd_off) : nullptr;
+    const int isa = q4s_active_isa();
+
+    alignas(64) float g_buf[16 * 64];
+    alignas(64) float u_buf[16 * 64];
+
+    for (int t0 = 0; t0 < nt; t0 += 16) {
+        const int bnt = (std::min)(16, nt - t0);
+        const float* x_ptrs[16];
+        const float* x_t_ptrs[16];
+        q4s_transpose_batch(act_rot, t0, bnt, D, isa, x_ptrs, x_t_ptrs);
+
+        for (int c0 = r0; c0 < r1; c0 += 64) {
+            const int c1 = (std::min)(r1, c0 + 64);
+            const int nrows = c1 - c0;
+            q4s_dot_rows_batch(hdr.gu_code, w_gu, c0, c1, D, x_ptrs, x_t_ptrs, bnt, isa, g_buf, nrows, c0);
+            q4s_dot_rows_batch(hdr.gu_code, w_gu, I + c0, I + c1, D, x_ptrs, x_t_ptrs, bnt, isa, u_buf, nrows, I + c0);
+            for (int t = 0; t < bnt; ++t) {
+                float* dst = ff[t0 + t];
+                const float* gt = g_buf + static_cast<size_t>(t) * nrows;
+                const float* ut = u_buf + static_cast<size_t>(t) * nrows;
+                if (has_sxd) {
+                    for (int r = c0; r < c1; ++r) {
+                        const uint16_t h16 = static_cast<uint16_t>(sxd[2 * r] | (sxd[2 * r + 1] << 8));
+                        dst[r] = strata::q4lite::q4_swiglu(gt[r - c0], ut[r - c0], 0.0f, 0) /
+                                 strata::q4lite::cpu::half_to_float(h16);
+                    }
+                } else {
+                    for (int r = c0; r < c1; ++r)
+                        dst[r] = strata::q4lite::q4_swiglu(gt[r - c0], ut[r - c0], 0.0f, 0);
+                }
+            }
+        }
+    }
+}
+
+void q4s_down_rows(const NativeFmt& f, const strata::core::Q4sBlobHeader& hdr, const uint8_t* body,
+                   const void* const* h_rot, int nt, float* const* out, int r0, int r1) {
+    if (nt <= 0 || r1 <= r0) return;
+    const int I = (int) f.n_ff;
+    const uint8_t* w_dn = body + hdr.dn_off;
+    const int isa = q4s_active_isa();
+
+    alignas(64) float o_buf[16 * 64];
+
+    for (int t0 = 0; t0 < nt; t0 += 16) {
+        const int bnt = (std::min)(16, nt - t0);
+        const float* x_ptrs[16];
+        const float* x_t_ptrs[16];
+        q4s_transpose_batch(h_rot, t0, bnt, I, isa, x_ptrs, x_t_ptrs);
+
+        for (int c0 = r0; c0 < r1; c0 += 64) {
+            const int c1 = (std::min)(r1, c0 + 64);
+            const int nrows = c1 - c0;
+            q4s_dot_rows_batch(hdr.dn_code, w_dn, c0, c1, I, x_ptrs, x_t_ptrs, bnt, isa, o_buf, nrows, c0);
+            for (int t = 0; t < bnt; ++t)
+                std::memcpy(out[t0 + t] + c0, o_buf + static_cast<size_t>(t) * nrows,
+                            static_cast<size_t>(nrows) * sizeof(float));
+        }
+    }
 }
 
 }  // namespace strata::kernels::cpu

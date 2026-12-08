@@ -311,7 +311,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     uint64_t used = 0;
     for (const auto& pr : ranked) {
         if (primary.slot_of(pr.first, pr.second) >= 0) continue;
-        const uint64_t b = lay.blob_bytes(pr.first);
+        const uint64_t b = lay.blob_bytes(pr.first, pr.second);
         const uint64_t b256 = lay.native ? (b + 255) / 256 * 256 : lay.max_blob;
         if (used + b256 > budget) break;
         if (max_slots > 0 && (int64_t) pick.size() >= max_slots) break;
@@ -334,7 +334,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
         if (advise && i + kAhead < pick.size()) (void) src.advise_pairs(&pick[i + kAhead], 1);
         const int32_t slot = cache_.admit(pr.first, pr.second);
         const uint8_t* b = src.blob(pr.first, pr.second);
-        if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
+        if (slot < 0 || b == nullptr || !cache_.fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first, pr.second))) {
             err = "peer experts: fill failed: " + err;
             close();
             return false;
@@ -343,7 +343,7 @@ bool PeerExperts::open(int device, const std::vector<std::pair<int32_t, int32_t>
     }
     const auto& f0 = pick.front();
     if (!cache_.verify_slot(res_[(size_t) (f0.first * n_expert + f0.second)], src.blob(f0.first, f0.second), err,
-                            (int64_t) lay.blob_bytes(f0.first))) {
+                            (int64_t) lay.blob_bytes(f0.first, f0.second))) {
         err = "peer experts: " + err;
         close();
         return false;
@@ -690,12 +690,20 @@ bool PeerExperts::adapt(const float* usage, const int32_t* res0, int max_swaps, 
     for (const Swap& s : swaps) {
         const size_t in = (size_t) (s.layer * n_expert_ + s.in), out = (size_t) (s.layer * n_expert_ + s.out);
         const int32_t slot = res_[out];
-        const uint8_t* b = src_->blob(s.layer, s.in);
-        if (slot < 0 || b == nullptr) continue;
+        const uint64_t need_bytes = lay.blob_bytes(s.layer, s.in);
+        if (slot < 0 || cache_.slot_capacity(slot) < (size_t) need_bytes) continue;
+        BlobPart bp[4];
+        const int np = src_->blob_parts(s.layer, s.in, bp);
         if (gated && issued_layer >= 0 && issued_layer != s.layer) tick(issued_layer);
-        if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) lay.blob_bytes(s.layer), cudaMemcpyHostToDevice,
-                                refill_), "refill", err))
-            return false;
+        if (np > 0) {
+            if (!cache_.fill_slot_parts(slot, bp, np, refill_, err)) return false;
+        } else {
+            const uint8_t* b = src_->blob(s.layer, s.in);
+            if (b == nullptr) continue;
+            if (!ck(cudaMemcpyAsync(cache_.device_slot(slot), b, (size_t) need_bytes, cudaMemcpyHostToDevice,
+                                    refill_), "refill", err))
+                return false;
+        }
         if (gated) {
             (*gate_has_)[(size_t) s.layer] = 1;
             *gate_last_ = std::max(*gate_last_, s.layer);
