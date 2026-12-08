@@ -18,6 +18,9 @@
 - Source: the Strata server log (one `done:` line per request with end time, output tokens and decode rate). The decode
   rate matches the engine log's `generated in ... (tok/s)` for the same request. `requests.csv` holds end time
   (seconds from the start of the pair), tokens and rate; no prompts or answers.
+- Later pair (`real-agent-pair-2/`): two Cline runs on two real projects, one per replica, from 22:22:49 local (the
+  moment both were running) to the last finished request at 16 min 41 s, while both runs went on. 226 requests,
+  317,574 output tokens. Same log, same method.
 - Peaks are measured, not estimated, but each request's tokens are assumed to arrive at an even rate over its decode
   time. The 10 s figure is more sensitive to that than the 60 s figure, so the 60 s peak is the headline.
 - Not used as a speed figure: all output over the whole run's wall time (358.4 tok/s). Over half of that wall time one

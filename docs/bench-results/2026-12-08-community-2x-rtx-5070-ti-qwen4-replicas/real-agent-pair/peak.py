@@ -24,7 +24,7 @@ def peak(w):
 
 total = sum(n for _, _, n, _ in reqs)
 print(f"requests {len(reqs)}, output tokens {total:,}, length {length:.0f} s")
-print(f"peak 60 s: {peak(60):.1f} tok/s, peak 10 s: {peak(10):.1f} tok/s")
+print(f"peak 60 s: {peak(60):.1f} tok/s, peak 30 s: {peak(30):.1f} tok/s, peak 10 s: {peak(10):.1f} tok/s")
 big = max((q for q in reqs if q[2] >= 1000), key=lambda q: q[3])
 print(f"best single request (>= 1000 tokens): {big[3]:.1f} tok/s ({big[2]:,} tokens)")
 print(f"sustained: {total / length:.1f} tok/s (all output / whole run, incl. prompt reads and tool time)")

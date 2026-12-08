@@ -27,21 +27,27 @@ loaded engine before each run). Medians of the three runs' medians; tok/s.
 
 **Seen in real agent work (not the standard suite).** The suite caps answers at 512 tokens, which is short for two
 cards: the second wave's prompt read sits inside each ~4 s round. So we also measured two coding agents (Cline, thinking
-on, effort xhigh) working at the same time, one per replica, for 25 min 7 s, from the server's own per-request log:
+on, effort xhigh) working at the same time, one per replica, from the server's own per-request log. First pair: a
+test task on both agents, 25 min 7 s. Later pair: two real project runs (code and review parts) the same night,
+16 min 41 s from the moment both were running. Both cards summed, tok/s:
 
-| Measure | tok/s |
-| --- | ---: |
-| **Peak, 60 s window (both cards)** | **553.5** |
-| Peak, 10 s window | 583.5 |
-| Best single request (>= 1,000 tokens) | 361.8 |
-| **Sustained while both cards generate** (11.3 min of the 25 min in total) | **532.1** |
+| Measure | First pair | Later pair |
+| --- | ---: | ---: |
+| **Peak, 10 s window** | 583.5 | **618.2** |
+| Peak, 30 s window | 583.5 | 583.6 |
+| **Peak, 60 s window** | **553.5** | **558.3** |
+| Best single request (>= 1,000 tokens) | 361.8 | 404.0 |
+| **Sustained while both cards generate** | **532.1** (11.3 min, 45 % of the run) | **556.2** (5.4 min, 32 %) |
+| All output / whole run (incl. prompt reads, tool calls) | 358.4 | 317.4 |
 
 How: each request's output (from the log line `done: N tokens ... (R tok/s)`, R = the engine's decode rate) is spread
 evenly over its decode time `[end - N/R, end]`, both replicas summed, window sliding in 0.1 s steps. Data and script:
-[`real-agent-pair/`](real-agent-pair/) (`python peak.py requests.csv 1506.7`). "While both cards generate" = the summed decode
-rate over the 0.1 s steps in which both replicas were generating (45 % of the run); the rest is prompt reads, tool
-calls and one agent waiting on the other. A second pair on other projects the same evening (its first 14 min) gave
-551.8 (60 s peak) and 537.8 (both generating), from the same log.
+[`real-agent-pair/`](real-agent-pair/) (`python peak.py requests.csv 1506.7`) and
+[`real-agent-pair-2/`](real-agent-pair-2/) (`python peak.py requests.csv 1000.5`). "While both cards generate" = the
+summed decode rate over the 0.1 s steps in which both replicas were generating; the rest is prompt reads, tool calls
+and one agent waiting on the other. Another pair on other projects the same evening (its first 14 min) gave 551.8
+(60 s peak) and 537.8 (both generating), from the same log. A live view with finer time steps showed up to ~636 tok/s;
+the even-spread method above smooths short bursts, so the table is the conservative figure.
 
 **Strata's quick tool** (`tools/strata_bench.py --clients 2 --long`, thinking off, temperature 0), one run:
 chat decode 248.7, prompt 4K / 16K / 32K 6,309 / 7,489 / 7,538, agent session decode 280.4 (cache hit 71.3 %),
