@@ -16,8 +16,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
-
-#include <algorithm>
+#include <atomic>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -2109,18 +2108,27 @@ struct GdnTcNorm {
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
     if (T <= 0) return cudaSuccess;
+    // STRATA_GDN_TC_ANY_SMS=1 (opt-in, off by default): lifts the sms >= HV (48) guard for the split GDN TC scan
+    // on <48-SM CUDA cards (e.g. RTX 3060/4060/5060), running the 48 blocks across waves while keeping the
+    // architecture (>= sm_80), shared-memory, and single-block SM guards intact. On Windows CUDA, STRATA_GDN_TC=1
+    // must also be set since the TC scan is off by default there. Adapted from dzubakin/strata-scoria (MIT, 8aef5b147c).
+    static const bool any_sms_env = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_ANY_SMS");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    int any_sms_dev = 0, sms_count = 0;
     {
-        int dev = 0, major = 0, sms = 0, smem = 0;
-        if (cudaGetDevice(&dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
+        int major = 0, smem = 0;
+        if (cudaGetDevice(&any_sms_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, any_sms_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms_count, cudaDevAttrMultiProcessorCount, any_sms_dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, any_sms_dev) != cudaSuccess) {
             cudaGetLastError();
             return cudaErrorNotSupported;
         }
         const GdnProbe* pr = gdn_probe_get();   // tests only: fewer SMs than value heads run the 48 blocks in several waves
-        const bool any_sms = pr != nullptr && pr->any_sms;
-        if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HV) ||
+        const bool any_sms = (split && any_sms_env) || (pr != nullptr && pr->any_sms);
+        if (strata::cc_major_of(major) < 8 || (!any_sms && sms_count < HV) ||
             (size_t) strata::smem_optin_of(smem) < (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>))
             return cudaErrorNotSupported;
     }
@@ -2204,6 +2212,12 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             gdn_tc_scan_kernel<false, true><<<HV, GTC_CW * 32, kTcScanSmemSplit, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
         else
             gdn_tc_scan_kernel<false><<<HV, GTC_CW * 32, kTcScanSmem<false>, s>>>(state, h, sc.ti, sc.te, sc.sc, sc.kq, sc.pi, y, t0, nch, T);
+    }
+    static std::atomic<bool> announced[64] = {};
+    if (split && any_sms_env && sms_count < HV && any_sms_dev >= 0 && any_sms_dev < 64 &&
+        !announced[any_sms_dev].exchange(true, std::memory_order_relaxed)) {
+        std::fprintf(stderr, "strata ab: STRATA_GDN_TC_ANY_SMS active=1 (CUDA%d, split scan, %d SMs < %d value heads)\n",
+                     any_sms_dev, sms_count, HV);
     }
     return cudaSuccess;
 }

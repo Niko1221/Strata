@@ -13004,6 +13004,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GDN_TC_ANY_SMS",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/kernels.cu",
+     "line": 1735,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "[checked] opt-in (CUDA): allows the split GDN TC scan to run on <48-SM sm_80+ GPUs (e.g. RTX 3060/4060/5060) across waves; non-bitwise reduction order, zero effect on >=48-SM GPUs; Windows CUDA also requires STRATA_GDN_TC=1 (src/prefill/kernels.cu; adapted from dzubakin/strata-scoria, MIT).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GDN_TC_FUSE",
    "backends": [
     "cuda-hip"
@@ -37493,6 +37521,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_KV_HOST_LAZY",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 658,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in (Linux): reserves streamed KV host copy via mmap and pins pages in steps as context grows (src/core/layer.cpp, include/strata/core/kv_lazy.hpp; adapted from dzubakin/strata-scoria, MIT).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_KV_HOST_REGISTER",
    "backends": [
     "cuda-hip"
@@ -37525,6 +37581,34 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[reviewed] Documented override of pinning order (WSL2 auto-detected). [phaseA-tests/split145/v1/docs/DETAILS.md:86]",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_HOST_SHRINK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 923,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in (Linux, requires STRATA_KV_HOST_LAZY=1): unregisters and remaps host KV pages past a shorter conversation via MAP_FIXED anonymous mmap so ROCm KFD and CUDA release RAM (src/core/layer.cpp, include/strata/core/kv_lazy.hpp; adapted from dzubakin/strata-scoria, MIT).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -37788,6 +37872,34 @@
    "status": "research",
    "owner": "prefill",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_KV_STREAM_FAST",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/kv_stream.cu",
+     "line": 264,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels",
+   "note": "[checked] opt-in (CUDA/HIP): zero-spill templated kv_stream copy + 128-bit int4 vectorized page resolve for streamed host KV (engine/src/kernels/cuda/kv_stream.cu).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -67332,6 +67444,34 @@
    "status": "research",
    "owner": "kernels/cuda",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_ROPE_TABLE_SKIP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/layer.cpp",
+     "line": 980,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "[checked] opt-in: omits QsaState RoPE cos/sin table allocation (64 MiB at 262K, 256 MiB at 1M) when native rope and native QSA indexer are active and STRATA_ROPE_TABLE=1 is unset (src/core/layer.cpp, include/strata/core/rope_table_skip.hpp; adapted from dzubakin/strata-scoria, MIT).",
    "retire_after": "",
    "retired_in": ""
   },
