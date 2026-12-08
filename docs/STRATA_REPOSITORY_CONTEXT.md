@@ -119,7 +119,7 @@ custom provider and endpoint without submitting a completion.
 
 ## Controlled benchmark protocol
 
-The benchmark dataset at benchmarks/strata_graph_eval_v1.jsonl contains six
+The benchmark dataset at benchmarks/strata_graph_eval_v1.jsonl contains seven
 engineering-history cases across provider resolution, MCP tooling, gateway
 session routing, delegation, model selection and a deliberately missing-path
 negative control. Each case carries exact path literals and a human-review
@@ -144,7 +144,7 @@ submit if another request entered the endpoint. The adaptive arm retains its
 existing zero-in-flight preflight. All arms use temperature zero and the
 same completion budget by default. Results store the prompt hash, exact
 literals, retrieval budget, answer, token usage, latency and tool metrics;
-the prompt itself is not duplicated into the result ledger.
+the prompt itself is not duplicated into the result ledger. A held admission or fixed-context retrieval is also recorded as a held case with no fabricated answer or inference metrics.
 
 After collecting all arms, summarize measured cost and retrieval volume:
 
