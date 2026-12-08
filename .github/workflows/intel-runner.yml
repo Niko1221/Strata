@@ -206,6 +206,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
+          bash .github/ci/intel0178/probe3.sh || true
           chmod +x .github/ci/intel0178/ocloc_wrap.sh; OC=$(readlink -f "$(command -v ocloc)"); echo "host ocloc: $OC"
           docker run --rm --user "$(id -u):$(id -g)" -v /usr/lib/x86_64-linux-gnu:/host-lib:ro -v "$OC":/host-bin/ocloc:ro -v "$PWD/.github/ci/intel0178/ocloc_wrap.sh":/usr/bin/ocloc:ro strata-ci/sycl-u2204:oneapi2026.1-v2 \
             bash -c 'printf "__kernel void k(__global int* a){a[get_global_id(0)] = 1;}\n" > /tmp/t.cl; ocloc compile -file /tmp/t.cl -device bmg-g31 -out_dir /tmp/o 2>&1 | tail -n 5; ls /tmp/o | head -3' 2>&1 | tee "$RUNNER_TEMP/r0178a/results/ocloc-smoke.log"
