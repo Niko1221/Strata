@@ -1,6 +1,8 @@
 """CPU-only tests for Strata's explicit graph-context tool loop."""
 import json
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
 import strata_graph_agent as A
 
@@ -97,6 +99,109 @@ class GraphAgentTests(unittest.TestCase):
             with self.assertRaisesRegex(A.GraphAgentError, "busy"):
                 A.run_agent("Investigate src/main.rs", enable_repository_context=True,
                             model="strata/test", bridge_call=lambda args: graph_result())
+
+    def test_real_http_wire_round_trip_uses_status_models_and_chat_endpoints(self):
+        requests = []
+        replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": "http-call-1", "type": "function",
+                    "function": {"name": "repository_context", "arguments": json.dumps({"literals": ["src/main.rs"]})}
+                }]
+            }}]},
+            {"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "HTTP wire round trip passed."
+            }}]},
+        ]
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def send_json(self, value):
+                raw = json.dumps(value).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == "/v1/status":
+                    self.send_json({"loaded": True, "activity": {"in_flight": 0}})
+                elif self.path == "/v1/models":
+                    self.send_json({"data": [{"id": "strata/test-http"}]})
+                else:
+                    self.send_error(404)
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                requests.append((self.path, body))
+                if self.path != "/v1/chat/completions" or not replies:
+                    self.send_error(404)
+                    return
+                self.send_json(replies.pop(0))
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            result = A.run_agent(
+                "Investigate src/main.rs",
+                base_url=f"http://127.0.0.1:{server.server_address[1]}",
+                enable_repository_context=True,
+                bridge_call=lambda args: graph_result(),
+            )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(result["answer"], "HTTP wire round trip passed.")
+        self.assertEqual(result["model"], "strata/test-http")
+        self.assertEqual(result["tool_rounds"], 1)
+        self.assertEqual([path for path, _ in requests], ["/v1/chat/completions"] * 2)
+        self.assertEqual(requests[0][1]["tool_choice"], "auto")
+        self.assertFalse(requests[0][1]["parallel_tool_calls"])
+        tool_messages = [m for m in requests[1][1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(tool_messages[0]["tool_call_id"], "http-call-1")
+        self.assertIn("strata-repository-context-tool-result.v1", tool_messages[0]["content"])
+
+    def test_real_http_wire_preflight_blocks_busy_endpoint_before_completion(self):
+        paths = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                paths.append(self.path)
+                raw = json.dumps({"loaded": True, "activity": {"in_flight": 1}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_POST(self):
+                paths.append(self.path)
+                self.send_error(500)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaisesRegex(A.GraphAgentError, "busy"):
+                A.run_agent(
+                    "Investigate src/main.rs",
+                    base_url=f"http://127.0.0.1:{server.server_address[1]}",
+                    enable_repository_context=True,
+                    bridge_call=lambda args: graph_result(),
+                )
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+        self.assertEqual(paths, ["/v1/status"])
 
     def test_context_tool_requires_explicit_opt_in(self):
         with self.assertRaises(A.GraphAgentError):
