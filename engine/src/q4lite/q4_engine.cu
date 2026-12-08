@@ -1174,7 +1174,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             if (!no_fuse && N >= 64 && bw::fast_mode(opt.device) && bw::hc_prefill_on(opt.device) &&
                 bw::device_profile(opt.device).has_tc_sm80 &&
                 c.hc == 4 && D == 2048 && c.hc_rank == 256 &&
-                hw.down.p && hw.down.code == 8 && hw.up.p && hw.up.code == 8 && (!hw.inject.p || hw.inject.code == 8)) {
+                hw.down && hw.down.code == 8 && hw.up && hw.up.code == 8 && (!hw.inject || hw.inject.code == 8)) {
                 gpu::hc_prefill_norm_rot_inj_f16(I.h, hw.norm, hw.inject.qp, hw.inject.ep, hw.inject.p, c.hc, D, c.eps, N, I.hn, I.rot, I.raw, st);
                 if (gpu::bw_dense_gemm_cublaslt_x16(hw.down.p, hw.down.code, hw.down.qp, hw.down.ep, c.hc_rank, HD, I.rot, N, I.t, c.hc_rank, opt.device, st)) {
                     gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, nullptr, I.trot, st);
@@ -1193,7 +1193,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                         if (!gpu::bw_verify_dense_use_x(hw.down.p, hw.down.code, hw.down.rows, hw.down.cols, hw.down.qp, hw.down.ep, N, I.t, c.hc_rank, opt.device, st)) {
                             gemv_dense(hw.down, I.rot, N, I.t, c.hc_rank, st);
                         }
-                        if (hw.inject.p && !gpu::bw_verify_dense_use_x(hw.inject.p, hw.inject.code, hw.inject.rows, hw.inject.cols, hw.inject.qp, hw.inject.ep, N, I.raw, c.hc, opt.device, st)) {
+                        if (hw.inject && !gpu::bw_verify_dense_use_x(hw.inject.p, hw.inject.code, hw.inject.rows, hw.inject.cols, hw.inject.qp, hw.inject.ep, N, I.raw, c.hc, opt.device, st)) {
                             gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
                         }
                     }
@@ -1334,7 +1334,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         // the shared expert on a second stream (fork / join with events: also inside a captured graph on CUDA; on HIP with STRATA_Q4_ARCH=1, single-stream inside hipGraph only so eager prefill keeps dual-stream overlap)
         const bool halo_one_stream = I.halo != 0 && halo_q4_env_sub("STRATA_HALO_Q4_GRAPH", true);
 #if defined(STRATA_USE_HIP)
-        const bool hip_in_graph = strata::core::q4_arch_enabled() &&
+        // On RDNA4 ROCm 7.10 (R9700 gfx1201), dual-stream hipGraph overlaps shared expert (+7.5% faster: 82.6 vs 76.9 tok/s,
+        // 15.6 vs 17.4 ms/round); keep graph-scoped single-stream opt-in via STRATA_HIP_GRAPH_1STREAM=1 for older ROCm stacks.
+        const bool hip_in_graph = strata::core::q4_arch_env_on("STRATA_HIP_GRAPH_1STREAM") &&
             (I.win_mode || (I.graphs && !embd_in && !I.batch && N == 1 && n_logits <= 1 && !opt.capture && !opt.profile && !m_->stager));
 #else
         constexpr bool hip_in_graph = false;
@@ -1869,7 +1871,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
                 if (opt.profile) sec("hc_pre");
-                if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+                if (bw::enabled(opt.device) && Ly.hc_mlp.inject) {
                     f_moe(il, st, true);
                     if (!stage_err.empty()) { err = stage_err; return false; }
                 } else {
@@ -2044,7 +2046,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
             f_inject(st);
             f_hc_read(Ly.hc_mlp, false, st);
             if (opt.profile) sec("hc_pre");
-            if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+            if (bw::enabled(opt.device) && Ly.hc_mlp.inject) {
                 f_moe(il, st, true);
                 if (!stage_err.empty()) { err = stage_err; return false; }
             } else {
@@ -2353,7 +2355,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (!okm) return false;
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
-                if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+                if (bw::enabled(opt.device) && Ly.hc_mlp.inject) {
                     f_moe(il, st, true);
                     if (!stage_err.empty()) { err = stage_err; return false; }
                 } else {
@@ -2429,7 +2431,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         gpu::hc_down_act_rot_prefill(I.t, N, c.hc_rank, c.hc, I.trot, nullptr, st);
         gemv_dense(hw.up, I.trot, N, I.u, HD, st);
         gpu::hc_mix_bf16(I.u, I.h_bf16, hw.norm, I.hc_rstd, c.hc, D, N, I.x, st);
-        if (hw.inject.p) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
+        if (hw.inject) gemv_dense(hw.inject, I.rot, N, I.raw, c.hc, st);
         if (want_xr) L::fwht128(I.x, I.xr, N, D, st);
     };
     if (use_hc_bf16) {
@@ -2488,7 +2490,7 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         sec("hc_pre");
         capture(il, "mlp_x", I.x, D);
-        const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !opt.capture && Ly.hc_mlp.inject.p;
+        const bool fuse_pf_mi = !use_hc_bf16 && bw::enabled(opt.device) && !loop_run && !opt.capture && static_cast<bool>(Ly.hc_mlp.inject);
         f_moe(il, s, fuse_pf_mi);
         if (!stage_err.empty()) { err = stage_err; return false; }
         if (loop_run) I.loop->lora_add(1, loop_pass, il, I.x, I.y, N, s);   // mlp LoRA on the MoE block's output

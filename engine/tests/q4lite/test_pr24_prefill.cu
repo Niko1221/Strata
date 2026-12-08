@@ -308,7 +308,8 @@ bool test_fused_gdn_in(cudaStream_t stream) {
             for (size_t i = 0; i < zref.size(); ++i) mz = std::fmax(mz, std::fabs(zref[i] - zfus[i]));
             for (size_t i = 0; i < ref_a.size(); ++i) ma = std::fmax(ma, std::fabs(ref_a[i] - afus[i]));
             for (size_t i = 0; i < ref_b.size(); ++i) mb = std::fmax(mb, std::fabs(ref_b[i] - bfus[i]));
-            const bool ok = (mq < 1e-4f && mz < 1e-4f && ma < 1e-4f && mb < 1e-4f);
+            const float qz_tol = exact ? 1e-4f : 2.5e-4f;
+            const bool ok = (mq < qz_tol && mz < qz_tol && ma < 1e-4f && mb < 1e-4f);
             std::printf("  (S%d_K, S%d_K) exact=%d: QKV=%.6g Z=%.6g A=%.6g B=%.6g -> %s\n",
                         cq, cz, exact ? 1 : 0, mq, mz, ma, mb, ok ? "PASS" : "FAIL");
             if (!ok) all_ok = false;

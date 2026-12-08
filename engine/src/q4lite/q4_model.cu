@@ -298,7 +298,14 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         (void) pf; (void) pft;
 #endif
         L.stream_pack = ok;
-        L.bf16_gates = strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES");
+#if defined(STRATA_USE_HIP)
+        // On RDNA3/4 wave32 HIP, FP32 k_router outperforms BF16 k_router_bf16 unless explicitly requested.
+        L.bf16_gates = strata::core::q4_arch_env_set("STRATA_Q4_BF16_GATES")
+                           ? strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES", /*lossy=*/true)
+                           : false;
+#else
+        L.bf16_gates = strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES", /*lossy=*/true);
+#endif
     }
     // pass 1: size
     L.dry = true;
@@ -416,7 +423,7 @@ bool GpuModel::build_packed_s8(uint64_t keep_free, std::string& err) {
 }
 
 bool GpuModel::build_bw_vhead(uint64_t keep_free, std::string& err) {
-    if (!bw::vhead_on(device_) || !head.p || head.code != 8) return true;
+    if (!bw::vhead_on(device_) || !head || head.code != 8) return true;
     // Never steal 242 MiB from MoE experts when any expert overflowed to host (5070 Ti / 5080 / 5090 high-ctx or C64) unless explicitly forced
     if (!bw::vhead_forced(device_) && experts_host > 0) return true;
     return gpu::bw_vhead_build(vhead_bp, head.p, head.qp, head.ep, head.rows, head.cols, keep_free, device_, err);

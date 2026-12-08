@@ -756,7 +756,14 @@ int main(int argc, char** argv) {
         else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
         const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
-        const bool auto_screen = strata::core::q4_arch_flag("STRATA_Q4_SCREEN_AUTO") && !no_screen_env;
+#if defined(STRATA_USE_HIP)
+        const bool auto_screen_dflt = false;
+#else
+        const bool auto_screen_dflt = (model.head.code != 8);
+#endif
+        const bool auto_screen = (strata::core::q4_arch_env_set("STRATA_Q4_SCREEN_AUTO")
+                                     ? strata::core::q4_arch_env_on("STRATA_Q4_SCREEN_AUTO")
+                                     : (strata::core::q4_arch_fast() && auto_screen_dflt)) && !no_screen_env;
         const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen);
         if (want_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
