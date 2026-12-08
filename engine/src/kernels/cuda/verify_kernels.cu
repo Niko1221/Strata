@@ -1740,7 +1740,7 @@ void gdn_conv_l2_groups(const GdnConvGroups& groups, const float* qkv, const flo
     check("gdn_conv_l2_groups");
 }
 
-int gdn_ab_fast();
+static int gdn_ab_fast();
 
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels, int qk_heads,
                        float eps, int n_tok, int t_begin, bool commit, const float* x, const uint16_t* w_alpha,

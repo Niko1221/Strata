@@ -561,17 +561,16 @@ bool fuse_rows_on() {
 #endif
 }
 
-// 143-amdk: STRATA_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in: measured -0.3% on gfx1201 (the a/b dot chain is the longer one).
-// On desktop sm_120 with nv8211 enabled, fuse conv+ab by default unless STRATA_FUSE_CONVAB=0 (saves 30 launches/step).
+// 143-amdk: STRATA_FUSE_CONVAB=1 - the GDN conv and the a/b projections in one launch.  Opt-in on HIP and CUDA (default off).
 bool fuse_convab_on() {
-#if defined(STRATA_USE_HIP)
-    static const bool on = [] { const char* v = std::getenv("STRATA_FUSE_CONVAB"); return v != nullptr && std::atoi(v) != 0; }();
-    return on;
-#elif defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL)
+#if defined(STRATA_GPU_METAL) || defined(STRATA_USE_SYCL) || defined(STRATA_HIP_GFX906)
     return false;
 #else
-    if (const char* v = std::getenv("STRATA_FUSE_CONVAB")) return v[0] != '\0' && std::atoi(v) != 0;
-    return strata::nv8211_sm120_current();
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_FUSE_CONVAB");
+        return v != nullptr && v[0] != '\0' && std::atoi(v) != 0;
+    }();
+    return on;
 #endif
 }
 
