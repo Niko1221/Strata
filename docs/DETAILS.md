@@ -716,7 +716,7 @@ tables per token). The scaling is fixed for the whole run, because the KV cache 
 - Source setup: `START-HERE.bat --setup --context 393216` picks yarn and derives the factor (final context / 262,144, at least 1).
   `--rope-scaling` and `--rope-scale` override; an explicit `--rope-scaling none` for a context past 262,144 is refused.
 - Engine flags: `--rope-scaling none|linear|yarn`, `--rope-scale F`, `--rope-freq-base`, `--rope-freq-scale`,
-  `--yarn-orig-ctx` (262,144), `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-fast` (32), `--yarn-beta-slow` (1).
+  `--yarn-orig-ctx` (the model file's `context_length`, else 262,144), `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-fast` (32), `--yarn-beta-slow` (1).
   A fine-tune's `rope.scaling.*` keys are the defaults the flags override.
 - Within the trained range a scaled run is a slightly different model, so setup turns scaling on only past 262,144.
   Pictures read the same scaled table; that is unmeasured, and the evidence in History is all text.
