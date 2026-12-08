@@ -73,7 +73,7 @@ def main() -> int:
     tok_names = list(F.TOKENIZER_FILES)
     for s in sets:
         if s == "compact":
-            d = cache / "models" / "compact"
+            d = cache / "data" / "models" / "qwen4-35b-a3b" / "compact"
             for name in ("Qwen4-35B-A3B-Compact.strata", "Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-MTP.strata", "Qwen4-35B-A3B-Vision.strata"):
                 size, sha = F.FILES[name]
                 remote = F.REMOTE_NAMES.get(name, name)
@@ -82,7 +82,7 @@ def main() -> int:
                 fetch(f"{STRATA_REPO_BASE}/tokenizer/{name}", d / "tokenizer" / name, size, sha)
         elif s in ("ud", "gsq"):
             build = "UD-Q4_K_XL" if s == "ud" else "GSQ-RCO-IQ3_S"
-            d = cache / "models" / build
+            d = cache / "data" / "models" / "qwen4-35b-a3b" / build
             files = F.gguf_files(build)
             remote = F.gguf_remote(build)
             for role in ("shard1", "shard2"):
@@ -94,7 +94,7 @@ def main() -> int:
                 fetch(f"{STRATA_REPO_BASE}/tokenizer/{name}", d / "tokenizer" / name, size, sha)
         elif s == "df2":
             from strata_control import drafting
-            d = cache / "models" / "df2"
+            d = cache / "dl" / "df2"
             base = drafting.qwen4_base_url()
             for name, size, sha in drafting.QWEN4_FILES:
                 fetch(f"{base}/{name}", d / name, size, sha)
