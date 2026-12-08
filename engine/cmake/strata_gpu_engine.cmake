@@ -99,6 +99,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
                           src/kernels/cuda/tree_verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/q4s_expert.cu
                           src/kernels/cuda/rdna_gr.cu
                           src/kernels/cuda/rdna_mmvq.cu
                           src/kernels/cuda/megakernel_gdn.cu
@@ -279,9 +280,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an
-    # FMA changes tie results. The embedding gather also relies on separately rounded operations.
+    # FMA changes tie results. The embedding gather and Q4S FWHT/dot parity also rely on explicit rounding.
     set_source_files_properties(src/kernels/cuda/elementwise.cu src/kernels/cuda/quantize_act.cu
+      src/kernels/cuda/q4s_expert.cu
       PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
+
+  # Qwen4-35B-A3B One-Engine Q4S (.strata S_K) GPU operator-level parity & graph-capture test (CUDA + HIP wave32)
+  if(STRATA_BUILD_TESTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP))
+    add_executable(q4s_parity src/kernels/q4s_parity.cpp)
+    target_include_directories(q4s_parity PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR}/include
+      ${CMAKE_CURRENT_SOURCE_DIR}/src/q4lite
+      ${_strata_gpu_include_directories})
+    target_link_libraries(q4s_parity PRIVATE strata_kernels strata_kernels_cpu ${_strata_gpu_runtime_target})
+    add_test(NAME q4s_parity COMMAND q4s_parity)
+    set_tests_properties(q4s_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 180)
   endif()
 
   set(STRATA_ORACLE_SOURCE_DIR "" CACHE PATH "Pinned llama.cpp source for independent CUDA parity tests")

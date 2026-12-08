@@ -360,6 +360,7 @@ private:
     uint8_t* dense_ = nullptr;
     uint8_t* experts_ = nullptr;
     bool native_experts_ = false;
+    bool q4s_experts_ = false;
     strata::kernels::NativeExpertLayout expert_layout_{};
     uint64_t expert_blob_bytes_ = 0;
     // the prompt room: the experts' pinned host snapshot, its size, and whether a prompt has taken their contents
@@ -414,6 +415,7 @@ private:
     unsigned long long* grp_ptr_ = nullptr;
     int32_t *grp_start_ = nullptr, *grp_counts_ = nullptr;
     float* hit_xs_ = nullptr;
+    float* q4s_xr_ = nullptr;
     void* hit_scratch_ = nullptr;
     float* sh_scratch_ = nullptr;
     uint16_t* x_bf16_ = nullptr;
