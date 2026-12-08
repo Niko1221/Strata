@@ -143,18 +143,34 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint8_t* pl = blk + 6;
         const int p = 8 * lane, k0 = p / 5, o = p - 5 * k0;   // weights p .. p+7 sit in payload bytes k0 .. k0+2, starting at trit o of byte k0
 #if defined(STRATA_USE_HIP)
-        // 32-bit pack + v_alignbyte_b32 (avoids emulated 64-bit shifts on RDNA3; bit-identical for o in 0..4, max byte o+7 <= 11 so u2.y is unused)
-        const uint2* tab2 = reinterpret_cast<const uint2*>(tab);
-        const uint2 u0 = tab2[pl[k0]];
-        const uint2 u1 = tab2[pl[k0 + 1]];
-        const uint32_t c0 = tab[2 * pl[k0 + 2]];
-        const uint32_t p0 = u0.x;
-        const uint32_t p1 = u0.y | (u1.x << 8);
-        const uint32_t p2 = (u1.x >> 24) | (u1.y << 8) | (c0 << 16);
+        // Arithmetic base-3 trit unpack + v_alignbyte_b32: eliminates 3 random 2 KiB L1 LUT gathers per superblock
+        // (171/512 == 1/3 exact for all 0..242; bit-identical to trit LUT for all valid S1.5 payloads)
+        auto dec5 = [](uint32_t x, uint32_t& lo, uint32_t& hi) {
+            const uint32_t q1 = (x * 171u) >> 9;
+            const uint32_t t0 = (x - q1 * 3u - 1u) & 0xFFu;
+            const uint32_t q2 = (q1 * 171u) >> 9;
+            const uint32_t t1 = (q1 - q2 * 3u - 1u) & 0xFFu;
+            const uint32_t q3 = (q2 * 171u) >> 9;
+            const uint32_t t2 = (q2 - q3 * 3u - 1u) & 0xFFu;
+            const uint32_t q4 = (q3 * 171u) >> 9;
+            const uint32_t t3 = (q3 - q4 * 3u - 1u) & 0xFFu;
+            lo = t0 | (t1 << 8) | (t2 << 16) | (t3 << 24);
+            hi = (q4 - 1u) & 0xFFu;
+        };
+        uint32_t u0x, u0y, u1x, u1y;
+        dec5(pl[k0], u0x, u0y);
+        dec5(pl[k0 + 1], u1x, u1y);
+        const uint32_t b2 = pl[k0 + 2];
+        const uint32_t b2q1 = (b2 * 171u) >> 9;
+        const uint32_t b2q2 = (b2q1 * 171u) >> 9;
+        const uint32_t c0 = ((b2 - b2q1 * 3u - 1u) & 0xFFu) | (((b2q1 - b2q2 * 3u - 1u) & 0xFFu) << 8);
+        const uint32_t p0 = u0x;
+        const uint32_t p1 = u0y | (u1x << 8);
+        const uint32_t p2 = (u1x >> 24) | (u1y << 8) | (c0 << 16);
         const uint32_t lo0 = (o == 4) ? p1 : p0;
         const uint32_t hi0 = (o == 4) ? p2 : p1;
         const uint32_t lo1 = (o == 4) ? p2 : p1;
-        const uint32_t hi1 = (o == 4) ? p2 : p2;
+        const uint32_t hi1 = p2;
         w0 = __builtin_amdgcn_alignbyte(hi0, lo0, static_cast<uint32_t>(o));
         w1 = __builtin_amdgcn_alignbyte(hi1, lo1, static_cast<uint32_t>(o));
 #else
@@ -1464,6 +1480,12 @@ void rdna2_grouped_dn(const GroupWork& w, const uint8_t* sec4, const ExpertDesc*
 }
 
 void grouped_route(const GroupWork& w, const int* idx, int P, cudaStream_t s) {
+#if defined(STRATA_USE_HIP)
+    if (w.n_exp <= 256) {
+        k_route_rdna23<<<1, 256, 0, s>>>(idx, P, w.n_exp, nullptr, 0, nullptr, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, nullptr, nullptr, 0, nullptr, kGNT);
+        return;
+    }
+#endif
     k_route<<<1, 1024, sizeof(int) * 2 * w.n_exp, s>>>(idx, P, w.n_exp, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, kGNT);
 }
 
@@ -1507,14 +1529,18 @@ void grouped_gu_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* de
                    cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((2 * I + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    k_grouped<false, true, kGNT><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), trit_dev());
+    if (P <= 4 * top_k) k_grouped<false, true, 4><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), trit_dev());
+    else if (P <= 8 * top_k) k_grouped<false, true, 8><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), trit_dev());
+    else k_grouped<false, true, kGNT><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, 2 * I, D, I, x, gu, e8p_dev(), trit_dev());
 }
 
 void grouped_dn_q8(const GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const Q8Blk* act, float* ye,
                    cudaStream_t s) {
     const int max_tiles = std::min(w.max_tiles, std::min(P, P / kGNT + w.n_exp + 1));
     const dim3 grid((D + 4 * kGRB - 1) / (4 * kGRB), max_tiles);
-    k_grouped<true, true, kGNT><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), trit_dev());
+    if (P <= 4 * top_k) k_grouped<true, true, 4><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), trit_dev());
+    else if (P <= 8 * top_k) k_grouped<true, true, 8><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), trit_dev());
+    else k_grouped<true, true, kGNT><<<grid, 128, 0, s>>>(sec4, desc, layer_base, slab_ptrs, w.perm, w.tile_e, w.tile_j, w.exp_start, w.exp_cnt, w.ntiles, top_k, D, I, I, act, ye, e8p_dev(), trit_dev());
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------- host side of the tensor-core grouped kernels

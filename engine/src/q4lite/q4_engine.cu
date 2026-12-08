@@ -148,11 +148,13 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
         }
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
-        if (d_xr_q8 && d_act_q8) {
-            gpu::quant_q8(d_xr, d_xr_q8, N, c.D, false, s);
-            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr_q8, d_gu, s);
-            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act_q8, true, s, slabs);
-            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act_q8, d_ye, s);
+        const gpu::Q8Blk* qx = d_xr_q8 ? d_xr_q8 : (ms.q8_max > 0 && N <= ms.q8_max ? ms.q8x : nullptr);
+        gpu::Q8Blk* qa = d_act_q8 ? d_act_q8 : (ms.q8_max > 0 && N <= ms.q8_max ? ms.q8a : nullptr);
+        if (qx && qa) {
+            if (!xr_q8_ready) gpu::quant_q8(d_xr, const_cast<gpu::Q8Blk*>(qx), N, c.D, false, s);
+            gpu::grouped_gu_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, qx, d_gu, s);
+            gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, qa, true, s, slabs);
+            gpu::grouped_dn_q8(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, qa, d_ye, s);
         } else {
             gpu::grouped_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, s);
             gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
@@ -598,6 +600,16 @@ bool Q4Engine::init(GpuModel& model, const EngineOptions& o, strata::kernels::Pl
             I.h_ple_seed_idx.resize(nh);
         }
     }
+#if defined(STRATA_USE_HIP)
+    if (!I.halo && I.moe.q8_max == 0) {
+        const char* eq8 = std::getenv("STRATA_Q4_MOE_Q8");
+        if (eq8 && eq8[0] == '1') {
+            const int qm = static_cast<int>(std::min<size_t>(M, 16));
+            if (!dalloc(&I.moe.q8x, static_cast<size_t>(qm) * (D / 64), "moe q8 x", err) || !dalloc(&I.moe.q8a, static_cast<size_t>(qm) * c.top_k * (c.I_moe / 64), "moe q8 act", err)) return false;
+            I.moe.q8_max = qm;
+        }
+    }
+#endif
     if (!gpu::moe_init(opt.device)) { err = "moe_init failed"; return false; }
     if (!dalloc(&I.moe.ctr, 32, "moe ctr", err)) return false;
     cudaMemset(I.moe.ctr, 0, 32 * sizeof(int));
@@ -1092,9 +1104,9 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         } else if (!no_fuse && !fuse_prev_inject && !use_win_tc && N > 1 && N <= 16 && (bw::s8f_on(opt.device) || (bw::enabled(opt.device) && I.win_mode)) && d_s8f_on() && !hw.down.qp && !hw.up.qp && hw.down.p && hw.up.p && hw.down.code == 8 && hw.up.code == 8 &&
                    (!hw.inject.p || (!hw.inject.qp && hw.inject.code == 8)) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || (I.batch && !I.seg && opt.max_tokens >= 16))) {
             gpu::hc_read_fused_fn(I.h, hw.norm, hw.down.p, hw.up.p, hw.inject.p, c.hc, D, c.hc_rank, c.eps, N, I.hn, I.rot, I.t, I.raw, I.x, st);
-        } else if (!no_fuse && !fuse_prev_inject && !use_win_tc && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a verify/batched step (prompt chunks keep today's unfused path)
+        } else if (!no_fuse && !use_win_tc && hw.down.qp && hw.up.qp && (!hw.inject.p || hw.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && (N <= 4 || I.win_mode || I.spec_verify || (I.batch && !I.seg && opt.max_tokens >= 16))) {   // 5..16 rows only in a verify/batched step (prompt chunks keep today's unfused path)
             gpu::hc_read_fused(I.h, hw.norm, hw.down.qp, hw.down.ep, hw.up.qp, hw.up.ep, hw.inject.p ? hw.inject.qp : nullptr, hw.inject.p ? hw.inject.ep : nullptr, c.hc, D, c.hc_rank, c.eps, N, I.hn,
-                               I.rot, I.t, I.raw, I.x, st);
+                               I.rot, I.t, I.raw, I.x, st, fuse_prev_inject ? I.y : nullptr, fuse_prev_inject ? I.raw : nullptr);
         } else {
             bool fast_hc_done = false;
 #if !defined(STRATA_USE_HIP)
@@ -1871,10 +1883,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                 if (opt.profile) sec("hc_pre");
                 if (Ly.is_full ? !I.mix->attn_window(il, I.x, I.xr, N, I.y, st, err) : !I.mix->gdn_window(il, I.x, I.xr, N, I.y, st, err)) return false;
                 if (opt.profile) sec(Ly.is_full ? "attn" : "gdn");
+#if defined(STRATA_USE_HIP)
+                const bool fuse_inj_v = !no_fuse && Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && !I.halo && !gpu::rdna23_hc_on(opt.device);
+                if (!fuse_inj_v) f_inject(st);
+                f_hc_read(Ly.hc_mlp, false, st, fuse_inj_v);
+#else
                 f_inject(st);
                 f_hc_read(Ly.hc_mlp, false, st);
+#endif
                 if (opt.profile) sec("hc_pre");
-                if (bw::enabled(opt.device) && Ly.hc_mlp.inject.p) {
+                static const bool mi_v = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
+                if ((mi_v || bw::enabled(opt.device)) && Ly.hc_mlp.inject.p) {
                     f_moe(il, st, true);
                     if (!stage_err.empty()) { err = stage_err; return false; }
                 } else {
@@ -2015,8 +2034,14 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                             return false;
                         }
                     }
+#if defined(STRATA_USE_HIP)
+                    const bool fuse_inj_d = !no_fuse && Ly.hc_mlp.down.qp && Ly.hc_mlp.up.qp && (!Ly.hc_mlp.inject.p || Ly.hc_mlp.inject.qp) && gpu::hc_fused_ok(c.hc, D, c.hc_rank, HD, N) && !I.halo && !gpu::rdna23_hc_on(opt.device);
+                    if (!fuse_inj_d) f_inject(st);
+                    f_hc_read(Ly.hc_mlp, false, st, fuse_inj_d);
+#else
                     f_inject(st);
                     f_hc_read(Ly.hc_mlp, false, st);
+#endif
                     static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
                     if (mi && Ly.hc_mlp.inject.p) {   // moe_merge + hc_inject in one launch
                         f_moe(l, st, true);
