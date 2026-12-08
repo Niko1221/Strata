@@ -777,6 +777,7 @@ struct Options {
     /// --serve: a prompt read from token 0 is also checkpointed at its first turn boundary - the end of the system
     /// prompt, which every chat of the same client shares - when that is at least N tokens (0 = never)
     int64_t prompt_cache_root = 2048;
+    bool prompt_cache_root_explicit = false;
     /// --serve: the token that opens a chat turn (<|im_start|>).  The last one in a prompt is where the chat's
     /// history ends and the new assistant turn begins, which is the checkpoint the next request can reuse.
     int64_t turn_token = 248045;
@@ -2174,7 +2175,10 @@ int main(int argc, char **argv) try {
             o.conversation_spill_mib = n;
         }
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
-        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+        else if (a == "--prompt-cache-root") {
+            o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
+            o.prompt_cache_root_explicit = true;
+        }
         else if (a == "--turn-token") o.turn_token = std::atoll(next("--turn-token"));
         else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
         else if (a == "--short-read") o.short_read = std::max(0LL, std::atoll(next("--short-read")));
@@ -12451,7 +12455,7 @@ int main(int argc, char **argv) try {
             int64_t root_at = -1;
             if (o.prompt_cache > 0 && o.turn_token >= 0 && o.prompt_cache_root > 0 && (read_from == 0 || resumed_from0))
                 for (int64_t i = 1; i < last_turn; ++i)
-                    if (ids[(size_t) i] == o.turn_token) {
+                    if (ids[(size_t) i] == o.turn_token && (i >= o.prompt_cache_root || !o.prompt_cache_root_explicit)) {
                         if (i >= o.prompt_cache_root) root_at = i;
                         break;
                     }
@@ -12467,7 +12471,9 @@ int main(int argc, char **argv) try {
                 ? strata::program::message_checkpoint_boundary(ids, resume, turn_at, o.turn_token,
                                                                8192, 16384) : -1;
             int64_t at = read_from;
+            {
 #ifdef STRATA_WITH_LOOP
+            struct LoopBypassGuard { ~LoopBypassGuard() { strata::prefill::set_loop_bypass_sizing(false); } } loop_bypass_guard;
             strata::prefill::set_loop_bypass_sizing(req_la.loaded() && req_loop_passes == 1);
 #endif
             for (const int64_t to : {reread_to, root_at, message_at, turn_at, n - 1}) {
@@ -12518,9 +12524,7 @@ int main(int argc, char **argv) try {
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
-#ifdef STRATA_WITH_LOOP
-            strata::prefill::set_loop_bypass_sizing(false);
-#endif
+            }
             if (!refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
