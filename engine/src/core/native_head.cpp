@@ -16,7 +16,12 @@
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+#include <thread>
 #include <vector>
+#if defined(STRATA_OWN_CPU_QUANT)
+#include "strata/quant/act.hpp"
+#include "strata/quant/dequant.hpp"
+#endif
 
 namespace strata::core {
 
@@ -219,20 +224,52 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         // spill whole; every logits row then reads it over PCIe (about 18 ms per row at 28 GB/s), so decode is slower, but the start works.  Taken only when the
         // allocation in VRAM fails (or STRATA_HEAD_HOST=1 asks for it); the GEMV kernels read the same pointer either way.  Q5_K and the plain MMVQ types: the
         // repacked Q6_K / SM60 layouts rewrite the weights in place and stay in VRAM.
-        cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, bytes);
+        int load_type = (int) tensor->type;
+        uint64_t load_bytes = bytes;
+        std::vector<uint8_t> q4_buf;
+#if defined(STRATA_OWN_CPU_QUANT)
+        static const bool head_q4_env = [] { const char* v = std::getenv("STRATA_HEAD_Q4"); return v && v[0] == '1'; }();
+        if (head_q4_env && !ask_host && load_type != 2 && (n_in % 32) == 0) {
+            const size_t in_row = (size_t) (bytes / (uint64_t) n_out);
+            const size_t out_row = (size_t) (n_in / 32) * 18;
+            q4_buf.resize((size_t) n_out * out_row);
+            const auto* src_raw = static_cast<const uint8_t*>(gguf.tensor_data(*tensor));
+            strata::platform::advise_willneed(src_raw, bytes);
+            const unsigned nthr = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
+            std::vector<std::thread> threads;
+            threads.reserve(nthr);
+            for (unsigned ti = 0; ti < nthr; ++ti) {
+                threads.emplace_back([&, ti]() {
+                    const int64_t r0 = ((int64_t) n_out * ti) / nthr;
+                    const int64_t r1 = ((int64_t) n_out * (ti + 1)) / nthr;
+                    std::vector<float> tmp((size_t) n_in);
+                    for (int64_t r = r0; r < r1; ++r) {
+                        strata::quant::dequant_row((strata::quant::Type) load_type, src_raw + (size_t) r * in_row, tmp.data(), n_in);
+                        strata::quant::quantize_q4_0_ref(tmp.data(), q4_buf.data() + (size_t) r * out_row, n_in);
+                    }
+                });
+            }
+            for (auto& th : threads) th.join();
+            std::fprintf(stderr, "strata generate: STRATA_HEAD_Q4=1: output head quantized %s -> Q4_0 (%.1f MiB, was %.1f MiB)\n",
+                         strata::gguf_type_name(tensor->type), (double) q4_buf.size() / 1048576.0, (double) bytes / 1048576.0);
+            load_type = 2;
+            load_bytes = (uint64_t) q4_buf.size();
+        }
+#endif
+        cudaError_t status = ask_host ? cudaErrorMemoryAllocation : cudaMalloc(&weights, load_bytes);
         bool discrete = false;
         { int d = 0; cudaDeviceProp pr{}; if (cudaGetDevice(&d) == cudaSuccess && cudaGetDeviceProperties(&pr, d) == cudaSuccess) discrete = strata::spill_allowed(strata::kSpillMetalBuild, pr.integrated != 0); else (void) cudaGetLastError(); }
         if (status != cudaSuccess && discrete && std::getenv("STRATA_HEAD_HOST_OFF") == nullptr && !strata::kernels::native_q6_k_packed_enabled()) {
             (void) cudaGetLastError();
             void* hp = nullptr;
             void* dp = nullptr;
-            if (cudaHostAlloc(&hp, bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
-                std::memcpy(hp, gguf.tensor_data(*tensor), bytes);
+            if (cudaHostAlloc(&hp, load_bytes, cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess && cudaHostGetDevicePointer(&dp, hp, 0) == cudaSuccess) {
+                std::memcpy(hp, q4_buf.empty() ? gguf.tensor_data(*tensor) : (const void*) q4_buf.data(), load_bytes);
                 host = hp;
                 weights = dp;
                 status = cudaSuccess;
                 std::fprintf(stderr, "strata generate: short of GPU memory: the output head (%llu MiB) stays in pinned host memory and is read over PCIe for every logits row: "
-                                     "decode is slower%s", (unsigned long long) (bytes >> 20), "\n");
+                                     "decode is slower%s", (unsigned long long) (load_bytes >> 20), "\n");
             } else {
                 if (hp) cudaFreeHost(hp);
                 (void) cudaGetLastError();
@@ -240,9 +277,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         if (status == cudaSuccess)
             status = cudaMalloc(&scratch, strata::kernels::native_q8_1_bytes((int) n_in, 1));
-        strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
+        if (q4_buf.empty()) strata::platform::advise_willneed(gguf.tensor_data(*tensor), bytes);
         if (status == cudaSuccess && host == nullptr)
-            status = cudaMemcpy(weights, gguf.tensor_data(*tensor), bytes, cudaMemcpyHostToDevice);
+            status = cudaMemcpy(weights, q4_buf.empty() ? gguf.tensor_data(*tensor) : (const void*) q4_buf.data(), load_bytes, cudaMemcpyHostToDevice);
         if (status != cudaSuccess) {
             if (host) cudaFreeHost(host);
             weights = host ? nullptr : weights;
@@ -255,10 +292,10 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         host_ = host;
         { int d = -1; if (cudaGetDevice(&d) == cudaSuccess) device_ = d; }
         scratch_ = scratch;
-        bytes_ = bytes;
+        bytes_ = load_bytes;
         n_in_ = (int) n_in;
         n_out_ = (int) n_out;
-        type_ = (int) tensor->type;
+        type_ = load_type;
         if (type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // STRATA_Q6_PACKED=1
             strata::kernels::native_q6_k_pack(weights_, n_in_, n_out_, "output head");
         if (type_ == 8)   // STRATA_Q8_SM60=1 (a no-op otherwise); the MTP draft head reads the same matrix

@@ -5325,6 +5325,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         return false;
     }
 #endif
+    static const bool async_sample = [] {
+        const char* v = std::getenv("STRATA_VERIFY_ASYNC_SAMPLE");
+        return v != nullptr && v[0] == '1';
+    }();
+    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
+    bool pre_sampled = false;
+    if (async_sample && !measure &&
+#ifdef STRATA_WITH_LOOP
+        cvis == nullptr &&
+#endif
+        le_ == g.n_layers && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr) &&
+        !(sampled && spec_q_ != nullptr && spec_nq_ > 0 && T > 1) && !head_bitplane_used_ && head_logits_ != nullptr) {
+        SamplerParams sp = sampling_;
+        sp.counter = (uint64_t) pos0;
+        sample_tokens(head_logits_, T, (int) n_vocab_, hist_d_, hist_len_, sp, m_out_, cs_);
+        pre_sampled = true;
+    }
     trace_ev("SYNC", -1, -1, 0);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     trace_ev("SYNCED", -1, -1, (int64_t) se);
@@ -5367,8 +5384,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
         return true;
     }
-    const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
-    if (head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
+    if (!pre_sampled && head_sampling_ && (sampled || hist_d_ != nullptr || sampling_.logit_bias != nullptr)) {
         ensure_full_logits(T, false);
         ensure_head_logits(T);
         SamplerParams sp = sampling_;

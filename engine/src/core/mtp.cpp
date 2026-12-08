@@ -1640,12 +1640,21 @@ bool MtpDrafter::record_rest(int step_row, cudaStream_t cs, std::string& err) {
                                      cparams_, cring_, kCoupledHistCap, coupled_j_, step, cscratch_, out_ids_, probs_, cs);
             return true;
         }
-#if defined(STRATA_Q4_OPT) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#if defined(STRATA_Q4_OPT) && !defined(STRATA_HIP_GFX906)
         static const bool fuse_pick_env = [] {
+#if defined(STRATA_USE_HIP)
+            const char* v = std::getenv("STRATA_MTP_FUSE_PICK_HIP");
+            return v != nullptr && std::atoi(v) != 0;
+#else
             const char* v = std::getenv("STRATA_MTP_FUSE_PICK");
             return v == nullptr || std::atoi(v) != 0;
+#endif
         }();
+#if defined(STRATA_USE_HIP)
+        if (T == 1 && select_j_ >= 0 && fuse_pick_env && arg_scratch_ != nullptr) {
+#else
         if (T == 1 && select_j_ >= 0 && strata::core::q4_opt_enabled() && fuse_pick_env && arg_scratch_ != nullptr) {
+#endif
             mtp_greedy_select_prob(head_logits_, (int) nv, sub ? dvocab_ : nullptr,
                                    R_, HC * N, row_ + 1, Rin_, out_ids_, probs_,
                                    tok_, m_out_, select_j_, m_prob_, arg_scratch_, cs);

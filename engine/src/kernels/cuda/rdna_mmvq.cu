@@ -35,6 +35,7 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q40_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -47,7 +48,11 @@ struct Q80 {
     half d;
     int8_t qs[32];
 };
-static_assert(sizeof(Q81) == 36 && sizeof(Q80) == 34);
+struct Q40 {
+    half d;
+    uint8_t qs[16];
+};
+static_assert(sizeof(Q81) == 36 && sizeof(Q80) == 34 && sizeof(Q40) == 18);
 
 constexpr int QK = 256;
 constexpr int BB_Q6K = 210;
@@ -397,6 +402,52 @@ __global__ void __launch_bounds__(256) rdna_q80_dpp_kernel(const Q80* __restrict
     }
 }
 
+// Wave32 DPP Q4_0 x Q8_1 decode GEMV (8 rows/CTA, 0 LDS, 16 blocks/step, 2 lanes/block).
+template <int NC>
+__global__ void __launch_bounds__(256) rdna_q40_dpp_kernel(const Q40* __restrict__ w, const Q81* __restrict__ x,
+                                                           float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int nb = n_in / 32;
+    const int b_lane = lane >> 1;   // 0..15 blocks in parallel per wave step
+    const int h_lane = lane & 1;    // 0: qs[0..7] -> x[0..7,16..23], 1: qs[8..15] -> x[8..15,24..31]
+    const Q40* wr = w + (size_t) row * nb;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int b0 = 0; b0 < nb; b0 += 16) {
+        const int blk = b0 + b_lane;
+        if (blk < nb) {
+            const Q40* wb = wr + blk;
+            const float wd = __half2float(wb->d);
+            const uint32_t v0 = ld32_a2(wb->qs + h_lane * 8);
+            const uint32_t v1 = ld32_a2(wb->qs + h_lane * 8 + 4);
+            const int lo0 = (int) (v0 & 0x0f0f0f0fu);
+            const int hi0 = (int) ((v0 >> 4) & 0x0f0f0f0fu);
+            const int lo1 = (int) (v1 & 0x0f0f0f0fu);
+            const int hi1 = (int) ((v1 >> 4) & 0x0f0f0f0fu);
+            const int qi = h_lane * 2;
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                const Q81* xb = x + (size_t) c * nb + blk;
+                const int* qp = reinterpret_cast<const int*>(xb->qs);
+                int s = dot4_s8(lo0, qp[qi], 0);
+                s = dot4_s8(hi0, qp[qi + 4], s);
+                s = dot4_s8(lo1, qp[qi + 1], s);
+                s = dot4_s8(hi1, qp[qi + 5], s);
+                const float2 ds = __half22float2(xb->ds);
+                acc[c] = fmaf(wd, fmaf(ds.x, (float) s, -4.0f * ds.y), acc[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
 bool arch_is_rdna3_or_4() {
     static int ok[64] = {};
     int dev = 0;
@@ -551,6 +602,36 @@ bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_
     return true;
 }
 
+bool rdna_q40_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_RDNA_Q40");
+        const char* h = std::getenv("STRATA_HEAD_Q4");
+        return (v && v[0] == '1') || (h && h[0] == '1');
+    }();
+    if (!on || !rdna_q6k_enabled() || ncols < 1 || ncols > 16 || (n_in % 32) != 0 || n_out <= 0) return false;
+    const auto* wb = static_cast<const Q40*>(w);
+    const auto* x = static_cast<const Q81*>(xq);
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
+    cudaStream_t s = (cudaStream_t) stream;
+    const int xs = n_in / 32;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
+        const Q81* xc = x + (size_t) c0 * xs;
+        float* yc = y + (size_t) c0 * n_out;
+        switch (nc) {
+            case 1: rdna_q40_dpp_kernel<1><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 2: rdna_q40_dpp_kernel<2><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 3: rdna_q40_dpp_kernel<3><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 4: rdna_q40_dpp_kernel<4><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 5: rdna_q40_dpp_kernel<5><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 6: rdna_q40_dpp_kernel<6><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 7: rdna_q40_dpp_kernel<7><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            default: rdna_q40_dpp_kernel<8><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+        }
+    }
+    return true;
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -560,6 +641,7 @@ bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) {
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q40_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 
 #endif
 
