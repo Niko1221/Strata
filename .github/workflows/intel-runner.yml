@@ -477,12 +477,18 @@ jobs:
             echo "== $label $kind [$xenv] $*"
             CI_ENV_EXTRA="$xenv" STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 2400 "$PY" chk_drafters.py "$kind" "$@" 2>&1 | tee -a "$RES/chk-drafters.log" | grep -E "^(RESULT|Traceback|\w*Error)"
           }
-          run "AOT" "$AOT" ud "" plain mtp dflash2
-          run "JIT PREFILL_MMQ=0" "$JIT" ud "STRATA_PREFILL_MMQ=0" plain
-          run "JIT PREFILL_MMQ=0 COPY_ENGINE=0" "$JIT" ud "STRATA_PREFILL_MMQ=0 STRATA_COPY_ENGINE=0" plain
-          run "JIT COPY_ENGINE=0" "$JIT" ud "STRATA_COPY_ENGINE=0" plain
-          run "AOT" "$AOT" gsq "" plain mtp
-          run "JIT PREFILL_MMQ=0" "$JIT" gsq "STRATA_PREFILL_MMQ=0" plain mtp
+          command -v gdb strace valgrind catchsegv 2>&1 | tee "$RES/debug-tools.txt"
+          CI_DUMP_DIR="$RES/dump" run "JIT keys=temperature=0, 200 tokens (as before)" "$JIT" ud "" plain
+          CI_GEN_KEYS="" run "JIT no keys, 200 tokens" "$JIT" ud "" plain
+          CI_FIRST_N=20 run "JIT keys, 20 tokens" "$JIT" ud "" plain
+          CI_GEN_KEYS="" CI_FIRST_N=20 run "JIT no keys, 20 tokens" "$JIT" ud "" plain
+          CI_GEN_KEYS="" run "AOT no keys, 200 tokens" "$AOT" ud "" plain
+          CI_GEN_KEYS="" run "JIT no keys, 200 tokens" "$JIT" gsq "" plain
+          if command -v gdb >/dev/null 2>&1 && [ -f "$RES/dump/ud-plain.argv" ]; then
+            export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
+            eval "timeout 1200 gdb -batch -ex run -ex 'bt 40' -ex 'info sharedlibrary' --args $JIT/strata $(cat "$RES/dump/ud-plain.argv")" < "$RES/dump/ud-plain.req" > "$RES/gdb-ud-plain.txt" 2>&1
+            tail -n 60 "$RES/gdb-ud-plain.txt" | cut -c1-220
+          fi
           "$PY" summarize.py "$RES" | tail -n 20
       - uses: actions/upload-artifact@v4
         if: always()

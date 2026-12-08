@@ -77,10 +77,15 @@ def main() -> int:
             continue
         has = {"plain": not any(f in argv for f in ("--mtp", "--draft")), "mtp": "--mtp" in argv and "--draft" not in argv, "dflash2": "--draft" in argv and "dflash2" in argv, "dflash2fix": "--draft" in argv and "dflash2" in argv, "dflash2q4": "--draft" in argv and "dflash2" in argv}[arm]
         eng = None
+        if os.environ.get("CI_DUMP_DIR"):                  # the argv and the first request as files, so a debugger can run the same start
+            import shlex
+            dd = __import__("pathlib").Path(os.environ["CI_DUMP_DIR"]); dd.mkdir(parents=True, exist_ok=True)
+            (dd / f"{kind}-{arm}.argv").write_text(" ".join(shlex.quote(str(a)) for a in argv))
+            (dd / f"{kind}-{arm}.req").write_text("GEN 4 " + os.environ.get("CI_GEN_KEYS", "temperature=0") + " " + ",".join(map(str, doc_prompt(tok, repo, int(os.environ.get("CI_FIRST_N", "200"))))) + "\nQUIT\n")
         try:
             extra = dict(kv.split("=", 1) for kv in os.environ.get("CI_ENV_EXTRA", "").split() if "=" in kv)          # e.g. CI_ENV_EXTRA="STRATA_PREFILL_MMQ=0 STRATA_COPY_ENGINE=0"
             eng = Engine(exe, argv, {**env, **(XOFF if os.environ.get("CI_XMX_OFF") == "1" else {}), **extra}, log=logs / f"{arm}.stderr", ready_timeout=900)
-            s0 = eng.gen(doc_prompt(tok, repo, 200), 4)
+            s0 = eng.gen(doc_prompt(tok, repo, int(os.environ.get("CI_FIRST_N", "200"))), 4, keys=os.environ.get("CI_GEN_KEYS", "temperature=0"))
             if s0.get("err"):
                 raise RuntimeError("first request (200-token prompt): " + s0["err"])
             w = eng.gen(warm, 8)
