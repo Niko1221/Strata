@@ -1,0 +1,85 @@
+[strata] 2026-12-07 21:24:21 engine started: ~/.local/share/strata/components/shapes/q4_lite/engine/0.1.75.1-linux-x86_64-cuda-cuda12/strata --serve --pack <install>/data/packs/qwen4-35b-a3b-ud-iq4_xs --native <install>/data/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf --native-dense-gguf <install>/data/models/qwen4-35b-a3b/trunk40-UD-IQ4_XS.gguf --ple-gguf <install>/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf --expert-profile <install>/data/models/qwen4-35b-a3b/expert-profile-40x256.bin --expert-cache auto --prefill auto --prefill-pipe 1536 --vram-reserve-mib 512 --kv int8 --vision --max-context 204800 --kv-resident 32768 --layer-split auto --conversation-cache-mib 9984 --mtp <install>/data/models/qwen4-35b-a3b/mtp-rt --spec 2 --spec-min-p 0.5
+strata generate: memory guard: limit 62.7 GiB (source: meminfo), current 13.2 GiB, reclaimable cache credited 0.0 GiB; available 49.5 GiB (MemAvailable 49.5 GiB), floor 2560 MiB
+strata generate: layer split across 2 GPUs: CUDA0, then CUDA1 (split auto)
+strata generate: PCIe probe: 1.7 GB/s host->device (best of 1.7 1.7 1.7 1.7) -> pcie_frac 0.05 (default 0.55)
+strata generate: CPU expert kernels: AVX-2
+strata generate: native pack: <install>/data/packs/qwen4-35b-a3b-ud-iq4_xs experts (largest blob 1.70 MB), token embedding Q5_K in mapped host memory (333 MiB, 0.3 s)
+strata generate: 772 MiB of weights loaded from <install>/data/packs/qwen4-35b-a3b-ud-iq4_xs in 0.7 s (252 canonical tensors skipped: served natively)
+strata: STRATA_HC_Q8=1: 0.34 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: 492 native projection matrices, 1500.66 MiB of weights, in 1.3 s
+strata generate: --ple-io ram chosen by the residency policy (the table is 10.7 GiB, the expert arena still to fill 15.4 GiB and 48.8 GiB of RAM is available; STRATA_PLE_AUTO_RAM=0 keeps the direct reads, --ple-io direct forces them)
+strata generate: PLE table locked in RAM (--ple-io ram chosen by the residency policy) in 0.8 s
+strata generate: layer split: CUDA1 PCIe probe 13.1 GB/s (best of 13.1 13.0 13.0 13.0) -> pcie_frac 0.36
+strata generate: profile <install>/data/models/qwen4-35b-a3b/expert-profile-40x256.bin: 10240 ranked pairs, built for 10240 slots
+strata generate: layer split auto: CUDA0 28 SMs at 1.66 GHz -> 1.56 ms per layer, 7.44 GiB free before its session carve
+strata generate: layer split auto: CUDA1 28 SMs at 1.66 GHz -> 1.56 ms per layer, 7.95 GiB free before its session carve
+strata generate: layer split auto: CUDA0 link 1.7 GB/s -> miss cost x7.82
+strata generate: layer split auto: CUDA1 link 13.1 GB/s -> miss cost x1.00
+strata generate: layer split auto: K=19 - predicted 63.7 ms per decode window; the caches hold 8674 of 10240 profiled pairs (~99.4% of the routed mass), best of 38 placements
+strata: STRATA_HC_Q8=1: 0.16 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: layer split: CUDA0 keeps only its own layers' dense weights (1.83 GiB in all): CUDA0 0-18 (989 MiB freed) (the later cards trim in late_weights)
+strata generate: layer split: CUDA1 loads the dense weights of layers 19-39 only
+strata: STRATA_HC_Q8=1: 0.18 GiB of Q8_0 hyper-connection projections for the verify read
+strata generate: layer split: CUDA1 holds its weights; 8.67 GiB free (its session follows)
+strata generate: KV streaming: 32768 of 204800 cells per QSA layer in VRAM, the K/V in 0.81 GiB of pinned RAM
+strata generate: PLE on, table 160003584 rows of <install>/data/models/qwen4-35b-a3b/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf
+strata generate: layer split: CUDA1 holds its weights, session [19, 40) and the head; 7.85 GiB free
+strata mtp: draft layer loaded (native Q8_0/Q8_0), 926 MiB of VRAM (experts 816, dense 66), files read in 0.66 s (1342 MiB/s)
+strata generate: GPU 0: NVIDIA GeForce GTX 1080 Ti, compute capability 6.1
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 0 in 4492 ms (STRATA_PREFILL_WARM=0 skips)
+strata generate: expert arena read through the file cache (buffered (not Windows))
+strata generate: expert arena: cudaHostRegister PORTABLE ok; MAP_HUGETLB unavailable (needed 8321 2 MiB pages, vm.nr_hugepages=0); transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested
+strata generate: loaded 16.25 GiB at 3.26 GiB/s
+strata generate: GPU host-callback thread started before host-core pinning
+strata generate: CPU pool tasks/phase: 36 (automatic), participating threads: 12
+strata generate: CPU pool: 11 workers by default (12 physical cores, 24 logical processors; bounded by every physical core but the host's)
+strata generate: 11 pool workers on logical processors 1,2,3,4,5,6,7,8,9,10,11, the host thread on 0 (draining too) (--host-core first)
+strata generate: CPU workers on logical processors 1-11 (11 workers, one per physical core; host on 0)
+strata aux cpus: threads that are neither pool workers nor the host go to CPUs 12 (off at start; a request's aux_cpus=1 turns it on)
+strata generate: expert cache auto: 8.93 GiB free, 512 MiB reserved (+0 MiB for the draft head, +256 MiB for what is allocated after the cache) -> 4864 slots
+strata generate: expert cache 4864 slots, 7.72 GiB of VRAM; policy is
+strata generate: the GPU computes the experts in the cache; it rounds differently from the CPU,
+                 so a reply can differ slightly from a run without the cache (same quality:
+                 bench/results/2026-09-27-cache-parity).
+                 PROFILE, ranked by routing frequency, no eviction.
+strata generate: pre-filled 4864 of 4864 slots from the profile in 5.0 s (1650 MB/s); slot 0 verified
+strata generate: layer split, CUDA1: 6.84 GiB free of 10.89, room for experts 5.99 GiB
+strata generate: layer split: CUDA1 runs layers 19-39, expert cache 3774 slots (5.99 GiB), 3774 of its 5376 profiled pairs; slot 0 verified
+strata generate: layer split: CUDA0 runs layers 0-18
+strata generate: layer split auto: L2 probe: the split is startable on the live free figures
+strata generate: R4 hit path ON - resident experts are computed on the GPU
+strata generate: 11 expert-pool workers + the host thread
+strata generate: expert pool: static row slices on
+strata generate: L3 prefetch off (needs the RAM copy, AVX2, one GPU and BF16 routers)
+strata generate: session is up (engine 0.1.75.1)
+strata generate: token graph hit path: 8638 resident experts, decided on the device
+prefill: the CPU share is ON by default for prompt chunks up to 3072 tokens (the idle CPU takes some of the experts the GPU would stream; answers can differ slightly from 0.1.40.3, mean KL ~0.004 below 1024 tokens, ~0.011 at 1-3K). STRATA_PREFILL_CPU_SHARE=0 turns it off, STRATA_PREFILL_CPU_SHARE_MAX=1024 keeps the old limit.
+strata: prompt kernels: every chunk runs 40 of 40 layers on the int8 kernels.
+strata serve: layer split of two cards: the CPU prefill share is armed by default, as on one card (STRATA_SPLIT_CPU_SHARE=0 turns it off)
+strata serve: layer split: 84% of the experts resident, the prompt path's streamed ring 96 slots
+strata serve: prompt chunk auto: 8192 tokens, a 96-slot ring
+strata serve: the prompt path borrows 1633 CUDA0 cache slots (2.59 GiB)
+strata serve:   CUDA1 prompt path borrows 1633 of its 3774 slots (2.59 GiB)
+strata prefill: warmed the BF16 and FP16 GEMM libraries on GPU 1 in 1 ms (STRATA_PREFILL_WARM=0 skips)
+strata hc: CUDA1: the hyper-connection read runs as staged (the norm per token and stream, the down projection's activations staged ahead by cp.async); checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 for the earlier ones)
+strata verify: window up to 4 tokens, 43.3 MiB of device buffers
+strata serve: layer split: layers 0-18 (CUDA0), 19-39 (CUDA1), one hand-off per window
+strata hc: CUDA0: the hyper-connection read runs as staged (the norm per token and stream, the down projection's activations staged ahead by cp.async); checked bit for bit against the plain read on this card (STRATA_HC_SPLIT=1 or 0 for the earlier ones)
+strata verify: window up to 4 tokens, 43.3 MiB of device buffers (100% VRAM resident: zero-doorbell graph)
+strata serve: PCIe share: start 0.10 from 11 pool workers (assumed 44 GB/s of expert bytes) and the 1.7 GB/s link (was 0.05)
+strata serve: adaptive overlap: off: not on a layer split
+strata serve: 1186 MiB of VRAM free with everything loaded
+strata serve: after the expert cache was written 1238 MiB were free; 52 MiB were taken since (priced: 0 MiB of draft head and buffers + 256 MiB for the rest), 52 MiB of it for the rest
+strata serve: CUDA1: 809 MiB of VRAM free with everything loaded
+strata verify: capturing the 4-token window (1186 MiB of VRAM free)
+strata verify: captured the 4-token window (upload no error, sync no error) in 3.3 ms
+strata verify: capturing the 4-token window (809 MiB of VRAM free)
+strata verify: captured the 4-token window (upload no error, sync no error) in 4.7 ms
+strata verify: capturing the 1-token window (1178 MiB of VRAM free)
+strata verify: captured the 1-token window (upload no error, sync no error) in 4.4 ms
+strata verify: capturing the 1-token window (801 MiB of VRAM free)
+strata verify: captured the 1-token window (upload no error, sync no error) in 5.6 ms
+strata verify: capturing the 2-token window (1172 MiB of VRAM free)
+strata verify: captured the 2-token window (upload no error, sync no error) in 4.0 ms
+strata verify: capturing the 2-token window (793 MiB of VRAM free)
+strata verify: captured the 2-token window (upload no error, sync no error) in 5.4 ms
