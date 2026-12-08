@@ -35,6 +35,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -1955,7 +1956,9 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, kv_cs);
         }
         // stored in the state's own format (#293 appended rotated INT8 K/V as Q4_0, into pools INT8 never has)
-        if (!no_batch_kv && st_.kv_q4)
+        if (!no_batch_kv && st_.kv_nvfp4)
+            kv_append_nvfp4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, kv_cs, &st_.host);
+        else if (!no_batch_kv && st_.kv_q4)
             kv_append_q4_steps(st_.k_q4, st_.v_q4, st_.page_table, step, 4, T, kcur_, vcur_, s, kv_cs, &st_.host);
         else if (!no_batch_kv && st_.kv_int8)
             kv_append_q8_steps(st_.k_q, st_.v_q, st_.k_scale, st_.v_scale, st_.page_table, step, 4, kcur_, vcur_,
@@ -1965,7 +1968,10 @@ bool MtpDrafter::record_front(int T, int row0, cudaStream_t cs, std::string& err
                             &st_.host, st_.storage);
         else
             for (int t = 0; t < T; ++t) {
-                if (st_.kv_q4)
+                if (st_.kv_nvfp4)
+                    kv_append_nvfp4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
+                                         vcur_ + t * NKV * HD, s, kv_cs, &st_.host);
+                else if (st_.kv_q4)
                     kv_append_q4_step(st_.k_q4, st_.v_q4, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                       vcur_ + t * NKV * HD, s, kv_cs, &st_.host);
                 else if (st_.kv_int8)
@@ -3490,7 +3496,7 @@ bool MtpDrafter::can_draft_slots(const BatchSlotDraft* items, int n_items, int n
         if (sl->head_ != head_ || sl->dhead_ != dhead_ || sl->dhead_type_ != dhead_type_ ||
             sl->dvocab_ != dvocab_ || sl->n_dvocab_ != n_dvocab_) return false;
         if (sl->st_.kv_hybrid || st_.kv_hybrid) return false;
-        if (sl->st_.kv_rot != st_.kv_rot || sl->st_.kv_q4 != st_.kv_q4 || sl->st_.kv_int8 != st_.kv_int8) return false;
+        if (sl->st_.kv_rot != st_.kv_rot || sl->st_.kv_q4 != st_.kv_q4 || sl->st_.kv_nvfp4 != st_.kv_nvfp4 || sl->st_.kv_int8 != st_.kv_int8) return false;
         const int a = it.keep - 1;
         if (sl->st_.max_cells - (it.pos0 + a + n_drafts) < 1) return false;
     }
@@ -3765,8 +3771,8 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             fwht256_inplace_cuda(vcur_, (int64_t) T * NKV, cs);
         }
         // Each row appends into its own slot's QsaState (single-launch indirect when pools_d is provided,
-        // else grouped INT8 KV or per-slot).
-        if (pools_d != nullptr) {
+        // else grouped INT8 KV or per-slot). NVFP4 has no indirect/grouped append, so it takes the per-slot path.
+        if (pools_d != nullptr && !st_.kv_nvfp4) {
             const int cur_stride = (int) (NKV * HD);
             if (st_.kv_q4)
                 kv_append_q4_indirect(pools_d, step_d, 4, kcur_, vcur_, cur_stride, T, s, cs);
@@ -3775,7 +3781,7 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             else
                 kv_append_fp16_indirect(pools_d, step_d, 4, kcur_, vcur_, cur_stride, T, s, cs);
         } else if ((strata::core::r9700_q4_active() || strata::core::kqp_parallel_or_amd_batch()) && T >= 2 &&
-                   std::all_of(states, states + T, [](const QsaState* st) { return !st->kv_q4 && st->kv_int8; })) {
+                   std::all_of(states, states + T, [](const QsaState* st) { return !st->kv_q4 && !st->kv_nvfp4 && st->kv_int8; })) {
             for (int t0 = 0; t0 < T; t0 += kKvAppendMaxGroups) {
                 const int m = std::min(T - t0, kKvAppendMaxGroups);
                 KvAppendQ8Groups gq{};
@@ -3790,12 +3796,12 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
         } else {
             bool appended_q8_groups = false;
 #if !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_USE_SYCL)
-            if (T > 1 && T <= kKvAppendMaxGroups && !st_.kv_q4 && st_.kv_int8 && !st_.kv_hybrid) {
+            if (T > 1 && T <= kKvAppendMaxGroups && !st_.kv_q4 && !st_.kv_nvfp4 && st_.kv_int8 && !st_.kv_hybrid) {
                 KvAppendQ8Groups groups{};
                 bool grp_ok = true;
                 for (int t = 0; t < T && grp_ok; ++t) {
                     const QsaState& st = *states[t];
-                    if (!st.kv_int8 || st.kv_q4 || st.kv_hybrid) { grp_ok = false; break; }
+                    if (!st.kv_int8 || st.kv_q4 || st.kv_nvfp4 || st.kv_hybrid) { grp_ok = false; break; }
                     for (int j = 0; j < groups.ng; ++j) {
                         const auto& prev = groups.group[j];
                         if (prev.page_table == st.page_table || prev.k_q == st.k_q || prev.v_q == st.v_q ||
@@ -3822,7 +3828,10 @@ bool MtpDrafter::record_front_slots(int T, const int32_t* tok_d, const int32_t* 
             if (!appended_q8_groups) {
                 for (int t = 0; t < T; ++t) {
                     QsaState& st = *states[t];
-                    if (st.kv_q4)
+                    if (st.kv_nvfp4)
+                        kv_append_nvfp4_step(st.k_q4, st.v_q4, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
+                                             vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
+                    else if (st.kv_q4)
                         kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_d + t * 4, kcur_ + (size_t) t * NKV * HD,
                                           vcur_ + (size_t) t * NKV * HD, s, cs, &st.host);
                     else if (st.kv_int8)
