@@ -462,7 +462,8 @@ public:
     bool pl_finish(int32_t* out, std::string& err);
     /// The commit without a host sync; `ss.ple_prev` advances now (host side).  A second call for the same window
     /// (after its state was restored) replays it with another count.
-    bool pl_commit_async(int n_keep, std::string& err, bool flush = true);
+    bool pl_commit_async(int n_keep, std::string& err);
+    bool pl_commit_async(int n_keep, std::string& err, bool flush);
     void set_pl_self_commit(bool on) { pl_self_commit_ = on; }
     void set_retain_qsa_kv(bool on) { retain_qsa_kv_ = on; }
     bool pl_commit_async_qsa_only(int n_keep, std::string& err, bool flush = true);
@@ -781,7 +782,8 @@ private:
     float* m_cd_omega_ = nullptr;
 #endif
     bool ple_stage() const { return lb_ <= 1 && 1 < le_; }   ///< holds layer 1, where the PLE block runs
-    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff = true);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0);
+    void stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff);
     bool staged_ = false;
     bool copy_used_ = false;
     bool capture_commit(std::string& err);

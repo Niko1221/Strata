@@ -4668,6 +4668,8 @@ bool Verifier::capture_commit(std::string& err) {
     return true;
 }
 
+void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0) { stage_inputs(T, tokens, pos0, true); }
+
 void Verifier::stage_inputs(int T, const int32_t* tokens, int64_t pos0, bool reset_handoff) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
@@ -7934,6 +7936,8 @@ bool Verifier::pl_finish(int32_t* out, std::string& err) {
     progress_beat();
     return true;
 }
+
+bool Verifier::pl_commit_async(int n_keep, std::string& err) { return pl_commit_async(n_keep, err, true); }
 
 bool Verifier::pl_commit_async(int n_keep, std::string& err, bool flush) {
     const bool nogdn_req = pl_nogdn_req_;
