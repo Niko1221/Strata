@@ -512,7 +512,7 @@ class Record(unittest.TestCase):
         eng.lines.put("DONE 1 3 1.0 2.0 stop 0 0 0 0 0")
         eng.q4s_why = (900, "another request's reason")              # decided for another prompt (a request still being prepared): not this one's
         self.run_all(eng)
-        self.assertIn("no reuse check", eng.log.getvalue().splitlines()[-1])
+        self.assertIn("no reason recorded for this prompt", eng.log.getvalue().splitlines()[-1])
         eng = self.engine("T 5", "DONE 1 3 1.0 2.0 stop 0 0 0 0 0", q4s=False)
         eng.log = io.StringIO()
         self.run_all(eng)

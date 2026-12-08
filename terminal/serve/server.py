@@ -3132,7 +3132,7 @@ class StrataEngine:
             return
         try:
             log.write(f"[strata] {time.strftime('%H:%M:%S')} qwen4 reuse: {int(self.reused or 0)} of {n_prompt} prompt tokens resumed, "
-                      f"{n_prompt - int(self.reused or 0)} read, {made} made; {why or 'no reuse check (pictures, or not a chat prompt)'}\n")
+                      f"{n_prompt - int(self.reused or 0)} read, {made} made; {why or 'no reason recorded for this prompt (a call path that sets none)'}\n")
             log.flush()
         except (OSError, ValueError):
             pass
@@ -6116,6 +6116,13 @@ class Service:
                   f"({len(ids)} -> {len(out)} prompt tokens)", flush=True)
         return out
 
+    def _q4s_note(self, prompt, why):
+        """strata-q4-lite: the reason the engine log's `qwen4 reuse:` line gives for a prompt the reuse check never sees (a pass the server
+        starts itself, a request with pictures). Without one the line says no reason was recorded (StrataEngine._q4s_log). Other engines: nothing."""
+        eng = self.engine
+        if getattr(eng, "q4s_engine", False) is True:
+            eng.q4s_why = (len(prompt), why)
+
     def _q4s_overrun(self, prompt, seg):
         """strata-q4-lite: the tokens the engine made after the STOP that cut a thinking at its budget or pass limit (StrataEngine.generate appends them to
         q4s_resident), when the engine holds exactly `prompt` + `seg` + those tokens - else [].  The next pass's prompt must start with all it holds or the
@@ -6191,6 +6198,8 @@ class Service:
         ids = encoded_ids = self.encode_prompt(messages, tools, kwargs)
         if getattr(self, "family", None) == "qwen4" and not images_of(messages):
             ids = self._q4s_resume_ids(ids, kwargs, tools=with_history_tools(tools, req))
+        elif getattr(self, "family", None) == "qwen4":
+            self._q4s_note(ids, "a request with pictures: no reuse check (the engine reads it from the start)")
         if force and (not thinking_enabled(kwargs) or self.inkling):   # Inkling: the call opens the reply (no thinking pass to wait for)
             ids = ids + self.tok.encode(force, parse_special=True)
         self.embeddings.path = None
@@ -7024,6 +7033,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                self._q4s_note(prompt, "the server's own pass: the answer opened after the reply ended in its thinking")
                                 finish = "length"
                                 continue
                         if (self.reasoning_close_retry and thinking and finish == "stop" and not close_retried
@@ -7046,6 +7056,7 @@ class Service:
                                     for ev in evs:
                                         yield "event", ev
                                 prompt = prompt + seg + extra
+                                self._q4s_note(prompt, "the server's own pass: the thinking closed after the reply stopped inside it")
                                 finish = "length"
                                 continue
                         if (held and not (wrap or opens) and not cancel.is_set() and finish != "stop" and not repeated
@@ -7100,6 +7111,7 @@ class Service:
                                           flush=True)
                                     max_new -= len(extra)       # the note is prompt: the reply keeps inside the context
                                     prompt = prompt + seg + extra
+                                    self._q4s_note(prompt, "the server's own pass: the reply's end written again after tool-call markup that was no call")
                                     parser = self.parser_cls(thinking=False, tools=with_history_tools(tools, sampling),
                                                              stream_tools=True, recover=self.tool_call_recovery,
                                                              declared_only=declared_only,
@@ -7161,9 +7173,10 @@ class Service:
                             finish = "stop"
                             break
                         prompt = list(prompt) + seg + over + extra
-                        if over:
-                            self.engine.q4s_why = (len(prompt), f"the thinking was cut by its limit: the {len(over)} token(s) the engine made after the STOP "
-                                                                "stay before the wrap-up, so it continues")
+                        self._q4s_note(prompt, (f"the thinking was cut by its limit: the {len(over)} token(s) the engine made after the STOP "
+                                                "stay before the wrap-up, so it continues") if over else
+                                       "the server's own pass: the answer after the thinking was cut by its limit" if wrap else
+                                       "the server's own pass: the forced tool call opened after the thinking")
                     if cancel.is_set():
                         finish = "cancel"
                     elif looped:
