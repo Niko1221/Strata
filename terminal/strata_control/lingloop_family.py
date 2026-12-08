@@ -28,10 +28,11 @@ GGUF_REPO = "webbrain-one/WebBrain-LingLoop-8B-A1.3B-GGUF"
 GGUF_REV = "d56d5d57ec98373a7db75a6a72f490e24c38e688"
 GGUF_ARCHS = frozenset({"bailingmoe3_loop", "bailingmoe3"})
 
-BUILDS = ("Q4_K_M-BF16Out", "IQ3_M-Mixed-BF16Out")
+BUILDS = ("Q4_K_M-BF16Out", "IQ4_XS-Mixed-BF16Out", "IQ3_M-Mixed-BF16Out")
 DEFAULT_BUILD = "Q4_K_M-BF16Out"
 MODEL_FILES: dict[str, str] = {
     "Q4_K_M-BF16Out": "WebBrain-LingLoop-8B-A1.3B-Q4_K_M-BF16Out.gguf",
+    "IQ4_XS-Mixed-BF16Out": "WebBrain-LingLoop-8B-A1.3B-IQ4_XS-Mixed-BF16Out.gguf",
     "IQ3_M-Mixed-BF16Out": "WebBrain-LingLoop-8B-A1.3B-IQ3_M-Mixed-BF16Out.gguf",
 }
 #: file name -> (exact bytes, sha256) at GGUF_REV
@@ -40,6 +41,10 @@ FILES: dict[str, tuple[int, str]] = {
         5_133_093_984,
         "d3a42b485764e2631a20e3ba780a453877da44cb3c412849d33ca200b740ecee",
     ),
+    "WebBrain-LingLoop-8B-A1.3B-IQ4_XS-Mixed-BF16Out.gguf": (
+        4_947_496_256,
+        "22c8edcccf45b318ea07086731cda1d1bfc237aa49ca81d96029b10297b7f455",
+    ),
     "WebBrain-LingLoop-8B-A1.3B-IQ3_M-Mixed-BF16Out.gguf": (
         4_344_302_912,
         "85871ec04c03be0769949d66de9b24dbc3f3b880042893c832567782d4b2c16f",
@@ -47,7 +52,14 @@ FILES: dict[str, tuple[int, str]] = {
 }
 BUILD_ABOUT: dict[str, str] = {
     "Q4_K_M-BF16Out": "5.1 GB GGUF (recommended: Q4_K_M weights with BF16 output head, ~7.5 GiB GPU resident at 4K context)",
+    "IQ4_XS-Mixed-BF16Out": "4.9 GB GGUF (mixed IQ4_XS weights with BF16 output head, between Q4_K_M-BF16Out and IQ3_M-Mixed-BF16Out in size)",
     "IQ3_M-Mixed-BF16Out": "4.3 GB GGUF (smaller mixed IQ3_M weights with BF16 output head for 8-12 GB cards / Macs)",
+}
+#: the quant words a renamed file may carry (build_of_file reads them off the name before it looks at the size)
+BUILD_QUANTS: dict[str, tuple[str, ...]] = {
+    "Q4_K_M-BF16Out": ("q4_k_m",),
+    "IQ4_XS-Mixed-BF16Out": ("iq4_xs", "iq4"),
+    "IQ3_M-Mixed-BF16Out": ("iq3_m", "iq3"),
 }
 
 DEFAULT_CONTEXT = 32768
@@ -96,10 +108,11 @@ def build_of_file(name: str, total_bytes: int | None = None) -> str:
     for b, fn in MODEL_FILES.items():
         if low == fn.lower():
             return b
-    if "iq3" in low:
-        return "IQ3_M-Mixed-BF16Out"
-    if total_bytes is not None and total_bytes < 4_700_000_000:
-        return "IQ3_M-Mixed-BF16Out"
+    for b, quants in BUILD_QUANTS.items():                # a renamed file that still says its quant
+        if any(q in low for q in quants):
+            return b
+    if total_bytes is not None:                            # no quant in the name: the closest pinned size
+        return min(BUILDS, key=lambda b: abs(size_of(MODEL_FILES[b]) - total_bytes))
     return DEFAULT_BUILD
 
 

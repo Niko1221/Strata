@@ -116,7 +116,11 @@ class LingLoopFamilyTests(unittest.TestCase):
             self.assertIn(lingloop_family.GGUF_REV, lingloop_family.hf_rel_path(fn))
             self.assertEqual(lingloop_family.build_of_model_name(lingloop_family.model_key(build)), build)
         self.assertEqual(lingloop_family.build_of_file("WebBrain-LingLoop-8B-A1.3B-IQ3_M-Mixed-BF16Out.gguf"), "IQ3_M-Mixed-BF16Out")
+        self.assertEqual(lingloop_family.build_of_file("WebBrain-LingLoop-8B-A1.3B-IQ4_XS-Mixed-BF16Out.gguf"), "IQ4_XS-Mixed-BF16Out")
         self.assertEqual(lingloop_family.build_of_file("custom-lingloop.gguf", 5_100_000_000), "Q4_K_M-BF16Out")
+        self.assertEqual(lingloop_family.build_of_file("custom-lingloop.gguf", 4_947_496_256), "IQ4_XS-Mixed-BF16Out")
+        self.assertEqual(lingloop_family.build_of_file("lingloop-iq3.gguf"), "IQ3_M-Mixed-BF16Out")
+        self.assertEqual(len({lingloop_family.size_of(f) for f in lingloop_family.FILES}), len(lingloop_family.FILES))
         self.assertIn("lingloop", custom_models.FAMILY_TAGS)
         self.assertIn("lingloop", custom_models.DISPLAY_FAMILY)
 
