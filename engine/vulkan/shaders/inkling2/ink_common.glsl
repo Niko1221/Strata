@@ -79,12 +79,10 @@ float ops_fp8_e4m3_to_f32(uint c) {
     return (c & 0x80u) != 0u ? -v : v;
 }
 
-// E2M1 nibble -> float {0, 0.5, 1, 1.5, 2, 3, 4, 6}, sign in bit 3. Bit arithmetic, not a table: a
-// dynamically indexed local array can land in per-thread memory.
+// kE2M1 decode table (E2M1 values), index by nibble
 float kE2M1(uint i) {
-    const uint m = i & 7u;
-    const float mag = m < 2u ? float(m) * 0.5 : uintBitsToFloat((((m >> 1) + 126u) << 23) | ((m & 1u) << 22));
-    return uintBitsToFloat(floatBitsToUint(mag) | ((i & 8u) << 28));
+    const float t[8] = float[8](0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0);
+    return (i & 8u) != 0u ? -t[i & 7u] : t[i & 7u];
 }
 
 float e4m3_to_f32(uint c) { return ops_fp8_e4m3_to_f32(c); }

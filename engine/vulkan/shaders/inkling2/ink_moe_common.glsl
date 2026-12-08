@@ -38,13 +38,27 @@ float moe_sum16(float v) {
 // ---- codec helpers: (c = chunk index, base = absolute byte offset in chunk) ----
 #define S4B(c, i) S4C(c).d[i]
 
+// SF4 nibble decode. The kE2M1 table is a dynamically indexed local array: the NVIDIA driver keeps it in
+// per-thread memory (bit arithmetic is 9% faster in both MoE kernels on an RTX 5060 Ti), the M1 Max runs it
+// faster than the arithmetic (decode 10.8% slower with it) and RADV is neutral. The backend defines
+// INK_E2M1_BITS on NVIDIA only. Both give the same float for all 16 nibbles.
+#ifdef INK_E2M1_BITS
+float moe_e2m1(uint i) {
+    const uint m = i & 7u;
+    const float mag = m < 2u ? float(m) * 0.5 : uintBitsToFloat((((m >> 1) + 126u) << 23) | ((m & 1u) << 22));
+    return uintBitsToFloat(floatBitsToUint(mag) | ((i & 8u) << 28));
+}
+#else
+#define moe_e2m1(i) kE2M1(i)
+#endif
+
 vec4 sf4_e2m1x4(uint packed8) {
-    return vec4(kE2M1(packed8 & 15u), kE2M1((packed8 >> 4) & 15u),
-                kE2M1((packed8 >> 8) & 15u), kE2M1((packed8 >> 12) & 15u));
+    return vec4(moe_e2m1(packed8 & 15u), moe_e2m1((packed8 >> 4) & 15u),
+                moe_e2m1((packed8 >> 8) & 15u), moe_e2m1((packed8 >> 12) & 15u));
 }
 vec4 sf4_e2m1x4_hi(uint packed8) {
-    return vec4(kE2M1((packed8 >> 16) & 15u), kE2M1((packed8 >> 20) & 15u),
-                kE2M1((packed8 >> 24) & 15u), kE2M1(packed8 >> 28));
+    return vec4(moe_e2m1((packed8 >> 16) & 15u), moe_e2m1((packed8 >> 20) & 15u),
+                moe_e2m1((packed8 >> 24) & 15u), moe_e2m1(packed8 >> 28));
 }
 
 // Tokens per pass over an expert's weight rows: each pass loads and decodes a row's weights once for all
