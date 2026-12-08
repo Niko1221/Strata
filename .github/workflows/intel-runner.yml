@@ -366,10 +366,23 @@ jobs:
           NAME=$(cat "$CACHE/pkg/current/NAME"); echo "package $NAME $(cat "$CACHE/pkg/current/COMMIT")"; (cd "$CACHE/pkg/current" && cat ./*.sha256)
           export STRATA_SRC="$PWD" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" STRATA_PKG="$CACHE/pkg/current/$NAME" PYTHONPATH="$PWD/.github/ci/intel0178"
           cd .github/ci/intel0178
-          for k in compact ud gsq; do
-            echo "== $k"
-            timeout 2400 "$PY" chk_drafters.py "$k" 2>&1 | tee -a "$RES/chk-drafters.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
-          done
+          echo "== engine help (are the 0.1.78 MTP flags and the DFlash2 flags in it?)"
+          for e in strata strata-q4-lite; do
+            echo "-- $e"; env -i "$STRATA_PKG/$e" --help 2>&1 | grep -o -E -e '--(mtp-q4|mtp-hnorm|draft-vocab|draft-fallback|mtp-draft-vocab|draft-model|draft-conf|draft-tap|spec-min-p|serve)\b' | sort -u | tr '\n' ' '; echo
+          done | tee "$RES/engine-help-flags.txt"
+          AOT=$(ls -d "$CACHE"/pkg/aot/*/ 2>/dev/null | head -1); AOT=${AOT%/}
+          run() { # label package arms...   (CI_XMX_OFF=1 in the environment turns the trunk XMX GEMM off)
+            local label="$1" pkg="$2" kind="$3"; shift 3
+            [ -x "$pkg/$([ "$kind" = compact ] && echo strata-q4-lite || echo strata)" ] || { echo "RESULT SKIPPED [$label] no package"; return; }
+            echo "== $label $kind $*"
+            STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 2400 "$PY" chk_drafters.py "$kind" "$@" 2>&1 | tee -a "$RES/chk-drafters.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
+          }
+          JIT="$STRATA_PKG"
+          run "AOT" "$AOT" compact plain mtp dflash2q4
+          CI_XMX_OFF=1 run "JIT trunk XMX off" "$JIT" compact plain mtp dflash2q4
+          run "JIT" "$JIT" compact plain mtp dflash2 dflash2fix dflash2q4
+          run "JIT" "$JIT" ud
+          run "JIT" "$JIT" gsq
           "$PY" summarize.py "$RES" | tail -n 14
       - name: Determinism cells (JIT, then AOT if one was built)
         if: ${{ false }}      # the determinism cells ran (run 48056128845): not repeated

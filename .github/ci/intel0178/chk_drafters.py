@@ -11,6 +11,7 @@ from lib0178 import Engine, doc_prompt, env_paths, first_diff, record, tokenizer
 
 PFX = os.environ.get("STRATA_ROW_PREFIX", "")
 N_PROMPT, N_GEN = 4096, 64
+XOFF = {"Q4_TRUNK_XMX_MIN": "1000000", "STRATA_L32_TRUNK_XMX_MIN": "1000000", "STRATA_Q4_TRUNK_1PASS": "0"}
 
 
 def with_ctx(argv: list[str], ctx: int = 8192) -> list[str]:
@@ -28,12 +29,13 @@ def main() -> int:
     from strata_control import qwen4_family as F
     from serve import server
     base = cache / "data" / "models" / "qwen4-35b-a3b"
-    logs = res / "logs" / f"drafters-{kind}"
+    logs = res / "logs" / ("drafters-" + kind + "-" + (__import__("re").sub(r"[^A-Za-z0-9_-]+", "_", PFX).strip("_") or "main"))
     logs.mkdir(parents=True, exist_ok=True)
     env: dict = {}
     if kind == "compact":
         d = base / "compact"
         build, exe, mdir = "Compact", pkg / "strata-q4-lite", d
+        M_, PLE_ = d / "Qwen4-35B-A3B-Compact.strata", d / "Qwen4-35B-A3B-PLE-Q4.gguf"
         args = F.engine_args(d / "Qwen4-35B-A3B-Compact.strata", ple=d / "Qwen4-35B-A3B-PLE-Q4.gguf", ctx=8192, backend="sycl")
         sidecar = str(d / "Qwen4-35B-A3B-MTP.strata")
     else:
@@ -54,7 +56,7 @@ def main() -> int:
             cfg.update({F.MTP_MODE_KEY: "off", "drafting": "off", "mtp": False})
         elif arm == "mtp":
             cfg.update({F.MTP_MODE_KEY: "on", "drafting": "mtp"})
-        elif arm in ("dflash2", "dflash2fix"):
+        elif arm in ("dflash2", "dflash2fix", "dflash2q4"):
             cfg.update({F.MTP_MODE_KEY: "auto", "drafting": "dflash2"})
         return cfg
 
@@ -62,6 +64,9 @@ def main() -> int:
     for arm in want:
         try:
             argv = with_ctx(["--serve"] + [str(x) for x in server.engine_args(cfg_for(arm), str(exe), announce=False)])
+            if arm == "dflash2q4":                       # the q4-lite engine's own spelling of the DFlash2 flags (--draft-vocab, no --draft-fallback / --mtp-draft-vocab)
+                pack_df2 = cache / "data" / "dflash2" / "qwen4-35b-a3b-dflash2.q4_0.pack"
+                argv = ["--serve", "--model", str(M_), "--ple-gguf", str(PLE_), "--max-ctx", "8192", "--draft", "dflash2", "--draft-model", str(pack_df2), "--draft-vocab", str(repo / "terminal" / "data" / "draft_vocab.bin"), "--spec", "5", "--draft-conf", "0.5", "--draft-tap", "block-input"]
             if arm == "dflash2fix":                      # the flags strata-q4-lite says "unknown option" to are taken out: --draft-fallback X, --mtp-draft-vocab X
                 for fl in ("--draft-fallback", "--mtp-draft-vocab"):
                     while fl in argv:
@@ -70,10 +75,10 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             record(res, f"{PFX}{build} drafter {arm}", "FAIL", error=f"argv: {type(e).__name__}: {e}"[:250])
             continue
-        has = {"plain": not any(f in argv for f in ("--mtp", "--draft")), "mtp": "--mtp" in argv and "--draft" not in argv, "dflash2": "--draft" in argv and "dflash2" in argv, "dflash2fix": "--draft" in argv and "dflash2" in argv}[arm]
+        has = {"plain": not any(f in argv for f in ("--mtp", "--draft")), "mtp": "--mtp" in argv and "--draft" not in argv, "dflash2": "--draft" in argv and "dflash2" in argv, "dflash2fix": "--draft" in argv and "dflash2" in argv, "dflash2q4": "--draft" in argv and "dflash2" in argv}[arm]
         eng = None
         try:
-            eng = Engine(exe, argv, env, log=logs / f"{arm}.stderr", ready_timeout=900)
+            eng = Engine(exe, argv, {**env, **(XOFF if os.environ.get("CI_XMX_OFF") == "1" else {})}, log=logs / f"{arm}.stderr", ready_timeout=900)
             s0 = eng.gen(doc_prompt(tok, repo, 200), 4)
             if s0.get("err"):
                 raise RuntimeError("first request (200-token prompt): " + s0["err"])
