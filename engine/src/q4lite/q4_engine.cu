@@ -22,6 +22,7 @@
 #include "q4_moe_cpu_rdna23.hpp"
 #include "q4_specmoeoff.hpp"
 #include "q4_halo.hpp"
+#include "q4_sublayer_mega.cuh"
 #include "ling32_kernels.hpp"
 #include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/ngram.hpp"
@@ -1655,7 +1656,31 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         }
         if (opt.profile) sec("moe_routed");
         if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
-        if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
+        if (fuse_inject && N >= 1 && N <= 8 && gpu::q4_sublayer_mega_enabled(opt.device)) {
+            gpu::Q4MoeHcSublayerParams mp{};
+            mp.M = N;
+            mp.D = D;
+            mp.hc = c.hc;
+            mp.top_k = c.top_k;
+            mp.eps = c.eps;
+            mp.ye = I.ye;
+            mp.rw = I.rw;
+            mp.sh_y = I.sh_y;
+            mp.sg = I.sg;
+            mp.raw_moe = I.raw;
+            mp.h = I.h;
+            if (il + 1 < c.n_layers) {
+                const Layer& Nxt = m_->layers[il + 1];
+                mp.prefetch_ptr0 = Nxt.hc_attn.down.qp ? static_cast<const void*>(Nxt.hc_attn.down.qp)
+                                                       : static_cast<const void*>(Nxt.hc_attn.down.p);
+                mp.prefetch_bytes0 = 256u * 1024u;
+                mp.prefetch_ptr1 = Nxt.is_full
+                                       ? (Nxt.attn.q.qp ? static_cast<const void*>(Nxt.attn.q.qp) : static_cast<const void*>(Nxt.attn.q.p))
+                                       : (Nxt.gdn.qkv.qp ? static_cast<const void*>(Nxt.gdn.qkv.qp) : static_cast<const void*>(Nxt.gdn.qkv.p));
+                mp.prefetch_bytes1 = 256u * 1024u;
+            }
+            gpu::launch_q4_moe_hc_sublayer(mp, opt.device, st);
+        } else if (fuse_inject) gpu::moe_merge_inject_n(I.ye, I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);   // fused moe_merge + hc_inject
         else gpu::moe_merge(I.ye, I.rw, I.sh_y, I.sg, N, c.top_k, D, I.y, st);
     };
     const bool use_vhead_bp = m_->vhead_bp.valid() && I.vhead_sc.arena != nullptr && n_logits > 0 && n_logits <= 64 && !I.seg && logits == nullptr &&
@@ -2230,7 +2255,27 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
                             return false;
                         }
                     }
-                    f_inject(st);
+                    if (gpu::q4_sublayer_mega_enabled(opt.device) && N <= 8) {
+                        gpu::Q4AttnGdnSublayerParams ap{};
+                        ap.M = N;
+                        ap.D = D;
+                        ap.hc = c.hc;
+                        ap.eps = c.eps;
+                        ap.run_gdn_core = false;
+                        ap.run_hc_epilogue = true;
+                        ap.y_sub = I.y;
+                        ap.raw_prev = I.raw;
+                        ap.h = I.h;
+                        ap.prefetch_ptr0 = Ly.moe.gate_bf16 ? static_cast<const void*>(Ly.moe.gate_bf16)
+                                                            : static_cast<const void*>(Ly.moe.gate);
+                        ap.prefetch_bytes0 = 256u * 1024u;
+                        ap.prefetch_ptr1 = Ly.moe.sh_gate.qp ? static_cast<const void*>(Ly.moe.sh_gate.qp)
+                                                             : static_cast<const void*>(Ly.moe.sh_gate.p);
+                        ap.prefetch_bytes1 = 128u * 1024u;
+                        gpu::launch_q4_attn_or_gdn_sublayer(ap, Ly.is_full, !gpu::q4_sublayer_mega_exact(), opt.device, st);
+                    } else {
+                        f_inject(st);
+                    }
                     f_hc_read(Ly.hc_mlp, false, st);
                     static const bool mi = [] { const char* e = std::getenv("STRATA_Q4_D_MI"); return !(e && e[0] == '0'); }();
                     if (mi && Ly.hc_mlp.inject) {   // moe_merge + hc_inject in one launch
