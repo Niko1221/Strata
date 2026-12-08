@@ -3244,6 +3244,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         return decline("the token embedding is not gatherable on this path");
     // the cells the drafter's window can still reach
+    mtp.note_prefill_tokens(next_tokens, n, cell0);
     const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
     if (r0 >= n) return true;
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +

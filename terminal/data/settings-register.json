@@ -45951,6 +45951,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_2TIER_VOCAB",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 122,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in 2-tier draft vocabulary auto-switching on multi-script draft_vocab.bin (0 MiB extra VRAM): uses Tier-0 base prefix on English/code and promotes immediately to full Tier-1 for 32 rounds whenever any prompt or verified token lies in Tier-1. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_BATCH",
    "backends": [
     "cuda-hip",
@@ -46118,7 +46146,7 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 131,
+     "line": 145,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -46134,7 +46162,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "core",
-   "note": "Opt-in CUDA 12.4+ single-graph conditional MTP draft chain (cudaGraphCondTypeIf), eliminating inter-step host round-trip stalls while preserving early-stop. Off by default.",
+   "note": "Opt-in CUDA 12.4+ single-graph conditional MTP draft chain (cudaGraphCondTypeIf) with direct graph capture, fused step-end conditional gating, hoisted staging, and deferred tail sync. Off by default.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -46146,7 +46174,7 @@
    "reads": [
     {
      "file": "engine/include/strata/spec/window_rule.hpp",
-     "line": 78,
+     "line": 89,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -46167,6 +46195,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_MTP_DUAL_STREAM",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/mtp.cpp",
+     "line": 130,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Opt-in CUDA dual-stream MTP overlap on side_ (fc_emb || fc_hid, K/V+append || Q+norm_rope, and next-step hnorm+fc_hidden behind LM head GEMV), bit-exact with single-stream MTP. Off by default.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_MTP_FAST_PROB_SAMPLE",
    "backends": [
     "cuda"
@@ -46174,7 +46230,7 @@
    "reads": [
     {
      "file": "engine/src/core/mtp.cpp",
-     "line": 123,
+     "line": 137,
      "backend": "cuda",
      "fn": "getenv"
     }
@@ -46783,7 +46839,7 @@
    "reads": [
     {
      "file": "engine/include/strata/spec/window_rule.hpp",
-     "line": 92,
+     "line": 98,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
