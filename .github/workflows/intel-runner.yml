@@ -226,7 +226,7 @@ jobs:
           rm -rf "$CACHE/pkg/aot"; mkdir -p "$CACHE/pkg/aot"; cp -a "$RUNNER_TEMP/r0178a/pkg/$NAME" "$CACHE/pkg/aot/$NAME"
           grep -E '"sycl"' "$CACHE/pkg/aot/$NAME/BUILD.json"; ls -l "$CACHE/pkg/aot/$NAME/strata-q4-lite"
 
-      - name: 4. Compact selfcheck and plain vs MTP: JIT and AOT, Level Zero v2 on and off
+      - name: "4. Compact selfcheck and plain vs MTP, JIT and AOT, Level Zero v2 on and off"
         run: |
           set -uo pipefail
           CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178a/results"
