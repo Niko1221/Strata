@@ -1,5 +1,6 @@
 #include "strata/core/logit_bias.hpp"
 #include "strata/core/tap_plan.hpp"
+#include "../comm/split_dflash2.hpp"
 // src/program/generate.cpp - P2.S6: `strata generate`.
 //
 // THE DRIVER, and the first program in this project that answers a question.  Everything below it is a
@@ -7311,6 +7312,7 @@ int main(int argc, char** argv) {
     // earlier stages' taps cross, a few KB a window), or the FIRST stage's with STRATA_DF2_STAGE=first (a measurement seam, not a default).
     const bool df2_first = [&] {
         if (!multi_gpu || stages.empty() || o.draft != "dflash2" || o.draft_auto) return false;
+        if (strata::comm::split_dflash2::enabled()) return false;   // STRATA_SPLIT_DFLASH2: always run DFlash2 on final (head) stage
         const char* e = std::getenv("STRATA_DF2_STAGE");
         return e != nullptr && std::string(e) == "first";
     }();
@@ -8482,7 +8484,7 @@ int main(int argc, char** argv) {
         return false;   // (no per-slot drafters on Metal: one card, and the Metal drafter has no clones)
 #endif
         if (off || !(o.draft == "dflash2" && !o.draft_auto && o.batch >= 2 && o.serve && !split_same)) return false;
-        if (forced) return true;
+        if (forced || strata::comm::split_dflash2::enabled()) return true;
         // an explicit --draft dflash2 with --batch N turns the slots' drafts on (the launcher sends that pair only when the user picks DFlash2; --draft auto and the MTP
         // draft layer are unchanged).  On one card that is all; on a layer split only where the slots would run as one group (the pipelined groups carry no drafts)
         return stages.empty() || batch_groups_for(false).groups <= 1;
@@ -14511,6 +14513,15 @@ int main(int argc, char** argv) {
             } else {
                 if (multi_gpu) df2_stage_prompt_taps_install();
                 else sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { df2_tap_dump(taps, rows, pos0, (int64_t) df2.tap_layers().size() * g.n_embd); return df2.context(taps, rows, pos0, e); };
+                if (df2_chain && df2_on_last && strata::comm::split_dflash2::enabled()) {
+                    const auto sp_plan = strata::comm::split_dflash2::plan_pipeline_taps(
+                        split_at, (int) g.n_layers, (int) g.n_embd, df2.tap_layers(), o.draft_tap_block);
+                    ver.set_split_tap_forward(df2.landing(), df2.device());
+                    std::fprintf(stderr, "strata serve: STRATA_SPLIT_DFLASH2: head stage CUDA%d, forwarding %d/%d tap(s) (%.1f KiB/row) "
+                                         "from earlier stage(s) alongside boundary handoff\n",
+                                 df2.device(), sp_plan.forwarded_taps, sp_plan.total_taps,
+                                 (double) sp_plan.forwarded_bytes_per_row / 1024.0);
+                }
                 std::fprintf(stderr, "strata serve: DFlash2 drafter on (%s, graphs captured in %.0f ms); windows up to %d tokens; %s%s\n",
                              o.draft_model.c_str(), df2.ms_capture, o.spec, df2_solo ? "no MTP layer is loaded (--draft-fallback none)" : "the MTP layer stays as the fallback",
                              df2_chain ? (std::string("; layer split: the drafter is on CUDA") + std::to_string(df2.device()) + " (" + (df2_on_last ? "last" : "first") +

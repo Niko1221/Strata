@@ -875,6 +875,9 @@ Verifier::~Verifier() {
 #endif
     if (tap_scratch_) cudaFree(tap_scratch_);
     if (h_tap_) cudaFreeHost(h_tap_);
+    if (tap_ready_ev_) cudaEventDestroy(tap_ready_ev_);
+    if (tap_ev_) cudaEventDestroy(tap_ev_);
+    if (tap_cs_) cudaStreamDestroy(tap_cs_);
     if (logit_bias_device_) cudaFree(logit_bias_device_);
     for (float* b : slot_bias_dev_) if (b) cudaFree(b);
     if (slot_hist_d_) cudaFree(slot_hist_d_);
@@ -972,11 +975,70 @@ bool Verifier::gather_taps_host(float* dst, int row0, int rows, std::string& err
     return true;
 }
 
+void Verifier::set_split_tap_forward(float* landing, int landing_device) {
+    tap_fwd_landing_ = landing;
+    tap_fwd_dev_ = landing_device;
+    tap_fwd_rows_ = 0;
+    if (next_ != nullptr) next_->set_split_tap_forward(landing, landing_device);
+}
+
+void Verifier::forward_stage_taps(int rows, bool wait_cs) {
+    tap_fwd_rows_ = 0;
+    if (tap_fwd_landing_ == nullptr || !tap_on_ || tap_layers_.empty() || device_ == tap_fwd_dev_ || batch_rec_ || rows <= 0) return;
+    const OnDevice on_stage(device_);
+    if (tap_cs_ == nullptr &&
+        (cudaStreamCreateWithFlags(&tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
+         cudaEventCreateWithFlags(&tap_ev_, cudaEventDisableTiming) != cudaSuccess)) {
+        (void) cudaGetLastError();
+        return;
+    }
+    if (wait_cs) {
+        if (tap_ready_ev_ == nullptr && cudaEventCreateWithFlags(&tap_ready_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+        if (cudaEventRecord(tap_ready_ev_, cs_) != cudaSuccess || cudaStreamWaitEvent(tap_cs_, tap_ready_ev_, 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    const int64_t N = g_->n_embd;
+    const int nt_all = tap_total();
+    const int slot0 = strata::core::tap_plan::slot0(tap_req_, tap_block_ ? strata::core::tap_plan::Style::BlockInput : strata::core::tap_plan::Style::Output,
+                                                    (int) lb_, (int) g_->n_layers);
+    const int64_t nv = (int64_t) tap_layers_.size();
+    for (int r = 0; r < rows; ++r) {
+        const float* src = tap_dev_ + (size_t) r * (size_t) (nv * N);
+        float* dst = tap_fwd_landing_ + ((size_t) r * (size_t) nt_all + (size_t) slot0) * (size_t) N;
+        if (cudaMemcpyPeerAsync(dst, tap_fwd_dev_, src, device_, (size_t) (nv * N) * 4, tap_cs_) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return;
+        }
+    }
+    if (cudaEventRecord(tap_ev_, tap_cs_) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return;
+    }
+    tap_fwd_rows_ = rows;
+}
+
 bool Verifier::gather_taps(float* landing, int landing_device, int row0, int rows, int dst_row0, cudaStream_t wait_stream, std::string& err) {
     const int64_t N = g_->n_embd;
     const int nt_all = tap_total();
     for (Verifier* v = this; v != nullptr; v = v->next_) {
         if (!v->tap_layers_.empty() && v->tap_on_) {
+            const bool eager_hit = v->tap_fwd_landing_ == landing && v->tap_fwd_dev_ == landing_device &&
+                                   row0 == 0 && dst_row0 == 0 && rows <= v->tap_fwd_rows_ && v->tap_ev_ != nullptr;
+            v->tap_fwd_rows_ = 0;
+            if (eager_hit) {
+                const OnDevice on_dst(landing_device);
+                if (cudaStreamWaitEvent(wait_stream, v->tap_ev_, 0) != cudaSuccess) {
+                    err = "verify: the drafter stream cannot wait on an eagerly forwarded stage's taps";
+                    return false;
+                }
+                if (v->le_ >= g_->n_layers) break;
+                continue;
+            }
             const OnDevice on_stage(v->device_);
             if (v->tap_cs_ == nullptr &&
                 (cudaStreamCreateWithFlags(&v->tap_cs_, cudaStreamNonBlocking) != cudaSuccess ||
@@ -5264,6 +5326,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         if (!nl.join(err)) return false;
         nl.handed = true;
         ++windows;
+        if (tap_fwd_landing_ != nullptr) forward_stage_taps(T, true);
         const bool ok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
         const OnDevice back(device_);
         const cudaError_t se = cudaStreamSynchronize(cs_);
@@ -5334,6 +5397,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
 #endif
         ++windows;
+        if (tap_fwd_landing_ != nullptr) forward_stage_taps(T, false);
         if (next_ != nullptr && !next_->run(T, tokens, pos0, pool, next_user_, out, err)) return false;
         // a layer split's first stage owns STRATA_TAP_FILE: it writes once the rest of the chain has run
         if (tap_split_ && !batch_rec_) tap_write(T, tokens, pos0);
