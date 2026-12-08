@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 from pathlib import Path
 
 from strata_control import qwen4_fit
@@ -63,10 +64,17 @@ def program_for(build=None, backend=None) -> str:
 PACKAGE_PROGRAMS = {"cuda": (GGUF_PROGRAM, STRATA_PROGRAM), "hip": (GGUF_PROGRAM, STRATA_PROGRAM), "metal": (GGUF_PROGRAM,), "sycl": (GGUF_PROGRAM,)}
 
 
+def sycl_tiers_platform() -> bool:
+    """The Intel Arc tier offer runs on Windows and Linux once the installed SYCL strata-q4-lite declares strata_tiers.  Tests patch this."""
+    return sys.platform in ("win32", "linux")
+
+
 def package_has_program(program: str, backend=None, components=None) -> bool:
-    """Does the engine package of this backend hold `program`?  The installed q4_lite engine says so itself when there is one (engine_has_program); else the PACKAGE_PROGRAMS table of what the packaging builds."""
+    """Does the engine package of this backend hold `program`?  The installed q4_lite engine says so itself when there is one (engine_has_program); else the PACKAGE_PROGRAMS table of what the packaging builds.
+    On Intel Arc (sycl) the .strata tiers' program only counts when the engine declares the capability flag (ENGINE_CAPABILITY_FLAGS["sycl_tiers"]) on Windows."""
     if program != GGUF_PROGRAM and engine_has_program(components, program) is True:       # an installed engine that holds it: offered whatever the table says (a SYCL strata-q4-lite shows its tiers by itself)
-        return True
+        if str(backend or "").lower() != "sycl" or (sycl_tiers_platform() and engine_declares(ENGINE_CAPABILITY_FLAGS["sycl_tiers"], components)):
+            return True
     return program in PACKAGE_PROGRAMS.get(str(backend or "cuda").lower(), (GGUF_PROGRAM,))        # an old engine without it keeps the tiers listed: the Models page says "needs a newer engine" and updates
 
 
@@ -91,7 +99,7 @@ def metal_ud_hidden(build, backend, ram_gb, components=None) -> bool:
 
 def gsq_hidden(build, backend=None, components=None) -> str | None:
     """Why a GSQ-RCO build (ISTA-DASLab's GGUFs, GSQ_BUILDS) is not offered here, one plain sentence, or None when it is (and for every other build: never hidden by this).  The engine holds the types of these files on
-    NVIDIA and AMD only (GGUF_QUANTS[...]["backends"]); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
+    NVIDIA, AMD and Intel Arc only (GGUF_QUANTS[...]["backends"]; GSQ-RCO-Q2_K_XL: Intel Arc only); an installed engine older than ENGINE_FEATURE_MIN["gsq_rco"] has no kernels for their IQ2 downs.  An unknown backend counts as NVIDIA (no backend: cuda); no engine installed
     is not judged (the install fetches the current one)."""
     if build not in GSQ_BUILDS:
         return None
@@ -100,6 +108,8 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
         return f"{GGUF_QUANTS[build]['title']} is not offered on {_BACKEND_WORDS.get(be, be)}: its engine has no kernels for these files' expert types yet"
     if app_too_old("gsq_rco"):                               # the 0.2.28 app: Terminal only (APP_FEATURE_MIN)
         return f"GSQ-RCO builds need Strata app {APP_FEATURE_MIN['gsq_rco']} or newer"
+    if build == "GSQ-RCO-Q2_K_XL" and app_too_old("gsq_rco_q2kxl"):          # the 0.2.29 app does not know this build (its tables name three GSQ-RCO builds): Terminal only until app 0.2.30
+        return f"GSQ-RCO-Q2_K_XL needs Strata app {APP_FEATURE_MIN['gsq_rco_q2kxl']} or newer"
     try:
         version = installed_engine_version(components)
         from strata_control import engine_component as ec
@@ -115,12 +125,18 @@ def offered_builds(backend=None, components=None, ram_gb=None) -> tuple:
     ggufs = tuple(g for g in GGUF_BUILDS if not gsq_hidden(g, backend, components))          # the GSQ-RCO builds: only where the engine's kernels take their types
     if str(backend or "").lower() == "metal" and not engine_has("metal_q5_q8", components):
         ggufs = tuple(g for g in ggufs if g not in METAL_NEW_ENGINE_QUANTS and not metal_ud_hidden(g, backend, ram_gb, components))          # the released Metal engine: Q8_K_XL gives NaN, Q5 / Q6 and a quant that streams stop (0.1.74.1 fixes both)
-    return tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components)) + ggufs
+    tiers = tuple(b for b in BUILDS if package_has_program(program_for(b, backend), backend, components))
+    if str(backend or "").lower() == "sycl":
+        return ggufs + tiers                                   # Intel Arc: the UD builds come first (recommended), the tiers follow as options
+    return tiers + ggufs
 
 
 def default_build_for(backend=None, components=None) -> str:
-    """The build a list opens on and a setup without --model takes: Compact where the .strata tiers run, UD-Q4_K_XL where only the GGUF builds do (Intel Arc until a SYCL strata-q4-lite ships)."""
+    """The build a list opens on and a setup without --model takes: Compact where the .strata tiers run, UD-Q4_K_XL where only the GGUF builds do; on Intel Arc UD-Q4_K_XL ALWAYS (the tiers there are an option:
+    recommend, never force)."""
     offered = offered_builds(backend, components)
+    if str(backend or "").lower() == "sycl":
+        return GGUF_BUILD if GGUF_BUILD in offered else offered[0]
     return DEFAULT_BUILD if DEFAULT_BUILD in offered else offered[0]
 
 
@@ -218,6 +234,8 @@ def loop_ready(build, backend=None) -> bool:
     """Does the engine support Loop for this build on this backend (LOOP_READY)?  An unknown build or backend is False; no backend means "cuda"."""
     if build not in ALL_BUILDS:
         return False
+    if sycl_tier(build, backend):
+        return bool(STRATA_SYCL_READY["loop"])
     return bool(LOOP_READY.get((loop_source(build), str(backend or "cuda").lower()), False))
 
 
@@ -276,12 +294,34 @@ ENGINE_FEATURE_MIN = {"parallel": "0.1.75", "ram_reserve": "0.1.75", "context_1m
 #: package's: 0.1.74.1 = the released 0.1.74 Metal engine + the hyper-connection kernel fix (UD-Q8_K_XL is NaN without it) + the 40-block streaming / arena plan fix (a UD quant that streams on a Mac stops
 #: with "metal stream: blk.40. has no routed experts" without it).  The version is the component manifest's (engine-component.json), never the binary's --version text, and compares part by part: 0.1.74.1 > 0.1.74, < 0.1.75.
 #: A Mac with the released engine under METAL_STREAM_FREE_GB of RAM beyond a quant's files is not offered that quant (it would stream): see metal_ud_hidden.
+#:
+#: CAPABILITY FLAGS (not versions): a feature only a specific engine port can serve is declared by the engine itself, in the "features" of its engine-component.json (a list of words, or a {word: 1} object).
+#: sycl_tiers = "strata_tiers": the Intel Arc .strata tiers.  Today's SYCL "strata-q4-lite" packages are the GGUF strata engine at the q4_lite shape (L32-SYCL: the Intel .strata port has no --serve yet), so a
+#: version cannot say; only the serving port will declare the flag.  The tier offer on Intel needs ALL of: the flag in the installed engine, the engine holding the strata-q4-lite program, and Windows this round
+#: (sycl_tiers_platform; Linux Intel keeps the UD-only offer).  The Control cannot see the feed before it installs an engine, so: an existing Intel user gets the tiers after the engine update that declares the flag
+#: has landed, a fresh Intel PC after its first engine install.  With any engine that does not declare it the offer is unchanged (UD builds only).
+ENGINE_CAPABILITY_FLAGS = {"sycl_tiers": "strata_tiers"}
+
+
+def engine_declares(flag: str, components=None) -> bool:
+    """Does the newest installed q4_lite engine declare the capability word `flag` in its engine-component.json ("features": a list of words or a {word: 1} object)?  False when no engine is installed or the manifest has none.  Never raises."""
+    try:
+        from strata_control import shape_engine
+        have = shape_engine.installed(SHAPE, components)
+        if not have:
+            return False
+        features = (getattr(have[-1], "raw", None) or {}).get("features")
+        if isinstance(features, dict):
+            return str(features.get(flag)) not in ("", "0", "None", "False", "false")
+        return flag in [str(x) for x in features or []]
+    except Exception:                                        # noqa: BLE001
+        return False
 
 
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
 #: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
 #: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
-APP_FEATURE_MIN = {"gsq_rco": "0.2.29"}
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does
 
 
 def app_too_old(feature: str, environ=None) -> str | None:
@@ -470,7 +510,7 @@ def strata_vision_ready() -> bool:
 
 def parallel_offered(build=None, backend=None, *, env: dict | None = None, archs=None) -> bool:
     """Is the Parallel choice offered for this build on this backend?  A .strata tier on the standalone host, once the engine takes the flag."""
-    return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs)
+    return uses_standalone_host(build, backend) and strata_parallel_ready(backend=backend, env=env, archs=archs) and str(backend or "").lower() != "sycl"          # Intel Arc: no slots until a gate says so
 
 
 def parallel_free_gib(vram_gib) -> float:
@@ -763,24 +803,40 @@ STRATA_SERVE_NOTE = "The engine's server mode is not in this build yet: this bui
 METAL_COMING_NOTE = "Picture reading is off for this build on this Mac: the tool that prepares it is not in this Strata, or it did not finish. Everything else works."
 
 
+#: Drafting (MTP), Loop and Read pictures for the .strata tiers on Intel Arc: enabled for the serving SYCL strata-q4-lite port.  The host mirrors it (QWEN4_STRATA_SYCL_READY, the host test pins them).
+STRATA_SYCL_READY = {"mtp": True, "vision": True, "loop": True}
+INTEL_TIER_NOTE = "Slower prompt reading on Intel for now."
+
+
+#: The flags the Intel Arc .strata port does not take (L32-SYCL, B70: no --serve, no --parallel / --kv / --ram-reserve-mib / --vram-reserve; an unknown option ends the start): never passed for a tier on sycl, whoever wrote them.
+INTEL_TIER_WITHHELD_FLAGS = ("--kv", "--vram-reserve", "--parallel", "--batch", "--slots", "--ram-reserve-mib")
+
+
+def sycl_tier(build, backend=None) -> bool:
+    """A .strata tier on an Intel Arc card?"""
+    return build in BUILDS and str(backend or "").lower() == "sycl"
+
+
 def mtp_ready(build, backend=None) -> bool:
     """Does the engine take the MTP sidecar for this build?  The GGUF build: yes (its drafter runtime); a .strata tier on a Mac: yes (the Metal drafter, `--mtp <rt> --spec 2`, Q4-METAL); a .strata
     tier on the standalone host: STRATA_BUILD_FLAG_READY["mtp"] (yes since Q4-CORE's MTP work: `--mtp <MTP.strata> --spec 2`)."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["mtp"])
+    if sycl_tier(build, backend):
+        return bool(STRATA_SYCL_READY["mtp"])
     return True if build in GGUF_BUILDS else bool(STRATA_BUILD_FLAG_READY["mtp"]) if build in BUILDS else False
 
 
 def dflash2_ready(build, backend=None, archs=None, components=None) -> bool:
     """Is DFlash2 speculative drafting offered for this Qwen4 build on this PC?
-    Offered on NVIDIA (`cuda`, `sm_75+`) only, gated on the capability reported by the installed engine binary
+    Offered on NVIDIA (`cuda`, `sm_75+`) and Intel Arc (`sycl`), gated on the capability reported by the installed engine binary
     (`strata-q4-lite --features` -> `dflash2=1` for .strata tiers; `strata` Qwen4 DF2P + `--draft-tap` for GGUF builds).
-    When no engine component is installed yet, True on NVIDIA `sm_75+` (the install fetches the current engine)."""
+    When no engine component is installed yet, True on NVIDIA `sm_75+` and Intel `sycl` (the install fetches the current engine)."""
     if build not in ALL_BUILDS:
         return False
     from strata_control import drafting, engine_component as ec, shape_engine
     be = str(backend or "cuda").strip().lower()
-    if not drafting.qwen4_cuda_arch_ok(be, archs):
+    if not drafting.qwen4_arch_ok(be, archs):
         return False
     try:
         have = shape_engine.installed(SHAPE, components)
@@ -800,6 +856,8 @@ def vision_ready(build, backend=None) -> bool:
     a .strata tier on the standalone host: only with an engine that has it (strata_vision_ready: the table or the installed engine >= ENGINE_FEATURE_MIN["vision"])."""
     if uses_metal_converter(build, backend):
         return bool(STRATA_METAL_READY["vision"])
+    if sycl_tier(build, backend):
+        return bool(STRATA_SYCL_READY["vision"])
     return True if build in GGUF_BUILDS else strata_vision_ready() if build in BUILDS else False
 
 
@@ -842,6 +900,7 @@ BUILD_ABOUT = {
     "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model, 3.00 bits per weight (community-supported): compact K-quant mix for 12 to 16 GB cards; has its own Dec-7 draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
@@ -854,11 +913,10 @@ BUILD_ABOUT = {
 #: ONE table.  The files: the model in two shards (shard 2 holds the PLE table, per_layer_token_embd 11.5 GB IQ4_NL, which the engine reads with --ple-gguf), the MTP sidecar
 #: MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf (setup builds the engine's rt file from it with tools/mtp_qwen4_rt.py) and mmproj-BF16.gguf for pictures.  Install runs tools/qwen4_split_gguf.py (it writes a
 #: 40-block trunk view, trunk40.gguf) and then iq_pack.  Engine argv: --native trunk40.gguf --native-dense-gguf trunk40.gguf --ple-gguf <shard 2>, plus --mtp <rt> --spec 4.
-GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's six quants, then (lane ISTA) ISTA-DASLab's three GSQ-RCO GGUFs: GSQ_BUILDS (owner 2026-12-04: "all quants able to be picked"; 0.2.27: "Q5, Q6, Q8 so people have a choice"); the first is the default pick
-#: 0.1.76 (lane ISTA): ISTA-DASLab's GSQ-RCO GGUFs, appended after the six: their own repo, the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the draft layer
-#: is the block blk.40 inside the file.  Offered on NVIDIA and AMD only (the engine types they hold: IQ1_S/IQ1_M gate/up, IQ2_XXS/IQ2_XS/IQ2_S/IQ3_XXS/IQ3_S gate/up and down) and only with an engine that has the
-#: kernels (ENGINE_FEATURE_MIN["gsq_rco"]).  The Control's default build, the order of the six and the default `--spec 3` are unchanged.
-GSQ_BUILDS = GGUF_BUILDS[6:]                                  # the three GSQ-RCO builds, appended after the six
+GGUF_BUILDS = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # Unsloth's six quants, then ISTA-DASLab's four Dec-7 GSQ-RCO GGUFs: GSQ_BUILDS; the first is the default pick
+#: 0.1.76 (lane ISTA + Intel SYCL): ISTA-DASLab's Dec-7 GSQ-RCO GGUFs, appended after the six: their own repo (revision 57c1c9fe6aeb68330d48cbe970f17e514896ba88, the files with Qwen's new draft layer), the PLE table of Unsloth's Q8_0 shard (same bytes as ISTA's
+#: ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf), the updated Dec-7 MTP draft layer is block blk.40 inside the file.  Offered on NVIDIA, AMD and Intel Arc (SYCL) with an engine >= ENGINE_FEATURE_MIN["gsq_rco"].
+GSQ_BUILDS = GGUF_BUILDS[6:]                                  # the four GSQ-RCO builds, appended after the six
 GGUF_BUILD = "UD-Q4_K_XL"                                     # the default GGUF build (the old single name: every caller that names no quant means this one)
 GGUF_TITLE = "UD-Q4_K_XL (Unsloth GGUF)"
 ALL_BUILDS = BUILDS + GGUF_BUILDS
@@ -889,20 +947,28 @@ GGUF_QUANTS = {
     #                             a file downloaded before (SHA-256 "old_sha256") is brought to the new one by fetching only that stretch (tools/gsq_mtp_patch.py, setup.qwen4_gguf_upgrade_shard1), the whole file checked by its new SHA-256
     #   run_env                   run config "env" entries setup writes for this build only (gguf_run_env): STRATA_SPEC_COST=1 on the IQ2_S and IQ3_S rows (positive on both; mixed on IQ3_XXS: R9700 code -0.8%, 1K prompt -1.6%, 16K prompt -0.9%, so that row has none) (the cost-aware MTP window; serve/server.py applies the config's env over the process environment)
     #   split_args                extra arguments of tools/qwen4_split_gguf.py (the one-line switch for `--iq1s-as-iq1m`: [] = IQ1_S is read natively, which the CUDA and HIP engines of this tree do)
-    #   backends                  where the engine takes the file's types (qwen4_intake.BACKEND_LISTS: cuda and hip; sycl and metal lack IQ2_XXS/IQ2_XS/IQ2_S down and IQ1_S gate/up)
+    #   backends                  where the engine takes the file's types (qwen4_intake.BACKEND_LISTS: cuda, hip and sycl (the SYCL port got the IQ2 / IQ1_S kernels of these files in 0.1.78); metal lacks IQ2_XXS/IQ2_XS/IQ2_S down and IQ1_S gate/up)
     #   ple_extra                 more PLE tables the engine reads for this build (ISTA's recommended BF16 table, 40.96 GB; Strata downloads the Q8_0 one)
     # trunk_view / pack / mtp_bytes are MEASURED on the R9700 box (lane ISTA real check, 2026-12-07: trunk views 12,899,605,824 / 15,051,128,128 B, pack 1.8 GB, drafter runtime 497 MB on disk and 545-576 MiB of VRAM); top1 / kl are not measured.
     "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
                       "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                      "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                      "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                       "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", 13_386_391_840, "d7d93422aa6c6dc9b98aec2e641f4d623c01345e51a7252056694c794e09af11"),
                       "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf",
                       "mtp_patch": {"offset": 12_899_599_648, "old_sha256": "69d0b85a261668d35177ec19c25cbbc813554febd217c8245ae47c21ed9f03e3"}},
+    # GSQ-RCO-Q2_K_XL (Intel Arc only): ISTA's 3.00 bpw K-quant mix.  A build that was never offered before the Dec-7 files, so there is no old file to patch (no "mtp_patch"); the same file bytes at revision 44ffdcf79f
+    # and at 57c1c9fe (checked: LFS oid and size of shard 1 equal).  backends = sycl only: cuda and hip do not offer it in this Control (0.1.78 behaves as 0.1.77 there).
+    "GSQ-RCO-Q2_K_XL": {"title": "GSQ-RCO-Q2_K_XL (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.00 bits per weight K-quant mix, with its own Dec-7 draft layer", "top1": None, "kl": None, "vram_min_gib": 15.0, "extra_gb": 16.5,
+                        "trunk_view": 13_976_141_120, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.00,
+                        "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
+                        "split_args": [], "backends": ("sycl",), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                        "shard1": ("Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf", 14_462_927_136, "a8b4b6a39d44fb17547b1fecf2882d59cd9b49de3c2c67ac666c2cbccfc28de8"),
+                        "remote": "Qwen4-35B-A3B-GSQ-RCO-Q2_K_XL-00001-of-00002.gguf"},
     "GSQ-RCO-IQ3_XXS": {"title": "GSQ-RCO-IQ3_XXS (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.25 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 16.0, "extra_gb": 17.5,
                         "trunk_view": 15_051_128_128, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.25,
                         "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                        "split_args": [], "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                        "split_args": [], "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                         "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", 15_537_914_144, "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033"),
                         "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
                         "mtp_patch": {"offset": 15_051_121_952, "old_sha256": "187f5736fdbb6e5a9446ac3b84f3f161a5c031fb29ebd0d413d62b7ed3d5457d"}},
@@ -912,7 +978,7 @@ GGUF_QUANTS = {
     "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
                       "trunk_view": 16_127_163_712, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
-                      "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
+                      "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
                       "shard1": ("Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf", 16_613_949_728, "4177fa7433d4f4d98a079d2520ae85316151ed883b2a2f2fd1ab05d18c2d73c6"),
                       "remote": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
                       "mtp_patch": {"offset": 16_127_157_536, "old_sha256": "8f6eca998b30c253110c9916abcdc6d3ce659e771036feed1d918c92e92beb6e"}},
@@ -1110,7 +1176,7 @@ def strata_kv_flag_ready() -> bool:
 def strata_kv_args(kv, build=None, backend=None) -> list[str]:
     """`["--kv", X]` for a .strata build's start when the host takes the flag and X is ready for it (an unknown or not-ready word becomes the build's default); [] before then, and on a Mac (the Metal engine
     ignores the flag: kv_flag_wanted)."""
-    if not strata_kv_flag_ready() or not kv_flag_wanted(backend):
+    if not strata_kv_flag_ready() or not kv_flag_wanted(backend) or sycl_tier(build, backend):          # Intel Arc tiers: the SYCL .strata port takes no --kv (L32-SYCL), so none is passed
         return []
     word = str(kv or "").strip().lower()
     return [STRATA_KV_FLAG, word if kv_ready(build or DEFAULT_BUILD, word) else kv_default(build or DEFAULT_BUILD)]
@@ -1357,9 +1423,9 @@ def load_calibrated_profile(n_layer: int = 40, n_expert: int = 256, *, path: Pat
 
 def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backend=None, env: dict | None = None, archs=None, calibrated_path: Path | str | None = None) -> None:
     """A uniform expert-cache profile (STRP v1): pairs interleaved across layers, expert-major (every layer's expert 0, then expert 1, ...).  The same bytes as Q4-GGUF's q4g_profile.py (81,944 B at 40 x 256).
-    Under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), writes the calibrated STRP v1 ranking from `terminal/data/qwen4_strp_ranks.bin` (falling back to the uniform profile if the file is absent)."""
+    On Intel Arc (`sycl`) or under `STRATA_HALO_Q4=1` on HIP Strix Halo (`gfx1151`), writes the calibrated STRP v1 ranking from `terminal/data/qwen4_strp_ranks.bin` (falling back to the uniform profile if absent)."""
     import struct
-    if n_layer == 40 and n_expert == 256 and halo_q4_active(backend, env=env, archs=archs):
+    if n_layer == 40 and n_expert == 256 and (str(backend or "").strip().lower() == "sycl" or halo_q4_active(backend, env=env, archs=archs)):
         calibrated = load_calibrated_profile(n_layer, n_expert, path=calibrated_path)
         if calibrated is not None:
             with open(path, "wb") as f:
@@ -1382,9 +1448,11 @@ def write_uniform_profile(path, n_layer: int = 40, n_expert: int = 256, *, backe
 KV_RESIDENT_MIN_CTX = 65536
 
 
-def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16") -> list[str]:
+def kv_resident_args(vram_gb, ram_gb, ctx, *, unified: bool = False, kv: str = "fp16", backend=None) -> list[str]:
     """Q4-ELASTIC: the elastic KV of the Unsloth quants (#6354, gpu_fit.unsloth_kv_resident_default): on a discrete card with at least 16 GB of RAM the older KV pages of a long context
     stream to pinned RAM (`--kv-resident N`), so the card's memory stays with the expert cache.  Nothing when the card or the RAM is unknown, on a unified-memory PC, or below 64K."""
+    if str(backend or "").lower() == "sycl":              # Intel Arc (Control 0.1.78): none until the SYCL K/V-resident path is understood (GATE-INTEL, B70, UD-Q4_K_XL, 128K, --kv-resident 32768: the answer differs from the first token
+        return []                                          # (0/64 against the 20K reference) and decode is 15% slower, 137 against 161 tok/s; the same start without it is 64/64)
     if not vram_gb or not ram_gb or not ctx or int(ctx) < KV_RESIDENT_MIN_CTX:
         return []
     from strata_control import gpu_fit
@@ -1407,7 +1475,7 @@ def gguf_engine_args(trunk, ple_shard, *, pack=None, profile=None, mtp_rt=None, 
     out += (([ENGINE_FILE_FLAGS["mtp"], str(mtp_rt)] + gguf_spec_args(spec_k)) if mtp_rt and not loop_drops_mtp(GGUF_BUILD, backend, loop) else GGUF_PLAIN_SPEC)      # Loop on: no --mtp (loop_drops_mtp)
     if ctx:
         out += ["--max-context", str(int(ctx))]
-        out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"])
+        out += kv_resident_args(vram_gb, ram_gb, ctx, unified=unified, kv=kv if kv in KV_CHOICES["gguf"] else KV_DEFAULT["gguf"], backend=backend)
     return out
 
 #: every file the family knows (any build, the PLE tables, the sidecar, the Vision shard, the Loop file)
@@ -1580,7 +1648,13 @@ def required_files_missing(args) -> list[str]:
 METAL_MTP_SOURCE_FILE = "mtp-source.txt"                  # beside the converted draft layer: the path of the MTP.strata it was made from (the GGUF reads its experts from there, so that file must stay)
 
 
-def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False) -> list[str]:
+#: Intel Arc (sycl), a GGUF build with the draft layer: the draft layer's projections as 4-bit copies and one norm per hyper-connection stream (GATE-INTEL, 2026-12-08, Arc Pro B70 Windows, 4K prompt, 64 greedy
+#: tokens, parity 64/64 in every arm, the release-pinned mtp-rt / in-file blk40): UD-Q4_K_XL plain 160.8 tok/s, the Control's MTP argv before 97.0, with `--mtp-q4 proj` 160.3, with both 167.1; GSQ-RCO-IQ3_S plain 160.2,
+#: before 110.6, with proj 179.1, with both 184.6 (1.15x).  Only sycl: the argv of CUDA, HIP and Metal is unchanged.  drafting.MTP_ONLY_FLAGS strips both with the drafter.  The .strata tiers do not get them yet.
+SYCL_GGUF_MTP_ARGS = ("--mtp-q4", "proj", "--mtp-hnorm", "stream")
+
+
+def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gguf: bool = False, spec_k=None, metal: bool = False, mac_gguf: bool = False, sycl: bool = False) -> list[str]:
     """The sidecar's flags for a start: nothing for off or no file; `--mtp FILE` for auto and on (the engine's own rule decides in auto, as for the other speculative sidecars).  PROVISIONAL (see ENGINE_FILE_FLAGS).
     On a Mac (`metal`, a .strata tier): `--mtp <rt>` only, the depth stays the `--spec 2` already in the arguments (Q4-METAL's measurements)."""
     if not mtp or str(mode or "auto").lower() == "off":
@@ -1591,7 +1665,7 @@ def mtp_engine_args(mtp: str | os.PathLike | None, mode: str | None = "auto", gg
         return [ENGINE_FILE_FLAGS["mtp"], str(mtp)]
     if not gguf:                                           # a .strata build: the engine's own spelling, only when it takes it (STRATA_BUILD_FLAG_READY["mtp"])
         return [STRATA_BUILD_FLAGS["mtp"], str(mtp), *STRATA_SPEC_ARGS] if STRATA_BUILD_FLAG_READY["mtp"] else []
-    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k)
+    return [ENGINE_FILE_FLAGS["mtp"], str(mtp)] + gguf_spec_args(spec_k) + (list(SYCL_GGUF_MTP_ARGS) if sycl else [])
 
 
 # ---- download sources (the shipped list is the private Hugging Face repo until `released` is true) ----
@@ -1750,7 +1824,7 @@ def ram_reserve_args(build=None, backend=None, mib=None) -> list[str]:
     flag is ready."""
     if not ram_reserve_flag_ready() or not mib or int(mib) <= 0:
         return []
-    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) else RAM_RESERVE_FLAG.get("gguf")
+    flag = RAM_RESERVE_FLAG.get("strata") if uses_standalone_host(build, backend) and str(backend or "").lower() != "sycl" else RAM_RESERVE_FLAG.get("gguf")
     return [flag, str(int(mib))] if flag else []
 
 

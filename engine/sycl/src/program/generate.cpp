@@ -36,6 +36,7 @@
 #include "strata/core/dma_batch.hpp"
 #include "strata/core/device.hpp"
 #include "strata/core/geometry.hpp"
+#include "strata/core/tap_plan.hpp"
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/expert_cache.hpp"
 #include "strata/core/short_cache.hpp"
@@ -87,6 +88,8 @@ namespace strata::prefill { void set_nonresident_share(double share); }   // SYC
 #include "strata/core/dflash2.hpp"
 #include "strata/spec/window_rule.hpp"
 #include "strata/prefill/prefill.hpp"
+namespace strata::prefill { bool set_ep_peer(Prefill& pf, int device, core::ExpertCache* cache, std::string& err); }   // SYCL port: prefill.cpp
+#include "strata/platform/aux_cpus.hpp"
 #include "strata/core/native_dense.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -563,6 +566,7 @@ struct Options {
     strata::kernels::cpu::PoolAffinity pool_affinity = strata::kernels::cpu::PoolAffinity::All;
     /// --host-core first|last (STRATA_HOST_CORE): the host thread's core (see HostCore in pool.hpp)
     std::string host_core;
+    std::string aux_cpus;
     /// --pool-cores LIST (STRATA_POOL_CORES; experimental, off by default): the logical processors the pool workers are pinned to
     std::string pool_cores;
     /// R2.2's first half, as an A/B arm.  **ON by default**, because the measurement that justifies it is the
@@ -609,6 +613,9 @@ struct Options {
     /// there, `peer_slots` caps its size (0 = as many as fit), `peer_adapt_swaps` per adaptive round
     /// (-1 = adapt_swaps).
     int peer_device = -1;
+    /// SYCL port, --expert-parallel-device N: two cards, this one and card N.  Card N holds the experts this card does
+    /// not and computes their rows of every decode window at the same time (ep_kernels.hpp); -1 = off
+    int ep_device = -1;
     int peer_reserve_mib = 600;
     int64_t peer_slots = 0;
     int peer_adapt_swaps = -1;
@@ -808,6 +815,7 @@ struct Options {
     /// loaded with it (--draft-fallback none, the only mode of this build; --mtp DIR still names DIR/draft_vocab.bin).  --draft-conf P ends the window where the
     /// product of the selector's probabilities falls below P; --draft-cap N caps the window.
     std::string draft, draft_model, draft_fallback = "none";
+    bool draft_tap_block = false;
     double draft_conf = 0.6;   ///< Arc default 0.6 (A750 serve sweeps: 0.35 was the clear loser, 0.6 ties MTP); --draft-conf P changes it, 0 = the window of --spec-min-p
     int draft_cap = 0;
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
@@ -920,8 +928,9 @@ void usage() {
                  "  --batch N / --slots N  --serve (opt-in): up to N requests decode together in batch slots (2..8\n"
                  "                       normally; --batch-mtp waves more through eight-row windows),\n"
                  "                       each slot with its own session (VRAM like the main one); docs/BATCHING.md\n"
-                 "  --batch-mtp          --batch (opt-in, one GPU, needs --mtp and --spec): each slot also verifies one MTP\n"
-                 "                       proposal per window (STRATA_BATCH_MTP=1 does the same); needs VRAM per slot\n"
+                 "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
+                 "                       window (STRATA_BATCH_MTP=1 does the same); needs VRAM per slot; on a layer split\n"
+                 "                       each stage on its own GPU and --batch-groups 1\n"
                  "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
                  "  --pipeline-windows N --serve with a layer split on two GPUs (default 2 on two Arc B-series cards with\n"
                  "                       the MTP drafter, else 0): one conversation's verify windows\n"
@@ -946,8 +955,8 @@ void usage() {
                  "                       (default) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
-                 "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py --q4_0), --spec 2 or more and\n"
-                 "                       --mtp DIR (for DIR/draft_vocab.bin); no MTP layer is loaded (--draft-fallback none, the only mode here)\n"
+                 "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK and --spec 2 or more (optional --mtp DIR or --mtp-draft-vocab FILE)\n"
+                 "  --draft-tap output|block-input  which layer tensor a DFlash2 tap reads (default output; Qwen4 packs use block-input)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0.6 on this build)\n"
                  "  --draft-cap N        with --draft dflash2: the widest window\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
@@ -1006,6 +1015,10 @@ void usage() {
                  "                       computes its experts' prompt rows).  Not with --layer-split or\n"
                  "                       --expert-cache-device1..3.  Default output unchanged without it.\n"
                  "  --peer-reserve-mib N  VRAM the peer tier leaves free on its card (default 600)\n"
+                 "  --expert-parallel-device N  SYCL: two cards, this one and card N (1 or higher).  Card N holds\n"
+                 "                       the experts this card does not and computes their rows of each decode\n"
+                 "                       window at the same time (needs --stream-experts; every expert in one of\n"
+                 "                       the two cards' VRAM)\n"
                  "  --peer-slots N       expert slots on the peer (default: what fits)\n"
                  "  --peer-adapt-swaps N  peer cache swaps per adaptation step (default: --adapt-swaps)\n"
                  "  --peer-prefill-rows N  prompt rows per layer the peer computes (default half of chunk x top-k;\n"
@@ -1023,6 +1036,9 @@ void usage() {
                  "                       except the one the host loop spins on (with --pool-affinity auto or\n"
                  "                       p-cores on a hybrid CPU: P-cores minus 1).  A sweep is how the pool's\n"
                  "                       deviation from `cpu_s2` is attributed.\n"
+                 "  --aux-cpus SET       Place helper threads on spare CPUs (auto), a CPU list, or off (default).\n"
+                 "                       STRATA_AUX_CPUS sets the start-up policy. Override it per request with\n"
+                 "                       strata_tune.aux_cpus=0|1.\n"
                  "  --host-core WHERE    The host thread's core: first (the default: the first physical core, as always) or\n"
                  "                       last (the last physical core, the workers on the others).  Windows sends a GPU's\n"
                  "                       interrupts to one logical processor, usually the first, and every copy that lands\n"
@@ -1434,7 +1450,9 @@ int adapt_lag() {
 /// it over, `idle` says whether it has finished; the owner never posts while a job runs.
 class JobThread {
 public:
-    JobThread() : th_([this] { loop(); }) {}
+    JobThread() : th_([this] { loop(); }) {
+        wait();   // finish CPU placement before a request can sweep or restore this thread
+    }
     ~JobThread() {
         { std::lock_guard<std::mutex> lk(mu_); quit_ = true; }
         cv_.notify_one();
@@ -1481,10 +1499,14 @@ private:
     }
     void loop() {
         // the job's memcpys stay off the host's core and the pool's: by default the spare SMT sibling of the last
-        // two-thread core (Windows); STRATA_ADAPT_JOB_CPU=<logical cpu>, or -1 for no pinning
+        // two-thread core (Windows). An explicit STRATA_ADAPT_JOB_CPU, including -1 for no pinning, takes precedence.
+        strata::platform::name_this_thread("strata-adapt-job");
         const char* c = std::getenv("STRATA_ADAPT_JOB_CPU");
         const int cpu = c != nullptr ? std::atoi(c) : smt_spare_cpu();
         if (cpu >= 0) (void) strata::kernels::cpu::pin_current_thread(cpu);
+        if (c != nullptr) strata::aux_cpus::note_owned_thread();
+        else if (cpu < 0) strata::aux_cpus::pin_current_thread();
+        done_.store(true, std::memory_order_release);
         for (;;) {
             std::function<void()> f;
             {
@@ -1502,7 +1524,7 @@ private:
     std::condition_variable cv_;
     std::function<void()> job_;
     bool has_ = false, quit_ = false;
-    std::atomic<bool> done_{true};
+    std::atomic<bool> done_{false};
     std::thread th_;   // last: started once the members above exist
 };
 
@@ -1864,12 +1886,7 @@ int main(int argc, char **argv) try {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-#if defined(_WIN32)
-    if (std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2") == nullptr)
-        _putenv("SYCL_UR_USE_LEVEL_ZERO_V2=1");
-    if (std::getenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS") == nullptr)
-        _putenv("UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS=1");
-#endif
+    strata::ensure_sycl_env_init();
     // `strata --version` / `-V` (also `strata generate --version`): the version and nothing else, before any GPU is touched, as the CUDA
     // and HIP engines have answered it. `strata update` runs it as the engine's smoke test, and the Intel package build runs it with
     // an empty environment.
@@ -2019,6 +2036,7 @@ int main(int argc, char **argv) try {
         else if (a == "--graph-only") o.graph_only = true;
         else if (a == "--gpu-only-full") o.gpu_only_full = true;
         else if (a == "--pool-workers") o.pool_workers = std::atoi(next("--pool-workers"));
+        else if (a == "--aux-cpus") o.aux_cpus = next("--aux-cpus");
         else if (a == "--pool-cores") o.pool_cores = next("--pool-cores");
         else if (a == "--host-core") {
             o.host_core = next("--host-core");
@@ -2163,6 +2181,14 @@ int main(int argc, char **argv) try {
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--draft") o.draft = next("--draft");
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
+        else if (a == "--draft-tap") {
+            strata::core::tap_plan::Style s = strata::core::tap_plan::Style::Output;
+            if (!strata::core::tap_plan::parse_style(next("--draft-tap"), &s)) {
+                std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
+                return 2;
+            }
+            o.draft_tap_block = (s == strata::core::tap_plan::Style::BlockInput);
+        }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
             if (o.draft_fallback != "none") {
@@ -2214,6 +2240,7 @@ int main(int argc, char **argv) try {
         else if (a == "--expert-cache-cpu-order") o.expert_cache_cpu_order = true;
         else if (a == "--expert-cache-per-layer") o.expert_cache_per_layer = true;
         else if (a == "--peer-device") o.peer_device = std::atoi(next("--peer-device"));
+        else if (a == "--expert-parallel-device") o.ep_device = std::atoi(next("--expert-parallel-device"));
         else if (a == "--peer-reserve-mib") o.peer_reserve_mib = std::atoi(next("--peer-reserve-mib"));
         else if (a == "--peer-slots") o.peer_slots = std::atoll(next("--peer-slots"));
         else if (a == "--peer-adapt-swaps") o.peer_adapt_swaps = std::atoi(next("--peer-adapt-swaps"));
@@ -2276,6 +2303,15 @@ int main(int argc, char **argv) try {
     }
 #endif
     strata::core::set_coupled_draft(o.coupled_draft);
+    if (o.aux_cpus.empty())
+        if (const char* value = std::getenv("STRATA_AUX_CPUS")) o.aux_cpus = value;
+    {
+        std::string error;
+        if (!strata::aux_cpus::configure(o.aux_cpus, error)) {
+            std::fprintf(stderr, "strata generate: %s\n", error.c_str());
+            return 2;
+        }
+    }
     {   // --host-core / STRATA_HOST_CORE, before the pool and the session pin any thread
         std::string hc = o.host_core;
         if (hc.empty())
@@ -2521,12 +2557,45 @@ int main(int argc, char **argv) try {
                 }
             } catch (...) { return false; }
         }();
+        const bool uma_igpu = strata::core::device_unified_memory();
+        const char* uma_borrow = std::getenv("STRATA_UMA_PREFILL_BORROW");
         if (!multi_gpu && alchemist) {
             o.no_prefill_borrow = true;
             if (o.prefill_auto && o.prefill_chunk > 2048) o.prefill_chunk = o.prefill_auto_max = 2048;
+        } else if (!multi_gpu && uma_igpu && !(uma_borrow != nullptr && uma_borrow[0] == '1')) {
+            // #4712 / #5156 / #2114: an integrated GPU shares system RAM with the host mirror and OS; keeping prefill
+            // on its own exactly-priced buffers avoids borrow-slot corruption and overlapping UMA pressure.
+            o.no_prefill_borrow = true;
         } else {
             o.no_prefill_borrow = o.max_context <= 32768;
         }
+    }
+    // expert parallel: each card's set of experts is fixed at the start - every layer's quota per card (per-layer
+    // slots), no prompt loans and no adaptive swaps (either would leave an expert on neither card mid-request)
+    if (o.ep_device >= 0) {
+        int n_dev = 1;
+        if (DPCT_CHECK_ERROR(n_dev = dpct::device_count()) != 0 || n_dev < 1)
+            n_dev = 1;
+        if (n_dev < 2) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device: it needs a second card (1 visible)\n");
+            return 2;
+        }
+        if (o.ep_device == 0 || o.ep_device >= n_dev) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device %d: N is the other card, 1 to %d (%d visible)\n",
+                         o.ep_device, n_dev - 1, n_dev);
+            return 2;
+        }
+        const char* why = !o.stream_experts ? "it needs --stream-experts"
+                        : !o.layer_split.empty() ? "not with --layer-split"
+                        : o.peer_device >= 0 ? "not with --peer-device"
+                        : o.pipeline_windows > 0 ? "not with --pipeline-windows" : nullptr;
+        if (why != nullptr) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device: %s\n", why);
+            return 2;
+        }
+        o.expert_cache_per_layer = true;
+        o.no_prefill_borrow = true;
+        o.adapt_every = 0;
     }
 #if defined(STRATA_USE_HIP)
     {
@@ -2566,12 +2635,6 @@ int main(int argc, char **argv) try {
         std::fprintf(stderr, "strata generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
     }
-#if defined(_WIN32)
-    if (o.ple_io == "ram") {
-        std::fprintf(stderr, "strata generate: --ple-io ram is not available on Windows (no mlock); use --ple-io mmap\n");
-        return 2;
-    }
-#endif
     if (o.kv == "q4") o.kv = "q4_0";
     if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
         std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
@@ -2911,7 +2974,12 @@ int main(int argc, char **argv) try {
     // faulted address in the CPU's mmap range). Without --stream-experts the experts outside the VRAM cache stay in a
     // pageable arena that the PCIe share (--pcie-frac) hands to the GPU. Recommend, never force: the default share
     // becomes 0 (the CPU computes those misses) and an explicit --pcie-frac is kept with a warning.
-    if (strata::intel_gpu_driver() == "xe" && !o.stream_experts) {
+#if defined(_WIN32)
+    const bool pageable_host_faults = (strata::intel_gpu_gen(dpct::get_in_order_queue().get_device()) == strata::IntelGpuGen::Battlemage);
+#else
+    const bool pageable_host_faults = (strata::intel_gpu_driver() == "xe");
+#endif
+    if (pageable_host_faults && !o.stream_experts) {
         if (!pcie_explicit) {
             o.pcie_frac = 0.0;
             std::fprintf(stderr, "strata generate: xe driver without --stream-experts: the GPU faults on pageable host "
@@ -3638,6 +3706,18 @@ int main(int argc, char **argv) try {
     // architecture ids (strata::intel_gpu_gen), with --serve and the MTP drafter; a single card, an Arc A-series card or
     // anything the pipeline does not support stays serial, said nothing.  STRATA_PIPELINE_AUTO=0 or
     // --pipeline-windows 0 turns it off.
+    // --batch with the solo path pipelined (opt-in, STRATA_PW_WITH_BATCH=1; port of upstream d17c52e7, CUDA only there).
+    // With slots, a request that is alone runs the solo path (GEN, with drafts; serve/server.py goes back to it when a slot
+    // is left alone), and that path can keep --pipeline-windows: both parities' verifiers share the stage's session
+    // (ver_b.init(.., ss, ..)), so when the solo request is STOPped for a newcomer, copy_to_slot reads a whole state from
+    // `ss` after the pipeline has drained.  Batch windows never use the second verifiers (stage_verifier: ver and the
+    // stages' ver).  Without this, --batch turns --pipeline-windows off and a request alone loses its overlap (2 x B70,
+    // Swift IQ2_XS, pw16: greedy 5-20% slower alone on a --batch 2 profile).
+    const bool pw_with_batch = [] {
+        const char* e = std::getenv("STRATA_PW_WITH_BATCH");
+        return e != nullptr && e[0] == '1';
+    }();
+    const bool batch_blocks_pw = o.batch != 0 && !pw_with_batch;
     if (o.pipeline_windows < 0) {
         static const char* ae = std::getenv("STRATA_PIPELINE_AUTO");
         const auto battlemage = [](int d) -> bool {
@@ -3651,7 +3731,7 @@ int main(int argc, char **argv) try {
         in.serve = o.serve; in.multi_gpu = multi_gpu; in.split_same = split_same;
         in.later_stages = (unsigned) split_devs.size();
         in.auto_off = ae != nullptr && std::atoi(ae) == 0;
-        in.has_mtp = !o.mtp.empty(); in.spec = o.spec; in.batch = o.batch;
+        in.has_mtp = !o.mtp.empty(); in.spec = o.spec; in.batch = batch_blocks_pw ? o.batch : 0;
         in.peer_device = o.peer_device >= 1;     // the same test as the validation below
         in.helper_caches = o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         if (split_devs.size() == 1) {            // the devices are looked at only for a split the pipeline could take
@@ -3671,14 +3751,18 @@ int main(int argc, char **argv) try {
                         : !multi_gpu ? "it needs a layer split on two GPUs"
                         : split_devs.size() != 1 ? "it needs a layer split into exactly two stages"
                         : o.mtp.empty() || o.spec < 2 ? "it needs the MTP drafter (--mtp, --spec)"
-                        : o.batch != 0 ? "not with --batch slots"
+                        : batch_blocks_pw ? "not with --batch slots (STRATA_PW_WITH_BATCH=1 keeps it for the solo path)"
                         : o.peer_device >= 1 ? "not with --peer-device"
                         : helpers ? "not with the helper caches (--expert-cache-device1..3, --remote-expert-opt)"
                         : nullptr;
         if (off != nullptr) {
             std::fprintf(stderr, "strata generate: --pipeline-windows %d is off: %s\n", o.pipeline_windows, off);
             o.pipeline_windows = 0;
+        } else if (o.batch != 0) {
+            std::fprintf(stderr, "strata generate: --pipeline-windows %d stays on for the solo path beside %d batch slots "
+                                 "(STRATA_PW_WITH_BATCH=1); batch windows run without it\n", o.pipeline_windows, o.batch);
         }
+        if (o.pipeline_windows >= 2) strata::spin_cpu_or_pipe_waits_expected(true);   // #5219 / #5370: stage-1 inter-GPU handoff outlasts 20,000 reads
     }
     // ---- layer split across GPUs: each later stage's own copy of the dense weights, its session and (the last) the
     // head, made on its device before the host arena is mapped (as the drafter below, for the same WDDM reason)
@@ -4350,7 +4434,7 @@ int main(int argc, char **argv) try {
             std::fprintf(stderr, "strata generate: session_init failed\n");
             return 1;
         }
-        strata::prefill::configure_bmg_window(ss, *strata::q_of(main_cs), !multi_gpu && stages.empty() && o.batch <= 0);
+        strata::prefill::configure_bmg_window(ss, *strata::q_of(main_cs), !multi_gpu && stages.empty() && o.batch <= 0 && o.ep_device < 0);
         if (g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1)
             std::fprintf(stderr, "strata generate: KV streaming: %lld of %lld cells per QSA layer in VRAM, the K/V in "
                                  "%.2f GiB of pinned RAM\n",
@@ -4418,9 +4502,13 @@ int main(int argc, char **argv) try {
     const char* batch_mtp_env = std::getenv("STRATA_BATCH_MTP");
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     if (batch_mtp) {
+        const bool helpers = o.peer_device >= 1 || o.expert_cache_remote[0] > 0 || o.expert_cache_remote[1] > 0 || o.expert_cache_remote[2] > 0;
         const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
-                        : o.spec < 2 ? "it needs --spec T (T >= 2)" : (multi_gpu || split_same || !stages.empty())
-                        ? "it is for one GPU (no layer split or helper) for now" : !o.serve ? "it needs --serve" : nullptr;
+                        : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
+                        ? "it needs each stage of a layer split on its own GPU" : helpers
+                        ? "not with --peer-device or helper caches" : (o.batch_groups > 1 && !stages.empty())
+                        ? "it does not combine with --batch-groups (pipelined slot groups) yet"
+                        : !o.serve ? "it needs --serve" : nullptr;
         if (why != nullptr) {
             std::fprintf(stderr, "strata generate: WARNING: --batch-mtp is off: %s\n", why);
             batch_mtp = false;
@@ -4543,11 +4631,12 @@ int main(int argc, char **argv) try {
     bool use_df2 = false;
     std::string df2_vocab_file;
     if (o.draft == "dflash2") {
-        if ((o.mtp.empty() && o.mtp_draft_vocab.empty()) || o.spec < 2 || o.draft_model.empty()) {
-            std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model PACK, --spec 2 or more and --mtp DIR (for DIR/draft_vocab.bin) or --mtp-draft-vocab FILE\n");
+        if (o.spec < 2 || o.draft_model.empty()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 needs --draft-model PACK and --spec 2 or more\n");
             return 2;
         }
-        df2_vocab_file = o.mtp_draft_vocab.empty() ? o.mtp + "/draft_vocab.bin" : o.mtp_draft_vocab;
+        df2_vocab_file = !o.mtp_draft_vocab.empty() ? o.mtp_draft_vocab
+                       : (!o.mtp.empty() ? o.mtp + "/draft_vocab.bin" : std::string());
         o.mtp.clear();
         if (o.draft_cap > 0 && o.spec > o.draft_cap) {
             std::fprintf(stderr, "strata generate: --draft dflash2: windows capped at %d tokens (--draft-cap)\n", o.draft_cap);
@@ -4584,7 +4673,11 @@ int main(int argc, char **argv) try {
         if (batch_mtp) {
             for (int b = 0; b < o.batch; ++b) {
                 auto d = std::make_unique<strata::core::MtpDrafter>();
-                if (!d->load(o.mtp, draft_geometry, *bslot_ss[0][(size_t) b], o.spec, err, o.mtp_window, &mtp)) {
+                // Slot b's drafter lives where the solo drafter does (the guard above: the last stage's GPU), carved from the
+                // LAST stage's slot-b session (bslot_ss.back(): stage 0's on one GPU): it borrows that session's context
+                // length and RoPE table, which are on that device.  Its PLE history is the first stage's slot session: PLE
+                // runs on the first stage, as for the solo drafter (`mtp.set_ple_session(&ss)` above).  (port of 48f2c47d)
+                if (!d->load(o.mtp, draft_geometry, *bslot_ss.back()[(size_t) b], o.spec, err, o.mtp_window, &mtp)) {
                     std::fprintf(stderr, "strata generate: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -4596,13 +4689,23 @@ int main(int argc, char **argv) try {
         }
     }
     if (o.draft == "dflash2") {
-        if (multi_gpu || o.batch > 0 || o.pipeline_windows > 0) {
-            std::fprintf(stderr, "strata generate: --draft dflash2 is for one card and one request at a time (not --batch, --pipeline-windows or a layer split) in this build\n");
+        if (multi_gpu || o.ep_device >= 0 || o.batch > 0 || o.pipeline_windows > 0) {
+            std::fprintf(stderr, "strata generate: --draft dflash2 is for one card and one request at a time (not --batch, --pipeline-windows, --expert-parallel-device or a layer split) in this build\n");
             return 2;
         }
         if (!df2.load(o.draft_model, 0, err)) {
             std::fprintf(stderr, "strata generate: --draft dflash2: %s. DFlash2 needs about 1.2 GiB of VRAM; there is no MTP to draft instead, so the start ends here%s\n",
                          err.c_str(), vram_free_note().c_str());
+            return 1;
+        }
+        if (df2.n_embd() != (int) g.n_embd) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: pack hidden=%d does not match target n_embd=%lld\n",
+                         df2.n_embd(), (long long) g.n_embd);
+            return 1;
+        }
+        if (strata::core::tap_plan::total(df2.tap_layers(), (int) g.n_layers) != (int) df2.tap_layers().size()) {
+            std::fprintf(stderr, "strata generate: --draft dflash2: %s names a target layer out of range for %lld trunk layers\n",
+                         o.draft_model.c_str(), (long long) g.n_layers);
             return 1;
         }
         use_df2 = true;
@@ -4859,7 +4962,12 @@ int main(int argc, char **argv) try {
                      strata::kernels::cpu::host_core_setting() == strata::kernels::cpu::HostCore::Last ? "last" : "first");
         // the same facts in plain words, and whether each worker has a physical core of its own
         std::fprintf(stderr, "strata generate: %s\n", pool.placement_line().c_str());
+        const auto& cores = pool.worker_cores();
+        const auto n = std::min<size_t>(pool.workers(), cores.size());
+        std::fprintf(stderr, "%s\n", strata::aux_cpus::set_topology(
+            ht.host_core, std::vector<int>(cores.begin(), cores.begin() + n)).c_str());
     }
+    const bool aux_start = strata::aux_cpus::enabled();
     if (o.no_ple_prefetch) strata::kernels::ple_prefetch_enable(false);
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
@@ -4882,10 +4990,13 @@ int main(int argc, char **argv) try {
     // and gives that cache the difference.  A recommendation to try, so it is not the default.
     auto owned_prefill_mib = [&]() -> int64_t {
         if (!(o.prefill_chunk > 0 && !pf_borrow)) return 0;
-        static const bool exact = [] { const char* v = std::getenv("STRATA_OWNED_PRICE"); return v != nullptr && std::string(v) == "exact"; }();
+        const char* v = std::getenv("STRATA_OWNED_PRICE");
+        const bool exact = (v != nullptr && v[0] != '\0')
+            ? (std::string(v) == "exact" || v[0] == '1')
+            : o.vram_reserve_given;
         if (!exact) return 160 + (o.prefill_chunk * 680) / 1024;
         const int64_t mib = ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, o.prefill_chunk) + (1 << 20) - 1) >> 20;
-        std::fprintf(stderr, "strata generate: STRATA_OWNED_PRICE=exact: the prompt path's own buffers for a %lld-token chunk: %lld MiB (the 0.1.39 rule: %lld MiB)\n",
+        std::fprintf(stderr, "strata generate: exact owned-prefill pricing: the prompt path's own buffers for a %lld-token chunk: %lld MiB (the 0.1.39 rule: %lld MiB)\n",
                      (long long) o.prefill_chunk, (long long) mib, (long long) (160 + (o.prefill_chunk * 680) / 1024));
         return mib + 64;   // a margin for the allocator
     };
@@ -4901,8 +5012,10 @@ int main(int argc, char **argv) try {
         // ~110-180 MiB larger, and out of the reserve they left 16 GB cards below the stall line (#199)
         int64_t mtp_bind = (!o.mtp.empty() && native_head.loaded())
                                ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
-        for (const auto& d : slot_mtp)
-            mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
+        // (with a layer split the slot drafters bind on the last stage, whose cache is sized from what is free there)
+        if (stages.empty())
+            for (const auto& d : slot_mtp)
+                mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
         if (use_df2 && native_head.loaded()) {   // DFlash2's draft head rows and ids (from the vocabulary file), its logits, 48 MiB of margin
             int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyMaxT) * n_vocab * (int64_t) sizeof(float);
             if (FILE* vf = std::fopen(df2_vocab_file.c_str(), "rb")) {
@@ -5310,6 +5423,53 @@ int main(int argc, char **argv) try {
     // ONCE: with `slots` pairs and `slots` slots the cache is full when this returns, so the decode-time
     // admission finds no room and every non-profiled expert stays a CPU miss.  That is what makes the profile
     // the policy rather than a hint.
+    // ---- expert parallel: which card holds which expert.  The slower card sets each layer's pace, so the traffic is
+    // split evenly, not by quota: the layer's experts, hottest first, are dealt 0,1 / 1,0 (a snake) until one card's
+    // quota (card 0: what fits, q0) is full and the coldest rest go to the other.  The profile is then reordered card
+    // 0's pairs first, so card 0's per-layer admission below takes exactly its own set.
+    std::vector<std::pair<int32_t, int32_t>> ep_set1;   // the peer's pairs, hottest first
+    // The peer's cache.  Never destroyed: ExpertCache frees through the CURRENT device's queue, which at exit is
+    // card 0's, and the process ends right after the last request anyway.
+    strata::core::ExpertCache* ep_cache = nullptr;
+    if (o.ep_device >= 0 && o.expert_cache > 0 && xcache.per_layer_admission() && !profile.empty()) {
+        int64_t lo = 0, hi = 0;
+        xcache.layer_slot_range(0, lo, hi);
+        const int64_t q0 = hi - lo, q1 = g.n_expert - q0;
+        if (q1 <= 0) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device: this card holds every expert (%lld per layer): "
+                                 "it runs alone\n", (long long) q0);
+            o.ep_device = -1;
+        } else {
+            std::vector<std::vector<int32_t>> ranked((size_t) g.n_layers);
+            std::vector<uint8_t> seen((size_t) (g.n_layers * g.n_expert), 0);
+            for (const auto& pr : profile) {
+                const size_t i = (size_t) (pr.first * g.n_expert + pr.second);
+                if (!seen[i]) { seen[i] = 1; ranked[(size_t) pr.first].push_back(pr.second); }
+            }
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e)
+                    if (!seen[(size_t) (l * g.n_expert + e)]) ranked[(size_t) l].push_back((int32_t) e);
+            std::vector<std::pair<int32_t, int32_t>> set0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                int64_t n0 = 0, n1 = 0;
+                const auto& r = ranked[(size_t) l];
+                for (size_t i = 0; i < r.size(); ++i) {
+                    const bool pair_odd = ((i / 2) & 1) != 0;
+                    int card = ((i & 1) != 0) != pair_odd ? 1 : 0;
+                    if (card == 0 && n0 >= q0) card = 1;
+                    if (card == 1 && n1 >= q1) card = 0;
+                    if (card == 0) { set0.push_back({(int32_t) l, r[i]}); ++n0; }
+                    else { ep_set1.push_back({(int32_t) l, r[i]}); ++n1; }
+                }
+            }
+            // ep_set1 hottest first across layers, as the profile ranks them (the fill order does not matter for
+            // correctness, only which pairs are in the set)
+            profile = set0;
+            std::fprintf(stderr, "strata generate: expert parallel: this card holds %lld experts per layer, card %d the "
+                                 "other %lld (each layer's traffic dealt evenly between them)\n",
+                         (long long) q0, o.ep_device, (long long) q1);
+        }
+    }
     int64_t prefilled = 0;
     std::function<void(const char*)> verify_all_slots;   // STRATA_VERIFY_ALL_SLOTS (debug), set by the pipelined fill
     if (!profile.empty() && srcp != nullptr) {
@@ -5486,20 +5646,90 @@ int main(int argc, char **argv) try {
     // the GPU takes is --pcie-frac; STRATA_MIRROR_MIB caps the mirror (default: MemAvailable less 4 GiB), 0 = off.
     unsigned long long* mirror_table_d = nullptr;   // [n_layers][n_expert] device-readable mirror addresses (0 = none)
     int64_t unmirrored_misses = 0;
+    // ---- expert parallel: the peer's cache, its per-layer quota of every layer, filled with ep_set1 from the GGUF
+    if (o.ep_device >= 0 && !ep_set1.empty()) {
+        const auto& lay = strata::kernels::cpu::expert_layout();
+        const strata::core::OnDevice on(o.ep_device);
+        int64_t q1 = 0;
+        {
+            std::vector<int64_t> per((size_t) g.n_layers, 0);
+            for (const auto& pr : ep_set1) ++per[(size_t) pr.first];
+            for (const int64_t c : per) q1 = std::max(q1, c);
+        }
+        std::vector<int64_t> sized;
+        uint64_t bytes = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t s2 = 0; s2 < q1; ++s2) {
+                sized.push_back((int64_t) lay.blob_bytes(l));
+                bytes += (lay.blob_bytes(l) + 255) / 256 * 256;
+            }
+        size_t fb = 0, tb = 0;
+        dpct::get_current_device().get_memory_info(fb, tb);
+        const uint64_t reserve = (uint64_t) o.vram_reserve_mib << 20;
+        std::fprintf(stderr, "strata generate: expert parallel: card %d has %.2f GiB free, its %zu experts take %.2f GiB "
+                             "(%lld per layer)\n", o.ep_device, fb / 1073741824.0, ep_set1.size(), bytes / 1073741824.0,
+                     (long long) q1);
+        if ((uint64_t) fb < bytes + reserve) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device: card %d cannot hold the other %.2f GiB of experts "
+                                 "(%.2f GiB free, %d MiB reserve): lower --max-context or --vram-reserve-mib\n",
+                         o.ep_device, bytes / 1073741824.0, fb / 1073741824.0, o.vram_reserve_mib);
+            return 1;
+        }
+        ep_cache = new strata::core::ExpertCache;
+        ep_cache->set_per_layer_admission(true);
+        if (!ep_cache->open_sized(sized, g.n_layers, g.n_expert, err)) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device: card %d expert cache: %s\n", o.ep_device, err.c_str());
+            return 1;
+        }
+        const auto tf = Clock::now();
+        int64_t filled = 0;
+        for (const auto& pr : ep_set1) {
+            const int32_t slot = ep_cache->admit(pr.first, pr.second);
+            const uint8_t* b = slot == strata::core::kNotResident ? nullptr : srcp->blob(pr.first, pr.second);
+            if (b == nullptr || !ep_cache->fill_slot_blocking(slot, b, err, (int64_t) lay.blob_bytes(pr.first))) {
+                std::fprintf(stderr, "strata generate: --expert-parallel-device: card %d fill failed at layer %d expert %d: %s\n",
+                             o.ep_device, pr.first, pr.second, slot == strata::core::kNotResident ? "no slot" : err.c_str());
+                return 1;
+            }
+            ++filled;
+        }
+        if (!ep_cache->verify_slot(ep_cache->slot_of(ep_set1[0].first, ep_set1[0].second),
+                                   srcp->blob(ep_set1[0].first, ep_set1[0].second), err,
+                                   (int64_t) lay.blob_bytes(ep_set1[0].first))) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device: card %d expert cache: %s\n", o.ep_device, err.c_str());
+            return 1;
+        }
+        std::fprintf(stderr, "strata generate: expert parallel: card %d holds %lld experts (%.2f GiB, filled in %.1f s); "
+                             "slot 0 verified\n", o.ep_device, (long long) filled, ep_cache->gib(),
+                     std::chrono::duration<double>(Clock::now() - tf).count());
+    }
     if (o.stream_experts && srcp == &gguf_src && o.expert_cache > 0) {
         // #1054, #1440: with a layer split the mirror holds only the first GPU's layers. The pinned memory belongs to
         // this GPU's context, and the later stages' caches do not exist yet (every later-stage expert would count as a
         // miss: 20 GiB of RAM for experts the other card then holds, or one 39 GiB pinned allocation that fails).
         const int64_t mirror_end = multi_gpu && !split_at.empty() ? split_at[0] : g.n_layers;
+        // expert parallel: what the peer holds is not missing for decode (its rows come from the peer).  The prompt
+        // path still reads those experts on this card: STRATA_EP_MIRROR=1 mirrors them in pinned RAM as well, so a
+        // prompt copies them over PCIe instead of reading the GGUF (the RAM the mirror takes is the price).
+        static const bool ep_mirror = [] { const char* v = std::getenv("STRATA_EP_MIRROR"); return v && v[0] == '1'; }();
+        auto held = [&](int64_t l, int64_t e) {
+            return xcache.slot_of(l, e) != strata::core::kNotResident ||
+                   (ep_cache != nullptr && !ep_mirror && ep_cache->slot_of(l, e) != strata::core::kNotResident);
+        };
         std::vector<std::pair<int64_t, int64_t>> miss;
         size_t n_true_miss = 0;   // the experts no slot holds; what follows them in `miss` are the lend candidates (below)
+        // `seen` is indexed by layer * n_expert + expert, so the sweep below asks "already listed" in O(1) instead of a
+        // std::find over the list; the list and its order are unchanged
+        std::vector<uint8_t> seen((size_t) (mirror_end * g.n_expert), 0);
         for (const auto& pr : profile)   // the profile's order: the most-routed misses first, if the cap is reached
-            if (pr.first < mirror_end && xcache.slot_of(pr.first, pr.second) == strata::core::kNotResident)
+            if (pr.first < mirror_end && !held(pr.first, pr.second)) {
                 miss.push_back({pr.first, pr.second});
+                if (pr.first >= 0 && pr.second >= 0 && pr.second < g.n_expert)
+                    seen[(size_t) (pr.first * g.n_expert + pr.second)] = 1;
+            }
         for (int64_t l = 0; l < mirror_end; ++l)                     // pairs the profile does not list at all
             for (int64_t e = 0; e < g.n_expert; ++e)
-                if (xcache.slot_of(l, e) == strata::core::kNotResident &&
-                    std::find(miss.begin(), miss.end(), std::pair<int64_t, int64_t>{l, e}) == miss.end())
+                if (!held(l, e) && !seen[(size_t) (l * g.n_expert + e)])
                     miss.push_back({l, e});
         n_true_miss = miss.size();
         // 0.1.43: the experts in the last slots - the ones a prompt's loan takes (Prefill::relayout lends the TAIL of the
@@ -5599,6 +5829,71 @@ int main(int argc, char **argv) try {
             o.adapt_every = 0;
         }
     }
+    // STRATA_MIRROR_STATS=1: the device-built verify plan (resident_plan) counts per layer, in a device buffer of
+    // [n_layers][4] uint32, the routed entries it served from a VRAM slot, from the pinned host mirror (read over
+    // PCIe) and from neither (the error case), plus the groups it formed. The host-side counters (multi_misses,
+    // cache_hits, pcie_experts) belong to the CPU pool path the device plan bypasses, so they say nothing about the
+    // mirror. Read back and zeroed after each request, one summary line per request; =2 adds every layer. Off: no
+    // buffer, no kernel code.
+    const int mirror_stats = [] { const char* v = std::getenv("STRATA_MIRROR_STATS"); return v ? std::atoi(v) : 0; }();
+    uint32_t* mirror_stats_d = nullptr;   // [n_layers][4]: VRAM, mirror, neither, groups (lives as long as the process)
+    const size_t mirror_stats_n = (size_t) g.n_layers * 4;
+    if (mirror_stats > 0) {
+        mirror_stats_d = sycl::malloc_device<uint32_t>(mirror_stats_n, dpct::get_in_order_queue());
+        if (mirror_stats_d == nullptr) {
+            std::fprintf(stderr, "strata generate: the STRATA_MIRROR_STATS counter allocation failed\n");
+            return 1;
+        }
+        dpct::get_in_order_queue().memset(mirror_stats_d, 0, mirror_stats_n * sizeof(uint32_t)).wait();
+    }
+    // the counters since the last call, read back on `q` (the verifier's in-order compute queue, so after every
+    // window graph queued on it) and zeroed; `windows` is the request's verify windows (0: totals only). Returns the
+    // summary line's body and, with STRATA_MIRROR_STATS=2, every layer as L<l> <VRAM>/<mirror>/<neither>/<groups per
+    // window> in `per_layer`.
+    auto mirror_stats_report = [&](sycl::queue* q, int64_t windows, std::string& per_layer) -> std::string {
+        per_layer.clear();
+        std::vector<uint32_t> h(mirror_stats_n, 0u);
+        q->memcpy(h.data(), mirror_stats_d, mirror_stats_n * sizeof(uint32_t)).wait();
+        q->memset(mirror_stats_d, 0, mirror_stats_n * sizeof(uint32_t)).wait();
+        unsigned long long vram = 0, mirror = 0, neither = 0, groups = 0;
+        int64_t layers_seen = 0;
+        std::vector<int> order;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            const uint32_t* c = h.data() + (size_t) l * 4;
+            vram += c[0]; mirror += c[1]; neither += c[2]; groups += c[3];
+            if (c[0] + c[1] + c[2] > 0) { ++layers_seen; order.push_back((int) l); }
+        }
+        auto share = [&](int l) {   // the layer's mirror share of its routed entries
+            const uint32_t* c = h.data() + (size_t) l * 4;
+            const double tot = (double) c[0] + (double) c[1] + (double) c[2];
+            return tot > 0 ? (double) c[1] / tot : 0.0;
+        };
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return share(a) > share(b); });
+        char buf[512];
+        int off = std::snprintf(buf, sizeof buf, "VRAM %llu, mirror %llu, neither %llu routed entries over %lld windows",
+                                vram, mirror, neither, (long long) windows);
+        if (!order.empty()) {
+            off += std::snprintf(buf + off, sizeof buf - (size_t) off, "; worst layers by mirror share:");
+            for (size_t i = 0; i < order.size() && i < 3; ++i) {
+                const uint32_t* c = h.data() + (size_t) order[i] * 4;
+                off += std::snprintf(buf + off, sizeof buf - (size_t) off, " L%d %.1f%% (%u/%u)", order[i],
+                                     100.0 * share(order[i]), c[1], c[0] + c[1] + c[2]);
+            }
+        }
+        const double per_win = windows > 0 && layers_seen > 0 ? (double) groups / ((double) windows * (double) layers_seen) : 0.0;
+        std::snprintf(buf + off, sizeof buf - (size_t) off, "; %.2f groups per window per layer (%lld layers planned)",
+                      per_win, (long long) layers_seen);
+        if (mirror_stats >= 2) {
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const uint32_t* c = h.data() + (size_t) l * 4;
+                char lb[96];
+                std::snprintf(lb, sizeof lb, "%sL%lld %u/%u/%u/%.1f", l > 0 ? " " : "", (long long) l, c[0], c[1], c[2],
+                              windows > 0 ? (double) c[3] / (double) windows : (double) c[3]);
+                per_layer += lb;
+            }
+        }
+        return std::string(buf);
+    };
 
     if (sycl_mirror_adapt()) {
         if (!o.serve || !o.stream_experts || srcp != &gguf_src || !stages.empty() ||
@@ -6014,6 +6309,9 @@ int main(int argc, char **argv) try {
     // residual chain; the CPU term is answered by Phase 3's VRAM expert cache, not by this pipeline.
 
     // ---- the graphs
+    if (const char* ng = std::getenv("STRATA_SYCL_NO_GRAPH"); ng != nullptr && ng[0] != '\0' && ng[0] != '0') {
+        if (!native_pack && o.no_pool) o.no_capture = true;
+    }
     strata::core::SessionGraphs gr;
     if (!o.no_capture && !native_pack) {   // plan v0.3 P6: a native pack runs verify windows only
         // a layer split's CUDA0 session owns only [0, split_at[0]), so its graphs cover that range; the
@@ -6608,6 +6906,46 @@ int main(int argc, char **argv) try {
         drive.d.host_res = host_res.data();
         std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
+    }
+    // ---- expert parallel: both cards' residency tables where each card's kernels read them (the verifier plans
+    // every layer's entries on both cards from the pair), and the peer's slot offsets
+    strata::core::VerifyEp ep_cfg;
+    std::vector<int32_t> ep_h_res1;
+    if (ep_cache != nullptr) {
+        if (host_res.empty()) {
+            std::fprintf(stderr, "strata generate: --expert-parallel-device needs the device-planned verify window "
+                                 "(an expert profile, the expert pool and graph capture)\n");
+            return 2;
+        }
+        ep_h_res1.assign(host_res.size(), strata::core::kNotResident);
+        for (int64_t l = 0; l < g.n_layers; ++l)
+            for (int64_t e = 0; e < g.n_expert; ++e)
+                ep_h_res1[(size_t) (l * g.n_expert + e)] = ep_cache->slot_of(l, e);
+        const size_t nb = host_res.size() * sizeof(int32_t);
+        int32_t* res1_on0 = sycl::malloc_device<int32_t>(host_res.size(), dpct::get_in_order_queue());
+        dpct::get_in_order_queue().memcpy(res1_on0, ep_h_res1.data(), nb).wait();
+        int32_t *res1 = nullptr, *res0_on1 = nullptr;
+        unsigned long long* off1 = nullptr;
+        {
+            const strata::core::OnDevice on(o.ep_device);
+            sycl::queue& q1 = dpct::get_in_order_queue();
+            res1 = sycl::malloc_device<int32_t>(host_res.size(), q1);
+            res0_on1 = sycl::malloc_device<int32_t>(host_res.size(), q1);
+            q1.memcpy(res1, ep_h_res1.data(), nb).wait();
+            q1.memcpy(res0_on1, host_res.data(), nb).wait();
+            if (ep_cache->slot_offsets() != nullptr) {
+                off1 = sycl::malloc_device<unsigned long long>((size_t) ep_cache->slots(), q1);
+                q1.memcpy(off1, ep_cache->slot_offsets(), (size_t) ep_cache->slots() * 8).wait();
+            }
+        }
+        ep_cfg.device = o.ep_device;
+        ep_cfg.h_res1 = ep_h_res1.data();
+        ep_cfg.res1 = res1;
+        ep_cfg.res1_on0 = res1_on0;
+        ep_cfg.res0_on1 = res0_on1;
+        ep_cfg.cache_base1 = ep_cache->device_slot(0);
+        ep_cfg.slot_off1 = off1;
+        ep_cfg.blob1 = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
@@ -7671,6 +8009,16 @@ int main(int argc, char **argv) try {
                 err.clear();
             }
         }
+        // expert parallel: without this the prompt path reads card 1's experts from the GGUF for every chunk.
+        // STRATA_EP_PREFILL=0 keeps it that way (the A/B arm).
+        if (ep_cache != nullptr && o.ep_device >= 0 &&
+            [] { const char* v = std::getenv("STRATA_EP_PREFILL"); return v == nullptr || std::atoi(v) != 0; }()) {
+            if (!strata::prefill::set_ep_peer(sp, o.ep_device, ep_cache, err)) {
+                std::fprintf(stderr, "strata serve: %s - card %d's experts are streamed for prompts\n", err.c_str(),
+                             o.ep_device);
+                err.clear();
+            }
+        }
         // a layer split: a one-chunk prompt runs the stages one after the other, so each stage's prompt path gets the
         // next stage's GPU (the last one the first's) to stream and compute a share of its experts meanwhile
         if (multi_gpu && !stages.empty()) {
@@ -7750,6 +8098,8 @@ int main(int argc, char **argv) try {
             dpct::get_in_order_queue().memset(usage_dev_srv, 0, (size_t) (g.n_layers * g.n_expert) * 4).wait();
         }
         if (mirror_table_d) strata::kernels::resident_plan_set_mirror(thits.d_res, mirror_table_d, usage_dev_srv, (long long) (g.n_layers * g.n_expert));
+        if (mirror_stats_d != nullptr && thits.d_res != nullptr)   // STRATA_MIRROR_STATS: before the windows are captured
+            strata::kernels::resident_plan_set_stats(thits.d_res, mirror_stats_d, (long long) g.n_layers, (long long) g.n_expert);
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
@@ -7858,7 +8208,11 @@ int main(int argc, char **argv) try {
                     vs.slot_off = gs.cache.slot_offsets();
                     vs.n_slots = gs.cache.slots();
                     gs.ver.set_remote_expert_opt(remote_opt.get());
-                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, std::max(o.spec, o.batch), err);
+                    // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
+                    // rows, the hand-off's size) and bounds its captured batch layouts like the first
+                    if (batch_mtp) gs.ver.set_batch_graph_limit(64);
+                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr,
+                                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -7938,8 +8292,9 @@ int main(int argc, char **argv) try {
             ver_b.set_next(&gs.ver_b, &split_drive_b);   // the setters reach it; the pipeline never chains run/commit
         }
         ver.set_remote_expert_opt(remote_opt.get());
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
         if (batch_mtp) ver.set_batch_graph_limit(64);   // --batch-mtp only: slot rotation makes many layouts (LRU); 0.1.39 keeps all
+        if (ep_cfg.device >= 0) ver.set_ep(ep_cfg);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, o.batch), err) ||
             (use_mtp && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -7953,7 +8308,7 @@ int main(int argc, char **argv) try {
             df2.set_max_drafts((o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec) - 1);   // the widest window - 1: the head and the walk run for that many rows
             if (!ver.tapping()) why_not = "the verifier keeps no taps here";
             else if (!df2.bind(wt, &native_head, df2_vocab_file, why_not) || !df2.prepare(ver.tap_dev(), why_not) ||
-                     !sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not)) {
+                     !sp.reserve_taps(df2.tap_layers(), 2048, g.n_embd, why_not, o.draft_tap_block)) {
                 if (why_not.empty()) why_not = "the drafter could not be set up";
             }
             if (!why_not.empty()) {
@@ -7987,6 +8342,9 @@ int main(int argc, char **argv) try {
         };
         std::vector<std::unique_ptr<float, decltype(free_slot_mtp_rows)>> slot_mtp_rows;
         if (batch_mtp) {
+            // like the solo drafter's `bind`: the last stage's weights (embedding) and head, and the residual buffers on
+            // the drafter's device (the last stage's GPU with a layer split)
+            const strata::core::OnDevice on_slot_mtp(mtp.device());
             for (int b = 0; b < o.batch; ++b) {
                 float* r = nullptr;
                 const size_t bytes = (size_t) o.spec * (size_t) g.hc * (size_t) g.n_embd * sizeof(float);
@@ -7998,7 +8356,8 @@ int main(int argc, char **argv) try {
                     return 1;
                 }
                 slot_mtp_rows.emplace_back(r, free_slot_mtp_rows);
-                if (!slot_mtp[(size_t) b]->bind(wt, &native_head, r, err, &mtp)) {
+                if (!slot_mtp[(size_t) b]->bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, r, err,
+                                                &mtp)) {
                     std::fprintf(stderr, "strata serve: batch MTP slot %d: %s%s\n", b, err.c_str(),
                                  vram_free_note().c_str());
                     return 1;
@@ -9878,7 +10237,9 @@ int main(int argc, char **argv) try {
                 }
             }
             if (batch_mtp) {
-                // Admission first builds the solo draft KV; copy it into the slot before drafting.
+                // Admission first builds the solo draft KV; copy it into the slot before drafting.  Both drafters' K/V
+                // are on the drafter's device (the last stage's GPU with a layer split).
+                const strata::core::OnDevice on_mtp(mtp.device());
                 strata::core::ConversationKv image;
                 if (!mtp.idle(e) || !slot_mtp[(size_t)b]->idle(e) ||
                     !strata::core::conversation_kv_save(image, mtp.kv_state(),
@@ -9950,7 +10311,8 @@ int main(int argc, char **argv) try {
                 }
             }
             if (batch_mtp) {
-                // A returning solo request resumes from its slot's draft KV.
+                // A returning solo request resumes from its slot's draft KV (on the drafter's device, as above).
+                const strata::core::OnDevice on_mtp(mtp.device());
                 strata::core::ConversationKv image;
                 if (!slot_mtp[(size_t)b]->idle(e) || !mtp.idle(e) ||
                     !strata::core::conversation_kv_save(
@@ -10130,6 +10492,9 @@ int main(int argc, char **argv) try {
                     sl.p += 1;
                 }
                 if (batch_mtp && sl.active) {
+                    // the final residuals of the last stage (ver.final_R_all() follows the chain): with a layer split on
+                    // the last stage's GPU, where the drafters are
+                    const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     if (DPCT_CHECK_ERROR(dpct::get_in_order_queue().memcpy(
                             slot_mtp_rows[(size_t)b].get(),
@@ -10618,6 +10983,7 @@ int main(int argc, char **argv) try {
             // #2228: img_keys=<hex>,<hex>,... (GENI): each picture's key from the server (its normalized bytes' hash), in
             // prompt order; the conversation cache matches a picture by it and its grid instead of its embedding floats
             std::vector<uint64_t> req_img_keys;
+            bool req_aux_cpus = aux_start;
             double req_pcie_frac = o.pcie_frac, req_spec_min_p = o.spec_min_p;
             if (endp != nullptr) {   // GENI takes the same keys (#75: image requests were always greedy); its
                                      // embedding file path is the first token without an =
@@ -10655,6 +11021,7 @@ int main(int argc, char **argv) try {
                             p = c + 1;
                         }
                     }
+                    else if (key == "aux_cpus") req_aux_cpus = std::atoi(tok.c_str() + eq + 1) != 0;
                     else if (key == "pcie_frac") req_pcie_frac = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "spec_min_p") req_spec_min_p = std::clamp((double) fv, 0.0, 1.0);
                     else if (key == "img_keys") {
@@ -11173,7 +11540,7 @@ int main(int argc, char **argv) try {
                     std::fprintf(stderr, "strata serve: DFlash2: %lld context rows of the window are not the drafter's to give (a conversation it has no log of: edited, "
                                          "from a session file, or its log was evicted): it drafts poorly for the first rounds (the answers are the same)\n",
                                  (long long) std::max<int64_t>(df2.last_missing, 1));
-                sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048);
+                sp.set_taps(df2.tap_layers(), std::max<int64_t>(0, n - 2047), 2048, o.draft_tap_block);
             }
             const int64_t read_from = reread_to > 0 ? 0 : resume;
             conversations.limit_reuse(read_from);
@@ -11181,6 +11548,13 @@ int main(int argc, char **argv) try {
             pp_from = read_from;
             pp_reached = read_from;
             pp_t0 = r0;
+            const bool aux_was_on = strata::aux_cpus::enabled();
+            if (req_aux_cpus || aux_was_on) strata::aux_cpus::set_enabled(req_aux_cpus);
+            if (req_aux_cpus != aux_was_on) {
+                const bool on = strata::aux_cpus::enabled();
+                std::fprintf(stderr, "strata serve: aux cpus %s for this request%s\n", on ? "ON" : "off",
+                             req_aux_cpus && !on ? " (asked for, but no CPU is spare: see the start-up line)" : "");
+            }
             pp_next_check = reread_to > 0 || !req_ckpt ? INT64_MAX : resume + o.prompt_cache_every;   // ckpt=0: none
             pp_tail_saved = reread_to > 0 || !req_ckpt;   // ckpt=0 (#861): no tail checkpoint either
             {
@@ -13271,6 +13645,14 @@ int main(int argc, char **argv) try {
                              100.0 * (double) req_hits / (double) req_look,
                              (long long) req_hits, (long long) req_look, off);
             }
+            // STRATA_MIRROR_STATS: what the device-built plan served from VRAM, the mirror or neither this request
+            // (read on the verifier's compute queue, so after this request's window graphs; the counters restart)
+            if (mirror_stats_d != nullptr) {
+                std::string per_layer;
+                const std::string body = mirror_stats_report(ver.stream(), dec_windows, per_layer);
+                std::fprintf(stderr, "strata serve: mirror stats: %s\n", body.c_str());
+                if (!per_layer.empty()) std::fprintf(stderr, "strata serve: mirror stats per layer: %s\n", per_layer.c_str());
+            }
             // the resident RAM mode, cumulative: experts read from experts.bin since the copy was made (what the plain
             // mmap mode reads through the OS file cache, from the SSD when the RAM could not keep it)
             if (src.complement_ready())
@@ -13344,6 +13726,11 @@ int main(int argc, char **argv) try {
         // reclaims them). Their destructors ran against a runtime already shutting down and aborted (exit 139).
         try {
             dpct::get_current_device().queues_wait_and_throw();
+            if (mirror_stats_d != nullptr) {
+                strata::kernels::resident_plan_set_stats(nullptr, nullptr, 0, 0);
+                sycl::free(mirror_stats_d, dpct::get_in_order_queue());
+                mirror_stats_d = nullptr;
+            }
             // Release the direct-access USM host mirror before process teardown.
             gguf_src.close();
         } catch (const std::exception& e) {
@@ -13431,7 +13818,7 @@ int main(int argc, char **argv) try {
         }
         if (use_df2) {   // the drafter's context: the last 2047 prompt rows' taps
             df2.reset();
-            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
+            prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048, o.draft_tap_block);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
@@ -13810,12 +14197,15 @@ int main(int argc, char **argv) try {
             dpct::get_in_order_queue().memset(usage_dev, 0, (size_t) (g.n_layers * g.n_expert) * 4).wait();
         }
         if (mirror_table_d) strata::kernels::resident_plan_set_mirror(thits.d_res, mirror_table_d, usage_dev, (long long) (g.n_layers * g.n_expert));
+        if (mirror_stats_d != nullptr && thits.d_res != nullptr)   // STRATA_MIRROR_STATS: before the windows are captured
+            strata::kernels::resident_plan_set_stats(thits.d_res, mirror_stats_d, (long long) g.n_layers, (long long) g.n_expert);
         vh.h_res = host_res.empty() ? nullptr : host_res.data();
         vh.cache_base = thits.cache_base;
         vh.blob = thits.blob;
         vh.slot_off = xcache.slot_offsets();   // E-6: the device plan's pointers
         vh.n_slots = xcache.slots();
-        if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_df2) ver.set_taps(df2.tap_layers(), o.draft_tap_block);
+        if (ep_cfg.device >= 0) ver.set_ep(ep_cfg);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             print_start_refusal("strata generate", err);
             return 1;
@@ -14403,6 +14793,12 @@ int main(int argc, char **argv) try {
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
+        if (mirror_stats_d != nullptr) {   // STRATA_MIRROR_STATS: the device-built plan's VRAM / mirror / neither counts
+            std::string per_layer;
+            const std::string body = mirror_stats_report(ver.stream(), rounds, per_layer);
+            std::printf("%-24s %s\n", "mirror stats", body.c_str());
+            if (!per_layer.empty()) std::printf("%-24s %s\n", "mirror stats per layer", per_layer.c_str());
+        }
         (void) pool_ms0;
         if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
@@ -14597,12 +14993,21 @@ int main(int argc, char **argv) try {
 
     strata::core::session_graphs_free(gr);
     strata::core::doorbell_free(db);
+    if (mirror_stats_d != nullptr) {
+        strata::kernels::resident_plan_set_stats(nullptr, nullptr, 0, 0);
+        sycl::free(mirror_stats_d, dpct::get_in_order_queue());
+        mirror_stats_d = nullptr;
+    }
     sycl::free(d_next, dpct::get_in_order_queue());
     sycl::free(d_logits, dpct::get_in_order_queue());
     sycl::free(d_emb, dpct::get_in_order_queue());
     sycl::free(d_parts, dpct::get_in_order_queue());
     sycl::free(sbuf, dpct::get_in_order_queue());
     sycl::free(arena, dpct::get_in_order_queue());
+    // Free the draft layer's device allocations before main() returns so its destructor never touches a shutting-down
+    // Level Zero runtime (#5159 / #5161).
+    for (auto &s : slot_mtp) if (s) s->release();
+    mtp.release();
     return 0;
 }
 catch (sycl::exception const &exc) {
