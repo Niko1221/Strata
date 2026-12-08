@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto]
   push:
     branches: [ci/intel-runner]
 
@@ -268,6 +268,40 @@ jobs:
       - name: Cleanup (temp and build trees; caches stay)
         if: always()
         run: rm -rf "$RUNNER_TEMP/r0178a" "$PWD/out-port-sycl-linux" "$PWD/engine/build-sycl-port-linux" || true
+
+  qwen4-0178-auto:
+    name: "Intel Linux: what Control's Auto picks on the B70 (real argv of the branch's server)"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'qwen4-0178-auto' }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Auto / argv check
+        run: |
+          set -uo pipefail
+          CACHE="$HOME/strata-ci-cache"; RES="$RUNNER_TEMP/r0178n/results"; mkdir -p "$RES"
+          NAME=$(cat "$CACHE/pkg/current/NAME")
+          export STRATA_SRC="$PWD" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" STRATA_PKG="$CACHE/pkg/current/$NAME" PYTHONPATH="$PWD/.github/ci/intel0178" HOME_SANDBOX="$CACHE/home"
+          echo "control tree $(git rev-parse HEAD)"; echo "package $NAME $(cat "$CACHE/pkg/current/COMMIT")"
+          cd .github/ci/intel0178 && timeout 900 "$CACHE/venv/bin/python" chk_auto.py 2>&1 | tee "$RES/chk-auto.log" | grep -E "^(RESULT|Traceback|\w*Error)" || true
+          "$CACHE/venv/bin/python" summarize.py "$RES" | tail -n 12
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sycl-linux-auto-0.1.78
+          path: ${{ runner.temp }}/r0178n/results
+          retention-days: 14
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/r0178n" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
