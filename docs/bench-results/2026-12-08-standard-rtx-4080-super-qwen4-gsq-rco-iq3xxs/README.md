@@ -65,10 +65,20 @@ session, 5 turns of ~200 words, all at once):
 
 ## Pictures
 
-At 1,024 picture tokens the CPU reader takes ~15.5 s per 1920x1080 screenshot here. Setting `vision.gpu: true` in a run
-config for `strata serve` starts `strata-vision.exe --gpu` on demand (`--vram-elastic`, 1,275 MiB): 1.2 s per picture,
-same reading accuracy (39-40/40 codes), decode 278 / 236 / 250 with the room held (with `--resident-experts` the expert
-cache cannot shrink for it).
+At 1,024 picture tokens, setting `vision.gpu: true` in a run config for `strata serve` starts `strata-vision.exe --gpu`
+on demand (`--vram-elastic`, 1,275 MiB). Same reading accuracy as the CPU reader (39-40/40 codes on 1920x1080 text
+screenshots); decode 278 / 236 / 250 with the room held (with `--resident-experts` the expert cache cannot shrink for it).
+
+| Request (fresh 1920x1080 pictures, thinking off) | CPU reader | GPU reader |
+|---|---|---|
+| 1 picture, answer = 40 codes (~300 tokens) | 15.5 / 15.8 s | 1.2 s |
+| 1 picture, answer = 1 token: total / engine prompt read | - | 0.70 s / 0.48 s |
+| 8 pictures in one request, answer = 1 token: total / engine prompt read | - | 3.31 s / 1.70 s (8,107 tokens) |
+| Encode per picture (total minus engine prompt read) | ~14 s (inferred: 15.5 s minus the same answer overhead) | ~0.2 s |
+
+The first picture after the reader stopped (120 s idle) adds ~1 s for its start. The CPU column with a 1-token answer was
+not run; a resumed agent session with 33 screenshots kept the CPU reader busy for ~7 minutes (~3,500 CPU-seconds on 8
+threads), which agrees with ~13-14 s per picture.
 
 ## Files
 
