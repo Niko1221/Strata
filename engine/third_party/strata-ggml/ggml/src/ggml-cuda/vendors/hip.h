@@ -256,6 +256,10 @@ typedef __hip_fp8_e4m3 __nv_fp8_e4m3;
 
 typedef int8_t int8x4_t __attribute__((ext_vector_type(4)));
 typedef uint8_t uint8x4_t __attribute__((ext_vector_type(4)));
+// graft: strata_hip.h (force-included on the gfx906 compat build) provides these four as macros; skip the
+// definitions when it is in play.  A plain #ifndef sees function-like macros too, and a normal ggml-only build
+// (no strata_hip.h) keeps the definitions below unchanged.
+#ifndef __vsubss4
 static __device__ __forceinline__ int __vsubss4(const int a, const int b) {
     const int8x4_t va = reinterpret_cast<const int8x4_t&>(a);
     const int8x4_t vb = reinterpret_cast<const int8x4_t&>(b);
@@ -303,3 +307,4 @@ static __device__ __forceinline__ unsigned int __vcmpne4(unsigned int a, unsigne
     }
     return c;
 }
+#endif  // __vsubss4 (graft: strata_hip.h macro guard)
