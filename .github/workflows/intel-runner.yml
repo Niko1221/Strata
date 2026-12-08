@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx, qwen4-0178-ggufdbg, qwen4-0178-live]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx, qwen4-0178-ggufdbg, qwen4-0178-live, qwen4-0178-control, qwen4-0178-control-live, qwen4-0178-control-new]
   push:
     branches: [ci/intel-runner]
 
@@ -552,6 +552,69 @@ jobs:
       - name: Cleanup
         if: always()
         run: rm -rf "$RUNNER_TEMP/r0178l" || true
+
+  qwen4-0178-control:
+    name: "Intel Linux: the Control's own server starts the engine (live 0.2.29 + live q4_lite 0.1.74, then 0.1.78 + the RC package) and answers real chat requests"
+    if: ${{ github.event_name == 'workflow_dispatch' && startsWith(inputs.job, 'qwen4-0178-control') }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 180
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          ref: 3f72fa282604d2405e00a73c928c5076bc0c0df0
+          path: src029
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Live 0.2.29 Control + live q4_lite 0.1.74 package (UD-Q4_K_XL, two chat requests)
+        if: ${{ inputs.job != 'qwen4-0178-control-new' }}
+        timeout-minutes: 60
+        run: |
+          set +e
+          CACHE="$HOME/strata-ci-cache"; RES="$RUNNER_TEMP/r0178c2/results"; mkdir -p "$RES"
+          bash .github/ci/intel0178/fetch_live.sh "$CACHE" 2>&1 | tee "$RES/live-packages.txt"
+          P074=$(dirname "$(find "$CACHE/live/q4lite-0.1.74-aab7ddf53221" -maxdepth 2 -type f -name strata | head -1)")
+          S="$CACHE/data/models/qwen4-35b-a3b/UD-Q4_K_XL"; D="$CACHE/data029/models/qwen4-35b-a3b/UD-Q4_K_XL"
+          [ -f "$D/prep.json" ] || { echo "preparing UD-Q4_K_XL with the 0.2.29 setup code"; mkdir -p "$D/tokenizer"
+            for f in "$S"/Qwen4-35B-A3B-UD-Q4_K_XL-0000*.gguf; do ln -sf "$f" "$D/$(basename "$f")"; done
+            for f in "$S"/tokenizer/*; do ln -sf "$f" "$D/tokenizer/$(basename "$f")"; done
+            [ -d "$S/mtp-rt" ] && ln -sfn "$S/mtp-rt" "$D/mtp-rt"
+            STRATA_DATA_NAME=data029 STRATA_SKIP_MTP=1 "$CACHE/venv/bin/python" .github/ci/intel0178/prep_gguf.py "$PWD/src029" "$CACHE" ud 2>&1 | tail -n 3; }
+          bash .github/ci/intel0178/control_run.sh "live Control 0.2.29 + q4_lite 0.1.74, UD auto (what 0.2.29 starts: MTP)" "$PWD/src029" "$P074" ud auto data029 "$RES" 8091
+          bash .github/ci/intel0178/control_run.sh "live Control 0.2.29 + q4_lite 0.1.74, UD plain" "$PWD/src029" "$P074" ud plain data029 "$RES" 8092
+      - name: Control 0.1.78 (this branch) + the RC package (UD-Q4_K_XL and GSQ-RCO-IQ3_S)
+        if: ${{ always() && inputs.job != 'qwen4-0178-control-live' }}
+        timeout-minutes: 100
+        run: |
+          set +e
+          CACHE="$HOME/strata-ci-cache"; RES="$RUNNER_TEMP/r0178c2/results"; mkdir -p "$RES"
+          RC="$CACHE/pkg/current/$(cat "$CACHE/pkg/current/NAME")"
+          for cell in "ud auto" "ud plain" "ud mtp" "ud dflash2" "gsq auto" "gsq plain" "gsq dflash2"; do
+            set -- $cell
+            bash .github/ci/intel0178/control_run.sh "Control 0.1.78 + RC package, $1 $2" "$PWD" "$RC" "$1" "$2" data "$RES" 8093
+          done
+      - name: Summary
+        if: always()
+        run: |
+          grep -h "^RESULT" "$RUNNER_TEMP/r0178c2/results"/*.txt 2>/dev/null | head -20
+          ls -R "$RUNNER_TEMP/r0178c2/results" | head -50
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sycl-linux-control-0.1.78
+          path: ${{ runner.temp }}/r0178c2/results
+          retention-days: 14
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/r0178c2" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
