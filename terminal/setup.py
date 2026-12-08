@@ -12334,6 +12334,13 @@ def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_di
     return rt if gguf.is_file() else None
 
 
+def qwen4_gguf_install_folder(a, folder: Path, own: bool, data: Path, build: str, tag: str) -> Path:
+    if own and custom_requested(a) and not getattr(a, "prepared_beside_files", False):
+        # A named build must prepare its own trunk even when another build of this quant is already prepared.
+        return data / "models" / qwen4_family.FAMILY / "prepared" / qwen4_family._quant(build) / tag.lower()
+    return qwen4_prepared_folder(a, folder, own, data, build)
+
+
 def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *, model, ctx, tag, folder, own, backend, vram_gib, ram_gib, unified, vision, mtp_mode, effort, loop_on, ple_asked, kv=None):
     """Steps 2-7 for a GGUF build of Qwen4-35B-A3B (`model`: UD-Q4_K_XL, UD-IQ4_XS or UD-IQ3_XXS, Unsloth's quants, community-supported), run by the same engine of the shape q4_lite: the two shards (shard 2 holds
     the PLE table, the same file for every quant: no separate PLE download), the picture reader and the MTP drafter when wanted, the trunk view and the pack prepared at install, the engine arguments from
@@ -12371,7 +12378,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             part = p.with_name(p.name + ".part")
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
     data0, _ = data_folder_for(a)
-    prep = qwen4_prepared_folder(a, folder, own, data0, model)       # the files the install makes: not in the person's own folder unless asked
+    prep = qwen4_gguf_install_folder(a, folder, own, data0, model, tag)
     rt_home = folder if (folder / qwen4_family.gguf_mtp_rt_name(model) / "dense.bin").is_file() else prep
     mtp_rt_name = qwen4_family.gguf_mtp_rt_name(model)                # mtp-rt (the BF16 route), mtp-rt-blk40 for a build whose draft layer is in its file
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
