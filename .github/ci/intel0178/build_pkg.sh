@@ -10,7 +10,7 @@ CA=/etc/ssl/certs/ca-certificates.crt
 PROXY_ENV="-e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e no_proxy -e NO_PROXY"
 CA_ENV="-e SSL_CERT_FILE=/ci-ca.crt -e CURL_CA_BUNDLE=/ci-ca.crt -e REQUESTS_CA_BUNDLE=/ci-ca.crt -e PIP_CERT=/ci-ca.crt"
 EXTRA_MNT=""
-if [ "${OCLOC_HOST:-0}" = 1 ]; then chmod +x "$REPO/.github/ci/intel0178/ocloc_wrap.sh"; OC=$(readlink -f "$(command -v ocloc)"); EXTRA_MNT="-v /usr/lib/x86_64-linux-gnu:/host-lib:ro -v $OC:/host-bin/ocloc:ro -v $REPO/.github/ci/intel0178/ocloc_wrap.sh:/usr/bin/ocloc:ro"; fi
+if [ "${OCLOC_HOST:-0}" = 1 ]; then chmod +x "$REPO/.github/ci/intel0178/ocloc_wrap.sh"; OC=$(readlink -f "$(command -v ocloc)"); EXTRA_MNT="-v /usr/lib/x86_64-linux-gnu:/host-lib:ro -v /usr/local/lib:/host-local-lib:ro -v $OC:/host-bin/ocloc:ro -v $REPO/.github/ci/intel0178/ocloc_wrap.sh:/usr/bin/ocloc:ro"; fi
 
 if ! docker image inspect "$IMG" >/dev/null 2>&1; then
   echo "== building image $IMG (one time; kept on the runner)"
