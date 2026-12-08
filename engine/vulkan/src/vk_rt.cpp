@@ -980,9 +980,10 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
 // DEVICE_LOCAL buffer for GPU-only data (KV, scratch, workspace). Zeroed via
 // vkCmdFillBuffer on the device queue; .ptr is null — callers must not touch it.
 // On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
-Buffer Context::alloc_device(size_t bytes) {
+// vram_only: no fallback; returns an empty Buffer (null handle) on UMA or when VRAM is full.
+Buffer Context::alloc_device(size_t bytes, bool vram_only) {
     Impl& i = *impl_;
-    if (!has_pure_device_local(i)) return alloc(bytes);
+    if (!has_pure_device_local(i)) return vram_only ? Buffer{} : alloc(bytes);
 
     BufferImpl* b = new BufferImpl;
     b->size = bytes;
@@ -993,7 +994,13 @@ Buffer Context::alloc_device(size_t bytes) {
                 VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    vk_check(vkCreateBuffer(i.dev, &bci, nullptr, &b->buf), "alloc_device vkCreateBuffer");
+    const auto oom = [](VkResult r) { return r == VK_ERROR_OUT_OF_HOST_MEMORY || r == VK_ERROR_OUT_OF_DEVICE_MEMORY; };
+    const VkResult cr = vkCreateBuffer(i.dev, &bci, nullptr, &b->buf);
+    if (vram_only && oom(cr)) {
+        delete b;
+        return Buffer{};
+    }
+    vk_check(cr, "alloc_device vkCreateBuffer");
     VkMemoryRequirements req;
     vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
     uint32_t type = UINT32_MAX;
@@ -1012,6 +1019,11 @@ Buffer Context::alloc_device(size_t bytes) {
         if (hidx < i.heap_budget.size() &&
             req.size > i.heap_budget[hidx] - i.heap_used[hidx])
             i.heap_budget[hidx] = i.heap_used[hidx];
+    }
+    if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
+        vkDestroyBuffer(i.dev, b->buf, nullptr);
+        delete b;
+        return Buffer{};
     }
     if (type == UINT32_MAX || ar != VK_SUCCESS) {
         // VRAM exhausted: mirror in host memory (GPU reads via the GGTT sysmem
@@ -1152,7 +1164,14 @@ Buffer Context::alloc_device(size_t bytes) {
         delete top;
         fatal("memory", "device-local heap exhausted and host mirror refused");
     }
-    vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "alloc_device bind");
+    const VkResult br = vkBindBufferMemory(i.dev, b->buf, b->mem, 0);
+    if (vram_only && oom(br)) {
+        vkFreeMemory(i.dev, b->mem, nullptr);
+        vkDestroyBuffer(i.dev, b->buf, nullptr);
+        delete b;
+        return Buffer{};
+    }
+    vk_check(br, "alloc_device bind");
     b->alloc_size = req.size;
     b->mem_type = type;
     {

@@ -188,7 +188,7 @@ public:
     Pipeline pipeline_uncached(int lib, const std::string& fn, const Constants& c);
 
     Buffer alloc(size_t bytes);                      // host-visible+coherent, zeroed
-    Buffer alloc_device(size_t bytes);               // DEVICE_LOCAL, GPU-fill zeroed; .ptr=null
+    Buffer alloc_device(size_t bytes, bool vram_only = false);  // DEVICE_LOCAL, GPU-fill zeroed; .ptr=null
     // Zero-copy wrap of page-aligned host memory (VK_EXT_external_memory_host
     // or host-visible imported pointer). On asahi the UMA heap makes this the
     // Metal shared-storage equivalent. Falls back to alloc+copy when the

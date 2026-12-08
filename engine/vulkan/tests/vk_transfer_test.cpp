@@ -36,6 +36,24 @@ int main() {
     }
     for (size_t i = 0; i < head.size(); ++i)
         if (head[i] != 0 && ++bad < 5) std::fprintf(stderr, "untouched byte %zu = %u, want 0\n", i, head[i]);
+    // vram_only never falls back: UMA returns an empty buffer at once; a dGPU hands out VRAM until it is
+    // full, then returns an empty buffer instead of a host mirror or an abort.
+    std::vector<vk::Buffer> vram;
+    for (int k = 0; k < 256; ++k) {
+        vk::Buffer v = ctx.alloc_device(1ull << 30, /*vram_only=*/true);
+        if (!v.handle) break;
+        if (v.ptr || (v.chunks && !v.chunks->empty()) || a.ptr) {
+            std::fprintf(stderr, "vram_only returned a host buffer\n");
+            ++bad;
+        }
+        vram.push_back(v);
+    }
+    if (vram.size() == 256) {
+        std::fprintf(stderr, "vram_only never refused\n");
+        ++bad;
+    }
+    std::fprintf(stderr, "vram_only: %zu GiB before refusal\n", vram.size());
+    for (auto& v : vram) ctx.free(v);
     if (bad) {
         std::fprintf(stderr, "FAIL: %d mismatches\n", bad);
         return 1;
