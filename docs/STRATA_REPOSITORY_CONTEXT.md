@@ -100,3 +100,14 @@ rather than the generic lmstudio provider alias. Runtime resolution was
 checked and returned provider=custom with the expected loopback Strata
 endpoint and the named strata-xwing provider identity. The default model
 remains strata/qwen4-35b-a3b-compact at a 65,536-token context limit.
+
+## Benchmark instrumentation
+
+Programmatic calls to run_agent now return per-round model latency and
+reported token usage, plus per-tool retrieval latency, requested literals,
+page budget, projection mode, graph-node count, native trace-anchor count,
+and remaining frontier. Aggregate prompt/completion/total tokens are summed
+across the tool loop when the server reports usage. Missing usage stays null;
+it is not estimated or fabricated. These fields support later fixed-context
+versus graph-retrieval comparisons without retaining raw prompts or full
+tool payloads.
