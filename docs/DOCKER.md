@@ -239,6 +239,10 @@ The health check asks `GET /v1/models` with the key. During the first download t
 
 ## Updating
 
+The engine is part of the image. A start does not replace the engine of a model shape with a newer one from the update feed; it
+fetches an engine only when none is installed. The Strata engine is updated only when it is older than the model needs, and a
+launch asks first. To get a newer engine, pull a new image:
+
 ```sh
 docker pull ghcr.io/niko1221/strata:0.2.20-cuda13      # the new tag (or :latest-cuda13; with a self-built image, build it again instead)
 docker stop strata && docker rm strata
@@ -248,6 +252,34 @@ docker stop strata && docker rm strata
 The models, the prepared pack, your preset and tuning stay in the volume `strata-data`; nothing is downloaded again. A new
 engine can make an old tuning result less useful: start once with `-e TUNE=quick -e RETUNE=1` to tune again.
 `strata update` inside the container is not the way to update: the engine is part of the image.
+
+### Pin an engine
+
+To use an engine version that is already installed in the container, choose it by name:
+
+```sh
+docker exec strata strata components engines
+docker exec strata strata components use <version> --family qwen
+docker exec strata strata components use <version> --family shape:q4_lite     # Engine for Qwen4 models (Including Qwen3.8-Flash-Next)
+```
+
+`newest` follows the newest installed engine again. The shape name (`q4_lite` above) heads its group in
+`strata components engines`. Picking an engine does not delete model files or saved presets. An update that installs a newer
+engine switches to it and clears the choice.
+
+The installed engines and the choice are in `/opt/strata/components`, inside the container, not in the `strata-data` volume.
+`docker stop` and `docker start` keep them; `docker rm` and a new container lose them, so run `use` again. To keep them
+across a new container, copy the image's components into a host folder and mount that folder over `/opt/strata/components`:
+
+```sh
+docker create --name strata-components ghcr.io/niko1221/strata:0.2.20-cuda13
+docker cp strata-components:/opt/strata/components /srv/strata/components
+docker rm strata-components
+```
+
+Add `-v /srv/strata/components:/opt/strata/components` to your `docker run` command. The folder replaces the image's
+engines, so it holds the copy made above; a later image tag does not change the folder. Remove the mount (or copy the newer
+image's components into it) to follow a newer image.
 
 ## Troubleshooting
 
