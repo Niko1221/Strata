@@ -646,11 +646,24 @@ public:
         if (N < 1 || N > maxn_) { err = "gdn: N out of range"; return false; }
         const GdnLayer& W = m_->layers[il % nl_].gdn;
         const Q4Cfg& c = m_->cfg;
-        const bool qkv_f = gemv_dense_fwht(W.qkv, x, const_cast<float*>(xr), N, pj_qkv_, c.conv_dim(), s);
+        const bool out_code_ok = W.out.code == 4 || W.out.code == 5 || W.out.code == 6 || W.out.code == 8;
+        const bool want_y16 = !verify_mode_ && gpu::g_pf_i8_dense > 0 && out_code_ok && gdn_prefill_y16_ok(gs_, gsc_, N);
+        bool qkv_h16 = false, z_h16 = false;
+        bool qkv_f = false;
+        if (want_y16 && N > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+            gpu::dense_gemm(W.qkv.p, W.qkv.code, W.qkv.rows, W.qkv.cols, W.qkv.qp, W.qkv.ep, x, N, pj_qkv_, c.conv_dim(), s, false, true, reinterpret_cast<uint16_t*>(pj_qkv_), &qkv_h16)) {
+            qkv_f = true;
+        } else {
+            qkv_f = gemv_dense_fwht(W.qkv, x, const_cast<float*>(xr), N, pj_qkv_, c.conv_dim(), s);
+        }
         const float* xq = qkv_f ? x : xr;
         const bool reuse_n = use_halo_ && N >= 16 && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n;
-        if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xq, N, pj_z_, c.val_dim(), s)))
+        if (want_y16 && N > d_gemv_nmax() && gpu::g_dense_tc_min_n > 0 && N >= gpu::g_dense_tc_min_n &&
+            gpu::dense_gemm(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xq, N, pj_z_, c.val_dim(), s, true, false, reinterpret_cast<uint16_t*>(pj_z_), &z_h16)) {
+            // FP16 z written directly into pj_z_
+        } else if (!(reuse_n && gpu::dense_gemm_reuse(W.z.p, W.z.code, W.z.rows, W.z.cols, W.z.qp, W.z.ep, xq, N, pj_z_, c.val_dim(), s))) {
             gemv_dense(W.z, xq, N, pj_z_, c.val_dim(), s, true);
+        }
         if (N <= 4) gpu::gemv_f32_pair(W.a, W.b, gs_.hv, D_, x, N, pj_a_, pj_b_, s);
         else {
             L::gemv_f32(W.a, gs_.hv, D_, x, N, pj_a_, s);
@@ -663,11 +676,11 @@ public:
         } else {
             if (verify_mode_) { err = "gdn: a verify window holds at most 16 tokens"; return false; }
             const uint16_t* y16 = nullptr;
-            const bool out_code_ok = W.out.code == 4 || W.out.code == 5 || W.out.code == 6 || W.out.code == 8;
-            if (reuse_n && gpu::g_pf_i8_dense > 0 && out_code_ok && N >= 64 && (N & 63) == 0 &&
-                gdn_run_prefill_y16(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, y16, s, err)) {
+            if (want_y16 && gdn_run_prefill_y16(gs_, g.w, g.st, gsc_, pj_qkv_, pj_z_, pj_a_, pj_b_, N, y16, s, err, qkv_h16, z_h16)) {
                 pos_[il] = pos0 + N;
-                if (gpu::dense_gemm_fwht_h16(W.out.p, W.out.code, W.out.rows, W.out.cols, y16, N, y, D_, s)) return true;
+                if (gpu::dense_gemm_fwht_h16(W.out.p, W.out.code, W.out.rows, W.out.cols, y16, N, y, D_, s, W.out.qp, W.out.ep)) {
+                    return true;
+                }
                 err = "gdn: dense_gemm_fwht_h16 failed after gdn_run_prefill_y16";
                 return false;
             }

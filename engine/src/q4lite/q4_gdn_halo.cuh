@@ -274,7 +274,8 @@ __device__ __forceinline__ void hgw_lds_barrier() {
 
 // 16-token sliding-window conv1d + SiLU + L2 norm -> FP16 h16 [N, C].
 // Reads qkv ~1.19x instead of 4.0x and writes 67 MB FP16 instead of 134 MB FP32 (-14.1 GB across 30 layers!).
-__global__ void __launch_bounds__(kS) k_halo_gdn_conv_l2_h16(const float* __restrict__ hist, const float* __restrict__ qkv,
+template <bool QKV_H16 = false>
+__global__ void __launch_bounds__(kS) k_halo_gdn_conv_l2_h16(const float* __restrict__ hist, const void* __restrict__ qkv_in,
                                                              const float* __restrict__ w, _Float16* __restrict__ h16,
                                                              int N, int C, int qk_heads, float eps) {
     __shared__ float part[4];
@@ -286,8 +287,15 @@ __global__ void __launch_bounds__(kS) k_halo_gdn_conv_l2_h16(const float* __rest
     const float w1 = w[static_cast<size_t>(c) * 4 + 1];
     const float w2 = w[static_cast<size_t>(c) * 4 + 2];
     const float w3 = w[static_cast<size_t>(c) * 4 + 3];
+    auto rd_qkv = [&](int j) -> float {
+        if constexpr (QKV_H16) {
+            return static_cast<float>(static_cast<const _Float16*>(qkv_in)[static_cast<size_t>(j) * C + c]);
+        } else {
+            return static_cast<const float*>(qkv_in)[static_cast<size_t>(j) * C + c];
+        }
+    };
     auto rd = [&](int j) -> float {
-        return j >= 0 ? qkv[static_cast<size_t>(j) * C + c] : hist[static_cast<size_t>(c) * 3 + (j + 3)];
+        return j >= 0 ? rd_qkv(j) : hist[static_cast<size_t>(c) * 3 + (j + 3)];
     };
     float x0 = rd(t0 - 3), x1 = rd(t0 - 2), x2 = rd(t0 - 1);
     const int t1 = min(t0 + 16, N);
@@ -295,7 +303,7 @@ __global__ void __launch_bounds__(kS) k_halo_gdn_conv_l2_h16(const float* __rest
     const int lane = tid & 31, warp = tid >> 5;
 #pragma unroll 1
     for (int t = t0; t < t1; ++t) {
-        const float x3 = qkv[static_cast<size_t>(t) * C + c];
+        const float x3 = rd_qkv(t);
         const float sum = fmaf(x3, w3, fmaf(x2, w2, fmaf(x1, w1, x0 * w0)));
         float y = sum / (1.0f + __expf(-sum));
         if (is_qk) {
@@ -397,13 +405,16 @@ __device__ __forceinline__ void hgw_load_h16(HgwChunkH16& in, const _Float16* __
         in.b = beta[tl * HV + vh];
     }
 }
-template <int HK, int HV, int C>
-__device__ __forceinline__ unsigned hgw_touch_h16(const _Float16* __restrict__ h16, const float* __restrict__ z,
+template <int HK, int HV, int C, bool Z_H16 = false>
+__device__ __forceinline__ unsigned hgw_touch_h16(const _Float16* __restrict__ h16, const void* __restrict__ z,
                                                   int64_t t0, int64_t T, int vh, int qh) {
     const int t = threadIdx.x >> 4, part = threadIdx.x & 15, kind = part >> 2;
     if (t0 + t >= T) return 0u;
     if (kind == 3) {
-        return __float_as_uint(z[(t0 + t) * HV * kS + vh * kS + 32 * (part & 3)]);
+        if constexpr (Z_H16)
+            return static_cast<unsigned>(static_cast<const uint16_t*>(z)[(t0 + t) * HV * kS + vh * kS + 32 * (part & 3)]);
+        else
+            return __float_as_uint(static_cast<const float*>(z)[(t0 + t) * HV * kS + vh * kS + 32 * (part & 3)]);
     }
     const _Float16* p = kind == 0 ? h16 + (t0 + t) * C + HK * kS + qh * kS
                       : kind == 1 ? h16 + (t0 + t) * C + qh * kS
@@ -412,12 +423,12 @@ __device__ __forceinline__ unsigned hgw_touch_h16(const _Float16* __restrict__ h
 }
 
 // Zero-spill WMMA scan reading FP16 h16 directly and writing y16 directly (consumed by dense_gemm_fwht_h16).
-template <int HK, int HV, int C>
+template <int HK, int HV, int C, bool Z_H16 = false>
 __global__ void __launch_bounds__(kGwNw * 32) k_halo_gdn_wmma_scan_h16(float* __restrict__ state,
                                                                        const _Float16* __restrict__ h16,
                                                                        const float* __restrict__ gate,
                                                                        const float* __restrict__ beta,
-                                                                       const float* __restrict__ z,
+                                                                       const void* __restrict__ z,
                                                                        const float* __restrict__ gamma,
                                                                        const unsigned* __restrict__ tp, float eps,
                                                                        uint16_t* __restrict__ y16, int64_t T, int64_t ld16) {
@@ -479,15 +490,23 @@ __global__ void __launch_bounds__(kGwNw * 32) k_halo_gdn_wmma_scan_h16(float* __
             }
         }
         if (t0 + kGwCk < T) hgw_load_h16<HK, HV, C>(cur, h16, gate, beta, tp, t0 + kGwCk, T, vh, qh);
-        const unsigned touch_now = hgw_touch_h16<HK, HV, C>(h16, z, t0 + kGwAhead * kGwCk, T, vh, qh);
+        const unsigned touch_now = hgw_touch_h16<HK, HV, C, Z_H16>(h16, z, t0 + kGwAhead * kGwCk, T, vh, qh);
         hgw_lds_barrier();
         if (t0 > 0) store_rows(t0 - kGwCk);
         __asm__ volatile("" ::"v"(touched));
         touched = touch_now;
         {
             const int64_t tz = min(t0 + st, T - 1);
-            z0 = *reinterpret_cast<const hgw_f4*>(z + tz * HV * kS + vh * kS + sr);
-            z1 = *reinterpret_cast<const hgw_f4*>(z + tz * HV * kS + vh * kS + sr + 4);
+            if constexpr (Z_H16) {
+                const uint4 zh = *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(z) + tz * HV * kS + vh * kS + sr);
+                const hgw_h8 z8 = __builtin_bit_cast(hgw_h8, zh);
+                z0 = hgw_f4{static_cast<float>(z8[0]), static_cast<float>(z8[1]), static_cast<float>(z8[2]), static_cast<float>(z8[3])};
+                z1 = hgw_f4{static_cast<float>(z8[4]), static_cast<float>(z8[5]), static_cast<float>(z8[6]), static_cast<float>(z8[7])};
+            } else {
+                const float* zf = static_cast<const float*>(z) + tz * HV * kS + vh * kS + sr;
+                z0 = *reinterpret_cast<const hgw_f4*>(zf);
+                z1 = *reinterpret_cast<const hgw_f4*>(zf + 4);
+            }
         }
         hgw_f8 x = {}, qs = {};
 #pragma unroll

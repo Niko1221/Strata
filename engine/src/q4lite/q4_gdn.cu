@@ -87,6 +87,21 @@ __global__ void conv_hist_kernel(float* __restrict__ hist, const float* __restri
     for (int j = 0; j < 3; ++j) hist[(size_t) c * 3 + j] = nh[j];
 }
 
+#if defined(STRATA_USE_HIP)
+__global__ void conv_hist_h16_kernel(float* __restrict__ hist, const _Float16* __restrict__ qkv, int N, int C) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float nh[3];
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        const int i = N + j;
+        nh[j] = i < 3 ? hist[(size_t) c * 3 + i] : static_cast<float>(qkv[(size_t) (i - 3) * C + c]);
+    }
+#pragma unroll
+    for (int j = 0; j < 3; ++j) hist[(size_t) c * 3 + j] = nh[j];
+}
+#endif
+
 // y[r] = oc[r] * rsqrt(mean(oc[r]^2) + eps) * gamma * sigmoid(z[r]) for rows of S (one block of S threads per row)
 __global__ void __launch_bounds__(S) out_norm_kernel(const float* __restrict__ oc, const float* __restrict__ z, const float* __restrict__ gamma,
                                                      float* __restrict__ y, float eps) {
@@ -727,15 +742,33 @@ bool gdn_run(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScra
     return launch_ok(err, "gdn_run(tail)");
 }
 
-bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv,
-                         const float* z, const float* a, const float* b, int N, const uint16_t*& y16_out,
-                         cudaStream_t stream, std::string& err) {
-    y16_out = nullptr;
+bool gdn_prefill_y16_ok(const GdnShape& s, const GdnScratch& sc, int N) {
 #if defined(STRATA_USE_HIP)
     static const bool h16_on = halo_q4_env_sub("STRATA_HALO_Q4_GDN_H16", true);
     static const bool tc_scan = [] { const char* v = std::getenv("STRATA_Q4_PF_GDN_TC"); return v == nullptr || std::atoi(v) != 0; }();
-    if (!h16_on || !tc_scan || !halo_q4_fast() || N < 64 || (N & 63) != 0 || N > sc.max_n) return false;
-    if (s.hk != 16 || s.hv != 32 || s.S != 128 || s.conv_k != 4) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { (void) cudaGetLastError(); return false; }
+    static int wmma_ok[64] = {};
+    if (wmma_ok[dev] == 0) {
+        cudaDeviceProp dp{};
+        const bool ok = cudaGetDeviceProperties(&dp, dev) == cudaSuccess &&
+                        (std::strncmp(dp.gcnArchName, "gfx11", 5) == 0 || std::strncmp(dp.gcnArchName, "gfx12", 5) == 0);
+        wmma_ok[dev] = ok ? 1 : 2;
+    }
+    if (!h16_on || !tc_scan || wmma_ok[dev] != 1 || N < 64 || N > sc.max_n) return false;
+    return s.hk == 16 && s.hv == 32 && s.S == 128 && s.conv_k == 4;
+#else
+    (void) s; (void) sc; (void) N;
+    return false;
+#endif
+}
+
+bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState& st, GdnScratch& sc, const float* qkv,
+                         const float* z, const float* a, const float* b, int N, const uint16_t*& y16_out,
+                         cudaStream_t stream, std::string& err, bool qkv_h16, bool z_h16) {
+    y16_out = nullptr;
+#if defined(STRATA_USE_HIP)
+    if (!gdn_prefill_y16_ok(s, sc, N)) return false;
     if (!shape_ok(s, err)) return false;
     float* state_f32 = st.S;
     const size_t n_state = (size_t) s.hv * s.S * s.S;
@@ -748,17 +781,28 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
     const int qk_heads = 2 * kHK;
     gates(s, w, a, b, sc.gate, sc.beta, N, stream);
     _Float16* h16 = reinterpret_cast<_Float16*>(sc.h);
-    halo_gdn::k_halo_gdn_conv_l2_h16<<<dim3(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(kC / S)), S, 0, stream>>>(
-        st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
-    conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
+    if (qkv_h16) {
+        halo_gdn::k_halo_gdn_conv_l2_h16<true><<<dim3(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(kC / S)), S, 0, stream>>>(
+            st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
+        conv_hist_h16_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, reinterpret_cast<const _Float16*>(qkv), N, kC);
+    } else {
+        halo_gdn::k_halo_gdn_conv_l2_h16<false><<<dim3(static_cast<unsigned>((N + 15) / 16), static_cast<unsigned>(kC / S)), S, 0, stream>>>(
+            st.hist, qkv, w.conv, h16, N, kC, qk_heads, kEps);
+        conv_hist_kernel<<<(kC + 127) / 128, 128, 0, stream>>>(st.hist, qkv, N, kC);
+    }
     unsigned char* base = reinterpret_cast<unsigned char*>(sc.oc);
     _Float16* tp = reinterpret_cast<_Float16*>(base);
     uint16_t* y16 = reinterpret_cast<uint16_t*>(base + static_cast<size_t>(N) * (kHV * S) * 2);
-    const int64_t nch = N / halo_gdn::kGwCk;
+    const int64_t nch = (N + halo_gdn::kGwCk - 1) / halo_gdn::kGwCk;
     halo_gdn::k_halo_gdn_wmma_prep_h16<kHK, kHV, kC><<<dim3(kHK, static_cast<unsigned>(nch)), 32 * (kHV / kHK), 0, stream>>>(
         h16, sc.gate, sc.beta, tp, N);
-    halo_gdn::k_halo_gdn_wmma_scan_h16<kHK, kHV, kC><<<kHV, halo_gdn::kGwNw * 32, 0, stream>>>(
-        state_f32, h16, sc.gate, sc.beta, z, w.norm, reinterpret_cast<const unsigned*>(tp), kEps, y16, N, static_cast<int64_t>(kHV * S));
+    if (z_h16) {
+        halo_gdn::k_halo_gdn_wmma_scan_h16<kHK, kHV, kC, true><<<kHV, halo_gdn::kGwNw * 32, 0, stream>>>(
+            state_f32, h16, sc.gate, sc.beta, z, w.norm, reinterpret_cast<const unsigned*>(tp), kEps, y16, N, static_cast<int64_t>(kHV * S));
+    } else {
+        halo_gdn::k_halo_gdn_wmma_scan_h16<kHK, kHV, kC, false><<<kHV, halo_gdn::kGwNw * 32, 0, stream>>>(
+            state_f32, h16, sc.gate, sc.beta, z, w.norm, reinterpret_cast<const unsigned*>(tp), kEps, y16, N, static_cast<int64_t>(kHV * S));
+    }
     if (st.S_bf16) {
         halo_gdn::k_halo_gdn_f32_to_bf16<<<static_cast<unsigned>((n_state / 4 + 255) / 256), 256, 0, stream>>>(state_f32, st.S_bf16, n_state);
     }
@@ -766,7 +810,7 @@ bool gdn_run_prefill_y16(const GdnShape& s, const GdnWeights& w, const GdnState&
     y16_out = y16;
     return true;
 #else
-    (void) s; (void) w; (void) st; (void) sc; (void) qkv; (void) z; (void) a; (void) b; (void) N; (void) stream; (void) err;
+    (void) s; (void) w; (void) st; (void) sc; (void) qkv; (void) z; (void) a; (void) b; (void) N; (void) stream; (void) err; (void) qkv_h16; (void) z_h16;
     return false;
 #endif
 }
