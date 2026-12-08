@@ -19,7 +19,7 @@ from pathlib import Path
 
 def main() -> int:
     repo, cache, which = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), sys.argv[3]
-    data = cache / "data"
+    data = cache / os.environ.get("STRATA_DATA_NAME", "data")
     home = cache / "home"
     home.mkdir(parents=True, exist_ok=True)
     for k in ("STRATA_HOME", "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME"):
@@ -50,7 +50,9 @@ def main() -> int:
     trunk = S.qwen4_gguf_prepare(folder, shard1, pack, build)
     print(f"PREP trunk={trunk} pack={pack} in {time.time() - t0:.0f} s", flush=True)
     t0 = time.time()
-    if F.gguf_mtp_in_file(build):
+    if os.environ.get("STRATA_SKIP_MTP") == "1":              # the live-package cells need no draft-layer build: a runtime put beside the shards is used when there is one
+        rt = (folder / F.gguf_mtp_rt_name(build)) if (folder / F.gguf_mtp_rt_name(build) / "dense.bin").is_file() else None
+    elif F.gguf_mtp_in_file(build):
         rt = S.qwen4_gguf_file_mtp_rt(folder, build, shard1, False)
     else:
         rt = S.qwen4_gguf_mtp_rt(folder, build)

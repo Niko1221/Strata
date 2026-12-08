@@ -28,7 +28,7 @@ def main() -> int:
     want = sys.argv[2:] or (["plain", "mtp", "dflash2", "dflash2fix"] if kind == "compact" else ["plain", "mtp", "dflash2"])
     from strata_control import qwen4_family as F
     from serve import server
-    base = cache / "data" / "models" / "qwen4-35b-a3b"
+    base = cache / os.environ.get("STRATA_DATA_NAME", "data") / "models" / "qwen4-35b-a3b"
     logs = res / "logs" / ("drafters-" + kind + "-" + (__import__("re").sub(r"[^A-Za-z0-9_-]+", "_", PFX).strip("_") or "main"))
     logs.mkdir(parents=True, exist_ok=True)
     env: dict = {}

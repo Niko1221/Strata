@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx, qwen4-0178-ggufdbg]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx, qwen4-0178-ggufdbg, qwen4-0178-live]
   push:
     branches: [ci/intel-runner]
 
@@ -493,6 +493,63 @@ jobs:
       - name: Cleanup
         if: always()
         run: rm -rf "$RUNNER_TEMP/r0178g" || true
+
+  qwen4-0178-live:
+    name: "Intel Linux: do the LIVE packages (q4_lite 0.1.74, engine 0.1.73) answer a UD-Q4_K_XL request on the B70, with the v0.2.29 Control's argv?"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'qwen4-0178-live' }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 90
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          ref: 3f72fa282604d2405e00a73c928c5076bc0c0df0
+          path: src029
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Live packages and the 0.2.29 Control's preparation of UD-Q4_K_XL
+        timeout-minutes: 45
+        run: |
+          set -uo pipefail
+          CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178l/results"; mkdir -p "$RES"
+          (cd src029 && echo "Control tree $(git rev-parse HEAD)")
+          bash .github/ci/intel0178/fetch_live.sh "$CACHE" 2>&1 | tee "$RES/live-packages.txt"
+          S="$CACHE/data/models/qwen4-35b-a3b/UD-Q4_K_XL"; D="$CACHE/data029/models/qwen4-35b-a3b/UD-Q4_K_XL"
+          mkdir -p "$D/tokenizer"
+          for f in "$S"/Qwen4-35B-A3B-UD-Q4_K_XL-0000*.gguf; do ln -sf "$f" "$D/$(basename "$f")"; done
+          for f in "$S"/tokenizer/*; do ln -sf "$f" "$D/tokenizer/$(basename "$f")"; done
+          [ -d "$S/mtp-rt" ] && ln -sfn "$S/mtp-rt" "$D/mtp-rt"
+          STRATA_DATA_NAME=data029 STRATA_SKIP_MTP=1 timeout 2400 "$PY" .github/ci/intel0178/prep_gguf.py "$PWD/src029" "$CACHE" ud 2>&1 | tee "$RES/prep029.log" | tail -n 8
+      - name: One 200-token request, then a 4K one, with each live package
+        timeout-minutes: 40
+        run: |
+          set +e
+          CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178l/results"
+          export STRATA_SRC="$PWD/src029" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" STRATA_DATA_NAME=data029 PYTHONPATH="$PWD/.github/ci/intel0178"
+          cd .github/ci/intel0178
+          for p in q4lite-0.1.74-aab7ddf53221 engine-0.1.73-5fc48465d8f7; do
+            pkg=$(dirname "$(find "$CACHE/live/$p" -maxdepth 2 -type f -name strata | head -1)")
+            echo "== live $p ($pkg)"; env -i "$pkg/strata" --version 2>&1 | head -1
+            STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[live $p, v0.2.29 Control argv] " timeout 1500 "$PY" chk_drafters.py ud plain mtp 2>&1 | tee -a "$RES/chk-live.log" | grep -E "^(RESULT|Traceback|\w*Error)"
+          done
+          "$PY" summarize.py "$RES" | tail -n 8
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sycl-linux-live-0.1.78
+          path: ${{ runner.temp }}/r0178l/results
+          retention-days: 14
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/r0178l" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
