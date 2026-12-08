@@ -38,7 +38,7 @@ def _stats(values: list[float | int]) -> dict | None:
     }
 
 
-def summarize(rows: list[dict]) -> dict:
+def summarize(rows: list[dict], *, include_by_case: bool = True) -> dict:
     grouped = {}
     case_modes = {}
     for row in rows:
@@ -107,6 +107,12 @@ def summarize(rows: list[dict]) -> dict:
         }
     for case_id, modes in sorted(case_modes.items()):
         output["case_coverage"][case_id] = sorted(modes)
+    if include_by_case:
+        output["by_case"] = {}
+        for case_id in sorted(case_modes):
+            case_rows = [row for row in rows if row.get("case_id") == case_id]
+            case_summary = summarize(case_rows, include_by_case=False)
+            output["by_case"][case_id] = case_summary["modes"]
     output["quality_note"] = (
         "This report summarizes measured cost and retrieval volume only. "
         "It does not score correctness, evidence precision or answer quality."

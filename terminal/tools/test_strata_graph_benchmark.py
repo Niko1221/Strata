@@ -89,6 +89,11 @@ class GraphBenchmarkTests(unittest.TestCase):
         self.assertEqual(result["tool_events"][0]["trace_anchors"], 1)
         self.assertEqual(result["tool_events"][0]["pages"], 1)
         self.assertFalse(result["tool_events"][0]["archive_complete"])
+        snapshot = result["tool_events"][0]["context_snapshot"]
+        self.assertEqual(
+            result["tool_events"][0]["context_sha256"],
+            __import__("hashlib").sha256(snapshot.encode("utf-8")).hexdigest(),
+        )
         self.assertIn("strata-repository-context-tool-result.v1", captured[0]["messages"][0]["content"])
         self.assertNotIn("tools", captured[0])
         self.assertNotIn("tool_choice", captured[0])
@@ -184,6 +189,14 @@ class GraphBenchmarkTests(unittest.TestCase):
         self.assertEqual(report["modes"]["no_context"]["total_tokens"]["mean"], 120)
         self.assertEqual(report["modes"]["fixed_context"]["retrieval_nodes"]["mean"], 8)
         self.assertEqual(report["case_coverage"]["one"], ["fixed_context", "no_context"])
+        self.assertEqual(
+            set(report["by_case"]["one"]),
+            {"fixed_context", "no_context"},
+        )
+        self.assertEqual(
+            report["by_case"]["one"]["fixed_context"]["total_tokens"]["mean"],
+            205,
+        )
         self.assertIn("does not score correctness", report["quality_note"])
         self.assertNotIn("accuracy", report)
 

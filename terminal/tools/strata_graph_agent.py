@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """OpenAI-compatible Strata tool loop for graph-aware engineering context."""
 from __future__ import annotations
-import argparse, json, re, subprocess, sys, time
+import argparse, hashlib, json, re, subprocess, sys, time
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
 
@@ -231,6 +231,23 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
     usage_totals = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
     usage_seen = False
     for _ in range(max_rounds + 1):
+        # Adaptive retrieval may spend time outside the inference server. Recheck
+        # admission before every model round so another agent cannot make this
+        # session overlap a shared endpoint while graph retrieval is in flight.
+        if model_call is None:
+            status = http_json(base_url + "/v1/status", timeout=5)
+            activity = status.get("activity") if isinstance(status.get("activity"), dict) else {}
+            in_flight = activity.get("in_flight")
+            if status.get("loaded") is not True:
+                raise GraphAgentError("Strata model is not loaded")
+            if type(in_flight) is not int or in_flight != 0:
+                raise GraphAgentError("Strata became busy before the next adaptive model round")
+            listing = http_json(base_url + "/v1/models", timeout=5)
+            data = listing.get("data")
+            if not isinstance(data, list) or not any(
+                isinstance(item, dict) and item.get("id") == model for item in data
+            ):
+                raise GraphAgentError("Strata model identity changed during adaptive retrieval")
         body = {"model": model, "messages": messages, "tools": [tool_definition()],
                 "tool_choice": "auto", "parallel_tool_calls": False,
                 "temperature": 0, "max_tokens": max_tokens, "stream": False}
@@ -302,6 +319,8 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
                     "profile": validated["profile"],
                     "page_budget": validated["page_budget"],
                     "latency_ms": bridge_elapsed_ms,
+                    "context_sha256": hashlib.sha256(tool_content.encode("utf-8")).hexdigest(),
+                    "context_snapshot": tool_content,
                     "pages": retrieval.get("pages"),
                     "projection_modes": retrieval.get("projection_modes"),
                     "nodes": traversal.get("returned_nodes"),

@@ -199,3 +199,64 @@ no-anchor result instead of a generic tool failure.
 The x1 bridge's focused tests pass 2/2. The combined Strata graph-agent and
 benchmark suite passes 23/23. These are protocol and retrieval checks only;
 no live Qwen4 inference benchmark has been run while X-Wing is busy.
+
+## Benchmark evidence snapshots and blinded review
+
+Each fixed/adaptive graph tool event now stores the exact compact, redacted
+context string passed to Qwen4, together with its SHA-256 digest. This is
+metadata only: it contains the allow-listed trace/worktree/storage properties,
+not source file contents. The review exporter verifies both the prompt hash
+against the canonical dataset and each context snapshot digest/schema.
+
+Create a condition-label-blinded review packet after collecting results:
+
+    python3 terminal/tools/prepare_strata_graph_review.py --results /tmp/strata-eval.jsonl --review-output /tmp/strata-review.jsonl --key-output /tmp/strata-review-key.json
+
+Keep the key file separate from the reviewer. Packets omit mode and model
+labels but include the evidence actually supplied; therefore the evidence
+itself may reveal whether context was supplied. This is condition-label
+blinding, not guaranteed reviewer blindness. Held runs are excluded rather
+than presented as answers.
+
+The summary now includes per-case/per-mode cost and retrieval statistics as
+well as mode-wide totals. It still does not score answer quality; use the
+review rubric for that.
+
+## First live Qwen4 provenance-cardinality comparison — December 8
+
+One run per arm on X-Wing's strata/qwen4-35b-a3b-compact, temperature zero,
+768-token completion budget:
+
+| Arm | Prompt tokens | Completion tokens | Total | Model latency | Result |
+|---|---:|---:|---:|---:|---|
+| No context | 139 | 538 | 677 | 14.23 s | Incorrect |
+| Fixed context | 3,823 | 743 | 4,566 | 27.47 s | Correct |
+| Adaptive | 4,893 | 822 | 5,715 | 31.61 s | Correct |
+
+The no-context answer invented three sessions, three source identities, two
+worktrees and two storage nodes. The live graph result contained six distinct
+sessions, one repeated source identity, one observed worktree and one storage
+node. Both graph-enabled arms returned the correct cardinalities and retained
+the explicit provenance/archive caveats.
+
+Adaptive used one tool round and one retrieval page. Fixed context used one
+bounded retrieval page before inference. On this case, adaptive cost 1,149
+more total tokens (25.2%) and about 4.1 seconds more model latency than fixed
+context. This is one case and one trial per arm, not a general performance
+conclusion. The next qualification step is the remaining six cases and
+repeated trials, with human rubric review of all answers.
+
+The adaptive agent now rechecks both endpoint idleness and the loaded model
+catalog before every model round, including after a graph tool call. If another
+request enters while graph retrieval is running, the agent holds instead of
+overlapping that request.
+
+For a resumable full corpus run, use the sequential suite runner:
+
+    python3 terminal/tools/run_strata_graph_suite.py --output /tmp/strata-eval.jsonl --model strata/qwen4-35b-a3b-compact
+
+It skips completed case/mode pairs for the selected model, rotates arm order
+across cases, waits for zero in-flight requests and confirms the loaded model
+identity before each run. A held attempt is retained in the ledger and retried;
+a case that remains held stops the suite instead of silently marking the
+benchmark complete.

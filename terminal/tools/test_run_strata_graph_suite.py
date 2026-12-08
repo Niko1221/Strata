@@ -1,0 +1,65 @@
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_strata_graph_suite as S
+
+
+class SuiteRunnerTests(unittest.TestCase):
+    def test_schedule_rotates_arm_order_and_skips_completed_pairs(self):
+        cases = [{"id": f"case-{i}"} for i in range(3)]
+        schedule = S.build_schedule(
+            cases,
+            modes=("no_context", "fixed_context", "adaptive"),
+            completed={("case-0", "no_context"), ("case-1", "fixed_context")},
+        )
+        self.assertEqual(schedule[:2], [("case-0", "fixed_context"), ("case-0", "adaptive")])
+        self.assertEqual(
+            schedule[2:5],
+            [("case-1", "adaptive"), ("case-1", "no_context"), ("case-2", "adaptive")],
+        )
+
+    def test_wait_for_idle_checks_model_identity(self):
+        replies = [
+            {"loaded": True, "activity": {"in_flight": 0}},
+            {"data": [{"id": "strata/test"}]},
+        ]
+        calls = []
+        def status_call(url, timeout=5):
+            calls.append(url)
+            return replies.pop(0)
+        S.wait_for_idle("http://127.0.0.1:1234", "strata/test",
+                        max_wait=1, poll_interval=0, status_call=status_call)
+        self.assertEqual(calls, [
+            "http://127.0.0.1:1234/v1/status",
+            "http://127.0.0.1:1234/v1/models",
+        ])
+
+    def test_wait_for_idle_rejects_wrong_model(self):
+        replies = [
+            {"loaded": True, "activity": {"in_flight": 0}},
+            {"data": [{"id": "strata/other"}]},
+        ]
+        with self.assertRaisesRegex(S.SuiteError, "identity"):
+            S.wait_for_idle(
+                "http://127.0.0.1:1234", "strata/test",
+                max_wait=1, poll_interval=0,
+                status_call=lambda url, timeout=5: replies.pop(0),
+            )
+
+    def test_completed_pairs_only_skip_completed_matching_model(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.jsonl"
+            path.write_text(
+                '{"case_id":"a","mode":"no_context","status":"completed","result":{"model":"strata/test"}}\n'
+                '{"case_id":"a","mode":"fixed_context","status":"held","result":{"model":"strata/test"}}\n'
+                '{"case_id":"b","mode":"adaptive","status":"completed","result":{"model":"strata/other"}}\n'
+            )
+            self.assertEqual(S.completed_pairs(path, "strata/test"), {("a", "no_context")})
+
+
+if __name__ == "__main__":
+    unittest.main()
