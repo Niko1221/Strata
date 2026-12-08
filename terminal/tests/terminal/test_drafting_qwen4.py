@@ -357,5 +357,25 @@ class Qwen4Dflash2ServerArgvTests(unittest.TestCase):
             self.assertIn("--mtp", argv_g_miss)
 
 
+class Qwen4Dflash2ApplyBackendTests(unittest.TestCase):
+    def test_apply_keeps_dflash2_on_sycl_like_cuda(self) -> None:
+        """#8915: the q4_lite branch of apply() kept DFlash2 only on CUDA; the SYCL engine runs the Qwen4 drafter too (serve/qwen4_kind.py allows both)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data_dir = root / "data"
+            pack = _seed_qwen4_selq4_pack(data_dir)
+            exe = _write_fake_gguf_exe(root, with_qwen4_df2=True)
+            for backend, archs, drafter in (("cuda", ["sm_120"], "dflash2"), ("sycl", ["8086"], "dflash2"), ("hip", ["gfx1151"], "mtp")):
+                cfg = {"exe": str(exe), "model_name": "qwen4-35b-a3b-sycl-iq3xxs", "drafting": "dflash2",
+                       "args": ["--native", "x.gguf", "--draft", "dflash2", "--draft-model", str(pack), "--draft-tap", "block-input"]}
+                d = drafting.apply(cfg, data_dir=data_dir, backend=backend, archs=archs, engine=exe)
+                self.assertEqual(d.drafter, drafter, backend)
+                if drafter == "dflash2":
+                    self.assertEqual(cfg["args"][cfg["args"].index("--draft") + 1], "dflash2", backend)
+                else:
+                    self.assertEqual(d.note, drafting.NOT_THIS_CARD, backend)
+                    self.assertNotIn("--draft", cfg["args"], backend)
+
+
 if __name__ == "__main__":
     unittest.main()
