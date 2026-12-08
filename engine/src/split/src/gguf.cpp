@@ -13,19 +13,29 @@
 #include <unistd.h>
 #endif
 
-#ifdef _MSC_VER
-// MSVC has no __builtin_mul_overflow/__builtin_add_overflow (the checked arithmetic
-// below; every call site is uint64_t). Same value and same overflow verdict as the
-// GCC/clang builtins for the unsigned type.
-inline bool __builtin_mul_overflow(uint64_t a, uint64_t b, uint64_t* r) {
+// The checked arithmetic below (every call site is uint64_t): GCC and clang have
+// __builtin_mul_overflow/__builtin_add_overflow, MSVC has neither, so the same two
+// checks are written out for it. Same value and same overflow verdict as the
+// builtins for the unsigned type; the names are the file's own, so no identifier
+// that starts with a double underscore is defined here.
+namespace {
+inline bool mul_overflow_u64(uint64_t a, uint64_t b, uint64_t* r) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_mul_overflow(a, b, r);
+#else
     *r = a * b;
     return a != 0 && *r / a != b;
+#endif
 }
-inline bool __builtin_add_overflow(uint64_t a, uint64_t b, uint64_t* r) {
+inline bool add_overflow_u64(uint64_t a, uint64_t b, uint64_t* r) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __builtin_add_overflow(a, b, r);
+#else
     *r = a + b;
     return *r < a;
-}
 #endif
+}
+}  // namespace
 
 #include <algorithm>
 #include <atomic>
@@ -337,10 +347,10 @@ void Gguf::load_shard(const std::string& path, bool meta) {
         // element count, byte count and end offset in checked arithmetic: a wrapped product would pass the end check
         uint64_t n_el = 1, nbytes = 0, end = 0;
         for (int d = 0; d < 4; ++d)
-            if (__builtin_mul_overflow(n_el, (uint64_t) t.ne[d], &n_el))
+            if (mul_overflow_u64(n_el, (uint64_t) t.ne[d], &n_el))
                 throw std::runtime_error("gguf: tensor " + t.name + "'s element count overflows in " + path);
-        if (__builtin_mul_overflow(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
-            __builtin_add_overflow(data0, offs[i], &end) || __builtin_add_overflow(end, nbytes, &end) ||
+        if (mul_overflow_u64(n_el / ti.block, (uint64_t) ti.bytes, &nbytes) ||
+            add_overflow_u64(data0, offs[i], &end) || add_overflow_u64(end, nbytes, &end) ||
             end > mp.size)
             throw std::runtime_error("gguf: tensor " + t.name + " runs past the end of " + path);
         t.nbytes = (size_t) nbytes;
