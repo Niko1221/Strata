@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178]
   push:
     branches: [ci/intel-runner]
 
@@ -16,10 +16,23 @@ permissions:
   contents: read
 
 concurrency:
-  group: intel-runner-${{ github.ref }}
+  group: intel-runner-b70
   cancel-in-progress: false
 
 jobs:
+  probe-0178:
+    name: "Intel Linux runner probe (container runtime, oneAPI, glibc, disk, GPU)"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'probe0178' }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Probe
+        run: bash .github/ci/intel0178/probe.sh
+
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
     if: ${{ github.event_name == 'push' || inputs.job == 'hy4' || inputs.job == '' }}
