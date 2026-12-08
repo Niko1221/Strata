@@ -127,6 +127,31 @@ def redact_obj(obj, red):
 
 
 # ---------------------------------------------------------------------------------------------------------- HTTP
+_MODEL_ID = "strata"
+
+
+def model_id() -> str:
+    """The model name to send.  A server started with --strict-model refuses the generic 'strata' alias."""
+    return _MODEL_ID
+
+
+def set_model_id(value: str) -> None:
+    global _MODEL_ID
+    _MODEL_ID = value or "strata"
+
+
+def discover_model(base: str, key: str = "") -> str:
+    """The id of the model the server is actually serving, so strict-model servers answer too."""
+    try:
+        data = http_json(base, "/v1/models", key, 10)
+        ids = [row.get("id") for row in data.get("data", []) if row.get("id")]
+        if ids:
+            return ids[0]
+    except Exception:                                   # noqa: BLE001
+        pass
+    return "strata"
+
+
 def http_json(base: str, path: str, key: str = "", timeout: float = 20):
     req = urllib.request.Request(base + path, headers={"Authorization": "Bearer " + key} if key else {})
     with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -143,7 +168,7 @@ def try_json(base, path, key="", timeout=20):
 def chat(base: str, key: str, messages: list, max_tokens: int, think: bool = False, tools=None, timeout: float = 3600) -> dict:
     """One streamed chat request -> {first, total, text, usage, timings, err}.  `first` is the seconds to the first
     non-empty content or reasoning piece (keep-alives and empty deltas ignored)."""
-    body = {"model": "strata", "stream": True, "max_tokens": max_tokens, "temperature": 0, "messages": messages}
+    body = {"model": model_id(), "stream": True, "max_tokens": max_tokens, "temperature": 0, "messages": messages}
     if tools:
         body["tools"] = tools
     if not think:
@@ -418,7 +443,7 @@ class Suite:
             th = []
             t0 = time.perf_counter()
             for i in range(n):
-                t = threading.Thread(target=serve_load.one, args=(self.base, self.key, "strata", i, 400, BURST_MAX_TOKENS, res, {},
+                t = threading.Thread(target=serve_load.one, args=(self.base, self.key, model_id(), i, 400, BURST_MAX_TOKENS, res, {},
                                                                  self.think, f" {self.tag('b', n, rd)}"))
                 t.start()
                 th.append(t)
@@ -1080,6 +1105,7 @@ def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="Measure this Strata install and write a shareable report (see the top of this file).")
     ap.add_argument("--config", help="the model config to run (default: the newest strata-*.json of this folder)")
     ap.add_argument("--url", help="use the server already running at this address (http://127.0.0.1:8080) instead of starting one")
+    ap.add_argument("--model", help="model id to send (default: the id the running server reports)")
     ap.add_argument("--port", type=int, help="the port to start the server on (default: the config's)")
     ap.add_argument("--gpu", help="start the server on this GPU only (as the server's --gpu)")
     ap.add_argument("--api-key", default=os.environ.get("STRATA_KEY", ""), help="the server's API key, if it has one (or STRATA_KEY)")
@@ -1144,6 +1170,8 @@ def main(argv=None) -> int:
                 tail = log_path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:] if log_path.exists() else []
                 print("The server did not become ready. Last log lines:\n" + red("\n".join(tail)), file=sys.stderr)
                 return 1
+        set_model_id(a.model or discover_model(base, key))
+        say(f"Model id: {model_id()}")
         t0 = time.time()
         pre = collect_machine(base, key, cfg, a.gpu)
         suite = Suite(base, key, pre.get("context"), max(1, a.runs), a.think, log=say, want_clients=a.clients, want_long=a.long)
