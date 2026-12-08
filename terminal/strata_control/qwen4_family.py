@@ -319,6 +319,19 @@ def engine_has(feature: str, components=None) -> bool:
         return False
 
 
+def drafting_flag_ready(flag: str, components=None) -> bool:
+    """Does the installed engine parse `flag` (a key of STRATA_DRAFTING_FLAGS)?  False when the flag is not one of them or the version is not known: the engine ends a start with exit 2 on an unknown
+    option, so an unknown engine gets nothing (the released engines are the safe answer, exactly as engine_has).  The drafting flags arrived in two rounds: --mtp-vocab, --spec-eager and --spec-host
+    with 0.1.74, and the prompt-lookup / MTP-tail group with 0.1.77."""
+    try:
+        from strata_control import engine_component as ec
+        version = installed_engine_version(components)
+        first = STRATA_DRAFTING_FLAGS[flag][1]
+        return bool(version) and ec._version_key(version) >= ec._version_key(first)
+    except Exception:                                        # noqa: BLE001 - not judged: nothing passed
+        return False
+
+
 #: Opt-in Strix Halo (HIP `gfx1151` integrated) switch: OFF by default (unset = byte-identical behavior everywhere).
 HALO_Q4_ENV = "STRATA_HALO_Q4"
 STRIX_HALO_ARCH = "gfx1151"
@@ -731,12 +744,21 @@ class _HaloIgnoredSet(frozenset):
 
 #: THE flags of `strata-q4-lite --serve` (SHIP, GATE-Q4-SERVE; any other flag exits 2): {flag: values taken}.  Aliases the engine accepts: --native = --model, --max-context = --max-ctx, --gpu = --device.
 STRATA_DFLASH2_FLAGS = ("--draft", "--draft-model", "--draft-fallback", "--draft-tap", "--draft-conf", "--draft-cap", "--mtp-draft-vocab")
+#: The engine's own drafting and prompt-lookup options: {flag: (values taken, the engine version that first parses it)}.  They are real flags of `strata-q4-lite --serve` (q4_main.cpp's option loop) but
+#: were absent from STRATA_SERVE_FLAGS, so strata_engine_args() left every one of them out of the start -- the flags never reached the engine, so the option had no effect (the drop is announced on
+#: one line, but a person who asked for `--lookup 1` and reads only the model's behaviour sees no drafting, not a reason).  The arity is the engine's, not a guess: `--spec-eager` and `--spec-host` are
+#: switches (`o.spec_eager = true`) and take NO value, so declaring them 1 would swallow the argument after them.  The version is the first release whose q4_main.cpp parses the flag: an older engine
+#: ends the start with exit 2 on an unknown option, so a flag is passed only when the installed engine is new enough (drafting_flag_ready).
+STRATA_DRAFTING_FLAGS = {"--lookup": (1, "0.1.77"), "--lookup-max-t": (1, "0.1.77"), "--lookup-cons": (1, "0.1.77"), "--num-draft": (1, "0.1.77"),
+                         "--mtp-tail": (1, "0.1.77"), "--mtp-conf": (1, "0.1.77"),
+                         "--mtp-vocab": (1, "0.1.74"), "--spec-eager": (0, "0.1.74"), "--spec-host": (0, "0.1.74")}
 STRATA_SERVE_FLAGS = _HaloFlagDict({"--model": 1, "--native": 1, "--ple-gguf": 1, "--max-ctx": 1, "--max-context": 1, "--device": 1, "--gpu": 1, "--chunk": 1, "--max-tokens": 1, "--eos": 1,
                       "--vision": 1, "--vision-device": 1, "--vision-max-pixels": 1,
                       "--vram-budget": 1, "--vram-reserve": 1, "--embed-host": 1, "--mtp": 1, "--spec": 1, "--loop-adapter": 1, "--loop-passes": 1, "--loop": 1, "--loop-file": 1, "--loop-coda": 1, "--kv": 1, "--parallel": 1, "--batch": 1, "--slots": 1,
-                      **{k: 1 for k in STRATA_DFLASH2_FLAGS}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
+                      **{k: 1 for k in STRATA_DFLASH2_FLAGS},
+                      **{k: a for k, (a, _) in STRATA_DRAFTING_FLAGS.items()}})      # the Loop flags: only with a Loop ready for the build (serve strips them otherwise)
 #: `--kv` is in the table for when the host takes it, but passed ONLY when strata_kv_flag_ready() (KV_READY of the "strata" source); before that serve drops it with the usual one line (exit 2 otherwise)
-STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS)
+STRATA_SERVE_GATED = ("--kv", "--parallel", "--batch", "--slots", "--vision", "--vision-device", "--vision-max-pixels", *STRATA_DFLASH2_FLAGS, *STRATA_DRAFTING_FLAGS)
 #: the picture flags of the standalone engine (0.2.28): passed only when the table says vision AND `strata-q4-lite --features` says vision=1 (serve/qwen4_kind.engine_reads_pictures)
 STRATA_VISION_FLAGS = ("--vision", "--vision-device", "--vision-max-pixels")
 #: flags the engine ACCEPTS AND IGNORES (it prints a stderr note): the launcher's and the GGUF build's spellings of options this engine does not have yet.  Serve leaves them out of the start, quietly.

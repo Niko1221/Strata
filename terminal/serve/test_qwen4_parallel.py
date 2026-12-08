@@ -117,6 +117,73 @@ class Tables(unittest.TestCase):
             self.assertEqual(F.parallel_args("x", "Compact", "cuda"), [])
 
 
+class DraftingFlagsReachTheEngine(unittest.TestCase):
+    """strata_engine_args() filters the run config's args through STRATA_SERVE_FLAGS and leaves out anything absent from it.  The engine's drafting / prompt-lookup options are real flags of
+    `strata-q4-lite --serve` (q4_main.cpp's option loop) but were missing from that set, so every one of them was left out of the start and the option had no effect.
+
+    The arity is pinned against the engine's own source, not against the table: `--spec-eager` and `--spec-host` are switches (`o.spec_eager = true`) and take NO value, so a table that declares them
+    1 would swallow the argument after them -- a wrong argv the engine would then reject.  The version gate is pinned too: an engine older than the flag exits 2 on an unknown option.
+    """
+
+    DRAFTING = ["--lookup", "1", "--lookup-max-t", "12"]
+
+    def _cfg(self, extra=None):
+        cfg = dict(CFG)
+        cfg["args"] = list(CFG["args"]) + list(extra or [])
+        return cfg
+
+    def test_the_drafting_flags_are_in_the_serve_table(self):
+        for flag in ("--lookup", "--lookup-max-t", "--lookup-cons", "--num-draft",
+                     "--mtp-tail", "--mtp-vocab", "--mtp-conf", "--spec-eager", "--spec-host"):
+            self.assertIn(flag, F.STRATA_SERVE_FLAGS, f"{flag} would be left out of the start")
+            self.assertIn(flag, F.STRATA_SERVE_GATED, f"{flag} must be gated: an older engine exits 2 on it")
+
+    def test_the_arity_is_the_engines(self):
+        """The switches take no value; the rest take one.  A switch declared 1 eats the next argument."""
+        self.assertEqual(F.STRATA_SERVE_FLAGS["--spec-eager"], 0)
+        self.assertEqual(F.STRATA_SERVE_FLAGS["--spec-host"], 0)
+        for flag in ("--lookup", "--lookup-max-t", "--lookup-cons", "--num-draft", "--mtp-tail", "--mtp-vocab", "--mtp-conf"):
+            self.assertEqual(F.STRATA_SERVE_FLAGS[flag], 1, flag)
+
+    def test_the_version_gate_follows_the_engine_that_first_parses_the_flag(self):
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            self.assertTrue(F.drafting_flag_ready("--mtp-vocab"))
+            self.assertTrue(F.drafting_flag_ready("--spec-eager"))
+            self.assertFalse(F.drafting_flag_ready("--lookup"))                 # 0.1.74 has no --lookup: it would exit 2
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.77"):
+            for flag in F.STRATA_DRAFTING_FLAGS:
+                self.assertTrue(F.drafting_flag_ready(flag), flag)
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: None):
+            self.assertFalse(F.drafting_flag_ready("--lookup"))                 # unknown engine: nothing passed
+        self.assertFalse(F.drafting_flag_ready("--not-a-flag"))
+
+    def test_lookup_survives_into_the_engine_argv(self):
+        from serve import qwen4_kind
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.77"):
+            out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING), announce=False)
+        self.assertIn("--lookup", out)
+        self.assertEqual(out[out.index("--lookup") + 1], "1")
+        self.assertIn("--lookup-max-t", out)
+        self.assertEqual(out[out.index("--lookup-max-t") + 1], "12")
+
+    def test_a_switch_does_not_eat_the_flag_after_it(self):
+        """--spec-eager takes no value: the --lookup after it must still arrive as a flag of its own."""
+        from serve import qwen4_kind
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.77"):
+            out = qwen4_kind.strata_engine_args(self._cfg(["--spec-eager", "--lookup", "1"]), announce=False)
+        self.assertIn("--spec-eager", out)
+        self.assertIn("--lookup", out)
+        self.assertEqual(out[out.index("--lookup") + 1], "1")
+
+    def test_an_older_engine_never_gets_the_flag(self):
+        """0.1.74 has no --lookup: passing it would end the start with exit 2, so the flag is left out."""
+        from serve import qwen4_kind
+        with mock.patch.object(F, "installed_engine_version", lambda components=None: "0.1.74"):
+            out = qwen4_kind.strata_engine_args(self._cfg(self.DRAFTING), announce=False)
+        self.assertNotIn("--lookup", out)
+        self.assertNotIn("--lookup-max-t", out)
+
+
 class Fit(unittest.TestCase):
     def test_a_slot_costs_the_state_and_its_own_kv(self):
         self.assertEqual(T.PARALLEL_SLOT_GDN_BYTES, 30 * 32 * 128 * 128 * 4)
