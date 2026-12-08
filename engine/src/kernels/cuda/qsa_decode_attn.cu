@@ -1117,7 +1117,7 @@ bool attn_pf_dev() {   // the current card runs the STRATA_ATTN_PF kernels: a CU
 #endif
 }
 // STRATA_ATTN_PF=1 (opt-in, the q4_lite build; see launch_chunks_batch)
-bool attn_pf_on() {   // per device: a layer split can mix cards
+[[maybe_unused]] bool attn_pf_on() {   // (no caller on HIP) per device: a layer split can mix cards
     static const bool env = [] {
         const char* v = std::getenv("STRATA_ATTN_PF");
         return v != nullptr && std::atoi(v) != 0 && strata::core::q4_opt_enabled();

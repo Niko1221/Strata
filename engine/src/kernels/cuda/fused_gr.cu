@@ -4293,7 +4293,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_tc_q4_8_kernel(GrMulti m, co
 
 // =================================================================================================
 // w4-hc-t8-fast: 0-ULP bit-exact q4_lite sm_120 fast Q8_0 HC up/mid path (STRATA_HC_Q8_FAST=1
-// default on sm_120, =0 base, =2 fast without DSM cluster, =3 32 columns a block). Zero changes on flash_next or HIP.
+// default on sm_120, =0 base, =2 fast without DSM cluster; 32 columns a block: STRATA_HC_Q8_UP32=1). Zero changes on flash_next or HIP.
 //   - Keeps base gr_down_q8_q4_kernel untouched (fastest at T=8 and 0-ULP bit-exact ssg/part).
 //   - gr_mid_q8_tc_q4_fast_kernel<T>: pdl_trigger() at entry so gr_up's 256 CTAs launch early and
 //     hide all 80 gr_mid launches behind GDDR7 cp.async.cg weight DMA.

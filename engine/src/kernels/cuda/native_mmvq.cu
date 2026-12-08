@@ -4354,7 +4354,7 @@ constexpr IlPf kIlPf_86_q4[] = {
     {14, {{0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}, {0, 0, 0, 0, 0x32}}},      // Q6_K (the head)
 };
 // 5..8 columns (MTP windows of 5+, lookup windows, and the batch server's windows of 5..8 slots; without these cells
-// native_mmvq_il declines past 4 columns unless STRATA_MMVQ_IL_WIDE, and the call runs b6_mmvq_rows): today's kernel
+// native_mmvq_il has no sm_86 cell past 4 columns, and the call runs b6_mmvq_rows; STRATA_MMVQ_IL_WIDE=0 turns them off too): today's kernel
 // (variant 0) at 2 rows a warp (launch_il_rows maps 4 to 2 past 4 columns; the bench rows 2 / 4 / 8 tie).  RTX 3090 at 350 W, lowt_bench (cold weights), median of 3, b6 rows -> il:
 //   Q5_K 2048 -> 4096  T5 14.9 -> 13.6 us, T6 18.2 -> 16.3, T7 19.8 -> 17.1, T8 24.0 -> 18.8
 //   Q5_K 2048 -> 8192  T5 27.1 -> 23.3,    T6 32.9 -> 28.1, T7 35.9 -> 29.5, T8 44.6 -> 31.8

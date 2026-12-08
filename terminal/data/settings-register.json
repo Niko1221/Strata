@@ -1964,7 +1964,7 @@
    "doc_mentions": [],
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Qwen4 shape (q4_lite) on sm_86: the INT8 K/V attention chunk kernel with more K cells a step and more V loads in flight; bitwise the default kernel.",
+   "note": "Qwen4 shape (q4_lite) on sm_86: the INT8 K/V attention chunk kernel with more K cells a step and more V loads in flight; bitwise the default kernel. It acts where the STRATA_ATTN_DAILY kernel runs: on sm_86 by default, with cards of different generations or STRATA_SM86_PERF=0 only with STRATA_ATTN_DAILY=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -23695,7 +23695,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 7308,
+     "line": 7416,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
