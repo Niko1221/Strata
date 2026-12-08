@@ -175,7 +175,7 @@ Two cards on `xe` (2x Arc Pro B70, IQ3_S, 0.1.44): `--layer-split auto` picked a
 `--layer-split 30` ran about 54. The auto choice now prefers the split with the most VRAM headroom (above).
 
 **Not tested by anyone:** `engine/sycl` (`strata` Qwen engine) natively on Windows, Arc on WSL2 with the current engine, integrated Intel GPUs other than
-the Arc B390 (see [Integrated Arc GPUs](#integrated-arc-gpus-the-b390-panther-lake)), and pictures on a Battlemage card with a GPU
+the Arc B390 (see [Integrated Arc GPUs](#integrated-arc-gpus-lunar-lake-xe2-and-panther-lake-xe3)), and pictures on a Battlemage card with a GPU
 reader. Pictures work on the A750 (on by default, read on the CPU). See [INTEL.md](INTEL.md#pictures-on-an-arc).
 
 ## Integrated Arc GPUs: Lunar Lake (Xe2) and Panther Lake (Xe3)
