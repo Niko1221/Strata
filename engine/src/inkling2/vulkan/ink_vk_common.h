@@ -462,8 +462,8 @@ struct InkVulkanModel {
         }
 
         // Upload compact metadata & pre-oriented tables to GPU
-        expert_dev_buf = cx.alloc(experts.size() * sizeof(InkExpertDev));
-        std::memcpy(expert_dev_buf.ptr, experts.data(), experts.size() * sizeof(InkExpertDev));
+        expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
+        cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
 
         prepare_preoriented_tables(cx);
 
@@ -751,8 +751,8 @@ struct InkVulkanModel {
         // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
         if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
 
-        expert_dev_buf = cx.alloc(experts.size() * sizeof(InkExpertDev));
-        std::memcpy(expert_dev_buf.ptr, experts.data(), experts.size() * sizeof(InkExpertDev));
+        expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
+        cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
         prepare_preoriented_tables(cx);
 
         const size_t max_buf = cx.max_buffer_length();

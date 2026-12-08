@@ -392,6 +392,16 @@ bool Context::has_family_apple(int) const {
 
 bool Context::supports_vulkan4() const { return impl_->coopmat; }
 
+// A discrete GPU has unmappable VRAM (DEVICE_LOCAL without HOST_VISIBLE); UMA stacks do not.
+static bool has_pure_device_local(const auto& i) {
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        const VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+            return true;
+    }
+    return false;
+}
+
 // A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
 // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
 // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
@@ -465,13 +475,7 @@ static void init_spill_pool(auto& i) {
         const char* e = std::getenv("STRATA_VK_SPILL_POOL_MIB");
         pool_mib = std::strtoull(e, nullptr, 10);
     }
-    bool has_pure_dl = false;
-    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
-        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
-        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-            !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-            has_pure_dl = true;
-    }
+    const bool has_pure_dl = has_pure_device_local(i);
     std::fprintf(stderr, "strata-vk: spill pool init mib=%llu pure_dl=%d maxbuf=%llu\n",
                  pool_mib, (int)has_pure_dl, (unsigned long long)i.max_storage_range);
     std::fflush(stderr);
@@ -751,14 +755,7 @@ Buffer Context::alloc(size_t bytes) {
 // On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
 Buffer Context::alloc_device(size_t bytes) {
     Impl& i = *impl_;
-    bool has_pure_dl = false;
-    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
-        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
-        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-            !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-            has_pure_dl = true;
-    }
-    if (!has_pure_dl) return alloc(bytes);
+    if (!has_pure_device_local(i)) return alloc(bytes);
 
     BufferImpl* b = new BufferImpl;
     b->size = bytes;
@@ -981,14 +978,7 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
     // On small-BAR dGPUs the host-import path device-losts ANV (latching the
     // device dead), so prefer the DEVICE_LOCAL staged upload whenever a pure
     // DEVICE_LOCAL heap exists and the wrap is big enough to matter.
-    bool has_pure_dl = false;
-    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
-        VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
-        if ((f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
-            !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-            has_pure_dl = true;
-    }
-    const bool dl_first = has_pure_dl && bytes >= (64ull << 20);
+    const bool dl_first = has_pure_device_local(i) && bytes >= (64ull << 20);
     if (aligned && i.get_mem_host_ptr_props && !i.host_import_broken && !dl_first) {
         // VK_EXT_external_memory_host zero-copy import.
         const uint64_t span = (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
@@ -1293,6 +1283,123 @@ void Context::free(Buffer& b) {
     if (it != i.bufs.end()) i.bufs.erase(it);
     delete bi;
     b.handle = nullptr; b.ptr = nullptr; b.bytes = 0;
+}
+
+void Context::transfer(const std::vector<Transfer>& ops) {
+    Impl& i = *impl_;
+    std::vector<const Transfer*> gpu;
+    size_t staged = 0;
+    for (const Transfer& t : ops) {
+        uint8_t* d = t.dst ? (uint8_t*)t.dst->ptr : nullptr;
+        const uint8_t* s = t.src ? (const uint8_t*)t.src->ptr : nullptr;
+        if ((t.dst && !d) || (t.src && !s)) {
+            gpu.push_back(&t);
+            if (t.kind == Transfer::Read || t.kind == Transfer::Write) staged += t.n;
+            continue;
+        }
+        switch (t.kind) {
+            case Transfer::Zero: std::memset(d + t.dst_off, 0, t.n); break;
+            case Transfer::Copy: std::memcpy(d + t.dst_off, s + t.src_off, t.n); break;
+            case Transfer::Read: std::memcpy(t.host_dst, s + t.src_off, t.n); break;
+            case Transfer::Write: std::memcpy(d + t.dst_off, t.host_src, t.n); break;
+        }
+    }
+    if (gpu.empty()) return;
+
+    const bool own_stage = staged > xfer_stage_.bytes;
+    Buffer stage = own_stage ? alloc(staged) : xfer_stage_;
+    // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
+    // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
+    auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
+        const BufferImpl* bi = (const BufferImpl*)b->handle;
+        local = off;
+        if (b->chunks && !b->chunks->empty()) {
+            size_t idx = b->stride ? off / b->stride : 0;
+            if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
+            bi = (const BufferImpl*)(*b->chunks)[idx];
+            local = off - idx * b->stride;
+        }
+        vb = bi->buf;
+        return bi->size > local ? (size_t)(bi->size - local) : 0;
+    };
+
+    VkCommandBuffer cb;
+    VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    cai.commandPool = i.pool;
+    cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cai.commandBufferCount = 1;
+    vk_check(vkAllocateCommandBuffers(i.dev, &cai, &cb), "transfer cb");
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vk_check(vkBeginCommandBuffer(cb, &bi), "transfer begin");
+    VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         1, &mb, 0, nullptr, 0, nullptr);
+    // src == nullptr zero-fills dst
+    auto emit = [&](const Buffer* dst, size_t doff, const Buffer* src, size_t soff, size_t n) {
+        while (n) {
+            VkBuffer db, sbuf = VK_NULL_HANDLE;
+            VkDeviceSize dl, sl = 0;
+            size_t take = std::min(n, piece(dst, doff, db, dl));
+            if (src) take = std::min(take, piece(src, soff, sbuf, sl));
+            if (!take) fatal("transfer", "range runs past the end of a buffer");
+            if (src) {
+                VkBufferCopy r{sl, dl, take};
+                vkCmdCopyBuffer(cb, sbuf, db, 1, &r);
+            } else {
+                if ((dl | take) & 3) fatal("transfer", "zero needs 4-byte alignment");
+                vkCmdFillBuffer(cb, db, dl, take, 0);
+            }
+            n -= take; doff += take; soff += take;
+        }
+    };
+    size_t at = 0;
+    for (const Transfer* t : gpu) {
+        switch (t->kind) {
+            case Transfer::Zero: emit(t->dst, t->dst_off, nullptr, 0, t->n); break;
+            case Transfer::Copy: emit(t->dst, t->dst_off, t->src, t->src_off, t->n); break;
+            case Transfer::Write:
+                std::memcpy((uint8_t*)stage.ptr + at, t->host_src, t->n);
+                emit(t->dst, t->dst_off, &stage, at, t->n);
+                at += t->n;
+                break;
+            case Transfer::Read:
+                emit(&stage, at, t->src, t->src_off, t->n);
+                at += t->n;
+                break;
+        }
+    }
+    mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0,
+                         nullptr, 0, nullptr);
+    vk_check(vkEndCommandBuffer(cb), "transfer end");
+    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f;
+    vk_check(vkCreateFence(i.dev, &fci, nullptr, &f), "transfer fence");
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &cb;
+    vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
+    vk_check(vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX), "transfer wait");
+    vkDestroyFence(i.dev, f, nullptr);
+    vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
+    at = 0;
+    for (const Transfer* t : gpu) {
+        if (t->kind == Transfer::Read) std::memcpy(t->host_dst, (const uint8_t*)stage.ptr + at, t->n);
+        if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
+    }
+    if (own_stage) free(stage);
+}
+
+void Context::reserve_transfer(size_t bytes) {
+    // UMA: alloc_device buffers are mapped, so transfer() never stages
+    if (bytes <= xfer_stage_.bytes || !has_pure_device_local(*impl_)) return;
+    free(xfer_stage_);
+    xfer_stage_ = alloc(bytes);
 }
 
 int Context::compile(const std::vector<std::string>& files, const std::string& prelude,

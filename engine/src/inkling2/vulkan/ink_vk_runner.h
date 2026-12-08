@@ -375,7 +375,7 @@ struct InkVulkanRunner {
                 default: return -1;
             }
         };
-        const auto* ed_host = mod->expert_dev_buf.as<InkExpertDev>();
+        const auto* ed_host = mod->experts.data();
         for (int il = 0; il < mod->man.c.n_phys; ++il) {
             int g0 = ed_host[il * mod->man.c.n_experts].gu_code;
             int d0 = ed_host[il * mod->man.c.n_experts].dn_code;
@@ -570,16 +570,18 @@ struct InkVulkanRunner {
 
             const size_t sc_kv = (size_t)max_slots * 3 * (c.n_kv * c.head_dim) * sizeof(float);
             const size_t sc_d  = (size_t)max_slots * 3 * c.hidden * sizeof(float);
-            sc_hist_k[v]    = cx->alloc(sc_kv);
-            sc_hist_v[v]    = cx->alloc(sc_kv);
-            sc_hist_attn[v] = cx->alloc(sc_d);
-            sc_hist_mlp[v]  = cx->alloc(sc_d);
-            sc_ring_k[v]    = cx->alloc(32ul * (c.n_kv * c.head_dim) * sizeof(float));
-            sc_ring_v[v]    = cx->alloc(32ul * (c.n_kv * c.head_dim) * sizeof(float));
-            sc_ring_attn[v] = cx->alloc(32ul * c.hidden * sizeof(float));
-            sc_ring_mlp[v]  = cx->alloc(32ul * c.hidden * sizeof(float));
+            sc_hist_k[v]    = cx->alloc_device(sc_kv);
+            sc_hist_v[v]    = cx->alloc_device(sc_kv);
+            sc_hist_attn[v] = cx->alloc_device(sc_d);
+            sc_hist_mlp[v]  = cx->alloc_device(sc_d);
+            sc_ring_k[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+            sc_ring_v[v]    = cx->alloc_device(32ul * (c.n_kv * c.head_dim) * sizeof(float));
+            sc_ring_attn[v] = cx->alloc_device(32ul * c.hidden * sizeof(float));
+            sc_ring_mlp[v]  = cx->alloc_device(32ul * c.hidden * sizeof(float));
             sc_bytes_tot += 2 * sc_kv + 2 * sc_d;
         }
+        // one slot's short-conv snapshot (snapshot_slot / restore_slot) stages through this
+        cx->reserve_transfer((size_t)c.n_visits * 6 * (c.n_kv * c.head_dim + c.hidden) * sizeof(float));
         b_tree_parent   = cx->alloc(32 * sizeof(int32_t));
         b_tree_anc_mask = cx->alloc(32 * sizeof(uint32_t));
         b_tree_path     = cx->alloc(32 * sizeof(int32_t));
@@ -597,7 +599,7 @@ struct InkVulkanRunner {
         b_slot_tok_cnt = cx->alloc((size_t)max_slots * 4);
         b_slot_tok_idx = cx->alloc(MB * 4);
 
-        b_cur       = cx->alloc(MB * D * 4);
+        b_cur       = cx->alloc_device(MB * D * 4);
         b_res       = cx->alloc_device(MB * D * 4);
         b_blocks    = cx->alloc_device(6 * MB * D * 4);
         b_prelude   = cx->alloc_device(MB * D * 4);
@@ -640,10 +642,12 @@ struct InkVulkanRunner {
         b_moe_out   = cx->alloc_device(MB * D * 4);
 
         b_h_out     = cx->alloc_device(MB * D * 4);
-        b_h_norm    = cx->alloc(MB * D * 4);
+        b_h_norm    = cx->alloc_device(MB * D * 4);
         b_h_gather  = cx->alloc_device(64ul * D * 4);
         // Logits buffer: up to min(max_batch, 64) rows simultaneously (prefill uses last-token-only mode!)
-        b_logits    = cx->alloc((size_t)std::min(max_batch, 64) * c.vocab_padded * 4);
+        const size_t logits_bytes = (size_t)std::min(max_batch, 64) * c.vocab_padded * 4;
+        b_logits    = cx->alloc_device(logits_bytes);
+        cx->reserve_transfer(logits_bytes);  // host reads of b_logits stage through this
         b_argmax    = cx->alloc(MB * 4);
         bd_part_val = cx->alloc(16ul * 16384ul * 4);
         bd_part_idx = cx->alloc(16ul * 16384ul * 4);
@@ -1082,12 +1086,14 @@ struct InkVulkanRunner {
         const auto& c = mod->man.c;
         const size_t sc_kv = 3ul * (c.n_kv * c.head_dim) * sizeof(float);
         const size_t sc_d  = 3ul * c.hidden * sizeof(float);
+        std::vector<vk::Context::Transfer> ops;
         for (int v = 0; v < c.n_visits; ++v) {
-            std::memset(sc_hist_k[v].as<uint8_t>() + (size_t)s * sc_kv, 0, sc_kv);
-            std::memset(sc_hist_v[v].as<uint8_t>() + (size_t)s * sc_kv, 0, sc_kv);
-            std::memset(sc_hist_attn[v].as<uint8_t>() + (size_t)s * sc_d, 0, sc_d);
-            std::memset(sc_hist_mlp[v].as<uint8_t>() + (size_t)s * sc_d, 0, sc_d);
+            ops.push_back(vk::Context::zero(sc_hist_k[v], (size_t)s * sc_kv, sc_kv));
+            ops.push_back(vk::Context::zero(sc_hist_v[v], (size_t)s * sc_kv, sc_kv));
+            ops.push_back(vk::Context::zero(sc_hist_attn[v], (size_t)s * sc_d, sc_d));
+            ops.push_back(vk::Context::zero(sc_hist_mlp[v], (size_t)s * sc_d, sc_d));
         }
+        cx->transfer(ops);
         if (use_dflash2) df2.reset_slot(s);
     }
 
@@ -1104,24 +1110,28 @@ struct InkVulkanRunner {
         snap.v.resize(c.n_visits * nkv);
         snap.attn.resize(c.n_visits * nd);
         snap.mlp.resize(c.n_visits * nd);
+        std::vector<vk::Context::Transfer> ops;
         for (int v = 0; v < c.n_visits; ++v) {
-            std::memcpy(snap.k.data() + v * nkv, sc_hist_k[v].as<float>() + s * nkv, nkv * 4);
-            std::memcpy(snap.v.data() + v * nkv, sc_hist_v[v].as<float>() + s * nkv, nkv * 4);
-            std::memcpy(snap.attn.data() + v * nd, sc_hist_attn[v].as<float>() + s * nd, nd * 4);
-            std::memcpy(snap.mlp.data() + v * nd, sc_hist_mlp[v].as<float>() + s * nd, nd * 4);
+            ops.push_back(vk::Context::read(sc_hist_k[v], s * nkv * 4, snap.k.data() + v * nkv, nkv * 4));
+            ops.push_back(vk::Context::read(sc_hist_v[v], s * nkv * 4, snap.v.data() + v * nkv, nkv * 4));
+            ops.push_back(vk::Context::read(sc_hist_attn[v], s * nd * 4, snap.attn.data() + v * nd, nd * 4));
+            ops.push_back(vk::Context::read(sc_hist_mlp[v], s * nd * 4, snap.mlp.data() + v * nd, nd * 4));
         }
+        cx->transfer(ops);
     }
     void restore_slot(int s, const SlotSconvSnap& snap) {
         if (s < 0 || s >= max_slots || !mod || sc_hist_k.empty()) return;
         const auto& c = mod->man.c;
         const size_t nkv = 3ul * (c.n_kv * c.head_dim);
         const size_t nd  = 3ul * c.hidden;
+        std::vector<vk::Context::Transfer> ops;
         for (int v = 0; v < c.n_visits; ++v) {
-            std::memcpy(sc_hist_k[v].as<float>() + s * nkv, snap.k.data() + v * nkv, nkv * 4);
-            std::memcpy(sc_hist_v[v].as<float>() + s * nkv, snap.v.data() + v * nkv, nkv * 4);
-            std::memcpy(sc_hist_attn[v].as<float>() + s * nd, snap.attn.data() + v * nd, nd * 4);
-            std::memcpy(sc_hist_mlp[v].as<float>() + s * nd, snap.mlp.data() + v * nd, nd * 4);
+            ops.push_back(vk::Context::write(sc_hist_k[v], s * nkv * 4, snap.k.data() + v * nkv, nkv * 4));
+            ops.push_back(vk::Context::write(sc_hist_v[v], s * nkv * 4, snap.v.data() + v * nkv, nkv * 4));
+            ops.push_back(vk::Context::write(sc_hist_attn[v], s * nd * 4, snap.attn.data() + v * nd, nd * 4));
+            ops.push_back(vk::Context::write(sc_hist_mlp[v], s * nd * 4, snap.mlp.data() + v * nd, nd * 4));
         }
+        cx->transfer(ops);
     }
 
     // O(1) ZERO-REPLAY speculative rollback: restores exact post-token-`step_idx` ShortConv & f_rnn state!
@@ -1130,16 +1140,20 @@ struct InkVulkanRunner {
         const auto& c = mod->man.c;
         const size_t nkv = 3ul * (c.n_kv * c.head_dim);
         const size_t nd  = 3ul * c.hidden;
+        const size_t hk = (size_t)s * nkv * 4, rk = (size_t)step_idx * nkv * 4;
+        const size_t hd = (size_t)s * nd * 4, rd = (size_t)step_idx * nd * 4;
+        std::vector<vk::Context::Transfer> ops;
         for (int v = 0; v < c.n_visits; ++v) {
-            std::memcpy(sc_hist_k[v].as<float>() + (size_t)s * nkv, sc_ring_k[v].as<float>() + (size_t)step_idx * nkv, nkv * 4);
-            std::memcpy(sc_hist_v[v].as<float>() + (size_t)s * nkv, sc_ring_v[v].as<float>() + (size_t)step_idx * nkv, nkv * 4);
-            std::memcpy(sc_hist_attn[v].as<float>() + (size_t)s * nd, sc_ring_attn[v].as<float>() + (size_t)step_idx * nd, nd * 4);
-            std::memcpy(sc_hist_mlp[v].as<float>() + (size_t)s * nd, sc_ring_mlp[v].as<float>() + (size_t)step_idx * nd, nd * 4);
+            ops.push_back(vk::Context::copy(sc_hist_k[v], hk, sc_ring_k[v], rk, nkv * 4));
+            ops.push_back(vk::Context::copy(sc_hist_v[v], hk, sc_ring_v[v], rk, nkv * 4));
+            ops.push_back(vk::Context::copy(sc_hist_attn[v], hd, sc_ring_attn[v], rd, nd * 4));
+            ops.push_back(vk::Context::copy(sc_hist_mlp[v], hd, sc_ring_mlp[v], rd, nd * 4));
         }
         if (use_dspark) {
             const size_t D = (size_t)c.hidden;
-            std::memcpy(dsp_frnn_slot.as<float>() + (size_t)s * D, dsp_frnn_tmp.as<float>() + (size_t)step_idx * D, D * 4);
+            ops.push_back(vk::Context::copy(dsp_frnn_slot, (size_t)s * D * 4, dsp_frnn_tmp, (size_t)step_idx * D * 4, D * 4));
         }
+        cx->transfer(ops);
     }
 
     // Helper: push linear dispatch (auto-dispatches BF16/Q8_ROW/F32/S_K across mv1, mm8, and mm32x64!)
@@ -2847,17 +2861,26 @@ struct InkVulkanRunner {
             int nv = (int)visit_marks.size(), mm = M, dd = D;
             std::fwrite(&nv, 4, 1, vf); std::fwrite(&mm, 4, 1, vf); std::fwrite(&dd, 4, 1, vf);
             std::vector<vk::Dispatch> one(1);
+            std::vector<float> host((size_t)M * D);
+            auto dump_md = [&](const vk::Buffer& b) {
+                cx->transfer({vk::Context::read(b, 0, host.data(), host.size() * 4)});
+                std::fwrite(host.data(), 4, host.size(), vf);
+            };
             size_t k = 0;
             for (size_t m : visit_marks) {
                 for (; k < m; ++k) { one[0] = ds[k]; cx->run_graph(one); }
-                std::fwrite(b_cur.ptr, 4, (size_t)M * D, vf);
+                dump_md(b_cur);
                 fprintf(stderr, "[visit-dump k=%zu] last=%s\n", m, ds[m - 1].p->name.c_str());
             }
             for (; k < ds.size(); ++k) { one[0] = ds[k]; cx->run_graph(one); }
-            std::fwrite(b_h_norm.ptr, 4, (size_t)M * D, vf);
+            dump_md(b_h_norm);
             const int vv = c.vocab_unpadded;
             std::fwrite(&vv, 4, 1, vf);
-            std::fwrite(b_logits.ptr, 4, (size_t)M * vv, vf);
+            {
+                std::vector<float> lg((size_t)M * vv);
+                cx->transfer({vk::Context::read(b_logits, 0, lg.data(), lg.size() * 4)});
+                std::fwrite(lg.data(), 4, lg.size(), vf);
+            }
             const auto& uw = mod->man.get("model.llm.unembed.weight");
             const uint8_t* up = mod->sec1_ptr("model.llm.unembed.weight");
             std::fwrite(up, 1, (size_t)uw.bytes, vf);
@@ -2940,7 +2963,7 @@ struct InkVulkanRunner {
 
         if (step.compute_logits && n_lg > 0) {
             if (logits_out) {
-                std::memcpy(logits_out, b_logits.ptr, (size_t)n_lg * c.vocab_unpadded * sizeof(float));
+                cx->transfer({vk::Context::read(b_logits, 0, logits_out, (size_t)n_lg * c.vocab_unpadded * sizeof(float))});
             }
             if (cand_out) {
                 const int K = std::max(1, std::min(128, cand_out->K));
@@ -2987,7 +3010,7 @@ struct InkVulkanRunner {
             d.args = {vk::Arg::B(b_logits), vk::Arg::V(tot), vk::Arg::V(c.logit_softcap)};
             ds.push_back(std::move(d));
             exec_dispatches(ds);
-            std::memcpy(logits_out + off * (size_t)V, b_logits.ptr, (size_t)take * (size_t)V * sizeof(float));
+            cx->transfer({vk::Context::read(b_logits, 0, logits_out + off * (size_t)V, (size_t)take * (size_t)V * sizeof(float))});
         }
     }
     // Generates `n_steps` (1..7) draft tokens in out_draft[0..n_steps-1] conditioned on `anchor_tok` at `anchor_pos`!

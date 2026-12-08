@@ -176,6 +176,31 @@ public:
     Buffer wrap(void* page_aligned, size_t bytes, size_t max_span);
     Buffer wrap_ranges(void* page_aligned, const std::vector<std::pair<size_t, size_t>>& ranges);
     void free(Buffer& b);
+    // Byte transfers that also reach unmapped alloc_device buffers. An op whose
+    // buffers are all mapped runs on the host (memset/memcpy, the UMA path); the
+    // rest run in one transfer submit. Ops in one call must not overlap. Reads and
+    // writes stage through a host buffer: reserve_transfer() makes it at init,
+    // since some drivers refuse fresh host allocations in a loaded process.
+    struct Transfer {
+        enum Kind { Zero, Copy, Read, Write } kind;
+        const Buffer* dst = nullptr; size_t dst_off = 0;
+        const Buffer* src = nullptr; size_t src_off = 0;
+        size_t n = 0;
+        void* host_dst = nullptr;        // Read
+        const void* host_src = nullptr;  // Write
+    };
+    static Transfer zero(const Buffer& b, size_t off, size_t n) { return {Transfer::Zero, &b, off, nullptr, 0, n}; }
+    static Transfer copy(const Buffer& dst, size_t doff, const Buffer& src, size_t soff, size_t n) {
+        return {Transfer::Copy, &dst, doff, &src, soff, n};
+    }
+    static Transfer read(const Buffer& src, size_t off, void* dst, size_t n) {
+        return {Transfer::Read, nullptr, 0, &src, off, n, dst};
+    }
+    static Transfer write(const Buffer& dst, size_t off, const void* src, size_t n) {
+        return {Transfer::Write, &dst, off, nullptr, 0, n, nullptr, src};
+    }
+    void transfer(const std::vector<Transfer>& ops);
+    void reserve_transfer(size_t bytes);
     uint64_t allocated() const { return allocated_; }
     // Metal-parity shims (Vulkan has no residency/family distinctions):
     Buffer alloc_untracked(size_t bytes) { return alloc(bytes); }
@@ -237,6 +262,7 @@ private:
     Impl* impl_ = nullptr;
     uint64_t allocated_ = 0;
     SegTiming seg_tm_;
+    Buffer xfer_stage_;
     bool safe_math_locked_ = false;
 };
 
