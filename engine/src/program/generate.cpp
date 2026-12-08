@@ -26246,7 +26246,7 @@ int main(int argc, char** argv) {
             if (ov_env != nullptr && ov_env[0] == '1' && use_df2 && !multi_gpu && ubtree_mode == 0 &&
                 ver.tapping() && df2.device() == ver.device()) {
                 std::string ov_err;
-                if (ver.enable_taps_ready_event(ov_err) && df2.prepare_spec_ctx(ver.tap_dev(), ov_err)) {
+                if (df2.prepare_spec_ctx(ver.tap_dev(), ov_err) && ver.enable_taps_ready_event(ov_err)) {
                     df2_overlap_ctx = true;
                     ver.set_taps_launch_cb([&df2, ev = ver.taps_ready_event()](int T_win, int64_t pos0_win) {
                         df2.spec_ctx_launch(ev, T_win, pos0_win);
@@ -26264,6 +26264,7 @@ int main(int argc, char** argv) {
             ~Df2OverlapCleanup() {
                 if (active) {
                     v.set_taps_launch_cb(nullptr);
+                    if (d.spec_ctx_in_flight()) (void) v.release_gpu_waits(5000);
                     d.spec_ctx_cancel();
                 }
             }

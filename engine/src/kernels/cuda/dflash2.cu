@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -875,6 +876,7 @@ __global__ void attn_merge_kernel(const float* part_, const int32_t* anchor_pos_
     quant_block(L > 0.0f ? o / L : 0.0f, (qgroup * 4 + g) * (HD / 32) + (d >> 5), row, q_heads * HD, xq_, xd_);
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 // Opt-in STRATA_DF2_ATTN_SPLIT=1 kernels (CUDA sm_80+ BF16 KV ring, STACK:0 LOCAL:0 on sm_86 & sm_120):
 //   - attn_part_tc_single32_kernel: specialized loop-free 32-key-tile kernel (up to 65 chunks, 4x SM parallelism on q4_lite NKV<=4).
 //   - attn_part_tc_split_kernel<32, 32, 64>: 33-chunk split kernel for higher-NKV packs (Flash-Next NKV>4).
@@ -926,7 +928,7 @@ attn_part_tc_split_kernel(const float* q_, const uint16_t* kring_, const uint16_
     const int k_begin = chunk * eff_chunk;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k_begin >= nkeys) return;
+    if (k_begin >= nkeys) { pdl_trigger(); return; }
 
     auto f2bf16x2 = [](float a, float b) -> uint32_t {
         const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -1148,7 +1150,7 @@ attn_part_tc_single32_kernel(const float* q_, const uint16_t* kring_, const uint
     const int k0 = chunk * 32;
     const int64_t ep = tag != nullptr ? ((int64_t) *epoch_ptr << 32) : 0;
     float* const pbase = part + (((size_t) chunk * gridDim.x + qgroup) * 32) * 130;
-    if (k0 >= nkeys) return;
+    if (k0 >= nkeys) { pdl_trigger(); return; }
 
     auto f2bf16x2 = [](float a, float b) -> uint32_t {
         const __nv_bfloat162 h = __floats2bfloat162_rn(a, b);
@@ -1365,6 +1367,7 @@ attn_merge_fast_kernel(const float* part_, const int32_t* anchor_pos_, int windo
     pdl_trigger();
     quant_block(L > 0.0f ? o / L : 0.0f, (qgroup * 4 + g) * (HD / 32) + (d >> 5), row, q_heads * HD, xq_, xd_);
 }
+#endif
 
 // ---- Q8 GEMM for up to 8 activation columns (the drafter's matrices)
 //
@@ -1742,6 +1745,7 @@ __global__ void __launch_bounds__(128) gemm_tc_kernel(Df2Segs segs, const int8_t
 #endif
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 // Opt-in STRATA_DF2_KV_FUSE=1: all-layer INT8 TC K/V projection (1 launch across all n_layers, STACK:0 LOCAL:0 on sm_86 & sm_120).
 // Preserves the exact 4-warp stride-4 (s0+s1)+(s2+s3) reduction order of gemm_tc_kernel and gemm_batch_tc_kernel (0-ULP bitwise identical).
 template <bool Q4>
@@ -1768,7 +1772,7 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
     const int tiles_per_layer = tiles_per_mat << 1;
     const int bid = blockIdx.x;
     const int l = bid / tiles_per_layer;
-    if (l >= n_layers) return;
+    if (l >= n_layers) { pdl_trigger(); return; }
     const int rem = bid - l * tiles_per_layer;
     const bool is_v = rem >= tiles_per_mat;
     const int tile_in_mat = is_v ? (rem - tiles_per_mat) : rem;
@@ -1866,6 +1870,7 @@ gemm_kv_all_kernel(const Df2KvLayerDesc* __restrict__ layers, int n_layers, int 
     (void) layers; (void) n_layers; (void) heads; (void) xq_; (void) xd_; (void) n_in; (void) ncols;
 #endif
 }
+#endif
 
 // Clean-room MIT sm_80+ batched INT8 Tensor Core DFlash2 GEMM for arbitrary ncols (prefill context updates):
 // each 128-thread CTA owns 16 output rows x up to 64 columns, reading weights ONCE per 64 tokens (8x fewer weight loads!).
@@ -2222,6 +2227,7 @@ __global__ void kv_ring_bf16_kernel(const float* kin_, const float* vin_, const 
 #endif
 }
 
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
 // Opt-in STRATA_DF2_KV_FUSE=1: all-layer K-norm + RoPE + KV ring write in 1 launch (grid: rows x heads x n_layers).
 // 0-ULP bitwise identical to per-layer kv_ring_bf16_kernel / kv_ring_kernel; stamps tag[slot] once at l==0, h==0, d==0.
 template <bool RING_BF16>
@@ -2272,6 +2278,7 @@ kv_ring_all_kernel(const Df2KvLayerDesc* __restrict__ layers, const int32_t* pos
     (void) layers; (void) pos_; (void) table_; (void) slots; (void) heads; (void) eps; (void) tag_; (void) epoch_ptr_;
 #endif
 }
+#endif
 
 // silu(gate) * up then the planar quantization: grid (ceil(I / 32 / 8), rows), 256 threads
 __global__ void swiglu_quant_kernel(const float* gate_, const float* up_, int I, int8_t* xq_, float* xd_) {
@@ -2766,6 +2773,9 @@ void df2_record_kv_all(const Df2KvLayerDesc* layers, int n_layers, int heads, co
                        const int32_t* pos, const float* table, int slots, int n_in, int ncols, float eps,
                        bool q4, bool ring_bf16, void* stream, int64_t* tag, const int32_t* epoch) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    int dev = 0;
+    if (!df2_current_dev(dev) || !df2_dev_is_sm80_plus(dev))
+        throw std::runtime_error("df2_record_kv_all: requires CUDA sm_80+ binary");
     if (n_layers < 1 || heads < 1 || n_in % 512 != 0 || ncols < 1 || ncols > kDf2Rows)
         throw std::invalid_argument("df2_record_kv_all: unsupported shape");
     const int n_out = heads * HD;
@@ -2830,6 +2840,9 @@ void df2_attention_bf16(const float* q, const uint16_t* kring, const uint16_t* v
                         int ring_slots, int window, int q_heads, int kv_heads, float* part, void* xq, float* xd, void* stream,
                         const int64_t* tag, const int32_t* epoch, bool causal, int max_chunks) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
+    int dev = 0;
+    if (!df2_current_dev(dev) || !df2_dev_is_sm80_plus(dev))
+        throw std::runtime_error("df2_attention_bf16: requires CUDA sm_80+ binary");
     const int groups = q_heads / 4;
     if (q_heads < 4 || q_heads % 4 || kv_heads < 1 || groups % kv_heads)
         throw std::invalid_argument("df2_attention_bf16: each KV head must serve whole groups of four query heads");

@@ -24,6 +24,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <stdexcept>
+#include <thread>
 
 namespace strata::core {
 namespace {
@@ -48,7 +49,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     const OnDevice on_device(device_);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     spec_ctx_cancel();
-    if (cs2_) cudaStreamSynchronize(cs2_);
+    if (cs2_ && !spec_ctx_timed_out_) cudaStreamSynchronize(cs2_);
     for (cudaGraphExec_t& e : ctx_exec_)
         if (e) cudaGraphExecDestroy(e);
     if (ev_spec_ctx_done_) cudaEventDestroy(ev_spec_ctx_done_);
@@ -447,13 +448,19 @@ bool Dflash2Drafter::alloc(std::string& err) {
     for (int l = 0; l < L_; ++l) { cudaMemset(kring_[l], 0, ring_bytes); cudaMemset(vring_[l], 0, ring_bytes); }
     // Opt-in STRATA_DF2_KV_FUSE=1: build device descriptor table for all-layer 2-launch fused INT8 TC record_kv.
     if (kernels::df2_kv_fuse_supported() && N_ % 512 == 0) {
+        float* kc_tmp = nullptr;
+        float* vc_tmp = nullptr;
+        kernels::Df2KvLayerDesc* desc_tmp = nullptr;
+        const size_t kv_layer_elems = B * (size_t) NKV_ * (size_t) HD_;
+        const size_t kv_bytes = (size_t) L_ * kv_layer_elems * sizeof(float);
+        const size_t desc_bytes = (size_t) L_ * sizeof(kernels::Df2KvLayerDesc);
         try {
             bool uniform = true;
             bool first_q4 = false;
             std::vector<kernels::Df2KvLayerDesc> hdesc((size_t) L_);
-            const size_t kv_layer_elems = B * (size_t) NKV_ * (size_t) HD_;
-            if (dev(&kc_all_, (size_t) L_ * kv_layer_elems) && dev(&vc_all_, (size_t) L_ * kv_layer_elems) &&
-                dev(&d_kv_desc_, (size_t) L_)) {
+            if (cudaMalloc((void**) &kc_tmp, kv_bytes) == cudaSuccess &&
+                cudaMalloc((void**) &vc_tmp, kv_bytes) == cudaSuccess &&
+                cudaMalloc((void**) &desc_tmp, desc_bytes) == cudaSuccess) {
                 for (int l = 0; l < L_; ++l) {
                     const std::string p = "layers." + std::to_string(l) + ".";
                     const Tensor& kt = find(p + "self_attn.k_proj.weight");
@@ -472,22 +479,29 @@ bool Dflash2Drafter::alloc(std::string& err) {
                         f32(p + "self_attn.k_norm.weight"),
                         kring_[l],
                         vring_[l],
-                        kc_all_ + (size_t) l * kv_layer_elems,
-                        vc_all_ + (size_t) l * kv_layer_elems};
+                        kc_tmp + (size_t) l * kv_layer_elems,
+                        vc_tmp + (size_t) l * kv_layer_elems};
                 }
-                if (uniform && cudaMemcpy(d_kv_desc_, hdesc.data(), (size_t) L_ * sizeof(kernels::Df2KvLayerDesc), cudaMemcpyHostToDevice) == cudaSuccess) {
+                if (uniform && cudaMemcpy(desc_tmp, hdesc.data(), desc_bytes, cudaMemcpyHostToDevice) == cudaSuccess) {
+                    kc_all_ = kc_tmp;
+                    vc_all_ = vc_tmp;
+                    d_kv_desc_ = desc_tmp;
+                    kc_tmp = nullptr;
+                    vc_tmp = nullptr;
+                    desc_tmp = nullptr;
+                    vram_ += (uint64_t) kv_bytes * 2 + (uint64_t) desc_bytes;
                     kv_fuse_ = true;
                     kv_fuse_q4_ = first_q4;
                 }
             }
-            if (!kv_fuse_) {
-                if (d_kv_desc_) { cudaFree(d_kv_desc_); d_kv_desc_ = nullptr; }
-                if (kc_all_) { cudaFree(kc_all_); kc_all_ = nullptr; }
-                if (vc_all_) { cudaFree(vc_all_); vc_all_ = nullptr; }
-                (void) cudaGetLastError();
-            }
         } catch (...) {
             kv_fuse_ = false;
+        }
+        if (!kv_fuse_) {
+            if (desc_tmp) cudaFree(desc_tmp);
+            if (kc_tmp) cudaFree(kc_tmp);
+            if (vc_tmp) cudaFree(vc_tmp);
+            (void) cudaGetLastError();
         }
     }
     return cudaDeviceSynchronize() == cudaSuccess;
@@ -937,6 +951,9 @@ bool Dflash2Drafter::copy_state_from(Dflash2Drafter& src, std::string& err) {
 }
 
 float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    spec_ctx_cancel();
+#endif
     if (dpend_ == nullptr) {
         const OnDevice on_device(device_);
         if (cudaHostAlloc((void**) &dpend_, (size_t) kRing2048 * taps_.size() * (size_t) N_ * 4, cudaHostAllocPortable) != cudaSuccess) {
@@ -954,6 +971,9 @@ float* Dflash2Drafter::defer_rows(int64_t pos0, int n, std::string& err) {
 }
 
 bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    spec_ctx_cancel();
+#endif
     if (!has_deferred()) return true;
     const Clock::time_point t0 = Clock::now();
     const OnDevice on_device(device_);
@@ -984,6 +1004,10 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
 void Dflash2Drafter::set_max_drafts(int n) {
     n = std::max(1, std::min(n, (int) kDrafts));
     if (n == ndraft_) return;
+#if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    spec_ctx_cancel();
+    spec_ctx_ready_ = false;
+#endif
     const OnDevice on_device(device_);
     cudaDeviceSynchronize();
     for (auto& e : exec_)
@@ -1099,6 +1123,8 @@ bool Dflash2Drafter::prepare_spec_ctx(const float* taps, std::string& err) {
     }
     if (spec_ctx_taps_ != nullptr && spec_ctx_taps_ != taps) {
         spec_ctx_cancel();
+        spec_ctx_ready_ = false;
+        spec_ctx_taps_ = nullptr;
         for (cudaGraphExec_t& e : ctx_exec_)
             if (e) { cudaGraphExecDestroy(e); e = nullptr; }
     }
@@ -1106,16 +1132,35 @@ bool Dflash2Drafter::prepare_spec_ctx(const float* taps, std::string& err) {
     for (int i = 0; i < 8; ++i) { h_meta_[i] = i; h_meta_[8 + i] = i; h_ctx_meta_[i] = i; }
     h_ctx_meta_[18] = epoch_;
     if (!capture(0, taps, err)) return false;
-    for (int n = 1; n <= kRows; ++n)
-        if (!capture_spec_ctx(n, taps, err)) return false;
+    for (int n = 1; n <= kRows; ++n) {
+        if (!capture_spec_ctx(n, taps, err)) {
+            for (cudaGraphExec_t& e : ctx_exec_)
+                if (e) { cudaGraphExecDestroy(e); e = nullptr; }
+            return false;
+        }
+    }
     spec_ctx_taps_ = taps;
     spec_ctx_ready_ = true;
     return true;
 }
 
+cudaError_t Dflash2Drafter::clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs) {
+    if (count <= 0 || pos0 < 0 || tag_ == nullptr || cs == nullptr) return cudaSuccess;
+    if (count > kRing) count = kRing;
+    const int64_t start = pos0 % kRing;
+    const int first = (int) std::min<int64_t>(count, kRing - start);
+    cudaError_t ce = cudaMemsetAsync(tag_ + start, 0xff, (size_t) first * sizeof(int64_t), cs);
+    if (ce != cudaSuccess) return ce;
+    if (first < count) {
+        ce = cudaMemsetAsync(tag_, 0xff, (size_t) (count - first) * sizeof(int64_t), cs);
+    }
+    return ce;
+}
+
 void Dflash2Drafter::spec_ctx_launch(cudaEvent_t taps_ready_ev, int n, int64_t pos0) {
     if (!spec_ctx_ready_ || spec_ctx_in_flight_ || ctx_pending_ || launched_ || has_deferred() || tree_mode_ ||
-        prof_ != nullptr || taps_ready_ev == nullptr || n < 1 || n > kRows || ctx_exec_[n] == nullptr) {
+        prof_ != nullptr || taps_ready_ev == nullptr || pos0 < 0 || n < 1 || n > kRows ||
+        ctx_exec_[n] == nullptr || exec_[0] == nullptr) {
         return;
     }
     const OnDevice on_device(device_);
@@ -1129,26 +1174,73 @@ void Dflash2Drafter::spec_ctx_launch(cudaEvent_t taps_ready_ev, int n, int64_t p
     }
     if (cudaEventRecord(ev_spec_ctx_done_, cs2_) != cudaSuccess) {
         (void) cudaGetLastError();
-        (void) cudaStreamSynchronize(cs2_);
-        for (int i = 0; i < n; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
+        (void) cudaStreamQuery(cs2_);
+        // Defer draining cs2_ until after Verifier::run() completes; never block inside taps_launch_cb_.
+        spec_ctx_in_flight_ = true;
+        spec_ctx_ev_valid_ = false;
+        spec_ctx_n_ = n;
+        spec_ctx_pos0_ = pos0;
+        spec_ctx_epoch_ = epoch_;
         return;
     }
     (void) cudaStreamQuery(cs2_);
     spec_ctx_in_flight_ = true;
+    spec_ctx_ev_valid_ = true;
     spec_ctx_n_ = n;
     spec_ctx_pos0_ = pos0;
     spec_ctx_epoch_ = epoch_;
 }
 
-void Dflash2Drafter::spec_ctx_cancel() {
+void Dflash2Drafter::spec_ctx_cancel_impl(int timeout_ms, cudaStream_t extra_drain) {
     if (!spec_ctx_in_flight_) return;
+    const int n = spec_ctx_n_;
+    const int64_t pos0 = spec_ctx_pos0_;
+    const bool ev_ok = spec_ctx_ev_valid_ && ev_spec_ctx_done_ != nullptr;
     spec_ctx_in_flight_ = false;
-    const OnDevice on_device(device_);
-    if (ev_spec_ctx_done_) (void) cudaEventSynchronize(ev_spec_ctx_done_);
-    else if (cs2_) (void) cudaStreamSynchronize(cs2_);
-    for (int i = 0; i < spec_ctx_n_; ++i) slot_pos_[(size_t) ((spec_ctx_pos0_ + i) % kRing)] = -1;
+    spec_ctx_ev_valid_ = false;
     spec_ctx_n_ = 0;
     spec_ctx_pos0_ = -1;
+    if (pos0 >= 0) {
+        for (int i = 0; i < n; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
+    }
+    const OnDevice on_device(device_);
+    auto wait_bounded = [&](auto query_fn) -> bool {
+        const Clock::time_point t0 = Clock::now();
+        for (;;) {
+            const cudaError_t q = query_fn();
+            if (q == cudaSuccess) return true;
+            if (q != cudaErrorNotReady) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            const double elapsed = ms_since(t0);
+            if (timeout_ms >= 0 && elapsed > timeout_ms) return false;
+            if (elapsed < 1.0) std::this_thread::yield();
+            else std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    };
+    bool drained = true;
+    if (ev_ok) {
+        drained = wait_bounded([&] { return cudaEventQuery(ev_spec_ctx_done_); });
+    } else if (cs2_ != nullptr) {
+        drained = wait_bounded([&] { return cudaStreamQuery(cs2_); });
+    }
+    if (drained && extra_drain != nullptr) {
+        drained = wait_bounded([&] { return cudaStreamQuery(extra_drain); });
+    }
+    if (!drained) {
+        spec_ctx_timed_out_ = true;
+    } else if (pos0 >= 0 && n > 0 && cs2_ != nullptr) {
+        if (clear_ring_tags_gpu(pos0, n, cs2_) == cudaSuccess) {
+            if (!wait_bounded([&] { return cudaStreamQuery(cs2_); })) spec_ctx_timed_out_ = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+    }
+}
+
+void Dflash2Drafter::spec_ctx_cancel(int timeout_ms) {
+    spec_ctx_cancel_impl(timeout_ms, nullptr);
 }
 #endif
 
@@ -1479,8 +1571,10 @@ void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
 bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::string& err) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     if (spec_ctx_in_flight_) {
-        if (taps == spec_ctx_taps_ && pos0 == spec_ctx_pos0_ && n >= 1 && n <= spec_ctx_n_ && epoch_ == spec_ctx_epoch_) {
+        if (spec_ctx_ev_valid_ && taps == spec_ctx_taps_ && pos0 == spec_ctx_pos0_ && pos0 >= 0 &&
+            n >= 1 && n <= spec_ctx_n_ && epoch_ == spec_ctx_epoch_) {
             spec_ctx_in_flight_ = false;
+            spec_ctx_ev_valid_ = false;
             const int n_spec = spec_ctx_n_;
             spec_ctx_n_ = 0;
             spec_ctx_pos0_ = -1;
@@ -1489,6 +1583,15 @@ bool Dflash2Drafter::context(const float* taps, int64_t n, int64_t pos0, std::st
                 err = std::string("dflash2: spec_ctx sync: ") + cudaGetErrorString(cudaGetLastError());
                 for (int i = 0; i < n_spec; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
                 return false;
+            }
+            if ((int) n < n_spec) {
+                const cudaError_t ce = clear_ring_tags_gpu(pos0 + n, n_spec - (int) n, cs2_);
+                if (ce != cudaSuccess || cudaStreamSynchronize(cs2_) != cudaSuccess) {
+                    err = std::string("dflash2: spec_ctx tag clear: ") +
+                          cudaGetErrorString(ce != cudaSuccess ? ce : cudaGetLastError());
+                    for (int i = 0; i < n_spec; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
+                    return false;
+                }
             }
             for (int i = (int) n; i < n_spec; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
             for (int i = 0; i < (int) n; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + i);
@@ -1637,15 +1740,15 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     const bool wide = n_new > kRows;
     bool spec_ctx_hit = false;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
+    int spec_ctx_n_hit = 0;
     if (spec_ctx_in_flight_) {
-        if (!prof_ && !wide && !tree_mode_ && taps == spec_ctx_taps_ && pos0 == spec_ctx_pos0_ &&
-            n_new >= 1 && n_new <= spec_ctx_n_ && epoch_ == spec_ctx_epoch_) {
+        const bool taps_ok = (graph_taps_ == nullptr || graph_taps_ == taps);
+        if (!prof_ && !wide && !tree_mode_ && taps_ok && spec_ctx_ev_valid_ &&
+            taps == spec_ctx_taps_ && pos0 == spec_ctx_pos0_ && pos0 >= 0 &&
+            n_new >= 1 && n_new <= spec_ctx_n_ && epoch_ == spec_ctx_epoch_ &&
+            exec_[0] != nullptr) {
             spec_ctx_hit = true;
-            spec_ctx_in_flight_ = false;
-            for (int i = n_new; i < spec_ctx_n_; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
-            for (int i = 0; i < n_new; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + i);
-            spec_ctx_n_ = 0;
-            spec_ctx_pos0_ = -1;
+            spec_ctx_n_hit = spec_ctx_n_;
         } else {
             spec_ctx_cancel();
         }
@@ -1676,7 +1779,7 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (!wide) log_stage(pos0, n_new);
+    if (!wide && !spec_ctx_hit) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
     if (prof_) {   // the same round without its graph, an event after every stage
         cudaStreamSynchronize(cs_);
@@ -1689,12 +1792,39 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
         prof_collect();
     } else {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-        if (spec_ctx_hit && cudaStreamWaitEvent(cs_, ev_spec_ctx_done_, 0) != cudaSuccess) {
-            err = std::string("dflash2 draft: spec_ctx wait: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
-        }
+        if (spec_ctx_hit) {
+            bool cleared_on_cs = false;
+            auto fail_spec = [&](const char* stage, cudaError_t ce) -> bool {
+                err = std::string("dflash2 draft: ") + stage + ": " + cudaGetErrorString(ce);
+                pend_pos0_ = -1;
+                spec_ctx_cancel_impl(5000, cleared_on_cs ? cs_ : nullptr);
+                return false;
+            };
+            cudaError_t ce = cudaStreamWaitEvent(cs_, ev_spec_ctx_done_, 0);
+            if (ce != cudaSuccess) return fail_spec("spec_ctx wait", ce);
+            if (n_new < spec_ctx_n_hit) {
+                ce = clear_ring_tags_gpu(pos0 + n_new, spec_ctx_n_hit - n_new, cs_);
+                if (ce != cudaSuccess) return fail_spec("spec_ctx tag clear", ce);
+                cleared_on_cs = true;
+            }
+            ce = cudaGraphLaunch(ex, cs_);
+            if (ce != cudaSuccess) return fail_spec("graph launch", ce);
+            spec_ctx_in_flight_ = false;
+            spec_ctx_ev_valid_ = false;
+            spec_ctx_n_ = 0;
+            spec_ctx_pos0_ = -1;
+            for (int i = n_new; i < spec_ctx_n_hit; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = -1;
+            for (int i = 0; i < n_new; ++i) slot_pos_[(size_t) ((pos0 + i) % kRing)] = ((int64_t) epoch_ << 32) | (pos0 + i);
+            log_stage(pos0, n_new);
+        } else
 #endif
-        if (cudaGraphLaunch(ex, cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
+        {
+            if (cudaGraphLaunch(ex, cs_) != cudaSuccess) {
+                pend_pos0_ = -1;
+                err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
+        }
     }
     if (timing_) cudaEventRecord(ev_b_, cs_);
     (void) cudaStreamQuery(cs_);

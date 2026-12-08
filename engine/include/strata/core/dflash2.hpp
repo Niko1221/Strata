@@ -149,14 +149,15 @@ public:
     bool prepare(const float* taps_dev, std::string& err);
 
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    /// Opt-in A1 (STRATA_DF2_OVERLAP_CTX=1): pre-capture context-only CUDA graphs ctx_exec_[1..kRows] on cs2_
+    /// Opt-in (STRATA_DF2_OVERLAP_CTX=1): pre-capture context-only CUDA graphs ctx_exec_[1..kRows] on cs2_
     /// so speculative context updates can overlap the target's lm_head via an external taps_ready event.
     bool prepare_spec_ctx(const float* taps_dev, std::string& err);
     /// Queue speculative context update for `n` rows at `pos0` on cs2_, waiting on `taps_ready_ev` before running ctx_exec_[n].
     void spec_ctx_launch(cudaEvent_t taps_ready_ev, int n, int64_t pos0);
-    /// Synchronize and discard any in-flight speculative context update (must run before tap_dev_ is overwritten on error/EOS/fallback).
-    void spec_ctx_cancel();
+    /// Synchronize (bounded by timeout_ms) and discard any in-flight speculative context update, invalidating host and GPU ring tags.
+    void spec_ctx_cancel(int timeout_ms = 5000);
     bool spec_ctx_ready() const { return spec_ctx_ready_; }
+    bool spec_ctx_in_flight() const { return spec_ctx_in_flight_; }
 #endif
 
     /// The most drafts a window will use (the engine's widest window - 1, 1..kDrafts; default kDrafts).  The head, the top-k and the selector's walk run for that
@@ -198,6 +199,8 @@ private:
     bool capture(int n, const float* taps, std::string& err);
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
     bool capture_spec_ctx(int n, const float* taps, std::string& err);
+    cudaError_t clear_ring_tags_gpu(int64_t pos0, int count, cudaStream_t cs);
+    void spec_ctx_cancel_impl(int timeout_ms, cudaStream_t extra_drain);
 #endif
     bool alloc(std::string& err);
     struct Prof;
@@ -302,7 +305,7 @@ private:
     void invalidate_ring();                    ///< a new epoch: every slot is stale, the shadow forgets them
     bool record_kv(int n, cudaStream_t cs, const uint8_t* xq, const float* xd, const int32_t* pos, std::string& err,
                    const int32_t* epoch_dev = nullptr);
-    // Opt-in A2.1 (STRATA_DF2_KV_FUSE=1) & A2.3 (STRATA_DF2_ATTN_SPLIT=1) device state
+    // Opt-in STRATA_DF2_KV_FUSE=1 and STRATA_DF2_ATTN_SPLIT=1 device state
     int attn_chunks_ = kernels::kDf2MaxChunks;
     bool kv_fuse_ = false;
     bool kv_fuse_q4_ = false;
@@ -310,7 +313,7 @@ private:
     float* kc_all_ = nullptr;
     float* vc_all_ = nullptr;
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL) && defined(CUDART_VERSION) && CUDART_VERSION >= 11010
-    // Opt-in A1 (STRATA_DF2_OVERLAP_CTX=1) speculative context overlap state
+    // Opt-in STRATA_DF2_OVERLAP_CTX=1 speculative context overlap state
     cudaGraphExec_t ctx_exec_[kRows + 1] = {};
     int32_t* d_ctx_meta_ = nullptr;
     int32_t* h_ctx_meta_ = nullptr;
@@ -319,6 +322,8 @@ private:
     const float* spec_ctx_taps_ = nullptr;
     bool spec_ctx_ready_ = false;
     bool spec_ctx_in_flight_ = false;
+    bool spec_ctx_ev_valid_ = false;
+    bool spec_ctx_timed_out_ = false;
     int spec_ctx_n_ = 0;
     int64_t spec_ctx_pos0_ = -1;
     int32_t spec_ctx_epoch_ = 0;
