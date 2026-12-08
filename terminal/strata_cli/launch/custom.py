@@ -95,8 +95,8 @@ def entries(catalog: Any) -> list[dict]:
     return sorted(found.values(), key=lambda e: e["id"])
 
 
-def find(catalog: Any, name: str) -> dict | None:
-    """The custom build a person named: its id (strata-<id>.json or just the id), or its display name, in any letter case."""
+def find(catalog: Any, name: str, *, family: str | None = None) -> dict | None:
+    """Find a custom build by id (strata-<id>.json or just the id) or display name, within the given family when set."""
     want = str(name or "").strip()
     if want.lower().startswith("strata-"):
         want = want[len("strata-"):]
@@ -104,6 +104,8 @@ def find(catalog: Any, name: str) -> dict | None:
         want = want[:-5]
     low = want.lower()
     items = entries(catalog)
+    if family is not None:
+        items = [e for e in items if e["base_family"] == family]
     return next((e for e in items if e["id"].lower() == low), None) or next((e for e in items if e["display_name"].lower() == low), None)
 
 

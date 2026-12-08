@@ -340,7 +340,7 @@ def settings_from_args(a: argparse.Namespace, catalog=None) -> tuple[S.LaunchSet
         if catalog is None:
             raise ValueError("The model list is not available in this Terminal; run it from the full Terminal install.")
         from strata_cli.launch import custom
-        found = custom.find(catalog, a.model)                       # one of the person's own builds, by its id or the name they gave it
+        found = custom.find(catalog, a.model, family=a.family)      # one of the person's own builds, by its id or the name they gave it
         if found is not None:
             custom.use_installed(s, found)
         else:
