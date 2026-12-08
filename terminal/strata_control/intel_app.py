@@ -81,7 +81,47 @@ QWEN_SYCL_WINDOWS_PACKS = {"IQ1_M": True, "IQ2_XS": False, "IQ3_S": False}
 QWEN_SYCL_WINDOWS_FAMILIES = ("qwen", "coder")
 
 
-def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None) -> bool:
+#: The Intel card's architecture by PCI device id, as the Windows SYCL packages name it (the feed's `archs`: bmg-g31 = Arc Pro B70 / B65, bmg-g21 = B580 / B570 / B50 / B60, acm-g10 / acm-g11 = the A-series; INTEL_ARC of
+#: strata_cli/launch/catalog.py lists the same ids).  Any other Intel display adapter (a processor's graphics, a part this table does not know) is "intel-other".  Control 0.1.78 (the Intel engine update): the Windows
+#: SYCL packages are built ahead of time for bmg-g31 only (no SPIR-V fallback), so Windows Intel Qwen4 and a Windows SYCL package of 0.1.78 or newer need one of these cards (engine_fit_reasons, route_here).
+INTEL_DEVICE_ARCH = {0xe223: "bmg-g31", 0xe222: "bmg-g31",
+                     0xe20b: "bmg-g21", 0xe20c: "bmg-g21", 0xe212: "bmg-g21", 0xe221: "bmg-g21", 0xe211: "bmg-g21",
+                     0x56a0: "acm-g10", 0x56a1: "acm-g10", 0x56a2: "acm-g10", 0x5690: "acm-g10", 0x56a5: "acm-g11", 0x56a6: "acm-g11"}
+
+
+def intel_arch_of(device) -> str:
+    """The architecture token of an Intel display adapter's PCI device id (int or "0xe223"): see INTEL_DEVICE_ARCH.  Never raises."""
+    try:
+        did = device if isinstance(device, int) else int(str(device), 16)
+    except (TypeError, ValueError):
+        return "intel-other"
+    if did in INTEL_DEVICE_ARCH:
+        return INTEL_DEVICE_ARCH[did]
+    if 0xe200 <= did <= 0xe2ff:
+        return "bmg-g21"                                       # an unknown Battlemage id: not the G31 the package is built for
+    if 0x5690 <= did <= 0x56c1:
+        return "acm-g10"
+    return "intel-other"
+
+
+def windows_intel_archs(adapters=None) -> list[str]:
+    """The architecture tokens of every Intel (vendor 8086) display adapter of this Windows PC, in adapter order, duplicates kept out; [] when there is none or the probe fails.  `adapters`: a mocked list (tests)."""
+    try:
+        if adapters is None:
+            from strata_control import engine_component as ec
+            adapters = ec.windows_display_adapters()
+        out: list[str] = []
+        for ad in adapters:
+            if str(ad.get("vendor")) == "8086":
+                arch = intel_arch_of(ad.get("device"))
+                if arch not in out:
+                    out.append(arch)
+        return out
+    except Exception:                                          # noqa: BLE001
+        return []
+
+
+def route_here(kind: str, platform: str | None = None, model: str | None = None, family: str | None = None, adapters=None) -> bool:
     """Can the Intel Arc route of this model family (`kind`: "ling32", "inkling", "hy4", "qwen") run on this PC: Linux yes; Windows by the family's switch; a Mac never.  Never raises."""
     plat = platform or sys.platform
     if plat.startswith("linux"):
@@ -90,6 +130,8 @@ def route_here(kind: str, platform: str | None = None, model: str | None = None,
         return False
     try:
         if kind == "qwen" and model and (str(model) not in QWEN_SYCL_WINDOWS_PACKS or (family and str(family) not in QWEN_SYCL_WINDOWS_FAMILIES)):     # Windows: the packs QFN-B70 gated, no others
+            return False
+        if kind == "qwen4" and "bmg-g31" not in windows_intel_archs(adapters):          # Windows Qwen4 runs on the engine built for bmg-g31 (B70 / B65) only: any other Intel card sees what 0.2.29 said
             return False
         from strata_control import ling32_family
         return {"ling32": bool(ling32_family.sycl_available()), "inkling": bool(INKLING_SYCL_WINDOWS_SHIPPED), "hy4": bool(HY4_SYCL_WINDOWS_SHIPPED),
