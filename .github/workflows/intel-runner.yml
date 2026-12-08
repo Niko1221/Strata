@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx, qwen4-0178-ggufdbg, qwen4-0178-live, qwen4-0178-control, qwen4-0178-control-live, qwen4-0178-control-new, qwen4-0178-optA]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx, qwen4-0178-ggufdbg, qwen4-0178-live, qwen4-0178-control, qwen4-0178-control-live, qwen4-0178-control-new, qwen4-0178-optA, qwen4-0178-pub]
   push:
     branches: [ci/intel-runner]
 
@@ -709,6 +709,38 @@ jobs:
       - name: Cleanup (temp and build trees; the caches stay)
         if: always()
         run: rm -rf "$RUNNER_TEMP/r0178o" "$PWD/out-port-sycl-linux" "$PWD/engine/build-sycl-port-linux" || true
+
+  qwen4-0178-pub:
+    name: "Intel Linux post-publish: the PUBLIC Control 0.1.77 -> 0.1.78 -> AOT engine 0.1.78 (real feed, sandboxed home), then chat answers"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'qwen4-0178-pub' }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 120
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: "Public assets only, update path and chat answers"
+        timeout-minutes: 100
+        run: |
+          set +e
+          mkdir -p "$RUNNER_TEMP/r0178pub/results"
+          bash .github/ci/intel0178/pub_check.sh "$RUNNER_TEMP/r0178pub/results" 2>&1 | tee "$RUNNER_TEMP/r0178pub/results/pub-check.log"
+          exit ${PIPESTATUS[0]}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sycl-linux-pub-0.1.78
+          path: ${{ runner.temp }}/r0178pub/results
+          retention-days: 14
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/r0178pub" "$RUNNER_TEMP/pub0178" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
