@@ -92,6 +92,26 @@ test('Tools: the person\'s own tools are checked in plain words and saved with t
   } finally { cleanup(dir); }
 });
 
+test('Tools: a tool server carries environment variables through to the agent', () => {
+  const dir = tmp();
+  try {
+    const { tools } = make(dir);
+    assert.throws(() => tools.addCustom({ name: 'Meshy', about: 'a', kind: 'server', address: 'node', args: ['s.js'], env: { 'bad name': 'x' } }), /environment variable name/);
+    const v = tools.addCustom({ name: 'Meshy', about: 'Generate assets.', kind: 'server', address: 'node', args: ['s.js'], env: { MESHY_API_KEY: 'msy_test', WORD_ENABLE_WRITE: 1 } });
+    assert.deepEqual(v.custom[0].env, { MESHY_API_KEY: 'msy_test', WORD_ENABLE_WRITE: '1' }, 'the edit form sees them');
+    const p = tools.profileView();
+    assert.deepEqual(p.servers['custom-meshy'], { command: 'node', args: ['s.js'], timeoutSec: 120, env: { MESHY_API_KEY: 'msy_test', WORD_ENABLE_WRITE: '1' } });
+    // The form may send rows of {name, value}; an edit that does not send env keeps what the tool had.
+    const v2 = tools.editCustom('meshy', { name: 'Meshy', about: 'Generate assets.', kind: 'server', address: 'node', args: ['s.js'], env: [{ name: 'OTHER_KEY', value: 'abc' }] });
+    assert.deepEqual(v2.custom[0].env, { OTHER_KEY: 'abc' });
+    const v3 = tools.editCustom('meshy', { name: 'Meshy', about: 'Renamed.', kind: 'server', address: 'node' });
+    assert.deepEqual(v3.custom[0].env, { OTHER_KEY: 'abc' }, 'an edit without env keeps it');
+    // What was saved by hand is cleaned the same way on load.
+    const dirty = make(dir, { custom: [{ id: 'x', name: 'X', about: 'a', kind: 'server', enabled: true, address: 'node', args: [], env: { GOOD_KEY: 'g', 'bad key': 'b', OTHER: 5 } }] });
+    assert.deepEqual(dirty.tools.profileView().servers['custom-x'].env, { GOOD_KEY: 'g', OTHER: '5' });
+  } finally { cleanup(dir); }
+});
+
 // ---------------------------------------------------------------------------------------------- what the agent gets
 
 const entriesOf = profile => JSON.parse(profile.patch.split('\n').slice(1).join('\n'));
