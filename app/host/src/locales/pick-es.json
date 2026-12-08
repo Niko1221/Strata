@@ -14,5 +14,6 @@
  "vp14": "Ocupa aproximadamente",
  "vp15": "Nada. Cabe en la memoria.",
  "vp16": "Leyendo del SSD ahora: {0}",
- "vp17": "Esta versión ocuparía aproximadamente {0} de memoria gráfica y {1} de RAM."
+ "vp17": "Esta versión ocuparía aproximadamente {0} de memoria gráfica y {1} de RAM.",
+ "vp18": "{0} en Hugging Face"
 }
