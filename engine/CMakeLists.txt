@@ -733,6 +733,7 @@ if(STRATA_BUILD_TESTS)
   if(UNIX)
     add_executable(kv_lazy_test tests/core/kv_lazy_test.cpp)
     target_include_directories(kv_lazy_test PRIVATE include)
+    target_link_libraries(kv_lazy_test PRIVATE Threads::Threads)
     add_test(NAME kv_lazy_test COMMAND kv_lazy_test)
   endif()
 

@@ -305,10 +305,7 @@ __device__ __forceinline__ T ld_ro(const T* p) {
 
 __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
-    return v;
+    return __ldcs(p);
 #else
     return *p;
 #endif
@@ -316,8 +313,7 @@ __device__ __forceinline__ uint4 ld_cs_u4(const uint4* p) {
 
 __device__ __forceinline__ void st_cs_u4(uint4* p, uint4 v) {
 #if defined(__CUDA_ARCH__) && !defined(__HIP_DEVICE_COMPILE__)
-    asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
-                 :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w));
+    __stcs(p, v);
 #else
     *p = v;
 #endif
@@ -362,7 +358,8 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
     __syncthreads();
 
     int lookups = 0;
-    const bool fast_vec4 = (page_shift == 2) && ((cap & 3) == 0) && (((uintptr_t) ids & 15u) == 0);
+    // Per-row 16-byte alignment peeling enables 128-bit int4 vectorized lookups for ANY cap (including production cap=2051).
+    const bool fast_vec4 = (page_shift == 2) && (((uintptr_t) ids & 3u) == 0);
     if (fast_vec4) {
         const int w0 = ld_ro(steps + kStepWidth);
         bool same_w = (w0 > 0);
@@ -370,72 +367,85 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
             if (ld_ro(steps + q * kStepCount + kStepWidth) != w0) same_w = false;
         }
         if (same_w) {
-            const int n4 = w0 >> 2;
-            const int rem = w0 & 3;
-            if (n4 > 0) {
-                int n4_shift = -1;
-                if ((n4 & (n4 - 1)) == 0) {
-                    int t = n4;
-                    n4_shift = 0;
-                    while (t > 1) { t >>= 1; ++n4_shift; }
+            const int stride4 = (w0 + 3) >> 2;
+            int s4_shift = -1;
+            if ((stride4 & (stride4 - 1)) == 0) {
+                int t = stride4;
+                s4_shift = 0;
+                while (t > 1) { t >>= 1; ++s4_shift; }
+            }
+            const int s4_mask = stride4 - 1;
+            const int total4 = n_q * stride4;
+            for (int idx = threadIdx.x; idx < total4; idx += RT) {
+                const int q = (s4_shift >= 0) ? (idx >> s4_shift) : (idx / stride4);
+                const int j = (s4_shift >= 0) ? (idx & s4_mask) : (idx - q * stride4);
+                const int32_t* qi = ids + (long long) q * cap;
+                const int head = (int) ((-(reinterpret_cast<uintptr_t>(qi) >> 2)) & 3u);
+                if (j == 0 && head > 0) {
+                    const int hend = head < w0 ? head : w0;
+                    int prev_b = -1;
+                    for (int i = 0; i < hend; ++i) {
+                        const int b = ld_ro(qi + i) >> 2;
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                    }
                 }
-                const int n4_mask = n4 - 1;
-                const int total4 = n_q * n4;
-                for (int idx = threadIdx.x; idx < total4; idx += RT) {
-                    const int q = (n4_shift >= 0) ? (idx >> n4_shift) : (idx / n4);
-                    const int j = (n4_shift >= 0) ? (idx & n4_mask) : (idx - q * n4);
-                    const int32_t* qi = ids + (long long) q * cap;
-                    const int4 v = ld_ro(reinterpret_cast<const int4*>(qi) + j);
-                    const int b0 = v.x >> 2;
-                    const int b3 = v.w >> 2;
-                    const int prev_b = (j > 0) ? (ld_ro(qi + (j << 2) - 1) >> 2) : -1;
-                    if (b0 == b3) {
+                const int base = head + (j << 2);
+                if (base + 3 < w0) {
+                    const int4 v = ld_ro(reinterpret_cast<const int4*>(qi + base));
+                    const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
+                    const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                    if (b0 == b1 && b1 == b2 && b2 == b3) {
                         if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
                     } else {
-                        const int b1 = v.y >> 2, b2 = v.z >> 2;
                         if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
                         if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
                         if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
                         if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
                     }
-                }
-            }
-            if (rem > 0) {
-                const int base_i = n4 << 2;
-                const int tail_tot = n_q * rem;
-                for (int idx = threadIdx.x; idx < tail_tot; idx += RT) {
-                    const int q = idx / rem;
-                    const int i = base_i + (idx - q * rem);
-                    const int32_t* qi = ids + (long long) q * cap;
-                    const int b = ld_ro(qi + i) >> 2;
-                    if (i == 0 || (ld_ro(qi + i - 1) >> 2) != b) {
-                        ++lookups;
-                        probe_block_fast(m, b, epoch, s_nmiss);
+                } else if (base < w0) {
+                    int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                    for (int i = base; i < w0; ++i) {
+                        const int b = ld_ro(qi + i) >> 2;
+                        if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
                     }
                 }
             }
         } else {
             for (int q = 0; q < n_q; ++q) {
                 const int width = ld_ro(steps + q * kStepCount + kStepWidth);
+                if (width <= 0) continue;
                 const int32_t* qi = ids + (long long) q * cap;
-                const int n4 = width >> 2;
-                for (int j = threadIdx.x; j < n4; j += RT) {
-                    const int4 v = ld_ro(reinterpret_cast<const int4*>(qi) + j);
-                    const int b0 = v.x >> 2, b3 = v.w >> 2;
-                    const int prev_b = (j > 0) ? (ld_ro(qi + (j << 2) - 1) >> 2) : -1;
-                    if (b0 == b3) {
-                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
-                    } else {
-                        const int b1 = v.y >> 2, b2 = v.z >> 2;
-                        if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
-                        if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
-                        if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
-                        if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                const int head = (int) ((-(reinterpret_cast<uintptr_t>(qi) >> 2)) & 3u);
+                const int stride4 = (width + 3) >> 2;
+                for (int j = threadIdx.x; j < stride4; j += RT) {
+                    if (j == 0 && head > 0) {
+                        const int hend = head < width ? head : width;
+                        int prev_b = -1;
+                        for (int i = 0; i < hend; ++i) {
+                            const int b = ld_ro(qi + i) >> 2;
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        }
                     }
-                }
-                for (int i = (n4 << 2) + threadIdx.x; i < width; i += RT) {
-                    const int b = ld_ro(qi + i) >> 2;
-                    if (i == 0 || (ld_ro(qi + i - 1) >> 2) != b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); }
+                    const int base = head + (j << 2);
+                    if (base + 3 < width) {
+                        const int4 v = ld_ro(reinterpret_cast<const int4*>(qi + base));
+                        const int b0 = v.x >> 2, b1 = v.y >> 2, b2 = v.z >> 2, b3 = v.w >> 2;
+                        const int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                        if (b0 == b1 && b1 == b2 && b2 == b3) {
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                        } else {
+                            if (b0 != prev_b) { ++lookups; probe_block_fast(m, b0, epoch, s_nmiss); }
+                            if (b1 != b0)     { ++lookups; probe_block_fast(m, b1, epoch, s_nmiss); }
+                            if (b2 != b1)     { ++lookups; probe_block_fast(m, b2, epoch, s_nmiss); }
+                            if (b3 != b2)     { ++lookups; probe_block_fast(m, b3, epoch, s_nmiss); }
+                        }
+                    } else if (base < width) {
+                        int prev_b = (base > 0) ? (ld_ro(qi + base - 1) >> 2) : -1;
+                        for (int i = base; i < width; ++i) {
+                            const int b = ld_ro(qi + i) >> 2;
+                            if (b != prev_b) { ++lookups; probe_block_fast(m, b, epoch, s_nmiss); prev_b = b; }
+                        }
+                    }
                 }
             }
         }
@@ -443,6 +453,7 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
         const bool pow2 = (page_shift >= 0);
         for (int q = 0; q < n_q; ++q) {
             const int width = ld_ro(steps + q * kStepCount + kStepWidth);
+            if (width <= 0) continue;
             const int32_t* qi = ids + (long long) q * cap;
             for (int i = threadIdx.x; i < width; i += RT) {
                 const int id = ld_ro(qi + i);
@@ -480,6 +491,8 @@ __device__ __forceinline__ void resolve_body_fast(KvStreamMap m, const int32_t* 
         }
         return;
     }
+    // Fence warp 0's read of warp_sums[0..31] above before warps 1..31 overwrite warp_sums in block_scan.
+    __syncthreads();
 
     const int n = (int) m.n_slots;
     int hand = m.ctl[1], got = 0;
