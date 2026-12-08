@@ -249,11 +249,8 @@ bool supported(const sycl::queue& queue) {
     if (const char* force = std::getenv("STRATA_SYCL_BMG_ROUTED_EXPERTS"); force != nullptr && force[0] != '\0') {
         return force[0] != '0';
     }
-#if defined(STRATA_SYCL_TLA_AOT)
+    // A runtime device check, not the build: the Windows AOT package (bmg-g31) and the Linux JIT package (SPIR-V) answer the same: G31 on, G21 off unless =1 (INT-0178, REVIEW-INTEL F6).
     return !strata::intel_gpu_bmg_g21(dev);
-#else
-    return false;
-#endif
 }
 
 bool run(sycl::queue& q, const uint16_t* x, const uint16_t* w, uint16_t* h, int rows) {

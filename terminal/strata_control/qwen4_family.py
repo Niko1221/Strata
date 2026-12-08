@@ -108,6 +108,8 @@ def gsq_hidden(build, backend=None, components=None) -> str | None:
         return f"{GGUF_QUANTS[build]['title']} is not offered on {_BACKEND_WORDS.get(be, be)}: its engine has no kernels for these files' expert types yet"
     if app_too_old("gsq_rco"):                               # the 0.2.28 app: Terminal only (APP_FEATURE_MIN)
         return f"GSQ-RCO builds need Strata app {APP_FEATURE_MIN['gsq_rco']} or newer"
+    if build == "GSQ-RCO-Q2_K_XL" and app_too_old("gsq_rco_q2kxl"):          # the 0.2.29 app does not know this build (its tables name three GSQ-RCO builds): Terminal only until app 0.2.30
+        return f"GSQ-RCO-Q2_K_XL needs Strata app {APP_FEATURE_MIN['gsq_rco_q2kxl']} or newer"
     try:
         version = installed_engine_version(components)
         from strata_control import engine_component as ec
@@ -319,7 +321,7 @@ def engine_declares(flag: str, components=None) -> bool:
 #: APP FEATURES BY APP VERSION: the Strata app (STRATA_APP_VERSION, which the desktop shell passes to the host and through it to Control) that shows a feature right.  0.1.76 ships
 #: to the 0.2.28 app without an app update (owner 12-07: "GSQ-RCO via the Terminal now, in the app with the next app release"): that app lists GSQ-RCO under its raw name, shows
 #: Drafting "Off" while the draft layer runs and offers no Loop for it.  The next app shows them with no Control change.
-APP_FEATURE_MIN = {"gsq_rco": "0.2.29"}
+APP_FEATURE_MIN = {"gsq_rco": "0.2.29", "gsq_rco_q2kxl": "0.2.30"}          # gsq_rco_q2kxl: GSQ-RCO-Q2_K_XL (Intel Arc, Control 0.1.78) is in the app tables from 0.2.30; the 0.2.29 app never lists it, the Terminal does
 
 
 def app_too_old(feature: str, environ=None) -> str | None:
@@ -897,10 +899,10 @@ BUILD_ABOUT = {
     "UD-Q5_K_XL": "Unsloth's UD-Q5_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q6_K_XL": "Unsloth's UD-Q6_K_XL GGUF of the model (community-supported); prepared for the engine at install",
     "UD-Q8_K_XL": "Unsloth's UD-Q8_K_XL GGUF of the model (community-supported); prepared for the engine at install",
-    "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 8 to 16 GB cards; has its own Dec-7 draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ2_S": "ISTA-DASLab's GSQ-RCO IQ2_S GGUF of the model, 2.75 bits per weight (community-supported): the smallest, for 16 GB cards; has its own draft layer; prepared for the engine at install",
     "GSQ-RCO-Q2_K_XL": "ISTA-DASLab's GSQ-RCO Q2_K_XL GGUF of the model, 3.00 bits per weight (community-supported): compact K-quant mix for 12 to 16 GB cards; has its own Dec-7 draft layer; prepared for the engine at install",
-    "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own Dec-7 draft layer; prepared for the engine at install",
-    "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own Dec-7 draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ3_XXS": "ISTA-DASLab's GSQ-RCO IQ3_XXS GGUF of the model, 3.25 bits per weight (community-supported): the best quality of ISTA's small builds; has its own draft layer; prepared for the engine at install",
+    "GSQ-RCO-IQ3_S": "ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, 3.50 bits per weight (community-supported): the largest of ISTA's builds, for 24 GB cards or more; has its own draft layer; prepared for the engine at install",
     "Compact": "the smallest build: for a 12 to 16 GB graphics card, or a Mac or PC with limited memory",
     "Balanced": "the middle build: for a 24 GB graphics card",
     "Ultra": "the best quality: for a card of 32 GB or more",
@@ -948,7 +950,7 @@ GGUF_QUANTS = {
     #   backends                  where the engine takes the file's types (qwen4_intake.BACKEND_LISTS: cuda, hip and sycl (the SYCL port got the IQ2 / IQ1_S kernels of these files in 0.1.78); metal lacks IQ2_XXS/IQ2_XS/IQ2_S down and IQ1_S gate/up)
     #   ple_extra                 more PLE tables the engine reads for this build (ISTA's recommended BF16 table, 40.96 GB; Strata downloads the Q8_0 one)
     # trunk_view / pack / mtp_bytes are MEASURED on the R9700 box (lane ISTA real check, 2026-12-07: trunk views 12,899,605,824 / 15,051,128,128 B, pack 1.8 GB, drafter runtime 497 MB on disk and 545-576 MiB of VRAM); top1 / kl are not measured.
-    "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own Dec-7 draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
+    "GSQ-RCO-IQ2_S": {"title": "GSQ-RCO-IQ2_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's smallest, 2.75 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 14.0, "extra_gb": 15.5,
                       "trunk_view": 12_899_605_824, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 2.75,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                       "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",
@@ -973,7 +975,7 @@ GGUF_QUANTS = {
     # GSQ-RCO-IQ3_S (ISTA's largest build, 3.50 bpw): gate/up IQ3_S 27, IQ3_XXS 7, IQ2_XXS 2, IQ2_S 2, IQ2_XS 1, IQ1_M 1; down IQ3_S 37, IQ3_XXS 2, IQ2_S 1; output Q6_K; no IQ1_S.  Every type is one of the
     # IQ2_S / IQ3_XXS files' (no new type pair for the kernels).  trunk_view = the header's trunk data 16,116,150,784 B + 11,012,928 B of header (as for the other two: an estimate until the first install measures it);
     # vram_min_gib / extra_gb scale from the IQ3_XXS measurement (15.2 GiB engine VRAM with all 10,240 experts; IQ3_S holds about 1.1 GiB more expert bytes).
-    "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own Dec-7 draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
+    "GSQ-RCO-IQ3_S": {"title": "GSQ-RCO-IQ3_S (ISTA-DASLab GGUF)", "hint": "ISTA-DASLab's 3.50 bits per weight, with its own draft layer", "top1": None, "kl": None, "vram_min_gib": 18.0, "extra_gb": 19.5,
                       "trunk_view": 16_127_163_712, "pack": 1_800_000_000, "ple": "Q8_0", "bpw": 3.50,
                       "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF", "revision": "57c1c9fe6aeb68330d48cbe970f17e514896ba88", "mtp_in_file": True, "mtp_bytes": 576 * 2 ** 20,
                       "split_args": [], "run_env": {"STRATA_SPEC_COST": "1"}, "backends": ("cuda", "hip", "sycl"), "ple_extra": ("BF16",), "credit": "made with GSQ and RCO at IST Austria",

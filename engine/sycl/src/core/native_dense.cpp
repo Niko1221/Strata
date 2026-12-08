@@ -136,6 +136,9 @@ std::vector<uint8_t> q8_0_of_half16(const uint16_t* x, uint64_t n, bool is_bf16)
     return out;
 }
 bool float_as_q8_0(const strata::TensorInfo& tensor, const WeightRef& ref) {
+    // INT-0178 (REVIEW-INTEL G5): the BF16/F16 -> Q8_0 conversion at load is lossy and was on with no way back; STRATA_SYCL_DENSE_Q8=0 keeps the file's own BF16/F16 projections (the pre-0.1.78 behaviour).
+    static const bool off = [] { const char* v = std::getenv("STRATA_SYCL_DENSE_Q8"); return v != nullptr && v[0] == '0'; }();
+    if (off) return false;
     return (tensor.type == 30 || tensor.type == 1) && tensor.name != "blk.1.ple_key.weight" &&
            tensor.shape.size() == 2 && !ref.quantized() &&
            (ref.kind == WeightKind::Bf16InF32 || ref.kind == WeightKind::F16InF32 || ref.kind == WeightKind::Verbatim) &&

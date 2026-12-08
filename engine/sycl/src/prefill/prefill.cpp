@@ -68,6 +68,18 @@
 #ifndef STRATA_SYCL_NO_ONEMKL
 #include <oneapi/mkl.hpp>   // SYCL port: the QSA block scores as GEMM tiles
 #endif
+#include <atomic>
+#include <cstdio>
+// INT-0178 (REVIEW-INTEL D1): the direct Level Zero copy of an expert to its stage slot reports failure by its return values; they were discarded, so a failed copy (a source that is not USM host memory,
+// a Level Zero error) left the previous expert's bytes in the slot and the expert was computed with the wrong weights, silently.  On failure the copy is made by the queue instead (that copy is always
+// safe: it is the path STRATA_WIN_L0_DIRECT_COPY=0 takes) and one line says so, once per process.
+static void direct_l0_copy_or_queue(sycl::queue* copy_queue, void* dst, const void* src, size_t bytes) {
+    if (strata::direct_l0_memcpy(dst, src, bytes) && strata::direct_l0_sync()) return;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "strata: direct Level Zero copy failed for an expert: that copy goes through the SYCL queue (STRATA_WIN_L0_DIRECT_COPY=0 turns the direct path off)\n");
+    copy_queue->memcpy(dst, src, bytes).wait();
+}
 namespace strata::kernels {   // SYCL port, kept out of the shared headers: qsa_select.dp.cpp, qsa_decode_attn.dp.cpp
 void qsa_block_scores_reduce(const float* S, int64_t ld, int64_t b0, int64_t nb, const float* dead, const float* q_idx,
                              const int32_t* steps, int64_t nq, int64_t max_blocks, float* scores, void* stream);
@@ -3377,8 +3389,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                 if (strata::direct_l0_copy_active()) {
                     if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
                     const uint8_t* src_ptr = en.job < 0 ? en.blob : m.stager->wait(en.job);
-                    strata::direct_l0_memcpy(m.stage_dev[sl], src_ptr, bytes);
-                    strata::direct_l0_sync();
+                    direct_l0_copy_or_queue(m.copy, m.stage_dev[sl], src_ptr, bytes);
                     if (en.job < 0) ++stats_.experts_dma;
                     else m.stager->completed_direct(en.job);
                 } else {
@@ -3440,8 +3451,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                     if (strata::direct_l0_copy_active()) {
                         if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
                         const uint8_t* src_ptr = en.job < 0 ? en.blob : m.stager->wait(en.job);
-                        strata::direct_l0_memcpy(m.stage_dev[sl], src_ptr, bytes);
-                        strata::direct_l0_sync();
+                        direct_l0_copy_or_queue(m.copy, m.stage_dev[sl], src_ptr, bytes);
                         if (en.job < 0) ++iss_dma;
                         else m.stager->completed_direct(en.job);
                     } else {
@@ -4906,8 +4916,7 @@ bool Prefill::run_impl(const int64_t *tokens, int64_t n, int64_t pos0,
                             const size_t bytes = size_t(lay.blob_bytes(l));
                             if (l0_direct) {
                                 if (m.stage_live[sl]) m.used[m.used_of[sl]]->wait();
-                                strata::direct_l0_memcpy(m.stage_dev[sl], source, bytes);
-                                strata::direct_l0_sync();
+                                direct_l0_copy_or_queue(m.copy, m.stage_dev[sl], source, bytes);
                                 if (pinned) ++stats_.experts_dma;
                                 else m.stager->completed_direct(job_of[j]);
                             } else {

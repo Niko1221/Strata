@@ -579,8 +579,35 @@ MTP_AUTO_OFF_CARDS: dict = {}
 MTP_AUTO_OFF_BUILDS: dict = {"Ultra": "its experts do not all fit this card, and plain decoding is the faster start there"}
 
 
+#: Intel Arc (sycl) has its own Auto rule (REVIEW-INTEL B1, coordinator 2026-12-08).  The measured numbers (HANDOFF 5.3 / 5.4): UD-Q4_K_XL on a B70 with the Dec-7 head 86.7 tok/s against 216.6 plain (acceptance 33%),
+#: Compact on an 8 GB A750 3.12 against 9.45, Ultra on a B70 at 16K a lossless MISMATCH; the GSQ-RCO builds (the draft layer sits in the file, acceptance 88-93%) and Compact / Balanced on a card that holds the whole
+#: build WITH the drafter are the cases that gain.  So on Intel Auto = the draft layer only for a GSQ-RCO build or Compact / Balanced AND a discrete card of at least the whole build's fit number
+#: (vram_need_gib(build, DEFAULT_CONTEXT, mtp=True) for a tier; the quant's vram_min_gib for a GSQ-RCO build); everything else (every UD build, Ultra, a card that does not hold it, a shared-memory iGPU, a card
+#: that cannot be read) is plain + lookup (`--spec 2`).  `--mtp on` / Drafting MTP / DFlash2 by name always start the drafter.
+SYCL_AUTO_PLAIN_WHY = "plain decoding with lookup is the faster start for this build on this Intel Arc card"
+SYCL_AUTO_MTP_TIERS = ("Compact", "Balanced")
+
+
+def sycl_auto_mtp_need_gib(build) -> float | None:
+    """The video memory (GiB) an Intel Arc card must have for Auto to start the draft layer for this build, None when Auto never does (UD builds, Ultra, unknown names)."""
+    if build in SYCL_AUTO_MTP_TIERS and build in BUILD_BYTES:
+        return vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8")
+    if str(build or "").startswith("GSQ-RCO-"):
+        try:
+            return gguf_vram_min_gib(build)
+        except Exception:                                  # noqa: BLE001 - a name the table does not know is not a GSQ build
+            return None
+    return None
+
+
 def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
-    """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None."""
+    """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None.
+    On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build)."""
+    if str(backend or "").lower() == "sycl":
+        need = sycl_auto_mtp_need_gib(build)
+        if need is None or not vram_gib or float(vram_gib) < need:
+            return SYCL_AUTO_PLAIN_WHY
+        return None
     why = MTP_AUTO_OFF_BUILDS.get(build or "")
     if not why or str(backend or "").lower() != "cuda" or not vram_gib:
         return None
@@ -636,6 +663,8 @@ def strata_install_names(build: str, *, backend: str | None = None, vram_gib: fl
 def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> bool:
     """What `--mtp auto` (the default) comes to: True for a unified pool and for a discrete card of MTP_AUTO_MIN_VRAM_GIB or more, False below that and for a card in MTP_AUTO_OFF_CARDS.  (`build` is
     for a future per-build row: the .strata builds' sidecar is 0.35 GB and the GGUF build's 1.95 GB drafter follow the same rule today.)"""
+    if str(backend or "").lower() == "sycl":                  # Intel Arc: its own rule (mtp_auto_off_build); a shared-memory iGPU is never "fits"
+        return not unified and mtp_auto_off_card(card_name) is None and mtp_auto_off_build(build, vram_gib, backend) is None
     if unified:
         return True
     if mtp_auto_off_card(card_name) is not None or mtp_auto_off_build(build, vram_gib, backend) is not None:

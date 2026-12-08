@@ -69,10 +69,10 @@ class OfferedBuilds(unittest.TestCase):
             self.assertEqual(F.offered_builds("sycl"), tuple(F.GGUF_BUILDS) + tuple(F.BUILDS))
             self.assertEqual(F.default_build_for("sycl"), "UD-Q4_K_XL")
         with mock.patch.object(F, "engine_has_program", return_value=True), mock.patch.object(F, "installed_engine_version", lambda components=None: None):   # an installed engine that holds it: on cuda / hip as before; on Intel only with the capability flag
-            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
+            self.assertEqual(F.offered_builds("hip"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL"))
             self.assertEqual(F.offered_builds("sycl"), tuple(F.GGUF_BUILDS))
         with mock.patch.object(F, "engine_has_program", return_value=False), mock.patch.object(F, "installed_engine_version", lambda components=None: None):  # an old engine without it on cuda keeps the tiers listed (the page says it needs a newer engine)
-            self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(F.GGUF_BUILDS))
+            self.assertEqual(F.offered_builds("cuda"), tuple(F.BUILDS) + tuple(g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL"))
 
     def test_the_table_is_what_the_packaging_scripts_build(self):
         for backend, names in SCRIPTS.items():
@@ -91,7 +91,7 @@ class OfferedBuilds(unittest.TestCase):
                 if name == "intel":
                     self.assertEqual(models, list(F.GGUF_BUILDS), "only what runs without a tier-declaring port: the GGUF builds, UD-Q4_K_XL first")
                 elif rows:
-                    want = list(F.BUILDS) + [g for g in F.GGUF_BUILDS if name != "mac" or g not in F.GSQ_BUILDS]          # (a Mac never lists ISTA-DASLab's GSQ-RCO builds)
+                    want = list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (name != "mac" or g not in F.GSQ_BUILDS)]          # (a Mac never lists ISTA-DASLab's GSQ-RCO builds)
                     self.assertEqual(models, want, name)
 
     def test_the_0_2_28_app_gets_no_gsq_rco_rows_and_the_next_app_does(self):
@@ -105,7 +105,7 @@ class OfferedBuilds(unittest.TestCase):
                     rows = [f for f in s.model_table(h) if f["family"] == F.FAMILY]
                 models = [size["model"] for f in rows for size in f["sizes"]]
                 self.assertTrue(models, app)
-                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if gsq or g not in F.GSQ_BUILDS], app)
+                self.assertEqual(models, list(F.BUILDS) + [g for g in F.GGUF_BUILDS if g != "GSQ-RCO-Q2_K_XL" and (gsq or g not in F.GSQ_BUILDS)], app)
 
 
 if __name__ == "__main__":

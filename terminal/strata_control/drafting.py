@@ -1990,7 +1990,15 @@ def _host_platform() -> str:
 
 def qwen4_auto_plain(backend: str | None, model_name: str | None, vram_mib: float | None) -> bool:
     """Does Auto mean no drafter for this Qwen4 build on this card: the build is in qwen4_fit.MTP_AUTO_OFF_BUILDS (Ultra), the engine is CUDA and the card (the ONE card of the start, MiB; None = not known,
-    several cards or a shared-memory chip: not known to be short) holds less than the Control's own fit number for the whole build.  Only Auto: Drafting MTP by name always starts the drafter."""
+    several cards or a shared-memory chip: not known to be short) holds less than the Control's own fit number for the whole build.  Only Auto: Drafting MTP by name always starts the drafter.
+    Intel Arc (sycl) has its own rule (qwen4_fit.mtp_auto_off_build): plain unless the build is a GSQ-RCO build or Compact / Balanced AND the card holds it; a card not known counts as not holding it."""
+    if str(backend or "").strip().lower() == "sycl":
+        try:
+            from strata_control import qwen4_family, qwen4_fit
+            build = qwen4_family.build_of_model_name(model_name)
+            return build is not None and qwen4_fit.mtp_auto_off_build(build, float(vram_mib) / 1024.0 if vram_mib else None, "sycl") is not None
+        except Exception:                                  # noqa: BLE001
+            return False
     if not vram_mib:
         return False
     try:
