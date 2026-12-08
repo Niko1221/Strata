@@ -106,6 +106,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/core/native_head.hpp"
@@ -5429,20 +5430,23 @@ int main(int argc, char** argv) {
     if (o.kv == "q4") o.kv = "q4_0";
 #if defined(STRATA_KV_FP8)
     // --kv fp8 (lane Q4-KV, kv_fp8.hpp): the INT8 pools' layout with E4M3 bytes; the same process-wide switch every kernel reads
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" && o.kv != "fp8" &&
+        o.kv != "manifold_2b" && o.kv != "manifold_4b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, fp8, q4_0, k8v4, manifold_2b or manifold_4b\n");
         return 2;
     }
     strata::kernels::kv_set_fp8(o.kv == "fp8");
     strata::core::qsa_set_kv_int8(o.kv == "int8" || o.kv == "fp8");
 #else
-    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4") {
-        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0 or k8v4\n");
+    if (o.kv != "fp16" && o.kv != "int8" && o.kv != "q4_0" && o.kv != "k8v4" &&
+        o.kv != "manifold_2b" && o.kv != "manifold_4b") {
+        std::fprintf(stderr, "strata generate: --kv must be fp16, int8, q4_0, k8v4, manifold_2b or manifold_4b\n");
         return 2;
     }
     strata::core::qsa_set_kv_int8(o.kv == "int8");
 #endif
     strata::core::qsa_set_kv_q4(o.kv == "q4_0");   // PR #21: 4-bit codes after a Hadamard rotation (kv_q4.hpp)
+    strata::core::qsa_set_kv_manifold(o.kv == "manifold_2b" ? 2 : (o.kv == "manifold_4b" ? 4 : 0));
     // STRATA_KV_ROT=1: INT8 K/V through the Hadamard rotation --kv q4_0 already uses. Opt-in: first-token KL to
     // fp16 K/V improved on an NVFP4 pack (0.0066 -> 0.0051) but not on IQ2_XS (0.0022 -> 0.0054)
     const char* kv_rot = std::getenv("STRATA_KV_ROT");
@@ -7756,9 +7760,10 @@ int main(int argc, char** argv) {
                 const int64_t r = (std::max(kv_res, strata::core::qsa_kv_resident_min()) + s.page_size - 1) / s.page_size;
                 if (r < pages) mode = 1;
             }
-            const bool q4 = strata::core::qsa_kv_q4();
-            const bool hyb = strata::core::qsa_kv_hybrid();
-            const bool i8 = strata::core::qsa_kv_int8() && !q4;
+            const int mf = strata::core::qsa_kv_manifold();
+            const bool q4 = strata::core::qsa_kv_q4() && mf == 0;
+            const bool hyb = strata::core::qsa_kv_hybrid() && mf == 0;
+            const bool i8 = strata::core::qsa_kv_int8() && !q4 && mf == 0;
             std::vector<strata::core::QsaState> qs((size_t) g.n_qsa_layers());
             for (int64_t j = 0; j < g.n_qsa_layers(); ++j) {
                 qs[(size_t) j].max_cells = o.max_context;
@@ -7766,6 +7771,7 @@ int main(int argc, char** argv) {
                 qs[(size_t) j].n_pages = pages;
                 qs[(size_t) j].kv_int8 = i8;
                 qs[(size_t) j].kv_q4 = q4;
+                qs[(size_t) j].kv_manifold_bits = mf;
                 qs[(size_t) j].kv_hybrid = hyb;
             }
             strata::core::SessionState ss{};
@@ -25112,7 +25118,10 @@ int main(int argc, char** argv) {
                 auto kv_arrays = [&](const strata::core::QsaState& st) {
                     const bool h = st.kv_mode != 0;
                     std::vector<std::pair<const void*, int64_t>> a;
-                    if (st.kv_q4) {
+                    if (st.kv_manifold_bits != 0) {
+                        const int64_t mfb = (int64_t) strata::kernels::kv_manifold_bytes_per_head((int) qs.head_dim, st.kv_manifold_bits);
+                        a = {{h ? st.host.k_q4 : st.k_q4, mfb}, {h ? st.host.v_q4 : st.v_q4, mfb}};
+                    } else if (st.kv_q4) {
                         const int64_t q4b = (int64_t) strata::kernels::kv_q4_bytes_per_head((int) qs.head_dim);
                         a = {{h ? st.host.k_q4 : st.k_q4, q4b}, {h ? st.host.v_q4 : st.v_q4, q4b}};
                     } else if (st.kv_hybrid) {

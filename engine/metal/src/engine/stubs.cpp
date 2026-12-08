@@ -16,6 +16,7 @@
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -223,6 +224,9 @@ namespace strata::kernels { void iq_dequant_f16(int p0, const void * p1, int64_t
 namespace strata::kernels { void iq_dequant_f32(int p0, const void * p1, int64_t p2, float * p3, void * p4) { strata::metal_engine::missing("strata::kernels::iq_dequant_f32"); } }
 namespace strata::kernels { void iq_dequant_gu_f16(int p0, const void * p1, const void * p2, int64_t p3, int64_t p4, uint16_t * p5, void * p6) { strata::metal_engine::missing("strata::kernels::iq_dequant_gu_f16"); } }
 namespace strata::kernels { void iq_embed_rows(int p0, const void * p1, size_t p2, const int32_t * p3, int64_t p4, int64_t p5, float * p6, void * p7) { strata::metal_engine::missing("strata::kernels::iq_embed_rows"); } }
+namespace strata::kernels { void kv_append_manifold(uint8_t * p0, uint8_t * p1, const int32_t * p2, int64_t p3, int64_t p4, const float * p5, const float * p6, int p7, const QsaShapes & p8, void * p9, const KvHostPools * p10, const KvHostPools * p11) { strata::metal_engine::missing("strata::kernels::kv_append_manifold"); } }
+namespace strata::kernels { void kv_append_manifold_step(uint8_t * p0, uint8_t * p1, const int32_t * p2, const int32_t * p3, const float * p4, const float * p5, int p6, const QsaShapes & p7, void * p8, const KvHostPools * p9) { strata::metal_engine::missing("strata::kernels::kv_append_manifold_step"); } }
+namespace strata::kernels { void kv_append_manifold_steps(uint8_t * p0, uint8_t * p1, const int32_t * p2, const int32_t * p3, int p4, int p5, const float * p6, const float * p7, int p8, const QsaShapes & p9, void * p10, const KvHostPools * p11) { strata::metal_engine::missing("strata::kernels::kv_append_manifold_steps"); } }
 namespace strata::kernels { void kv_append_q4(uint8_t * p0, uint8_t * p1, const int32_t * p2, int64_t p3, int64_t p4, const float * p5, const float * p6, const QsaShapes & p7, void * p8, const KvHostPools * p9, const KvHostPools * p10) { strata::metal_engine::missing("strata::kernels::kv_append_q4"); } }
 namespace strata::kernels { void kv_append_q4_step(uint8_t * p0, uint8_t * p1, const int32_t * p2, const int32_t * p3, const float * p4, const float * p5, const QsaShapes & p6, void * p7, const KvHostPools * p8) { strata::metal_engine::missing("strata::kernels::kv_append_q4_step"); } }
 namespace strata::kernels { void kv_append_q4_steps(uint8_t * p0, uint8_t * p1, const int32_t * p2, const int32_t * p3, int p4, int p5, const float * p6, const float * p7, const QsaShapes & p8, void * p9, const KvHostPools * p10) { strata::metal_engine::missing("strata::kernels::kv_append_q4_steps"); } }
@@ -231,6 +235,7 @@ namespace strata::kernels { void kv_append_q8_steps(int8_t * p0, int8_t * p1, ui
 namespace strata::kernels { void kv_append_step(uint16_t * p0, uint16_t * p1, const int32_t * p2, const int32_t * p3, const float * p4, const float * p5, const QsaShapes & p6, void * p7, const KvHostPools * p8) { strata::metal_engine::missing("strata::kernels::kv_append_step"); } }
 namespace strata::kernels { void kv_append_steps(uint16_t * p0, uint16_t * p1, const int32_t * p2, const int32_t * p3, int p4, const float * p5, const float * p6, int p7, int p8, const QsaShapes & p9, void * p10, const KvHostPools * p11) { strata::metal_engine::missing("strata::kernels::kv_append_steps"); } }
 namespace strata::kernels { uint64_t kv_block_bytes(const QsaShapes & p0, int p1) { strata::metal_engine::missing("strata::kernels::kv_block_bytes"); return {}; } }
+namespace strata::kernels { void kv_gather_manifold_step(const uint8_t * p0, const uint8_t * p1, const int32_t * p2, const int32_t * p3, const int32_t * p4, int64_t p5, int p6, const QsaShapes & p7, uint16_t * p8, uint16_t * p9, void * p10) { strata::metal_engine::missing("strata::kernels::kv_gather_manifold_step"); } }
 namespace strata::kernels { void kv_gather_q4_step(const uint8_t * p0, const uint8_t * p1, const int32_t * p2, const int32_t * p3, const int32_t * p4, int64_t p5, const QsaShapes & p6, uint16_t * p7, uint16_t * p8, void * p9) { strata::metal_engine::missing("strata::kernels::kv_gather_q4_step"); } }
 namespace strata::kernels { void kv_gather_q8_step(const int8_t * p0, const int8_t * p1, const uint16_t * p2, const uint16_t * p3, const int32_t * p4, const int32_t * p5, const int32_t * p6, int64_t p7, const QsaShapes & p8, uint16_t * p9, uint16_t * p10, void * p11) { strata::metal_engine::missing("strata::kernels::kv_gather_q8_step"); } }
 namespace strata::kernels { void kv_gather_step(const uint16_t * p0, const uint16_t * p1, const int32_t * p2, const int32_t * p3, const int32_t * p4, int64_t p5, const QsaShapes & p6, uint16_t * p7, uint16_t * p8, void * p9) { strata::metal_engine::missing("strata::kernels::kv_gather_step"); } }

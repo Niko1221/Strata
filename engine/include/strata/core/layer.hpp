@@ -218,6 +218,8 @@ struct QsaState {
     uint16_t* v_scale = nullptr;
     /// PR #21: Q4_0 KV with Walsh-Hadamard rotation (qsa_set_kv_q4, kv_q4.hpp): 144 B per cell and head
     bool kv_q4 = false;
+    /// ManifoldKV (kv_manifold.hpp): 0 = off, 2 = manifold_2b (68 B/head), 4 = manifold_4b (132 B/head); uses k_q4/v_q4 pools.
+    int kv_manifold_bits = 0;
     uint8_t* k_q4 = nullptr;
     uint8_t* v_q4 = nullptr;
     /// Hybrid K8V4: K in INT8 (unrotated - the scores stay exact), V in rotated Q4_0 (kv_q4.hpp): 816 B per cell.
@@ -323,11 +325,16 @@ bool qsa_kv_int8();
 /// PR #21: store K/V as Q4_0 after a Hadamard rotation (`--kv q4_0`): 576 B per cell, vs 1,056 in INT8.
 void qsa_set_kv_q4(bool enabled);
 bool qsa_kv_q4();
+/// ManifoldKV (`--kv manifold_2b` / `--kv manifold_4b`, kv_manifold.hpp): 272 / 528 B per cell at 2 KV heads.
+void qsa_set_kv_manifold(int bits);
+int qsa_kv_manifold();
 /// Hybrid K8V4 (`--kv k8v4`): K in INT8, V in rotated Q4_0 - 816 B per cell; streams with --kv-resident too.
 void qsa_set_kv_hybrid(bool enabled);
 bool qsa_kv_hybrid();
-/// The state's KV format for the block-moving functions of kv_stream.hpp (kKvF16 / kKvInt8 / kKvQ4 / kKvHybrid).
+/// The state's KV format for the block-moving functions of kv_stream.hpp.
 inline int qsa_kv_format(const QsaState& st) {
+    if (st.kv_manifold_bits == 2) return strata::kernels::kKvManifold2;
+    if (st.kv_manifold_bits == 4) return strata::kernels::kKvManifold4;
     if (st.kv_hybrid) return strata::kernels::kKvHybrid;   // K8V4: its own three runs (kv_stream.cu)
     return st.kv_q4 ? strata::kernels::kKvQ4 : st.kv_int8 ? strata::kernels::kKvInt8 : strata::kernels::kKvF16;
 }

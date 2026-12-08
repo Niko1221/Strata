@@ -79,6 +79,7 @@ bool nv8211_batch_wide() {
 #endif
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_manifold.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
@@ -3000,7 +3001,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                            kc_b, kc_b, (int) (NKV * HD), n, s, cs, mirror ? &hk : nullptr);
                         kv_append_q4_steps(st.v_q4, st.v_q4, st.page_table, step_b, kStepCount, n, vc_b, vc_b, s, cs,
                                            mirror ? &hv : nullptr);
-                    } else if (st.kv_q4)
+                    } else if (st.kv_manifold_bits != 0)
+                        kv_append_manifold_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b,
+                                                 st.kv_manifold_bits, s, cs, &st.host);
+                    else if (st.kv_q4)
                         kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_b, kStepCount, n, kc_b, vc_b, s, cs,
                                            &st.host);
                     else if (st.kv_int8)
@@ -3033,6 +3037,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             kv_append_q4_step(st.v_q4, st.v_q4, st.page_table, step_t, vc, vc, s, cs,
                                               mirror ? &hv : nullptr);
                         }
+                    } else if (st.kv_manifold_bits != 0) {
+                        if (m > 1) kv_append_manifold_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, m, kc, vc, st.kv_manifold_bits, s, cs, &st.host);
+                        else kv_append_manifold_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, st.kv_manifold_bits, s, cs, &st.host);
                     } else if (st.kv_q4) {
                         if (m > 1) kv_append_q4_steps(st.k_q4, st.v_q4, st.page_table, step_t, kStepCount, m, kc, vc, s, cs, &st.host);
                         else kv_append_q4_step(st.k_q4, st.v_q4, st.page_table, step_t, kc, vc, s, cs, &st.host);
@@ -5776,6 +5783,7 @@ bool Verifier::capture_commit_tree(std::string& err) {
                 const WeightRef* wikn = need(LayerView(*wt_, l), "indexer.k_norm.weight", err);
                 if (!wikn || nq >= QsaTreeKvLayers::kMax || nq >= QsaIndexerLayers::kMax) { ok = false; break; }
                 const QsaState& st = ss.qsa_states[qi];
+                if (st.kv_manifold_bits != 0) { ok = false; break; }
                 mc = st.max_cells;
                 kvl.k_pool[nq] = st.k_pool; kvl.v_pool[nq] = st.v_pool;
                 kvl.k_q[nq] = st.k_q; kvl.v_q[nq] = st.v_q;
