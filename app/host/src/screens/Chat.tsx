@@ -1,54 +1,59 @@
 import {localeTag} from '../lib/i18n';
 import { tr } from '../lib/i18n';
+import { sessionTitle } from '../lib/session-title';
+import { pauseForUpdate, resumeAfterUpdate } from '../lib/agent-pause';
 import { UsageDashboard } from '../components/UsageDashboard';
-import { FloatingMenu } from '../components/FloatingMenu';
 import { lazyScreen } from '../lib/lazy-screen';
 import { measureFrame } from '../lib/overlay-place';
 import { timeSkipPrompt, timeSkipTabId, type TimeSkipRun } from '../lib/time-skip';
 import { ChatToolbar } from '../components/ChatToolbar';
-import { ChatTelemetry } from '../components/TelemetryPopover';
 import { ArtifactCard } from '../components/ArtifactCard';
 import { ChatMedia } from '../components/ChatMedia';
 import { closePreviewTab } from '../lib/preview-tabs';
 import { endPreviewDeferral, previewsDeferred } from '../lib/recovery';
+import { syncDraftToResume } from '../lib/ui-resume';
 import { messageArtifacts, openItem, syncArtifacts } from '../lib/preview-merge';
 import { createImeGuard } from '../lib/ime-enter';
-import { mainCodePreview, setSelectedPreviewId } from '../lib/code-preview';
+import { useImeKeys } from '../lib/ime-keys';
+import { allCodePreviews, mainCodePreview, setSelectedPreviewId } from '../lib/code-preview';
 import { ArtifactPanel } from '../components/ArtifactPanel';
+import { LiveBrowserPanel } from '../components/LiveBrowserPanel';
+import { browserTabId, closeBrowserSession, useBrowserView } from '../lib/browser-view';
 import { PreviewResizeHandle } from '../components/PreviewResizeHandle';
 import { DEFAULT_PREVIEW_FRACTION, PREVIEW_SPLIT_KEY, previewWidth } from '../lib/preview-layout';
 import { ComposerControls } from '../components/ComposerControls';
 import { ChatPhotos } from '../components/ChatPhotos';
 import { useChatPhotos, removeChatPhoto } from '../lib/chat-photos';
-import { useNative } from '../lib/native';
-import { COMPACT_FILES_FROM, mainResult, previewOf } from '../lib/deliverables';
+import { nativeState, useNative } from '../lib/native';
+import { COMPACT_FILES_FROM, fileAction, mainResult, previewOf } from '../lib/deliverables';
 import { noModelNotice } from '../lib/no-model';
 import { ReasoningBlock } from '../components/ReasoningBlock';
+import { StageChecklist, deriveStages } from '../components/StageChecklist';
 import { StatusLine } from '../components/StatusLine';
 import { GoalBar } from '../components/GoalBar';
 import { PlanCard, PlanPanel, QueuedMessages } from '../components/PlanCard';
 import { FolderChip } from '../components/FolderChip';
 import { DropZone, DROP_EVENT, pastedFiles } from '../components/DropZone';
-import { ActivityLine, DraftLines, EditedFiles, FileCard, FilesSummary, SkillsUsed } from '../components/Deliverables';
+import { ActivityLine, DraftLines, FileCard, FilesSummary, SkillsUsed, WorkingFiles } from '../components/Deliverables';
 import { queueMessage, usePlan, usePlanQuiet } from '../lib/plan';
 import { plainFailureText } from '../lib/plain-errors';
 import { contextRecovery } from '../lib/context-recovery';
 import { useLiveStatus } from '../lib/live-status';
-import { ApprovalDock, SCOPE } from '../components/ApprovalCard';
+import { formatStepDuration, hasMeaningfulWorkSteps, summarizeWorkLog } from '../lib/work-log';
+import { ApprovalDock } from '../components/ApprovalCard';
 import { artifactFromUrl, type PreviewArtifact } from '../lib/artifacts';
 import { openExternal } from '../lib/open-external';
-import { api } from '../lib/client';
 import { busyPlan, isLiveFollowUp, parkedReady } from '../lib/while-busy';
 import { composeNumbered, composeQuoted, parseQuoted, rememberQuoteSources, type Quote, type QuoteSource } from '../lib/quotes';
 /** Chat — talk to the one loaded model. */
 import { memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Markdown } from '../components/Markdown';
-import { Btn, Icon, IconBtn, ErrorNotice, type IconName } from '../components/ui';
+import { Btn, Dialog, Icon, IconBtn, ErrorNotice, type IconName } from '../components/ui';
 import { composerCap, scrollBehavior } from '../lib/responsive';
 import { relTime, cx, duration, tokens, tps } from '../lib/format';
 import { chosenRemote, hasModelToChat, showNoModelHint } from '../lib/composer-model';
-import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, continueLast, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
-import { CopyBtn, CopyMenuItem, MenuCloseContext } from '../components/CopyBtn';
+import { addQuote, clearQuotes, removeQuote, createSubagentExample, getState, go, parkMessage, takeParked, pushToast, setPreviewTabClosed, setPreviewPanelClosed, branchFrom, markRead, retryLast, selectSession, rewindTo, sendMessage, steerMessage, stopStreaming, useStore, } from '../lib/store';
+import { CopyBtn } from '../components/CopyBtn';
 import { KEYS_UP, PILL_DISTANCE, distanceFromBottom, followAfterScroll, wheelLeavesBottom } from '../lib/follow-scroll';
 import { getSlashCommands } from '../lib/commands';
 import { useLocation } from '../lib/router';
@@ -113,15 +118,12 @@ export function ChatScreen() {
         if (next !== undefined)
             void sendMessage(next);
     }, [streaming, parked?.length, session?.id, activeId]);
-    const [draft, setDraft] = useState('');
+    const composerRef = useRef<ComposerHandle | null>(null);
     const steering = useRef(new Set<string>());
-    const draftKey = `strata.chat-draft.${session?.id ?? 'new'}`;
     useEffect(() => {
-        setDraft(sessionStorage.getItem(draftKey) ?? '');
         if (session && session.id !== activeId)
             selectSession(session.id);
-    }, [draftKey]);
-    const updateDraft = (value: string) => { setDraft(value); sessionStorage.setItem(draftKey, value); };
+    }, [session?.id, activeId]);
     const splitRef = useRef<HTMLDivElement>(null);
     const [splitWidth, setSplitWidth] = useState(0);
     const [previewFraction, setPreviewFraction] = useState(() => {
@@ -171,17 +173,43 @@ export function ChatScreen() {
     const planShown = planTab.length > 0 && selectedPreview === planTabId;
     const planRunId = plan?.state === 'running' ? plan.id : '';
     useEffect(() => { if (planRunId && planTabId && !session?.closedPreviews?.includes(planTabId)) setSelectedPreview(planTabId); }, [planRunId]);
+    const browserView = useBrowserView(session?.id);
+    const liveBrowserId = session ? browserTabId(session.id) : '';
+    const browserTab = browserView?.active ? [{ id: liveBrowserId, title: tr('Browser'), icon: 'computer' as const, controls: 'browser-content' }] : [];
+    const browserShown = browserTab.length > 0 && selectedPreview === liveBrowserId;
+    const latestBrowserStepId = browserView?.active ? (browserView.steps.at(-1)?.id ?? 'active') : '';
+    const seenBrowserStepRef = useRef<string>('');
+    useEffect(() => {
+        if (!session || !liveBrowserId || !latestBrowserStepId) return;
+        const key = `${session.id}:${latestBrowserStepId}`;
+        if (seenBrowserStepRef.current === key) return;
+        seenBrowserStepRef.current = key;
+        endPreviewDeferral();
+        setPreviewTabClosed(session.id, liveBrowserId, false, liveBrowserId);
+        setSelectedPreview(liveBrowserId);
+    }, [session?.id, liveBrowserId, latestBrowserStepId]);
     // The chat shows every run of this chat (a running one has no files yet, so no tab); the sidebar tabs only those with something to compare.
     const allTimeSkipRuns = session?.timeSkips ?? [];
-    const extraTabs = [...runTabs, ...planTab];
-    const selectedRun = timeSkipRuns.find(run => timeSkipTabId(run.id) === selectedPreview);
-    const inlinePreview = splitWidth >= (selectedRun || planShown ? 760 : 1120);
+    const extraTabs = [...browserTab, ...runTabs, ...planTab];
+    const resolvedPreview = selectedPreview && (previews.some(p => p.id === selectedPreview) || extraTabs.some(t => t.id === selectedPreview))
+        ? selectedPreview
+        : null;
+    const selectedRun = timeSkipRuns.find(run => timeSkipTabId(run.id) === resolvedPreview);
+    const inlinePreview = splitWidth >= (selectedRun || planShown || browserShown ? 760 : 840);
     const paneWidth = previewWidth(splitWidth, previewFraction);
-    const splitStyle = inlinePreview && selectedPreview && !expanded ? { gridTemplateColumns: `minmax(0,1fr) ${paneWidth}px` } : undefined;
-    const resizeHandle = !setupVisible && inlinePreview && selectedPreview && !expanded ? <PreviewResizeHandle container={splitRef} total={splitWidth} fraction={previewFraction} onChange={setPreviewFraction} controls={selectedRun ? 'time-skip-content' : planShown ? 'plan-content' : 'artifact-content'}/> : null;
+    const splitStyle = inlinePreview && resolvedPreview && !expanded ? { gridTemplateColumns: `minmax(0,1fr) ${paneWidth}px` } : undefined;
+    const resizeHandle = !setupVisible && inlinePreview && resolvedPreview && !expanded ? <PreviewResizeHandle container={splitRef} total={splitWidth} fraction={previewFraction} onChange={setPreviewFraction} controls={selectedRun ? 'time-skip-content' : planShown ? 'plan-content' : browserShown ? 'browser-content' : 'artifact-content'}/> : null;
     const runCount = timeSkipRuns.length;
     const previewCount = session?.messages.reduce((n, m) => n + (m.artifacts?.length ?? 0), 0) ?? 0;
-    useEffect(() => { const items = [...new Map((session?.messages.flatMap(m => m.artifacts ?? []) ?? []).map(a => [a.id, a])).values()]; setPreviews(items.filter(a => !session?.closedPreviews?.includes(a.id))); setSelectedPreview(session && previewsDeferred(session.id) || session?.closedPreviews?.includes(session.previewOpen ?? '') ? null : session?.previewOpen?.startsWith('time-skip:') && !timeSkipRuns.some(r => timeSkipTabId(r.id) === session.previewOpen) ? null : session?.previewOpen ?? null); }, [session?.id]);
+    useEffect(() => {
+        const raw = [
+            ...(session?.messages.flatMap(m => m.artifacts ?? []) ?? []),
+            ...(session?.messages.flatMap(m => (m.role === 'assistant' && !m.streaming && m.content ? allCodePreviews(m.id, m.content) : [])) ?? []),
+        ];
+        const items = [...new Map(raw.map(a => [a.id, a])).values()];
+        setPreviews(items.filter(a => !session?.closedPreviews?.includes(a.id)));
+        setSelectedPreview(session && previewsDeferred(session.id) || session?.closedPreviews?.includes(session.previewOpen ?? '') ? null : session?.previewOpen?.startsWith('time-skip:') && !timeSkipRuns.some(r => timeSkipTabId(r.id) === session.previewOpen) ? null : session?.previewOpen ?? null);
+    }, [session?.id]);
     useEffect(() => {
         // A message's copy of a file never replaces one that was read later (lib/preview-merge.ts); nothing changed = the same array = no update.
         const items = messageArtifacts(session?.messages);
@@ -197,7 +225,12 @@ export function ChatScreen() {
     useEffect(() => () => localUrls.current.forEach(url => URL.revokeObjectURL(url)), []);
     function openPreview(item: PreviewArtifact) {
         endPreviewDeferral();
-        if (item.url?.startsWith('blob:'))
+        const prevItem = previews.find(p => p.id === item.id);
+        if (prevItem?.url?.startsWith('blob:') && prevItem.url !== item.url) {
+            URL.revokeObjectURL(prevItem.url);
+            localUrls.current = localUrls.current.filter(u => u !== prevItem.url);
+        }
+        if (item.url?.startsWith('blob:') && !localUrls.current.includes(item.url))
             localUrls.current.push(item.url);
         setPreviewTabClosed(session?.id, item.id, false, item.id);
         // The file was read just now: it replaces the tab of the same id when its content differs (it used to be dropped, keeping the first copy).
@@ -214,13 +247,27 @@ export function ChatScreen() {
         replyWasStreaming.current.set(lastReply.id, !!lastReply.streaming);
         if (before !== true || lastReply.streaming || lastReply.error) return;
         const main = mainResult(lastReply.deliverables, lastReply.content);
-        // No file to open: one whole HTML page in the answer goes to the sidebar too (a snippet keeps its preview button).
-        if (!main) { const page = lastReply.blocks?.some(b => b.kind === 'group') ? null : mainCodePreview(lastReply.id, lastReply.content); if (page) openPreview(page); return; }
+        // No file to open: one whole HTML page in the answer goes to the sidebar too (a snippet keeps its preview button and lights the header preview cue).
+        if (!main) {
+            const page = lastReply.blocks?.some(b => b.kind === 'group') ? null : mainCodePreview(lastReply.id, lastReply.content);
+            if (page) { openPreview(page); return; }
+            const snippets = allCodePreviews(lastReply.id, lastReply.content);
+            if (snippets.length) setPreviews(old => syncArtifacts(old, snippets, session?.closedPreviews));
+            return;
+        }
         const sessionId = session.id;
         void previewOf(sessionId, main).then(item => { if (session.id === sessionId) openPreview(item); }, () => { });
     }, [lastReply?.id, lastReply?.streaming]);
-    useEffect(() => { setSelectedPreviewId(setupVisible ? null : selectedPreview); return () => setSelectedPreviewId(null); }, [selectedPreview, setupVisible]);
+    useEffect(() => { setSelectedPreviewId(setupVisible ? null : resolvedPreview); return () => setSelectedPreviewId(null); }, [resolvedPreview, setupVisible]);
     function closeTab(id: string) {
+        if (session && id === liveBrowserId) {
+            void closeBrowserSession(session.id);
+        }
+        const closing = previews.find(p => p.id === id);
+        if (closing?.url?.startsWith('blob:')) {
+            URL.revokeObjectURL(closing.url);
+            localUrls.current = localUrls.current.filter(u => u !== closing.url);
+        }
         const next = closePreviewTab([...previews.map(p => ({ id: p.id })), ...extraTabs], selectedPreview, id);
         setPreviews(previews.filter(p => p.id !== id));
         setSelectedPreview(next.selected);
@@ -237,6 +284,10 @@ export function ChatScreen() {
         setSelectedPreview(id);
         setPreviewTabClosed(session?.id, id, false, id);
     }
+    const [branchRequest, setBranchRequest] = useState<{ messageId: string; initialTitle: string } | null>(null);
+    function requestBranch(messageId: string) {
+        setBranchRequest({ messageId, initialTitle: session ? `${sessionTitle(session)} (branch)` : tr('New chat') });
+    }
     function openTimeSkip(id: string) { selectPreview(timeSkipTabId(id)); }
     function openLink(url: string) {
         const item = artifactFromUrl(url);
@@ -249,16 +300,61 @@ export function ChatScreen() {
         }
         openPreview(item);
     }
+    function openInlineFile(filePath: string, fileName: string, messageText?: string) {
+        const sid = session?.id;
+        const fallbackFromMessage = (err?: unknown) => {
+            if (messageText) {
+                const ext = (fileName.split('.').pop() ?? '').toLowerCase();
+                const fences: { lang: string; code: string }[] = [];
+                for (const match of messageText.matchAll(/```([^\r\n`]*)\r?\n([\s\S]*?)```/g)) {
+                    fences.push({ lang: match[1].trim().split(/\s+/)[0]?.toLowerCase() ?? '', code: match[2] });
+                }
+                const langMap: Record<string, string[]> = {
+                    ts: ['ts', 'typescript', 'tsx'], tsx: ['tsx', 'typescript', 'ts'],
+                    js: ['js', 'javascript', 'jsx', 'mjs', 'cjs'], jsx: ['jsx', 'javascript', 'js'], mjs: ['mjs', 'js', 'javascript'],
+                    css: ['css', 'scss', 'less'], scss: ['scss', 'css'],
+                    html: ['html', 'htm'], htm: ['htm', 'html'],
+                    md: ['md', 'markdown', 'mdx'], py: ['py', 'python'], json: ['json', 'jsonc'],
+                };
+                const wanted = langMap[ext] ?? (ext ? [ext] : []);
+                const hit = fences.find(f => wanted.includes(f.lang)) ?? (fences.length === 1 ? fences[0] : undefined);
+                if (hit) {
+                    const kind = /^html?$/i.test(ext) ? 'website' : /^(md|mdx|markdown)$/i.test(ext) ? 'markdown' : 'code';
+                    openPreview({ id: `inline:${sid ?? 'chat'}:${filePath}`, kind, title: fileName, content: hit.code, at: Date.now() });
+                    return;
+                }
+            }
+            if (err)
+                pushToast('info', tr('The file has no preview'), plainFailureText(err instanceof Error ? err.message : String(err)).message);
+        };
+        if (!sid) {
+            fallbackFromMessage();
+            return;
+        }
+        void previewOf(sid, { path: filePath, name: fileName }).then(openPreview, err => fallbackFromMessage(err));
+    }
+    function openInlineFolder(filePath: string, dirPath: string) {
+        const sid = session?.id;
+        if (!sid)
+            return;
+        const cleanDir = dirPath.replace(/[\\/]+$/, '');
+        void fileAction.open(sid, filePath, 'folder').catch(() => (cleanDir ? fileAction.open(sid, cleanDir, 'app') : Promise.reject(new Error('No folder')))).catch(err => {
+            pushToast('info', tr('The folder was not opened'), plainFailureText(err instanceof Error ? err.message : String(err)).message);
+        });
+    }
     /* The message list is memoised (#4640 family: Out of Memory in a long chat): a streamed token changes one message, so the others must not
        re-render. These handlers keep one identity for the life of the screen and always call the newest functions above. */
-    const latestHandlers = useRef({ editPrompt, openPreview, closeTab, openTimeSkip, openLink });
-    latestHandlers.current = { editPrompt, openPreview, closeTab, openTimeSkip, openLink };
+    const latestHandlers = useRef({ editPrompt, openPreview, closeTab, openTimeSkip, openLink, openInlineFile, openInlineFolder, requestBranch });
+    latestHandlers.current = { editPrompt, openPreview, closeTab, openTimeSkip, openLink, openInlineFile, openInlineFolder, requestBranch };
     const messageHandlers = useMemo(() => ({
         onEditPrompt: (text: string) => latestHandlers.current.editPrompt(text),
         onPreview: (a: PreviewArtifact) => latestHandlers.current.openPreview(a),
         onClosePreview: (id: string) => latestHandlers.current.closeTab(id),
         onOpenTimeSkip: (id: string) => latestHandlers.current.openTimeSkip(id),
         onOpenLink: (url: string) => latestHandlers.current.openLink(url),
+        onOpenFile: (filePath: string, fileName: string, messageText?: string) => latestHandlers.current.openInlineFile(filePath, fileName, messageText),
+        onOpenFolder: (filePath: string, dirPath: string) => latestHandlers.current.openInlineFolder(filePath, dirPath),
+        onRequestBranch: (messageId: string) => latestHandlers.current.requestBranch(messageId),
     }), []);
     const scroller = useRef<HTMLDivElement>(null);
     const focusMode = useStore((s) => s.focus);
@@ -268,6 +364,24 @@ export function ChatScreen() {
        reply arrives is not. The pill only appears once you are far enough up that
        the newest message is genuinely off screen. */
     const [awayFromBottom, setAwayFromBottom] = useState(false);
+    const [lastPromptOff, setLastPromptOff] = useState<'up' | 'down' | null>(null);
+    const promptOffset = (el: HTMLElement | null): 'up' | 'down' | null => {
+        if (!el)
+            return null;
+        const prompts = el.querySelectorAll('.st-msg--user');
+        const last = prompts.item(prompts.length - 1);
+        if (!last)
+            return null;
+        const vr = el.getBoundingClientRect();
+        const mr = last.getBoundingClientRect();
+        const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
+        const botClearance = parseFloat(el.closest<HTMLElement>('.chatcol')?.style.getPropertyValue('--st-composer-clearance') ?? '') || 24;
+        if (mr.bottom < vr.top + topPad + 20)
+            return 'up';
+        if (mr.top > vr.bottom - botClearance)
+            return 'down';
+        return null;
+    };
     /* A reply that finishes while you are reading further up has no way to say so
        — the text simply stops arriving off screen. The pill pulses once, on
        opacity alone, so the cue is noticed without anything moving. */
@@ -297,13 +411,29 @@ export function ChatScreen() {
      * the height stops growing settles it; the loop is bounded because a
      * transcript that never settles must not spin.
      */
+    const streamingRef = useRef(streaming);
+    streamingRef.current = streaming;
     const scrollToLatest = useCallback((smooth = true) => {
         const el = scroller.current;
         if (!el)
             return;
         pinned.current = true;
-        el.scrollTo({ top: el.scrollHeight, behavior: smooth ? scrollBehavior() : 'auto' });
+        el.scrollTo({ top: el.scrollHeight, behavior: smooth && !streamingRef.current ? scrollBehavior() : 'auto' });
         setAwayFromBottom(false);
+    }, []);
+    const scrollToLastPrompt = useCallback(() => {
+        const el = scroller.current;
+        if (!el)
+            return;
+        const prompts = el.querySelectorAll('.st-msg--user');
+        const last = prompts.item(prompts.length - 1);
+        if (!last)
+            return;
+        pinned.current = false;
+        const vr = el.getBoundingClientRect();
+        const mr = last.getBoundingClientRect();
+        const topPad = parseFloat(getComputedStyle(el).paddingTop) || 0;
+        el.scrollTo({ top: Math.max(0, el.scrollTop + (mr.top - vr.top) - topPad - 16), behavior: scrollBehavior() });
     }, []);
     /**
      * Keeps a pinned transcript pinned.
@@ -329,6 +459,7 @@ export function ChatScreen() {
             }
             if (pinned.current)
                 el.scrollTop = el.scrollHeight;
+            setLastPromptOff(promptOffset(el));
         });
         ro.observe(inner);
         // The scroller itself shrinks when a question appears above the message box (the approval dock): keep the end in view then too.
@@ -361,6 +492,7 @@ export function ChatScreen() {
         }
         if (pinned.current || sent)
             scrollToLatest();
+        setLastPromptOff(promptOffset(el));
     }, [session?.messages.length, session?.messages.at(-1)?.content, scrollToLatest]);
     // Scroll position is remembered per conversation, so returning to one puts you
     // back where you were reading rather than at the top or the bottom.
@@ -375,22 +507,9 @@ export function ChatScreen() {
         // would fight the follow-the-stream effect above.
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [session?.id]);
-    // The box grows with the draft but never past 30% of the window, and scrolls inside after that, so Send and the toolbar stay on screen (QA F08).
-    useEffect(() => {
-        const fit = () => {
-            const el = textarea.current;
-            if (!el)
-                return;
-            el.style.height = 'auto';
-            el.style.height = `${Math.min(composerCap(window.innerHeight), el.scrollHeight)}px`;
-        };
-        fit();
-        window.addEventListener('resize', fit);
-        return () => window.removeEventListener('resize', fit);
-    }, [draft]);
     /** Hands a rewound prompt back to the composer so it can be changed. */
     function editPrompt(text: string) {
-        setDraft(text);
+        composerRef.current?.setDraft(text);
         requestAnimationFrame(() => textarea.current?.focus());
     }
     /**
@@ -444,24 +563,26 @@ export function ChatScreen() {
         window.addEventListener('keydown', onKey);
         return () => window.removeEventListener('keydown', onKey);
     }, [focusMode]);
-    const chatNative = useNative(), queuedPhotos = useChatPhotos(session?.id);
-    const readyForChat = !!loaded || !!chatNative?.instances.some(i => i.status === 'ready');
+    const nativeReady = useNative(n => !!n?.instances.some(i => i.status === 'ready')), queuedPhotos = useChatPhotos(session?.id);
+    const readyForChat = !!loaded || nativeReady;
     useEffect(() => {
         if (setupVisible || !readyForChat || messageCount)
             return;
-        if (scroller.current?.querySelector('.first-chat-start'))
+        if (scroller.current?.querySelector('.usage-home'))
             textarea.current?.focus({ preventScroll: true });
     }, [setupVisible, readyForChat, session?.id, messageCount]);
-    function submit() {
+    const submit = useCallback((rawDraft: string, actions: { setDraft: (v: string) => void; clearAttachments: () => void; getDraft: () => string }, attachments?: { id: string; name: string; kind: 'text' | 'pdf'; content?: string }[]) => {
         // While a QuestionCard is waiting above the composer, direct keyboard input to the question card instead of refusing with "still answering" (#6668).
         if (session && getState().agentAsks[session.id]?.length) {
             const askInput = document.querySelector<HTMLInputElement>('.askq .askq__own:not(:disabled)');
             askInput?.focus();
             return;
         }
-        const text = draft.trim();
-        if (text === '/pause-for-update') { updateDraft(''); void pauseForUpdate(); return; }
-        if (text === '/resume-agents') { updateDraft(''); void resumeAfterUpdate(); return; }
+        const pdfNote = (attachments ?? []).filter(a => a.kind === 'pdf').map(a => `Attached PDF: ${a.name}`).join('\n');
+        const extraText = (attachments ?? []).filter(a => a.kind === 'text' && a.content).map(a => a.content).join('\n\n');
+        const text = [pdfNote, extraText, rawDraft.trim()].filter(Boolean).join('\n\n');
+        if (text === '/pause-for-update') { actions.setDraft(''); actions.clearAttachments(); void pauseForUpdate(); return; }
+        if (text === '/resume-agents') { actions.setDraft(''); actions.clearAttachments(); void resumeAfterUpdate(); return; }
         if (!text && !queuedPhotos.length)
             return;
         if (streaming) {
@@ -472,15 +593,16 @@ export function ChatScreen() {
             const out = quotedMessage(quotes, text, numberQuotes);
             if (plan === 'steer') {
                 const id = session.id;
+                const key = `strata.chat-draft.${id}`;
                 if (steering.current.has(id)) return;
                 steering.current.add(id);
                 // Pictures use the ordinary send path. Leave them attached for the parked message.
                 const sent = queuedPhotos.length ? Promise.resolve(false) : steerMessage(id, out);
                 void sent.then(delivered => {
                     if (!delivered) parkMessage(id, out);
-                    if (sessionStorage.getItem(draftKey) === draft) {
-                        sessionStorage.removeItem(draftKey);
-                        if (getState().activeSession === id) setDraft('');
+                    if (sessionStorage.getItem(key) === rawDraft || actions.getDraft() === rawDraft) {
+                        sessionStorage.removeItem(key);
+                        if (getState().activeSession === id) { actions.setDraft(''); actions.clearAttachments(); }
                     }
                     if (getState().quotes[id] === quotes) clearQuotes(id);
                 }, error => {
@@ -488,8 +610,9 @@ export function ChatScreen() {
                 }).finally(() => steering.current.delete(id));
                 return;
             }
-            updateDraft('');
-            void queueMessage(session.id, out).then(ok => { if (ok) { clearQuotes(session.id); return; } if (!ok) { if (plan === 'goal') { clearQuotes(session.id); parkMessage(session.id, out); return; } updateDraft(text); pushToast('info', tr('The assistant is still answering'), tr('Send your message when it has finished.')); } }, e => { updateDraft(text); pushToast('error', tr('The message was not queued'), plainFailureText(e instanceof Error ? e.message : String(e)).message); });
+            actions.setDraft('');
+            actions.clearAttachments();
+            void queueMessage(session.id, out).then(ok => { if (ok) { clearQuotes(session.id); return; } if (!ok) { if (plan === 'goal') { clearQuotes(session.id); parkMessage(session.id, out); return; } actions.setDraft(text); pushToast('info', tr('The assistant is still answering'), tr('Send your message when it has finished.')); } }, e => { actions.setDraft(text); pushToast('error', tr('The message was not queued'), plainFailureText(e instanceof Error ? e.message : String(e)).message); });
             return;
         }
         const timeSkip = timeSkipPrompt(text);
@@ -499,41 +622,42 @@ export function ChatScreen() {
         }
         if (timeSkip === null) {
             // No model to answer: say so plainly (or show the download), and do not start a run.
-            const why = noModelNotice(chatNative ?? null, { libraryLoaded: !!loaded });
+            const why = noModelNotice(nativeState(), { libraryLoaded: !!loaded });
             if (why) { pushToast('info', tr(why.title), tr(why.message)); return; }
         }
-        updateDraft('');
+        actions.setDraft('');
+        actions.clearAttachments();
         if (session) clearQuotes(session.id);
         void sendMessage(session ? quotedMessage(quotes, text, numberQuotes) : text);
-    }
-    function onComposerKey(_e: React.KeyboardEvent) { }
+    }, [session, queuedPhotos.length, streaming, whileBusy, quotes, numberQuotes, loaded]);
+    const onComposerKey = useCallback((_e: React.KeyboardEvent) => { }, []);
     if (!session) {
         return (<>
-        <ChatToolbar onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate} previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previews} onCloseTab={closeTab} selected={setupVisible ? null : selectedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>
-        <div className="chatsplit" style={splitStyle} data-timeskip={!!selectedRun || undefined} ref={splitRef} data-preview={!!selectedPreview && inlinePreview || undefined} data-expanded={expanded && !!selectedPreview && inlinePreview || undefined}>
+        <ChatToolbar onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate} previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previews} onCloseTab={closeTab} selected={setupVisible ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>
+        <div className="chatsplit" style={splitStyle} data-timeskip={!!selectedRun || undefined} ref={splitRef} data-preview={!!resolvedPreview && inlinePreview || undefined} data-expanded={expanded && !!resolvedPreview && inlinePreview || undefined}>
          <DropZone className="chatcol">
           <div className="main__body chat" ref={scroller}>
             {tr(awayFromBottom ? (<button type="button" className="jumplatest" data-finished={justFinished || undefined} aria-label={tr("Scroll to the latest message")} title={tr("Scroll to the latest message")} onClick={() => scrollToLatest()}>
                 <Icon name="chevron" size={18}/></button>) : null)}
             <div className="chat__inner">
-              <UsageDashboard loaded={!!loaded}/>
+              <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>
             </div>
           </div>
-          <Composer draft={draft} setDraft={updateDraft} loaded={!!loaded} streaming={streaming} onSubmit={submit} onKey={onComposerKey} session={session} onPreview={openPreview} textareaRef={textarea}/>
+          <Composer composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} onKey={onComposerKey} session={session} onPreview={openPreview} textareaRef={textarea}/>
          </DropZone>
-        <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible ? null : selectedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
+        <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
          {tr(resizeHandle)}
         </div>
       </>);
     }
     return (<>
       {tr(selection && session ? <button type="button" className="quote-selection" style={{ left: selection.x, top: selection.y }} onMouseDown={e => e.preventDefault()} onClick={() => { addQuote(session.id, selection.text, selection.messageId, selection.role); window.getSelection()?.removeAllRanges(); setSelection(null); }}>{tr("Quote")}</button> : null)}
-      <ChatToolbar onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate} previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previews} onCloseTab={closeTab} selected={setupVisible ? null : selectedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>
+      <ChatToolbar onPauseForUpdate={pauseForUpdate} onResumeAfterUpdate={resumeAfterUpdate} previewWidth={paneWidth} extraTabs={extraTabs} session={session} items={previews} onCloseTab={closeTab} selected={setupVisible ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }} inline={inlinePreview} expanded={expanded} onExpand={() => setExpanded(v => !v)}/>
 
       {/* The composer belongs to the conversation column, not the window: with
                 the context panel open, a full-width composer sat underneath the panel
                 and drifted out of alignment with the transcript it belongs to. */}
-      <div className="chatsplit" style={splitStyle} data-timeskip={!!selectedRun || undefined} ref={splitRef} data-preview={!!selectedPreview && inlinePreview || undefined} data-expanded={expanded && !!selectedPreview && inlinePreview || undefined}>
+      <div className="chatsplit" style={splitStyle} data-timeskip={!!selectedRun || undefined} ref={splitRef} data-preview={!!resolvedPreview && inlinePreview || undefined} data-expanded={expanded && !!resolvedPreview && inlinePreview || undefined}>
         <DropZone className="chatcol">
           <div className="main__body chat" ref={scroller} onScroll={(e) => {
             const el = e.currentTarget;
@@ -546,6 +670,7 @@ export function ChatScreen() {
             const distance = distanceFromBottom(el);
             pinned.current = followAfterScroll(distance, pinned.current, Date.now() - readerInput.current);
             setAwayFromBottom(distance > PILL_DISTANCE);
+            setLastPromptOff(promptOffset(el));
         }} onWheel={(e) => {
             readerInput.current = Date.now();
             if (wheelLeavesBottom(e.deltaY) && e.currentTarget.scrollTop > 0)
@@ -558,19 +683,22 @@ export function ChatScreen() {
 
             <div className="chat__inner">
               {tr(session.messages.length === 0 ? (session.statsAvailable === false ? <p className="small muted">{tr("Editing from an earlier message. Update the prompt below.")}</p> :
-            <UsageDashboard loaded={!!loaded}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink}/>))))}
+            <UsageDashboard loaded={!!loaded} onPickPrompt={(text) => { composerRef.current?.setDraft(text); requestAnimationFrame(() => textarea.current?.focus()); }}/>) : (session.messages.map((m, i) => (<Message key={m.id} message={m} isLast={i === session.messages.length - 1} onEditPrompt={messageHandlers.onEditPrompt} onPreview={messageHandlers.onPreview} onClosePreview={messageHandlers.onClosePreview} onOpenTimeSkip={messageHandlers.onOpenTimeSkip} timeSkipDone={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.completedAt} timeSkipReal={!!allTimeSkipRuns.find(r => r.id === m.timeSkipId)?.job} timeSkipRun={allTimeSkipRuns.find(r => r.id === m.timeSkipId)} onOpenLink={messageHandlers.onOpenLink} onOpenFile={messageHandlers.onOpenFile} onOpenFolder={messageHandlers.onOpenFolder} onRequestBranch={messageHandlers.onRequestBranch}/>))))}
               <QueuedMessages chatId={session.id}/>
             </div>
           </div>
-          <div className="jumplatest-row">{tr(awayFromBottom ? (<button type="button" className="jumplatest" data-finished={justFinished || undefined} aria-label={tr("Scroll to the latest message")} title={tr("Scroll to the latest message")} onClick={() => scrollToLatest()}>
-                <Icon name="chevron" size={18}/></button>) : null)}</div>
-          <Composer draft={draft} setDraft={updateDraft} loaded={!!loaded} streaming={streaming} onSubmit={submit} onKey={onComposerKey} session={session} onPreview={openPreview} textareaRef={textarea}/>
+          <div className="jumplatest-row">{tr(lastPromptOff || awayFromBottom ? (<div className="jumplatest-group">{tr(lastPromptOff ? (<button type="button" className="jumplatest jumplatest--prompt" data-dir={lastPromptOff} aria-label={tr("Jump to your last prompt")} title={tr("Jump to your last prompt")} onClick={() => scrollToLastPrompt()}>
+                <Icon name="arrow-up" size={18}/></button>) : null)}{tr(awayFromBottom ? (<button type="button" className="jumplatest" data-finished={justFinished || undefined} aria-label={tr("Scroll to the latest message")} title={tr("Scroll to the latest message")} onClick={() => scrollToLatest()}>
+                <Icon name="chevron" size={18}/></button>) : null)}</div>) : null)}</div>
+          <Composer composerRef={composerRef} loaded={!!loaded} streaming={streaming} onSubmit={submit} onKey={onComposerKey} session={session} onPreview={openPreview} textareaRef={textarea}/>
         </DropZone>
         {tr(!setupVisible && selectedRun && session ? <Suspense fallback={null}><TimeSkipPanel key={selectedRun.id} run={selectedRun} sessionId={session.id} inline={inlinePreview} expanded={expanded} onCompare={setExpanded} onPreview={openPreview} onClose={() => { setSelectedPreview(null); setExpanded(false); closePreviewPanel(); }}/></Suspense> : null)}
         {tr(!setupVisible && planShown ? <PlanPanel chatId={session?.id}/> : null)}
-        <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible || planShown ? null : selectedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
+        {tr(!setupVisible && browserShown && browserView ? <LiveBrowserPanel view={browserView} inline={inlinePreview} onOpenHtmlPreview={openPreview} onClose={() => closeTab(liveBrowserId)}/> : null)}
+        <ArtifactPanel items={previews} onCloseTab={closeTab} selected={setupVisible || planShown || browserShown ? null : resolvedPreview} onSelect={selectPreview} onClose={() => { setSelectedPreview(null); closePreviewPanel(); }} inline={inlinePreview}/>
         {tr(resizeHandle)}
       </div>
+      <BranchChatDialog request={branchRequest} onClose={() => setBranchRequest(null)}/>
     </>);
 }
 interface SlashCommand {
@@ -580,39 +708,27 @@ interface SlashCommand {
     icon: IconName;
     run: () => void;
 }
-/** Tell the toolbar button which of "Pause for update" and "Resume agents" it is now. */
-function announcePaused(paused: boolean) { window.dispatchEvent(new CustomEvent('strata:agents-paused', { detail: paused })); }
-/** Whether the host still holds the pause; true when it cannot be asked, so the person is never left without a Resume. */
-async function hostIsPaused() {
-    try { return (await api.get<{ paused?: boolean }>('/api/agent/status')).paused === true; } catch { return true; }
-}
-/** Resolves true when the host is paused afterwards (also after a failed preparation: the host stays paused until it is resumed). */
-async function pauseForUpdate() {
-    pushToast('info', 'Saving agent work and preparing the update…');
-    try {
-        const result = await api.post<{ checkpoint: string; receipts: { chatId: string; helperId?: string }[] }>('/api/chat/pause-for-update', {});
-        const agents = result.receipts.map(row => (row.helperId ?? row.chatId) + ' ✓');
-        pushToast('info', 'Agent work saved. Ready for update.', [...agents, result.checkpoint].join('\n'));
-        announcePaused(true);
-        return true;
-    } catch (error) {
-        pushToast('error', 'Update preparation failed', error instanceof Error ? error.message : String(error));
-        const paused = await hostIsPaused();
-        announcePaused(paused);
-        return paused;
-    }
-}
-/** Lift the pause (#7099): for a pause the person started and no update followed. Resolves true when the agents work again. */
-async function resumeAfterUpdate() {
-    try {
-        await api.post('/api/chat/resume-after-update', {});
-        pushToast('info', 'Agent work resumed.');
-        announcePaused(false);
-        return true;
-    } catch (error) {
-        pushToast('error', 'Could not resume agent work', error instanceof Error ? error.message : String(error));
-        return false;
-    }
+function BranchChatDialog({ request, onClose }: { request: { messageId: string; initialTitle: string } | null; onClose: () => void }) {
+    const [title, setTitle] = useState('');
+    const ime = useImeKeys();
+    useEffect(() => {
+        if (request)
+            setTitle(request.initialTitle);
+    }, [request]);
+    const commit = () => {
+        if (!request || !title.trim())
+            return;
+        branchFrom(request.messageId, title.trim());
+        onClose();
+    };
+    return (<Dialog open={!!request} compact title={tr("Branch from here")} onClose={onClose} actions={<><Btn onClick={onClose}>{tr("Cancel")}</Btn><Btn variant="primary" disabled={!title.trim()} onClick={commit}>{tr("New chat")}</Btn></>}><label className="input-field" htmlFor="branch-chat-name"><span>{tr("Chat name")}</span><input className="st-input" id="branch-chat-name" value={title} autoFocus onFocus={e => e.currentTarget.select()} onChange={e => setTitle(e.target.value)} {...ime.events} onKeyDown={e => {
+            if (ime.owns(e))
+                return;
+            if (e.key === 'Enter' && title.trim()) {
+                e.preventDefault();
+                commit();
+            }
+        }}/></label></Dialog>);
 }
 function useSlashCommands(clear: () => void, setDraft: (value: string) => void): SlashCommand[] {
     const demo = useStore(s => s.library?.mode === 'simulated');
@@ -660,6 +776,15 @@ function readerHasSelection(scroller: HTMLElement): boolean {
     return !!sel && !sel.isCollapsed && !!sel.anchorNode && scroller.contains(sel.anchorNode) && sel.toString().trim().length > 0;
 }
 const NO_QUOTES: Quote[] = [];
+function cleanQuotePreview(raw: string): string {
+    return raw
+        .split('\n')
+        .filter(line => !/^\s*\|?(?:\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$/.test(line))
+        .map(line => line.replace(/^\s*\|\s*|\s*\|\s*$/g, '').replace(/\s*\|\s*/g, ' · '))
+        .join(' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
 /** The message that goes out: the quoted passages in their fixed form, then the person's words. A command such as /plan goes out as typed. */
 function quotedMessage(quotes: readonly Quote[], text: string, numbered = false): string {
     if (!quotes.length || text.startsWith('/')) return text;
@@ -669,21 +794,121 @@ function quotedMessage(quotes: readonly Quote[], text: string, numbered = false)
     rememberQuoteSources(out.text, out.sources);
     return out.text;
 }
-function Composer({ draft, setDraft, loaded, streaming, onSubmit, onKey, session, onPreview, textareaRef, }: {
-    draft: string;
-    setDraft: (v: string) => void;
+interface ComposerHandle {
+    setDraft(value: string): void;
+    getDraft(): string;
+}
+interface ComposerAttachment {
+    id: string;
+    name: string;
+    kind: 'text' | 'pdf';
+    content?: string;
+}
+function Composer({ composerRef, loaded, streaming, onSubmit, onKey, session, onPreview, textareaRef, }: {
+    composerRef: React.RefObject<ComposerHandle | null>;
     loaded: boolean;
     streaming: boolean;
-    onSubmit: () => void;
+    onSubmit: (rawDraft: string, actions: { setDraft: (v: string) => void; clearAttachments: () => void; getDraft: () => string }, attachments?: ComposerAttachment[]) => void;
     onKey: (e: React.KeyboardEvent) => void;
     session: Session | null;
     onPreview: (a: PreviewArtifact) => void;
     textareaRef: React.RefObject<HTMLTextAreaElement | null>;
 }) {
+    const draftKey = `strata.chat-draft.${session?.id ?? 'new'}`;
+    const readSavedDraft = (key: string) => {
+        const saved = sessionStorage.getItem(key);
+        if (saved && !saved.trim()) {
+            sessionStorage.removeItem(key);
+            return '';
+        }
+        return saved ?? '';
+    };
+    const [draft, setDraftState] = useState(() => readSavedDraft(draftKey));
+    const draftRef = useRef(draft);
+    draftRef.current = draft;
+    const [attachedFiles, setAttachedFiles] = useState<ComposerAttachment[]>([]);
+    const attachedRef = useRef(attachedFiles);
+    attachedRef.current = attachedFiles;
+    const persistTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const resizeFrame = useRef(0);
+    const scheduleResize = useCallback(() => {
+        const el = textareaRef.current;
+        if (!el) return;
+        const cap = composerCap(window.innerHeight);
+        if (typeof CSS !== 'undefined' && typeof CSS.supports === 'function' && CSS.supports('field-sizing', 'content')) {
+            el.style.maxHeight = `${cap}px`;
+            return;
+        }
+        if (resizeFrame.current) cancelAnimationFrame(resizeFrame.current);
+        resizeFrame.current = requestAnimationFrame(() => {
+            resizeFrame.current = 0;
+            const target = textareaRef.current;
+            if (!target) return;
+            const nextCap = composerCap(window.innerHeight);
+            if (target.scrollHeight > target.clientHeight) {
+                target.style.height = `${Math.min(nextCap, target.scrollHeight)}px`;
+                return;
+            }
+            const prev = target.style.height;
+            target.style.height = 'auto';
+            const next = `${Math.min(nextCap, target.scrollHeight)}px`;
+            target.style.height = prev === next ? prev : next;
+        });
+    }, [textareaRef]);
+    useEffect(() => {
+        setDraftState(readSavedDraft(draftKey));
+        setAttachedFiles([]);
+        scheduleResize();
+        return () => {
+            if (persistTimer.current) {
+                clearTimeout(persistTimer.current);
+                persistTimer.current = null;
+            }
+            if (resizeFrame.current) {
+                cancelAnimationFrame(resizeFrame.current);
+                resizeFrame.current = 0;
+            }
+        };
+    }, [draftKey, scheduleResize]);
+    useEffect(() => {
+        window.addEventListener('resize', scheduleResize);
+        return () => window.removeEventListener('resize', scheduleResize);
+    }, [scheduleResize]);
+    const persistDraft = useCallback((value: string, immediate: boolean) => {
+        if (persistTimer.current) { clearTimeout(persistTimer.current); persistTimer.current = null; }
+        if (immediate) {
+            if (value) sessionStorage.setItem(draftKey, value);
+            else sessionStorage.removeItem(draftKey);
+            syncDraftToResume(draftKey, value);
+            return;
+        }
+        persistTimer.current = setTimeout(() => {
+            persistTimer.current = null;
+            if (value) sessionStorage.setItem(draftKey, value);
+            else sessionStorage.removeItem(draftKey);
+            syncDraftToResume(draftKey, value);
+        }, 250);
+    }, [draftKey]);
+    const setDraft = useCallback((value: string) => {
+        draftRef.current = value;
+        setDraftState(value);
+        persistDraft(value, value === '');
+        scheduleResize();
+    }, [persistDraft, scheduleResize]);
+    const actionsRef = useRef({ setDraft, getDraft: () => draftRef.current });
+    actionsRef.current = { setDraft, getDraft: () => draftRef.current };
+    useEffect(() => {
+        composerRef.current = actionsRef.current;
+        return () => { if (composerRef.current === actionsRef.current) composerRef.current = null; };
+    }, [composerRef, setDraft]);
     const clearDraft = useCallback(() => setDraft(''), [setDraft]);
-    const photos = useChatPhotos(session?.id), native = useNative();
+    const clearAttachments = useCallback(() => setAttachedFiles([]), []);
+    const handleSend = useCallback(() => onSubmit(draftRef.current, { ...actionsRef.current, clearAttachments }, attachedRef.current), [onSubmit, clearAttachments]);
+    const photos = useChatPhotos(session?.id), nativeReady = useNative(n => !!n?.instances.some(i => i.status === 'ready'));
+    const defaultMode = useStore(s => s.chatDefaults.mode);
+    const chatMode = session?.preferences?.mode ?? defaultMode;
     const remotePick = useStore(s => s.remoteModel), remoteProviders = useStore(s => s.providers);
-    const canChat = hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded, nativeReady: !!native?.instances.some(i => i.status === 'ready') });
+    const canChat = hasModelToChat({ remote: chosenRemote(remoteProviders, remotePick), localLoaded: loaded, nativeReady });
     const whileBusy = useStore(s => s.whileBusy), parkedList = useStore(s => (session ? s.parked[session.id] : undefined)) ?? NO_PARKED;
     const quoteList = useStore(s => (session ? s.quotes[session.id] : undefined)) ?? NO_QUOTES;
     const awaitingQuestion = useStore(s => !!(session && s.agentAsks[session.id]?.length));
@@ -714,25 +939,58 @@ function Composer({ draft, setDraft, loaded, streaming, onSubmit, onKey, session
     useEffect(() => {
         setCursor(0);
     }, [slashQuery]);
-    return (<div className="composerwrap">
+    const wrapRef = useRef<HTMLDivElement>(null);
+    useEffect(() => {
+        const el = wrapRef.current;
+        const host = el?.closest<HTMLElement>('.chatcol');
+        if (!el || !host || typeof ResizeObserver === 'undefined')
+            return undefined;
+        const syncClearance = () => {
+            const wrapBox = el.getBoundingClientRect();
+            const scale = el.offsetWidth > 0 && wrapBox.width > 0 ? wrapBox.width / el.offsetWidth : 1;
+            const h = Math.ceil(wrapBox.height / scale);
+            if (h > 0)
+                host.style.setProperty('--st-composer-clearance', `${h + 28}px`);
+            const capsule = el.querySelector<HTMLElement>('.st-composer');
+            if (capsule && wrapBox.height > 0) {
+                const capBox = capsule.getBoundingClientRect();
+                const under = Math.max(12, Math.ceil((wrapBox.bottom - capBox.bottom) / scale) + 6);
+                host.style.setProperty('--st-under-composer', `${under}px`);
+            }
+        };
+        syncClearance();
+        const ro = new ResizeObserver(syncClearance);
+        ro.observe(el);
+        return () => ro.disconnect();
+    }, []);
+    return (<div className="composerwrap" ref={wrapRef}>
       <div className="composer">
         <div className="composer__inner">
           <ApprovalDock sessionId={session?.id}/>
           {tr(fileError ? <ErrorNotice message={fileError} action={tr("Dismiss")} onRetry={() => setFileError('')}/> : null)}
-          <FolderChip chatId={session?.id} disabled={streaming}/>
+          {tr(chatMode !== 'chat' ? <FolderChip chatId={session?.id} disabled={streaming} hasMessages={(session?.messages.length ?? 0) > 0}/> : null)}
           <GoalBar chatId={session?.id}/>
-          {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
-          {tr(parkedList.length ? <div className="parked" role="status">{tr(parkedList.map((text, i) => <div className="parked__item" key={`${i}-${text}`}><span className="xs muted">{tr("Waiting to send")}</span><span className="parked__text" title={text}>{text}</span><IconBtn name="x" size={14} title={tr("Take back")} onClick={() => { const back = takeParked(session!.id, i); if (back !== undefined && !draft.trim()) setDraft(back); }}/></div>))}</div> : null)}
-          <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined} style={{ boxShadow: 'var(--st-sh-bar)' }}>
+          {tr(quoteList.length ? <div className="quotes">{tr(quoteList.map(q => <div className="quote" key={q.id}><button type="button" className="quote__body" title={tr("Go to the quoted message")} onClick={() => document.querySelector(`[data-message-id="${CSS.escape(q.messageId)}"]`)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() })}><span className="xs muted">{tr(q.role === 'user' ? "Quoting you" : "Quoting the assistant")}</span><span className="quote__text">{cleanQuotePreview(q.text) || q.text}</span></button><IconBtn name="x" size={14} title={tr("Remove this quote")} onClick={() => removeQuote(session!.id, q.id)}/></div>))}</div> : null)}
+          {tr(parkedList.length ? <div className="parked" role="status">{tr(parkedList.map((text, i) => <div className="parked__item" key={`${i}-${text}`}><span className="xs muted">{tr("Waiting to send")}</span><span className="parked__text" title={text}>{text}</span><IconBtn name="x" size={14} title={tr("Take back")} onClick={() => { const back = takeParked(session!.id, i); if (back !== undefined && !draftRef.current.trim()) setDraft(back); }}/></div>))}</div> : null)}
+          <div className="st-composer" data-awaiting-answer={awaitingQuestion || undefined}>
+          {tr(attachedFiles.length ? <div className="composer-attachments">{tr(attachedFiles.map(a => <div key={a.id} className="composer-att">{a.content ? <button type="button" className="composer-att__btn" onClick={() => onPreview({ id: a.id, kind: 'markdown', title: a.name, content: a.content! })}><Icon name="file" size={14}/><span>{a.name}</span></button> : <span className="composer-att__btn"><Icon name="file" size={14}/><span>{a.name}</span></span>}<IconBtn name="x" size={12} title={tr("Remove {0}", [a.name])} onClick={() => setAttachedFiles(prev => prev.filter(x => x.id !== a.id))}/></div>))}</div> : null)}
           {tr(photos.length ? <ChatPhotos photos={photos} onRemove={id => removeChatPhoto(id, session?.id)}/> : null)}
-          <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Try /time-skip, or load a model to chat…')} onFocus={() => setSlashDismissed(false)} onBlur={() => ime.current.reset()} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
+          <textarea ref={textareaRef} rows={1} value={draft} disabled={awaitingQuestion} aria-label={tr("Message Strata")} placeholder={tr(awaitingQuestion ? 'Answer the question above to continue…' : canChat ? 'Message Strata…' : 'Load a model to start chatting…')} onFocus={() => setSlashDismissed(false)} onBlur={() => { ime.current.reset(); if (draftRef.current && !draftRef.current.trim()) setDraft(''); }} onCompositionStart={() => ime.current.compositionStart()} onCompositionEnd={(e) => ime.current.compositionEnd(e.timeStamp)} onPaste={(e) => {
             // A picture on the clipboard (a screenshot, a copied image) is attached like a dropped file; text pastes as usual.
             const files = pastedFiles(e.clipboardData);
             if (!files.length)
                 return;
             e.preventDefault();
             window.dispatchEvent(new CustomEvent(DROP_EVENT, { detail: files }));
-        }} onChange={(e) => { setSlashOpen(false); setSlashDismissed(false); setDraft(e.target.value); e.currentTarget.style.height = "auto"; e.currentTarget.style.height = `${Math.min(180, e.currentTarget.scrollHeight)}px`; }} onKeyDown={(e) => {
+        }} onChange={(e) => {
+            const value = e.target.value;
+            setSlashOpen(false);
+            setSlashDismissed(false);
+            draftRef.current = value;
+            setDraftState(value);
+            persistDraft(value, value === '');
+            scheduleResize();
+        }} onKeyDown={(e) => {
             // A key that belongs to the IME (the Enter that commits a conversion, in the order each engine delivers it) is not ours (#5071).
             if (ime.current.keyDown({ key: e.key, isComposing: e.nativeEvent.isComposing, keyCode: e.nativeEvent.keyCode }, e.timeStamp))
                 return;
@@ -766,26 +1024,26 @@ function Composer({ draft, setDraft, loaded, streaming, onSubmit, onKey, session
             onKey(e);
             if (composerSends(e)) {
                 e.preventDefault();
-                onSubmit();
+                handleSend();
             }
         }}/>
           <div className="st-composer__bar">
-            <ComposerControls draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming} onSlash={() => { setSlashDismissed(false); setSlashOpen(true); requestAnimationFrame(() => textareaRef.current?.focus()); }} onError={setFileError} onAttach={(name, text) => { setDraft(`${draft}${draft ? '\n\n' : ''}Attached ${name}\n\n${text}`); requestAnimationFrame(() => textareaRef.current?.focus()); }}/>
+            <ComposerControls draft={draft} onDraft={setDraft} session={session} onPreview={onPreview} streaming={streaming} onSlash={() => { setSlashDismissed(false); setSlashOpen(true); requestAnimationFrame(() => textareaRef.current?.focus()); }} onError={setFileError} onAttach={(name, text) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), name, kind: 'text', content: text }]); requestAnimationFrame(() => textareaRef.current?.focus()); }} onAttachFile={(file) => { setAttachedFiles(prev => [...prev, { id: crypto.randomUUID(), ...file }]); requestAnimationFrame(() => textareaRef.current?.focus()); }}/>
             {streaming ? <>
-              {whileBusy !== 'wait' && !!draft.trim() && <Btn variant="primary" size="sm" icon="send" onClick={onSubmit}>{tr('Send')}</Btn>}
-              <Btn variant="secondary" size="sm" icon="stop" onClick={stopStreaming}>{tr('Stop')}</Btn>
-            </> : <Btn variant="primary" size="sm" icon="send" disabled={(!draft.trim() && !photos.length) || draft.trim() === '/' || (!canChat && timeSkipPrompt(draft) === null)} onClick={onSubmit}>{tr('Send')}</Btn>}
+              {whileBusy !== 'wait' && (!!draft.trim() || !!attachedFiles.length) && <button type="button" className="composer-send" aria-label={tr("Send")} title={tr("Send")} onClick={handleSend}><Icon name="arrow-up" size={17}/></button>}
+              <button type="button" className="composer-stop" aria-label={tr("Stop")} title={tr("Stop")} onClick={stopStreaming}><Icon name="stop" size={14}/></button>
+            </> : ((!!draft.trim() && draft.trim() !== '/') || photos.length > 0 || attachedFiles.length > 0) ? <button type="button" className="composer-send" aria-label={tr("Send")} title={tr("Send")} disabled={(!canChat && timeSkipPrompt(draft) === null)} onClick={handleSend}><Icon name="arrow-up" size={17}/></button> : null}
           </div>
         </div>
         {tr(streaming && draft.trim() && whileBusy !== 'wait' ? <p className="xs muted composer__busy-hint" role="status">{tr(whileBusy === 'queue' ? "Enter sends it when the answer is done." : "Enter sends it at the next step, or after the answer if needed.")}</p> : null)}
-        {tr(showNoModelHint({ streaming, canChat, hasText: !!draft.trim(), hasPhotos: photos.length > 0, bareSlash: draft.trim() === '/', isTimeSkip: timeSkipPrompt(draft) !== null }) ? <p className="xs muted composer__busy-hint" role="status">{tr("No model is loaded. Load one in Models to send this message.")}</p> : null)}
-        <ChatTelemetry session={session}/>
+        {tr(showNoModelHint({ streaming, canChat, hasText: !!draft.trim(), hasPhotos: photos.length > 0, bareSlash: draft.trim() === '/', isTimeSkip: timeSkipPrompt(draft) !== null }) ? <p className="xs muted composer__busy-hint" role="status">{tr("No model is loaded. Load one in Models to send this message.")} <button type="button" className="composer__hint-action" onClick={() => go('models')}>{tr("Models")}</button></p> : null)}
         </div>
       </div>
       {/* Outside the composer's glass on purpose: a material sampling another
                 material blurs an already-blurred backdrop, which Liquid Glass
                 prohibits and which doubles the compositor cost for a muddier result.
                 The host repeats the composer's padding so the menu keeps its column. */}
+      <div id="composer-dictation-slot" className="composer-dictation-slot"/>
       {tr(slashQuery !== null ? (<div className="slashmenu-host" ref={slashHostRef}>
           <SlashMenu query={slashQuery} commands={commands} cursor={cursor} onHover={setCursor} onPick={(c) => {
                 setSlashOpen(false);
@@ -796,13 +1054,16 @@ function Composer({ draft, setDraft, loaded, streaming, onSubmit, onKey, session
     </div>);
 }
 const Message = memo(MessageView);
-function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun, }: {
+function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePreview, onOpenLink, onOpenFile, onOpenFolder, onRequestBranch, onOpenTimeSkip, timeSkipDone, timeSkipReal, timeSkipRun, }: {
     message: ChatMessage;
     isLast: boolean;
     onEditPrompt: (text: string) => void;
     onPreview: (a: PreviewArtifact) => void;
     onClosePreview: (id: string) => void;
     onOpenLink: (url: string) => void;
+    onOpenFile: (filePath: string, fileName: string, messageText?: string) => void;
+    onOpenFolder: (filePath: string, dirPath: string) => void;
+    onRequestBranch: (messageId: string) => void;
     onOpenTimeSkip: (id: string) => void;
     timeSkipDone: boolean;
     timeSkipReal?: boolean;
@@ -819,14 +1080,19 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
     const planCard = !!m.planId && storedPlan?.id === m.planId;
     // A reply with activity lines is drawn piece by piece in the order it came; one without is the plain text it always was.
     const grouped = !!m.blocks?.some(b => b.kind === 'group');
+    const workLog = useMemo(() => (m.role === 'assistant' && m.activity?.length ? summarizeWorkLog(m.activity, !!m.streaming) : null), [m.role, m.activity, m.streaming]);
+    const stageSummary = useMemo(() => (m.role === 'assistant' ? deriveStages(m.tools, !!m.streaming) : null), [m.role, m.tools, m.streaming]);
     const [sentTime, setSentTime] = useState(() => relTime(m.at));
     const sentQuote = m.role === 'user' ? parseQuoted(m.content) : null;
+    const contentRef = useRef(m.content);
+    contentRef.current = m.content;
+    const handleOpenFile = useCallback((filePath: string, fileName: string) => onOpenFile(filePath, fileName, contentRef.current), [onOpenFile]);
     // #5993: which of this message's numbered quotes still have their source message in the chat ('1' / '0' each; '' when it has none), so a deleted source shows its label without the jump
     const quoteSourcesHere = useStore(s => m.quotes?.length ? m.quotes.map(q => s.sessions.find(x => x.id === activeSession)?.messages.some(y => y.id === q.messageId) ? '1' : '0').join('') : '');
     if (m.role === 'user') {
         const followUp = isLiveFollowUp(m);
         return (<div className={cx('st-msg st-msg--user', followUp && 'st-msg--follow-up')} data-message-id={m.id} onMouseEnter={() => setSentTime(relTime(m.at))} onFocus={() => setSentTime(relTime(m.at))}>
-        <div className="st-bubble">{tr(m.photos?.length ? <ChatPhotos photos={m.photos}/> : null)}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/><span className="st-bubble__text">{sentQuote.reply}</span></> : m.markdown ? <Markdown text={m.content} onOpenLink={onOpenLink} imageSession={activeSession}/> : <span className="st-bubble__text">{m.content}</span>}</div>
+        <div className="st-bubble">{tr(m.photos?.length ? <ChatPhotos photos={m.photos}/> : null)}{sentQuote ? <><SentQuotes quotes={sentQuote.quotes} numbered={sentQuote.numbered} sources={m.quotes} exists={id => { const i = m.quotes?.findIndex(q => q.messageId === id) ?? -1; return i >= 0 && quoteSourcesHere[i] === '1'; }}/><span className="st-bubble__text">{sentQuote.reply}</span></> : m.markdown ? <Markdown text={m.content} onOpenLink={onOpenLink} imageSession={activeSession} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/> : <span className="st-bubble__text">{m.content}</span>}</div>
         <div className="st-msg__meta">
           <time dateTime={m.at} title={tr(new Date(m.at).toLocaleString(localeTag()))}>{followUp ? new Date(m.at).toLocaleTimeString(localeTag(), { timeStyle: 'medium' }) : tr(sentTime)}</time>
           <span className="st-msg__actions">
@@ -836,25 +1102,27 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
                 if (prompt !== null)
                     onEditPrompt(prompt);
             }}/>
-            <MessageMenu label={tr("More message actions")}><button role="menuitem" className="menu__item" onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'user')}>{tr("Quote")}</button><button role="menuitem" className="menu__item" onClick={() => branchFrom(m.id)}><Icon name="branch"/>{tr("Branch from here")}</button></MessageMenu>
+            <IconBtn name="quote" title={tr("Quote")} onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'user')}/>
+            <IconBtn name="branch" title={tr("Branch from here")} onClick={() => onRequestBranch(m.id)}/>
           </span>
         </div>
       </div>);
     }
-    return (<div className="st-msg st-msg--assistant" data-message-id={m.id} data-error={m.error ? 'true' : undefined}>
-      {tr(m.reasoning ? <ReasoningBlock message={m}/> : null)}
+    return (<div className="st-msg st-msg--assistant" data-message-id={m.id} data-last={isLast || undefined} data-streaming={m.streaming || undefined} data-error={m.error ? 'true' : undefined}>
+      {tr(m.reasoning ? <ReasoningBlock message={m} workSteps={workLog?.steps} totalDurationMs={workLog?.totalDurationMs}/> : null)}
+      {tr(stageSummary && !planCard && !m.timeSkipId ? <StageChecklist summary={stageSummary} streaming={!!m.streaming} startedAt={Date.parse(m.at) || Date.now()} finishedDurationMs={m.durationMs ?? workLog?.totalDurationMs}/> : null)}
 
 
       {/* In a reply with activity lines the line is the one live cue for a running or finished tool (and the status line below says what it is doing now); the
           card stays only for what needs the person: a question waiting, a denied or failed call. A card that came and went above the text moved the whole reply. */}
       {tr((m.tools ?? []).filter(t => shownToolCard(t, grouped, hideFailedTools)).map((t) => (<ToolCard key={t.id} tool={t}/>)))}
 
-      {tr(!(m.timeSkipId && timeSkipReal && !timeSkipDone) && (m.content || m.error || m.activity?.length || !m.streaming || !liveStatus || !!m.drafts?.length) ? <div className="st-bubble">
+      {tr(!(m.timeSkipId && timeSkipReal && !timeSkipDone) && (m.content || m.error || (!stageSummary && !m.reasoning && hasMeaningfulWorkSteps(workLog?.steps)) || !m.streaming || !liveStatus || !!m.drafts?.length) ? <div className="st-bubble">
         {tr(planCard ? <PlanCard chatId={activeSession} planId={m.planId!}/> : null)}
         {tr(m.error ? (<ErrorNotice message={m.error} detail={m.errorDetail} {...contextRecovery(m.errorCode)}/>) : null)}
-        {tr(m.activity?.length ? <details className="activity-history" open={m.streaming}><summary>{tr('Work log')} · {tr(m.activity.length)}</summary><ol>{tr(m.activity.map((entry, i) => <li key={`${entry.at}-${i}`}>{tr(entry.text)}</li>))}</ol></details> : null)}
-        {tr(grouped && !planCard && !m.timeSkipId ? m.blocks!.map((b, i) => b.kind === 'group' ? <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <Markdown key={i} text={b.text} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview}/>) : null)}
-        {tr(m.content && !planCard && !grouped ? (<Markdown text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : m.content} onOpenLink={onOpenLink} imageSession={activeSession} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview}/>) : !m.error && m.streaming && !liveStatus ? (<span className="typing" aria-label={tr("Generating")}>
+        {tr(!stageSummary && !m.reasoning && workLog && hasMeaningfulWorkSteps(workLog.steps) ? <details className="activity-history"><summary className="worklog-summary" data-live={m.streaming || undefined}><span className="worklog-summary__label">{tr('Work log')}</span>{tr(workLog.totalDurationMs >= 500 ? <span className="worklog-summary__time">{formatStepDuration(workLog.totalDurationMs)}</span> : null)}<Icon name="chevron" size={12} className="worklog-summary__chev"/><span className="worklog-summary__count">{tr(workLog.steps.length === 1 ? '1 step' : '{0} steps', [workLog.steps.length])}</span></summary><ol className="worklog-list">{tr(workLog.steps.map(step => <li key={step.key} className="worklog-step" data-kind={step.kind} data-live={step.live || undefined}><span className="worklog-step__dot" aria-hidden="true"><Icon name={step.icon} size={12}/></span><span className="worklog-step__body"><span className="worklog-step__title">{tr(step.title)}</span>{tr(step.badge ? <span className="worklog-step__badge">{tr(step.badge)}</span> : null)}</span>{tr(step.durationMs ? <span className="worklog-step__dur">{formatStepDuration(step.durationMs)}</span> : null)}</li>))}</ol></details> : null)}
+        {tr(grouped && !planCard && !m.timeSkipId ? m.blocks!.map((b, i) => b.kind === 'group' ? <ActivityLine key={b.id} group={b} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <Markdown key={i} text={b.text} onOpenLink={onOpenLink} imageSession={activeSession} previewId={`${m.id}-b${i}`} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : null)}
+        {tr(m.content && !planCard && !grouped ? (<Markdown text={m.timeSkipId && !timeSkipReal ? hostLive ? tr('This was a sample run made while the app could not reach its host.') : timeSkipDone ? tr('The result is ready. Switch between Original and Updated, or compare them side by side. This example uses sample outputs and simulated checks.') : tr('Revising the saved draft. Follow the result in the sidebar. This example uses sample outputs and simulated checks.') : m.content} onOpenLink={onOpenLink} imageSession={activeSession} previewId={m.id} onPreview={onPreview} onClosePreview={onClosePreview} onOpenFile={handleOpenFile} onOpenFolder={onOpenFolder}/>) : !m.error && m.streaming && !liveStatus ? (<span className="typing" aria-label={tr("Generating")}>
             <i />
             <i />
             <i />
@@ -864,9 +1132,10 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
         {/* the caret follows the text being written; after an activity line it hung on a row of its own and the reply jumped when the text went on */}
         {tr(m.streaming && m.content && !m.drafts?.length && (!grouped || m.blocks!.at(-1)?.kind === 'text') ? <span className="caret" aria-hidden="true"/> : null)}
       </div> : null)}
+      {tr(m.streaming && m.deliverables?.length && !m.timeSkipId ? <WorkingFiles files={m.deliverables} sessionId={activeSession ?? ''} onPreview={onPreview}/> : null)}
       {tr(m.skills?.length && !m.streaming ? <SkillsUsed skills={m.skills}/> : null)}
-      {tr(m.deliverables?.length && !m.streaming ? <div className="deliverables">{m.deliverables.length >= COMPACT_FILES_FROM ? <FilesSummary files={m.deliverables} answer={m.content} sessionId={activeSession ?? ''} onPreview={onPreview}/> : <>{m.deliverables.map(f => <FileCard key={f.path} file={f} sessionId={activeSession ?? ''} onPreview={onPreview}/>)}<EditedFiles files={m.deliverables} sessionId={activeSession ?? ''} onPreview={onPreview}/></>}</div> : null)}
-      {tr(m.streaming && isLast && !m.timeSkipId ? <StatusLine sessionId={activeSession} startedAt={Date.parse(m.at) || Date.now()} tokens={m.tokens}/> : null)}
+      {tr(m.deliverables?.length && !m.streaming ? <div className="deliverables">{m.deliverables.length >= COMPACT_FILES_FROM ? <FilesSummary files={m.deliverables} answer={m.content} sessionId={activeSession ?? ''} onPreview={onPreview}/> : m.deliverables.map(f => <FileCard key={f.path} file={f} sessionId={activeSession ?? ''} onPreview={onPreview}/>)}</div> : null)}
+      {tr(m.streaming && isLast && !m.timeSkipId ? <StatusLine sessionId={activeSession} startedAt={Date.parse(m.at) || Date.now()} tokens={m.tokens} tps={m.tps} stageTitle={stageSummary?.activeTitle} completedStages={stageSummary?.doneCount ?? 0} hasContent={!!m.content.trim()} hasReasoning={!!m.reasoning}/> : null)}
 
       {tr(m.timeSkipId && timeSkipReal && !timeSkipDone && timeSkipRun ? <Suspense fallback={null}><TimeSkipWorking run={timeSkipRun} sessionId={activeSession ?? ''}/></Suspense> : m.timeSkipId && (!timeSkipReal || (timeSkipRun?.job?.files?.length ?? 0) > 0) ? <button className="timeskip-chat-card" onClick={() => onOpenTimeSkip(m.timeSkipId!)}><Icon name="branch" size={20}/><span><strong>{tr("Time-skip")}</strong><span>{tr(timeSkipDone ? 'Result ready · compare versions' : 'Revising · follow progress')}</span></span><Icon name="chevron" size={16} className="timeskip-card-arrow"/></button> : null)}
       {tr(m.media?.length ? <ChatMedia items={m.media} onPreview={onPreview}/> : null)}
@@ -874,18 +1143,12 @@ function MessageView({ message: m, isLast, onEditPrompt, onPreview, onClosePrevi
 
       {tr(!m.streaming && !m.timeSkipId && (m.content || m.error) ? (<div className="st-msg__meta">
           <span className="st-msg__actions">
-            {tr(isLast ? <>
-              <CopyBtn text={m.content} label="Response" title="Copy response"/>
-              <IconBtn name="refresh" title={tr("Ask again")} onClick={() => void retryLast(m.id)}/>
-            </> : null)}
-            <MessageMenu label={tr("More response actions")}>
-              {tr(!isLast ? <><CopyMenuItem text={m.content} label="Response">Copy response</CopyMenuItem><button role="menuitem" className="menu__item" onClick={() => void retryLast(m.id)}>{tr("Ask again")}</button></> : null)}
-              {tr(isLast ? <button role="menuitem" className="menu__item" onClick={() => void continueLast()}>{tr("Continue")}</button> : null)}
-              <button role="menuitem" className="menu__item" onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'assistant')}>{tr("Quote")}</button>
-              <button role="menuitem" className="menu__item" onClick={() => branchFrom(m.id)}>{tr("Branch from here")}</button>
-              {tr(m.tokens || m.tps || m.durationMs ? <p className="xs muted response-stats">{tr(m.tokens ? `${tokens(m.tokens)} tokens` : '')}{tr(m.tps ? ` · ${tps(m.tps)} tok/s` : '')}{tr(m.durationMs ? ` · ${duration(m.durationMs)}` : '')}{tr(m.demo ? ' · Example' : '')}</p> : null)}
-            </MessageMenu>
+            <CopyBtn text={m.content} label="Response" title="Copy response" size={16}/>
+            <IconBtn name="refresh" title={tr("Ask again")} size={16} onClick={() => void retryLast(m.id)}/>
+            <IconBtn name="quote" title={tr("Quote")} size={16} onClick={() => activeSession && addQuote(activeSession, m.content, m.id, 'assistant')}/>
+            <IconBtn name="branch" title={tr("Branch from here")} size={16} onClick={() => onRequestBranch(m.id)}/>
           </span>
+          {tr(m.tokens || m.tps || m.durationMs ? <span className="xs muted response-stats">{tr(m.tokens ? `${tokens(m.tokens)} tokens` : '')}{tr(m.tps ? ` · ${tps(m.tps)} tok/s` : '')}{tr(m.durationMs ? ` · ${duration(m.durationMs)}` : '')}{tr(m.demo ? ' · Example' : '')}</span> : null)}
         </div>) : null)}
     </div>);
 }
@@ -901,14 +1164,6 @@ function SentQuotes({ quotes, numbered, sources, exists }: { quotes: string[]; n
     })}</div>;
     return <div className="sent-quotes" data-open={open || undefined}>{quotes.map((q, i) => <button type="button" key={i} className="sent-quote" aria-expanded={open} title={tr("Show or hide the rest of the quote")} onClick={() => setOpen(v => !v)}><span className="xs muted">{tr("Quoted")}</span><span className="sent-quote__text">{q}</span></button>)}</div>;
 }
-function MessageMenu({ label, children }: {
-    label: string;
-    children: React.ReactNode;
-}) {
-    const [open, setOpen] = useState(false);
-    const trigger = useRef<HTMLButtonElement>(null);
-    return <><button ref={trigger} className="st-btn st-btn--icon" aria-label={tr(label)} aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(v => !v)}><Icon name="ellipsis" size={16}/></button>{tr(open ? <FloatingMenu anchor={trigger.current} title={tr(label)} onClose={() => setOpen(false)}><MenuCloseContext.Provider value={() => setOpen(false)}><div onClick={() => setOpen(false)}>{tr(children)}</div></MenuCloseContext.Provider></FloatingMenu> : null)}</>;
-}
 /**
  * A tool call, with the grant it needs. Approvals are per action and per turn —
  * the model never gets standing permission.
@@ -916,19 +1171,11 @@ function MessageMenu({ label, children }: {
 function ToolCard({ tool: t }: {
     tool: ToolCall;
 }) {
-    const scope = SCOPE[t.scope];
     const pending = t.state === 'proposed';
-    if (!pending && t.state !== 'running')
-        return <details className="disclosure tool-summary"><summary><Icon name="chevron" size={14}/>{tr(t.verb ?? t.name)}{t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}<span>·</span><Icon name={t.state === 'denied' || t.state === 'error' ? 'x' : 'check'} size={14}/>{tr(t.state === 'denied' ? 'Denied' : t.state === 'error' ? 'Failed' : t.live && t.state === 'done' && t.approved ? 'Approved' : 'Done')}</summary><div><code>{t.preview}</code><p className="small muted">{tr(t.result ?? t.effect)}</p></div></details>;
     /* The question and its two buttons are in the dock above the message box (ApprovalDock), so a long reply cannot push them out of view (#4725). */
     if (pending)
         return <p className="approval-wait small muted" role="status"><Icon name="clock" size={14}/>{tr("Waiting for your answer below")}</p>;
-    return <section className="toolcard toolcard--compact" data-state={t.state} aria-label={t.name}>
-    <details className="toolcard__disclosure">
-      <summary><Icon name={t.scope === 'shell' ? 'bolt' : 'tool'} size={17}/><span className="toolcard__title">{tr(t.verb ?? t.name)}</span><span className="toolcard__scope xs muted">{tr(scope.label)}</span><Icon name="chevron" className="toolcard__chevron" size={15}/></summary>
-      <div className="toolcard__body"><code className="toolcard__preview">{t.preview}</code><p className="small muted">{tr(t.effect)}</p>{tr(t.result ? <p className="small">{t.result}</p> : null)}</div>
-    </details>
-    <span className="xs muted toolcard__running" role="status">{tr("Running\u2026")}</span>
-  </section>;
+    const running = t.state === 'running';
+    return <details className="disclosure tool-summary" data-running={running || undefined}><summary><Icon name="chevron" size={14}/>{tr(t.verb ?? t.name)}{t.target ? <><span>·</span><span className="tool-summary__target" title={t.target}>{t.target}</span></> : null}<span>·</span>{running ? <span className="tool-summary__run" role="status">{tr("Running\u2026")}</span> : <><Icon name={t.state === 'denied' || t.state === 'error' ? 'x' : 'check'} size={14}/>{tr(t.state === 'denied' ? 'Denied' : t.state === 'error' ? 'Failed' : t.live && t.state === 'done' && t.approved ? 'Approved' : 'Done')}</>}</summary><div><code>{t.preview}</code><p className="small muted">{tr(t.result ?? t.effect)}</p></div></details>;
 }
 export { cx };

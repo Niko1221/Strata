@@ -194,13 +194,14 @@ export class DeliverableTracker {
 }
 
 const KIND_OF = name => {
-  if (name === 'pwsh' || name === 'bash') return 'command';
-  if (name === 'read' || name === 'read_image') return 'read';
-  if (name === 'write' || name === 'edit') return 'edit';
-  if (name === 'glob' || name === 'grep') return 'search';
-  if (name === 'web_fetch' || name === 'web_search') return 'web';
-  if (String(name).startsWith('mcp__browser__')) return 'browser';
-  if (name === 'subagent') return 'helper';
+  const s = String(name ?? '');
+  if (s === 'pwsh' || s === 'bash' || s.startsWith('mcp__strata-commands__') || s.startsWith('mcp__strata-admin__')) return 'command';
+  if (s === 'read' || s === 'read_image' || s.startsWith('mcp__strata-instructions__')) return 'read';
+  if (s === 'write' || s === 'edit') return 'edit';
+  if (s === 'glob' || s === 'grep' || s === 'mcp__strata-memory__workspace_search' || s === 'mcp__strata-memory__memory_recall' || s === 'mcp__strata-memory__memory_search' || s === 'mcp__strata-memory__memory_list') return 'search';
+  if (s === 'web_fetch' || s === 'web_search') return 'web';
+  if (s.startsWith('mcp__browser__') || s.startsWith('mcp__strata-visual-browser__')) return 'browser';
+  if (s === 'subagent') return 'helper';
   return 'other';
 };
 const NOUN = { command: ['command', 'commands'], read: ['file', 'files'], edit: ['file', 'files'], search: ['search', 'searches'], web: ['web page', 'web pages'], browser: ['browser step', 'browser steps'], helper: ['helper', 'helpers'], other: ['tool', 'tools'] };
@@ -227,6 +228,8 @@ export class ActivityGroups {
   /** A tool card frame (every state change). Counted once, when it is done or has failed. */
   card(tool, deliverable = null) {
     if (!tool || !['done', 'error', 'denied'].includes(tool.state)) return;
+    if (tool.name === 'todo_write' || tool.name === 'present' || tool.name === 'mcp__strata-memory__memory_remember') return;
+    if ((tool.name === 'read' || tool.name === 'read_image') && /[/\\]chat-(?:uploads?|photos?|images?)[/\\]/i.test(String(tool.args?.file_path ?? tool.args?.path ?? ''))) return;
     if (this.seen.has(tool.id)) { if (deliverable) this.#file(deliverable, true); return; }
     this.seen.add(tool.id);
     if (tool.state === 'denied') return;

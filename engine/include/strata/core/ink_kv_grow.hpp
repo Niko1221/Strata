@@ -54,4 +54,14 @@ inline int ink_kv_grow_target(size_t vfree, size_t floor_b, int n_glob, int slot
     return 0;
 }
 
+// #6770, K/V in virtual memory (no copy while growing): the context the card can still reach with the K/V held in VRAM. `alloc_ctx` positions are mapped already; every further
+// position costs `per_pos` bytes (all global visits, plus the drafter's context); `floor_b` stays free. 256-aligned, never below what is mapped, never above `max_ctx`.
+inline int ink_kv_reach_ctx(int alloc_ctx, size_t vfree, size_t floor_b, size_t per_pos, int max_ctx) {
+    const size_t room = vfree > floor_b ? vfree - floor_b : 0;
+    const size_t more = per_pos > 0 ? room / per_pos : 0;
+    const size_t reach = (size_t)std::max(0, alloc_ctx) + std::min<size_t>(more, (size_t)1 << 22);
+    const int r = (int)std::min<size_t>(reach, (size_t)max_ctx) & ~255;
+    return std::min(max_ctx, std::max(alloc_ctx, r));
+}
+
 }  // namespace strata::core

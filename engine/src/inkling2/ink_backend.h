@@ -27,7 +27,7 @@ inline bool dormant_dspark_allowed() {
 }
 
 struct BackendOpts {
-    int max_ctx = 32768;
+    int max_ctx = 131072;    // 128K on every card (owner, 2026-12-02); the plan lowers it with a line when the card cannot hold it
     int parallel = 1;            // 1..64 concurrent slots
     int chunk = 512;             // prompt tokens per step; the CUDA backend picks a larger one by itself while chunk_auto (see strata/core/ink_chunk.hpp)
     bool chunk_auto = true;      // false once --chunk is given; only the CUDA backend reads it, every other backend uses chunk as it is
@@ -45,6 +45,7 @@ struct BackendOpts {
     KvDtype kv_dtype = KvDtype::FP16;
     bool kv_dtype_auto = true;   // default lossless FP16; Host KV Offload handles VRAM capacity (#552)
     std::string kv_offload = "auto"; // "auto" | "on" | "off" (zero-copy mapped pinned host global KV spill)
+    bool kv_prealloc = false;    // --kv-prealloc / STRATA_INK_KV_PREALLOC=1 (CUDA, one slot): map the whole max_ctx of the global K/V at start-up, so nothing grows at run time; refuse to start if it does not fit
     bool enable_dspark = true;
     bool draft_forced = false;   // --draft on (or STRATA_INK_DFLASH2_FORCE=1): load the drafter even when it would take the model out of full residency (strata/core/ink_draft_rule.hpp)
     int spec_beam = -1;          // --draft-beam N: 1 = one linear chain (the block drafter), 4 = the beam tree (default); < 0 = STRATA_INK_SPEC_BEAM or 4
@@ -93,6 +94,9 @@ public:
     // requests whose positions reach kv_capacity_tokens() are the ones to end (#6905); every other failure is fatal.
     virtual bool last_failure_is_kv_growth() const { return false; }
     virtual int kv_capacity_tokens() const { return 0; }
+    // #6770: the context (tokens, one slot) the card can hold NOW: what is mapped plus what the free video memory still takes (CUDA, K/V in virtual memory, --kv-offload off). 0 = no such limit.
+    // A prompt at or above it is refused at the start with a message instead of ending with no tokens when the K/V cannot grow (another program took video memory after the plan).
+    virtual int kv_reachable_tokens() { return 0; }
 
     // Load Section 1 trunk + DSpark + 3x loop-weighted Section 4 experts into device/host memory
     virtual bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err) = 0;
@@ -113,6 +117,36 @@ public:
     }
     virtual bool restore_prompt_checkpoint(int slot, int seq_len) {
         (void)slot; (void)seq_len;
+        return false;
+    }
+
+    // #7620 (opt-in, --slot-cache-mib): park a slot's conversation in host RAM before another request overwrites it, and put it back later.
+    // park_slot(slot, seq_len) takes the slot's valid prompt-end checkpoint at `seq_len` (the one save_prompt_checkpoint made: ShortConv, SWA rings,
+    // drafter state) and COPIES the global K/V of positions [0, seq_len) out; the slot's own checkpoint is gone afterwards. It returns null when the
+    // backend cannot (no checkpoint at seq_len, layer split, no host memory). unpark_slot(slot, seq_len, st) writes the K/V back into the slot's
+    // global K/V and restores the checkpoint, exactly what restore_prompt_checkpoint does for a slot whose K/V is intact; the slot then holds the
+    // conversation as it was at seq_len, and the checkpoint stays valid for the next request. false: nothing was changed that matters (the caller
+    // reads the prompt from the start).
+    struct ParkedState {
+        virtual ~ParkedState() = default;
+        virtual size_t bytes() const = 0;
+        // 0.2.25 item 1 (--conversation-cache-dir): the state as bytes for a file; false = this state cannot be written (nothing is written, the turn reads cold)
+        virtual bool serialize(std::vector<uint8_t>& out) const { (void)out; return false; }
+    };
+    // The same state back from bytes serialize() made (null: not this engine's layout, damaged, or not supported).
+    virtual std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) { (void)p; (void)n; return nullptr; }
+    // What the bytes of a parked state mean on THIS backend: the layout parts a file must match to be restored here (K/V type and layout, window, drafter state).
+    // "" = this backend / load cannot export a conversation (layer split, elastic tiers ...): no file is written, none is read.
+    virtual std::string conversation_identity() const { return std::string(); }
+    // Whether this load can park a conversation at all (park_slot / unpark_slot do something): the CUDA backend without a layer split, the mock. The serve loop reports and uses a
+    // --slot-cache-mib budget only when it can: the host asks the title only when the engine says it keeps the chat (a load that cannot answers slot_cache_mib=0).
+    virtual bool can_park() const { return false; }
+    virtual std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) {
+        (void)slot; (void)seq_len;
+        return nullptr;
+    }
+    virtual bool unpark_slot(int slot, int seq_len, ParkedState& st) {
+        (void)slot; (void)seq_len; (void)st;
         return false;
     }
 
@@ -156,6 +190,8 @@ public:
     // forward_batch would have copied.  A backend that cannot do it returns false from supports_candidates() (the default).
     static constexpr int kInkCandidates = 128;
     virtual bool supports_candidates() const noexcept { return false; }
+    // true when this backend runs its card's opt-in fast kernel set (--fast-kernels / STRATA_INK_FAST_KERNELS=1): today the HIP R9700 only.
+    virtual bool fast_kernel_set_active() const noexcept { return false; }
     // true when the card table asks for candidate rows in the --bench decode loop (RTX 50 fast mode); false everywhere else, so --bench is the shipped loop.
     virtual bool prefers_candidate_rows() const noexcept { return false; }
     virtual bool forward_batch_cand(const StepBatch& batch, CandRows& out, std::string& err) {
@@ -271,6 +307,12 @@ public:
     // 3. Default prefill token cap while other concurrent slots are actively decoding (0 = uncapped).
     virtual int preferred_prefill_cap_with_decoders() const noexcept { return 0; }
 
+    // 3b. Many prompts queued at once (a burst of simultaneous users): the serve loop splits its per-step token budget over every prefilling
+    // slot, which leaves a few tokens per slot, and a backend that runs one forward per slot pays its whole fixed cost (every layer's weights
+    // read once) for each of those few tokens.  A backend returns N > 0 here to have the loop serve fewer slots per step, oldest first, with at
+    // least N prompt tokens each (0 = the budget is split over all of them, as before).
+    virtual int min_prefill_tokens_per_slot() const noexcept { return 0; }
+
     // 4. Optional BCO pre-warm hook for streaming prefix KV warming into an idle slot.
     virtual bool supports_bco_prewarm() const noexcept { return false; }
     virtual bool bco_prewarm(int slot, const int32_t* ids, int count, std::string& err) {
@@ -300,6 +342,8 @@ std::unique_ptr<InkBackend> make_metal_backend();
 #endif
 #ifdef INKLING_ENABLE_SYCL
 std::unique_ptr<InkBackend> make_sycl_backend(const BackendOpts* opts = nullptr);
+// true when the selected Intel GPU is an Arc Battlemage card (the --turbo trunk compaction is for those only)
+bool ink_sycl_is_battlemage(int gpu_index);
 #endif
 
 inline std::unique_ptr<InkBackend> make_default_backend(bool force_cpu = false, const BackendOpts* opts = nullptr) {

@@ -376,6 +376,28 @@ class CalibrationFlowTests(unittest.TestCase):
         self.assertEqual(settings["calibration"]["test-gpu|24GB|test-cpu"]["settings"], report["settings"])
         self.assertFalse(calibration.review("local", report_path)["applicable"])
 
+    def test_a_sweep_that_picked_a_prefill_pipe_chunk_is_saved_not_lost(self):
+        """#7170: a layer-split sweep's prompt-chunk winner (--prefill-pipe) made the report validator raise "unsupported settings" after the whole sweep: no report file."""
+        def with_pipe(cfg, say, **_):
+            out = self.fake_result(cfg, say)
+            out["settings"] = {"--pcie-frac": "0.20", "--prefill-pipe": "768"}
+            return out
+        report_path = self.root / "calibration.json"
+        report = calibration.measure("local", report_path, exclusive_ack=True, runner=with_pipe, say=lambda _: None)
+        self.assertTrue(report_path.exists(), "the sweep's report must be written")
+        self.assertEqual(report["settings"]["--prefill-pipe"], "768")
+        preview = calibration.review("local", report_path)
+        self.assertTrue(preview["applicable"])
+        after = preview["after_args"]
+        self.assertEqual(after[after.index("--prefill-pipe") + 1], "768")
+        applied = calibration.apply_result("local", report_path, exclusive_ack=True, smoke=lambda cfg: 4)
+        self.assertTrue(applied["changed"])
+        args = json.loads(self.config.read_text())["args"]
+        self.assertEqual(args[args.index("--prefill-pipe") + 1], "768")
+        for bad in ("0", "-3", "1.5", "99999", "x"):
+            with self.assertRaises(profiles.ProfileError, msg=bad):
+                calibration._validate_settings({"--prefill-pipe": bad})
+
     def test_applied_result_survives_the_next_launches_with_its_origin(self):
         """#5132: `engine calibrate --apply-result` writes the profile's run config; a launch builds that file again from the installed config and
         used to drop the calibrated values. They come back over Auto, as 'calibrated' (not as the person's overrides), launch after launch."""

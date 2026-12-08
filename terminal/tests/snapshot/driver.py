@@ -136,7 +136,7 @@ def drive_launch(world: World, extra: tuple[str, ...] = (), setup_runs: bool | s
             **({"plan_parts": seen.get("plan_parts"), "plan_drafting": seen.get("plan_drafting"), "notices": list(runner.notices)} if fresh else {})}
 
 
-def drive_app(world: World, which: str) -> dict:
+def drive_app(world: World, which: str, engine: bool = True) -> dict:
     """The app's Load, in a Node process: the host's own createNativeControl with a fake Control for everything but the Drafting calls, which go through the
     real strata_control (python -m tests.snapshot.control_shim) on the same simulated machine.  Returns the run config the host wrote and the Python side's
     engine start for it."""
@@ -151,7 +151,7 @@ def drive_app(world: World, which: str) -> dict:
     got = json.loads(last[-1][len("SNAPSHOT-RESULT "):])
     cfg = got.get("config_file")
     out = {"entry": "app_" + which, "command": got.get("command"), "fetches": got.get("fetches"), "control_calls": got.get("control_calls"), "config_file": cfg}
-    if cfg:
+    if cfg and engine:
         with world.patched():
             out["engine"] = engine_start(world, cfg)
     return out

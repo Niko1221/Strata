@@ -2,7 +2,8 @@
 import { variant as catalogVariant, footprint } from './catalog.mjs';
 import { detect, cachedHardware } from './hardware.mjs';
 import { readGpuTelemetry, gpuMemoryTotals } from './device-probes.mjs';
-import { createSystemSampler } from './system-telemetry.mjs';
+import { createSystemSampler, stopSystemTelemetry } from './system-telemetry.mjs';
+import { stopWindowsGpu } from './windows-gpu.mjs';
 import { sensorPace, WATCH_MS } from './sensor-pace.mjs';
 import { readTemperatures, stopTemperatures } from './temperature-telemetry.mjs';
 import { addEnergy, energyWh, meteredPowerW, reportedPowerW } from './energy-meter.mjs';
@@ -62,7 +63,7 @@ let ticker = null;
 let memoryWarningShown = false;
 let sensorsPending = false, sensorsAt = 0;
 /* The Monitor screen asks (GET /api/monitor) every few seconds while it is open; a model that is loaded counts as live (#4066). */
-let watchedUntil = 0, drivesUntil = 0, liveProbe = () => false;
+let watchedUntil = 0, drivesUntil = 0, windowsActiveUntil = 0, liveProbe = () => false;
 const hostStartedAt = Date.now();
 /** The drive-temperature reader is not started in the first minute of the host: the app's own start-up traffic is not a person looking at the Monitor (#4661). */
 export const DRIVES_AFTER_MS = 60000;
@@ -128,11 +129,18 @@ function approach(current, target, factor = 0.22) {
 }
 
 function tick() {
-  const pace=sensorPace({live:supervisor.status().running||!!liveProbe(),watchedUntil});
-  if(!sensorsPending&&Date.now()-sensorsAt>=pace.intervalMs){
+  const now=Date.now();
+  const isLive=supervisor.status().running||!!liveProbe();
+  const isWatched=now<watchedUntil;
+  const hasClients=!hubRef||hubRef.size>0;
+  const allowWindowsPoll=isWatched||(isLive&&hasClients);
+  if(allowWindowsPoll)windowsActiveUntil=Math.max(windowsActiveUntil,isWatched?watchedUntil:now);
+  const pace=sensorPace({live:isLive,watchedUntil,now});
+  const skipIdleProbes=!!hubRef&&hubRef.size===0&&!isWatched&&!isLive;
+  if(!skipIdleProbes&&!sensorsPending&&Date.now()-sensorsAt>=pace.intervalMs){
     sensorsPending=true;sensorsAt=Date.now();
     const hardware=cachedHardware()??hwCache;
-    void Promise.all([readGpuTelemetry(hardware?.gpus??[],{transfer:pace.transfer}),sampleSystem(hardware?.processors??[]),(process.env.STRATA_REAL_ENGINE==='1'&&Date.now()<drivesUntil&&Date.now()-hostStartedAt>DRIVES_AFTER_MS?readTemperatures():Promise.resolve(temperatures)).catch(()=>({cpuTempC:null,ssdTempC:null}))])
+    void Promise.all([readGpuTelemetry(hardware?.gpus??[],{transfer:pace.transfer,windowsPoll:allowWindowsPoll}),sampleSystem(hardware?.processors??[],{windowsPoll:allowWindowsPoll}),(process.env.STRATA_REAL_ENGINE==='1'&&Date.now()<drivesUntil&&Date.now()-hostStartedAt>DRIVES_AFTER_MS?readTemperatures():Promise.resolve(temperatures)).catch(()=>({cpuTempC:null,ssdTempC:null}))])
       .then(([readings,system,temps])=>{state.hardware.gpus=readings;systemReading=system;temperatures=temps;})
       .catch(()=>{state.hardware.gpus=[];systemReading=null;})
       .finally(()=>{sensorsPending=false;});
@@ -140,6 +148,7 @@ function tick() {
   /* #4661: the drive-temperature reader asks every physical drive for its temperature. Only while the Monitor is looked at, never from the first second of the app
      (on some PCs the storage queries stall the whole system); it ends a couple of minutes after the Monitor was last seen. */
   if(Date.now()>drivesUntil+120000)stopTemperatures();
+  if(!allowWindowsPoll&&Date.now()>Math.max(watchedUntil,windowsActiveUntil)+120000){stopSystemTelemetry();stopWindowsGpu();}
   addEnergy(meteredPowerW(reportedPowerW(hardwareSnapshot().gpus)),Date.now());   /* the engine's own reading counts where the host has none (#3727) */
   const hw = state.hardware;
   const busy = state.phase === 'generating' || state.phase === 'reading' || state.phase === 'thinking';
@@ -208,7 +217,7 @@ function tick() {
 
   if (!engine.running) state.queue.running = busy ? 1 : 0;
   state.context.pct = clamp((state.context.usedTokens / Math.max(state.context.maxTokens, 1)) * 100, 0, 100);
-  hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function snapshot() {
@@ -322,7 +331,7 @@ export async function beginLoading(id) {
   state.phaseLabel = 'Loading model into memory';
   state.prompt = { done: 0, total: 0, pct: 0 };
   state.queue.waiting = 0;
-  hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function beginReading(tokens, id) {
@@ -332,7 +341,7 @@ export function beginReading(tokens, id) {
   state.prompt = { done: 0, total: tokens, pct: 0 };
   state.generation={done:null,total:Number(getStore().expert?.['sample.maxTokens'])||null};
   state.target.promptTps = process.env.STRATA_REAL_ENGINE !== '1' ? 1400 + Math.random() * 500 : 0;
-  hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function progressReading(done) {
@@ -342,14 +351,14 @@ export function progressReading(done) {
     state.phase = 'thinking';
     state.phaseLabel = 'Thinking';
   }
-  hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function beginGenerating() {
   state.phase = 'generating';
   state.phaseLabel = 'Generating response';
   state.target.outputTps = process.env.STRATA_REAL_ENGINE !== '1' ? 34 + Math.random() * 14 : 0;
-  hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function progressOutput(tokens) {
@@ -359,7 +368,7 @@ export function progressOutput(tokens) {
 export function beginThinking() {
   state.phase = 'thinking';
   state.phaseLabel = 'Thinking';
-  hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function idle(label = 'Waiting for a request') {
@@ -369,7 +378,7 @@ export function idle(label = 'Waiting for a request') {
   state.target.outputTps = 0;
   state.target.promptTps = 0;
   state.queue = { running: 0, waiting: state.queue.waiting };
-  hubRef?.send('monitor', snapshot());
+  if (!hubRef || hubRef.size > 0) hubRef?.send('monitor', snapshot());
 }
 
 export function record({ tokensIn, tokensOut, durationMs = 0, ttftMs = null, cachedTokens = null, tps: answerTps = null }) {

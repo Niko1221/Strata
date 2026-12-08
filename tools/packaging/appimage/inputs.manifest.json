@@ -1,0 +1,38 @@
+{
+  "schema": 1,
+  "note": "Pinned inputs of the Linux AppImage build (tools/packaging/appimage/build_appimage.sh). Everything is checked by sha256 before it is used. Change a pin only together with the product pin it belongs to (harness: app/desktop/harness-pin.json; node: app/desktop/scripts/fetch-node.sh).",
+  "node": {
+    "version": "24.12.0",
+    "url": "https://nodejs.org/dist/v24.12.0/node-v24.12.0-linux-x64.tar.gz",
+    "archive_sha256": "6159227e0af7d7c3c6bb2fa900452b04a6cb8841a702a79acc613209d70b04d0",
+    "binary_sha256": "16143bdaa79716e871d3d9b2f50ce680bca293eba7f0c3fc1d004ed2258fc839",
+    "binary_bytes": 121140224,
+    "note": "archive_sha256 is the digest in app/desktop/scripts/fetch-node.sh (nodejs.org SHASUMS256). The build host fetches it itself: the full toolchain for npm comes from it, and bin/node is the private runtime the app bundles (binary_sha256 = the node of the 0.2.25 AppImage)."
+  },
+  "runtime": {
+    "file": "runtime-x86_64",
+    "sha256": "beedb241bc169b239a16c8017321ed35c85050585f0a42c9e80687c222f3166e",
+    "bytes": 944632,
+    "url": "",
+    "note": "AppImage type2 runtime (944,632 B, the one the 0.2.13 to 0.2.25 AppImages carry). Not on github.com/AppImage/type2-runtime any more (the 'continuous' and 20251108 assets are other builds), so it is uploaded by the driver and verified here. To move to a public runtime, put its url and sha256 here and expect a different AppImage header."
+  },
+  "harness": {
+    "file": "harness-stage.tar.gz",
+    "archive_sha256": "ac13ae7283b146e7a527c92f2b2d9d24665bdc1603cf0c9cccd3afc50f62c0a6",
+    "archive_bytes": 59524664,
+    "files": 23411,
+    "bytes": 235644028,
+    "tree": "3fa8d4d1fcccfcccd4597e009e047d8fb9f9f6975401853f100b6963132e70b9",
+    "pin_commit": "571902028a75c64c1d767f4ae5fd099485f0ddf0",
+    "url": "",
+    "note": "The staged Linux Harness (pnpm deploy --prod of the pinned commit plus the three Strata patches, stage-harness.mjs output), as packed by pack_inputs.sh from z440 /data/split-pkg/rc216-harness5/staged. files / bytes / tree are checked after unpacking (tree_digest.py), and check_harness_bundle.py checks it against app/desktop/harness-pin.json before and after the build."
+  },
+  "rust": {
+    "toolchain": "1.100.1",
+    "rustup_init_url": "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init",
+    "note": "rustc 1.100.1 (20ddd0171 2026-11-25), the version of the first green run of the script (v0.2.25 commit). Change it with --rust-toolchain stable to try a newer one; put the version of the next green build here."
+  },
+  "apt": {
+    "mirror_candidates": ["http://archive.ubuntu.com/ubuntu"]
+  }
+}

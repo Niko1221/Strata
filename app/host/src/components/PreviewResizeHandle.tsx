@@ -30,5 +30,5 @@ export function PreviewResizeHandle({ container, total, fraction, onChange, cont
         next = DEFAULT_PREVIEW_FRACTION; if (next !== undefined) {
         e.preventDefault();
         onChange(previewWidth(total, next) / total);
-    } }}><span /></div>;
+    } }}><span /><i className="preview-resize-handle__grip" aria-hidden="true"/></div>;
 }

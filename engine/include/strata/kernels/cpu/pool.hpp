@@ -318,6 +318,11 @@ private:
     bool static_slices_ = false;
     bool per_worker_ = false;      // this batch's tasks are per worker (written before the publish, read after it)
     bool pf_inflight_ = false;     // a prefetch batch was published and has not been waited for (host only)
+    uint32_t pf_epoch_ = 0;        // that batch's epoch (host only)
+    // The epoch each worker last FINISHED a batch for (written by the worker before it re-parks).  A worker that sleeps through a batch still counts as parked, so "all parked" does not
+    // say that every worker has left a batch that nobody waits for (the prefetch): wait_parked also waits for these to reach pf_epoch_ (issue #35).
+    std::unique_ptr<std::atomic<uint32_t>[]> wack_;
+    bool pf_acked() const;
     std::atomic<bool> pf_abort_{false};
     std::atomic<int> pf_arrive_{0};
     L3Prefetch pfq_;

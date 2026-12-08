@@ -10,6 +10,7 @@
 #include "ink_dspark.cuh"
 #include "ink_rtx5090_bspec.cuh"
 #include "ink_runner.cuh"
+#include "ink_5090_draft_policy.cuh"
 #include "ink_spec.cuh"
 #include "ink_topk.cuh"
 #include "ink_vision_cuda.cuh"
@@ -17,6 +18,7 @@
 #include "strata/core/arch_probe.hpp"
 #include "strata/core/ink_chunk.hpp"
 #include "strata/core/ink_draft_rule.hpp"
+#include "strata/core/ink_kv_rule.hpp"
 #include "strata/core/volta_forever.hpp"
 
 #include <algorithm>
@@ -141,6 +143,7 @@ struct VramPlanIn {
 
 struct VramPlan {
     KvDtype kv_dtype = KvDtype::FP16;
+    std::string kv_why;         // why auto chose it (the start-up line)
     strata::ink::InkKvDtype cuda_kvd = strata::ink::InkKvDtype::FP16;
     int eff_chunk = 64;
     size_t swa_r = 0;
@@ -148,6 +151,7 @@ struct VramPlan {
     bool c64_host_kv = false;
     int init_glob = 0;
     size_t min_kv_bytes = 0;
+    size_t swa_host_bytes = 0;   // the sliding-window rings the plan did not count because COMPACT keeps them in host memory (16 slots and more)
     size_t dspark_pad = 0;
     size_t ws_pad = 0;
     size_t min_reserve_bytes = 0;
@@ -157,29 +161,22 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     const BackendOpts& opts = *in.opts;
     const auto& opt5060 = *in.c5060;
     VramPlan p;
-    // Keep lossless FP16 KV as default when Host KV Offload handles capacity (#552)!
+    // `--kv auto` (strata/core/ink_kv_rule.hpp, the one rule): FP8 on every card and slot count (CUDA stores FP8 K/V everywhere). K8V8 and K8V4 only when asked for (--kv, or the
+    // tester's STRATA_INK_ELASTIC_1M=1 + STRATA_INK_KV_K8V4=1 for K8V4). An explicit --kv wins (opts.kv_dtype_auto is false then and nothing below changes it).
     p.kv_dtype = opts.kv_dtype;
     if (opts.kv_dtype_auto) {
-        if (in.max_slots >= 16) {
-            p.kv_dtype = KvDtype::FP8_E4M3;
-        } else if (in.kv_offload_mode < 0) {
-            if (in.total_vram <= (13ull << 30)) {
-                p.kv_dtype = KvDtype::FP8_E4M3;
-            } else if (in.sm_cc >= 89 && opts.max_ctx > 16384 && in.total_vram < (40ull << 30)) {
-                p.kv_dtype = KvDtype::FP8_E4M3;
+        const strata::core::InkKvAutoOut ao = strata::core::ink_kv_auto_rule(strata::core::InkKvAutoIn());
+        p.kv_dtype = KvDtype::FP8_E4M3;
+        p.kv_why = ao.why;
+        if (strata::ink::ink_elastic_1m_enabled(in.gpu_id)) {
+            const auto dt = strata::ink::ink_elastic_select_kv_dtype(strata::ink::InkKvDtype::FP8, true, opts.max_ctx, in.max_slots, strata::ink::ink_ram_available_bytes(), in.gpu_id);
+            if (dt == strata::ink::InkKvDtype::K8V4) {
+                p.kv_dtype = KvDtype::K8V4;
+                p.kv_why = "STRATA_INK_KV_K8V4 (elastic 1M)";
             }
         }
-    }
-    if (opt5060.c64_spec && in.max_slots >= 16 && opts.kv_dtype_auto) {
-        p.kv_dtype = KvDtype::FP8_E4M3;
-    } else if (opt5060.compact_vram && opt5060.compact_kv && in.max_slots == 1 && opts.kv_dtype_auto && strata::ink::ink_elastic_ram_cap_bytes() == 0) {
-        p.kv_dtype = KvDtype::FP8_E4M3;
-    } else if (strata::ink::ink_elastic_1m_enabled(in.gpu_id) && opts.kv_dtype_auto) {
-        auto dt = strata::ink::ink_elastic_select_kv_dtype(
-            p.kv_dtype == KvDtype::FP8_E4M3 ? strata::ink::InkKvDtype::FP8 : strata::ink::InkKvDtype::FP16,
-            true, opts.max_ctx, in.max_slots, strata::ink::ink_ram_available_bytes(), in.gpu_id);
-        if (dt == strata::ink::InkKvDtype::FP8) p.kv_dtype = KvDtype::FP8_E4M3;
-        else if (dt == strata::ink::InkKvDtype::K8V4) p.kv_dtype = KvDtype::K8V4;
+    } else {
+        p.kv_why = "--kv given";
     }
     auto map_kvd = [](KvDtype d) -> strata::ink::InkKvDtype {
         if (d == KvDtype::FP8_E4M3) return strata::ink::InkKvDtype::FP8;
@@ -202,14 +199,22 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
             : ((in.kv_offload_mode == 0 && in.total_vram <= (13ull << 30))
                 ? std::min(std::max(256, opts.max_ctx), 2048)
                 : std::max(256, std::min(std::max(256, opts.max_ctx), (in.max_slots == 1) ? 8192 : 4096)));
-    p.min_kv_bytes = (p.c64_host_kv ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
+    // The rings of the 40 sliding-window visits are in mapped host memory from 16 slots on whenever the table's COMPACT runs (the runner: swa_in_host = compact_vram && slots >= 16), with or without
+    // the C64_SPEC part: the plan must not hold 5.7 GB of VRAM back for them at 64 slots (the 12 / 8 GB hybrid rows have no C64_SPEC and kept 0 experts on the card: PLAN-0225 item 23).
+    const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
+    p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
+    p.min_kv_bytes = (swa_host ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
                    + (size_t)strata::ink::kInkVisits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
                    + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos;
     // Include O(1) prefill ws (~114 MiB) + DSpark (~224 MiB when enabled) + activation ws (WDDM floor added inside loader!)
     // Note: unembed_screen (441 MiB) is allocated INSIDE load_from_model_file BEFORE expert packing.
     p.dspark_pad = in.build_screen ? (opt5060.pack ? (540ull << 20) : (224ull << 20)) : 0ull;
     // STRATA_INK_DRAFTER=dflash2: the DFlash 2 drafter's weights (Q8 + bf16) and scratch, ~480 MiB more than DSpark's buffers, are held back
-    if (in.build_screen && strata::ink::InkDFlash2::requested()) p.dspark_pad += (strata::ink::sm120_cfg(in.gpu_id).fast ? (strata::ink::df2_total_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30)), in.max_slots) - 200ull) : (strata::ink::df2_f32_path() ? strata::ink::df2_total_mib(strata::ink::df2_variant(in.total_vram < (24ull << 30)), in.max_slots) - 100ull : 42ull * (size_t)std::min(in.max_slots, 8))) << 20;   // NV-OLDER (below sm_80): the whole drafter (FP32 matrices, block weights, scratch, rings), as the RTX 50 fast branch counts it: with 4 slots the planned K/V + workspace side exceeds the 1850 MiB figure below, and the drafter then took the last MiB (2080 Ti, --parallel 4: out of memory at the first request)   // the compact (pack) loader leaves DSpark's weights off the card
+    if (in.build_screen && strata::ink::InkDFlash2::requested()) {
+        strata::ink::Df2Variant dv = strata::ink::df2_variant(in.total_vram < (24ull << 30));
+        if (strata::ink::df2_5090_c1_mix_wanted(in.gpu_id, in.max_slots)) { dv.attn = 1; dv.ffn = 3; }
+        p.dspark_pad += (strata::ink::sm120_cfg(in.gpu_id).fast ? (strata::ink::df2_total_mib(dv, in.max_slots) - 200ull) : (strata::ink::df2_f32_path() ? strata::ink::df2_total_mib(dv, in.max_slots) - 100ull : 42ull * (size_t)std::min(in.max_slots, 8))) << 20;   // NV-OLDER (below sm_80): the whole drafter (FP32 matrices, block weights, scratch, rings), as the RTX 50 fast branch counts it: with 4 slots the planned K/V + workspace side exceeds the 1850 MiB figure below, and the drafter then took the last MiB (2080 Ti, --parallel 4: out of memory at the first request)   // the compact (pack) loader leaves DSpark's weights off the card
+    }
     p.ws_pad = opt5060.pack
         ? ((in.max_slots >= 16 ? (700ull << 20) : (420ull << 20)) + p.dspark_pad)
         : (((in.max_slots >= 8) ? (1280ull << 20)
@@ -309,6 +314,19 @@ public:
     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
     int effective_chunk() const override { return initialized_ ? eff_chunk_run_ : 0; }
     bool last_failure_is_kv_growth() const override { return kv_grow_failed_; }
+    int kv_reachable_tokens() override {
+        if (!initialized_ || !runner_ || !runner_->kv_vmm || runner_->kv_offload_mode >= 0 || runner_->kv_host_ctx > 0) return 0;
+        size_t vf = 0, vt = 0;
+        if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) != cudaSuccess) return 0;
+        return strata::core::ink_kv_reach_ctx(runner_->kv_alloc_ctx, vf, 256ull << 20, kv_bytes_per_position(), runner_->max_ctx);
+    }
+    // bytes of one more context position on this card: all global visits of the K/V plus the classic drafter's global context
+    size_t kv_bytes_per_position() const {
+        int n_glob = 0;
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) if (!model_.man.c.is_swa[strata::ink::ink_visit_phys(v)]) ++n_glob;
+        return (size_t)std::max(1, n_glob) * strata::ink::InkCudaRunner::kv_bytes_per_visit_pos(runner_->kv_dtype)
+             + ((dspark_ && dspark_->ready && !dspark_->df2) ? (size_t)4096u : (size_t)0u);
+    }
     int kv_capacity_tokens() const override { return (initialized_ && runner_) ? runner_->kv_alloc_ctx : 0; }
 
     bool dspark_ready() const override { return initialized_ && dspark_ && dspark_->ready; }
@@ -454,6 +472,36 @@ public:
             err = std::string("cudaSetDevice failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        // A positive expert budget skips COMPACT in the native single-GPU loader, including its refusal checks.
+        // Clear the dependent fast paths before choosing the K/V format, workspace reserve and drafting policy.
+        if (mf.is_native_strata() && all_gpus.size() == 1 && opts.layer_split.empty() &&
+            opts.vram_experts_gb > 0.0 && strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_vram) {
+            std::fprintf(stderr, "[Ink5060Ti] COMPACT refused: --vram-experts-gb %.2f skips the compact layout; the old path (every RTX 50 part off) runs\n",
+                         opts.vram_experts_gb);
+            strata::ink::sm120_compact_refuse(gpu_id_);
+        }
+        {
+            // RTX 50 fast mode / COMPACT is only prepared by InkCudaModel::load() (single-GPU .strata v1.1).
+            // Multi-GPU (cuda-ls / cuda-ep2) and non-.strata files (GGUF / safetensors) go through
+            // load_from_model_file(), which never runs COMPACT or sm120_compact_refuse(). Leaving fast-mode
+            // flags enabled on an RTX 5060 Ti in cuda-ls corrupts output completely (v0.2.23 regression).
+            const bool multi_gpu_req = (all_gpus.size() >= 2) || (peer_gpu_id >= 0 && peer_gpu_id != gpu_id_);
+            const bool uses_load_from_mf = !(mf.is_native_strata() && !multi_gpu_req && opts.layer_split.empty());
+            if (multi_gpu_req) {
+                for (int g : all_gpus) {
+                    if (strata::ink::sm120_cfg(g).fast || strata::ink::ink_rtx5060ti_cfg(g).enabled) {
+                        std::fprintf(stderr, "[Ink5060Ti] COMPACT/fast mode refused on GPU %d: multi-GPU mode uses the standard path; the old path (every RTX 50 part off) runs\n", g);
+                        strata::ink::sm120_compact_refuse(g);
+                    }
+                }
+            } else if (uses_load_from_mf && strata::ink::ink_rtx5060ti_cfg(gpu_id_).compact_vram) {
+                std::fprintf(stderr, "[Ink5060Ti] COMPACT refused on GPU %d: %s; the old path (every RTX 50 part off) runs\n",
+                             gpu_id_,
+                             mf.is_native_strata() ? "explicit --layer-split uses the standard path"
+                                                   : "non-.strata model does not use COMPACT");
+                strata::ink::sm120_compact_refuse(gpu_id_);
+            }
+        }
         {
             // the card's table row (RTX 50 fast mode); every flag is false and every number the shipped one when no switch is set
             const auto& s120 = strata::ink::sm120_cfg(gpu_id_);
@@ -478,6 +526,27 @@ public:
         dev_cc_ = sm_cc;
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
 
+        {   // COMPACT keeps every expert in one VRAM slab and reads only SF4 / MX8 experts (the loader's own check, ink_runner.cuh). When the model has others it refuses,
+            // but only AFTER the sizing below has planned for it (FP8 K/V, drafter loaded on the compact budget): measured on an RTX 5060 Ti 16 GB (SQ-15, rented, quiet box)
+            // the refused run kept the compact plan, its whole global K/V in mapped host memory, and decoded a 4K / 8K document at 26 / 19 tok/s against 46 / 46 with
+            // STRATA_INK_SM120=0. Decide it here, before anything is sized, with the loader's conditions: the result is the same old path, planned for what it is.
+            const auto& c5e = strata::ink::ink_rtx5060ti_cfg(gpu_id_);
+            if (c5e.compact_vram && !c5e.compact_hybrid && sm_cc >= 80 && !opts.ssd_experts && opts.vram_experts_gb <= 0.0 && opts.ram_experts_gb != 0.0 &&
+                strata::ink::ink_elastic_ram_cap_bytes() == 0 &&
+                prop.totalGlobalMem <= ((size_t)std::max(1, strata::ink::sm120_cfg(gpu_id_).compact_max_vram_gib) << 30)) {
+                bool all_sf4_or_mx8 = true;
+                for (const auto& e : mf.expert_directory()) {
+                    const bool gu_ok = (e.gu_code_id == strata::ink::FMT_SF4 || e.gu_code_id == strata::ink::FMT_MX8);
+                    const bool dn_ok = (e.dn_code_id == strata::ink::FMT_SF4 || e.dn_code_id == strata::ink::FMT_MX8);
+                    if (!gu_ok || !dn_ok || e.gu_code_id != e.dn_code_id) { all_sf4_or_mx8 = false; break; }
+                }
+                if (!all_sf4_or_mx8) {
+                    std::fprintf(stderr, "[Ink5060Ti] COMPACT refused before the sizing: the model has experts that are not SF4 / MX8; the old path (every RTX 50 part off) runs\n");
+                    strata::ink::sm120_compact_refuse(gpu_id_);
+                }
+            }
+        }
+
         // A binary built without code for this card (the CUDA 13 packages hold sm_75 and newer) loads fine, then every kernel launch
         // fails with "no kernel image" without a message and the logits stay 0: token id 0 forever (#6759). Say so before anything loads.
         {
@@ -495,7 +564,7 @@ public:
         max_slots_ = std::max(1, std::min(kMaxParallelSlots, opts.parallel));
         strata::ink::df2_small_card() = prop.totalGlobalMem < (24ull << 30);
         strata::ink::df2_parallel() = max_slots_;   // DFlash 2 as the default drafter only up to 16 slots (see ink_dflash2_path.cuh)
-        const int kv_offload_mode = (opts.kv_offload == "on") ? 1 : ((opts.kv_offload == "off") ? -1 : 0);
+        int kv_offload_mode = (opts.kv_offload == "on") ? 1 : ((opts.kv_offload == "off") ? -1 : 0);
         // all of the sizing below is plan_vram_reserve() / plan_prefill_chunk() (top of this file)
         VramPlanIn plan_in;
         plan_in.opts = &opts;
@@ -517,6 +586,48 @@ public:
             return plan_vram_reserve(plan_in);
         };
         draft_forced_ = opts.draft_forced || strata::ink::df2_forced_by_env();
+        // AUTO K/V PLACEMENT for many slots on a card under 30 GiB. With --kv-offload auto the planner keeps the first 4,096 K/V positions of every slot in VRAM; on a 24 GB card with
+        // SQ-20 v2 and 64 slots that moved about 1,350 of the 3,072 experts to host RAM (RTX 3090 C64 e2e 72 -> 139 tok/s with --kv-offload on, RTX 4090 74 -> 162, 5080 16 GB 7.3 -> 10.9).
+        // So: plan the placement the old way first (this plan, K/V in VRAM); only when experts would not all fit next to it (more than 1% of the expert bytes short, the
+        // loader's own arithmetic as in the DFlash 2 residency rule below) does the K/V go to host RAM, as with --kv-offload on. A model whose experts fit (IQ3_S on 24 GB: 4090 C64
+        // 254 -> 239 tok/s with host K/V) keeps the old placement. One slot and 2 to 16 slots are not touched (128K decode of one slot is better with the K/V in VRAM).
+        // An explicit --kv-offload on|off always wins. 30 GiB, not 32: a 32 GB card (RTX 5090, V100 32 GB) reports 31.7 to 31.9 GiB. One GPU only (a layer split or two cards keep their own plan).
+        if (kv_offload_mode == 0 && max_slots_ > 16 && prop.totalGlobalMem < (30ull << 30) && opts.gpus <= 1 && opts.layer_split.empty() && opts.gpu_ids.size() <= 1 &&
+            (mf.kind == ModelSourceKind::Strata || mf.kind == ModelSourceKind::Gguf)) {
+            const VramPlan plan_vram = plan_for(false);   // the old placement: auto K/V (kv_offload_mode 0) as planned today
+            size_t vf0 = 0, vt0 = 0;
+            if (cudaMemGetInfo(&vf0, &vt0) == cudaSuccess && vt0 > 0) {
+                size_t trunk0 = 0, sec40 = 0;
+                if (mf.kind == ModelSourceKind::Strata) {
+                    trunk0 = (size_t)mf.rd.header().sections[1].byte_length;
+                    sec40 = (size_t)mf.rd.header().sections[4].byte_length;
+                } else {
+                    std::error_code fec0;
+                    const size_t fsz0 = (size_t)std::filesystem::file_size(mf.path, fec0);
+                    trunk0 = (mf.m.embed_host_tail ? 1400ull : 3400ull) << 20;
+                    sec40 = (fec0 || fsz0 <= trunk0) ? 0u : fsz0 - trunk0;
+                }
+                if (sec40 > 0) {
+                    const size_t wf0 = strata::ink::InkCudaModel::wddm_safety_floor(vt0);
+                    const size_t base0 = ((vt0 >= (20ull << 30)) ? (1600ull << 20) : (vt0 <= (13ull << 30)) ? (960ull << 20) : (1280ull << 20)) + (wf0 > (512ull << 20) ? (wf0 - (512ull << 20)) : 0ull);
+                    const size_t reserve0 = std::max(base0, plan_vram.min_reserve_bytes + wf0);
+                    const size_t room0 = (vf0 > trunk0 + reserve0) ? (vf0 - trunk0 - reserve0) : 0u;
+                    const size_t short0 = (sec40 > room0) ? (sec40 - room0) : 0u;
+                    const bool spill = (double)short0 > 0.01 * (double)sec40;
+                    if (spill) {
+                        kv_offload_mode = 1;
+                        std::fprintf(stderr, "[InkCUDA] --kv-offload auto: %d slots on a %.1f GiB card: with the K/V in VRAM the experts (%.1f GiB) do not fit next to it (%.1f GiB of room, %.0f%% short): "
+                                             "the K/V goes to host RAM as with --kv-offload on, so more of the experts stay on the card (--kv-offload off keeps it in VRAM)\n",
+                                     max_slots_, (double)prop.totalGlobalMem / 1073741824.0, (double)sec40 / 1073741824.0, (double)room0 / 1073741824.0, 100.0 * (double)short0 / (double)sec40);
+                    } else {
+                        std::fprintf(stderr, "[InkCUDA] --kv-offload auto: %d slots on a %.1f GiB card: the experts (%.1f GiB) fit next to the K/V in VRAM (%.1f GiB of room): "
+                                             "the K/V placement stays as it was (--kv-offload on moves it to host RAM)\n",
+                                     max_slots_, (double)prop.totalGlobalMem / 1073741824.0, (double)sec40 / 1073741824.0, (double)room0 / 1073741824.0);
+                    }
+                }
+            }
+        }
+        plan_in.kv_offload_mode = kv_offload_mode;
         VramPlan plan = plan_for(false);
         // below sm_80 (ink_draft_rule.hpp principle 1b) the rule also covers a .gguf: its expert bytes are estimated from the file (minus the dense trunk: 1.4 GiB compact, 3.4 GiB otherwise)
         const bool legacy_arch = sm_cc < 80;
@@ -562,6 +673,11 @@ public:
             }
         }
         kv_dtype_ = plan.kv_dtype;
+        {   // the one start-up line: the K/V type and why
+            const strata::core::InkKvKind kk = plan.kv_dtype == KvDtype::K8V8 ? strata::core::InkKvKind::K8V8 : plan.kv_dtype == KvDtype::K8V4 ? strata::core::InkKvKind::K8V4
+                                             : plan.kv_dtype == KvDtype::FP8_E4M3 ? strata::core::InkKvKind::FP8 : strata::core::InkKvKind::FP16;
+            std::fprintf(stderr, "%s\n", strata::core::ink_kv_choice_line("cuda", kk, !opts.kv_dtype_auto, plan.kv_why).c_str());
+        }
         const auto cuda_kvd = plan.cuda_kvd;
         const bool build_screen = plan_in.build_screen;
         size_t min_reserve_bytes = plan.min_reserve_bytes;
@@ -594,13 +710,27 @@ public:
         }
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
+        strata::ink::sm120_plan_swa_host_bytes_ref().store(plan.swa_host_bytes);
+        model_.compact_elastic_ctx = std::max(256, opts.max_ctx);   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
-        if (!model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
-                                         min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
-                                         opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
-                                         all_gpus, opts.layer_split, opts.threads)) {
-            return false;
+        // A card with too little free memory for even the shared layers (the trunk) is a refusal with a message, not the fatal GPU error that ends the engine (PLAN-0225 item 24).
+        bool loaded_ok = false;
+        {
+            strata::ink::ink_alloc_throws() = true;
+            struct LoadGuard { ~LoadGuard() { strata::ink::ink_alloc_throws() = false; } } load_guard;
+            try {
+                loaded_ok = model_.load_from_model_file(mf, gpu_id_, peer_gpu_id, (float)opts.ep_split, build_screen, err,
+                                                        min_reserve_bytes, gguf_detail::gguf_dequant_row_f32, gguf_detail::gguf_row_bytes,
+                                                        opts.vram_experts_gb, opts.ram_experts_gb, opts.ssd_experts,
+                                                        all_gpus, opts.layer_split, opts.threads);
+            } catch (const strata::ink::InkAllocFailure& ex) {
+                cudaGetLastError();
+                err = std::string("not enough free GPU memory to load the model: ") + ex.what() + ". Close other programs that use the card, use fewer parallel requests "
+                      "(--parallel; now " + std::to_string(max_slots_) + "), a smaller --max-context, or a smaller model.";
+                return false;
+            }
         }
+        if (!loaded_ok) return false;
 
         {   // --turbo / --turbo-max (STRATA_INK_TAIL_SKIP): the RTX 50 fast-path MoE kernels (the 5090's, and the 5060 Ti's all-VRAM COMPACT kernels) do not carry the tail-skip arguments:
             // say so once instead of being silently ineffective (the old path, STRATA_INK_SM120=0, runs the tail skip)
@@ -693,8 +823,21 @@ public:
                 runner_.reset();
                 cudaGetLastError();
                 if (chunk_try <= 64) {
-                    err = std::string(ex.what()) + "; not enough free GPU memory for the working buffers even at the smallest size. "
-                          "Use a smaller --max-context, a lower --vram-experts-gb, or close other programs that use the card.";
+                    // what one more slot costs on this card (the sliding-window K/V of 40 visits at 1,056 positions and the ShortConv state of 48), so the message can name a number that fits
+                    size_t vf_now = 0, vt_now = 0;
+                    std::string slots_hint;
+                    if (max_slots_ > 1 && strata::ink::ink_cuda_mem_info(&vf_now, &vt_now, gpu_id_) == cudaSuccess) {
+                        const size_t per_slot = (size_t)40 * (strata::ink::kInkSwaWin + 32) * strata::ink::InkCudaRunner::kv_bytes_per_visit_pos(cuda_kvd)
+                                              + (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh * 4;
+                        const size_t usable = vf_now > (512ull << 20) ? vf_now - (512ull << 20) : 0u;
+                        const int fit = (int)std::min<size_t>((size_t)max_slots_, usable / std::max<size_t>(1, per_slot));
+                        char hb[240];
+                        std::snprintf(hb, sizeof(hb), " Each parallel request needs about %.0f MiB of the card for its sliding-window K/V and state; %.0f MiB are free, so --parallel %d or fewer may fit (now %d).",
+                                      (double)per_slot / 1048576.0, (double)vf_now / 1048576.0, std::max(1, fit), max_slots_);
+                        if (fit < max_slots_) slots_hint = hb;
+                    }
+                    err = std::string(ex.what()) + "; not enough free GPU memory for the working buffers even at the smallest size." + slots_hint +
+                          " Use a smaller --max-context, a lower --vram-experts-gb, or close other programs that use the card.";
                     return false;
                 }
                 const int next = std::max(64, chunk_try / 2);
@@ -737,6 +880,34 @@ public:
             }
         }
         strata::ink::ink_alloc_throws() = false;
+        if (dspark_ && dspark_->ready) runner_->tc_rule_block = true;   // the default rule of the tensor-core attention is for a run without the drafter (a drafter's 12-row verify lost 4 to 6 % with it)
+        // #6770: the K/V of one slot grows through virtual memory (no copy), so with --kv-offload off it can use every free byte; what it can still hold after the drafter took its share
+        // is what the context may be. The plan at the start (before the drafter's fused weights, the DFlash 2 codebooks and rings) cannot know that: the context the server announces is
+        // set here, to what the card really reaches (never above what was asked), instead of a number that fails at run time with a gigabyte free.
+        if (runner_->kv_vmm && runner_->kv_offload_mode < 0) {
+            size_t vf = 0, vt = 0;
+            if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) == cudaSuccess) {
+                const size_t per_pos = kv_bytes_per_position();
+                const size_t floor_b = 256ull << 20;
+                const int reach_a = strata::core::ink_kv_reach_ctx(runner_->kv_alloc_ctx, vf, floor_b, per_pos, std::max(runner_->max_ctx, runner_->kv_req_ctx));
+                if (reach_a != runner_->max_ctx) {
+                    std::fprintf(stderr, "[InkCUDA] max_ctx %d -> %d: what the card holds with the drafter and the workspaces loaded (%.0f MiB free, %zu B per position, 256 MiB kept free)\n",
+                                 runner_->max_ctx, reach_a, (double)vf / 1048576.0, per_pos);
+                    runner_->max_ctx = reach_a;
+                    eff_max_ctx_ = reach_a;
+                    if (dspark_) dspark_->max_ctx = reach_a;
+                }
+            }
+        }
+        if (runner_->kv_vmm && (opts.kv_prealloc || (std::getenv("STRATA_INK_KV_PREALLOC") && std::getenv("STRATA_INK_KV_PREALLOC")[0] == '1'))) {
+            if (!runner_->kv_prealloc_all() || (dspark_ && dspark_->ready && !dspark_->ctx_prealloc())) {
+                err = "--kv-prealloc: the global K/V for the whole context (" + std::to_string(runner_->max_ctx) + " tokens) does not fit in the card next to the model; use a smaller --max-context";
+                return false;
+            }
+        } else if (opts.kv_prealloc || (std::getenv("STRATA_INK_KV_PREALLOC") && std::getenv("STRATA_INK_KV_PREALLOC")[0] == '1')) {
+            std::fprintf(stderr, "[InkCUDA] --kv-prealloc ignored: it needs one slot on one card with the K/V in virtual memory (here: %s)\n",
+                         max_slots_ != 1 ? "several slots" : (model_.ls_active ? "layer split" : "no CUDA virtual memory, or the context fits at the start"));
+        }
         std::fprintf(stderr, "[InkCUDA] memory: %.0f MiB free after load, runner+KV took %.0f MiB (max_batch=%d), DSpark took %.0f MiB, %.0f MiB free now\n",
                      led_loaded, led_loaded - led_runner, runner_->max_batch, led_runner - free_mib(), free_mib());
 
@@ -1051,6 +1222,131 @@ public:
         return true;
     }
 
+    // ---- #7620 (--slot-cache-mib): a slot's conversation parked in host RAM, and put back ----
+    // The global K/V of one slot, positions [0, n), visit by visit (global visits only), to / from one host buffer. Per visit the arrays are K, V and, for
+    // FP8 / K8V8 / K8V4, the K and V scales (FP16: K and V). A position below the card's part is read from the card (or the virtual-memory range), the rest
+    // from the mapped host tail (the descriptor's h_* arrays), exactly as ink_kv_load4 addresses them. false: n does not fit what is allocated.
+    struct KvPark {
+        void* dev = nullptr;        // the visit's array on the card (or null)
+        void* host = nullptr;       // its mapped host tail (or null)
+        size_t row = 0;             // bytes of one position of this array
+        size_t dev_stride = 0;      // positions between two slots of the card's array
+        size_t host_stride = 0;     // positions between two slots of the host tail
+        int dev_rows = 0;           // positions [0, dev_rows) are on the card, [dev_rows, cap) on the host
+    };
+    int kv_park_arrays(int v, KvPark* out) const {
+        const auto& kv = runner_->kv_desc[v];
+        if (kv.is_swa) return 0;
+        const size_t kvdim = (size_t)strata::ink::kInkKVHeads * strata::ink::kInkHeadDim;
+        const int dev_rows = kv.host_cap > 0 ? kv.dev_cap : kv.cap_pos;
+        const size_t dstride = kv.host_cap > 0 ? (size_t)kv.dev_cap : (size_t)kv.cap_pos;
+        auto put = [&](int i, void* d, void* h, size_t row) {
+            out[i].dev = d; out[i].host = h; out[i].row = row; out[i].dev_stride = dstride; out[i].host_stride = (size_t)kv.host_cap; out[i].dev_rows = dev_rows;
+        };
+        if (kv.kv_fmt == 0) {
+            put(0, kv.k_f16, kv.h_k_f16, kvdim * sizeof(__half));
+            put(1, kv.v_f16, kv.h_v_f16, kvdim * sizeof(__half));
+            return 2;
+        }
+        put(0, kv.k_f8, kv.h_k_f8, kvdim);
+        put(1, kv.v_f8, kv.h_v_f8, kv.kv_fmt == 3 ? kvdim / 2 : kvdim);
+        put(2, kv.k_sc, kv.h_k_sc, (size_t)strata::ink::kInkKVHeads * sizeof(float));
+        put(3, kv.v_sc, kv.h_v_sc, (size_t)strata::ink::kInkKVHeads * sizeof(float));
+        return 4;
+    }
+    size_t kv_park_bytes(int n) const {
+        size_t total = 0;
+        KvPark a[4];
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const int na = kv_park_arrays(v, a);
+            for (int i = 0; i < na; ++i) total += a[i].row * (size_t)n;
+        }
+        return total;
+    }
+    bool kv_park_io(bool to_host, int slot, int n, uint8_t* buf) {
+        KvPark a[4];
+        size_t off = 0;
+        cudaSetDevice(gpu_id_);
+        INK_CK(cudaStreamSynchronize(runner_->st));
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const int na = kv_park_arrays(v, a);
+            if (na == 0) continue;
+            if (n > runner_->kv_desc[v].cap_pos) return false;
+            for (int i = 0; i < na; ++i) {
+                const int on_card = std::min(n, a[i].dev_rows);
+                if (on_card > 0) {
+                    if (!a[i].dev) return false;
+                    uint8_t* p = static_cast<uint8_t*>(a[i].dev) + (size_t)slot * a[i].dev_stride * a[i].row;
+                    INK_CK(cudaMemcpy(to_host ? (void*)(buf + off) : (void*)p, to_host ? (const void*)p : (const void*)(buf + off), (size_t)on_card * a[i].row, cudaMemcpyDefault));
+                }
+                if (n > on_card) {
+                    if (!a[i].host) return false;
+                    uint8_t* p = static_cast<uint8_t*>(a[i].host) + (size_t)slot * a[i].host_stride * a[i].row;   // host rows start at position dev_rows
+                    uint8_t* q = buf + off + (size_t)on_card * a[i].row;
+                    if (to_host) std::memcpy(q, p, (size_t)(n - on_card) * a[i].row); else std::memcpy(p, q, (size_t)(n - on_card) * a[i].row);
+                }
+                off += (size_t)n * a[i].row;
+            }
+        }
+        return true;
+    }
+    bool can_park() const override { return initialized_ && !model_.ls_active; }
+    std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
+        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
+        auto& ck = prompt_ckpts_[slot];
+        if (!ck.valid || ck.seq_len != seq_len) return nullptr;
+        auto parked = std::make_unique<CudaParked>();
+        try {
+            parked->kv.resize(kv_park_bytes(seq_len));
+            if (!kv_park_io(true, slot, seq_len, parked->kv.data())) return nullptr;
+        } catch (const std::bad_alloc&) {
+            return nullptr;
+        }
+        parked->ck = std::move(ck);
+        ck = PromptCkpt{};                 // the slot has no checkpoint now (the conversation lives in `parked`)
+        return parked;
+    }
+    // 0.2.25 item 1: a parked state read back from a conversation file. The layout checks beyond the file's identity string: the K/V bytes must be exactly what this engine's
+    // kv_park_io writes for that many positions, and the checkpoint arrays must have the sizes save_checkpoint gives (ShortConv for 48 visits, the same K/V formats).
+    std::unique_ptr<ParkedState> parked_from_bytes(const uint8_t* p, size_t n) override {
+        if (!initialized_ || model_.ls_active || !runner_) return nullptr;
+        auto cp = CudaParked::from_bytes(p, n);
+        if (!cp) return nullptr;
+        if (cp->ck.seq_len > eff_max_ctx_ || cp->kv.size() != kv_park_bytes(cp->ck.seq_len)) return nullptr;
+        if (cp->ck.sconv.size() != (size_t)strata::ink::kInkVisits * 3 * strata::ink::kInkSconvCh) return nullptr;
+        if (cp->ck.swa_len != cp->ck.seq_len - std::max(0, cp->ck.seq_len - strata::ink::kInkSwaWin) || cp->ck.swa_start != std::max(0, cp->ck.seq_len - strata::ink::kInkSwaWin)) return nullptr;
+        return cp;
+    }
+    // What a file's bytes depend on besides the model: the K/V type and per-visit layout, the K/V bytes per position, the sliding window, the classic drafter's state in the checkpoint.
+    // "" (no file is written or read) with a layer split, with the elastic 1M tiers (their K/V layout is not exported), or on a big-endian host.
+    std::string conversation_identity() const override {
+        if (!initialized_ || model_.ls_active || !runner_) return std::string();
+        const uint16_t one = 1;
+        if (*reinterpret_cast<const uint8_t*>(&one) != 1) return std::string();
+        if (strata::ink::ink_elastic_1m_enabled(gpu_id_)) return std::string();
+        uint64_t layout = 1469598103934665603ull;
+        for (int v = 0; v < strata::ink::kInkVisits; ++v) {
+            const auto& kv = runner_->kv_desc[v];
+            layout = (layout ^ static_cast<uint64_t>(kv.kv_fmt * 4 + (kv.is_swa ? 1 : 0) + 2)) * 1099511628211ull;
+        }
+        char b[256];
+        std::snprintf(b, sizeof b, "cuda;kvdtype=%d;kvbytes=%zu;layout=%016llx;visits=%d;swa=%d;dspark=%d", static_cast<int>(kv_dtype_), kv_park_bytes(1),
+                      static_cast<unsigned long long>(layout), strata::ink::kInkVisits, strata::ink::kInkSwaWin, (dspark_ && dspark_->ready && !dspark_->df2) ? 1 : 0);
+        return b;
+    }
+    bool unpark_slot(int slot, int seq_len, ParkedState& st) override {
+        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || slot >= (int)prompt_ckpts_.size()) return false;
+        auto* parked = dynamic_cast<CudaParked*>(&st);
+        if (!parked || !parked->ck.valid || parked->ck.seq_len != seq_len || parked->kv.size() != kv_park_bytes(seq_len)) return false;
+        // The global K/V grows with the context: an engine that has just started (a conversation read back from a file) has not grown it to this conversation yet; the session that parked
+        // a conversation in memory had. Grow it first (the same call the decode paths make); false (no room) = the caller reads the prompt from the start.
+        if (!runner_->ensure_global_kv_cap(seq_len + 1)) return false;
+        if (!kv_park_io(false, slot, seq_len, parked->kv.data())) return false;
+        prompt_ckpts_[slot] = std::move(parked->ck);
+        parked->ck = PromptCkpt{};
+        return restore_checkpoint(slot, seq_len, false);
+    }
+
     void snapshot_slot(int slot) override {
         if (!initialized_ || slot < 0 || slot >= max_slots_ || model_.ls_active || !d_sconv_snap_) return;
         strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
@@ -1194,7 +1490,11 @@ public:
             }
         }
         if (!runner_->ensure_global_kv_cap(max_pos_req + 1)) {
-            err = "VRAM exhausted growing elastic global KV cache to " + std::to_string(max_pos_req + 1) + " tokens";
+            // the card had room when the context was planned and has less now (another program took video memory, #6770): say so, and what to do, instead of an empty answer
+            size_t vf_now = 0, vt_now = 0;
+            (void)strata::ink::ink_cuda_mem_info(&vf_now, &vt_now, gpu_id_);
+            err = "VRAM exhausted growing elastic global KV cache to " + std::to_string(max_pos_req + 1) + " tokens (" + std::to_string(vf_now >> 20) + " MiB free now, " +
+                  std::to_string(runner_->kv_alloc_ctx) + " tokens are on the card; another program may have taken video memory; --kv-offload auto keeps the rest of the context in host RAM, a smaller --max-context plans less)";
             kv_grow_failed_ = true;
             return false;
         }
@@ -1457,9 +1757,15 @@ public:
                 }
 
                 if (track_pld90_ && slot == 0 && !any_img && p0 >= 0) {   // only when the 5090-family drafting part is on (review finding: this copy ran for everyone)
+                    const bool dpol_c1 = (runner_->max_slots == 1 && strata::ink::ink_5090_draftpol_on(gpu_id_));
+                    if (p0 == 0 && dpol_c1) {
+                        pld_hist_.clear();
+                        dpol5090_.reset_request();
+                    }
                     const size_t need_len = (size_t)(p0 + M);
                     if (pld_hist_.size() < need_len) pld_hist_.resize(need_len, -1);
                     for (int k = 0; k < M; ++k) pld_hist_[(size_t)(p0 + k)] = toks[k];
+                    if (dpol_c1) dpol5090_.expected_next_pos = p0 + M;
                 }
                 const bool want_ms = (bspec_ && bspec_->ready && dspark_ && dspark_->ready && slot < bspec_->max_slots);
                 const bool want_taps = (taps_out != nullptr) || want_ms ||
@@ -1591,11 +1897,17 @@ public:
             emit_selected_logits(loc_idx, dst_rows);
         }
 
+        static const bool admit_prof_be = std::getenv("STRATA_INK_ADMIT_PROF") != nullptr;
+        const auto admit_t0 = std::chrono::steady_clock::now();
         for (int s : multi_slots) {
             run_single_slot_seq(s, by_slot[s]);
         }
 
         INK_CK(cudaStreamSynchronize(runner_->st));
+        if (admit_prof_be && !multi_slots.empty()) {
+            std::fprintf(stderr, "[ADMITBE] tokens %d slots %zu decode_items %zu multi_slots %zu (one forward_seq each): multi part %.1f ms\n", N, slot_order.size(), dec_orig.size(), multi_slots.size(),
+                         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - admit_t0).count());
+        }
         return true;
     }
 
@@ -1633,8 +1945,19 @@ public:
         return best_nd;
     }
 
+    // Principle 2's "hybrid" (experts in host memory). With the COMPACT elastic pool a few dozen experts are on the host only because the K/V took their chunks: a draft step reads a cold expert
+    // rarely, the measured cost of principle 2 (a card with a third of the experts on the host) does not apply. The pool counts as hybrid only from STRATA_INK_ELASTIC_DRAFT_HOST_PCT percent of
+    // the 3072 experts on the host (default 10, the share at which kDraftTierCutLimit calls a drafter's cost "noticeable"; 0 = any host expert, the old rule). Measured on a 5060 Ti 16 GB, SQ-20 v2, DFlash 2:
+    // 8K prompt 74.7 -> 103.5 tok/s, 16K 23 -> 71 with 2-3% of the experts on the host, 4K level with the base; at 130K (15% on the host) the window governor drafts nothing either way.
+    bool draft_hybrid_now() const {
+        const size_t nh = model_.n_host_experts;
+        if (nh == 0) return false;
+        if (!model_.elastic_compact) return true;
+        static const double pct = [] { const char* e = std::getenv("STRATA_INK_ELASTIC_DRAFT_HOST_PCT"); return e ? std::atof(e) : 10.0; }();
+        return (double)nh * 100.0 > pct * 3072.0;
+    }
     bool draft_plain_now(int ctx_pos) const override {
-        return strata::core::ink_draft_plain_step(model_.n_host_experts > 0, ctx_pos, draft_forced_, dev_cc_);
+        return strata::core::ink_draft_plain_step(draft_hybrid_now(), ctx_pos, draft_forced_, dev_cc_);
     }
 
     int dspark_spec_step_greedy(
@@ -1648,7 +1971,7 @@ public:
         if (!initialized_ || model_.ls_active || !dspark_ || !dspark_->ready || slot != 0 || dspark_slot_ != 0) return 0;
         // the ONE drafter rule, principle 2 (strata/core/ink_draft_rule.hpp): on a hybrid card (experts in host memory) a step from kDraftPlainCtxHybrid tokens of context on is a plain step.
         // Per step, so it follows every request; `--draft on` turns it off; with all experts in VRAM the window governor decides alone.
-        if (strata::core::ink_draft_plain_step(model_.n_host_experts > 0, anchor_pos, draft_forced_, dev_cc_)) return 0;
+        if (strata::core::ink_draft_plain_step(draft_hybrid_now(), anchor_pos, draft_forced_, dev_cc_)) return 0;
         const bool dspark_opt = strata::ink::rtx5090::dspark_opt_on() && (runner_->d_tree_anc32 != nullptr);
         const bool deep_tree = (runner_->d_tree_anc32 != nullptr);   // deep verify tree allocated (5090 builder or the 5060 Ti PLD graft)
         const int want_cap = (deep_tree && anchor_pos + 24 < eff_max_ctx_ && anchor_pos + 24 < dspark_->max_ctx)
@@ -1656,6 +1979,213 @@ public:
                                  : std::min(12, runner_->tree_cap);
         if (anchor_pos <= 0 || anchor_pos + 12 >= eff_max_ctx_ || anchor_pos + 12 >= dspark_->max_ctx || max_emit < 1 || !out_emitted) return 0;
         if (!runner_->ensure_global_kv_cap(anchor_pos + want_cap) || !dspark_->ensure_ctx_cap(anchor_pos + want_cap)) return 0;
+
+        const bool dpol5090_on = dspark_opt && (runner_->max_slots == 1) && strata::ink::ink_5090_draftpol_on(gpu_id_) && (dspark_->df2 != nullptr);
+
+        // RTX 5090 C1 Tokens-Per-Millisecond Draft Policy (zero-draft Root-PLD, zero-draft Plain Bypass, calibrated DFlash 2 window)
+        if (dpol5090_on) {
+            auto sp_now = [] { return std::chrono::steady_clock::now(); };
+            auto sp_ms  = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            const bool sp_log = spec_cfg_.log;
+            auto st_t0 = sp_now();
+
+            dpol5090_.begin_step(anchor_pos, pld_hist_);
+            if (pld_hist_.size() <= (size_t)anchor_pos) pld_hist_.resize((size_t)anchor_pos + 1, -1);
+            pld_hist_[(size_t)anchor_pos] = anchor_tok;
+
+            const auto& s120_c = strata::ink::sm120_cfg(gpu_id_);
+            const int max_nodes_5090 = want_cap;
+            const int base_max_5090  = std::min(s120_c.c1_max_nodes, max_nodes_5090);
+            static const bool pld_on_5090 = [] {
+                const char* e = std::getenv("STRATA_INK_SM120_PLD");
+                return !e || e[0] != '0';
+            }();
+            static const bool chain2_on_5090 = [] {
+                const char* e = std::getenv("STRATA_INK_SM120_CHAIN2");
+                return !e || e[0] != '0';
+            }();
+
+            auto run_plain_m1 = [&](double draft_sunk_ms) -> int {
+                auto tp0 = sp_now();
+                runner_->forward_seq(&anchor_tok, anchor_pos, 1, 0, true);
+                int32_t tok_next = 0;
+                runner_->head_argmax_exact(1, &tok_next);
+                out_emitted[0] = tok_next;
+                dspark_->df2->ingest_seq(runner_->d_taps, 0, anchor_pos, 1);
+                tree_snap_ready_ = false;
+                auto tp1 = sp_now();
+                const double p_ms = sp_ms(tp0, tp1);
+                if (draft_sunk_ms <= 0.01) dpol5090_.observe_plain_step(anchor_pos, p_ms);
+                else                       dpol5090_.expected_next_pos = anchor_pos + 1;
+                if (sp_log) {
+                    static long m1_cnt = 0;
+                    if (++m1_cnt <= 5 || m1_cnt % 50 == 0) {
+                        std::fprintf(stderr, "[5090-DPOL-M1 n=%ld pos=%d] draft=%.2fms plain=%.2fms gain=%.2f alpha=%.2f\n",
+                                     m1_cnt, anchor_pos, draft_sunk_ms, p_ms, dpol5090_.ema_gain_tok, dpol5090_.cal_alpha);
+                    }
+                }
+                if (out_drafted) *out_drafted = 0;
+                return 1;
+            };
+
+            strata::ink::InkTreeSpec tr{};
+            int32_t root_pld_c0 = -1;
+            bool root_pld_gen = false;
+            bool used_pld_only = dpol5090_.try_root_pld(
+                pld_hist_, anchor_tok, anchor_pos, max_nodes_5090, pld_on_5090, tr, root_pld_c0, root_pld_gen);
+            if (!used_pld_only && dpol5090_.want_pre_draft_plain(anchor_pos)) {
+                return run_plain_m1(0.0);
+            }
+
+            int32_t ids7[7] = {};
+            float raw_conf7[7] = {};
+            float cal_p7[7] = {};
+            strata::ink::df2::Df2Fork5090 fork_info{-1, -1, 0.0f, -1, 0.0f};
+            double cum_end = 0.0;
+            int main_drafts = 0;
+            auto st_t1 = st_t0;
+
+            if (!used_pld_only) {
+                const int32_t slot0 = 0;
+                if (!dspark_->df2->draft(1, &slot0, &anchor_tok, &anchor_pos, ids7, raw_conf7, nullptr, &fork_info)) {
+                    return run_plain_m1(0.0);
+                }
+                const int w_m = dpol5090_.build_df2_window(
+                    anchor_tok, anchor_pos, base_max_5090, max_nodes_5090,
+                    ids7, raw_conf7, fork_info, dspark_->df2->conf_pow, pld_on_5090, pld_hist_, cal_p7, cum_end, main_drafts, tr);
+                st_t1 = sp_now();
+                if (w_m <= 1) {
+                    return run_plain_m1(sp_ms(st_t0, st_t1));
+                }
+
+                // Ultra-high-confidence 2-block DFlash 2 chain (e.g. counting / exact templates) ONLY when priced rate wins!
+                if (chain2_on_5090 && tr.M == 8 && cum_end >= 0.58 && anchor_pos < 4352 && tr.M + 2 <= std::min(16, max_nodes_5090)) {
+                    int32_t ids2[7] = {};
+                    float conf2[7] = {};
+                    const int32_t pos2 = anchor_pos + 7;
+                    const int32_t hi2  = anchor_pos;
+                    if (dspark_->df2->draft(1, &slot0, &tr.tok[7], &pos2, ids2, conf2, &hi2)) {
+                        double c2 = cum_end;
+                        double e1 = 1.0;
+                        double c1 = 1.0;
+                        for (int i = 0; i < 7; ++i) { c1 *= cal_p7[i]; e1 += c1; }
+                        double e2 = e1;
+                        const double r1 = e1 / (2.0 * dpol5090_.ema_draft_ms + dpol5090_.t_verify_ms(8, anchor_pos));
+                        int add2 = 0;
+                        double best_r2 = r1 * 1.02;
+                        const int cap2 = std::min(6, std::min(16, max_nodes_5090) - 8);
+                        const double eff_pow2 = std::max(0.65, std::min(1.45, dspark_->df2->conf_pow * dpol5090_.cal_alpha));
+                        for (int k = 0; k < cap2; ++k) {
+                            const double pc2 = std::max(0.0, std::min(0.99, std::pow(std::max(0.0, (double)conf2[k]), eff_pow2)));
+                            if (pc2 < 0.45) break;
+                            c2 *= pc2;
+                            e2 += c2;
+                            const double rk = e2 / (2.0 * dpol5090_.ema_draft_ms + dpol5090_.t_verify_ms(8 + k + 1, anchor_pos));
+                            if (rk > best_r2) { best_r2 = rk; add2 = k + 1; }
+                        }
+                        if (add2 > 0) {
+                            for (int k = 0; k < add2; ++k) {
+                                const int nid = tr.M++;
+                                tr.tok[nid] = ids2[k];
+                                tr.parent[nid] = (int8_t)(nid - 1);
+                                tr.depth[nid] = (uint8_t)nid;
+                            }
+                            tr.build();
+                        }
+                    }
+                    st_t1 = sp_now();
+                }
+            } else {
+                st_t1 = sp_now();
+            }
+
+            // Snapshot ShortConv ONLY when tr.M >= 2 (mid-tree EOS rollback cannot occur at M == 1)
+            strata::ink::k_ink_sconv_slot_copy<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                runner_->d_sconv_pool_arr, d_sconv_snap_, 0, runner_->max_slots, true);
+
+            runner_->forward_tree_verify(tr, anchor_pos, 0, true);
+            if (sp_log) INK_CK(cudaStreamSynchronize(runner_->st));
+            auto st_t2 = sp_now();
+            int32_t target_next[strata::ink::kInkMaxTree] = {};
+            runner_->head_argmax_exact(tr.M, target_next);
+            auto st_t3 = sp_now();
+
+            const int emit_cap = std::min(max_emit, std::min(24, max_nodes_5090));
+            int32_t path[strata::ink::kInkMaxTree] = {};
+            int n_emit = 0;
+            int cur_node = 0;
+            while (n_emit < emit_cap) {
+                path[n_emit] = cur_node;
+                const int32_t tok_next = target_next[cur_node];
+                out_emitted[n_emit++] = tok_next;
+                int next_child = -1;
+                for (int j = cur_node + 1; j < tr.M; ++j) {
+                    if (tr.parent[j] == cur_node && tr.tok[j] == tok_next) {
+                        next_child = j;
+                        break;
+                    }
+                }
+                if (next_child >= 0) cur_node = next_child;
+                else break;
+            }
+            if (n_emit > 1) {
+                const size_t end_len = (size_t)(anchor_pos + n_emit);
+                if (pld_hist_.size() < end_len) pld_hist_.resize(end_len, -1);
+                for (int i = 0; i < n_emit - 1; ++i) pld_hist_[(size_t)(anchor_pos + 1 + i)] = out_emitted[i];
+            }
+
+            // Commit accepted path + direct DFlash 2 gather from runner_->d_taps via path[] (saves 4 k_ink_compact_taps launches!)
+            INK_CK(cudaMemcpyAsync(runner_->d_acc_path, path, (size_t)n_emit * 4, cudaMemcpyHostToDevice, runner_->st));
+            strata::ink::k_ink_commit_sconv_all48<<<dim3(strata::ink::kInkVisits, 4), 256, 0, runner_->st>>>(
+                runner_->d_sconv_pool_arr, runner_->d_stage_sconv, runner_->d_acc_path, n_emit, 0, runner_->max_slots, runner_->tree_cap);
+            strata::ink::k_ink_commit_kv_all48<<<dim3(strata::ink::kInkVisits, strata::ink::kInkKVHeads), 128, 0, runner_->st>>>(
+                runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
+            runner_->elastic_kv.commit_tier2_tree(
+                runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
+            int32_t ing_sl[strata::ink::kInkMaxTree] = {};
+            int32_t ing_ps[strata::ink::kInkMaxTree] = {};
+            for (int i = 0; i < n_emit; ++i) { ing_sl[i] = 0; ing_ps[i] = anchor_pos + i; }
+            dspark_->df2->ingest(runner_->d_taps, path, ing_sl, ing_ps, n_emit);
+
+            const double d_ms = sp_ms(st_t0, st_t1);
+            const double v_ms = sp_ms(st_t1, st_t3) + 0.14;
+            if (used_pld_only) {
+                dpol5090_.observe_pld_step(anchor_pos, anchor_tok, root_pld_c0, root_pld_gen, tr.M, n_emit, v_ms);
+            } else {
+                int main_acc = 0;
+                while (main_acc < main_drafts && main_acc < (n_emit - 1) && out_emitted[main_acc] == ids7[main_acc]) {
+                    ++main_acc;
+                }
+                dpol5090_.observe_df2_step(anchor_pos, tr.M, n_emit, main_drafts, main_acc, raw_conf7, dspark_->df2->conf_pow, d_ms, v_ms);
+            }
+
+            if (sp_log) {
+                INK_CK(cudaStreamSynchronize(runner_->st));
+                auto st_t4 = sp_now();
+                static long dp_steps = 0, dp_emit = 0, dp_nodes = 0;
+                static double dp_d = 0, dp_v = 0, dp_a = 0, dp_c = 0;
+                ++dp_steps; dp_emit += n_emit; dp_nodes += tr.M;
+                dp_d += d_ms; dp_v += sp_ms(st_t1, st_t2); dp_a += sp_ms(st_t2, st_t3); dp_c += sp_ms(st_t3, st_t4);
+                if (dp_steps <= 5 || dp_steps % 50 == 0) {
+                    std::fprintf(stderr,
+                                 "[5090-DPOL steps=%ld] M=%.2f emit=%.2f (df2=%ld pld=%ld sp=%ld fk=%ld pl_pre=%ld pl_post=%ld) | draft=%.2fms verify=%.2fms argmax=%.2fms commit=%.2fms | alpha=%.2f gain=%.2f\n",
+                                 dp_steps, (double)dp_nodes / dp_steps, (double)dp_emit / dp_steps,
+                                 dpol5090_.stat_df2, dpol5090_.stat_pld, dpol5090_.stat_splice, dpol5090_.stat_fork,
+                                 dpol5090_.stat_plain_pre, dpol5090_.stat_plain_post,
+                                 dp_d / dp_steps, dp_v / dp_steps, dp_a / dp_steps, dp_c / dp_steps,
+                                 dpol5090_.cal_alpha, dpol5090_.ema_gain_tok);
+                }
+                if (dp_steps % 100 == 0) dpol5090_.log_state();
+            }
+            tree_snap_ready_ = true;
+            tree_snap_p0_ = anchor_pos;
+            tree_snap_M_ = n_emit;
+            for (int i = 0; i < n_emit; ++i) tree_snap_path_[i] = path[i];
+            if (out_drafted) *out_drafted = tr.M - 1;
+            return n_emit;
+        }
 
         // Track slot-0 token history for zero-cost PLD suffix lookup
         if (dspark_opt) {
@@ -1683,7 +2213,7 @@ public:
         if (dspark_opt) {
         // 2. Root-PLD-First (zero-cost exact >=3-gram suffix spine) + W=3..4 Multi-Branch Bayes-Optimal Beam Tree!
         max_nodes = want_cap;
-        const int base_max = dspark_opt ? std::min(12, max_nodes) : max_nodes;
+        const int base_max = dspark_opt ? std::min(strata::ink::sm120_cfg(gpu_id_).c1_max_nodes, max_nodes) : max_nodes;
         static const bool pld_on = [] {
             const char* e = std::getenv("STRATA_INK_SM120_PLD");
             return !e || e[0] != '0';
@@ -2037,6 +2567,10 @@ public:
     bool supports_batched_dspark() const noexcept override { return bspec_ready() || c64_k8v4_ready(); }
     bool prefers_candidate_rows() const noexcept override { return initialized_ && strata::ink::sm120_cfg(gpu_id_).fast; }
     bool batched_dspark_prefill_first() const noexcept override { return c64_k8v4_ready(); }
+    // A burst of prompts: forward_batch_impl runs one forward_seq per slot, and each forward reads every layer's weights (about 32 ms on an A40 for
+    // 8 tokens, SQ-20), so the serve loop's even split of its 512-token budget over 64 slots (8 tokens each) costs 64 forwards per step.
+    // 128 tokens per slot per step reads the same budget in 4 forwards.
+    int min_prefill_tokens_per_slot() const noexcept override { return initialized_ ? 128 : 0; }
 
     int dspark_spec_step_batched_greedy(
         int B,
@@ -2404,6 +2938,65 @@ private:
         strata::ink::PinnedVec<uint8_t> dspark_k, dspark_v;
         strata::ink::PinnedVec<float> dspark_frnn;
     };
+    // #7620: a parked conversation: the slot's prompt-end checkpoint and the global K/V up to it (kv_park_io's layout)
+    struct CudaParked final : ParkedState {
+        PromptCkpt ck;
+        std::vector<uint8_t> kv;
+        size_t bytes() const override {
+            return kv.size() + ck.sconv.size() * sizeof(float) + ck.swa_k.size() + ck.swa_v.size() + ck.swa_ksc.size() + ck.swa_vsc.size()
+                 + ck.dspark_k.size() + ck.dspark_v.size() + ck.dspark_frnn.size() * sizeof(float);
+        }
+        // 0.2.25 item 1 (--conversation-cache-dir): the file payload. Little-endian host layout: "CPK1", {seq_len, swa_start, swa_len, has_dspark} as int32, nine uint64 element counts
+        // (sconv floats, swa_k, swa_v, swa_ksc, swa_vsc bytes, dspark_k, dspark_v bytes, dspark_frnn floats, kv bytes), then the nine arrays in that order. The identity string of the file
+        // (conversation_identity) decides whether the bytes mean the same on the engine that reads them; from_bytes() only checks that they are well formed.
+        static constexpr uint32_t kMagic = 0x314B5043u;
+        bool serialize(std::vector<uint8_t>& out) const override {
+            if (!ck.valid) return false;
+            out.clear();
+            out.reserve(bytes() + 128);
+            auto put = [&](const void* p, size_t n) { const uint8_t* b = static_cast<const uint8_t*>(p); out.insert(out.end(), b, b + n); };
+            const int32_t hdr[4] = { ck.seq_len, ck.swa_start, ck.swa_len, ck.has_dspark ? 1 : 0 };
+            const uint64_t cnt[9] = { ck.sconv.size(), ck.swa_k.size(), ck.swa_v.size(), ck.swa_ksc.size(), ck.swa_vsc.size(),
+                                      ck.dspark_k.size(), ck.dspark_v.size(), ck.dspark_frnn.size(), kv.size() };
+            put(&kMagic, 4); put(hdr, sizeof hdr); put(cnt, sizeof cnt);
+            put(ck.sconv.data(), ck.sconv.size() * sizeof(float));
+            put(ck.swa_k.data(), ck.swa_k.size()); put(ck.swa_v.data(), ck.swa_v.size());
+            put(ck.swa_ksc.data(), ck.swa_ksc.size()); put(ck.swa_vsc.data(), ck.swa_vsc.size());
+            put(ck.dspark_k.data(), ck.dspark_k.size()); put(ck.dspark_v.data(), ck.dspark_v.size());
+            put(ck.dspark_frnn.data(), ck.dspark_frnn.size() * sizeof(float));
+            put(kv.data(), kv.size());
+            return true;
+        }
+        static std::unique_ptr<CudaParked> from_bytes(const uint8_t* p, size_t n) {
+            constexpr size_t kHead = 4 + 4 * 4 + 9 * 8;
+            uint32_t magic = 0;
+            int32_t hdr[4];
+            uint64_t cnt[9];
+            if (!p || n < kHead) return nullptr;
+            std::memcpy(&magic, p, 4);
+            std::memcpy(hdr, p + 4, sizeof hdr);
+            std::memcpy(cnt, p + 4 + sizeof hdr, sizeof cnt);
+            if (magic != kMagic || hdr[0] <= 0 || hdr[1] < 0 || hdr[2] < 0 || (hdr[3] != 0 && hdr[3] != 1)) return nullptr;
+            const size_t mul[9] = { sizeof(float), 1, 1, 1, 1, 1, 1, sizeof(float), 1 };
+            size_t total = kHead;
+            for (int i = 0; i < 9; ++i) {                                  // each count against what is left, so a damaged count cannot overflow the sum
+                if (cnt[i] > (n - total) / mul[i]) return nullptr;
+                total += static_cast<size_t>(cnt[i]) * mul[i];
+            }
+            if (total != n) return nullptr;
+            auto cp = std::make_unique<CudaParked>();
+            cp->ck.seq_len = hdr[0]; cp->ck.swa_start = hdr[1]; cp->ck.swa_len = hdr[2]; cp->ck.has_dspark = hdr[3] == 1;
+            const uint8_t* q = p + kHead;
+            auto take = [&](auto& vec, size_t elems, size_t esz) { vec.resize(elems); if (elems) std::memcpy(vec.data(), q, elems * esz); q += elems * esz; };
+            take(cp->ck.sconv, cnt[0], sizeof(float));
+            take(cp->ck.swa_k, cnt[1], 1); take(cp->ck.swa_v, cnt[2], 1); take(cp->ck.swa_ksc, cnt[3], 1); take(cp->ck.swa_vsc, cnt[4], 1);
+            take(cp->ck.dspark_k, cnt[5], 1); take(cp->ck.dspark_v, cnt[6], 1);
+            take(cp->ck.dspark_frnn, cnt[7], sizeof(float));
+            take(cp->kv, cnt[8], 1);
+            cp->ck.valid = true;
+            return cp;
+        }
+    };
 
     bool initialized_ = false;
     int gpu_id_ = 0;
@@ -2446,6 +3039,7 @@ private:
     int tree_snap_M_ = 0;
     int32_t tree_snap_path_[strata::ink::kInkMaxTree] = {};
     bool track_pld90_ = false;       // sm_120 table: the 5090-family deep-tree drafting part is on for this card
+    strata::ink::Ink5090DraftPolicy dpol5090_;
     std::vector<int32_t> pld_hist_;  // Slot-0 token history for zero-cost PLD suffix lookup (5090-family drafting switch)
     std::vector<int32_t> slot0_hist_;
     int dev_cc_ = 90;             // compute capability of the device (the drafter rule: emulated draft steps below sm_80)

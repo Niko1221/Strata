@@ -30,7 +30,7 @@ from safetensors import safe_open
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _paths import add_gguf_py, gguf_lib  # noqa: E402
 add_gguf_py()                                           # nvfp4_verify (below) loads llama.cpp's converter, which imports gguf-py itself
-_gguf = gguf_lib()                                      # the reader and dequantizers: tools/strata_gguf.py (STRATA_GGUF_PY: gguf-py's)
+_gguf = gguf_lib()                                      # the reader and dequantizers: tools/strata_gguf.py
 GGUFReader, Q, quants = _gguf.GGUFReader, _gguf.GGMLQuantizationType, _gguf.quants
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))

@@ -166,7 +166,13 @@ for (const route of routes) {
   await page.waitForTimeout(1100);
   const theme = await page.evaluate(() => document.documentElement.dataset.theme);
   if (theme !== 'dark') {
-    await page.click('button[title="Switch to dark mode"]');
+    const direct = await page.$('button[title="Dark mode"], button[title="Switch to dark mode"]');
+    if (direct) {
+      await direct.click();
+    } else {
+      await page.click('button.nav__more');
+      await page.click('button[role="menuitem"]:has-text("Dark mode")');
+    }
     await page.waitForTimeout(450);
   }
   const { bright, nested } = await page.evaluate(SURVEY, {

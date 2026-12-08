@@ -52,6 +52,7 @@
 //     comparisons and that is the right trade here: n = 512, every comparison is independent, and the old
 //     version was O(k*n) with a serial `exp` inside.
 #include "strata/kernels/router_top10.hpp"
+#include "strata/core/nv8211.hpp"
 
 #include <cuda_runtime.h>
 
@@ -263,7 +264,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
 }
 #endif  // STRATA_HIP_GFX906
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
 // ---- S6, AMD: the same router, BIT-IDENTICAL, without its serial parts. Measured on RDNA4 (gfx1201) the kernel
 // above took 39 us per call in decode (16% of the GPU's decode time): the ascending double sum is 512 dependent FP64
 // adds (~50 cycles each there), the ten selection passes are 20 block barriers, and the renormalisation re-reads its
@@ -372,6 +373,9 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     } else {   // router_top10_kernel's tail exactly: unwritten ranks keep what the buffer held and are renormalised too
         if (lane < nsel) { ids[(size_t) t * k + lane] = my_id; weights[(size_t) t * k + lane] = my_w; }
         __threadfence();
+#if !defined(__HIPCC__)
+        __syncwarp();
+#endif
         if (lane == 0) {
             double s = 0.0;
             for (int i = 0; i < k; ++i) s += (double) weights[(size_t) t * k + i];
@@ -407,7 +411,7 @@ void launch_generic(const float* logits, int n_tokens, int n_expert, int k, int*
 
 bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                           void* stream, int variant) {
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) || defined(__CUDACC__)
     if (n_tokens <= 0 || n_expert <= 64 || n_expert > 512 || k <= 0 || k > 32) return false;
     if (variant < 0 || variant > 2) return false;
     launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, variant);
@@ -421,6 +425,23 @@ bool router_top10_variant(const float* logits, int n_tokens, int n_expert, int k
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
+#if !defined(__HIPCC__)
+    // Qwen's generic route uses double exponentials, an ordered FP64 sum and
+    // rank-ordered normalization.  The fast kernel preserves those bits.
+    static const bool old_cuda_router = std::getenv("STRATA_CUDA_ROUTER_OLD") != nullptr;
+    // REVIEW-NV: the batched 256x8 route (#7812, merged with #8211) is opt-in with the #8211 parts (strata/core/nv8211.hpp); otherwise the
+    // 0.1.75.1 kernel below
+    if (!old_cuda_router && n_tokens > 0 && n_expert == 256 && k == 8 && strata::nv8211_current()) {
+        launch_generic(logits, n_tokens, n_expert, k, ids, weights, stream, 1);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "router_top10 launch: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        if (stream == nullptr && cudaDeviceSynchronize() != cudaSuccess) std::exit(1);
+        return;
+    }
+#endif
 #if defined(__HIPCC__)
     {
 #if defined(STRATA_HIP_GFX906)

@@ -15,5 +15,7 @@
  "upd14": "{0} wird wieder gestartet",
  "upd15": "Das Modell wurde nicht wieder gestartet",
  "upd16": "Sie können es unter „Modelle“ erneut laden.",
- "upd17": "Ein Modell, das nicht aus dieser App gestartet wurde, läuft noch, daher wurde nichts geändert. Halten Sie es an und aktualisieren Sie die Engine dann erneut."
+ "upd17": "Ein Modell, das nicht aus dieser App gestartet wurde, läuft noch, daher wurde nichts geändert. Halten Sie es an und aktualisieren Sie die Engine dann erneut.",
+ "upd18": "Strata lädt das Update herunter, stoppt ein geladenes Modell, installiert das Update und startet neu. Ihre Modelle, Chats und Einstellungen bleiben erhalten, und das Modell wird danach wieder geladen.",
+ "upd19": "Ein anderes Update läuft noch. Warten Sie, bis es abgeschlossen ist."
 }

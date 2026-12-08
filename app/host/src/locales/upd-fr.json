@@ -15,5 +15,7 @@
  "upd14": "Redémarrage de {0}",
  "upd15": "Le modèle n’a pas redémarré",
  "upd16": "Vous pouvez le recharger depuis Modèles.",
- "upd17": "Un modèle qui n’a pas été démarré depuis cette application est en cours d’exécution, rien n’a donc été modifié. Arrêtez-le, puis mettez à nouveau le moteur à jour."
+ "upd17": "Un modèle qui n’a pas été démarré depuis cette application est en cours d’exécution, rien n’a donc été modifié. Arrêtez-le, puis mettez à nouveau le moteur à jour.",
+ "upd18": "Strata télécharge la mise à jour, arrête le modèle chargé s'il y en a un, installe la mise à jour et redémarre. Vos modèles, conversations et réglages sont conservés, et le modèle est rechargé ensuite.",
+ "upd19": "Une autre mise à jour est encore en cours. Attendez qu'elle se termine."
 }

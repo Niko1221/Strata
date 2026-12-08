@@ -247,6 +247,8 @@ class InstalledModelsNeedNoNetwork(unittest.TestCase):
                     'BASE_URL = f"https://huggingface.co/{REPO}/resolve/{REVISION}/"',
                     'https://huggingface.co/nazeshinjite/Qwen3.8-Flash-Next-DFlash2-GGUF',   # the credit link in drafting.py's comment and drafting_fetch.py's docstring (nothing opens it)
                     'HF_DEFAULT = "https://huggingface.co"',
+                    'BASE = f"https://huggingface.co/{REPO}/resolve/{REVISION}"',     # hy4_gguf.py (0.2.25): the pinned-commit address of AngelSlim's Hy4-Flash GGUF files, only setup.py opens it (download is behind acquisition.require)
+                    'LICENSE_URL = f"https://huggingface.co/{REPO}/blob/main/LICENSE"',   # hy4_gguf.py: a link shown by setup, nothing opens it
                     'base = (endpoint if endpoint is not None else (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/") or HF_DEFAULT)',
                     'TOKENIZER_HF_BASE = "https://huggingface.co/tencent/Hy4-flash/resolve/main"',  # hy4_family.py tokenizer_sources (used by setup/fetch behind acquisition.require)
                     'return f"https://huggingface.co/{repo}/resolve/{revision}"',   # inkling_family.hf_base (0.2.23): the pinned-commit addresses of the Inkling downloads, only setup.py opens them (behind acquisition.require)

@@ -151,6 +151,7 @@ public:
         c_ = model.m.c;
         dspark_cfg_ = model.m.dspark;
         default_kv_dtype_ = opts.kv_dtype;
+        if (opts.kv_dtype_auto && opts.parallel >= 16) default_kv_dtype_ = KvDtype::FP8_E4M3;     // the CPU reference keeps FP16 below 16 slots (as before); this was set in ink_main for every backend
 
 #ifdef _OPENMP
         if (opts.threads > 0) omp_set_num_threads(opts.threads);
@@ -311,7 +312,7 @@ public:
         auto& sl = slots_[slot];
         sl.allocated = true;
         sl.max_ctx = max_ctx;
-        sl.kv.init(c_.n_swa_visits, c_.n_global_visits, c_.n_kv * c_.head_dim, c_.swa_win, kv_dtype);
+        sl.kv.init(c_.n_swa_visits, c_.n_global_visits, c_.n_kv * c_.head_dim, c_.swa_win, opts_.kv_dtype_auto ? default_kv_dtype_ : kv_dtype);
         sl.sconv.init(c_.n_visits, c_.n_kv * c_.head_dim, c_.hidden);
         sl.sconv_snaps.clear();
         sl.snap_seq_len = -1;

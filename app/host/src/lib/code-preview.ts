@@ -25,6 +25,20 @@ export function mainCodePreview(base: string, content: string): PreviewArtifact 
   return /<!doctype\s+html|<html[\s>]/i.test(blocks[0].code) ? codePreview(base, blocks[0].language, blocks[0].code) : null;
 }
 
+/** Every previewable HTML or Markdown fenced block in a finished answer, so the header preview icon can signal unseen items without forcing the sidebar open. */
+export function allCodePreviews(base: string, content: string): PreviewArtifact[] {
+  const seen = new Set<string>();
+  const out: PreviewArtifact[] = [];
+  for (const m of content.matchAll(/^[ \t]*```([^\n`]*)\n([\s\S]*?)\n[ \t]*```[ \t]*$/gm)) {
+    const item = codePreview(base, m[1].trim(), m[2]);
+    if (item && !seen.has(item.id)) {
+      seen.add(item.id);
+      out.push(item);
+    }
+  }
+  return out;
+}
+
 let selected: string | null = null;
 const listeners = new Set<() => void>();
 /** The chat tells which preview is showing in the sidebar; only the code blocks' buttons listen, so no message re-renders for it. */
