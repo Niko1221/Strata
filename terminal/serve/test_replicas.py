@@ -1,5 +1,6 @@
 """Data-parallel replicas (serve/replicas.py): the config, the router, and the real Service over HTTP with two fake
 engines (the fake of test_parallel.py) behind a ReplicaEngine."""
+import collections
 import json
 import sys
 import tempfile
@@ -13,7 +14,7 @@ from unittest import mock
 from serve.frontend import ChatTemplate
 from serve.replicas import (BLOCK, ReplicaConfigError, ReplicaEngine, Router, cpu_sets, gpu_groups, remove_arena,
                             replica_cfg, shared_arena_plan, sweep_stale_arenas)
-from serve.server import ByteTokenizer, Service, StrataEngine, serve
+from serve.server import ByteTokenizer, MockEngine, Service, StrataEngine, serve
 from serve.test_parallel import FAKE_BATCH
 
 
@@ -349,6 +350,92 @@ class ReusedRouting(unittest.TestCase):
         self.assertIsNone(e.prefill_tok_s_mean)
 
 
+class LiveRatePerReplica(unittest.TestCase):
+    """/metrics live: the summed writing rate while the newest request still reads, each replica's own state and rate,
+    and one engine's output as it was.  Requests are put in live_reqs by hand, as Service.run registers them."""
+
+    def service(self, engine=None):
+        engine = engine or ReplicaEngine([FakeEngine(1), FakeEngine(1)])
+        return Service(engine, ByteTokenizer(), ChatTemplate(Path(__file__).parent / "chat_template.jinja"))
+
+    @staticmethod
+    def add(svc, replica=None, tok_s=None, generated=0, max_tokens=512):
+        """A running request: reading (tok_s None) or writing at tok_s over the last second."""
+        now = time.time()
+        st = {"busy": True, "phase": "reading the prompt", "prompt_tokens": 100, "generated": generated,
+              "started": now - 5, "first_token": None, "max_tokens": max_tokens}
+        if replica is not None:
+            st["replica"] = replica
+        rate = collections.deque(maxlen=32)
+        if tok_s is not None:
+            st.update(first_token=now - 3, phase="generating")
+            rate.extend([(now - 1.0, generated - tok_s), (now, generated)])
+        svc.live_reqs[id(st)] = (st, rate)
+        svc.status.update(st)
+        return st
+
+    def test_idle(self):
+        live = self.service().metrics()["live"]
+        self.assertIsNone(live["tok_s"])
+        self.assertEqual([(r["replica"], r["state"], r["tok_s"], r["generated"], r["max_tokens"]) for r in live["replicas"]],
+                         [(0, "idle", None, None, None), (1, "idle", None, None, None)])
+        self.assertEqual(live["replicas"][0]["running"], 0)          # the old fields stay
+
+    def test_the_rate_stays_while_the_newest_request_reads(self):
+        svc = self.service()
+        self.add(svc, replica=0, tok_s=40.0, generated=200, max_tokens=1000)
+        self.add(svc, replica=1, generated=0, max_tokens=800)        # newest: still reading its prompt
+        live = svc.metrics()["live"]
+        self.assertEqual(live["state"], "reading")                   # state follows the newest request, as before
+        self.assertAlmostEqual(live["tok_s"], 40.0, delta=0.5)
+        self.assertEqual(live["tok_s_window_s"], 2.0)
+        r0, r1 = live["replicas"]
+        self.assertEqual((r0["state"], r0["generated"], r0["max_tokens"]), ("generating", 200, 1000))
+        self.assertAlmostEqual(r0["tok_s"], 40.0, delta=0.5)
+        self.assertEqual((r1["state"], r1["tok_s"], r1["generated"], r1["max_tokens"]), ("reading", None, 0, 800))
+
+    def test_two_writing_replicas_sum_and_each_has_its_own(self):
+        svc = self.service()
+        self.add(svc, replica=0, tok_s=250.0, generated=3000)
+        self.add(svc, replica=1, tok_s=200.0, generated=900)
+        live = svc.metrics()["live"]
+        self.assertAlmostEqual(live["tok_s"], 450.0, delta=1.0)
+        self.assertAlmostEqual(live["replicas"][0]["tok_s"], 250.0, delta=0.5)
+        self.assertAlmostEqual(live["replicas"][1]["tok_s"], 200.0, delta=0.5)
+        self.assertEqual([r["generated"] for r in live["replicas"]], [3000, 900])
+
+    def test_a_replica_with_two_requests_sums_them_and_shows_its_newest_writer(self):
+        svc = self.service(ReplicaEngine([FakeEngine(4), FakeEngine(4)]))
+        self.add(svc, replica=1, tok_s=100.0, generated=500, max_tokens=1000)
+        self.add(svc, replica=1, tok_s=50.0, generated=60, max_tokens=2000)
+        self.add(svc, replica=1, generated=0, max_tokens=3000)       # reading: not the one shown while one writes
+        r0, r1 = svc.metrics()["live"]["replicas"]
+        self.assertEqual(r0["state"], "idle")
+        self.assertEqual((r1["state"], r1["generated"], r1["max_tokens"]), ("generating", 60, 2000))
+        self.assertAlmostEqual(r1["tok_s"], 150.0, delta=1.0)
+
+    def test_a_request_not_yet_routed_is_on_no_replica(self):
+        svc = self.service()
+        self.add(svc)                                                # registered, the router has not chosen yet
+        live = svc.metrics()["live"]
+        self.assertEqual(live["state"], "reading")
+        self.assertEqual([r["state"] for r in live["replicas"]], ["idle", "idle"])
+
+    def test_one_engine_is_unchanged(self):
+        """Without replicas: no live.replicas, and tok_s only while the newest request writes (today's rule)."""
+        tok = ByteTokenizer()
+        engine = MockEngine(tok, "Hello.", max_context=4096)
+        engine.batch = 2
+        svc = self.service(engine)
+        self.add(svc, tok_s=40.0, generated=200)
+        self.add(svc)                                                # newest reads
+        live = svc.metrics()["live"]
+        self.assertNotIn("replicas", live)
+        self.assertEqual(live["state"], "reading")
+        self.assertIsNone(live["tok_s"])
+        self.assertIsNone(live["tok_s_window_s"])
+
+
 class ReplicaService(unittest.TestCase):
     def start(self, slots=4, n=2):
         import serve.server as server
@@ -481,6 +568,15 @@ class ReplicaService(unittest.TestCase):
             mismatch = json.load(response)
         self.assertIsNone(mismatch["topology"]["replica_stages"][1]["stages"][0]["device_index"])
         self.assertEqual(mismatch["topology"]["replica_stages"][1]["stages"][1]["device_index"], 3)
+
+    def test_each_history_record_names_its_replica(self):
+        self.start()
+        for i in range(3):
+            before = self.served()
+            self.chat(f"history {i} " + "y" * 200)
+            got = [b - a for a, b in zip(before, self.served())]
+            self.assertEqual(self.svc.metrics()["requests"][0]["replica"], got.index(1), got)
+        self.assertTrue(all("replica" in r for r in self.svc.metrics()["requests"]))
 
     def test_engines_without_slots_run_one_each_at_once(self):
         self.start(slots=0)
