@@ -159,8 +159,8 @@ struct InkVulkanRunner {
     vk::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
     vk::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
     vk::Pipeline p_moe_plan, p_moe_gu, p_moe_dn, p_moe_gu_sk23, p_moe_dn_sk23, p_moe_red8;
-    // MOE_TB 8 build of the generic pair, for M >= kMoePfMinM. Bound only on Apple GPUs, where it is measured
-    // faster (16-inch M1 Max prefill +6.9%); elsewhere these alias the 4-token pipelines.
+    // MOE_TB 8 build of the generic pair, for M >= kMoePfMinM. Bound on Apple GPUs (+6.9% prefill, M1 Max)
+    // and RADV GFX1201 (+14% prefill, RX 9070); elsewhere these alias the 4-token pipelines.
     vk::Pipeline p_moe_gu_pf, p_moe_dn_pf;
     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
     static constexpr int kMoePfMinM = 128;
@@ -341,8 +341,9 @@ struct InkVulkanRunner {
         p_moe_plan      = cx->pipeline(lib_codecs, "ink_moe_plan");
         p_moe_gu        = cx->pipeline(lib_moe, "ink_moe_gu_situ");
         p_moe_dn        = cx->pipeline(lib_moe, "ink_moe_dn");
-        p_moe_gu_pf     = is_apple10 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
-        p_moe_dn_pf     = is_apple10 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
+        const bool moe_pf8 = is_apple10 || cx->device_name().find("GFX1201") != std::string::npos;
+        p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
+        p_moe_dn_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_dn") : p_moe_dn;
         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
