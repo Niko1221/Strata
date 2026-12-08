@@ -111,3 +111,8 @@ across the tool loop when the server reports usage. Missing usage stays null;
 it is not estimated or fabricated. These fields support later fixed-context
 versus graph-retrieval comparisons without retaining raw prompts or full
 tool payloads.
+
+OpenCode's live model catalog was queried after the config edit and lists
+strata-xwing/strata/qwen4-35b-a3b-compact. No inference request was sent by
+that catalog check. Hermes runtime resolution likewise confirms the named
+custom provider and endpoint without submitting a completion.
