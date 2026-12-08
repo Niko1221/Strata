@@ -211,11 +211,11 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -v /usr/lib/x86_64-linux-gnu:/host-lib:ro -v /usr/local/lib:/host-local-lib:ro -v "$OC":/host-bin/ocloc:ro -v "$PWD/.github/ci/intel0178/ocloc_wrap.sh":/usr/bin/ocloc:ro strata-ci/sycl-u2204:oneapi2026.1-v2 \
             bash -c 'printf "__kernel void k(__global int* a){a[get_global_id(0)] = 1;}\n" > /tmp/t.cl; ocloc compile -file /tmp/t.cl -device bmg-g31 -out_dir /tmp/o 2>&1 | tail -n 5; ls /tmp/o | head -3' 2>&1 | tee "$RUNNER_TEMP/r0178a/results/ocloc-smoke.log"
 
-      - name: 2. Build the package with AOT=bmg-g31,spir64 (the Windows packager's flag set)
+      - name: "2. Build the package with AOT=bmg-g31 (pure AOT as the Windows packager does, SG16 XMX only)"
         id: aotbuild
         continue-on-error: true
         run: |
-          OCLOC_HOST=1 AOT=bmg-g31,spir64 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
+          OCLOC_HOST=1 AOT=bmg-g31 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
 
       - name: 3. Verify the AOT package and keep it on the runner
         if: steps.aotbuild.outcome == 'success'
@@ -237,12 +237,19 @@ jobs:
             local label="$1" pkg="$2"; shift 2
             echo "== $label"
             [ -x "$pkg/strata-q4-lite" ] || { echo "RESULT SKIPPED [$label] no package (its build failed)"; return; }
-            env "$@" STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 3000 "$PY" chk_compact.py selfcheck bench 2>&1 | grep -E "^(RESULT|Traceback|\w*Error)" || true
+            env "$@" STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 3000 "$PY" chk_compact.py ${CELL_WHICH:-selfcheck bench} 2>&1 | grep -E "^(RESULT|Traceback|\w*Error)" || true
           }
           cell "JIT default" "$CACHE/pkg/current/$JITNAME" A=1
           cell "AOT bmg-g31 default" "$CACHE/pkg/aot/$NAME" A=1
           cell "AOT L0v2=0" "$CACHE/pkg/aot/$NAME" SYCL_UR_USE_LEVEL_ZERO_V2=0 UR_LOADER_USE_LEVEL_ZERO_V2=0
           cell "JIT L0v2=0" "$CACHE/pkg/current/$JITNAME" SYCL_UR_USE_LEVEL_ZERO_V2=0 UR_LOADER_USE_LEVEL_ZERO_V2=0
+          XOFF="Q4_TRUNK_XMX_MIN=1000000 STRATA_L32_TRUNK_XMX_MIN=1000000 STRATA_Q4_TRUNK_1PASS=0"
+          CELL_WHICH=bench cell "JIT MoE XMX off (Q4_MOE_XMX=0)" "$CACHE/pkg/current/$JITNAME" Q4_MOE_XMX=0 STRATA_Q4_MOE_1PASS=0
+          CELL_WHICH=bench cell "JIT trunk XMX off" "$CACHE/pkg/current/$JITNAME" $XOFF
+          CELL_WHICH=bench cell "JIT prompt-attn XMX off" "$CACHE/pkg/current/$JITNAME" STRATA_Q4_PROMPT_XMX=0
+          CELL_WHICH=bench cell "JIT all XMX off" "$CACHE/pkg/current/$JITNAME" $XOFF Q4_MOE_XMX=0 STRATA_Q4_MOE_1PASS=0 STRATA_Q4_PROMPT_XMX=0
+          CELL_WHICH=bench cell "JIT no packed S8 (STRATA_Q4_NO_PACK=1)" "$CACHE/pkg/current/$JITNAME" STRATA_Q4_NO_PACK=1
+          CELL_WHICH=bench cell "JIT GRF modes off" "$CACHE/pkg/current/$JITNAME" Q4_DEC_GRF=0 Q4_MOE_GRF=0
 
       - name: 5. Summary and upload
         if: always()
