@@ -73529,6 +73529,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_SUFFIX_V3",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/spec/suffix_drafter.cpp",
+     "line": 1173,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "opt-in",
+   "owner": "spec",
+   "note": "Opt-in Stage 3A speculative-editing generalization of SuffixDrafter/ShadowSam (#8707): forward-cursor proximity re-lock (+16 bonus in [cursor, cursor+512], partial-accept retention), yield-based SilenceTracker (<0.25 yield and <2.0 mean accepted), longest-continuation ShadowSam endpos, reverse-chunked 128K prompt coverage, contiguous monotonic line-number stripping, and <think>/reply shadow indexing. 1 on, 0 off. Unset: off (0.1.75.1) unless the main card enables #8211 defaults (nv8211.hpp). Greedy output is unchanged.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_SWITCH_POINT",
    "backends": [
     "cuda-hip"

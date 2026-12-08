@@ -46,6 +46,17 @@ struct DenseI8TcQ8Out {
 bool dense_i8_tc_q8_multi_mmvq(const void* x_q8_1, int n_in, int T, const DenseI8TcQ8Out* outs, int n_outs,
                                void* stream);
 
+#define STRATA_HAVE_DENSE_I8_TC_MULTI 1
+/// Multi-output Q8_0 INT8 TC GEMM sharing one quantized activation read across 2 or 3 weight matrices
+/// (e.g. GDN wqkv+wg or QSA wq+wk+wv at T=17..64). Pass w2=nullptr, y2=nullptr, n_out2=0 for 2-output fusion.
+/// Returns true if launched; false if caller should fall back to separate `native_mmvq` calls.
+bool dense_i8_tc_q8_multi_mmvq(
+    int ggml_type, const void* x_q8_1, int n_in, int T,
+    const void* w0, float* y0, int n_out0,
+    const void* w1, float* y1, int n_out1,
+    const void* w2, float* y2, int n_out2,
+    void* stream);
+
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 
