@@ -38,6 +38,7 @@
 #include "strata/kernels/fused_gdn.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <exception>
 #include <filesystem>
@@ -1111,9 +1112,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     } else {
         st.cos_tab = nullptr;
         st.sin_tab = nullptr;
-        static bool said = false;
-        if (!said) {
-            said = true;
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed)) {
             std::fprintf(stderr, "strata: STRATA_ROPE_TABLE_SKIP=1: RoPE table omitted (%.1f MiB of VRAM left to the expert cache)\n",
                          static_cast<double>(max_cells) * static_cast<double>(s.n_rot / 2) * 8.0 / 1048576.0);
         }
