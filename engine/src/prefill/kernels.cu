@@ -16,8 +16,6 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <algorithm>
-
-#include <algorithm>
 #include <atomic>
 #include <cfloat>
 #include <cmath>
@@ -1729,32 +1727,29 @@ struct GdnTcNorm {
 cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const float* beta, float* y, int64_t T,
                        cudaStream_t s, bool split = false, int np = 3, const GdnTcNorm* nm = nullptr, int tiles = 1) {
     if (T <= 0) return cudaSuccess;
+    // STRATA_GDN_TC_ANY_SMS=1 (opt-in, off by default): lifts the sms >= HV (48) guard for the split GDN TC scan
+    // on <48-SM CUDA cards (e.g. RTX 3060/4060/5060), running the 48 blocks across waves while keeping the
+    // architecture (>= sm_80), shared-memory, and single-block SM guards intact. On Windows CUDA, STRATA_GDN_TC=1
+    // must also be set since the TC scan is off by default there. Adapted from dzubakin/strata-scoria (MIT, 8aef5b147c).
+    static const bool any_sms_env = [] {
+        const char* v = std::getenv("STRATA_GDN_TC_ANY_SMS");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    int sms_count = 0;
     {
-        int dev = 0, major = 0, sms = 0, smem = 0;
+        int dev = 0, major = 0, smem = 0;
         if (cudaGetDevice(&dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
-            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&sms_count, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess ||
             cudaDeviceGetAttribute(&smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess) {
             cudaGetLastError();
             return cudaErrorNotSupported;
         }
-        // STRATA_GDN_TC_ANY_SMS=1 (opt-in, off by default): lifts the sms >= HV (48) guard for the split GDN TC scan
-        // on <48-SM CUDA cards (e.g. RTX 3060/4060/5060), running the 48 blocks across waves while keeping the
-        // architecture (>= sm_80), shared-memory, and single-block SM guards intact. Adapted from
-        // dzubakin/strata-scoria (MIT, commit 8aef5b147c).
-        static const bool any_sms_env = [] {
-            const char* v = std::getenv("STRATA_GDN_TC_ANY_SMS");
-            return v != nullptr && std::atoi(v) != 0;
-        }();
         const GdnProbe* pr = gdn_probe_get();   // tests only: fewer SMs than value heads run the 48 blocks in several waves
         const bool any_sms = (split && any_sms_env) || (pr != nullptr && pr->any_sms);
-        if (strata::cc_major_of(major) < 8 || (!any_sms && sms < HV) ||
+        if (strata::cc_major_of(major) < 8 || (!any_sms && sms_count < HV) ||
             (size_t) strata::smem_optin_of(smem) < (split ? (nm ? kTcScanSmemSplitNorm : kTcScanSmemSplit) : kTcScanSmem<false>))
             return cudaErrorNotSupported;
-        static std::atomic<bool> announced{false};
-        if (split && any_sms_env && sms < HV && !announced.exchange(true, std::memory_order_relaxed)) {
-            std::fprintf(stderr, "strata ab: STRATA_GDN_TC_ANY_SMS active=1 (split scan, %d SMs < %d value heads)\n", sms, HV);
-        }
     }
     const GtcScratch sc = gdn_tc_scratch();
     if (sc.ti == nullptr) return cudaErrorMemoryAllocation;
@@ -1789,6 +1784,11 @@ cudaError_t gdn_rec_tc(float* state, const float* h, const float* gate, const fl
             else { cudaGetLastError(); bin80_ok[dev] = -1; }
         }
         if (bin80_ok[dev] < 0) return cudaErrorNotSupported;
+        static std::atomic<bool> announced[64] = {};
+        if (split && any_sms_env && sms_count < HV && !announced[dev].exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "strata ab: STRATA_GDN_TC_ANY_SMS active=1 (CUDA%d, split scan, %d SMs < %d value heads)\n",
+                         dev, sms_count, HV);
+        }
     }
     const bool use_8c4 = tiles == 4 && split && !nm && np == 3 && ((reinterpret_cast<uintptr_t>(y) & 7u) == 0);
     for (int64_t t0 = 0; t0 < T; t0 += GSB) {
