@@ -61,13 +61,15 @@ class GraphAgentTests(unittest.TestCase):
 
     def test_model_tool_call_executes_bridge_then_returns_final_answer(self):
         replies = [
-            {"choices": [{"finish_reason": "tool_calls", "message": {
+            {"usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+             "choices": [{"finish_reason": "tool_calls", "message": {
                 "role": "assistant", "content": None, "tool_calls": [{
                     "id": "call-1", "type": "function",
                     "function": {"name": "repository_context", "arguments": json.dumps({"literals": ["src/main.rs"]})}
                 }]
             }}]},
-            {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Found trace context."}}]},
+            {"usage": {"prompt_tokens": 180, "completion_tokens": 30, "total_tokens": 210},
+             "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Found trace context."}}]},
         ]
         requests, bridge_args = [], []
         def model_call(body):
@@ -80,6 +82,13 @@ class GraphAgentTests(unittest.TestCase):
                              model="strata/test", model_call=model_call, bridge_call=bridge)
         self.assertEqual(result["answer"], "Found trace context.")
         self.assertEqual(result["tool_rounds"], 1)
+        self.assertEqual(result["usage"], {"prompt_tokens": 280, "completion_tokens": 50, "total_tokens": 330})
+        self.assertEqual(result["model_rounds"][0]["usage"]["prompt_tokens"], 100)
+        self.assertEqual(result["tool_events"][0]["tool"], "repository_context")
+        self.assertEqual(result["tool_events"][0]["literals"], ["src/main.rs"])
+        self.assertEqual(result["tool_events"][0]["pages"], 2)
+        self.assertEqual(result["tool_events"][0]["trace_anchors"], 1)
+        self.assertFalse(result["tool_events"][0]["archive_complete"])
         self.assertEqual(bridge_args[0]["literals"], ["src/main.rs"])
         self.assertEqual(requests[0]["tools"][0]["function"]["name"], "repository_context")
         tool_messages = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
