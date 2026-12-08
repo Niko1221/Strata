@@ -75,6 +75,7 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             record(res, f"{PFX}{build} drafter {arm}", "FAIL", error=f"argv: {type(e).__name__}: {e}"[:250])
             continue
+        argv += os.environ.get("CI_EXTRA_ARGS", "").split()                      # e.g. CI_EXTRA_ARGS="--no-capture"
         has = {"plain": not any(f in argv for f in ("--mtp", "--draft")), "mtp": "--mtp" in argv and "--draft" not in argv, "dflash2": "--draft" in argv and "dflash2" in argv, "dflash2fix": "--draft" in argv and "dflash2" in argv, "dflash2q4": "--draft" in argv and "dflash2" in argv}[arm]
         eng = None
         if os.environ.get("CI_DUMP_DIR"):                  # the argv and the first request as files, so a debugger can run the same start
