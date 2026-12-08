@@ -1010,7 +1010,7 @@ GGUF_FILES = {
     "mtp": ("mtp-Qwen4-35B-A3B-Q8_0.gguf", 2_006_805_984, "09ee7bbed8eb6e8108c4d5eadbfb34f24e899a74ebae65a6675e7b0d660d7cf6"),
     "mmproj": ("mmproj-BF16.gguf", 902_822_144, "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"),
 }
-#: earlier published Unsloth GGUF hashes (2026-12-04, HF rev 85a51187 / ModelScope rev 0cf55b45) whose bytes changed under the SAME file name and size when Unsloth updated blk.40 on 2026-12-07 (rev 252c8a4e).
+#: earlier published Unsloth GGUF hashes (2026-12-04, HF rev 85a51187 / mirror rev 0cf55b45) whose bytes changed under the SAME file name and size when Unsloth updated blk.40 on 2026-12-07 (rev 252c8a4e).
 #: For Unsloth builds, qwen4_split_gguf.py drops blk.40.* and the drafter comes from HF_REVISION, so blk.0..39 is byte-identical and an earlier shard 1 is accepted without re-downloading 17-40 GB.
 GGUF_FILES_EARLIER = {
     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": ("c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8",),
