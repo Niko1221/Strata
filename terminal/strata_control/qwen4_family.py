@@ -1588,6 +1588,42 @@ def gguf_run_env(build=None) -> dict[str, str]:
 RUN_ENV_KEYS = frozenset(k for _row in GGUF_QUANTS.values() for k in (_row.get("run_env") or {}))
 
 
+def build_for_shard1(name: str, size: int | None = None):
+    """The GGUF build whose published shard 1 is this file: its name, and its pinned size when both are known. The install
+    flow already pins every shard; an adopted folder is matched against the same pins instead of a second table."""
+    for build in GGUF_BUILDS:
+        try:
+            shard1 = gguf_files(build)["shard1"]
+        except Exception:                                         # noqa: BLE001 - a build without a pin is simply not a match
+            continue
+        if not shard1 or shard1[0] != name:
+            continue
+        if size and shard1[1] and int(size) != int(shard1[1]):
+            continue
+        return build
+    return None
+
+
+def gguf_ple_file(build, folder):
+    """The per-layer n-gram table of `build` that is actually in `folder`, or None. The published table is a file of its own and
+    its name is not a contract: any pinned file of this build that is there wins, then any GGUF whose header holds only
+    per_layer_token_embd.weight."""
+    from pathlib import Path as _Path
+    here = _Path(folder)
+    for name, _size, _sha in gguf_ple_files_of(build):
+        candidate = here / name
+        if candidate.is_file():
+            return candidate
+    try:
+        from strata_control import models as _models
+    except Exception:                                             # noqa: BLE001
+        return None
+    for item in sorted(here.glob("*.gguf")):
+        if _models._is_ple_table(item):                            # noqa: SLF001 - the one definition of "this file is the table"
+            return item
+    return None
+
+
 def gguf_ple_files_of(build=None) -> list[tuple]:
     """Every PLE table file the engine reads for this build, the pinned one first: [(name, bytes, sha256)] (the row's "ple" shard, then its "ple_extra" tables)."""
     q = _quant(build)
