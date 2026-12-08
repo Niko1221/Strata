@@ -12,6 +12,7 @@
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/megakernel.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
@@ -53,6 +54,13 @@ bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int
                                   const QsaShapes&, float*, void*) {
     return false;
 }
+
+bool rdna_q4k_exact_lds_on() { return false; }
+bool native_q6k_head_argmax_enabled() noexcept { return false; }
+bool native_q6k_head_argmax(const void*, const void*, int32_t*, uint32_t*, unsigned long long*,
+                            int, int, int, void*) { return false; }
+bool native_mmvq_pair2(int, const void*, const void*, const void*, float*, float*,
+                       int, int, int, int, void*) { return false; }
 
 }  // namespace strata::kernels
 
