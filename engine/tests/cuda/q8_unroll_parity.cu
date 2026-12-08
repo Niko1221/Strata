@@ -45,7 +45,11 @@ void* q8_weights(int n_in, int n_out, std::mt19937& rng) {
 }  // namespace
 
 int main() {
-    int dev = 0, mj = 0, mn = 0;
+    int dev = 0, mj = 0, mn = 0, n_dev = 0;
+    if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) {
+        std::printf("q8_unroll_parity: no CUDA device, skipped\n");
+        return 77;
+    }
     ck(cudaGetDevice(&dev), "device");
     ck(cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, dev), "cc");
     ck(cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, dev), "cc minor");
