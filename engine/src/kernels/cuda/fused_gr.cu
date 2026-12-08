@@ -2711,8 +2711,8 @@ gr_down_q8_nospill_kernel(GrMulti m, float* __restrict__ part, float* __restrict
         }
     };
 
-    uint32_t q_pf[STREAM_W ? 1 : Q8_SPB];
-    float dq_pf[STREAM_W ? 1 : Q8_SPB];
+    [[maybe_unused]] uint32_t q_pf[STREAM_W ? 1 : Q8_SPB];
+    [[maybe_unused]] float dq_pf[STREAM_W ? 1 : Q8_SPB];
     if constexpr (!STREAM_W) {
         static_assert(RPW == 1, "STREAM_W=false reserved for RPW=1 to guarantee STACK:0");
         if (nrows > 0 && !inj_bf16) load_row_q8(0, q_pf, dq_pf);
@@ -4902,7 +4902,7 @@ template <int T>
 static void launch_down_fast_pfs(const GrMulti& m, float* part, float* ssg, cudaStream_t st) {
     static const int rpw_env = [] {
         const char* v = std::getenv("STRATA_GR_DOWN_RPW");
-        if (v == nullptr || v[0] == '\0') return -1;
+        if (v == nullptr) return -1;
         const int x = std::atoi(v);
         return (x == 1 || x == 2) ? x : 4;
     }();
