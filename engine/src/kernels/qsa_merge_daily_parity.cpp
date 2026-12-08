@@ -71,7 +71,7 @@ uint16_t f16_scale_q8(uint32_t r) { return (uint16_t) ((9u << 10) | (r & 0x3FFu)
 uint16_t f16_scale_q4(uint32_t r) { return (uint16_t) ((13u << 10) | (r & 0x3FFu)); }
 
 constexpr int kFmtF16 = 0, kFmtInt8 = 1, kFmtQ4 = 2, kFmtK8V4 = 3;
-bool g_pf = false;   // STRATA_ATTN_PF's kernel runs here (an sm_86 card, and sm_86 code in this binary)
+bool g_pf = false;   // STRATA_ATTN_PF's kernel runs here (an sm_86 card and a q4_lite build with sm_86 code)
 const char* fmt_name(int f) { return f == kFmtF16 ? "fp16" : f == kFmtInt8 ? "int8" : f == kFmtQ4 ? "q4_0" : "k8v4"; }
 
 struct DevicePools {   // every format's pools over the same physical rows; `view` picks what a KV mode reads
@@ -391,7 +391,7 @@ int main(int argc, char** argv) {
     ck(cudaGetDeviceProperties(&prop, device), "cudaGetDeviceProperties");
     std::printf("qsa_merge_daily_parity on device %d (%s, %d.%d)\n", device, prop.name, prop.major, prop.minor);
     g_pf = k::qsa_decode_attn_pf_built();
-    std::printf("STRATA_ATTN_PF chunk kernel: %s\n", g_pf ? "checked on int8 pools" : "SKIPPED (needs an sm_86 card and sm_86 code in this binary)");
+    std::printf("STRATA_ATTN_PF chunk kernel: %s\n", g_pf ? "checked on int8 pools" : "SKIPPED (needs an sm_86 card and a q4_lite build with sm_86 code)");
 
     std::mt19937 rng(20261004u);
     Harness hx;
