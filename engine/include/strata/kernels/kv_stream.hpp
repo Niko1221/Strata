@@ -22,6 +22,7 @@
 
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
+#include "strata/kernels/window_limits.hpp"  // kWindowMaxT: the SYCL qsa_decode_attn.hpp copy does not pull it in
 
 #include <cstdint>
 
