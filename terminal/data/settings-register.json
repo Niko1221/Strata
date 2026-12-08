@@ -37061,11 +37061,6 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": null,
-   "first_date": null,
-   "since": null,
-   "last_commit": null,
-   "last_date": null,
    "status": "opt-in",
    "owner": "kernels",
    "note": "[checked] opt-in (CUDA/HIP): zero-spill templated kv_stream copy + 128-bit int4 vectorized page resolve for streamed host KV (engine/src/kernels/cuda/kv_stream.cu).",
@@ -78393,6 +78388,5 @@
     "terminal/setup.py": "ap.add_argument(\"--ple\""
    }
   }
- ],
- "count": 1964
+ ]
 }

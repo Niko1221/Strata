@@ -887,7 +887,7 @@ bool qsa_kv_host_ensure(int64_t cells) {
     kv_lazy_refresh_min_cells();
     if (after > before)
         std::fprintf(stderr, "strata: KV streaming: the lazy host copy is pinned to %lld cells, %.2f GiB of %.2f reserved\n",
-                     static_cast<long long>(g_kv_lazy[0].done * g_kv_lazy[0].page_cells),
+                     static_cast<long long>(g_kv_lazy_min_cells),
                      static_cast<double>(pinned) / 1073741824.0,
                      static_cast<double>(g_kv_lazy_reserved_bytes) / 1073741824.0);
     return true;
@@ -966,7 +966,7 @@ int64_t qsa_kv_host_shrink(int64_t cells) {
     if (back > 0)
         std::fprintf(stderr,
                      "strata: KV streaming: the lazy host copy is unpinned to %lld cells, %.2f GiB of %.2f reserved (%.2f GiB back)\n",
-                     static_cast<long long>(g_kv_lazy[0].done * g_kv_lazy[0].page_cells),
+                     static_cast<long long>(g_kv_lazy_min_cells),
                      static_cast<double>(pinned) / 1073741824.0,
                      static_cast<double>(g_kv_lazy_reserved_bytes) / 1073741824.0,
                      static_cast<double>(back) / 1073741824.0);

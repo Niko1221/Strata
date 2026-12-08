@@ -40,7 +40,7 @@ struct HostRangeState {
     std::shared_mutex mu;
     std::map<uintptr_t, uintptr_t> ranges;   // begin -> end (non-overlapping noted registrations)
     std::atomic<bool> any{false};
-    std::atomic<uintptr_t> env_lo{std::numeric_limits<uintptr_t>::max()};
+    std::atomic<uintptr_t> env_lo{(std::numeric_limits<uintptr_t>::max)()};
     std::atomic<uintptr_t> env_hi{0};
 };
 
@@ -52,7 +52,7 @@ inline HostRangeState& host_range_state() {
 /// True when half-open interval [p, p + bytes) intersects [env_lo, env_hi) (overflow-safe).
 inline bool host_range_overlaps(uintptr_t env_lo, uintptr_t env_hi, uintptr_t p, size_t bytes) {
     if (bytes == 0 || env_lo >= env_hi) return false;
-    const uintptr_t max_u = std::numeric_limits<uintptr_t>::max();
+    const uintptr_t max_u = (std::numeric_limits<uintptr_t>::max)();
     const uintptr_t end = bytes > max_u - p ? max_u : p + bytes;
     return p < env_hi && end > env_lo;
 }
@@ -78,7 +78,7 @@ inline size_t host_range_room(const std::map<uintptr_t, uintptr_t>& ranges, uint
 
 inline void host_range_refresh_envelope_locked(HostRangeState& s) {
     if (s.ranges.empty()) {
-        s.env_lo.store(std::numeric_limits<uintptr_t>::max(), std::memory_order_release);
+        s.env_lo.store((std::numeric_limits<uintptr_t>::max)(), std::memory_order_release);
         s.env_hi.store(0, std::memory_order_release);
         s.any.store(false, std::memory_order_release);
         return;
@@ -96,7 +96,7 @@ inline void host_range_refresh_envelope_locked(HostRangeState& s) {
 inline void note_registered_range(const void* begin, size_t bytes) {
     if (begin == nullptr || bytes == 0) return;
     const uintptr_t b = reinterpret_cast<uintptr_t>(begin);
-    const uintptr_t max_u = std::numeric_limits<uintptr_t>::max();
+    const uintptr_t max_u = (std::numeric_limits<uintptr_t>::max)();
     const uintptr_t end = bytes > max_u - b ? max_u : b + bytes;
     auto& s = host_range_state();
     std::unique_lock<std::shared_mutex> lk(s.mu);

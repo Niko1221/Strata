@@ -20689,8 +20689,14 @@ int main(int argc, char** argv) {
             }
             auto kv_quiesce = adapt_quiesce;
             if (kvg.on || strata::core::qsa_kv_host_lazy()) {   // the elastic K/V or the lazy host copy: this prompt's cells
+                int64_t kv_need_cells = n;
+                if (strata::core::qsa_kv_host_lazy()) {
+                    for (const CoReq& c : co_set)
+                        if (static_cast<int64_t>(c.ids.size()) > kv_need_cells)
+                            kv_need_cells = static_cast<int64_t>(c.ids.size());
+                }
                 // a failed growth may leave the tier half-changed: the engine stops (as for any CUDA failure)
-                if (!kvg_ensure(n + 256, kv_quiesce)) {
+                if (!kvg_ensure(kv_need_cells + 256, kv_quiesce)) {
                     std::printf("ERR the K/V cannot grow to this prompt: %s\n",
                                 kvg.on ? "no VRAM is left" : "no pinned RAM is left");
                     std::fflush(stdout);
