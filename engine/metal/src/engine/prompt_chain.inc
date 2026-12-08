@@ -129,6 +129,19 @@ bool Window::pc_setup(int C) {
             const strata_metal::MslLib L = strata_metal::lib_q4m_mm();
             lmm_ = cx_->compile(L.files, L.prelude);
         }
+    } else if (sx_on_) {
+        // Apple M1-M4 (!b.k4): simdgroup_half8x8 matrix-unit prompt kernels in lsx_ (q4m_moe.metal, no MPP dependency).
+        // Explicit Q4M_PF_SG=0/1 wins; otherwise active under STRATA_Q4_ARCH=1 (disabled in exact mode unless Q4M_PF_HL=1 / Q4M_HL=1).
+        const char* hl_e = std::getenv("Q4M_PF_HL");
+        if (!hl_e || !hl_e[0]) hl_e = std::getenv("Q4M_HL");
+        const bool hl_explicit_on = hl_e && hl_e[0] && std::atoi(hl_e) != 0;
+        if (strata::core::q4_arch_flag("Q4M_PF_SG", /*lossy=*/!hl_explicit_on)) {
+            b.sxsg = true;
+            const auto ti = f_.meta_str.find("qwen4exp.strata_tier");
+            const bool hl_def = ti != f_.meta_str.end() && ti->second == "balanced";
+            b.sxhl = (hl_e && hl_e[0]) ? (std::atoi(hl_e) != 0) : hl_def;
+            b.tm = 16; b.gu3[0] = b.dn3[0] = 16;
+        }
     }
     if (b.dn3[0] != b.tm) { std::fprintf(stderr, "strata metal: STRATA_PROMPT_GU/DN tile heights differ: using %d for both\n", b.tm); b.dn3[0] = b.tm; }
     b.maxrows = (int) MT * TOPK + nexp_ * b.tm;
@@ -161,7 +174,7 @@ bool Window::pc_setup(int C) {
     b.eoff = alloc(4 * nexp_); b.tiles = alloc(8 * (size_t) (b.maxrows / b.tm + 1)); b.meta = alloc(64);
     b.stok = alloc(4 * (size_t) b.maxrows); b.sw = F32(b.maxrows); b.pos = alloc(4 * MT * TOPK);
     b.XS = F16((size_t) b.maxrows * N * (b.sxhl ? 2 : 1)); b.HS = F16((size_t) b.maxrows * NFF * (b.sxhl ? 2 : 1)); b.YE = F32((size_t) b.maxrows * N);
-    if (b.sxmm) b.GU = F32((size_t) b.maxrows * NFF);
+    if (b.sxmm || b.sxsg) b.GU = F32((size_t) b.maxrows * NFF);
     b.yr = F32(MT * N); b.gsh = F32(MT * NFF); b.ush = F32(MT * NFF); b.hh = F16(MT * NFF); b.ys = F32(MT * N); b.sgv = F32(MT);
     b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR);
     if (b.fused) {
@@ -539,6 +552,46 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                     dn.tg[0] = 32 * b.dn3[3];
                     dn.indirect = &b.meta;
                     dn.ind_off = 5 * 4;
+                    ds.push_back(dn);
+                }
+                const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};
+                D(P_(b.lib, "mm_combine"), {mtl::Arg::B(b.YE), mtl::Arg::B(b.pos), mtl::Arg::B(b.sw), mtl::Arg::B(b.yr), mtl::Arg::V(ca)}, (nT * N + 255) / 256, 1, 256);
+            } else if (b.sxsg) {
+                // M1-M4 simdgroup_half8x8 grouped expert GEMMs (TM = 16, TN = 32, 4 simdgroups = 128 threads)
+                const int nent = nT * TOPK, nblk = (nent + 1023) / 1024;
+                PcMmPlanArgs pa{(uint32_t) nent, TOPK, (uint32_t) nexp_, 16u, (uint32_t) nblk, (uint32_t) ((NFF + 31) / 32), (uint32_t) ((N + 31) / 32)};
+                const uint32_t nclr = (uint32_t) b.maxrows;
+                D(P_(b.lib, "mm_clear"), {mtl::Arg::B(b.stok), mtl::Arg::V(nclr)}, (b.maxrows + 255) / 256, 1, 256);
+                D(P_(b.lib, "mm_hist"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.bcnt), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                D(P_(b.lib, "mm_scan"), {mtl::Arg::B(b.bcnt), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.tiles), mtl::Arg::B(b.meta), mtl::Arg::V(pa)}, 1, 1, nexp_);
+                D(P_(b.lib, "mm_place"), {mtl::Arg::B(b.ids), mtl::Arg::B(b.wts), mtl::Arg::B(b.boff), mtl::Arg::B(b.eoff), mtl::Arg::B(b.stok), mtl::Arg::B(b.sw), mtl::Arg::B(b.pos), mtl::Arg::V(pa)}, nblk, 1, 1024);
+                struct QmSgArgs { int32_t layer_base, n_embd, n_ff, hl; } qa{l * nexp_, N, NFF, b.sxhl ? b.maxrows : 0};
+                {
+                    mtl::Dispatch g;
+                    g.p = P_(lsx_, "q4m_sg_gather");
+                    g.args = {mtl::Arg::B(sxp_xr_), mtl::Arg::B(b.stok), mtl::Arg::B(b.XS), mtl::Arg::V(qa)};
+                    g.tg[0] = 256; g.indirect = &b.meta; g.ind_off = 8 * 4;
+                    ds.push_back(g);
+                }
+                {
+                    mtl::Dispatch gu;
+                    gu.p = P_(lsx_, "q4m_sg_gu");
+                    gu.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.XS), mtl::Arg::B(b.GU), mtl::Arg::B(b.tiles), mtl::Arg::V(qa)};
+                    gu.tg[0] = 128; gu.indirect = &b.meta; gu.ind_off = 2 * 4;
+                    ds.push_back(gu);
+                }
+                {
+                    mtl::Dispatch ac;
+                    ac.p = P_(lsx_, "q4m_sg_act");
+                    ac.args = {mtl::Arg::B(b.GU), mtl::Arg::B(b.HS), mtl::Arg::V(qa)};
+                    ac.tg[0] = 32 * (NFF / 128); ac.indirect = &b.meta; ac.ind_off = 8 * 4;
+                    ds.push_back(ac);
+                }
+                {
+                    mtl::Dispatch dn;
+                    dn.p = P_(lsx_, "q4m_sg_dn");
+                    dn.args = {mtl::Arg::B(sx4_), mtl::Arg::B(sxd_), mtl::Arg::B(b.HS), mtl::Arg::B(b.YE), mtl::Arg::B(b.tiles), mtl::Arg::V(qa)};
+                    dn.tg[0] = 128; dn.indirect = &b.meta; dn.ind_off = 5 * 4;
                     ds.push_back(dn);
                 }
                 const uint32_t ca[4] = {(uint32_t) nT, N, TOPK, 0};

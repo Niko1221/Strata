@@ -517,6 +517,10 @@ if(STRATA_BUILD_TESTS)
   add_executable(qsa_query_rows_test tests/prefill/qsa_query_rows_test.cpp)
   target_include_directories(qsa_query_rows_test PRIVATE include)
   add_test(NAME qsa_query_rows_test COMMAND qsa_query_rows_test)
+  # Qwen4-35B-A3B Phase 1 (PRs 1.1-1.5) standalone logic verification suite (no GPU).
+  add_executable(test_q4_phase1_logic tests/qwen4/test_q4_phase1_logic.cpp)
+  target_include_directories(test_q4_phase1_logic PRIVATE include)
+  add_test(NAME test_q4_phase1_logic COMMAND test_q4_phase1_logic)
 
   # #5715: strata-q36's one-session context check (the reporter's 12 GB card from its log): header-only, no GPU
   add_executable(q36_context_fit_test tests/program/q36_context_fit_test.cpp)

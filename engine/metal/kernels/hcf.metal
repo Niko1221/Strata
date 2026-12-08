@@ -30,11 +30,15 @@ static inline void hcf_apply(device float* R, device const float* inj, constant 
     }
 }
 
+#ifndef GEO_NJ
+#define GEO_NJ 10
+#endif
+
 // R' (every stream, token) -> xn.  NTH threads (128 or 256); part: 4 * 8 floats of threadgroup memory
 template <int NTH>
 static inline void hcf_norm(device const float* R, device const float* w_norm, device float* xn, constant HcfArgs& h, int ntok,
                             ushort tid, ushort sg, ushort lane, threadgroup float* part) {
-    constexpr int NV = 256 / NTH, NJ = 10;
+    constexpr int NV = 256 / NTH, NJ = GEO_NJ;
     const int n = int(h.n_embd);
     for (int t = 0; t < ntok; ++t) {
         float v[4][NV][NJ];

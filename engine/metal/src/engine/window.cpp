@@ -32,6 +32,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/conversation_cache.hpp"
 #include "strata/core/session.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/rope_scaling.hpp"
@@ -227,8 +228,9 @@ struct PromptBufs {
     bool v6 = false;             // ragged expert tiles (mm_gu6 / mm_down6): groups of ms 16-row subtiles share one weight decode
     int ms = 1;
     bool fused = false;          // the GDN input projections as one GEMM (gdn_fused_inputs)            // the M5's expert kernels (v3): not for the trellis types, which have only v2
-    bool sxhl = false;           // sxmm: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
+    bool sxhl = false;           // sxmm/sxsg: activations as fp16 hi + lo (two matmuls), Q4M_PF_HL=1 on
     bool sxmm = false;           // the .strata experts of a chunk as matmul2d GEMMs on S_K weights (q4m_mm.metal); else the pair kernels
+    bool sxsg = false;           // M1-M4 simdgroup_half8x8 .strata prompt expert GEMMs (q4m_moe.metal, no MPP)
     int C = 0, maxrows = 0, tm = 16;   // tm: the expert plan's tile height
     double gpu_ms = 0, host_ms = 0, mtp_ms = 0, hidden_ms = 0, emb_ms = 0, ple_ms = 0;   // hidden_ms: the host rows computed beside the GPU (pc_host_rows)
     int gu3[4] = {}, dn3[4] = {};
@@ -1531,7 +1533,13 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         fw.tg[0] = 128;
         if (!rot_) push(ds, fw);   // (rot_: plane 0 of XF_ is already FWHT128(x), the experts' input)
         const mtl::Buffer& xrb = rot_ ? XF_.b : sxr_;
-        static const bool sx_tiled = std::getenv("Q4M_DECODE_TILED") != nullptr;   // experts grouped by expert for decode windows too (dev switch)
+        static const int sx_tiled_env = [] {
+            const char* e = std::getenv("Q4M_DECODE_TILED");
+            if (!e) return -1;
+            if (!e[0]) return 1;
+            return std::atoi(e) != 0 ? 1 : 0;
+        }();
+        const bool sx_tiled = sx_tiled_env >= 0 ? (sx_tiled_env != 0) : (strata::core::q4_arch_enabled() && ntok > 1);   // multi-token verify windows group routed experts under STRATA_Q4_ARCH=1 (Q4M_DECODE_TILED=0/1 overrides)
         if (sx_tiled) {
             auto one = [&](const char* name, std::initializer_list<mtl::Arg> args, uint32_t gx, uint32_t gy, uint32_t tg) {
                 mtl::Dispatch d;
