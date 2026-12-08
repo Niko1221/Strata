@@ -8794,8 +8794,8 @@ int main(int argc, char** argv) {
             const strata::core::SessionState& solo = k == 0 ? ss : stages[k - 1]->ss;
             if (strata::kernels::rope_table_for(strata::kernels::rope_scaling()).cos != nullptr)
                 for (int64_t j = 0; j < solo.qsa_alloc; ++j)
-                    if (solo.qsa_states[j].owns_rope)
-                        strata::kernels::rope_table_set(solo.qsa_states[j].cos_tab, solo.qsa_states[j].sin_tab, (int) o.max_context, strata::kernels::rope_scaling());
+                    if (solo.qsa_states[solo.qsa_ord0 + j].owns_rope)
+                        strata::kernels::rope_table_set(solo.qsa_states[solo.qsa_ord0 + j].cos_tab, solo.qsa_states[solo.qsa_ord0 + j].sin_tab, (int) o.max_context, strata::kernels::rope_scaling());
         }
     }
 
