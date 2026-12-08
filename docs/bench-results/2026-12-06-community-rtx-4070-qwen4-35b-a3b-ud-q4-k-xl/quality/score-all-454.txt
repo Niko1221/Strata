@@ -1,0 +1,33 @@
+questions answered by every run: 454 / 454
+
+suite                  q4-ud-q4kxl           q4-ud-iq4xs          q4-ud-iq3xxs           q4-balanced            q4-compact          fn-iq3s-4070   fn-udiq4xs-2x5070ti        27b-nvfp4-5090
+humaneval            158/164  96.3%         158/164  96.3%         154/164  93.9%         156/164  95.1%         156/164  95.1%         160/164  97.6%         161/164  98.2%         157/164  95.7%
+gsm8k                146/150  97.3%         146/150  97.3%         145/150  96.7%         147/150  98.0%         140/150  93.3%         145/150  96.7%         147/150  98.0%         145/150  96.7%
+mmlupro              120/140  85.7%         116/140  82.9%         120/140  85.7%         116/140  82.9%         105/140  75.0%         122/140  87.1%         126/140  90.0%         115/140  82.1%
+ALL                  424/454  93.4%         420/454  92.5%         419/454  92.3%         419/454  92.3%         401/454  88.3%         427/454  94.1%         434/454  95.6%         417/454  91.9%
+
+MMLU-Pro per category:
+  biology                9/10     9/10     9/10     9/10     9/10     9/10     9/10     9/10
+  business               9/10     9/10     9/10     8/10     9/10    10/10    10/10     9/10
+  chemistry              8/10     9/10     9/10     8/10     8/10     9/10     9/10     9/10
+  computer science       8/10     8/10     9/10     8/10     7/10     8/10     9/10     8/10
+  economics             10/10    10/10    10/10    10/10     9/10    10/10    10/10    10/10
+  engineering            8/10     8/10     8/10     8/10     7/10     8/10     8/10     8/10
+  health                 9/10     9/10    10/10     9/10     9/10    10/10    10/10     8/10
+  history                7/10     7/10     7/10     7/10     6/10     8/10     8/10     7/10
+  law                    7/10     4/10     7/10     6/10     3/10     7/10     8/10     4/10
+  math                   9/10     9/10     9/10     9/10     9/10     9/10     9/10     9/10
+  other                  7/10     7/10     7/10     7/10     6/10     7/10     8/10     8/10
+  philosophy            10/10     9/10     9/10     9/10     8/10     9/10    10/10     8/10
+  physics               10/10    10/10    10/10    10/10     8/10    10/10    10/10     8/10
+  psychology             9/10     8/10     7/10     8/10     7/10     8/10     8/10    10/10
+
+Cost per answer (mean): completion tokens / seconds / tok/s (total tokens / total time) / truncated (finish=length) / errors
+  q4-ud-q4kxl              570 tok     4.9 s   116.9 tok/s  0 trunc  0 err
+  q4-ud-iq4xs              545 tok     4.0 s   137.5 tok/s  0 trunc  0 err
+  q4-ud-iq3xxs             581 tok     4.2 s   137.9 tok/s  0 trunc  0 err
+  q4-balanced              632 tok    16.4 s    38.6 tok/s  0 trunc  0 err
+  q4-compact              1294 tok    11.6 s   112.0 tok/s  0 trunc  0 err
+  fn-iq3s-4070            1384 tok    17.3 s    80.1 tok/s  2 trunc  0 err
+  fn-udiq4xs-2x5070ti     1114 tok    11.3 s    98.6 tok/s  1 trunc  0 err
+  27b-nvfp4-5090          1552 tok    20.1 s    77.3 tok/s  12 trunc  0 err

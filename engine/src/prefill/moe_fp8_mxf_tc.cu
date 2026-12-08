@@ -41,6 +41,7 @@ constexpr int T_Q5_1 = (int) strata::quant::Type::Q5_1;
 constexpr int T_Q8_0 = (int) strata::quant::Type::Q8_0;
 constexpr int T_Q4_K = (int) strata::quant::Type::Q4_K;
 constexpr int T_Q5_K = (int) strata::quant::Type::Q5_K;
+constexpr int T_Q6_K = (int) strata::quant::Type::Q6_K;
 constexpr int T_IQ3_XXS = (int) strata::quant::Type::IQ3_XXS;
 constexpr int T_IQ4_NL = (int) strata::quant::Type::IQ4_NL;
 constexpr int T_IQ3_S = (int) strata::quant::Type::IQ3_S;
@@ -380,6 +381,31 @@ __device__ __forceinline__ void decode_half16_mxfp8(const uint8_t* row, int ib_g
             dst4[k] = pack_e4m3x4(fmaf(ds, (float) q0, ms), fmaf(ds, (float) q1, ms),
                                   fmaf(ds, (float) q2, ms), fmaf(ds, (float) q3, ms));
         }
+    } else if constexpr (WT == T_Q6_K) {
+        const block_q6_K* b = reinterpret_cast<const block_q6_K*>(row) + (ib_global >> 3);
+        const int ib = ib_global & 7;
+        const float d = __half2float(__ushort_as_half(ld16_g(reinterpret_cast<const uint8_t*>(&b->d))));
+        const float d0 = d * (float) b->scales[2 * ib];
+        const float d1 = d * (float) b->scales[2 * ib + 1];
+        float inv = 0.0f;
+        amax_to_ue8m0(32.0f * fmaxf(fabsf(d0), fabsf(d1)), out_ue8m0, inv);
+        const float ds = (half ? d1 : d0) * inv;
+        const uint8_t* ql = b->ql + 64 * (ib >> 2) + 32 * (ib & 1) + 16 * half;
+        const uint8_t* qh = b->qh + 32 * (ib >> 2) + 16 * half;
+        const int lo_shift = 4 * ((ib >> 1) & 1);
+        const int hi_shift = 2 * (ib & 3);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const uint32_t l = ld32_g(ql + 4 * k), h = ld32_g(qh + 4 * k);
+            float v[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int q = (int) ((l >> (8 * j + lo_shift)) & 15u) |
+                              (int) (((h >> (8 * j + hi_shift)) & 3u) << 4);
+                v[j] = ds * (float) (q - 32);
+            }
+            dst4[k] = pack_e4m3x4(v[0], v[1], v[2], v[3]);
+        }
     } else if constexpr (WT == T_Q5_1) {
         const block_q5_1* b = reinterpret_cast<const block_q5_1*>(row) + ib_global;
         const uint8_t* p_dm = reinterpret_cast<const uint8_t*>(&b->dm);
@@ -713,11 +739,12 @@ const DevState& dev_state() {
 
 bool gu_covered(int t) {
     return t == T_IQ3_S || t == T_IQ3_XXS || t == T_IQ2_S || t == T_IQ4_XS ||
-           t == T_Q4_K || t == T_Q5_K || t == T_Q8_0;
+           t == T_Q4_K || t == T_Q5_K || t == T_Q6_K || t == T_Q8_0;
 }
 
 bool d_covered(int t) {
-    return t == T_IQ4_NL || t == T_Q5_1 || t == T_Q8_0;
+    return t == T_IQ4_NL || t == T_Q5_1 || t == T_Q8_0 ||
+           (D_ROWS_K % 256 == 0 && (t == T_Q4_K || t == T_Q5_K || t == T_Q6_K));
 }
 
 }  // namespace
@@ -778,10 +805,14 @@ void experts(const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const
         case T_IQ4_XS:  fp8_mxf_tc_kernel<T_IQ4_XS, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
         case T_Q4_K:    fp8_mxf_tc_kernel<T_Q4_K, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
         case T_Q5_K:    fp8_mxf_tc_kernel<T_Q5_K, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
+        case T_Q6_K:    fp8_mxf_tc_kernel<T_Q6_K, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
         default:        fp8_mxf_tc_kernel<T_Q8_0, true><<<grid_gu, NT, 0, s>>>(b, g, tb, (const uint8_t*) xa, src, (uint8_t*) ha, nullptr); break;
     }
     switch (g.d_type) {
         case T_IQ4_NL:  fp8_mxf_tc_kernel<T_IQ4_NL, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
+        case T_Q4_K:    fp8_mxf_tc_kernel<T_Q4_K, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
+        case T_Q5_K:    fp8_mxf_tc_kernel<T_Q5_K, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
+        case T_Q6_K:    fp8_mxf_tc_kernel<T_Q6_K, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
         case T_Q5_1:    fp8_mxf_tc_kernel<T_Q5_1, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
         default:        fp8_mxf_tc_kernel<T_Q8_0, false><<<grid_d, NT, 0, s>>>(b, g, tb, (const uint8_t*) ha, src, nullptr, dm); break;
     }

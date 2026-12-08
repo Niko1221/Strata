@@ -135,6 +135,13 @@ class Config(unittest.TestCase):
 
 
 class Qwen4DraftPlan(unittest.TestCase):
+    def test_explicit_dflash2_keeps_its_own_plan(self):
+        from tests.terminal.launch_support import HW_12, Home, catalog
+        with Home(), mock.patch("strata_control.drafting.hardware_for", return_value=("cuda", ["sm_86"])):
+            s = S.LaunchSettings(family=FAM, model="UD-Q4_K_XL", drafting="dflash2", mtp="off")
+            r = R.Runner(s, catalog=catalog(HW_12))
+            self.assertTrue(r.drafting_plan_line().startswith("Drafting: DFlash2"))
+
     def test_auto_and_explicit_choices(self):
         r = runner_for(FAM, model="UD-Q4_K_XL", model_path="/model", drafting="auto")
         self.assertIn("off if the draft layer is unavailable", r.drafting_plan_line())
@@ -326,6 +333,27 @@ class Notices(unittest.TestCase):
     def test_a_fitting_pc_says_nothing(self):
         cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
         self.assertEqual(S.check_qwen4(S.LaunchSettings(family=FAM, model="Balanced", context=32768), vram_gb=23.9, ram_gb=128, vendor="nvidia", cards=cards), [])
+
+    @mock.patch.dict(F.STRATA_BUILD_FLAG_READY, STRATA_READY)
+    def test_own_files_on_disk_are_not_a_download_the_disk_must_hold(self):
+        """#8261: --model-path with every file there said "The download is 44.8 GB and the disk has 48.1 GB free" next to "Nothing to download"."""
+        cards = [{"vendor": "nvidia", "arch": 89, "vram_gb": 24}]
+        kw = dict(vram_gb=24, ram_gb=128, vendor="nvidia", cards=cards, disk_free_gb=48.1)
+        disk = lambda out: [n.text for n in out if n.text.startswith("The download is")]
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            adv = qwen4_fit.advise(24, 128, build="Balanced", ple="Q8", vision=True, mtp=True)
+            for n in adv["files"]:
+                (folder / n).write_bytes(b"x")
+            mine = folder / "Qwen4-35B-A3B-Balanced.strata"
+            s = S.LaunchSettings(family=FAM, model="Balanced", ple="q8", model_path=str(mine))
+            self.assertEqual(disk(S.check_qwen4(s, **kw)), [])
+            # the same files without --model-path are a download: the warning stays
+            self.assertEqual(len(disk(S.check_qwen4(S.LaunchSettings(family=FAM, model="Balanced", ple="q8"), **kw))), 1)
+            # only what is missing counts: no Vision shard beside the file, and 5 GB free is less than its 0.9 GB plus the margin
+            (folder / "Qwen4-35B-A3B-Vision.strata").unlink()
+            self.assertEqual(disk(S.check_qwen4(s, **dict(kw, disk_free_gb=5.5))), ["The download is 0.9 GB and the disk has 5.5 GB free; free some space first."])
+            self.assertEqual(disk(S.check_qwen4(s, **kw)), [])
 
     def test_a_short_pc_and_a_too_big_build_are_warnings(self):
         out = S.check_qwen4(S.LaunchSettings(family=FAM, model="Ultra"), vram_gb=12, ram_gb=16, vendor="nvidia", cards=[{"vendor": "nvidia", "arch": 86, "vram_gb": 12}])

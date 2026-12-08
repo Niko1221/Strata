@@ -256,7 +256,7 @@ test('#3723 a first start opens in the first of the computer\'s languages that S
 test('#3723 only a first start is detected: a saved language, even English, is kept; the first screens carry the choice', () => {
   const store = src('lib/store.ts');
   assert.match(store, /language: validLanguage\(parsed\.language\) \? parsed\.language : 'en'/, 'a saved value is read as before');
-  assert.match(store, /return \{ \.\.\.PREFS_DEFAULTS, language: detectLanguage\(tags\) \?\? 'en' \};/);
+  assert.match(store, /return \{ \.\.\.PREFS_DEFAULTS, language: detectLanguage\(tags\) \?\? 'en', transparency: linuxTransparency\(PREFS_DEFAULTS\.transparency\) \};/);   // (the transparency is the Linux default, linux-glass.ts)
   assert.match(src('components/EngineFirstRun.tsx'), /<FirstRunLanguage\/>/);
   assert.match(src('components/GuidedSetup.tsx'), /step === 1 \? <FirstRunLanguage\/> : null/);
   assert.match(src('components/FirstRunLanguage.tsx'), /setLanguage\(value as Language\)/);

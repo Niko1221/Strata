@@ -24,7 +24,7 @@ public:
 
     // one pool per entry of `pools`: bytes per position and bytes for max_ctx positions (the arrays of the KV format differ: K / V 1024 B per position in fp16,
     // their scales 16 B); init_cells are mapped now.  The source of the chunks may be null (the driver) and may be set later (set_source).
-    struct Pool { uint64_t per_cell = 0, full = 0; };
+    struct Pool { uint64_t per_cell = 0, full = 0, extra = 0; };
     bool init(const std::vector<Pool>& pools, int64_t init_cells, std::string& err);
     void release();
     void set_source(ChunkPool* src) { src_ = src; }
