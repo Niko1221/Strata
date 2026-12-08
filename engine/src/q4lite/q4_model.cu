@@ -27,6 +27,7 @@ struct LoaderImpl {
     std::string& err;
     bool dry = true;
     bool stream_pack = false;
+    bool bf16_gates = false;
     size_t cursor = 0;
     uint8_t* stage = nullptr;
     uint8_t* d_stage = nullptr;
@@ -143,6 +144,34 @@ struct LoaderImpl {
         return true;
     }
 
+    // BF16 vector / matrix on the device (BF16 uploaded directly when stored as BF16 on file; F32 / F16 / S_K converted via RNE).
+    bool bf16(const std::string& name, int64_t numel, const uint16_t*& out) {
+        const TensorInfo* t = find(name);
+        if (!t) return false;
+        if (t->numel() != numel) { err = "tensor " + name + " has " + std::to_string(t->numel()) + " elements, expected " + std::to_string(numel); return false; }
+        const size_t nb = static_cast<size_t>(numel) * 2;
+        const size_t at = slot(nb);
+        if (!dry) {
+            if (t->fmt_str == "BF16" && t->bytes == nb) {
+                if (!upload_raw(*t, 1, at)) return false;
+            } else {
+                std::vector<float> v;
+                if (!f.read_float(*t, 1, v, err)) return false;
+                std::vector<uint16_t> vb(v.size());
+                for (size_t i = 0; i < v.size(); ++i) {
+                    uint32_t u = 0;
+                    std::memcpy(&u, &v[i], 4);
+                    if ((u & 0x7FFFFFFFu) > 0x7F800000u) vb[i] = static_cast<uint16_t>((u >> 16) | 0x0040u);
+                    else { u += 0x7FFFu + ((u >> 16) & 1u); vb[i] = static_cast<uint16_t>(u >> 16); }
+                }
+                if (!put_bytes(at, vb.data(), nb)) return false;
+            }
+        }
+        out = reinterpret_cast<const uint16_t*>(dev(at));
+        m.trunk_bytes += nb;
+        return true;
+    }
+
     bool hc(const std::string& p, HcWeights& h, bool inject) {
         const Q4Cfg& c = m.cfg;
         const int hd = c.hcD();
@@ -192,15 +221,21 @@ struct LoaderImpl {
             } else {
                 GdnLayer& g = L.gdn;
                 const std::string pa = p + ".linear_attn";
+                const bool ab_ok = bf16_gates
+                    ? (bf16(pa + ".in_proj_a.weight", int64_t(c.gdn_vheads) * D, g.a_bf16) && bf16(pa + ".in_proj_b.weight", int64_t(c.gdn_vheads) * D, g.b_bf16))
+                    : (f32(pa + ".in_proj_a.weight", int64_t(c.gdn_vheads) * D, g.a) && f32(pa + ".in_proj_b.weight", int64_t(c.gdn_vheads) * D, g.b));
                 if (!mat(pa + ".in_proj_qkv.weight", c.conv_dim(), D, g.qkv) || !mat(pa + ".in_proj_z.weight", c.val_dim(), D, g.z) || !mat(pa + ".out_proj.weight", D, c.val_dim(), g.out) ||
-                    !f32(pa + ".in_proj_a.weight", int64_t(c.gdn_vheads) * D, g.a) || !f32(pa + ".in_proj_b.weight", int64_t(c.gdn_vheads) * D, g.b) ||
+                    !ab_ok ||
                     !f32(pa + ".conv1d.weight", int64_t(c.conv_dim()) * c.conv_k, g.conv) || !f32(pa + ".A_log", c.gdn_vheads, g.A_log) ||
                     !f32(pa + ".dt_bias", c.gdn_vheads, g.dt_bias) || !f32(pa + ".norm.weight", c.gdn_vdim, g.norm))
                     return false;
             }
             MoeLayer& e = L.moe;
             const std::string pm = p + ".mlp";
-            if (!f32(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate) || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
+            const bool gate_ok = bf16_gates
+                ? bf16(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate_bf16)
+                : f32(pm + ".gate.weight", int64_t(c.n_exp) * D, e.gate);
+            if (!gate_ok || !mat(pm + ".shared_expert.gate_proj.weight", c.I_shared, D, e.sh_gate) ||
                 !mat(pm + ".shared_expert.up_proj.weight", c.I_shared, D, e.sh_up) || !mat(pm + ".shared_expert.down_proj.weight", D, c.I_shared, e.sh_down) ||
                 !f32(pm + ".shared_expert_gate.weight", D, e.sh_gate_w))
                 return false;
@@ -260,6 +295,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
         (void) pf; (void) pft;
 #endif
         L.stream_pack = ok;
+        L.bf16_gates = strata::core::q4_arch_flag("STRATA_Q4_BF16_GATES");
     }
     // pass 1: size
     L.dry = true;

@@ -1252,14 +1252,25 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
         if (fused_router_wide) {
             for (int off = 0; off < N; off += 16) {
                 const int nb = std::min(16, N - off);
-                gpu::router_fused(e.gate, I.x + static_cast<size_t>(off) * D, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, nb,
-                                  I.rlog + static_cast<size_t>(off) * c.n_exp, I.sg + off,
-                                  I.ridx + static_cast<size_t>(off) * c.top_k, I.rw + static_cast<size_t>(off) * c.top_k, I.rctr, st);
+                if (e.gate_bf16) {
+                    gpu::router_fused_bf16(e.gate_bf16, I.x + static_cast<size_t>(off) * D, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, nb,
+                                           I.rlog + static_cast<size_t>(off) * c.n_exp, I.sg + off,
+                                           I.ridx + static_cast<size_t>(off) * c.top_k, I.rw + static_cast<size_t>(off) * c.top_k, I.rctr, st);
+                } else {
+                    gpu::router_fused(e.gate, I.x + static_cast<size_t>(off) * D, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, nb,
+                                      I.rlog + static_cast<size_t>(off) * c.n_exp, I.sg + off,
+                                      I.ridx + static_cast<size_t>(off) * c.top_k, I.rw + static_cast<size_t>(off) * c.top_k, I.rctr, st);
+                }
             }
         } else if (fused_router) {
-            gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
+            if (e.gate_bf16) {
+                gpu::router_fused_bf16(e.gate_bf16, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);
+            } else {
+                gpu::router_fused(e.gate, I.x, e.sh_gate_w, c.n_exp, D, c.top_k, c.norm_topk, N, I.rlog, I.sg, I.ridx, I.rw, I.rctr, st);   // router + shared-expert gate dot + softmax/top-k in one launch
+            }
         } else {
-            L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
+            if (e.gate_bf16) gpu::gemv_bf16(e.gate_bf16, c.n_exp, D, I.x, N, I.rlog, st);
+            else L::gemv_f32(e.gate, c.n_exp, D, I.x, N, I.rlog, st);
             gpu::route_topk(I.rlog, N, c.n_exp, c.top_k, c.norm_topk, I.ridx, I.rw, st);
         }
         if (m_->d_usage) elastic_count_route(I.ridx, N * c.top_k, il, c.n_exp, m_->d_usage, st);   // Q4-ELASTIC: the usage of the experts, counted on the device

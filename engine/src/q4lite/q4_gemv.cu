@@ -5,14 +5,121 @@
 // partial sums combined in a fixed order through shared memory) and the loop is unrolled far enough to keep all loads of a warp in flight; NT tokens share the weight
 // reads (speculative verify windows).  The result differs from gemv_s8p1 only by the float summation order (rounding level, deterministic).
 #include "q4_gemv.hpp"
+#include "strata/core/q4_arch_switch.hpp"
 
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::q4lite::gpu {
 
 namespace {
+
+__device__ __forceinline__ int s8_dp4a(int a, int b, int c) {
+#if defined(STRATA_USE_HIP) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 610)
+    return __dp4a(a, b, c);
+#else
+    int r = c;
+    r += static_cast<int>(static_cast<int8_t>(a)) * static_cast<int>(static_cast<int8_t>(b));
+    r += static_cast<int>(static_cast<int8_t>(a >> 8)) * static_cast<int>(static_cast<int8_t>(b >> 8));
+    r += static_cast<int>(static_cast<int8_t>(a >> 16)) * static_cast<int>(static_cast<int8_t>(b >> 16));
+    r += static_cast<int>(static_cast<int8_t>(a >> 24)) * static_cast<int>(static_cast<int8_t>(b >> 24));
+    return r;
+#endif
+}
+
+// In-register 64-group Q8 + __dp4a row-blocked GEMV (RB = 4 rows/warp): quantizes x once in registers across 4 rows (no extra launch or workspace).
+template <int WPR, int NT>
+__global__ void __launch_bounds__(128) k_s8_dp4a_rb4(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
+    constexpr int RB = 4, RPB = 4 / WPR;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row_in_blk = warp / WPR, part = warp % WPR;
+    const int row0 = (blockIdx.x * RPB + row_in_blk) * RB;
+    const int nsb = K >> 8;
+    const int g = lane >> 3, idx0 = g * 64 + (lane & 7) * 8;
+    float acc[RB][NT];
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) acc[r][t] = 0.0f;
+    if (row0 < rows) {
+#pragma unroll 2
+        for (int sb = part; sb < nsb; sb += WPR) {
+            uint2 w[RB];
+            float eff[RB];
+#pragma unroll
+            for (int r = 0; r < RB; ++r) {
+                const int rr = min(row0 + r, rows - 1);
+                eff[r] = ep[static_cast<size_t>(rr) * (K >> 6) + sb * 4 + g];
+                w[r] = *reinterpret_cast<const uint2*>(q + static_cast<size_t>(rr) * K + sb * 256 + idx0);
+            }
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                if (NT > 4 && t >= nv) break;
+                const float4* xp = reinterpret_cast<const float4*>(x + static_cast<size_t>(t) * K + sb * 256 + idx0);
+                const float4 xa = xp[0], xb = xp[1];
+                const float xs[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+                float am = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) am = fmaxf(am, fabsf(xs[j]));
+                // 8-lane sub-warp reduction over the 64-element group g = lane >> 3
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 1));
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 2));
+                am = fmaxf(am, __shfl_xor_sync(0xFFFFFFFFu, am, 4));
+                const float dx = am * (1.0f / 127.0f);
+                const float inv = am > 0.0f ? (127.0f / am) : 0.0f;
+                uint32_t xq0 = 0u, xq1 = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    xq0 |= (static_cast<uint32_t>(static_cast<int>(rintf(xs[j] * inv))) & 0xFFu) << (8 * j);
+                    xq1 |= (static_cast<uint32_t>(static_cast<int>(rintf(xs[4 + j] * inv))) & 0xFFu) << (8 * j);
+                }
+#pragma unroll
+                for (int r = 0; r < RB; ++r) {
+                    int isum = s8_dp4a(static_cast<int>(w[r].x), static_cast<int>(xq0), 0);
+                    isum = s8_dp4a(static_cast<int>(w[r].y), static_cast<int>(xq1), isum);
+                    acc[r][t] = fmaf(eff[r] * dx, static_cast<float>(isum), acc[r][t]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+#pragma unroll
+            for (int off = 16; off >= 1; off >>= 1) acc[r][t] += __shfl_xor_sync(0xFFFFFFFFu, acc[r][t], off);
+    if (WPR == 1) {
+        if (lane == 0)
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) if (NT <= 4 || t < nv) out[static_cast<size_t>(t) * out_stride + row0 + r] = acc[r][t];
+    } else {
+        __shared__ float ps[4][RB][NT];
+#pragma unroll
+        for (int r = 0; r < RB; ++r)
+#pragma unroll
+            for (int t = 0; t < NT; ++t)
+                if (lane == 0) ps[warp][r][t] = acc[r][t];
+        __syncthreads();
+        if (lane == 0 && part == 0 && row0 < rows) {
+#pragma unroll
+            for (int r = 0; r < RB; ++r)
+                if (row0 + r < rows)
+#pragma unroll
+                    for (int t = 0; t < NT; ++t) {
+                        if (NT > 4 && t >= nv) break;
+                        float v = ps[warp][r][t];
+#pragma unroll
+                        for (int p = 1; p < WPR; ++p) v += ps[warp + p][r][t];
+                        out[static_cast<size_t>(t) * out_stride + row0 + r] = v;
+                    }
+        }
+    }
+}
 
 template <int WPR, int UNR, int NT>
 __global__ void __launch_bounds__(128) k_s8_split(const int8_t* __restrict__ q, const float* __restrict__ ep, int rows, int K, const float* __restrict__ x, float* __restrict__ out, int out_stride, int nv) {
@@ -258,7 +365,14 @@ void launch_f(const uint8_t* W, int rows, int K, const float* x, float* out, int
 
 template <int NT>
 void launch(const int8_t* q, const float* ep, int rows, int K, const float* x, float* out, int out_stride, int nv, cudaStream_t s) {
+    // STRATA_Q4_D_DP4A: 0 = off (0.2.29 default / exact mode), 1 = lm_head (rows >= 32768; fast mode under STRATA_Q4_ARCH=1), 2 = all S8_K GEMVs with K >= 1024
+    static const int dp4a_mode = strata::core::q4_arch_int("STRATA_Q4_D_DP4A", 0, 1, /*lossy=*/true);
     const int nsb = K >> 8;
+    if ((dp4a_mode >= 2 && nsb >= 4) || (dp4a_mode == 1 && rows >= 32768 && nsb >= 4)) {
+        if (nsb >= 16) k_s8_dp4a_rb4<4, NT><<<(rows + 3) / 4, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        else k_s8_dp4a_rb4<2, NT><<<(rows + 7) / 8, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);
+        return;
+    }
     constexpr int kRB = NT >= 9 ? 4 : 2;   // rows per warp of the wide-window kernel
     if constexpr (NT > 4) {   // wide windows: two rows per warp share the activation loads (k_s8_nt, same arithmetic per row and token)
         if (nsb >= 16) k_s8_nt<4, NT, kRB, false><<<(rows + kRB - 1) / kRB, 128, 0, s>>>(q, ep, rows, K, x, out, out_stride, nv);

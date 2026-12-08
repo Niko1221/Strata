@@ -101,28 +101,41 @@ __device__ __forceinline__ void dispatch_code(int code, F&& f) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------------------------------------------------------- the shared table
-// Codes 1 and 7 need a 2 KiB table in shared memory: the E8P codebook (256 x 8 bytes, copied from global memory) or the S1.5 trit LUT (byte b -> its 5 signed trits as 5 bytes, 8 bytes per entry).
-// A block-uniform call: it contains a __syncthreads().
+// ---------------------------------------------------------------------------------------------------------------------------------------------- the shared / constant table
+// Codes 1 (S1.5 trit LUT) and 7 (E8P codebook):
+//   c_use_const_lut == 0 (0.2.29 default): compute S1.5 trit LUT in fill_tab<1> and read shared s_tab.
+//   c_use_const_lut == 1 (STRATA_Q4_ARCH=1 / STRATA_Q4_CONST_LUT=1): copy precomputed g_trit_tab[512] into shared s_tab
+//                        (zero per-CTA % 3 / / 3 loops, while keeping 32-bank parallel shared reads without __constant__ serialization).
+//   c_use_const_lut == 2 (STRATA_Q4_CONST_LUT=2): direct __constant__ c_e8p_tab / c_trit_tab lookup (skipping fill_tab).
+__constant__ uint32_t c_e8p_tab[512];
+__constant__ uint32_t c_trit_tab[512];
+__device__ uint32_t g_trit_tab[512];
+__constant__ int c_use_const_lut;
+
 template <int C>
 __device__ __forceinline__ void fill_tab(uint32_t* s_tab, const uint32_t* e8p, int tid, int nt) {
+    if (c_use_const_lut >= 2) return;
     if constexpr (C == 7) {
         for (int i = tid; i < 512; i += nt) s_tab[i] = e8p[i];
         __syncthreads();
     } else if constexpr (C == 1) {
-        for (int b = tid; b < 256; b += nt) {
-            uint32_t lo = 0, hi = 0;
-            if (b < 243) {
-                int x = b;
+        if (c_use_const_lut == 1) {
+            for (int i = tid; i < 512; i += nt) s_tab[i] = g_trit_tab[i];
+        } else {
+            for (int b = tid; b < 256; b += nt) {
+                uint32_t lo = 0, hi = 0;
+                if (b < 243) {
+                    int x = b;
 #pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    lo |= static_cast<uint32_t>((x % 3 - 1) & 0xFF) << (8 * j);
-                    x /= 3;
+                    for (int j = 0; j < 4; ++j) {
+                        lo |= static_cast<uint32_t>((x % 3 - 1) & 0xFF) << (8 * j);
+                        x /= 3;
+                    }
+                    hi = static_cast<uint32_t>((x % 3 - 1) & 0xFF);
                 }
-                hi = static_cast<uint32_t>((x % 3 - 1) & 0xFF);
+                s_tab[2 * b] = lo;
+                s_tab[2 * b + 1] = hi;
             }
-            s_tab[2 * b] = lo;
-            s_tab[2 * b + 1] = hi;
         }
         __syncthreads();
     }
@@ -135,7 +148,8 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
     if constexpr (C == 7) {
         const uint32_t v = ld16(blk + 6 + 2 * lane);
         const uint32_t idx = v & 0xFFu, sg = v >> 8;
-        const uint32_t m0 = tab[idx * 2], m1 = tab[idx * 2 + 1];
+        const uint32_t m0 = (c_use_const_lut >= 2) ? c_e8p_tab[idx * 2] : tab[idx * 2];
+        const uint32_t m1 = (c_use_const_lut >= 2) ? c_e8p_tab[idx * 2 + 1] : tab[idx * 2 + 1];
         const uint32_t n0 = (((sg & 15u) * 0x00204081u) & 0x01010101u) * 255u;
         const uint32_t n1 = ((((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u) * 255u;
         w0 = swar_sub4(m0 ^ n0, n0);
@@ -144,9 +158,15 @@ __device__ __forceinline__ void unpack8(const uint8_t* blk, int lane, const uint
         const uint8_t* pl = blk + 6;
         const int p = 8 * lane, k0 = p / 5, o = p - 5 * k0;   // weights p .. p+7 sit in payload bytes k0 .. k0+2, starting at trit o of byte k0
         const int b0 = pl[k0], b1 = pl[k0 + 1], b2 = pl[k0 + 2];
-        const uint64_t u0 = static_cast<uint64_t>(tab[2 * b0]) | (static_cast<uint64_t>(tab[2 * b0 + 1]) << 32);
-        const uint64_t u1 = static_cast<uint64_t>(tab[2 * b1]) | (static_cast<uint64_t>(tab[2 * b1 + 1]) << 32);
-        const uint64_t u2 = static_cast<uint64_t>(tab[2 * b2]) | (static_cast<uint64_t>(tab[2 * b2 + 1]) << 32);
+        const uint64_t u0 = (c_use_const_lut >= 2)
+            ? (static_cast<uint64_t>(c_trit_tab[2 * b0]) | (static_cast<uint64_t>(c_trit_tab[2 * b0 + 1]) << 32))
+            : (static_cast<uint64_t>(tab[2 * b0]) | (static_cast<uint64_t>(tab[2 * b0 + 1]) << 32));
+        const uint64_t u1 = (c_use_const_lut >= 2)
+            ? (static_cast<uint64_t>(c_trit_tab[2 * b1]) | (static_cast<uint64_t>(c_trit_tab[2 * b1 + 1]) << 32))
+            : (static_cast<uint64_t>(tab[2 * b1]) | (static_cast<uint64_t>(tab[2 * b1 + 1]) << 32));
+        const uint64_t u2 = (c_use_const_lut >= 2)
+            ? (static_cast<uint64_t>(c_trit_tab[2 * b2]) | (static_cast<uint64_t>(c_trit_tab[2 * b2 + 1]) << 32))
+            : (static_cast<uint64_t>(tab[2 * b2]) | (static_cast<uint64_t>(tab[2 * b2 + 1]) << 32));
         const uint64_t lo = u0 | (u1 << 40);          // trit bytes 0..7 of the 15-trit window
         const uint64_t hi = (u1 >> 24) | (u2 << 16);  // trit bytes 8..14
         const uint64_t win = (lo >> (8 * o)) | ((hi << (63 - 8 * o)) << 1);
@@ -1225,7 +1245,23 @@ bool moe_set_e8p_table(const uint8_t* host_2048) {
         p = static_cast<uint32_t*>(q);
         g_e8p_dev[dev & 63] = p;
     }
-    return cudaMemcpy(p, host_2048, 2048, cudaMemcpyHostToDevice) == cudaSuccess;
+    uint32_t trit_host[512] = {};
+    for (int b = 0; b < 243; ++b) {
+        int x = b;
+        uint32_t lo = 0;
+        for (int j = 0; j < 4; ++j) {
+            lo |= static_cast<uint32_t>((x % 3 - 1) & 0xFF) << (8 * j);
+            x /= 3;
+        }
+        trit_host[2 * b] = lo;
+        trit_host[2 * b + 1] = static_cast<uint32_t>((x % 3 - 1) & 0xFF);
+    }
+    const int use_const = strata::core::q4_arch_int("STRATA_Q4_CONST_LUT", 0, 1, /*lossy=*/false);
+    return cudaMemcpy(p, host_2048, 2048, cudaMemcpyHostToDevice) == cudaSuccess &&
+           cudaMemcpyToSymbol(c_e8p_tab, host_2048, 2048) == cudaSuccess &&
+           cudaMemcpyToSymbol(c_trit_tab, trit_host, 2048) == cudaSuccess &&
+           cudaMemcpyToSymbol(g_trit_tab, trit_host, 2048) == cudaSuccess &&
+           cudaMemcpyToSymbol(c_use_const_lut, &use_const, sizeof(int)) == cudaSuccess;
 }
 
 bool moe_init(int device) {
