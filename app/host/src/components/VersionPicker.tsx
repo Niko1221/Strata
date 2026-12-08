@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { Fragment, useEffect, useRef, useState } from 'react';
 import { tr } from '../lib/i18n';
 import { Icon } from './ui';
 import { FloatingMenu } from './FloatingMenu';
 import { cx } from '../lib/format';
+import { openExternal } from '../lib/open-external';
 import { versionNote, isInklingPrimary, orderInklingSizes, orderHy4Sizes, orderQwen36Sizes, type CatalogVersion } from '../lib/native-catalog';
 import { nvfp4Version } from '../lib/native-names';
 import { fitOn, recommendedVersions, versionFit, versionGroups, type CacheChoice, type FitHardware, type PcPick } from '../lib/native-fit';
@@ -24,6 +25,24 @@ export function versionName(v: CatalogVersion): string {
 /** Who made a version (Details only): the family name of the quantization, a proper name in every language. */
 const MAKERS: Record<string, string> = { qwen: 'GSQ-RCO', coder: 'GSQ-RCO', swift: 'Swift', unsloth: 'Unsloth', gyro: 'Gyro', nvfp4: 'NVFP4', qwen36: 'Unsloth', ornith: 'Ornith AI' };
 const makerOf = (v: CatalogVersion): string | undefined => v.custom ? 'Local files' : (v.sourceFamily === 'inkling-2-mini' ? (/^UD-/i.test(v.model) ? 'Unsloth GGUF' : /^GSQ-RCO-/i.test(v.model) ? 'GSQ-RCO GGUF' : 'Strata') : MAKERS[v.sourceFamily]);
+
+/** #8779: who published a version's files (the catalog's `publisher`: the owner of the Hugging Face repository they come from), shown on every row. A proper name in every language. */
+export const publisherOf = (v: CatalogVersion): string | undefined => v.custom ? undefined : v.publisher?.name || undefined;
+/** The version's repository page on Hugging Face (with details on, under the row); null for a build with no public repository and for the person's own files. */
+export const sourceUrl = (v: CatalogVersion): string | null => !v.custom && v.publisher?.repo ? `https://huggingface.co/${v.publisher.repo}` : null;
+const startsWith = (text: string | undefined, word: string) => !!text && text.toLowerCase().startsWith(word.toLowerCase());
+/** The plain line of a row: the publisher, then the hint. The publisher is left out where the name or the hint already starts with it ("Unsloth UD-Q4_K_XL", "Unsloth GGUF · High accuracy"). */
+export function plainLine(v: CatalogVersion, hint: string): string[] {
+  const by = publisherOf(v);
+  return [by && !startsWith(versionName(v), by) && !startsWith(hint, by) ? by : '', hint].filter(Boolean);
+}
+/** The maker words of the Details line: the publisher and the quantization's maker, once where one starts with the other (Unsloth / Unsloth GGUF). */
+export function makerWords(v: CatalogVersion): string[] {
+  const by = publisherOf(v), maker = makerOf(v);
+  if (!by) return maker ? [maker] : [];
+  if (!maker || startsWith(by, maker)) return [by];
+  return startsWith(maker, by) ? [maker] : [by, maker];
+}
 
 const gb = (n: number) => `${Number.isInteger(n) ? n : n.toFixed(1)} GB`;
 const whole = (n: number) => `${Math.round(n)} GB`;
@@ -50,8 +69,8 @@ function plainVersionHint(v: CatalogVersion): string {
 /**
  * Where the versions of the chosen base model are listed, each exactly once. At the top: the versions we recommend (the pick for this PC first; no "Recommended" tag since 11-02, the order says it) and the versions already downloaded (tagged "Downloaded"). Below, folded under "More
  * versions": all the others. A row is the name, small tags, a word only where one is needed ("may run slower" for a version that does
- * not fit in memory; a version that fits says nothing: see `versionFit`) and the size. The maker and the
- * memory it needs are behind "Show details" (open from the start in Expert mode). The other base models are not in this list: they
+ * not fit in memory; a version that fits says nothing: see `versionFit`) and the size. Who published it (#8779) is on every row; the maker,
+ * the memory it needs and a link to the version's Hugging Face repository are behind "Show details" (open from the start in Expert mode). The other base models are not in this list: they
  * appear when picked at the top of the page.
  */
 export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnGguf, downloaded, showRecommended = true, moreLabel, pick, cache, details: detailsOpen = false }: {
@@ -122,24 +141,28 @@ export function VersionPicker({ versions, selectedId, hardware, onSelect, onOwnG
     const on = v.id === selectedId, have = !!downloaded?.has(v.id) && !v.custom;       // a custom build has its own "Custom" tag instead of "Downloaded": its files are the person's own
     const onDisk = !have && !v.custom && v.files_on_disk === true;
     const state = versionFit(v, hardware, cache);
-    const technical = [makerOf(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
+    const technical = [...makerWords(v), need(v, true), v.credit ? tr(v.credit) : ''].filter(Boolean).join(' · ');
     const note = versionNote(v.model);
     const hint = plainVersionHint(v);
+    const plain = plainLine(v, hint).map(t => t === hint ? tr(hint) : t).join(' · ');       // the hint is words (translated), the publisher a name (as it is)
+    const source = details ? sourceUrl(v) : null;
     const sizeText = have || v.custom
       ? gb(v.download_gb)
       : onDisk
         ? ((v.remaining_download_gb ?? 0) > 0 ? tr("{0} download", [gb(v.remaining_download_gb!)]) : tr("On disk"))
         : tr("{0} download", [gb(v.download_gb)]);
-    return <button key={v.id} role="menuitemradio" aria-checked={on} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
+    return <Fragment key={v.id}><button role="menuitemradio" aria-checked={on} className={cx('version-row', on && 'is-on')} onClick={() => { onSelect(v.id); setOpen(false); }}>
       <span className="version-row__check">{tr(on ? <Icon name="check" size={14}/> : null)}</span>
       <span className="version-row__body">
         <span className="version-row__title"><strong>{versionName(v)}</strong>{tr(have || onDisk || v.offered === false || v.custom ? <span className="version-row__tags">{tr(v.custom ? <span className="version-tag version-tag--custom">{tr("Custom")}</span> : null)}{tr(have ? <span className="version-tag version-tag--have">{tr("Downloaded")}</span> : null)}{tr(onDisk ? <span className="version-tag version-tag--have">{tr("On disk")}</span> : null)}{tr(v.offered === false ? <span className="version-tag">{tr("No longer offered")}</span> : null)}{tr(have && v.update_available ? <span className="version-tag">{tr("Update available")}</span> : null)}</span> : null)}</span>
-        {tr(!details && hint ? <span className="version-row__hint">{tr(hint)}</span> : null)}
+        {tr(!details && plain ? <span className="version-row__hint">{plain}</span> : null)}
         {tr(state === 'ssd' ? <span className="version-row__fit" data-fit={state}>{tr('may run slower')}</span> : null)}
         {tr(details ? <span className="version-row__tech">{technical}{tr(note ? <><br/>{note}</> : null)}</span> : null)}
       </span>
       <span className="version-row__size">{sizeText}</span>
-    </button>;
+    </button>
+    {tr(source ? <a role="menuitem" className="version-row__source" href={source} target="_blank" rel="noreferrer" onClick={e => { e.preventDefault(); void openExternal(source); }}>{tr("{0} on Hugging Face", [v.publisher!.repo!])}<Icon name="link" size={12}/></a> : null)}
+    </Fragment>;
   };
   // The open menu opens on the chosen version, not at the top of a long list.
   const menu = useRef<HTMLDivElement>(null);
