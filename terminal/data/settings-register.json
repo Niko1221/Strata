@@ -7780,7 +7780,7 @@
    "reads": [
     {
      "file": "engine/src/core/dflash2.cpp",
-     "line": 701,
+     "line": 158,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -7794,14 +7794,9 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [],
-   "first_commit": "abfd740697",
-   "first_date": "2026-12-07",
-   "since": null,
-   "last_commit": "abfd740697",
-   "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "",
-   "note": "opt-in: trim unused DFlash2 draft rows from the head/topk/selector pass on non-tree runs (engine/src/core/dflash2.cpp)",
+   "note": "cap head/topk/selector rows on non-tree DFlash2 runs (0 = full ndraft)",
    "retire_after": "",
    "retired_in": ""
   },
@@ -82734,6 +82729,5 @@
     "app/host/src/lib/qwen4.ts": "QWEN4_ON_MAIN_ENV = 'STRATA_QWEN4_ON_MAIN'"
    }
   }
- ],
- "count": 1961
+ ]
 }

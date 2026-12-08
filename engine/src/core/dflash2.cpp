@@ -152,6 +152,13 @@ static bool skip_part(const char* what) {
     return !list.empty() && list.find(what) != std::string::npos;
 }
 
+// STRATA_DF2_MAX_DRAFTS=N (opt-in): cap head/topk/selector rows on non-tree DFlash2 runs;
+// shared by record_block() and draft_finish() so trimmed slots return token 0 with prob 0.0f.
+static int effective_drafts(int ndraft, bool tree_mode) {
+    static const int cap = [] { const char* e = std::getenv("STRATA_DF2_MAX_DRAFTS"); return e ? std::atoi(e) : 0; }();
+    return (!tree_mode && cap >= 1 && cap < ndraft) ? cap : ndraft;
+}
+
 void Dflash2Drafter::stamp(const char* name) {
     if (!prof_) return;
     cudaEvent_t e;
@@ -697,10 +704,7 @@ bool Dflash2Drafter::record_block(cudaStream_t cs, std::string& err, bool rope) 
             if (!skip_part("small")) df2_conv_rms_quant(mlp_, dyn_ + conv_stride() / 2, conv_stride(), base_m + 2 * N_, h_, f32(next_gamma), l + 1 < L_ ? xn_ : fn_, B, N_, group_, eps_, xqp_, xdp_, cs);
             stamp("df2_conv_rms_quant");
         }
-        const int eff_draft = [&] {
-            static const int cap = [] { const char* e = std::getenv("STRATA_DF2_MAX_DRAFTS"); return e ? std::atoi(e) : 0; }();
-            return (!tree_mode_ && cap >= 1 && cap < ndraft_) ? cap : ndraft_;
-        }();
+        const int eff_draft = effective_drafts(ndraft_, tree_mode_);
         native_quantize_q8_1(fn_ + N_, xq_, N_, eff_draft, cs);   // rows 1..eff_draft, the head's format
         df2_quant_rows(fn_ + N_, N_, eff_draft, xqp_, xdp_, cs);   // and the selector projection's
         const bool hs_fork = fork_ && cs2_ != nullptr && ev_hs_[0] != nullptr;   // the selector's projection beside the head, the top-k and their launches
@@ -1467,8 +1471,9 @@ bool Dflash2Drafter::draft_finish(int32_t* drafts, float* probs, std::string& er
     const Clock::time_point t0 = launch_t0_;
     if (cudaStreamSynchronize(cs_) != cudaSuccess) { err = std::string("dflash2 draft: ") + cudaGetErrorString(cudaGetLastError()); return false; }
     log_flush();
+    const int eff_draft = effective_drafts(ndraft_, tree_mode_);
     for (int i = 0; i < kDrafts; ++i) {
-        const bool made = i < ndraft_;
+        const bool made = i < eff_draft;
         drafts[i] = made ? ((volatile int32_t*) h_out_)[i] : 0;
         if (probs) probs[i] = made ? ((volatile float*) h_out_)[16 + i] : 0.0f;
     }
