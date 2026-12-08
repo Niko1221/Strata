@@ -112,6 +112,11 @@ flat (agent −2.6% on a single run, inside noise). Both arms left the services
 restored. For prompt-heavy agent work this set is worth keeping; decode needs
 more runs (prefer `STRATA_RUNS=3`) before a verdict.
 
+MTP drafting was ruled out from the 12-07 qualification logs: on this engine
+and model K=2 measured 34.3 tok/s vs 39.7 plain (x0.86) and K=3 measured 26.8
+vs 40.7 (x0.66), with ~29% first-step acceptance. The 375 MB
+`Qwen4-35B-A3B-MTP.strata` sidecar is not worth a slot.
+
 `frac85` arm (`--expert-frac 0.85`): chat **43.1**, agent **41.8**,
 4K/16K prefill **653.2/618.7**, 4 clients **74.8** — a wash against control.
 Keep the qualified 0.8.

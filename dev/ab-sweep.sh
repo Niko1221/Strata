@@ -50,6 +50,8 @@ for arm in "${ARMS[@]}"; do
     frac85) extra="--expert-frac 0.85" ;;
     kv8v4) extra="--kv k8v4" ;;
     fastkv) fast=1; extra="--kv k8v4" ;;
+    nice0) export STRATA_ENGINE_NICE=0 ;;
+    fastnice) fast=1; export STRATA_ENGINE_NICE=0 ;;
     parallel2) extra="--parallel 2" ;;
     *) echo "[sweep] unknown arm '$arm'"; exit 2 ;;
   esac
@@ -78,5 +80,6 @@ for arm in "${ARMS[@]}"; do
   kill "$DEV_PID" 2>/dev/null || true
   wait "$DEV_PID" 2>/dev/null || true
   DEV_PID=
+  unset STRATA_ENGINE_NICE
   sleep 2
 done
