@@ -544,5 +544,72 @@ class StrataFloors(unittest.TestCase):
         self.assertEqual(QF.recommend(12.0, 64.0)["build"], "Compact")                              # recommend() is unchanged
 
 
+class MtpSidecarSelectionAndValidation(unittest.TestCase):
+    """Explicit standalone MTP sidecar precedence, validation, and packing flags (#8644)."""
+
+    def test_precedence_cli_over_env_over_gguf_file(self):
+        p, src = F.mtp_sidecar_choice("/cli/mtp.gguf", env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((str(p), src), ("/cli/mtp.gguf", "cli"))
+        p, src = F.mtp_sidecar_choice(None, env={F.MTP_SIDECAR_ENV: "/env/mtp.gguf"}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((str(p), src), ("/env/mtp.gguf", "env"))
+        p, src = F.mtp_sidecar_choice("   ", env={F.MTP_SIDECAR_ENV: "  "}, own_mtp="/own/mtp.gguf")
+        self.assertEqual((str(p), src), ("/own/mtp.gguf", "gguf-file"))
+        self.assertEqual(F.mtp_sidecar_choice(None, env={}, own_mtp=None), (None, None))
+
+    def test_validate_supported_and_invalid_sidecars(self):
+        import json
+        import struct
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            good_gguf = d / "mtp-1207.gguf"
+            good_gguf.write_bytes(b"GGUF\x03\x00\x00\x00rest")
+            self.assertEqual(F.validate_mtp_sidecar(good_gguf, gguf=True, metal=False), ("gguf", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_gguf, gguf=False, metal=False)[1])
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_gguf, gguf=True, metal=True)[1])
+            bad_gguf = d / "bad.gguf"
+            bad_gguf.write_bytes(b"NOPE1234")
+            self.assertIn("GGUF magic", F.validate_mtp_sidecar(bad_gguf, gguf=True)[1])
+            empty_gguf = d / "empty.gguf"
+            empty_gguf.write_bytes(b"")
+            self.assertIn("empty", F.validate_mtp_sidecar(empty_gguf, gguf=True)[1])
+            good_sf = d / "mtp-head.safetensors"
+            hdr = json.dumps({"mtp.fc_embedding.weight": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]}}).encode("utf-8")
+            good_sf.write_bytes(struct.pack("<Q", len(hdr)) + hdr + b"\x00" * 4)
+            self.assertEqual(F.validate_mtp_sidecar(good_sf, gguf=True, metal=False), ("safetensors", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(good_sf, gguf=False, metal=False)[1])
+            bad_sf = d / "bad.safetensors"
+            bad_sf.write_bytes(struct.pack("<Q", 9999) + b"{}")
+            self.assertIn("invalid header length", F.validate_mtp_sidecar(bad_sf, gguf=True)[1])
+            empty_hdr_sf = d / "empty_hdr.safetensors"
+            empty_hdr_sf.write_bytes(struct.pack("<Q", 2) + b"{}")
+            self.assertIn("empty tensor header", F.validate_mtp_sidecar(empty_hdr_sf, gguf=True)[1])
+            rt = d / "custom-rt"
+            rt.mkdir()
+            self.assertIn("dense.bin", F.validate_mtp_sidecar(rt, gguf=True)[1])
+            (rt / "dense.bin").write_bytes(b"rt")
+            self.assertEqual(F.validate_mtp_sidecar(rt, gguf=True, metal=False), ("rt", None))
+            self.assertIsNotNone(F.validate_mtp_sidecar(rt, gguf=False, metal=False)[1])
+            self.assertIn(F.METAL_MTP_GGUF, F.validate_mtp_sidecar(rt, gguf=True, metal=True)[1])
+            (d / F.METAL_MTP_GGUF).write_bytes(b"m")
+            self.assertEqual(F.validate_mtp_sidecar(rt, gguf=True, metal=True), ("rt", None))
+            strata = d / "custom-mtp.strata"
+            strata.write_bytes(b"STRATA\x00\x01")
+            self.assertEqual(F.validate_mtp_sidecar(strata, gguf=False, metal=False), ("strata", None))
+            self.assertEqual(F.validate_mtp_sidecar(strata, gguf=True, metal=True), ("strata", None))
+            self.assertIn("not a .strata file", F.validate_mtp_sidecar(strata, gguf=True, metal=False)[1])
+            self.assertIn("does not exist", F.validate_mtp_sidecar(d / "missing.gguf", gguf=True)[1])
+            txt = d / "notes.txt"
+            txt.write_bytes(b"hello")
+            self.assertIn("unsupported", F.validate_mtp_sidecar(txt, gguf=True)[1])
+
+    def test_pack_args_select_native_for_gguf_and_q8_for_safetensors(self):
+        self.assertEqual(F.mtp_sidecar_pack_args("/a/mtp.gguf", "/o/rt", "gguf"), ["--gguf", "/a/mtp.gguf", "--out", "/o/rt", "--experts", "native"])
+        self.assertEqual(F.mtp_sidecar_pack_args("/a/mtp.safetensors", "/o/rt", "safetensors"), ["--safetensors", "/a/mtp.safetensors", "--out", "/o/rt", "--experts", "q8_0"])
+        with self.assertRaises(ValueError):
+            F.mtp_sidecar_pack_args("/a/rt", "/o/rt", "rt")
+
+
 if __name__ == "__main__":
     unittest.main()

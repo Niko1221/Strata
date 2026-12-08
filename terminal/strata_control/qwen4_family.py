@@ -957,6 +957,10 @@ GGUF_MTP_CHAIN = ("tools/mtp_fetch.py", "tools/mtp_pack.py", "tools/mtp_rt.py")
 #: the GSQ-RCO builds' drafter (GGUF_QUANTS[...]["mtp_in_file"]): blk.40 of shard 1, packed as it is (Q4_K, 576 MiB on the card): tools/qwen4_mtp_rt.py --gguf <shard 1> --out <folder>/mtp-rt-blk40 --experts native, then the
 #: draft vocabulary (setup.refresh_draft_vocab).  Its own folder name: the BF16-route runtime of the Unsloth builds (mtp-rt) is another drafter and stays what it is.
 GGUF_MTP_RT_FILE = "mtp-rt-blk40"
+GGUF_MTP_RT_SIDECAR = "mtp-rt-sidecar"
+MTP_SIDECAR_ENV = "STRATA_QWEN4_MTP_SIDECAR"
+MTP_SIDECAR_CONFIG_KEY = "qwen4_mtp_sidecar"
+MTP_SIDECAR_KINDS = ("rt", "gguf", "safetensors", "strata")
 GGUF_MTP_FILE_TOOL = "tools/qwen4_mtp_rt.py"
 GGUF_MTP_WORKDIR = "mtp-bf16"                                # the fetched tensors and the packed GGUF: temporary, removed once the runtime is built
 GGUF_MTP_PACKED = "mtp-q8_0.gguf"
@@ -1246,6 +1250,92 @@ def gguf_files(build=None) -> dict:
         out["shard1"] = GGUF_QUANTS[q]["shard1"]
     out["shard2"] = GGUF_PLE_SHARDS[gguf_ple_kind(q)][:3]          # the PLE table of this quant (IQ4_NL / Q5_1 / Q8_0: not the same file in every quant)
     return out
+
+
+def mtp_sidecar_choice(cli_path=None, *, env: dict | None = None, own_mtp=None) -> tuple[Path | None, str | None]:
+    """Resolve an explicit standalone MTP sidecar path and its source by precedence:
+    1) CLI `--mtp-sidecar PATH` ("cli"),
+    2) environment `STRATA_QWEN4_MTP_SIDECAR` ("env"),
+    3) `--gguf-file mtp=PATH` ("gguf-file").
+    Empty or whitespace-only values are ignored.  Returns (None, None) when no explicit sidecar was requested."""
+    for raw, source in (
+        (cli_path, "cli"),
+        ((os.environ if env is None else env).get(MTP_SIDECAR_ENV), "env"),
+        (own_mtp, "gguf-file"),
+    ):
+        text = str(raw).strip() if raw is not None else ""
+        if text:
+            return Path(os.path.expanduser(text)), source
+    return None, None
+
+
+def validate_mtp_sidecar(path: str | os.PathLike, *, gguf: bool = True, metal: bool = False) -> tuple[str | None, str | None]:
+    """Validate an explicit standalone Qwen4 MTP sidecar path and return (kind, error).
+    `kind` is one of MTP_SIDECAR_KINDS ("rt", "gguf", "safetensors", "strata") on success, or None with a plain error string."""
+    import struct
+    p = Path(os.path.expanduser(str(path)))
+    if not p.exists():
+        return None, f"MTP sidecar does not exist: {p}"
+    if p.is_dir():
+        if metal:
+            if (p.parent / METAL_MTP_GGUF).is_file():
+                return "rt", None
+            return None, f"MTP runtime folder {p} has no {METAL_MTP_GGUF} beside it (required on Mac Metal)"
+        if not gguf:
+            return None, f"a .strata build expects an MTP .strata sidecar file, not a directory ({p})"
+        if (p / "dense.bin").is_file():
+            return "rt", None
+        return None, f"MTP runtime folder {p} does not contain dense.bin"
+    if not p.is_file():
+        return None, f"MTP sidecar is neither a file nor a directory: {p}"
+    try:
+        size = p.stat().st_size
+    except OSError as e:
+        return None, f"cannot read MTP sidecar {p}: {e.strerror or e}"
+    if size <= 0:
+        return None, f"MTP sidecar file is empty: {p}"
+    suffix = p.suffix.lower()
+    if suffix == ".gguf":
+        if not gguf or metal:
+            return None, f"{p.name}: a standalone .gguf MTP sidecar is only supported for non-Metal GGUF builds"
+        try:
+            with open(p, "rb") as f:
+                magic = f.read(4)
+        except OSError as e:
+            return None, f"cannot read MTP sidecar {p}: {e.strerror or e}"
+        if magic != b"GGUF":
+            return None, f"{p.name} is not a valid GGUF file (missing GGUF magic header)"
+        return "gguf", None
+    if suffix == ".safetensors":
+        if not gguf or metal:
+            return None, f"{p.name}: a standalone .safetensors MTP sidecar is only supported for non-Metal GGUF builds"
+        if size < 8:
+            return None, f"{p.name} is not a valid safetensors file (too small)"
+        try:
+            with open(p, "rb") as f:
+                hdr_len = struct.unpack("<Q", f.read(8))[0]
+                if hdr_len <= 0 or hdr_len > (64 << 20) or 8 + hdr_len > size:
+                    return None, f"{p.name} is not a valid safetensors file (invalid header length)"
+                hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None, f"{p.name} is not a valid safetensors file (unreadable JSON header)"
+        if not isinstance(hdr, dict) or not hdr:
+            return None, f"{p.name} is not a valid safetensors file (empty tensor header)"
+        return "safetensors", None
+    if suffix == ".strata":
+        if gguf and not metal:
+            return None, f"{p.name}: a GGUF build expects a .gguf/.safetensors MTP sidecar or a runtime folder containing dense.bin, not a .strata file"
+        return "strata", None
+    return None, f"unsupported MTP sidecar format {p.name!r} (expected a .gguf, .safetensors, .strata file, or a runtime folder holding dense.bin)"
+
+
+def mtp_sidecar_pack_args(path: str | os.PathLike, out_dir: str | os.PathLike, kind: str) -> list[str]:
+    """Arguments for tools/qwen4_mtp_rt.py when packing an explicit standalone MTP sidecar file."""
+    if kind == "gguf":
+        return ["--gguf", str(path), "--out", str(out_dir), "--experts", "native"]
+    if kind == "safetensors":
+        return ["--safetensors", str(path), "--out", str(out_dir), "--experts", "q8_0"]
+    raise ValueError(f"MTP sidecar kind {kind!r} does not need qwen4_mtp_rt.py packing")
 
 
 def gguf_remote(build=None) -> dict:
