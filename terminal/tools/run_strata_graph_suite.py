@@ -62,8 +62,11 @@ def build_schedule(
     return schedule
 
 
-def external_benchmark_processes(proc_root: Path = Path("/proc")) -> list[str]:
-    """Find other Strata benchmark runners that can create intermittent API load."""
+def external_benchmark_processes(
+    target_port: int | None = None,
+    proc_root: Path = Path("/proc"),
+) -> list[str]:
+    """Find benchmark runners and competing Strata servers on other ports."""
     found = []
     current_pid = os.getpid()
     for cmdline_path in proc_root.glob("[0-9]*/cmdline"):
@@ -80,6 +83,16 @@ def external_benchmark_processes(proc_root: Path = Path("/proc")) -> list[str]:
             continue
         if any(Path(arg).name == "strata_bench.py" for arg in argv):
             found.append(f"{pid}:strata_bench.py")
+            continue
+        is_server = any(arg.endswith("/terminal/serve/server.py") for arg in argv)
+        if is_server and "--engine" in argv and "--port" in argv:
+            try:
+                engine = argv[argv.index("--engine") + 1]
+                port = int(argv[argv.index("--port") + 1])
+            except (IndexError, ValueError):
+                continue
+            if engine == "strata" and target_port is not None and port != target_port:
+                found.append(f"{pid}:strata-server(port={port})")
     return sorted(found)
 
 
@@ -95,6 +108,8 @@ def wait_for_idle(
 ) -> None:
     status_call = status_call or agent.http_json
     process_probe = process_probe or external_benchmark_processes
+    from urllib.parse import urlsplit
+    target_port = urlsplit(base_url).port
     deadline = time.monotonic() + max_wait
     last_state = "unknown"
     while True:
@@ -110,7 +125,7 @@ def wait_for_idle(
                 isinstance(item, dict) and item.get("id") == model for item in data
             ):
                 raise SuiteError("target model identity is not present in the loaded model catalog")
-            external = process_probe()
+            external = process_probe(target_port)
             if not external:
                 return
             last_state = "external benchmark active: " + ",".join(external)

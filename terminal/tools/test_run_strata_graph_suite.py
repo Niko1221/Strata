@@ -50,7 +50,7 @@ class SuiteRunnerTests(unittest.TestCase):
             "http://127.0.0.1:1234", "strata/test",
             max_wait=1, poll_interval=0,
             status_call=lambda url, timeout=5: replies.pop(0),
-            process_probe=lambda: process_states.pop(0),
+            process_probe=lambda target_port: process_states.pop(0),
             sleep=lambda _: None,
         )
         self.assertEqual(replies, [])
@@ -64,9 +64,23 @@ class SuiteRunnerTests(unittest.TestCase):
                 b"python3\\0terminal/tools/strata_bench.py\\0--url\\0http://127.0.0.1:1234\\0"
             )
             self.assertEqual(
-                S.external_benchmark_processes(Path(tmp)),
+                S.external_benchmark_processes(None, Path(tmp)),
                 ["4088341:strata_bench.py"],
             )
+
+    def test_external_server_on_other_port_blocks_qualified_suite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proc = Path(tmp) / "4129256"
+            proc.mkdir()
+            (proc / "cmdline").write_bytes(
+                b"python3\\0/home/scott/git/strata/terminal/serve/server.py\\0"
+                b"--engine\\0strata\\0--port\\019184\\0"
+            )
+            self.assertEqual(
+                S.external_benchmark_processes(1234, Path(tmp)),
+                ["4129256:strata-server(port=19184)"],
+            )
+            self.assertEqual(S.external_benchmark_processes(19184, Path(tmp)), [])
 
     def test_wait_for_idle_rejects_wrong_model(self):
         replies = [
