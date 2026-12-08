@@ -20,6 +20,18 @@ and their limits. Report what you actually measured and label estimates separate
 
 ## Community reports
 
+- [2026-12-08: 2x RTX 2080 Ti 11 GB (sm_75) + RTX 5060 Ti 16 GB (sm_120) + RTX 3080 Ti 12 GB (sm_86), dual Xeon E5-2683 v4, 188.8 GiB RAM, Linux](bench-results/2026-12-08-community-rtx-2080-ti-x2-5060-ti-3080-ti-qwen3-8-flash-next-ud-iq3-xxs-engine-0177/README.md):
+  engine `0.1.77` (`v0.2.29`), `Qwen3.8-Flash-Next` 125B MoE `UD-IQ3_XXS` (Unsloth, native pack) split across
+  four unlike cards (`--layer-split 14,26,37`), `--kv k8v4`, 524,288-token context with YaRN, MTP spec 4,
+  one slot, 15,433 resident experts (62.8 %) and a 46.84 GiB arena at 100 % NUMA on all four nodes;
+  `tools/strata_bench.py --long` against a running server: chat decode 105.0 tok/s (93.5-176.7), fresh prompts
+  786.9 / 1,937.5 / 2,729.2 tok/s at 4K / 16K / 32K, agent decode 120.3 tok/s with a 71.5 % conversation-cache hit.
+- [2026-12-08: the same machine and protocol on engine `0.1.75.2`](bench-results/2026-12-08-community-rtx-2080-ti-x2-5060-ti-3080-ti-qwen3-8-flash-next-ud-iq3-xxs-engine-0175/README.md):
+  the outgoing build measured minutes before the upgrade to the row above, for an engine-to-engine comparison on
+  one box: chat 104.9, 4K / 16K / 32K 797.2 / 1,946.8 / 2,755.1 tok/s, agent 123.1 tok/s, same 71.5 % cache hit —
+  parity inside this box's ±3 % band (the fresher process read *slower* on prefill, the opposite of the usual
+  warm-process bias), so `0.1.77` is not a speed change on this path. The only invariant that moved is the
+  resident expert count, 15,450 -> 15,433 (see the engine-0.1.77 report).
 - [2026-12-06: AMD Radeon RX 7900 XTX 24 GB (gfx1100), Windows 11, 32 GB RAM](bench-results/2026-12-06-community-rx-7900-xtx-32gb-ram-qwen4-ud-q4-k-xl/README.md):
   official Strata desktop `0.2.28` (`strata-q4-lite` `0.1.75.1`, `windows-x86_64-hip-rdna3`), `Qwen4-35B-A3B` `UD-Q4_K_XL` (reported in #8330 by `@icocoon`; `--ram-keep-gib 4` restores the full lend region on 32 GB RAM).
 - [2026-12-06: NVIDIA RTX 5070 12 GB, Ryzen 7 9700X, 126 GB RAM, Windows 11](bench-results/2026-12-06-community-rtx-5070-12gb-qwen4-ultra-loop/README.md):
