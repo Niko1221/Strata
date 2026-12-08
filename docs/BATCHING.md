@@ -175,6 +175,10 @@ runs slower (the smaller expert cache): 11-24 % on a 12 GB card, see the measure
 on a Windows PC with integrated AMD graphics, the engine keeps less of the model's RAM copy so that every slot fits, and
 `STRATA_UMA_PIN_CAP=0` turns that off.
 
+When the slots leave too little VRAM for the rest of the start, the engine says so and names settings that leave enough: a `--kv-resident`
+window, fewer slots or a shorter context. It changes nothing by itself. Four slots at 128K (Qwen4-35B-A3B UD-IQ4_XS, 8-bit KV,
+MTP, 11.8 GB of VRAM free on an RTX 3090, `--vram-reserve-mib 256`) do not start; `--kv-resident 32768`, three slots or a 64K context do.
+
 So setup recommends `"parallel"` **only where the experts mostly fit in VRAM**: the expert cache (each card's VRAM
 less ~5 GB, every card of a layer split counted) must still hold at least half of the model's experts beside the
 slots, and the slots may take at most a fifth of it, up to 4 slots. With Q2_0 at 32K that is 3 slots on a 24 GB

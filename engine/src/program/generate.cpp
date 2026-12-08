@@ -8665,6 +8665,8 @@ int main(int argc, char** argv) {
                              "one group\n", o.batch_groups, o.batch);
         o.batch_groups = 1;
     }
+    const int batch_asked = o.batch;   // (the slots that could be carved may be fewer)
+    const uint64_t batch_free0 = o.batch > 0 ? (uint64_t) strata::core::device_free_bytes() : 0;
     if (o.batch > 0) {
         bslot_ss.resize(1 + stages.size());
         int fit = o.batch;   // the slots every stage could carve
@@ -8851,6 +8853,75 @@ int main(int argc, char** argv) {
                                  ke.blocked.c_str());
             }
             mtp.enable_cell_floor(kc.wants_cell_floor(ke, !o.mtp.empty() && o.spec >= 2));
+        }
+    }
+    // BATCH SLOTS THAT LEAVE TOO LITTLE: SAY WHAT LEAVES ENOUGH.  Every slot session is allocated before the draft layer, the head, the expert cache and the prompt
+    // buffers, and nothing counted those: 4 slots at 128K on a 12 GB card left 1.29 GiB, the start dropped the draft layer and then ended at "too little free VRAM for the
+    // prompt path", which names neither the slots nor the KV window.  Arithmetic only: no setting changes (recommend, never force).  Starts that the steps below still
+    // save get the line too: they run without the draft layer and with a small cache.
+    std::string batch_fit_tip;
+    if (batch_asked >= 2 && !multi_gpu && stages.empty() && spill_discrete_gpu()) {
+        std::error_code ec;
+        auto size_of = [&](const std::filesystem::path& f) { const auto n = std::filesystem::file_size(f, ec); return ec ? (uint64_t) 0 : (uint64_t) n; };
+        const strata::core::WeightRef* wo = wt.find("output.weight");
+        const uint64_t head_b = !o.native_head_gguf.empty() && wo != nullptr ? (uint64_t) wo->ne1 * (uint64_t) (g.n_embd / 256) * 176ull : 0;   // as below
+        const bool mtp_on = !o.mtp.empty() && o.spec >= 2;
+        uint64_t need = strata::program::split_walk::draft_layer_need_bytes(
+            mtp_on ? size_of(std::filesystem::path(o.mtp) / "dense.bin") + size_of(std::filesystem::path(o.mtp) / "experts.bin") : 0, head_b);
+        if (o.draft == "dflash2" && !o.draft_model.empty())
+            need = std::max(need, strata::program::split_walk::dflash2_need_bytes(size_of(o.draft_model), head_b));
+        if (o.vram_reserve_given && o.vram_reserve_mib > 700) need += (uint64_t) (o.vram_reserve_mib - 700) << 20;   // (the need holds the default reserve)
+        // a slot: its session, and with --batch-mtp its own draft layer's K/V
+        auto slot_bytes = [&](int64_t ctx) {
+            return strata::core::session_bytes(g, ctx, K) + (batch_mtp ? strata::core::qsa_state_bytes(g, ctx, true) : 0);
+        };
+        const uint64_t now_b = (uint64_t) strata::core::device_free_bytes();
+        const uint64_t slot_b = slot_bytes(o.max_context);
+        if (now_b > 0 && batch_free0 > 0 && (o.batch == 0 || now_b < need)) {
+            auto fits = [&](int n, int64_t ctx) {
+                return strata::program::split_walk::batch_slots_fit(batch_free0, slot_b, slot_bytes(ctx), n, need);
+            };
+            std::string tips;
+            auto add = [&](const std::string& t) { tips += (tips.empty() ? "" : ", or ") + t; };
+            // the KV window first: 12 GB emulated on an RTX 3090, 4 short chats at 128K 157 tok/s in all with it (2,753 experts in VRAM), 3 chats without it 74 (625).
+            // Not under WSL (its driver pins about 1 GB), and only where the sessions' pinned K/V fits in RAM beside the experts' arena and 8 GiB
+            bool wsl = false;
+            if (std::FILE* f = std::fopen("/proc/sys/kernel/osrelease", "r")) {
+                char r[128] = {0};
+                wsl = std::fgets(r, sizeof r, f) != nullptr && (std::strstr(r, "icrosoft") != nullptr || std::strstr(r, "WSL") != nullptr);
+                std::fclose(f);
+            }
+            strata::core::detail::HostMemory hm;
+            if (!wsl && o.kv_resident <= 0 && strata::core::detail::host_available_memory(hm)) {
+                const strata::kernels::cpu::ExpertLayout& xl = strata::kernels::cpu::expert_layout();
+                uint64_t host = 8ull << 30;
+                for (int64_t l = 0; l < g.n_layers; ++l)
+                    host += (uint64_t) g.n_expert * (!xl.native || (size_t) l < xl.bytes.size() ? xl.blob_bytes(l) : xl.max_blob);
+                for (const int64_t w : {(int64_t) 32768, (int64_t) 16384, (int64_t) 8192}) {
+                    if (w >= o.max_context) continue;
+                    strata::core::qsa_set_kv_resident(w);
+                    const bool ok = fits(batch_asked, o.max_context);
+                    const uint64_t streamed = slot_bytes(o.max_context);
+                    strata::core::qsa_set_kv_resident(o.kv_resident);
+                    // the VRAM a window saves is the K/V of the other cells: scaled to all cells, what a session pins
+                    const uint64_t pin = slot_b > streamed ? (uint64_t) ((double) (slot_b - streamed) * (double) o.max_context / (double) (o.max_context - w)) : 0;
+                    if (!ok) continue;
+                    if (host + (uint64_t) (batch_asked + 1) * pin <= (uint64_t) hm.available)
+                        add("--kv-resident " + std::to_string(w) + " (the older part of each chat's K/V in RAM)");
+                    break;
+                }
+            }
+            for (int n = batch_asked - 1; n >= 2; --n)
+                if (fits(n, o.max_context)) { add("--batch " + std::to_string(n) + " (--parallel " + std::to_string(n) + ")"); break; }
+            for (int64_t c = o.max_context / 2; c >= 8192; c /= 2)
+                if (fits(batch_asked, c)) { add("--max-context " + std::to_string(c)); break; }
+            if (tips.empty()) tips = fits(0, o.max_context) ? "one request at a time (no --batch)" : "one request at a time and a smaller --max-context";
+            char b[320];
+            std::snprintf(b, sizeof b, "--batch %d at %lld tokens takes %.2f GiB of VRAM per slot, and the draft layer, the prompt buffers and a working expert cache want "
+                                       "about %.2f GiB beside the slots. Settings that leave this room: ",
+                          batch_asked, (long long) o.max_context, (double) slot_b / 1073741824.0, (double) need / 1073741824.0);
+            batch_fit_tip = b + tips;
+            std::fprintf(stderr, "strata generate: short of GPU memory: %s\n", batch_fit_tip.c_str());
         }
     }
     // SHORT OF VRAM: THE DRAFT LAYER IS THE LAST THING TO GO.  The layer (about 0.9 GiB), the native head, the draft head and a working cache beside the
@@ -10205,6 +10276,7 @@ int main(int argc, char** argv) {
                          (long long) min_slots, (long long) ((min_slots * blob) >> 20), (long long) short_mib,
                          (long long) session_mib, (long long) o.max_context, (long long) (mtp_bind >> 20),
                          reserve_tip.c_str());
+            if (!batch_fit_tip.empty()) std::fprintf(stderr, "strata generate: too little free VRAM: %s\n", batch_fit_tip.c_str());
         }
     } else if (multi_gpu && o.expert_cache > 0) {
         // an explicit cache size leaves room for the prompt path's buffers and the reserve, or the first prompt
@@ -13978,6 +14050,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: the GPU has too little free VRAM for the prompt path: turn images "
                                      "off (setup: --vision no), close other programs using the GPU, use a shorter "
                                      "context, or read prompts in smaller chunks (--prefill 512)\n");
+            if (err.find("fit") != std::string::npos && !batch_fit_tip.empty()) std::fprintf(stderr, "strata serve: too little free VRAM: %s\n", batch_fit_tip.c_str());   // (the launcher shows the last such line)
             if (batch_memory)   // (the chunk list has been tried by now, and a failed attempt leaves the pool full: no retry can follow)
                 std::fprintf(stderr, "strata: %d requests at once do not fit in this PC's memory: start with --batch %d\n", o.batch, o.batch - 1);
             return 1;
