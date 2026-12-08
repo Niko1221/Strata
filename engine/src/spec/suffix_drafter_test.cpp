@@ -12,7 +12,10 @@
 // No model runs; this measures the drafter on text, not on the model's own outputs.
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/pack_bpe_codec.hpp"
+#include "strata/spec/draft_policy.hpp"
 
+#include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -21,6 +24,7 @@
 #include <limits>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 using strata::spec::SuffixDrafter;
@@ -637,9 +641,372 @@ void unit_tests() {
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
+
+// Deterministic GPT-2 byte-level BPE-style codec for CPU-only CI Tier A replay when no pack tokenizer is supplied.
+// Preserves consecutive digit token IDs (15..24 for '0'..'9', matching Qwen4) and realistic GPT-2 piece merges
+// (Ġ, Ċ, ĉ, č, ĊĠĠ, Ċ-, Ċ+, \\n, \\", Ġword) that reproduce real BPE boundary shifts.
+struct EvalBpeCodec {
+    std::vector<std::string> id_to_bpe;
+    std::vector<std::string> id_to_raw;
+    std::unordered_map<std::string, int32_t> raw_to_id;
+    int64_t decode_calls = 0;
+    int64_t encode_calls = 0;
+
+    static std::string to_gpt2_piece(const std::string& raw) {
+        std::string out;
+        out.reserve(raw.size() * 2);
+        for (unsigned char c : raw) {
+            if (c == ' ') { out.push_back('\xC4'); out.push_back('\xA0'); }
+            else if (c == '\n') { out.push_back('\xC4'); out.push_back('\x8A'); }
+            else if (c == '\t') { out.push_back('\xC4'); out.push_back('\x89'); }
+            else if (c == '\r') { out.push_back('\xC4'); out.push_back('\x8D'); }
+            else { out.push_back((char) c); }
+        }
+        return out;
+    }
+
+    int32_t intern(const std::string& raw) {
+        auto it = raw_to_id.find(raw);
+        if (it != raw_to_id.end()) return it->second;
+        const int32_t id = (int32_t) id_to_raw.size();
+        id_to_raw.push_back(raw);
+        id_to_bpe.push_back(to_gpt2_piece(raw));
+        raw_to_id.emplace(raw, id);
+        return id;
+    }
+
+    EvalBpeCodec() {
+        // Reserve 0..14 so digits '0'..'9' sit at 15..24 (matching Qwen4 --digit0 15).
+        for (int i = 0; i < 15; ++i) intern(std::string(1, (char) ('!' + i)));
+        for (char d = '0'; d <= '9'; ++d) intern(std::string(1, d));
+        // Pre-intern common special tags so they are atomic tokens.
+        for (const char* sp : {"<think>", "</think>", "<tool_call>", "</tool_call>"}) intern(sp);
+    }
+
+    void encode_str(const char* data, size_t len, std::vector<int32_t>& out) {
+        out.clear();
+        auto is_alnum = [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+        };
+        auto is_alpha = [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+        };
+        size_t i = 0;
+        while (i < len) {
+            // Atomic special tags
+            if (data[i] == '<') {
+                static const char* kTags[] = {"<think>", "</think>", "<tool_call>", "</tool_call>"};
+                bool matched = false;
+                for (const char* tag : kTags) {
+                    const size_t tl = std::strlen(tag);
+                    if (i + tl <= len && std::memcmp(data + i, tag, tl) == 0) {
+                        out.push_back(intern(std::string(tag, tl)));
+                        i += tl;
+                        matched = true;
+                        break;
+                    }
+                }
+                if (matched) continue;
+            }
+            // Individual digits (matching Qwen/Llama single-digit tokenization)
+            if (data[i] >= '0' && data[i] <= '9') {
+                out.push_back(intern(std::string(1, data[i])));
+                ++i;
+                continue;
+            }
+            // CRLF / newline + indent / newline + diff prefix merges
+            if (data[i] == '\r' && i + 1 < len && data[i + 1] == '\n') {
+                out.push_back(intern("\r\n"));
+                i += 2;
+                continue;
+            }
+            if (data[i] == '\n') {
+                if (i + 5 <= len && std::memcmp(data + i, "\n    ", 5) == 0) { out.push_back(intern("\n    ")); i += 5; continue; }
+                if (i + 3 <= len && std::memcmp(data + i, "\n  ", 3) == 0) { out.push_back(intern("\n  ")); i += 3; continue; }
+                if (i + 2 <= len && (data[i + 1] == ' ' || data[i + 1] == '-' || data[i + 1] == '+' || data[i + 1] == '\t')) {
+                    out.push_back(intern(std::string(data + i, 2)));
+                    i += 2;
+                    continue;
+                }
+                out.push_back(intern("\n"));
+                ++i;
+                continue;
+            }
+            // JSON escape merges (\n, \", \\, \t, \r)
+            if (data[i] == '\\' && i + 1 < len &&
+                (data[i + 1] == 'n' || data[i + 1] == '"' || data[i + 1] == '\\' || data[i + 1] == 't' || data[i + 1] == 'r')) {
+                out.push_back(intern(std::string(data + i, 2)));
+                i += 2;
+                continue;
+            }
+            // JSON structural punctuation merges
+            if (data[i] == '"' && i + 3 <= len && data[i + 1] == ':' && (data[i + 2] == ' ' || data[i + 2] == '\t')) {
+                out.push_back(intern(std::string(data + i, 3)));
+                i += 3;
+                continue;
+            }
+            // Multi-space indentation merges
+            if (data[i] == ' ') {
+                if (i + 4 <= len && std::memcmp(data + i, "    ", 4) == 0) { out.push_back(intern("    ")); i += 4; continue; }
+                if (i + 2 <= len && data[i + 1] == ' ') { out.push_back(intern("  ")); i += 2; continue; }
+                if (i + 1 < len && is_alpha((unsigned char) data[i + 1])) {
+                    size_t j = i + 2;
+                    while (j < len && j - i < 16 && is_alnum((unsigned char) data[j])) ++j;
+                    out.push_back(intern(std::string(data + i, j - i)));
+                    i = j;
+                    continue;
+                }
+                out.push_back(intern(" "));
+                ++i;
+                continue;
+            }
+            // Identifiers / words
+            if (is_alpha((unsigned char) data[i])) {
+                size_t j = i + 1;
+                while (j < len && j - i < 16 && is_alnum((unsigned char) data[j])) ++j;
+                out.push_back(intern(std::string(data + i, j - i)));
+                i = j;
+                continue;
+            }
+            // UTF-8 multi-byte codepoint (e.g. '→' \xE2\x86\x92)
+            const uint8_t b0 = (uint8_t) data[i];
+            size_t clen = 1;
+            if ((b0 & 0xE0u) == 0xC0u && i + 2 <= len) clen = 2;
+            else if ((b0 & 0xF0u) == 0xE0u && i + 3 <= len) clen = 3;
+            else if ((b0 & 0xF8u) == 0xF0u && i + 4 <= len) clen = 4;
+            out.push_back(intern(std::string(data + i, clen)));
+            i += clen;
+        }
+    }
+
+    strata::spec::ShadowCodec api() {
+        strata::spec::ShadowCodec c;
+        c.ctx = this;
+        c.piece = [](void* ctx, int32_t id, const char** d, size_t* l) -> bool {
+            auto* ec = static_cast<EvalBpeCodec*>(ctx);
+            if (id < 0 || (size_t) id >= ec->id_to_bpe.size()) return false;
+            *d = ec->id_to_bpe[(size_t) id].data();
+            *l = ec->id_to_bpe[(size_t) id].size();
+            return true;
+        };
+        c.decode = [](void* ctx, const int32_t* ids, size_t n, std::string& out) -> bool {
+            auto* ec = static_cast<EvalBpeCodec*>(ctx);
+            ++ec->decode_calls;
+            out.clear();
+            for (size_t i = 0; i < n; ++i) {
+                if (ids[i] >= 0 && (size_t) ids[i] < ec->id_to_raw.size()) out.append(ec->id_to_raw[(size_t) ids[i]]);
+            }
+            return true;
+        };
+        c.encode = [](void* ctx, const char* data, size_t len, std::vector<int32_t>& out) -> bool {
+            auto* ec = static_cast<EvalBpeCodec*>(ctx);
+            ++ec->encode_calls;
+            ec->encode_str(data, len, out);
+            return true;
+        };
+        return c;
+    }
+};
+
+struct CountingPackShim {
+    const strata::spec::PackBpeCodec* codec = nullptr;
+    int64_t decode_calls = 0;
+    int64_t encode_calls = 0;
+    strata::spec::ShadowCodec api() {
+        strata::spec::ShadowCodec c;
+        c.ctx = this;
+        c.piece = [](void* ctx, int32_t id, const char** d, size_t* l) -> bool {
+            return static_cast<CountingPackShim*>(ctx)->codec->piece(id, d, l);
+        };
+        c.decode = [](void* ctx, const int32_t* ids, size_t n, std::string& out) -> bool {
+            auto* sh = static_cast<CountingPackShim*>(ctx);
+            ++sh->decode_calls;
+            return sh->codec->decode(ids, n, out);
+        };
+        c.encode = [](void* ctx, const char* data, size_t len, std::vector<int32_t>& out) -> bool {
+            auto* sh = static_cast<CountingPackShim*>(ctx);
+            ++sh->encode_calls;
+            return sh->codec->encode(data, len, out);
+        };
+        return c;
+    }
+};
+
+static int run_replay_suite(int argc, char** argv) {
+    std::string suite_path;
+    std::string tok_dir;
+    std::string json_out;
+    int K = 63;
+    int digit0 = -1;
+    int cons = 0;
+    bool shadow_on = true;
+    bool use_policy = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::string a = argv[i];
+        if (a == "--suite" && i + 1 < argc) suite_path = argv[++i];
+        else if (a == "--tokenizer" && i + 1 < argc) tok_dir = argv[++i];
+        else if (a == "--json-out" && i + 1 < argc) json_out = argv[++i];
+        else if (a == "--k" && i + 1 < argc) K = std::clamp(std::atoi(argv[++i]), 1, 63);
+        else if (a == "--digit0" && i + 1 < argc) digit0 = std::atoi(argv[++i]);
+        else if (a == "--cons" && i + 1 < argc) cons = std::atoi(argv[++i]);
+        else if (a == "--no-shadow") shadow_on = false;
+        else if (a == "--policy") use_policy = true;
+        else if (a == "--v2" && i + 1 < argc) SuffixDrafter::set_v2_default(std::atoi(argv[++i]) != 0);
+        else if (suite_path.empty()) suite_path = a;
+    }
+    if (suite_path.empty()) {
+        std::fprintf(stderr, "usage: suffix_drafter_test --replay-suite SUITE_FILE [--tokenizer DIR] [--k 63] [--digit0 15] [--cons 12] [--no-shadow] [--policy] [--json-out OUT.json]\n");
+        return 2;
+    }
+    strata::spec::PackBpeCodec pack_codec;
+    if (!tok_dir.empty()) {
+        std::string err;
+        if (!pack_codec.load(tok_dir, err)) { std::fprintf(stderr, "%s\n", err.c_str()); return 1; }
+        (void) pack_codec.preload_merges();
+    }
+    std::ifstream in(suite_path, std::ios::binary);
+    if (!in) { std::fprintf(stderr, "cannot open %s\n", suite_path.c_str()); return 1; }
+
+    struct CaseResult {
+        std::string id, cat, expect_cue;
+        size_t prompt_toks = 0, reply_toks = 0;
+        int64_t steps = 0, props = 0, w16 = 0, w64 = 0, acc_sum = 0;
+        int64_t src_props[8]{}, src_acc[8]{};
+        int64_t decode_calls = 0, encode_calls = 0;
+        double mean_us = 0.0, p95_us = 0.0;
+    };
+    std::vector<CaseResult> results;
+    std::string header;
+    while (std::getline(in, header)) {
+        if (header.empty()) continue;
+        if (!header.empty() && header.back() == '\r') header.pop_back();
+        std::istringstream hs(header);
+        std::string tag, id, cat, expect_cue;
+        size_t plen = 0, rlen = 0;
+        if (!(hs >> tag >> id >> cat >> expect_cue >> plen >> rlen) || tag != "CASE") continue;
+        std::string prompt_txt(plen, '\0'), reply_txt(rlen, '\0');
+        if (plen > 0) in.read(prompt_txt.data(), (std::streamsize) plen);
+        if (in.peek() == '\n') in.get();
+        if (rlen > 0) in.read(reply_txt.data(), (std::streamsize) rlen);
+        if (in.peek() == '\n') in.get();
+
+        EvalBpeCodec eval_codec;
+        CountingPackShim pack_shim{&pack_codec, 0, 0};
+        std::vector<int32_t> prompt_ids, reply_ids;
+        if (pack_codec.ready()) {
+            pack_codec.encode(prompt_txt.data(), prompt_txt.size(), prompt_ids);
+            pack_codec.encode(reply_txt.data(), reply_txt.size(), reply_ids);
+        } else {
+            eval_codec.encode_str(prompt_txt.data(), prompt_txt.size(), prompt_ids);
+            eval_codec.encode_str(reply_txt.data(), reply_txt.size(), reply_ids);
+            eval_codec.decode_calls = 0;
+            eval_codec.encode_calls = 0;
+        }
+        if (reply_ids.size() < 2) continue;
+
+        SuffixDrafter d(3, 64, prompt_ids.size() + reply_ids.size() + 256);
+        if (digit0 >= 0) d.set_numeric(digit0);
+        if (cons > 0) d.set_consensus(cons);
+        if (shadow_on) d.set_shadow_codec(pack_codec.ready() ? pack_shim.api() : eval_codec.api());
+        d.append(prompt_ids.data(), prompt_ids.size());
+        d.set_prompt_len(prompt_ids.size());
+
+        // Typical RTX 5090 Qwen4-35B W64 verify ms curve for --policy mode
+        strata::spec::DraftPolicy policy(K + 1);
+        if (use_policy) {
+            std::vector<double> ms((size_t) (K + 1), 5.0);
+            for (int t = 1; t <= K + 1; ++t) ms[(size_t) (t - 1)] = 4.2 + 0.18 * (double) (t - 1);
+            policy.set_fixed_costs(ms.data(), K + 1, 0);
+        }
+
+        CaseResult r;
+        r.id = id; r.cat = cat; r.expect_cue = expect_cue;
+        r.prompt_toks = prompt_ids.size(); r.reply_toks = reply_ids.size();
+        std::vector<int32_t> prop((size_t) K);
+        std::vector<double> step_us;
+        step_us.reserve(reply_ids.size());
+        size_t pos = 0;
+        // Feed first generated token as pending anchor (exact serve/CLI loop semantics)
+        d.append(reply_ids[0]);
+        pos = 1;
+        while (pos < reply_ids.size()) {
+            const int want = (int) std::min<size_t>((size_t) K, reply_ids.size() - pos);
+            const auto t0 = std::chrono::steady_clock::now();
+            int k = d.propose(want, prop.data());
+            const int src = d.last_source();
+            const int lm = d.last_match();
+            if (use_policy && k > 0) {
+                const auto pk = policy.choose(4, k, lm);
+                if (!pk.lookup || pk.t < 2) k = 0;
+                else k = std::min(k, pk.t - 1);
+            }
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+            step_us.push_back(us);
+            int acc = 0;
+            if (k > 0) {
+                ++r.props;
+                if (k + 1 >= 16) ++r.w16;
+                if (k + 1 >= 64) ++r.w64;
+                while (acc < k && pos + (size_t) acc < reply_ids.size() && prop[(size_t) acc] == reply_ids[pos + (size_t) acc]) ++acc;
+                r.acc_sum += acc;
+                if (src >= 0 && src < 8) { ++r.src_props[src]; r.src_acc[src] += acc; }
+                d.observe(k, acc);
+                if (use_policy) policy.observe(true, k + 1, acc, lm, 4.2 + 0.18 * (double) k);
+            } else if (use_policy) {
+                policy.observe(false, 4, 2, 0, 4.74);
+            }
+            const size_t adv = std::min<size_t>((size_t) acc + 1, reply_ids.size() - pos);
+            d.append(reply_ids.data() + pos, adv);
+            pos += adv;
+            ++r.steps;
+        }
+        r.decode_calls = pack_codec.ready() ? pack_shim.decode_calls : eval_codec.decode_calls;
+        r.encode_calls = pack_codec.ready() ? pack_shim.encode_calls : eval_codec.encode_calls;
+        if (!step_us.empty()) {
+            double sum = 0.0;
+            for (double v : step_us) sum += v;
+            r.mean_us = sum / (double) step_us.size();
+            std::sort(step_us.begin(), step_us.end());
+            r.p95_us = step_us[(size_t) (0.95 * (double) (step_us.size() - 1))];
+        }
+        results.push_back(r);
+        const double tv = r.steps > 0 ? (double) (r.reply_toks - 1) / (double) r.steps : 0.0;
+        std::printf("%-26s %-14s p=%5zu r=%4zu  tok/vf=%5.2f  w16=%4.0f%%  src[raw=%4lld num=%4lld json=%4lld diff=%4lld line=%4lld]  sh_bld=%lld/%lld  p95=%5.1fus\n",
+                    r.id.c_str(), r.cat.c_str(), r.prompt_toks, r.reply_toks, tv,
+                    100.0 * (double) r.w16 / (double) std::max<int64_t>(1, r.steps),
+                    (long long) r.src_acc[1], (long long) r.src_acc[2], (long long) r.src_acc[3],
+                    (long long) r.src_acc[4], (long long) r.src_acc[5],
+                    (long long) r.decode_calls, (long long) r.encode_calls, r.p95_us);
+    }
+
+    if (!json_out.empty()) {
+        std::ofstream jf(json_out);
+        jf << "{\"cases\":[\n";
+        for (size_t i = 0; i < results.size(); ++i) {
+            const auto& r = results[i];
+            const double tv = r.steps > 0 ? (double) (r.reply_toks - 1) / (double) r.steps : 0.0;
+            jf << "  {\"id\":\"" << r.id << "\",\"cat\":\"" << r.cat << "\",\"expect_cue\":\"" << r.expect_cue
+               << "\",\"prompt_toks\":" << r.prompt_toks << ",\"reply_toks\":" << r.reply_toks
+               << ",\"steps\":" << r.steps << ",\"tok_per_verify\":" << tv
+               << ",\"w16_share\":" << (r.steps > 0 ? (double) r.w16 / (double) r.steps : 0.0)
+               << ",\"w64_share\":" << (r.steps > 0 ? (double) r.w64 / (double) r.steps : 0.0)
+               << ",\"acc_raw\":" << r.src_acc[1] << ",\"acc_num\":" << r.src_acc[2]
+               << ",\"acc_json\":" << r.src_acc[3] << ",\"acc_diff\":" << r.src_acc[4]
+               << ",\"acc_line\":" << r.src_acc[5]
+               << ",\"decode_calls\":" << r.decode_calls << ",\"encode_calls\":" << r.encode_calls
+               << ",\"mean_us\":" << r.mean_us << ",\"p95_us\":" << r.p95_us << "}"
+               << (i + 1 < results.size() ? "," : "") << "\n";
+        }
+        jf << "]}\n";
+    }
+    return 0;
+}
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc >= 2 && std::strcmp(argv[1], "--replay-suite") == 0) {
+        return run_replay_suite(argc, argv);
+    }
     if (argc >= 3 && std::strcmp(argv[1], "--bpe-encode") == 0) {
         strata::spec::PackBpeCodec codec;
         std::string err;
