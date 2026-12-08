@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check]
   push:
     branches: [ci/intel-runner]
 
@@ -34,6 +34,57 @@ jobs:
         run: |
           bash .github/ci/intel0178/probe.sh
           bash .github/ci/intel0178/probe2.sh
+
+  qwen4-0178-build:
+    name: "Intel Linux: build and verify the Linux SYCL package (ubuntu:22.04 + oneAPI 2026.1, JIT)"
+    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.job == 'qwen4-0178' || inputs.job == 'qwen4-0178-build') }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: 1. Facts of the runner
+        run: |
+          mkdir -p "$RUNNER_TEMP/r0178/results" "$RUNNER_TEMP/r0178/pkg"
+          bash .github/ci/intel0178/probe.sh 2>&1 | tee "$RUNNER_TEMP/r0178/results/env.txt" | head -n 80
+          echo "commit $(git rev-parse HEAD)" | tee -a "$RUNNER_TEMP/r0178/results/env.txt"
+
+      - name: 2. Build the package (tools/packaging/build_sycl_port_linux.sh in the image)
+        run: bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178/results" "$RUNNER_TEMP/r0178/pkg"
+
+      - name: 3. Verify the package (package_engine --verify, glibc ceiling, env -i)
+        run: |
+          NAME=$(cat "$RUNNER_TEMP/r0178/results/package-name.txt")
+          bash .github/ci/intel0178/verify_pkg.sh "$PWD" "$RUNNER_TEMP/r0178/pkg/$NAME" "$RUNNER_TEMP/r0178/results" 0.1.78
+
+      - name: 4. Keep the package on the runner for the check job (not the models)
+        run: |
+          CACHE="$HOME/strata-ci-cache"; mkdir -p "$CACHE/pkg"
+          NAME=$(cat "$RUNNER_TEMP/r0178/results/package-name.txt")
+          rm -rf "$CACHE/pkg/current"; mkdir -p "$CACHE/pkg/current"
+          cp -a "$RUNNER_TEMP/r0178/pkg/$NAME" "$CACHE/pkg/current/$NAME"
+          cp "$RUNNER_TEMP"/r0178/pkg/*.tar.gz "$RUNNER_TEMP"/r0178/pkg/*.sha256 "$CACHE/pkg/current/"
+          echo "$NAME" > "$CACHE/pkg/current/NAME"; git rev-parse HEAD > "$CACHE/pkg/current/COMMIT"
+          ls -l "$CACHE/pkg/current"
+
+      - name: 5. Upload the package and the logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sycl-linux-pkg-0.1.78
+          path: |
+            ${{ runner.temp }}/r0178/pkg/*.tar.gz
+            ${{ runner.temp }}/r0178/pkg/*.sha256
+            ${{ runner.temp }}/r0178/results
+          retention-days: 14
+
+      - name: Cleanup (the build trees; the image and the model cache stay)
+        if: always()
+        run: |
+          rm -rf "$PWD/out-port-sycl-linux" "$PWD/engine/build-sycl-port-linux" "$RUNNER_TEMP/r0178" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
