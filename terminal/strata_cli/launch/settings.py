@@ -383,20 +383,27 @@ def inkling_slots_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: f
 
 
 def qwen4_parallel_notices(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | None, vendor: str | None = None) -> list[Notice]:
-    """`--parallel N` for Qwen4-35B-A3B: a .strata build on NVIDIA or AMD runs up to qwen4_family.PARALLEL_MAX requests at once once the engine takes the flag (READY-TO-FILL: STRATA_BUILD_FLAG_READY["parallel"]);
-    the GGUF build, a Mac and an engine without slots answer one at a time; Loop (2 steps) runs one request at a time.  Warn, never block."""
+    """Explain Qwen4 slots on the generic CUDA GGUF engine and the standalone host."""
     from strata_control import qwen4_family, qwen4_fit
     out: list[Notice] = []
     n = int(s.parallel or 1)
     if n <= 1:
         return out
     build = str(s.model) if str(s.model) in qwen4_family.ALL_BUILDS else qwen4_family.DEFAULT_BUILD
-    backend = {"amd": "hip", "apple": "metal"}.get(str(vendor or "").lower(), "cuda")
+    make = str(vendor or "").lower()
+    loop_on = str(s.loop or "").lower() == "on"
+    if make == "nvidia" and qwen4_family.is_gguf_build(build):
+        if loop_on and qwen4_family.loop_ready(build, "cuda"):
+            return [Notice("warn", "Parallel requests are unavailable with Loop on this Qwen4 GGUF build.",
+                           "Use --parallel 1 or turn Loop off.")]
+        return [Notice("warn", f"Strata requests {n} concurrent slots for this Qwen4 GGUF build.",
+                       "Each slot needs its own context memory. If memory is tight, try fewer slots or a shorter context.")]
+    backend = {"amd": "hip", "apple": "metal"}.get(make, "cuda")
     if not qwen4_family.parallel_offered(build, backend):
         out.append(Notice("warn", f"Qwen4-35B-A3B answers one request at a time here, so --parallel {n} is not used.",
                           "Other requests wait their turn."))
         return out
-    if str(s.loop or "").lower() == "on":
+    if loop_on:
         out.append(Notice("warn", qwen4_family.LOOP_ONE_REQUEST_NOTE, f"--parallel {n} is not used while Loop is on."))
         return out
     if n > qwen4_family.PARALLEL_MAX:
