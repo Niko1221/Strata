@@ -437,6 +437,7 @@ async function poll() {
       metricsFailures++;
       stale("Enter your API key under About to see current readings.");
       setPill("error", tr("pill.keyNeeded", "API key needed"));
+      modelButton({});
       if (!keyWarned) { keyWarned = true; toast("warn", tr("pill.keyNeeded", "API key needed"), tr("toast.keyAbout", "This server needs a key: add it under About > Settings.") + " " + keyFrom(), 12000); }
     } else if (r.ok) {
       const m = await r.json();
@@ -485,6 +486,7 @@ async function poll() {
     metricsFailures++;
     stale(metricsUpdatedAt ? `Showing readings from ${timeStr(metricsUpdatedAt)} · Reconnecting…` : "Waiting for telemetry · Reconnecting…");
     setPill("error", tr("pill.unreachable", "Server not reachable"));
+    if (metricsFailures === 3) modelButton({});          // V100: the model button says the server is unreachable too (it stayed "…" until a reply succeeded)
   } finally {
     clearTimeout(timeout);
     pollInFlight = false;
@@ -559,12 +561,13 @@ function modelButton(live) {
     return setModelButton(tr("model.load", "Load"), tr("model.loadTitle", "Load now or send a message to load automatically."), false);
   }
   if (imageNow) return setModelButton(unload, tr("model.imageBusy", "An image is generating. It finishes on its own."), true);
-  if (!state) return setModelButton("…", tr("model.waiting", "Waiting for the server"), true);
+  if (!state) return setModelButton("…", tr("model.settingsTitle", "Server not ready. Open About settings"), false);
   if (metricsBusy || pageBusy()) return setModelButton(unload, tr("model.stopFirst", "Stop the reply, then unload"), true);
   return setModelButton(unload, tr("model.unloadTitle", "Free GPU memory until your next message."), false);
 }
 $("unload-btn").onclick = async () => {
   if (tab !== "about" || modelOp || metricsFailures || !lastMetrics) return;
+  if (!((lastMetrics && lastMetrics.live) || {}).state) { showTab("about"); return; }   // V100: no live state yet (server still starting) -> stay on the About settings instead of doing nothing
   const live = (lastMetrics && lastMetrics.live) || {};
   const loading = live.state === "unloaded";
   const busyCopy = (sample, stillLoading) => stillLoading

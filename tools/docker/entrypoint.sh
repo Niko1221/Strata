@@ -78,9 +78,14 @@ fi
 
 # ---- plain warnings (never refusals)
 cpuinfo="${STRATA_CPUINFO:-/proc/cpuinfo}"
-if [ -r "$cpuinfo" ] && grep -q '^flags' "$cpuinfo" && ! grep -m1 '^flags' "$cpuinfo" | grep -qw avx2; then
-  warn "This computer's CPU has no AVX2. The engine is built for CPUs with AVX2 and may stop with 'illegal instruction'."
-fi
+case "${STRATA_ENGINE_ISA_FLOOR:-}" in
+  avx|none) ;;   # engine in this image is built with an AVX/SSE4.2 floor: no AVX2 required
+  *)
+    if [ -r "$cpuinfo" ] && grep -q '^flags' "$cpuinfo" && ! grep -m1 '^flags' "$cpuinfo" | grep -qw avx2; then
+      warn "This computer's CPU has no AVX2. The engine is built for CPUs with AVX2 and may stop with 'illegal instruction'."
+    fi
+    ;;
+esac
 limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max)
 case "$limit" in max|"") ;; *[!0-9]*) ;; *)
   gb=$((limit / 1073741824))
@@ -261,6 +266,7 @@ if [ -n "${LOOP:-}" ]; then
   esac
 fi
 [ -n "${DRAFT_VOCAB:-}" ] && { set -- "$@" --draft-vocab "$DRAFT_VOCAB"; have=1; }
+[ -n "${PLE:-}" ] && { set -- "$@" --ple "$PLE"; have=1; }
 [ -n "$key" ] && { set -- "$@" --api-key-env STRATA_LAUNCH_KEY; }
 
 # tune once: ask only when this preset has not been tuned yet (a restart must not tune again for 20 minutes)
