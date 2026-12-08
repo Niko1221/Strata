@@ -26,7 +26,10 @@
 
 #include "ink_backend.h"
 #include "ink_batch.h"
+#include "ink_conv_disk.h"
+#include "ink_gov.h"
 #include "ink_manifest.h"
+#include "ink_pic_reuse.h"
 #include "ink_vision.h"
 #include "ink_vision_policy.h"
 
@@ -483,6 +486,9 @@ struct ActiveReq {
     std::vector<int32_t> gen_ids;
     std::vector<int32_t> cached_prefix;       // tokens currently resident in slot KV
     std::vector<int32_t> prompt_ckpt_prefix;  // prompt-end checkpoint prefix saved before generation (#6627)
+    // Pictures (0.2.25, ink_pic_reuse.h): the pad runs of this request's prompt with a SHA-256 of their pixels, those of the prompt the slot's cached_prefix
+    // started from, and those inside prompt_ckpt_prefix. A resident prefix is reused only when the pictures inside it are the same pictures.
+    std::vector<PicSpan> prompt_pics, cached_pics, ckpt_pics;
     int reused_tokens = 0;                    // prefix tokens reused for this request
     std::vector<int32_t> shared_prefix;
     int pin = 0;
@@ -499,6 +505,7 @@ struct ActiveReq {
     bool slot_read = false;
     // STRATA_INK_SPEC=adapt governor state (measurement experiment, see run_serve_loop)
     int gov_plain_left = 0;    // plain decode steps still to run before the next speculative probe
+    int gov_fail = 0;          // consecutive failed windows (the pause grows with it, ink_gov.h)
     int gov_calib_left = 0;    // plain steps to run first to learn what one plain step costs
     int gov_win_steps = 0;     // speculative steps in the current window
     int gov_win_emit = 0;      // tokens those steps produced
@@ -516,7 +523,15 @@ struct ServeConfig {
     // short turn of that role (the thinking-effort turn Control puts at the END of the prompt, effort_position "end") has its prompt checkpoint one
     // token in front of that turn instead of at the end of the prompt, so a request that changes only the level reads only the tail.
     int64_t tail_role_token = -1;
-    std::string version = "0.1.70";
+    // --slot-cache-mib N (#7620, opt-in, 0 = off): host RAM for conversations parked when another request is about to overwrite their slot, and put back when
+    // a later request continues one (a title, a summary request, a helper agent between two steps of a chat; the app puts a 12 GB card on one slot).
+    int64_t slot_cache_bytes = 0;
+    int park_min_tokens = 512;       // the shortest conversation worth parking (a shorter one is read again faster than it is moved); tests lower it
+    // --conversation-cache-dir DIR / --conversation-cache-gb N (0.2.25 item 1, opt-in): a conversation parked (or still in its slot when the engine stops) is also written to a file in DIR,
+    // and read back by the first request that continues it, also after a restart. Files of another model, engine build or K/V layout are ignored and removed; the folder is capped (LRU).
+    std::string conv_cache_dir;
+    int64_t conv_cache_bytes = 0;
+    std::string version = "0.1.74";
 };
 
 /// Where the prompt checkpoint of `ids` goes: prompt_len - 1 (the end of the prompt; the default), or with tail_role_token >= 0 and a system turn
@@ -546,6 +561,20 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     bool cand_ok = !(std::getenv("STRATA_INK_NO_CAND") && std::getenv("STRATA_INK_NO_CAND")[0] == '1');
     if (const char* e = std::getenv("STRATA_INK_PREFILL_CAP"); e && *e) prefill_cap = std::max(0, std::atoi(e));
     else prefill_cap = backend.preferred_prefill_cap_with_decoders();   // 0 on every backend except one that opts in (HIP R9700 / Strix fast mode)
+    // STRATA_INK_PREFILL_MIN_SLOT=N: with many prompts queued at once, read at least N prompt tokens of a slot per step (oldest first) instead of
+    // splitting the step's budget over all of them (default: the backend's own number, 0 on every backend except CUDA; 0 = the old split).
+    int min_slot_chunk = backend.min_prefill_tokens_per_slot();
+    if (const char* e = std::getenv("STRATA_INK_PREFILL_MIN_SLOT"); e && *e) min_slot_chunk = std::max(0, std::atoi(e));
+    // STRATA_INK_PIC_REUSE=0: a prompt with pictures is read whole every turn (before 0.2.25). Default on: the prefix of the last prompt, its prompt-end checkpoint and the
+    // encoded pictures are kept for a chat with pictures too, keyed by a SHA-256 of the exact pixels (ink_pic_reuse.h). STRATA_INK_PIC_CACHE_MB: cap of the encoded
+    // pictures kept (default 256; 0 = none kept, the prefix is still reused).
+    // The default (owner / coordinator decision 12-02: ON, because a resumed picture turn differs from a cold one exactly where a resumed text turn already does, see
+    // phaseA-tests/notes-ink-025.md): kPicReuseDefault is the one line that flips it to opt-in (the variable then needs 1).
+    constexpr bool kPicReuseDefault = true;
+    const char* pic_reuse_env = std::getenv("STRATA_INK_PIC_REUSE");
+    const bool pic_reuse = (pic_reuse_env && *pic_reuse_env) ? (pic_reuse_env[0] != '0') : kPicReuseDefault;
+    PicCache pic_cache(256ull << 20);
+    if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
@@ -555,6 +584,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     // time is measured on the first 4 decode steps of the first request and refreshed by every plain step after that.
     const bool spec_adapt = (spec_env && std::string(spec_env) == "adapt") || cfg.bopts.spec_adapt;
     double gov_t_plain = 0.0, gov_t_spec = 0.0;
+    // STRATA_INK_GOV_BACKOFF=0: the pause after a failed window stays 40 plain steps (before 0.2.25); default: it grows with consecutive failures (ink_gov.h)
+    const bool gov_backoff = !(std::getenv("STRATA_INK_GOV_BACKOFF") && std::getenv("STRATA_INK_GOV_BACKOFF")[0] == '0');
     // one speculative step (the greedy tree step or the sampled block step) took `ms` and produced `n_emit` tokens
     auto gov_step = [&](ActiveReq& rq, int n_emit, double ms) {
         gov_t_spec = (gov_t_spec <= 0.0) ? ms : 0.8 * gov_t_spec + 0.2 * ms;
@@ -564,7 +595,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const double per_step = static_cast<double>(rq.gov_win_emit) / rq.gov_win_steps;
             const double gain = (gov_t_plain > 0.0 && gov_t_spec > 0.0) ? per_step / (gov_t_spec / gov_t_plain) : 2.0;
             rq.gov_gain = (rq.gov_gain < 0.0) ? gain : 0.5 * rq.gov_gain + 0.5 * gain;
-            if (rq.gov_gain < 0.93) { rq.gov_plain_left = 40; rq.gov_gain = -1.0; }
+            if (rq.gov_gain < 0.93) {
+                rq.gov_plain_left = gov_plain_steps(rq.gov_fail, gov_backoff);   // 40, 80, 160, 320 after consecutive failed windows (ink_gov.h)
+                ++rq.gov_fail;
+                rq.gov_gain = -1.0;
+            } else {
+                rq.gov_fail = 0;
+            }
             rq.gov_win_steps = 0;
             rq.gov_win_emit = 0;
         }
@@ -603,6 +640,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     size_t sl = base.find_last_of("/\\");
     if (sl != std::string::npos) base = base.substr(sl + 1);
 
+    // A budget this load cannot use (a layer split over two cards, a backend without the hooks) is not announced: INFO says slot_cache_mib=0 and the host, which asks for a title only when
+    // the engine keeps the chat, skips it (a title that wipes the chat costs a full re-read: 27 s at 42K tokens on two A6000).
+    const bool slot_cache_usable = backend.can_park();
+    if (cfg.slot_cache_bytes > 0 && !slot_cache_usable)
+        std::fprintf(stderr, "[ink-serve] --slot-cache-mib %lld: this load cannot park a conversation (layer split over several cards, or a backend without the hooks): off\n",
+                     static_cast<long long>(cfg.slot_cache_bytes / 1048576));
+    const int64_t slot_cache_eff = slot_cache_usable ? cfg.slot_cache_bytes : 0;
     const int eff_max_ctx = (backend.effective_max_ctx() > 0) ? backend.effective_max_ctx() : cfg.bopts.max_ctx;
     const auto kv_str = [&]() -> const char* {
         const KvDtype kd = backend.stats().kv_dtype;
@@ -611,18 +655,126 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s",
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s slot_cache_mib=%d",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
           use_dspark ? "dspark" : "off",
-          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off");
+          images_ok ? 1 : 0, c.image_token_id, kMaxParallelSlots, images_ok ? (vision_gpu ? "gpu" : "cpu") : "off", static_cast<int>(std::max<int64_t>(0, slot_cache_eff) / 1048576));
     proto("READY %d stop hold holdb", eff_max_ctx);
 
     std::vector<ActiveReq> reqs(P);
     std::unordered_map<std::string, int> req_id_to_slot;
     ServeInput in;
     in.start();
+
+    // #7620: conversations parked in host RAM (--slot-cache-mib). A slot holds one conversation; a request that continues nothing of it used to wipe it
+    // (a title between two steps of an agent: the next step read the whole prompt again, 30 to 46 s at 11 to 16K tokens on a 12 GB card). With a budget the
+    // slot's conversation (its prompt-end checkpoint and the global K/V up to it) is parked before it is overwritten and put back when a later prompt
+    // starts with it. Least recently used goes first when the budget is full.
+    struct ParkedConv {
+        std::vector<int32_t> prefix;                       // the tokens the parked state covers (the checkpoint's prefix)
+        std::vector<PicSpan> pics;                         // the pictures inside it (SHA-256 of their pixels): the same ids behind another picture are another conversation
+        std::unique_ptr<InkBackend::ParkedState> st;
+        size_t bytes = 0;
+        double used = 0.0;
+    };
+    std::vector<ParkedConv> parked;
+    size_t parked_bytes = 0;
+    const size_t park_budget = static_cast<size_t>(std::max<int64_t>(0, slot_cache_eff));
+    const int kParkMinTokens = std::max(1, cfg.park_min_tokens);   // a conversation shorter than this is cheaper to read again than to move
+    // 0.2.25 item 1: the disk layer (ink_conv_disk.h). Its identity string says what the bytes mean: this engine build, the model file (name, size, build string, a hash of its first and last
+    // MiB), and the backend's layout parts (K/V type, window, drafter state). A backend that cannot export a conversation answers "" and nothing is written or read.
+    ConvDisk conv_disk;
+    bool disk_on = false;
+    if (!cfg.conv_cache_dir.empty() && cfg.conv_cache_bytes > 0) {
+        const std::string bid = backend.conversation_identity();
+        if (bid.empty()) {
+            std::fprintf(stderr, "[ink-serve] --conversation-cache-dir: this load cannot export a conversation (layer split, the elastic 1M tiers, or a backend without the hooks): no file is written or read\n");
+        } else {
+            uint64_t fp = 0;
+            uint64_t fsz = 0;
+            {
+                std::error_code fec;
+                fsz = static_cast<uint64_t>(std::filesystem::file_size(mf.path, fec));
+                if (FILE* mfp = std::fopen(mf.path.c_str(), "rb")) {
+                    std::vector<uint8_t> chunk(1u << 20);
+                    size_t got = std::fread(chunk.data(), 1, chunk.size(), mfp);
+                    fp = conv_hash64(chunk.data(), got);
+                    if (fsz > (2u << 20) && std::fseek(mfp, -static_cast<long>(1u << 20), SEEK_END) == 0) {
+                        got = std::fread(chunk.data(), 1, chunk.size(), mfp);
+                        fp = conv_hash64(chunk.data(), got, fp);
+                    }
+                    std::fclose(mfp);
+                }
+            }
+            char idb[512];
+            std::snprintf(idb, sizeof idb, "strata-inkling-%s;model=%s;size=%llu;build=%s;fp=%016llx;", cfg.version.c_str(), base.c_str(), static_cast<unsigned long long>(fsz),
+                          mf.m.build.c_str(), static_cast<unsigned long long>(fp));
+            std::string derr;
+            disk_on = conv_disk.open(cfg.conv_cache_dir, static_cast<uint64_t>(cfg.conv_cache_bytes), std::string(idb) + bid, derr);
+            if (!disk_on) std::fprintf(stderr, "[ink-serve] --conversation-cache-dir: %s: not used\n", derr.c_str());
+            else std::fprintf(stderr, "[ink-serve] conversation cache on: %s, %zu conversation file(s), %.0f of %.0f MiB (%zu of another build / damaged removed)\n", cfg.conv_cache_dir.c_str(),
+                              conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0, conv_disk.dropped());
+        }
+    }
+    // The conversation goes to a file only when it leaves memory: the RAM park cache drops it, it does not fit that cache, or the engine stops (with no RAM park cache: when its slot is
+    // overwritten). While the engine runs the RAM park is enough (REPROC's e2e: a write per title or summary request cost 0.5 s and 770 MiB at 43K tokens). A conversation that is already
+    // in a file, or is a prefix of a longer file of the same chat, is not written again; a longer turn written later removes the shorter files (ConvDisk::save).
+    auto disk_write = [&](const std::vector<int32_t>& prefix, const std::vector<PicSpan>& pics, const InkBackend::ParkedState& st, int slot, const char* why) {
+        if (!disk_on || conv_disk.covered(prefix, pics)) return;
+        const double t0 = now_s();
+        std::vector<uint8_t> bytes;
+        std::string derr;
+        char who[24] = "";      // a conversation held in the RAM park cache has no slot (slot < 0)
+        if (slot >= 0) std::snprintf(who, sizeof who, "slot %d: ", slot);
+        if (st.serialize(bytes) && conv_disk.save(prefix, pics, bytes.data(), bytes.size(), derr))
+            std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens written to the conversation cache (%s; %.0f MiB, %.2f s; %zu file(s), %.0f of %.0f MiB)\n", who, prefix.size(), why,
+                         bytes.size() / 1048576.0, now_s() - t0, conv_disk.count(), conv_disk.total_bytes() / 1048576.0, conv_disk.cap() / 1048576.0);
+        else
+            std::fprintf(stderr, "[ink-serve] %sconversation of %zu tokens not written to the conversation cache (%s)%s%s\n", who, prefix.size(), why, derr.empty() ? "" : ": ", derr.c_str());
+    };
+    auto park_forget = [&](size_t i) { parked_bytes -= parked[i].bytes; parked.erase(parked.begin() + static_cast<std::ptrdiff_t>(i)); };
+    auto park_make_room = [&](size_t need) {
+        while (!parked.empty() && parked_bytes + need > park_budget) {
+            size_t lru = 0;
+            for (size_t i = 1; i < parked.size(); ++i) if (parked[i].used < parked[lru].used) lru = i;
+            std::fprintf(stderr, "[ink-serve] parked conversation of %zu tokens dropped (the budget is full)\n", parked[lru].prefix.size());
+            if (parked[lru].st) disk_write(parked[lru].prefix, parked[lru].pics, *parked[lru].st, -1, "dropped from the RAM park cache");
+            park_forget(lru);
+        }
+    };
+    // the slot's conversation (rq.prompt_ckpt_prefix is what its checkpoint covers) goes to host RAM; false: nothing parked (too short, off, no room, the backend cannot)
+    auto park_current = [&](ActiveReq& rq) -> bool {
+        const int n = static_cast<int>(rq.prompt_ckpt_prefix.size());
+        if ((park_budget == 0 && !disk_on) || n < kParkMinTokens) return false;
+        for (auto& p : parked) if (p.prefix == rq.prompt_ckpt_prefix && pics_match(p.pics, n, rq.ckpt_pics) && pics_match(rq.ckpt_pics, n, p.pics)) { p.used = now_s(); return false; }   // already parked
+        if (park_budget == 0 && conv_disk.covered(rq.prompt_ckpt_prefix, rq.ckpt_pics)) return false;                              // disk only: already in a file
+        auto st = backend.park_slot(rq.slot, n);
+        if (!st) return false;
+        if (park_budget == 0) {      // disk only (no RAM park cache): the file is the only place the conversation can go before its slot is overwritten
+            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "slot overwritten");
+            return true;
+        }
+        const size_t b = st->bytes();
+        if (b > park_budget) {
+            std::fprintf(stderr, "[ink-serve] a conversation of %d tokens (%.0f MiB) does not fit the %.0f MiB slot cache: not parked\n", n, b / 1048576.0, park_budget / 1048576.0);
+            disk_write(rq.prompt_ckpt_prefix, rq.ckpt_pics, *st, rq.slot, "does not fit the RAM park cache");
+            return false;
+        }
+        park_make_room(b);
+        ParkedConv pc;
+        pc.prefix = rq.prompt_ckpt_prefix;
+        pc.pics = rq.ckpt_pics;
+        pc.st = std::move(st);
+        pc.bytes = b;
+        pc.used = now_s();
+        parked.push_back(std::move(pc));
+        parked_bytes += b;
+        std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens parked in host RAM (%.0f MiB; %zu parked, %.0f of %.0f MiB)\n", rq.slot, n, b / 1048576.0,
+                     parked.size(), parked_bytes / 1048576.0, park_budget / 1048576.0);
+        return true;
+    };
 
     auto is_stop_tok = [&](int32_t tok) -> bool {
         return tok == c.eos_token_id || tok == c.eot_token_id;
@@ -676,6 +828,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.gen_ids.clear();
         rq.img_embeds.clear();
         rq.prompt_img_idx.clear();
+        rq.prompt_pics.clear();
 
         if (!pg.images.empty()) {
             if (!images_ok) {
@@ -693,21 +846,31 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 rq.active = false;
                 return false;
             }
-            // Encode images (try GPU backend first, fallback to CPU ViT)
+            // The digest of each picture's exact encoder input (ink_pic_reuse.h): the key of the encoded-picture cache and of the prefix test
+            std::vector<PicDigest> digs;
+            if (pic_reuse) for (const auto& rc : recs) digs.push_back(picture_digest(rc));
+            // Encode images (try GPU backend first, fallback to CPU ViT); a picture seen lately comes from the cache
             for (size_t k = 0; k < recs.size(); ++k) {
                 std::vector<float> emb;
                 std::string verr;
-                if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
-                    if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
-                        vision_gpu_failed_noted = true;
-                        fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
+                const std::vector<float>* hit = pic_reuse ? pic_cache.find(digs[k]) : nullptr;
+                if (hit) {
+                    emb = *hit;
+                } else {
+                    if (!(vision_gpu && backend.encode_image(recs[k], emb, verr))) {
+                        if (vision_gpu && !verr.empty() && !vision_gpu_failed_noted) {
+                            vision_gpu_failed_noted = true;
+                            fprintf(stderr, "[inkling2-vision] the GPU reader could not read this picture (%s): reading it on the CPU\n", verr.c_str());
+                        }
+                        if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
+                        if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
                     }
-                    if (!cpu_vit.loaded && !cpu_vit.load(cfg.vision_path, err)) { rq.active = false; return false; }
-                    if (!cpu_vit.encode(recs[k], emb, err)) { rq.active = false; return false; }
+                    if (pic_reuse) pic_cache.put(digs[k], emb);
                 }
                 rq.img_embeds.insert(rq.img_embeds.end(), emb.begin(), emb.end());
                 proto("IMG %zu %d %d %d", k, recs[k].grid_h, recs[k].grid_w, recs[k].num_lm_tokens());
             }
+            if (pic_reuse) rq.prompt_pics = picture_spans(rq.prompt_img_idx, recs, digs);
         } else {
             rq.prompt_ids = pg.ids;
             rq.prompt_img_idx.assign(rq.prompt_ids.size(), -1);
@@ -719,6 +882,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
+        if (const int reach = backend.kv_reachable_tokens(); reach > 0 && rq.prompt_len >= reach) {
+            err = "prompt of " + std::to_string(rq.prompt_len) + " tokens does not fit: this card holds " + std::to_string(reach) + " tokens of context right now (the video memory that is free "
+                  "has shrunk since the start; close the other program that uses the card, use --kv-offload auto to keep the rest in host RAM, or start with a smaller --max-context)";
+            rq.active = false;
+            return false;
+        }
         if (pg.images.empty() && pg.pin >= rq.prompt_len) {
             err = "bad pin boundary";
             rq.active = false;
@@ -727,28 +896,97 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
+        // A prompt with pictures (STRATA_INK_PIC_REUSE, default on) takes the same test, plus: the pictures inside the resident prefix must be the same pictures
+        // (a SHA-256 of the exact pixels and the pad run's position, ink_pic_reuse.h). The shared (pinned) prefix stays text only.
         int reuse = 0;
-        if (pg.images.empty()) {
+        if (pg.images.empty() || pic_reuse) {
             int full_match = 0;
             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
                 const int clen = static_cast<int>(rq.cached_prefix.size());
                 int m = 0;
                 while (m < clen && rq.cached_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == clen) full_match = clen;
+                if (m == clen && pics_match(rq.cached_pics, clen, rq.prompt_pics)) full_match = clen;
             }
             int ckpt_match = 0;
             if (!rq.prompt_ckpt_prefix.empty() && static_cast<int>(rq.prompt_ckpt_prefix.size()) < rq.prompt_len) {
                 const int plen = static_cast<int>(rq.prompt_ckpt_prefix.size());
                 int m = 0;
                 while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
-                if (m == plen) ckpt_match = plen;
+                if (m == plen && pics_match(rq.ckpt_pics, plen, rq.prompt_pics)) ckpt_match = plen;
             }
             int shared_match = 0;
-            if (pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
+            if (pg.images.empty() && pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
                 shared_match = pg.pin;
             }
-            if (shared_match > full_match && shared_match > ckpt_match &&
+            // #7620 (--slot-cache-mib): a parked conversation this prompt starts with, longer than anything the slot itself offers, comes back; and the slot's
+            // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt)
+            bool parked_done = false;
+            if (park_budget > 0 || disk_on) {
+                const int best_here = std::max({full_match, ckpt_match, shared_match});
+                int pi = -1, pl = 0;
+                for (size_t i = 0; i < parked.size(); ++i) {
+                    const int n = static_cast<int>(parked[i].prefix.size());
+                    if (n > pl && n > best_here && n < rq.prompt_len &&
+                        std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
+                        pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
+                }
+                // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart)
+                ParkedConv from_file;
+                bool have_file = false;
+                if (pi < 0 && disk_on) {
+                    std::vector<uint8_t> payload;
+                    std::string fnote;
+                    int fn = 0;
+                    const double t0 = now_s();
+                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
+                        auto st = backend.parked_from_bytes(payload.data(), payload.size());
+                        if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
+                            from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
+                            for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
+                            from_file.bytes = payload.size();
+                            from_file.st = std::move(st);
+                            have_file = true;
+                            pl = fn;
+                            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
+                        } else {
+                            std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
+                        }
+                    } else if (!fnote.empty()) {
+                        std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
+                    }
+                }
+                if (pi >= 0 || have_file) {
+                    ParkedConv taken;
+                    if (have_file) {
+                        taken = std::move(from_file);
+                    } else {
+                        taken = std::move(parked[static_cast<size_t>(pi)]);
+                        park_forget(static_cast<size_t>(pi));
+                    }
+                    park_current(rq);                                  // the slot's own conversation changes places with the parked one
+                    parked_done = true;
+                    if (backend.unpark_slot(rq.slot, pl, *taken.st)) {
+                        reuse = pl;
+                        rq.cached_prefix = taken.prefix;
+                        rq.prompt_ckpt_prefix = taken.prefix;          // the checkpoint came back with it: the next request can use it again
+                        rq.ckpt_pics = taken.pics;
+                        rq.shared_prefix.clear();                      // the K/V it pinned was rewritten
+                        std::fprintf(stderr, "[ink-serve] slot %d: parked conversation of %d tokens put back (%zu parked, %.0f MiB)\n", rq.slot, pl, parked.size(), parked_bytes / 1048576.0);
+                    } else {
+                        backend.reset_slot(rq.slot);                   // the K/V may be half written: read from the start
+                        rq.cached_prefix.clear();
+                        rq.prompt_ckpt_prefix.clear();
+                        rq.shared_prefix.clear();
+                        std::fprintf(stderr, "[ink-serve] slot %d: the parked conversation of %d tokens could not be put back\n", rq.slot, pl);
+                    }
+                } else if (full_match == 0 && ckpt_match == 0) {
+                    park_current(rq);
+                }
+            }
+            if (parked_done) {
+                // decided above
+            } else if (shared_match > full_match && shared_match > ckpt_match &&
                 backend.restore_shared_checkpoint(rq.slot, shared_match)) {
                 reuse = shared_match;
                 rq.cached_prefix = rq.shared_prefix;
@@ -772,24 +1010,33 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             backend.reset_slot(rq.slot);
             rq.cached_prefix.clear();
             rq.prompt_ckpt_prefix.clear();
+            rq.ckpt_pics.clear();
             rq.shared_prefix.clear();
         } else {
             proto("RESUME %d", reuse);
         }
+        // the slot's resident prefix now continues as this request's prompt: its pictures are this prompt's pictures (the ones inside the reused part are equal by the test above)
+        rq.cached_pics = rq.prompt_pics;
         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
         rq.pin = pg.images.empty() ? pg.pin : 0;
         rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
         rq.reused_tokens = reuse;
         // ckpt=0 (a later pass of one request: the thinking budget's wrap-up, a reply written again): the checkpoint of the
         // request's first pass, at the end of the prompt the client sends back, stays; this pass's longer prompt would replace it.
+        // A prompt with pictures (pic_reuse) takes the checkpoint at its end too (or at the tail-role position when that is not inside a picture).
+        const bool ckpt_ok = pg.images.empty() || pic_reuse;
         rq.ckpt_at = pg.images.empty() ? prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token) : rq.prompt_len - 1;
-        rq.ckpt_pending = (pg.images.empty() && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
+        if (!pg.images.empty() && pic_reuse && cfg.tail_role_token >= 0) {
+            const int at = prompt_ckpt_position(rq.prompt_ids, cfg.tail_role_token);
+            if (!inside_picture(rq.prompt_pics, at)) rq.ckpt_at = at;
+        }
+        rq.ckpt_pending = (ckpt_ok && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
         backend.hint_prompt_len(rq.slot, rq.prompt_len);
         rq.hist = rq.prompt_ids;
         rq.next_tok = -1;
-        rq.gov_plain_left = 0; rq.gov_win_steps = 0; rq.gov_win_emit = 0; rq.gov_gain = -1.0;
+        rq.gov_plain_left = 0; rq.gov_win_steps = 0; rq.gov_win_emit = 0; rq.gov_gain = -1.0; rq.gov_fail = 0;
         rq.gov_calib_left = (spec_adapt && gov_t_plain <= 0.0) ? 4 : 0;
         return true;
     };
@@ -842,6 +1089,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     reqs[s].cached_prefix.clear();
                     reqs[s].prompt_ckpt_prefix.clear();
                     reqs[s].shared_prefix.clear();
+                    reqs[s].cached_pics.clear();
+                    reqs[s].ckpt_pics.clear();
                     if (backend.supports_bco_prewarm() && !cids.empty() && static_cast<int>(cids.size()) < eff_max_ctx) {
                         std::string berr;
                         if (backend.bco_prewarm(s, cids.data(), static_cast<int>(cids.size()), berr)) {
@@ -902,7 +1151,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     std::vector<int> logit_slots;
     std::vector<float> logits_buf;
 
+    const bool admit_prof = std::getenv("STRATA_INK_ADMIT_PROF") != nullptr;
+    long admit_step = 0;
+    double admit_t_end_prev = now_s();
+    double admit_ckpt_ms = 0.0;
     while (true) {
+        const double admit_t_loop0 = now_s();
+        admit_ckpt_ms = 0.0;
         // 1. Drain all queued stdin commands without blocking while any slot is active
         bool any_active = false;
         for (const auto& rq : reqs) if (rq.active) { any_active = true; break; }
@@ -1267,7 +1522,17 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     }
                     prefill_fed[s] = take;
                 } else {
-                    const int per_slot = std::max(1, token_budget / static_cast<int>(pf_slots.size()));
+                    int per_slot = std::max(1, token_budget / static_cast<int>(pf_slots.size()));
+                    if (min_slot_chunk > 0 && per_slot < min_slot_chunk) {
+                        // A burst of prompts: serve only as many slots as the budget fills with at least min_slot_chunk tokens each, oldest request
+                        // first (the others wait for a later step), instead of a few tokens for every slot.
+                        const int n_take = std::max(1, token_budget / min_slot_chunk);
+                        if (static_cast<int>(pf_slots.size()) > n_take) {
+                            std::stable_sort(pf_slots.begin(), pf_slots.end(), [&](int a, int b) { return reqs[a].t_start < reqs[b].t_start; });
+                            pf_slots.resize(n_take);
+                        }
+                        per_slot = std::max(1, token_budget / static_cast<int>(pf_slots.size()));
+                    }
                     for (int s : pf_slots) {
                         auto& rq = reqs[s];
                         const int rem = rq.prompt_len - rq.prefill_pos;
@@ -1302,6 +1567,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // no wanted slot needs its whole row (a penalty changes logits anywhere in it).  Many slots: 64 rows are 51 MB per step otherwise.
         bool use_cand = cand_ok && n_want > 0 && backend.supports_candidates();
         for (int wi = 0; use_cand && wi < n_want; ++wi) if (reqs[logit_slots[wi]].s.penalties()) use_cand = false;
+        // A backend whose candidate rows come from an approximate screen (HIP R9700 FAST) must take the exact full-vocabulary rows when any wanted row samples.
+        batch.sampled_rows = false;
+        for (int wi = 0; wi < n_want; ++wi) if (!reqs[logit_slots[wi]].s.greedy()) { batch.sampled_rows = true; break; }
         std::string ferr;
         CandRows cand;
         bool fwd_ok = true;
@@ -1356,9 +1624,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
                     rq.ckpt_pending = false;
                     const int ckpt_pos = rq.ckpt_at;   // the prompt end - 1, or the tail-role checkpoint (#7241)
+                    const double admit_c0 = now_s();
                     if (backend.save_prompt_checkpoint(rq.slot, ckpt_pos)) {
                         rq.prompt_ckpt_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + ckpt_pos);
+                        rq.ckpt_pics = rq.prompt_pics;      // pics_match() looks only at the pictures that start inside the checkpoint prefix
                     }
+                    admit_ckpt_ms += (now_s() - admit_c0) * 1000.0;
                 }
                 if (rq.is_solo || !rq.admitted) {
                     const double ppts = step_ms > 0.0 ? (prefill_fed[s] * 1000.0 / step_ms) : 0.0;
@@ -1453,6 +1724,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
             }
         }
+        if (admit_prof) {
+            int n_pf_now = 0, n_pf_fed = 0, tok_fed = 0;
+            for (int s = 0; s < P; ++s) { if (prefill_fed[s] > 0) { ++n_pf_fed; tok_fed += prefill_fed[s]; } if (reqs[s].active && reqs[s].prefill_pos < reqs[s].prompt_len) ++n_pf_now; }
+            const double t_now = now_s();
+            std::fprintf(stderr, "[ADMIT] step %ld active %d prefilling %d fed_slots %d fed_tokens %d batch %d want %d fwd %.1f ms ckpt %.1f ms host_before %.1f ms host_after %.1f ms gap %.1f ms\n",
+                         ++admit_step, n_active, n_pf_now, n_pf_fed, tok_fed, batch.n_tokens, n_want, step_ms, admit_ckpt_ms,
+                         (t_step0 - admit_t_loop0) * 1000.0, (t_now - t_step0) * 1000.0 - step_ms - admit_ckpt_ms, (admit_t_loop0 - admit_t_end_prev) * 1000.0);
+            admit_t_end_prev = t_now;
+        }
         if (spec_adapt && use_dspark && n_active == 1 && n_want == 1 && prefill_fed[sole_slot] == 0) {
             // one plain decode step: its whole cost, forward + host sampling + output
             const double ms = (now_s() - t_step0) * 1000.0;
@@ -1464,6 +1744,23 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 if (rg.gov_plain_left > 0) --rg.gov_plain_left;
                 gov_t_plain = (gov_t_plain <= 0.0) ? ms : 0.9 * gov_t_plain + 0.1 * ms;
             }
+        }
+    }
+    // 0.2.25 item 1: the engine is stopping (QUIT or the client closed): every slot's conversation that is not running goes to the conversation cache, so the first turn after the restart reads
+    // it back instead of the prompt. (A hard kill leaves nothing new: the files written at a park stay.)
+    // At most one cap's worth is written in this pass: with many slots the later files would only evict the earlier ones (a 128K conversation is about 2.4 GB).
+    if (disk_on) {
+        const uint64_t w0 = conv_disk.written_bytes();
+        for (int s = 0; s < P && conv_disk.written_bytes() - w0 < conv_disk.cap(); ++s) {
+            if (!reqs[s].active) park_current(reqs[s]);          // with a RAM park cache this parks it; without one it writes the file
+        }
+        // what the RAM park cache holds goes to files now (most recently used first)
+        std::vector<size_t> order(parked.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return parked[a].used > parked[b].used; });
+        for (size_t i : order) {
+            if (conv_disk.written_bytes() - w0 >= conv_disk.cap()) break;
+            if (parked[i].st) disk_write(parked[i].prefix, parked[i].pics, *parked[i].st, -1, "engine stopping");
         }
     }
     return 0;

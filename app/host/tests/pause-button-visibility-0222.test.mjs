@@ -39,17 +39,15 @@ test('a newer engine alone is not one: it does not end the app, so the agents ha
   assert.equal(strataUpdateWaiting(check('current'), { engine: { updateAvailable: { engine: '0.1.68', app: null } } }), false);
 });
 
-test('the toolbar renders the button only while an update waits or the agents are paused', () => {
+test('the sidebar update card renders the button only while an update waits or the agents are paused, keeping the chat header clean', () => {
+  const card = src('../src/components/SidebarUpdateCard.tsx');
+  const sidebar = src('../src/app/Sidebar.tsx');
   const bar = src('../src/components/ChatToolbar.tsx');
-  assert.match(bar, /const updateWaiting = useStrataUpdateWaiting\(\);/);
-  assert.match(bar, /\{\(paused \|\| updateWaiting\) && <Btn /, 'hidden unless an update waits or the pause is on (then it is Resume agents)');
-  assert.equal((bar.match(/'Pause for update'/g) ?? []).length, 1, 'the label appears once, inside that condition');
-  assert.match(bar, /tr\(paused \? 'Resume agents' : 'Pause for update'\)/);
-  // The Btn element closes right after its label, with nothing else of the toolbar inside the condition.
-  const start = bar.indexOf('{(paused || updateWaiting) && <Btn ');
-  const end = bar.indexOf('</Btn>}', start);
-  assert.ok(start > 0 && end > start);
-  assert.doesNotMatch(bar.slice(start, end), /chat-agents|menuRef|Chat options/);
+  assert.match(sidebar, /<SidebarUpdateCard collapsed=\{collapsed\}\/>/);
+  assert.doesNotMatch(bar, /'Pause for update'/, 'moved out of top-right chat header into sidebar');
+  assert.match(card, /const updateWaiting = useStrataUpdateWaiting\(\);/);
+  assert.match(card, /if \(!paused && !updateWaiting && !runningJob && !starting\) return null;/);
+  assert.match(card, /tr\(isResumeOnly \? 'Resume agents' : 'Update available'\)/);
 });
 
 test('the hook reads only kept state: no network, no host call of its own', () => {

@@ -143,7 +143,10 @@ const harness = !!process.env.STRATA_HARNESS_DIR && resolveHarness({ env: proces
 test('the real Harness lands the selected evidence through /compact and reuses it on the next turn', { skip: !harness }, async t => {
   const { config, calls } = await server(t);
   const window = 65536;
-  const worker = await startScriptedWorker({ window, charsPerToken: 3, chunkDelayMs: 1 });
+  // The scripted model repeats the first 120 characters of the read result, which begin with the file's absolute path: under /tmp on Linux (47 characters here) the
+  // evidence on the file's first line was cut to "12 pass" and the test failed on every Linux run (0.2.24 AppImage Harness and the Windows one alike). The
+  // evidence must not depend on how long the temp path is, so the worker repeats 240 (a temp path of up to about 160 characters).
+  const worker = await startScriptedWorker({ window, charsPerToken: 3, chunkDelayMs: 1, echoChars: 240 });
   const dir = mkdtempSync(join(tmpdir(), 'strata-optimizer-harness-'));
   writeFileSync(join(dir, 'report.txt'), 'FINAL_TEST_EVIDENCE: 12 passed.\n' + 'routine output\n'.repeat(400));
   let selected = config;

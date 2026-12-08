@@ -224,6 +224,45 @@ inline const Sm120Cfg& sm120_cfg_current() noexcept {
     return sm120_cfg(dev);
 }
 
+inline bool ink_5090_draftpol_exact(int dev) noexcept {
+    const Sm120Cfg& c = sm120_cfg(dev);
+    if (c.exact) return true;
+    static const int ex_env = [] {
+        const char* e = std::getenv("STRATA_INK_5090_DRAFTPOL_EXACT");
+        return (e && *e) ? (std::atoi(e) != 0 ? 1 : 0) : 0;
+    }();
+    return ex_env != 0;
+}
+
+inline bool ink_5090_draftpol_on(int dev) noexcept {
+    static std::atomic<int> refused[16];
+    const int d = (dev >= 0 && dev < 16) ? dev : 0;
+    const Sm120Cfg& c = sm120_cfg(d);
+    const bool is_5090 = (c.row != nullptr && std::strcmp(c.row->id, "5090") == 0);
+    if (!is_5090) {
+        if (refused[d].exchange(1, std::memory_order_relaxed) == 0) {
+            const char* e = std::getenv("STRATA_INK_5090_DRAFTPOL");
+            if (e && *e && std::atoi(e) != 0) {
+                std::fprintf(stderr, "[InkCUDA] STRATA_INK_5090_DRAFTPOL=%s refused cleanly on device %d (requires RTX 5090 sm_120 32 GB)\n", e, d);
+            }
+        }
+        return false;
+    }
+    if (!c.fast || ink_5090_draftpol_exact(d)) return false;
+    static const int sw = [] {
+        const char* e = std::getenv("STRATA_INK_5090_DRAFTPOL");
+        if (!e || !*e) return -1;
+        return (e[0] == '0' || e[0] == 'f' || e[0] == 'F') ? 0 : 1;
+    }();
+    return sw != 0;
+}
+
+inline bool df2_5090_c1_mix_wanted(int dev, int max_slots) noexcept {
+    if (!ink_5090_draftpol_on(dev) || max_slots > 1) return false;
+    if (std::getenv("STRATA_INK_DFLASH2_WQ") || std::getenv("STRATA_INK_DFLASH2_W4")) return false;
+    return true;
+}
+
 // ------------------------------------------------------------------------------------------------------------------------------------------
 // 5090 hand-over API (strata::ink::rtx5090::*): thin wrappers, no environment reads.
 // ------------------------------------------------------------------------------------------------------------------------------------------
@@ -237,6 +276,11 @@ inline bool dspark_opt_on() { return sm120_cfg_current().dspark_opt; }
 inline bool c64_spec_on() { return sm120_cfg_current().c64_bspec; }
 inline bool fp8_trunk_on() { return sm120_cfg_current().fp8_cache; }
 inline bool deep_tree_on() { return sm120_cfg_current().deep_tree; }
+inline bool draftpol_on() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { (void)cudaGetLastError(); dev = 0; }
+    return ink_5090_draftpol_on(dev);
+}
 }  // namespace rtx5090
 
 // ------------------------------------------------------------------------------------------------------------------------------------------
@@ -306,6 +350,34 @@ inline const InkRtx5060TiCfg& ink_rtx5060ti_cfg(int dev = 0) noexcept {
     return cfgs[d];
 }
 
+/// The 5060 Ti view of a decision (the flags the 16 GB / hybrid code reads), the same fields ink_rtx5060ti_cfg() fills.
+inline void ink_rtx5060ti_fill(InkRtx5060TiCfg& c, const Sm120Cfg& s) noexcept {
+    c = InkRtx5060TiCfg{};
+    c.compact_vram = s.compact;
+    c.compact_xcode = s.compact_xcode;
+    c.compact_kv = s.compact_kv;
+    c.compact_hybrid = s.compact_hybrid;
+    c.fp8_trunk = s.fp8_inplace;
+    c.sf4_trunk = s.sf4_trunk;
+    c.sm120_tc_smallm = s.tc_smallm;
+    c.pld = s.pld;
+    c.pack = s.pack;
+    c.prefill_lm = s.prefill;
+    c.core_graph = s.core_graph;
+    c.c64_spec = s.c64_k8v4;
+    c.sm120_pf = s.l2pf;
+    c.enabled = s.compact || s.fp8_inplace || s.tc_smallm || s.pld || s.pack || s.prefill || s.core_graph || s.c64_k8v4 || s.l2pf;
+    if (c.enabled) {
+        c.pcie_share = s.pcie_share;
+        c.c64_draft_k = s.c64_draft_k;
+        c.c1_beam = s.c1_beam;
+        c.c1_max_nodes = s.c1_max_nodes;
+        c.c1_pld_max_m = s.c1_pld_max_m;
+        c.c1_spec_cost = s.c1_spec_cost;
+        c.c1_spec_plain = s.c1_spec_plain;
+    }
+}
+
 /// The loader found that the card cannot hold COMPACT right now (free VRAM, a model with other expert formats). The rest of the small-card fast set (PACK, PREFILL, ...) was
 /// measured only together with COMPACT and is slower than the old path without it, so the whole device goes back to the old path: every flag off, exactly as with
 /// STRATA_INK_SM120=0. Called once, single-threaded, at the start of the model load, before any consumer of the flags runs.
@@ -316,6 +388,12 @@ inline std::atomic<int>& sm120_plan_slots_ref() noexcept {
     static std::atomic<int> v{1};
     return v;
 }
+/// PLAN-0225 item 23: the bytes of sliding-window K/V that the VRAM plan left out because COMPACT keeps them in host memory from 16 slots on (set by the backend's plan, 0 when it counted them). When
+/// the loader then refuses COMPACT (the card is a few hundred MiB short of every expert) the old path puts these rings on the card, and the experts must be placed with them reserved.
+inline std::atomic<size_t>& sm120_plan_swa_host_bytes_ref() noexcept {
+    static std::atomic<size_t> v{0};
+    return v;
+}
 
 inline void sm120_compact_refuse(int dev) noexcept {
     Sm120Cfg& s = const_cast<Sm120Cfg&>(sm120_cfg(dev));   // static, non-const storage underneath
@@ -323,6 +401,23 @@ inline void sm120_compact_refuse(int dev) noexcept {
     s.ready = true;
     InkRtx5060TiCfg& c = const_cast<InkRtx5060TiCfg&>(ink_rtx5060ti_cfg(dev));
     c = InkRtx5060TiCfg{};
+}
+
+/// PLAN-0225 item 17: COMPACT was chosen for this card (the 16 GB row) but the free VRAM cannot hold every expert (a display or another program holds part of the card): the device runs
+/// COMPACT_HYBRID instead of the old path, with the 12 GB row's numbers and the parts of strata::core::ink_sm120_hybrid_fallback_parts. Returns false (nothing changed) when COMPACT is not
+/// on, the hybrid is already on, or the person switched COMPACT_HYBRID off by name. Called once, single-threaded, at the start of the model load, before any consumer of the flags
+/// runs that the hybrid changes (the loader's COMPACT check, then the placement and the runner).
+inline bool sm120_compact_to_hybrid(int dev) noexcept {
+    Sm120Cfg& s = const_cast<Sm120Cfg&>(sm120_cfg(dev));
+    if (!s.compact || s.compact_hybrid || (s.d.forced_off & strata::core::P_COMPACT_HYBRID) != 0) return false;
+    strata::core::Sm120Decision d = s.d;
+    d.parts = strata::core::ink_sm120_hybrid_fallback_parts(d.parts, d.forced_on);
+    if (const strata::core::Sm120Row* hr = strata::core::ink_sm120_row_by_id("5070")) d.row = hr;   // the row that was measured with COMPACT_HYBRID (12 GB RTX 50)
+    sm120_cfg_detail::fill(s, d);
+    s.ready = true;
+    InkRtx5060TiCfg& c = const_cast<InkRtx5060TiCfg&>(ink_rtx5060ti_cfg(dev));
+    ink_rtx5060ti_fill(c, s);
+    return s.compact_hybrid;
 }
 
 inline bool ink_5060ti_env_flag(const char* name, bool def_val) noexcept {

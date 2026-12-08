@@ -7,7 +7,6 @@
 #   VARIANT=rx9070     rx9070 (gfx1200 gfx1201) | rx7900 (gfx1100 gfx1101 gfx1102) | rx6000 (gfx1030 gfx1031 gfx1032) | halo (gfx1151) | igpu (gfx1103 gfx1150) | a name + ARCHS=
 #   ARCHS="gfx1200;gfx1201"          the code objects (default: the variant's)
 #   SRC=<this checkout>              the Strata source (default: the checkout this script is in)
-#   LLAMA=<llama.cpp checkout>       optional override (kept for two releases): ggml comes from that checkout instead of the vendored engine/third_party/
 #   HP=<ROCm devel root>  CORE=<ROCm core root>  LIBW=<ROCm libraries root>   (TheRock: _rocm_sdk_devel, _rocm_sdk_core, _rocm_sdk_libraries_*)
 #   OUT=<work folder>  PKGVER=0.1.69  COMMIT=<source commit for the build id>  JOBS=16
 #   VISION_ONLY=1                    build only the two readers (no engine, no package)
@@ -21,13 +20,11 @@
 set -u
 V=${VARIANT:?VARIANT=rx9070|rx7900|rx6000|halo|igpu|<name> with ARCHS=}
 SRC=${SRC:-$(cd "$(dirname "$0")/../.." && pwd)}
-LLAMA=${LLAMA:-}      # an override: a llama.cpp checkout to take ggml from (kept for two releases); empty: the vendored engine/third_party/strata-ggml
-GGML=(); [ -z "$LLAMA" ] || GGML=("-DSTRATA_GGML_DIR=$LLAMA")
 HP=${HP:?HP=<ROCm devel root>}
 CORE=${CORE:-$HP}
 LIBW=${LIBW:-$HP}
 OUT=${OUT:-$PWD/work-$V}
-PKGVER=${PKGVER:-0.1.70}
+PKGVER=${PKGVER:-0.1.74}
 COMMIT=${COMMIT:-unknown}
 JOBS=${JOBS:-16}
 case "$V" in
@@ -62,14 +59,26 @@ if [ -z "${VISION_ONLY:-}" ]; then
   # STRATA_CMAKE_EXTRA: more configure arguments for the engine build, e.g. -DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp (a new model shape)
   # shellcheck disable=SC2086
   cmake -G Ninja -S engine -B "$OUT/b" -DCMAKE_BUILD_TYPE=Release -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_BUILD_TESTS=OFF \
-    "-DCMAKE_HIP_ARCHITECTURES=$ARCHS" "${HIPDEFS[@]}" ${GGML[@]+"${GGML[@]}"} -DSTRATA_PORTABLE=ON \
+    "-DCMAKE_HIP_ARCHITECTURES=$ARCHS" "${HIPDEFS[@]}" -DSTRATA_PORTABLE=ON \
     "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,'\$ORIGIN' -Wl,--enable-new-dtags -Wl,--build-id=sha1" ${STRATA_CMAKE_EXTRA:-} $shape_cmake $sym_cmake > "$OUT/cfg.log" 2>&1
   chk $? "engine configured"
   nice -n 10 cmake --build "$OUT/b" --target strata -j "$JOBS" > "$OUT/build.log" 2>&1
   chk $? "engine built"
   [ -x "$OUT/b/strata" ] || { st "ABORT no strata"; exit 1; }
 fi
-# strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source, LLAMA does not reach it
+# SHAPE=q4_lite: the package carries TWO programs, `strata` (built above at -DSTRATA_GEOMETRY=q4_lite) and `strata-q4-lite`, the standalone host of the owner's
+# .strata files (engine/src/q4lite: its own CMake project, with Q4LITE_HIP=ON for AMD); as build_cuda_linux.sh does on NVIDIA.  Without SHAPE nothing changes.
+q4lite_bin=""
+if [ -z "${VISION_ONLY:-}" ] && [ "${SHAPE:-}" = q4_lite ] && [ -f engine/src/q4lite/CMakeLists.txt ]; then
+  cmake -G Ninja -S engine/src/q4lite -B "$OUT/bq" -DCMAKE_BUILD_TYPE=Release -DQ4LITE_HIP=ON "-DQ4LITE_HIP_ARCH=$ARCHS" -DQ4LITE_VENDORED_ZSTD=ON -DCMAKE_CXX_FLAGS=-DSTRATA_GGUF_MAIN_DISABLED=1 "${HIPDEFS[@]}" \
+    "-DCMAKE_EXE_LINKER_FLAGS=-Wl,-rpath,'\$ORIGIN' -Wl,--enable-new-dtags -Wl,--build-id=sha1" $sym_cmake > "$OUT/cfg-q4lite.log" 2>&1
+  chk $? "strata-q4-lite configured"
+  nice -n 10 cmake --build "$OUT/bq" --target strata-q4-lite -j "$JOBS" > "$OUT/build-q4lite.log" 2>&1
+  chk $? "strata-q4-lite built"
+  [ -x "$OUT/bq/strata-q4-lite" ] || { st "ABORT no strata-q4-lite"; exit 1; }
+  q4lite_bin="$OUT/bq/strata-q4-lite"
+fi
+# strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
 # the CPU reader: portable (AVX2), the fallback that runs on any PC
 cmake -G Ninja -S terminal/tools/vision -B "$OUT/bv" -DCMAKE_BUILD_TYPE=Release -DSTRATA_VISION_CUDA=OFF \
   -DSTRATA_PORTABLE=ON $sym_cmake > "$OUT/cfg-vision.log" 2>&1
@@ -92,6 +101,7 @@ EOJ
 # the libraries the engine and the GPU reader load (the CPU reader needs only the system's), collected from the build outputs
 DATA=(--data "$LIBW/lib/rocblas/library=rocblas/library" --data "$LIBW/lib/hipblaslt/library=hipblaslt/library" --data-arch "$DATAARCH")
 BINS=("$OUT/b/strata" "$OUT/bh/bin/strata-vision-hip")
+[ -n "$q4lite_bin" ] && BINS+=("$q4lite_bin")
 LLVMTARGET="$CORE/lib/llvm/lib/$(uname -m)-unknown-linux-gnu"
 LLVMSEARCH=(--search "$CORE/lib/llvm/lib")
 [ -d "$LLVMTARGET" ] && LLVMSEARCH+=(--search "$LLVMTARGET")   # ROCm 10.2+ LLVM 24 per-target runtime directory
@@ -119,14 +129,19 @@ if [ ${#KPDIRS[@]} -gt 0 ]; then
   st "kpack: $nkp blas_lib archives copied to kpack/ from ${KPDIRS[0]}"
 fi
 cp "$OUT/b/strata" "$OUT/bv/bin/strata-vision" "$OUT/bh/bin/strata-vision-hip" "$STAGE/"
+[ -n "$q4lite_bin" ] && cp "$q4lite_bin" "$STAGE/strata-q4-lite"
 # the all-cards split engines (tools/packaging/build_split_hip.sh: strata-split-2/3/4-amd, RUNPATH $ORIGIN) ride in the package when SPLIT_DIR names the folder holding them (--tree takes them)
 [ -n "${SPLIT_DIR:-}" ] && cp "$SPLIT_DIR"/strata-split-*-amd "$STAGE/"
 for f in "$STAGE"/*.so "$STAGE"/*.so.*; do [ -f "$f" ] && [ ! -L "$f" ] && patchelf --set-rpath '$ORIGIN' "$f"; done
-for f in "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip"; do
+for f in "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" $( [ -n "$q4lite_bin" ] && echo "$STAGE/strata-q4-lite" ); do
   st "RUNPATH $(basename "$f"): $(readelf -d "$f" | grep -E 'RPATH|RUNPATH' | cut -d'[' -f2 | tr -d ']' | paste -sd' ')"
 done
 symbols_keep elf "$SRC" "$(if [ -n "${SHAPE:-}" ]; then echo "strata-$(echo "$SHAPE" | tr _ -)"; else echo strata-engine; fi)-$PKGVER-linux-x86_64-hip-$V" "$STAGE/strata" "$STAGE/strata-vision" "$STAGE/strata-vision-hip" >> "$S" 2>&1; chk $? "symbols kept"   # (owner decision 2026-11-25: outside the package)
 if [ -n "${SHAPE:-}" ]; then shape_check "$STAGE/strata" >> "$S" 2>&1; chk $? "shape $SHAPE"; fi
+if [ -n "$q4lite_bin" ]; then   # the second program answers with the one engine version of this build
+  said=$(env LD_LIBRARY_PATH="$STAGE" "$STAGE/strata-q4-lite" --version | head -n 1)
+  [ "$said" = "strata-q4-lite $PKGVER" ]; chk $? "strata-q4-lite --version says '$said'"
+fi
 # the hipBLASLt version of this ROCm into BUILD.json, and the tuning tables of terminal/tools/hip that match it (architecture and version) into tuning/
 python3 tools/packaging/stage_tuning.py --stage "$STAGE" --archs "$ARCHLIST" --rocm "$HP" >> "$OUT/stage_tuning.log" 2>&1
 trc=$?; st "tuning tables rc=$trc: $(tail -n 1 "$OUT/stage_tuning.log")"; [ "$trc" = 0 ] || { st "ABORT tuning tables"; exit 1; }

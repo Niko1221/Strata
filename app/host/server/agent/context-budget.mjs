@@ -162,8 +162,8 @@ export function isContextOverflow(error) {
 }
 
 /** The Harness asks for "concise English engineering prose", so a Chinese or Russian chat came back summarised in English (#4750). One sentence is added to the
- *  summary request's last message: write it in the language the person used. Paths, commands and identifiers stay exact. Messages are not changed in place. */
-export const SUMMARY_LANGUAGE_RULE = 'Write in the language the person used. Keep the current request and constraints, completed work with concrete tool evidence, unresolved blockers, and the next step. Preserve exact paths, commands, errors, identifiers and numbers. Distinguish actions that ran from proposed or incomplete calls so they are not replayed. Summarize conclusions without reproducing internal reasoning.';
+ *  summary request's last message: write it in the language the person used, organized as a structured state ledger so multi-hop compaction never drops paths or invariants. */
+export const SUMMARY_LANGUAGE_RULE = 'Write in the language the person used, organized as a compact state ledger with sections: (1) Goal & Constraints, (2) Touched Files & Symbols, (3) Verified Checks & Evidence, (4) Dead Ends / Do Not Repeat, and (5) Next Step. Preserve exact paths, line numbers, commands, errors, identifiers and numbers. Distinguish actions that ran from proposed or incomplete calls so they are not replayed. Summarize conclusions without reproducing internal reasoning.';
 export function withSummaryLanguage(messages) {
   if (!Array.isArray(messages) || !messages.length) return messages;
   const last = messages[messages.length - 1];

@@ -1,12 +1,32 @@
+import { realpathSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 
 export const name = 'strata-edit-recovery';
 export const inject = ['workingDirectory'];
 
 const missingText = /^(?:Error: )?old_string was not found in "([^"\r\n]+)"/u;
+const readXmlPath = /<path>([^<\r\n]+)<\/path>\s*<type>file<\/type>/u;
 const guidance = 'Use Read on this file now. If the intended change is already present, verify it. Otherwise build the edit from the current contents and preserve other changes.';
 
-const pathKey = path => process.platform === 'win32' ? resolve(path).toLowerCase() : resolve(path);
+const pathKey = path => {
+  let full = resolve(path);
+  try { full = realpathSync.native(full); } catch { /* file may not exist yet */ }
+  return process.platform === 'win32' ? full.toLowerCase() : full;
+};
+
+function extractReadPath(data, message) {
+  if (Array.isArray(data?.meta?.lines) && typeof data.meta.path === 'string' && isAbsolute(data.meta.path)) {
+    return data.meta.path;
+  }
+  if (Array.isArray(message?.content)) {
+    for (const part of message.content) {
+      if (part?.type !== 'text' || typeof part.text !== 'string') continue;
+      const m = readXmlPath.exec(part.text);
+      if (m && isAbsolute(m[1])) return m[1];
+    }
+  }
+  return null;
+}
 
 /** Look for a real Edit conflict or a later successful Read in this session.
  * Match the resolved path reported by the filesystem, even after a cwd change. */
@@ -18,8 +38,8 @@ function needsRead(log, target) {
       const message = data?.message;
       const id = message?.toolCallId;
       if (!id) continue;
-      if (message.isError === false && Array.isArray(data.meta?.lines)
-        && typeof data.meta.path === 'string' && isAbsolute(data.meta.path) && pathKey(data.meta.path) === target) {
+      const readFile = message.isError !== true ? extractReadPath(data, message) : null;
+      if (readFile && pathKey(readFile) === target) {
         outcomes.set(id, 'read');
       } else if (message.isError === true && Array.isArray(message.content)) {
         const file = message.content.find(part => part?.type === 'text' && missingText.test(part.text))?.text?.match(missingText)?.[1];

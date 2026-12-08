@@ -551,7 +551,7 @@ int main() {
         using strata::spec::CostLearner;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};
@@ -671,7 +671,7 @@ int main() {
         using strata::spec::write_cost_file;
         using Cal = std::array<std::array<CalAcc, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
         using Rc = std::array<std::array<double, CostLearner::kMaxT + 1>, CostLearner::kCtxBuckets>;
-        using Real = std::array<unsigned, CostLearner::kCtxBuckets>;
+        using Real = std::array<uint64_t, CostLearner::kCtxBuckets>;
         const double tab[5] = {12.68, 14.30, 16.41, 18.57, 20.90};
         const Cal cal0{};
         const Rc rc0{};

@@ -25,6 +25,12 @@
 #include <cstdlib>
 #include <utility>
 #include <cstring>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace strata::core {
 
@@ -64,11 +70,11 @@ static unsigned long long own_drm_local_bytes() {
 #endif
 }
 
-// #6448: is the current device an integrated GPU (one pool of memory with the system)?  dpct's integrated flag (#3729),
+// #6448 / #4712: is the current device an integrated GPU (one pool of memory with the system)?  dpct's integrated flag (#3729),
 // per device: a box can mix an integrated GPU with a discrete one, and the answer is the CURRENT device's.  STRATA_UMA=1
-// / =0 overrides it for every device.  Linux only, as the MemAvailable rule (#409) was: /proc/meminfo is what it reads.
+// / =0 overrides it for every device.
 bool device_unified_memory() {
-#if defined(__linux__) && !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
+#if !defined(STRATA_HIP_GFX906)   // (the gfx906 compat layer has no cudaDevAttrIntegrated; that GPU is discrete)
     static const int forced = uma_override(std::getenv("STRATA_UMA"));   // -1: from the device, 0: a card, 1: integrated
     if (forced >= 0) return forced == 1;
     static std::atomic<int> uma_cache[64];   // 0 unknown, 1 integrated (unified memory), 2 discrete
@@ -107,6 +113,13 @@ uint64_t uma_headroom_bytes() {
 bool uma_memory(uint64_t& available, uint64_t& pooled) {
     available = 0;
     pooled = 0;
+#if defined(_WIN32)
+    MEMORYSTATUSEX ms{};
+    ms.dwLength = sizeof ms;
+    if (!GlobalMemoryStatusEx(&ms)) return false;
+    available = (uint64_t) ms.ullAvailPhys;
+    return available > 0;
+#else
     std::FILE* m = std::fopen("/proc/meminfo", "r");
     if (m == nullptr) return false;
     char line[256];
@@ -115,13 +128,17 @@ bool uma_memory(uint64_t& available, uint64_t& pooled) {
         if (uma_meminfo_line(line, available, pooled)) got = true;
     std::fclose(m);
     return got;
+#endif
 }
 
-// #6448: what the model may take on an integrated GPU: the RAM the system can give (uma_memory) less the headroom kept
-// for everything else, and never more than the driver lets one context address (`total_b`, 0 = no cap).  The driver's
-// own "free" is not used: on an Arc B390 it follows MemFree, so a warm file cache counts as taken (10.7 to 22.9 GiB at
-// six starts of the same model).
+// #6448 / #4712: what the model may take on an integrated GPU: the RAM the system can give (uma_memory) less the headroom kept
+// for everything else, and never more than the driver lets one context address (`total_b`, 0 = no cap).  STRATA_SYCL_FREE_MIB
+// overrides the computed figure when explicitly set (#2114).
 size_t uma_free_bytes(size_t total_b) {
+    if (const char* free_mib = std::getenv("STRATA_SYCL_FREE_MIB"); free_mib != nullptr && free_mib[0] != '\0') {
+        const uint64_t forced = (uint64_t) std::strtoull(free_mib, nullptr, 10) << 20;
+        return (size_t) (total_b > 0 && forced > total_b ? total_b : forced);
+    }
     uint64_t avail = 0, pooled = 0;
     if (!uma_memory(avail, pooled)) return 0;
     const uint64_t head = uma_headroom_bytes();

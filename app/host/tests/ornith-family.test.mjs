@@ -23,23 +23,34 @@ const FAMILIES = [
     sizes: ['Q4_K_M', 'Q5_K_M', 'Q6_K', 'Q8_0'].map(q => size(`ornith-1.5-35b-a3b-${q.toLowerCase()}`, q)) },
 ];
 
-test('Ornith is a group of its own, after Qwen3.6, and Qwen3.6 keeps only its own sizes', () => {
-  const groups = catalog.nativeCatalogModels(FAMILIES);
-  assert.deepEqual(groups.map(g => g.title), ['Qwen3.8-Flash-Next', 'Qwen3.6-35B-A3B', 'Ornith-1.5-35B-A3B']);
-  assert.deepEqual(groups[1].sizes.map(s => s.id), ['qwen36-ud-q4_k_xl', 'qwen36-q8_0']);
-  assert.deepEqual(groups[2].sizes.map(s => s.model), ['Q4_K_M', 'Q5_K_M', 'Q6_K', 'Q8_0']);
-  assert.ok(groups[2].sizes.every(s => s.sourceFamily === 'ornith' && s.images === true));
-  assert.equal(groups[2].images, true);
+test('Ornith quantizations are listed inside Qwen3.6-35B-A3B after Qwen3.6 quants, with UD-Q4_K_XL staying first', () => {
+  const reversed = [FAMILIES[0], FAMILIES[2], { ...FAMILIES[1], sizes: [size('qwen36-q8_0', 'Q8_0'), size('qwen36-ud-q4_k_xl', 'UD-Q4_K_XL')] }];
+  const groups = catalog.nativeCatalogModels(reversed);
+  assert.deepEqual(groups.map(g => g.title), ['Qwen3.8-Flash-Next', 'Qwen3.6-35B-A3B']);
+  assert.deepEqual(groups[1].sizes.map(s => s.id), [
+    'qwen36-ud-q4_k_xl',
+    'qwen36-q8_0',
+    'ornith-1.5-35b-a3b-q4_k_m',
+    'ornith-1.5-35b-a3b-q5_k_m',
+    'ornith-1.5-35b-a3b-q6_k',
+    'ornith-1.5-35b-a3b-q8_0',
+  ]);
+  const ornithRows = groups[1].sizes.filter(s => s.sourceFamily === 'ornith');
+  assert.equal(ornithRows.length, 4);
+  assert.ok(ornithRows.every(s => s.edition === 'Ornith' && s.images === true));
+  assert.equal(groups[1].images, true);
 });
 
-test('an older Control without Ornith: no Ornith group, Qwen3.6 as before', () => {
+test('an older Control without Ornith: Qwen3.6 keeps its own sizes with UD-Q4_K_XL first', () => {
   const groups = catalog.nativeCatalogModels(FAMILIES.slice(0, 2));
   assert.deepEqual(groups.map(g => g.title), ['Qwen3.8-Flash-Next', 'Qwen3.6-35B-A3B']);
+  assert.equal(groups[1].sizes[0].id, 'qwen36-ud-q4_k_xl');
 });
 
-test('the Ornith group has no KV-format choice, as Qwen3.6 has none', () => {
+test('both qwen3.6 and ornith have no KV-format choice', () => {
   const groups = catalog.nativeCatalogModels(FAMILIES);
-  assert.equal(catalog.hasKvChoice(groups[2].family), false);
+  assert.equal(catalog.hasKvChoice(groups[1].family), false);
+  assert.equal(catalog.hasKvChoice('ornith'), false);
   assert.equal(catalog.hasKvChoice(groups[0].family), true);
 });
 

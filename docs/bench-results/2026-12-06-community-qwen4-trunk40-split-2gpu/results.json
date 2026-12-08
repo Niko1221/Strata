@@ -1,0 +1,15 @@
+{
+  "measured": "2026-12-06",
+  "hardware": {"gpus": ["NVIDIA GeForce RTX 5060 Ti 16 GB (sm_120)", "NVIDIA GeForce RTX 3080 10 GB (sm_86)"], "cpu": "AMD Ryzen 5 4500 6-Core", "ram_gb": 47.9, "os": "Windows 11 (10.0.26300)", "driver": "621.47", "toolkit": "CUDA 13.5 (V13.5.37)"},
+  "engine": {"component": "strata-q4-lite 0.9.0-windows-x86_64-cuda-cuda13", "source_version": "0.1.75.0", "build": "local unsigned, sm_86 + sm_120 fatbin"},
+  "model": "MouseWurX/Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf (Apache-2.0, 36 GB, PLE table + MTP block in-file)",
+  "method": "direct GEN-protocol timings from the served engine; one warm-up pass per configuration; the 1271-token row also confirmed through the OpenAI-compatible HTTP path",
+  "runs": [
+    {"config": "full GGUF, 1x RTX 3080, mmap", "experts_resident": "1080/10240", "prompt_tokens": 69, "prefill_tok_s": 1.54, "decode_tok_s": 1.1},
+    {"config": "trunk40 split, 2x GPU, --layer-split 15 --prefill 2048 --kv q4_0", "experts_resident": "10240/10240", "prompt_tokens": 1271, "prefill_tok_s": 703.7, "decode_tok_s": 121.79},
+    {"config": "trunk40 split, 2x GPU, --layer-split 15 --prefill 4096 --kv q4_0", "experts_resident": "10240/10240", "prompt_tokens": 3937, "prefill_tok_s": 1162.4, "decode_tok_s": 173.91},
+    {"config": "v2-AD-Q4_K_M pack, --layer-split auto --prefill 2048 --kv q4_0", "experts_resident": "9441/10240", "prompt_tokens": 1271, "prefill_tok_s": 382.1, "decode_tok_s": 61.11},
+    {"config": "trunk40 split, --max-context 131072 --kv-resident 20480 --prefill 4096", "experts_resident": "9951/10240", "prompt_tokens": 3937, "prefill_tok_s": 821.1, "decode_tok_s": 39.39}
+  ],
+  "not_run": ["strata bench run draft-protocol suite", "MTP sidecar decode"]
+}

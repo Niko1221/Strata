@@ -1,0 +1,98 @@
+{
+ "machine": "r9700_linux",
+ "set": "ling_sq96",
+ "entries": {
+  "app_plain": {
+   "entry": "app_plain",
+   "command": "plain Load ling-3.2-air-sq-96",
+   "fetches": [],
+   "control_calls": [
+    {
+     "call": "saveProfile"
+    },
+    {
+     "call": "start"
+    }
+   ],
+   "config_file": {
+    "exe": "<ROOT>/engine/strata",
+    "arch": "ling32",
+    "args": [
+     "--model",
+     "<ROOT>/data/models/SQ-96/Ling-3.2-Air-SQ-96.strata",
+     "--ctx",
+     "131072",
+     "--vision",
+     "<ROOT>/data/models/SQ-96/Ling-3.2-Air-Vision.strata",
+     "--graph"
+    ],
+    "cwd": "<REPO>",
+    "tokenizer": "<ROOT>/data/packs/ling_sq96/tokenizer",
+    "model_name": "ling-3.2-air-sq-96",
+    "log": "<ROOT>/install/strata-ling-3.2-air-sq-96.log",
+    "lib_dirs": [],
+    "port": 18500,
+    "drafting": "off",
+    "thinking": "off",
+    "ling32_mtp": "<ROOT>/data/models/SQ-96/Ling-3.2-Air-MTP.strata",
+    "backend": "hip",
+    "host": "127.0.0.1",
+    "open_browser": false,
+    "mcp": {},
+    "fit_max_tokens": true,
+    "effort_position": "end",
+    "aliases": [
+     "ling-3.2-air-sq-96"
+    ],
+    "api_key": "<KEY>",
+    "engine_ready_s": 1860
+   }
+  },
+  "app_mtp_off": {
+   "entry": "app_mtp_off",
+   "command": "plain Load ling-3.2-air-sq-96",
+   "fetches": [],
+   "control_calls": [
+    {
+     "call": "saveProfile"
+    },
+    {
+     "call": "start"
+    }
+   ],
+   "config_file": {
+    "exe": "<ROOT>/engine/strata",
+    "arch": "ling32",
+    "args": [
+     "--model",
+     "<ROOT>/data/models/SQ-96/Ling-3.2-Air-SQ-96.strata",
+     "--ctx",
+     "131072",
+     "--vision",
+     "<ROOT>/data/models/SQ-96/Ling-3.2-Air-Vision.strata",
+     "--graph"
+    ],
+    "cwd": "<REPO>",
+    "tokenizer": "<ROOT>/data/packs/ling_sq96/tokenizer",
+    "model_name": "ling-3.2-air-sq-96",
+    "log": "<ROOT>/install/strata-ling-3.2-air-sq-96.log",
+    "lib_dirs": [],
+    "port": 18500,
+    "drafting": "off",
+    "thinking": "off",
+    "backend": "hip",
+    "host": "127.0.0.1",
+    "open_browser": false,
+    "mtp": false,
+    "mcp": {},
+    "fit_max_tokens": true,
+    "effort_position": "end",
+    "aliases": [
+     "ling-3.2-air-sq-96"
+    ],
+    "api_key": "<KEY>",
+    "engine_ready_s": 1860
+   }
+  }
+ }
+}

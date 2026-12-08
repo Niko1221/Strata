@@ -196,6 +196,38 @@ int main(int argc, char** argv) {
         std::remove(tmp.c_str());
     }
 
+    // --- 1b. a model GGUF whose weight tensors have types this reader does not know (Strata's TQK6 = 145 / TQK7 = 146) and whose other shards are
+    //         missing: it opens (the header and the tensor directory are all that is read), keeps its keys, and names the types it cannot decode ---
+    {
+        W w;
+        w.raw("GGUF", 4); w.put<uint32_t>(3); w.put<uint64_t>(2);   // two tensors
+        w.put<uint64_t>(5);                                          // keys
+        w.str("general.architecture"); w.put<uint32_t>(8); w.str("llama");
+        w.str("tokenizer.ggml.model"); w.put<uint32_t>(8); w.str("gpt2");
+        w.str("split.no"); w.put<uint32_t>(4); w.put<uint32_t>(0);
+        w.str("split.count"); w.put<uint32_t>(4); w.put<uint32_t>(2);
+        w.str("tokenizer.ggml.tokens"); w.put<uint32_t>(9); w.put<uint32_t>(8); w.put<uint64_t>(3); w.str("a"); w.str("b"); w.str("<|endoftext|>");
+        for (int i = 0; i < 2; ++i) {
+            w.str(i == 0 ? "blk.0.ffn_gate_exps.weight" : "blk.0.ffn_up_exps.weight");
+            w.put<uint32_t>(1); w.put<uint64_t>(128); w.put<uint32_t>(145 + i); w.put<uint64_t>(i * 64);
+        }
+        while (w.b.size() % 32) w.b.push_back(0);
+        w.b.resize(w.b.size() + 128, 0);
+        FILE* fp = std::fopen(tmp.c_str(), "wb");
+        CHECK(fp != nullptr);
+        if (fp) { std::fwrite(w.b.data(), 1, w.b.size(), fp); std::fclose(fp); }
+        Gguf g;
+        std::string err, s;
+        CHECK(g.open(tmp, err));
+        CHECK(g.get_str("tokenizer.ggml.model", s) && s == "gpt2");
+        CHECK(g.tensors().size() == 2);
+        const GgufTensorInfo* t = g.tensor("blk.0.ffn_up_exps.weight");
+        CHECK(t && t->type == 146 && t->nbytes == 0);
+        float v[1];
+        CHECK(t && !g.read_f32(*t, v, err) && !err.empty());
+        std::remove(tmp.c_str());
+    }
+
     // --- 2. real mmproj files given on the command line ---
     for (int a = 1; a < argc; ++a) {
         Gguf g;

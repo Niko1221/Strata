@@ -2,13 +2,15 @@ import { useEffect, useRef, useState } from 'react';
 import { tr } from './i18n';
 
 /** Minutes left from recent samples of "GB done": the rate over the last minute and a half, so a stall or a burst does not
- *  swing the estimate. Null until there is enough to say (about 10 s of samples) or when nothing is moving. */
+ *  swing the estimate. Null until there is enough to say (15 s of samples; 30 s when the answer is more than a day, which a slow start
+ *  gives: "About 26 h left" a few seconds in) or when nothing is moving. */
 export function etaMinutes(samples: { at: number; done: number }[], remainingGb: number | undefined): number | null {
   if (!Number.isFinite(remainingGb) || samples.length < 2) return null;
   const first = samples[0], last = samples[samples.length - 1];
   const seconds = (last.at - first.at) / 1000, gained = last.done - first.done;
-  if (seconds < 10 || gained <= 0) return null;
-  return Math.max(1, Math.ceil((remainingGb! / (gained / seconds)) / 60));
+  if (seconds < 15 || gained <= 0) return null;
+  const minutes = Math.max(1, Math.ceil((remainingGb! / (gained / seconds)) / 60));
+  return minutes > 24 * 60 && seconds < 30 ? null : minutes;
 }
 
 export function etaLabel(minutes: number | null): string {
@@ -33,7 +35,8 @@ export function useDownloadEta(download: { done_gb?: number; remaining_gb?: numb
     const list = samples.current;
     if (!list.length || list[list.length - 1].done !== done) list.push({ at: now, done: done! });
     while (list.length > 2 && now - list[0].at > 90_000) list.shift();
-    setLabel(etaLabel(etaMinutes(list, remaining)));
+    const minutes = etaMinutes(list, remaining);
+    setLabel(minutes !== null ? etaLabel(minutes) : (remaining ?? 0) > 0 ? tr('Estimating…') : '');      // until there is a speed to go by, say so
   }, [done, remaining, key]);
   return label;
 }
