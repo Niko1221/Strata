@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot, qwen4-0178-auto, qwen4-0178-det, qwen4-0178-drafters, qwen4-0178-xmx, qwen4-0178-ggufdbg]
   push:
     branches: [ci/intel-runner]
 
@@ -446,6 +446,53 @@ jobs:
       - name: Cleanup
         if: always()
         run: rm -rf "$RUNNER_TEMP/r0178x" || true
+
+  qwen4-0178-ggufdbg:
+    name: "Intel Linux: the GGUF strata engine crashes (SIGSEGV) on its first request: AOT package, prompt-expert and copy-engine switches"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'qwen4-0178-ggufdbg' }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 150
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: GGUF cells
+        timeout-minutes: 140
+        run: |
+          set +e
+          CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178g/results"; mkdir -p "$RES"
+          JIT="$CACHE/pkg/current/$(cat "$CACHE/pkg/current/NAME")"
+          AOT=$(ls -d "$CACHE"/pkg/aot/*/ 2>/dev/null | head -1); AOT=${AOT%/}
+          export STRATA_SRC="$PWD" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" PYTHONPATH="$PWD/.github/ci/intel0178"
+          cd .github/ci/intel0178
+          run() { # label package kind extra-env arms...
+            local label="$1" pkg="$2" kind="$3" xenv="$4"; shift 4
+            [ -x "$pkg/strata" ] || { echo "RESULT SKIPPED [$label] no package"; return; }
+            echo "== $label $kind [$xenv] $*"
+            CI_ENV_EXTRA="$xenv" STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 2400 "$PY" chk_drafters.py "$kind" "$@" 2>&1 | tee -a "$RES/chk-drafters.log" | grep -E "^(RESULT|Traceback|\w*Error)"
+          }
+          run "AOT" "$AOT" ud "" plain mtp dflash2
+          run "JIT PREFILL_MMQ=0" "$JIT" ud "STRATA_PREFILL_MMQ=0" plain
+          run "JIT PREFILL_MMQ=0 COPY_ENGINE=0" "$JIT" ud "STRATA_PREFILL_MMQ=0 STRATA_COPY_ENGINE=0" plain
+          run "JIT COPY_ENGINE=0" "$JIT" ud "STRATA_COPY_ENGINE=0" plain
+          run "AOT" "$AOT" gsq "" plain mtp
+          run "JIT PREFILL_MMQ=0" "$JIT" gsq "STRATA_PREFILL_MMQ=0" plain mtp
+          "$PY" summarize.py "$RES" | tail -n 20
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sycl-linux-ggufdbg-0.1.78
+          path: ${{ runner.temp }}/r0178g/results
+          retention-days: 14
+      - name: Cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/r0178g" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)

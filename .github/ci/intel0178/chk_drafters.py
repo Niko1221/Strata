@@ -78,7 +78,8 @@ def main() -> int:
         has = {"plain": not any(f in argv for f in ("--mtp", "--draft")), "mtp": "--mtp" in argv and "--draft" not in argv, "dflash2": "--draft" in argv and "dflash2" in argv, "dflash2fix": "--draft" in argv and "dflash2" in argv, "dflash2q4": "--draft" in argv and "dflash2" in argv}[arm]
         eng = None
         try:
-            eng = Engine(exe, argv, {**env, **(XOFF if os.environ.get("CI_XMX_OFF") == "1" else {})}, log=logs / f"{arm}.stderr", ready_timeout=900)
+            extra = dict(kv.split("=", 1) for kv in os.environ.get("CI_ENV_EXTRA", "").split() if "=" in kv)          # e.g. CI_ENV_EXTRA="STRATA_PREFILL_MMQ=0 STRATA_COPY_ENGINE=0"
+            eng = Engine(exe, argv, {**env, **(XOFF if os.environ.get("CI_XMX_OFF") == "1" else {}), **extra}, log=logs / f"{arm}.stderr", ready_timeout=900)
             s0 = eng.gen(doc_prompt(tok, repo, 200), 4)
             if s0.get("err"):
                 raise RuntimeError("first request (200-token prompt): " + s0["err"])
