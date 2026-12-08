@@ -4433,8 +4433,8 @@ static bool qsa_block_topk_multi(const float* scores, const int32_t* steps, int6
 }
 #endif
 
-// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  Outside the SM60 build (and on HIP)
-// these are the plain calls; the scratch is never asked for.
+// ---- STRATA_SELECT_LONG (verify.cpp, opt-in): the decode select past ~64K cells.  On HIP these are the plain calls;
+// the scratch is never asked for.
 int64_t qsa_topk_multi_scratch_ints(int64_t nq) {
 #if !defined(__HIPCC__)
     return (nq < MT_MAXQ ? nq : MT_MAXQ) * (int64_t) MT_Q_INTS;
