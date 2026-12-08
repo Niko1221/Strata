@@ -454,14 +454,17 @@ static uint32_t pick_dl_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need)
 // One HOST_VISIBLE allocation made while the process is young — RADV refuses
 // fresh GTT BOs once the weights stream is underway (VK_ERROR_UNKNOWN), so
 // the alloc_device host mirror sub-allocates from this pool instead of
-// allocating mid-stream. STRATA_VK_SPILL_POOL_MIB sizes it (default 512,
-// 0 disables); discrete GPUs only (UMA stacks have no pure DEVICE_LOCAL heap
-// and never spill).
+// allocating mid-stream. STRATA_VK_SPILL_POOL_MIB sizes it (default 4000,
+// capped to half the smallest host-visible heap, 0 disables); discrete GPUs
+// only (UMA stacks have no pure DEVICE_LOCAL heap and never spill).
 static void init_spill_pool(auto& i) {
     i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
     unsigned long long pool_mib = 4000;  // under the 4 GiB maxStorageBufferRange
-    if (const char* e = std::getenv("STRATA_VK_SPILL_POOL_MIB"))
+    bool pool_env = std::getenv("STRATA_VK_SPILL_POOL_MIB") != nullptr;
+    if (pool_env) {
+        const char* e = std::getenv("STRATA_VK_SPILL_POOL_MIB");
         pool_mib = std::strtoull(e, nullptr, 10);
+    }
     bool has_pure_dl = false;
     for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
         VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
@@ -473,6 +476,33 @@ static void init_spill_pool(auto& i) {
                  pool_mib, (int)has_pure_dl, (unsigned long long)i.max_storage_range);
     std::fflush(stderr);
     if (!has_pure_dl || !pool_mib) return;
+    // The driver grants one process only a slice of the host-visible heap
+    // (measured: NVIDIA GeForce grants ~1 GiB and refuses the rest with
+    // VK_ERROR_OUT_OF_DEVICE_MEMORY, starving the weight staging that
+    // follows), so the default pool is capped to half the smallest
+    // host-visible heap; an explicit STRATA_VK_SPILL_POOL_MIB wins as is.
+    if (!pool_env) {
+        VkDeviceSize min_host = ~0ull;
+        for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+            VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+            if (!(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+            uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+            if (h < i.mem_props.memoryHeapCount)
+                min_host = std::min(min_host, i.mem_props.memoryHeaps[h].size);
+        }
+        if (min_host != ~0ull) {
+            unsigned long long cap_mib = (unsigned long long)(min_host >> 20) / 2;
+            if (pool_mib > cap_mib) {
+                std::fprintf(stderr,
+                             "strata-vk: spill pool capped %llu -> %llu MiB"
+                             " (smallest host-visible heap %llu MiB)\n",
+                             pool_mib, cap_mib, (unsigned long long)(min_host >> 20));
+                std::fflush(stderr);
+                pool_mib = cap_mib;
+                if (!pool_mib) return;
+            }
+        }
+    }
     // The kernel refuses single GTT allocations over ~1.5-2 GiB on this stack,
     // so the pool is a list of 512 MiB allocations made while the process is
     // young; the mirror binds each piece into whichever pool has room.
@@ -512,13 +542,15 @@ static void init_spill_pool(auto& i) {
         if (pr == VK_SUCCESS)
             pr = vkBindBufferMemory(i.dev, p->buf, p->mem, 0);
         if (pr != VK_SUCCESS) {
-            std::fprintf(stderr, "strata-vk: spill pool unit %u alloc/bind -> %d\n",
+            std::fprintf(stderr,
+                         "strata-vk: spill pool unit %u alloc/bind -> %d;"
+                         " stopping the pool, keeping the budget for staging\n",
                          u, (int)pr);
             std::fflush(stderr);
             if (p->mem) vkFreeMemory(i.dev, p->mem, nullptr);
             vkDestroyBuffer(i.dev, p->buf, nullptr);
             delete p;
-            continue;
+            break;
         }
         p->alloc_size = preq.size;
         p->mem_type = pt;
