@@ -362,6 +362,8 @@ bool cpu_gather_fast_here() {
 bool cpu_zen5_desktop() {
     static const bool ok = [] {
         if (cpu_isa_cap() < 3) return false;   // STRATA_FORCE_ISA: as on a CPU that stops at AVX2
+        // =1 takes the Zen 5 paths on another AVX-512 CPU (to test them there), =0 keeps the previous code on a Zen 5
+        if (const char* v = std::getenv("STRATA_CPU_ZEN5"); v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
         unsigned r[4];
         cpuid_regs(0, 0, r);
         if (!(r[1] == 0x68747541u && r[3] == 0x69746e65u && r[2] == 0x444d4163u)) return false;   // "AuthenticAMD"

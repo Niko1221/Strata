@@ -5472,6 +5472,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_CPU_ZEN5",
+   "backends": [
+    "cpu"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cpu/expert_layout.cpp",
+     "line": 366,
+     "backend": "cpu",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": null,
+   "since": null,
+   "last_commit": null,
+   "last_date": null,
+   "status": "rollback",
+   "owner": "kernels/cpu",
+   "note": "Forces cpu_zen5_desktop(), the CPU check of the CPU expert-row defaults measured on a Zen 5 desktop only (Ryzen 9 9950X); the output is bitwise the same either way. Unset: on for AMD family 1Ah, models 40h-4Fh. =0 keeps the previous code on a Zen 5; =1 takes the Zen 5 paths on another AVX-512 CPU (to test them there; not measured). STRATA_FORCE_ISA=avx2 still turns them off. engine/src/kernels/cpu/expert_layout.cpp cpu_zen5_desktop.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_CRASH_BT",
    "backends": [
     "cuda-hip"
