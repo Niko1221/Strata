@@ -97,7 +97,7 @@ def main() -> int:
             d = cache / "dl" / "df2"
             base = drafting.qwen4_base_url()
             for name, size, sha in drafting.QWEN4_FILES:
-                fetch(f"{base}/{name}", d / name, size, sha)
+                fetch(f"{base.rstrip(chr(47))}/{name}", d / name, size, sha)
         else:
             raise SystemExit(f"unknown set {s}")
     print("MODELS_OK", " ".join(sets))

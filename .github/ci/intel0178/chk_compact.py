@@ -35,14 +35,19 @@ def main() -> int:
         record(res, "compact selfcheck (pinned MTP sidecar)", "PASS" if rc == 0 and "FAIL" not in out else "FAIL", rc=rc, seconds=dt, worst_err=worst, fwht_diff=fw, tail=out.strip().splitlines()[-3:])
 
     if "bench" in which:
-        base = [exe, "--model", M, "--ple-gguf", PLE, "--mtp", MTP, "--bench-ctx", "4096", "--bench-gen", "129"]
-        for arm, extra in (("current argv", []), ("+ --mtp-q4 proj", ["--mtp-q4", "proj"]), ("+ --mtp-q4 proj --mtp-hnorm stream", ["--mtp-q4", "proj", "--mtp-hnorm", "stream"])):
-            rc, out, dt = run(base + extra, 2400, logs / f"compact-bench-{len(extra)}.log")
-            m = re.search(r"BENCH ctx=(\d+) prefill_ppts=([\d.]+) mtp_prefill_ppts=([\d.]+) plain_tps=([\d.]+) mtp_tps=([\d.]+) speedup=([\d.]+)x acc1=([\d.]+) acc2=([\d.]+) tok_per_verify=([\d.]+) lossless=(\w+) vram_gib=([\d.]+)", out)
+        # a 1K bench first warms the JIT-compiled kernels (the package is SPIR-V JIT), the 4K line is the measured one; the whole thing twice (run 1 / run 2) to see whether a MISMATCH repeats
+        base = [exe, "--model", M, "--ple-gguf", PLE, "--mtp", MTP, "--bench-ctx", "1024,4096", "--bench-gen", "129"]
+        pat = r"BENCH ctx=(\d+) prefill_ppts=([\d.]+) mtp_prefill_ppts=([\d.]+) plain_tps=([\d.]+) mtp_tps=([\d.]+) speedup=([\d.]+)x acc1=([\d.]+) acc2=([\d.]+) tok_per_verify=([\d.]+) lossless=(\w+) vram_gib=([\d.]+)"
+        for arm, extra in (("current argv run 1", []), ("current argv run 2", []), ("+ --mtp-q4 proj", ["--mtp-q4", "proj"]), ("+ --mtp-q4 proj --mtp-hnorm stream", ["--mtp-q4", "proj", "--mtp-hnorm", "stream"])):
+            if extra and "run" in arm:
+                continue
+            rc, out, dt = run(base + extra, 2400, logs / f"compact-bench-{len(extra)}-{arm[-1] if 'run' in arm else 'x'}.log")
+            ms = [m for m in re.finditer(pat, out) if m.group(1) == "4096"]
+            m = ms[-1] if ms else None
             if rc == 0 and m:
                 g = m.groups()
                 record(res, f"compact 4K plain vs MTP [{arm}]", "PASS" if g[9] == "PASS" else "FAIL", prefill_tps=float(g[1]), plain_tps=float(g[3]), mtp_tps=float(g[4]), speedup=float(g[5]), acc1=float(g[6]), acc2=float(g[7]),
-                       tok_per_verify=float(g[8]), lossless=g[9], vram_gib=float(g[10]), seconds=dt)
+                       tok_per_verify=float(g[8]), lossless=g[9], vram_gib=float(g[10]), seconds=dt, all_lines=[l for l in out.splitlines() if l.startswith("BENCH")])
             else:
                 msg = out.strip().splitlines()[-1] if out.strip() else ""
                 record(res, f"compact 4K plain vs MTP [{arm}]", "NOT-APPLICABLE" if (extra and rc == 2) else "FAIL", rc=rc, seconds=dt, engine_said=msg[:300])
