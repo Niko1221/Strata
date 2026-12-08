@@ -478,20 +478,13 @@ jobs:
             CI_ENV_EXTRA="$xenv" STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 2400 "$PY" chk_drafters.py "$kind" "$@" 2>&1 | tee -a "$RES/chk-drafters.log" | grep -E "^(RESULT|Traceback|\w*Error)"
           }
           export CI_GEN_KEYS="" CI_FIRST_N=20
-          CI_DUMP_DIR="$RES/dump" run "JIT default" "$JIT" ud "" plain
-          export ONEAPI_DEVICE_SELECTOR=level_zero:gpu
-          ARGV=$(cat "$RES/dump/ud-plain.argv"); REQ="$RES/dump/ud-plain.req"
-          # Does the same start answer without the harness?  stdin from a file, stdout to a file (as under strace), 3 times
-          for i in 1 2 3; do
-            eval "timeout 900 $JIT/strata $ARGV" < "$REQ" > "$RES/bare-file-$i.out" 2> "$RES/bare-file-$i.err"; echo "RESULT INFO bare run, stdin and stdout files, run $i: exit $? ; $(grep -c '^T ' "$RES/bare-file-$i.out") tokens; $(grep -o 'prompt [0-9]* tokens.*generated in [0-9]* ms' "$RES/bare-file-$i.err" | head -1)"
-          done
-          # stdin from a pipe, the request arriving 100 s after the start (the engine is long READY, as with the harness), stdout to a pipe
-          for i in 1 2; do
-            (sleep 100; cat "$REQ") | eval "timeout 900 $JIT/strata $ARGV" 2> "$RES/bare-pipe-$i.err" | cat > "$RES/bare-pipe-$i.out"; echo "RESULT INFO bare run, request through a pipe after 100 s, run $i: exit ${PIPESTATUS[1]} ; $(grep -c '^T ' "$RES/bare-pipe-$i.out") tokens; $(grep -o 'prompt [0-9]* tokens.*generated in [0-9]* ms' "$RES/bare-pipe-$i.err" | head -1)"
-          done
-          # strace again (it answered once)
-          eval "timeout 1200 strace -f -o '$RES/strace2.txt' -e trace=exit_group $JIT/strata $ARGV" < "$REQ" > "$RES/strace2.out" 2> "$RES/strace2.err"; echo "RESULT INFO under strace again: exit $? ; $(grep -c '^T ' "$RES/strace2.out") tokens"
-          tail -n 3 "$RES/bare-file-1.err" | cut -c1-240
+          # the bare start answers (file and pipe stdin): so what is different in the harness?  one change at a time
+          run "harness default" "$JIT" ud "" plain
+          CI_ENGINE_VARIANT=sleep run "harness, request 100 s after READY" "$JIT" ud "" plain
+          CI_ENGINE_VARIANT=cleanenv run "harness, small environment" "$JIT" ud "" plain
+          CI_ENGINE_VARIANT=session run "harness, new session" "$JIT" ud "" plain
+          CI_ENGINE_VARIANT=nofdclose run "harness, fds not closed" "$JIT" ud "" plain
+          CI_ENGINE_VARIANT=cleanenv,session,sleep run "harness, small env + new session + sleep" "$JIT" ud "" plain
           "$PY" summarize.py "$RES" | tail -n 20
       - uses: actions/upload-artifact@v4
         if: always()

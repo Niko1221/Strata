@@ -42,7 +42,16 @@ class Engine:
         self.killed = None
         self.err = open(log, "wb") if log else subprocess.DEVNULL
         self.t_start = time.time()
-        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1, env=env, cwd=cwd)
+        variant = os.environ.get("CI_ENGINE_VARIANT", "")          # diagnosis only: how the engine is started
+        kw = {}
+        if "cleanenv" in variant:
+            env = {k: v for k, v in env.items() if k in ("PATH", "HOME", "LANG", "USER", "ONEAPI_DEVICE_SELECTOR") or k in (env_extra or {})}
+        if "session" in variant:
+            kw["start_new_session"] = True
+        if "nofdclose" in variant:
+            kw["close_fds"] = False
+        self.p = subprocess.Popen(self.cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.err, text=True, bufsize=1, env=env, cwd=cwd, **kw)
+        self._sleep_after_ready = 100 if "sleep" in variant else 0
         self.info = ""
         self.ready_s = None
         deadline = time.time() + ready_timeout
@@ -56,6 +65,8 @@ class Engine:
             if line.startswith("READY"):
                 self.ready_s = time.time() - self.t_start
                 self._dog.cancel()
+                if self._sleep_after_ready:
+                    time.sleep(self._sleep_after_ready)
                 break
             if line.startswith("ERR"):
                 self.close()
