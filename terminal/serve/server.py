@@ -3973,7 +3973,7 @@ def drafting_vram_mib(cfg: dict, backend: str | None, archs) -> float | None:
     try:
         gl = gpu_list(cfg)
         arch = str((list(archs or [""]) or [""])[0]).lower()
-        if len(gl) > 1 or arch in HIP_IGPU_ARCHS or arch == "sm_121":
+        if len(gl) > 1 or arch in HIP_IGPU_ARCHS or arch in ("sm_121", "sm_110"):   # the Spark's GB10 and the Thor's sm_110: one memory, no separate VRAM to read
             return None
         if backend == "sycl":                                # Intel Arc: an iGPU that shares the computer's memory counts as "not known" (Auto then starts plain, qwen4_fit.mtp_auto_off_build)
             from serve.telemetry import gpu_reader

@@ -1,0 +1,38 @@
+{
+ "kind": "long-prompt probe (not standard-v1)",
+ "url": "http://127.0.0.1:8099",
+ "model": "hy4-flash-sq-64",
+ "reasoning_effort": "no_think",
+ "context_configured": 262144,
+ "temperature": 0,
+ "max_tokens": 128,
+ "method": "streamed chat completion; TTFT from the first content chunk; prompt tokens from the engine's usage record; prompt length built by characters, so the token count is what the engine reports back",
+ "cells": [
+  {
+   "cell": "prompt-4k",
+   "requested_prompt_tokens": 4000,
+   "prompt_tokens_observed": 3349,
+   "ttft_s": 10.43,
+   "ttft_min_max_s": [
+    10.42,
+    10.52
+   ],
+   "decode_tps": 18.69,
+   "prompt_tps": 321.1,
+   "n": 3
+  },
+  {
+   "cell": "prompt-16k",
+   "requested_prompt_tokens": 16000,
+   "prompt_tokens_observed": 13609,
+   "ttft_s": 41.75,
+   "ttft_min_max_s": [
+    41.73,
+    41.78
+   ],
+   "decode_tps": 19.01,
+   "prompt_tps": 326.0,
+   "n": 3
+  }
+ ]
+}

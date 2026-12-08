@@ -1,0 +1,128 @@
+no MMQ in this build: the pairs are judged by the no-MMQ rule (the int8 model and its ceiling)
+Q6_K + Q8_0 - reference part: 256 tokens, 64 experts, rows per expert: max 230, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 1.406e-04  worst 3.883e-03;  the model vs FP32: rel RMS 1.604e-02  worst 2.790e-02
+  fused vs FP32 reference: rel RMS 1.604e-02  worst row max rel 2.790e-02
+Q6_K + Q8_0 - reference part: 33 tokens, 16 experts, rows per expert: max 31, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 8.993e-05  worst 1.168e-03;  the model vs FP32: rel RMS 1.580e-02  worst 2.491e-02
+  fused vs FP32 reference: rel RMS 1.580e-02  worst row max rel 2.491e-02
+Q6_K + Q8_0 - reference part: 1 tokens, 16 experts, rows per expert: max 1, experts without rows 8
+  fused vs the int8-rounded model: rel RMS 2.348e-07  worst 3.241e-07;  the model vs FP32: rel RMS 1.263e-02  worst 2.015e-02
+  fused vs FP32 reference: rel RMS 1.263e-02  worst row max rel 2.015e-02
+Q6_K + Q8_0 - reference part: 130 tokens, 32 experts, rows per expert: max 118, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 2.667e-04  worst 3.933e-03;  the model vs FP32: rel RMS 1.619e-02  worst 2.835e-02
+  fused vs FP32 reference: rel RMS 1.619e-02  worst row max rel 2.835e-02
+Q6_K + Q8_0 - reference part: 517 tokens, 32 experts, rows per expert: max 469, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 5.663e-05  worst 1.036e-03;  the model vs FP32: rel RMS 1.611e-02  worst 3.013e-02
+  fused vs FP32 reference: rel RMS 1.611e-02  worst row max rel 3.013e-02
+  fused output bits hash 58651eee4b1a5d6e
+Q6_K + Q8_0 - timing part: 2048 tokens x top 8 over 256 experts, one layer: fused 13.925 ms (min 13.894); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.634e-02 worst 2.319e-02; fused vs the int8 model 6.866e-05 / 5.918e-04; the model vs FP32 1.634e-02 / 2.319e-02
+  fused output bits hash 0d2cd891cce08720
+Q6_K + Q8_0 - timing part: 8192 tokens x top 8 over 256 experts, one layer: fused 45.736 ms (min 45.634); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.612e-02 worst 2.320e-02; fused vs the int8 model 3.194e-04 / 2.652e-03; the model vs FP32 1.612e-02 / 2.320e-02
+Q8_0 / Q8_0 - reference part: 256 tokens, 64 experts, rows per expert: max 232, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 4.686e-05  worst 9.677e-04;  the model vs FP32: rel RMS 1.589e-02  worst 2.617e-02
+  fused vs FP32 reference: rel RMS 1.589e-02  worst row max rel 2.617e-02
+Q8_0 / Q8_0 - reference part: 33 tokens, 16 experts, rows per expert: max 33, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 7.852e-05  worst 1.121e-03;  the model vs FP32: rel RMS 1.597e-02  worst 2.528e-02
+  fused vs FP32 reference: rel RMS 1.597e-02  worst row max rel 2.528e-02
+Q8_0 / Q8_0 - reference part: 1 tokens, 16 experts, rows per expert: max 1, experts without rows 8
+  fused vs the int8-rounded model: rel RMS 2.321e-07  worst 3.296e-07;  the model vs FP32: rel RMS 1.532e-02  worst 1.891e-02
+  fused vs FP32 reference: rel RMS 1.532e-02  worst row max rel 1.891e-02
+Q8_0 / Q8_0 - reference part: 130 tokens, 32 experts, rows per expert: max 118, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 2.044e-04  worst 4.281e-03;  the model vs FP32: rel RMS 1.582e-02  worst 2.633e-02
+  fused vs FP32 reference: rel RMS 1.582e-02  worst row max rel 2.633e-02
+Q8_0 / Q8_0 - reference part: 517 tokens, 32 experts, rows per expert: max 472, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 1.596e-04  worst 3.934e-03;  the model vs FP32: rel RMS 1.592e-02  worst 3.007e-02
+  fused vs FP32 reference: rel RMS 1.592e-02  worst row max rel 3.007e-02
+  fused output bits hash c10d6f1f7c8c7534
+Q8_0 / Q8_0 - timing part: 2048 tokens x top 8 over 256 experts, one layer: fused 10.944 ms (min 10.902); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.590e-02 worst 2.418e-02; fused vs the int8 model 1.020e-04 / 1.084e-03; the model vs FP32 1.590e-02 / 2.418e-02
+  fused output bits hash d39d44bc579c9695
+Q8_0 / Q8_0 - timing part: 8192 tokens x top 8 over 256 experts, one layer: fused 47.991 ms (min 47.801); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.623e-02 worst 2.488e-02; fused vs the int8 model 9.898e-05 / 1.083e-03; the model vs FP32 1.623e-02 / 2.488e-02
+Q4_K / Q5_K - reference part: 256 tokens, 64 experts, rows per expert: max 231, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 2.533e-06  worst 1.078e-03;  the model vs FP32: rel RMS 9.004e-03  worst 1.318e-01
+  fused vs FP32 reference: rel RMS 9.004e-03  worst row max rel 1.318e-01
+Q4_K / Q5_K - reference part: 33 tokens, 16 experts, rows per expert: max 31, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 2.221e-06  worst 1.206e-03;  the model vs FP32: rel RMS 1.540e-02  worst 8.134e-02
+  fused vs FP32 reference: rel RMS 1.540e-02  worst row max rel 8.019e-02
+Q4_K / Q5_K - reference part: 1 tokens, 16 experts, rows per expert: max 1, experts without rows 8
+  fused vs the int8-rounded model: rel RMS 1.251e-07  worst 2.962e-07;  the model vs FP32: rel RMS 2.154e-03  worst 6.055e-03
+  fused vs FP32 reference: rel RMS 2.154e-03  worst row max rel 6.055e-03
+Q4_K / Q5_K - reference part: 130 tokens, 32 experts, rows per expert: max 119, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 1.117e-05  worst 1.251e-03;  the model vs FP32: rel RMS 1.195e-02  worst 1.298e-01
+  fused vs FP32 reference: rel RMS 1.195e-02  worst row max rel 1.298e-01
+Q4_K / Q5_K - reference part: 517 tokens, 32 experts, rows per expert: max 478, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 1.838e-05  worst 1.919e-03;  the model vs FP32: rel RMS 1.182e-02  worst 1.344e-01
+  fused vs FP32 reference: rel RMS 1.182e-02  worst row max rel 1.344e-01
+  fused output bits hash eb320466a19711c2
+Q4_K / Q5_K - timing part: 2048 tokens x top 8 over 256 experts, one layer: fused 11.087 ms (min 11.062); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 7.568e-03 worst 1.219e-01; fused vs the int8 model 4.538e-06 / 2.265e-03; the model vs FP32 7.568e-03 / 1.219e-01
+  fused output bits hash 9a5a60bc661d4f0b
+Q4_K / Q5_K - timing part: 8192 tokens x top 8 over 256 experts, one layer: fused 38.882 ms (min 38.844); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 9.670e-03 worst 1.206e-01; fused vs the int8 model 1.258e-07 / 6.813e-07; the model vs FP32 9.670e-03 / 1.206e-01
+Q4_K / Q6_K - reference part: 256 tokens, 64 experts, rows per expert: max 236, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 4.182e-05  worst 2.083e-03;  the model vs FP32: rel RMS 1.314e-02  worst 6.421e-02
+  fused vs FP32 reference: rel RMS 1.314e-02  worst row max rel 6.421e-02
+Q4_K / Q6_K - reference part: 33 tokens, 16 experts, rows per expert: max 33, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 4.278e-05  worst 1.192e-03;  the model vs FP32: rel RMS 1.589e-02  worst 4.842e-02
+  fused vs FP32 reference: rel RMS 1.589e-02  worst row max rel 4.842e-02
+Q4_K / Q6_K - reference part: 1 tokens, 16 experts, rows per expert: max 1, experts without rows 8
+  fused vs the int8-rounded model: rel RMS 2.342e-07  worst 3.558e-07;  the model vs FP32: rel RMS 1.775e-02  worst 1.986e-02
+  fused vs FP32 reference: rel RMS 1.775e-02  worst row max rel 1.986e-02
+Q4_K / Q6_K - reference part: 130 tokens, 32 experts, rows per expert: max 118, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 2.712e-05  worst 7.893e-04;  the model vs FP32: rel RMS 1.845e-02  worst 5.335e-02
+  fused vs FP32 reference: rel RMS 1.845e-02  worst row max rel 5.335e-02
+Q4_K / Q6_K - reference part: 517 tokens, 32 experts, rows per expert: max 470, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 5.696e-05  worst 5.797e-03;  the model vs FP32: rel RMS 1.502e-02  worst 6.912e-02
+  fused vs FP32 reference: rel RMS 1.502e-02  worst row max rel 6.912e-02
+  fused output bits hash 25b758ffaae44b5c
+Q4_K / Q6_K - timing part: 2048 tokens x top 8 over 256 experts, one layer: fused 11.653 ms (min 11.614); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.535e-02 worst 3.435e-02; fused vs the int8 model 2.798e-07 / 8.469e-07; the model vs FP32 1.535e-02 / 3.435e-02
+  fused output bits hash cdb662668356cf8f
+Q4_K / Q6_K - timing part: 8192 tokens x top 8 over 256 experts, one layer: fused 42.424 ms (min 42.365); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.495e-02 worst 3.515e-02; fused vs the int8 model 2.780e-07 / 7.000e-07; the model vs FP32 1.495e-02 / 3.515e-02
+Q5_K / Q6_K - reference part: 256 tokens, 64 experts, rows per expert: max 227, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 6.313e-05  worst 4.487e-03;  the model vs FP32: rel RMS 1.331e-02  worst 9.043e-02
+  fused vs FP32 reference: rel RMS 1.331e-02  worst row max rel 9.043e-02
+Q5_K / Q6_K - reference part: 33 tokens, 16 experts, rows per expert: max 33, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 3.213e-05  worst 8.568e-04;  the model vs FP32: rel RMS 8.442e-03  worst 7.392e-02
+  fused vs FP32 reference: rel RMS 8.442e-03  worst row max rel 7.392e-02
+Q5_K / Q6_K - reference part: 1 tokens, 16 experts, rows per expert: max 1, experts without rows 8
+  fused vs the int8-rounded model: rel RMS 2.734e-07  worst 4.157e-07;  the model vs FP32: rel RMS 1.410e-02  worst 1.866e-02
+  fused vs FP32 reference: rel RMS 1.410e-02  worst row max rel 1.866e-02
+Q5_K / Q6_K - reference part: 130 tokens, 32 experts, rows per expert: max 120, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 5.171e-05  worst 1.889e-03;  the model vs FP32: rel RMS 1.290e-02  worst 6.158e-02
+  fused vs FP32 reference: rel RMS 1.290e-02  worst row max rel 6.158e-02
+Q5_K / Q6_K - reference part: 517 tokens, 32 experts, rows per expert: max 473, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 3.011e-05  worst 1.635e-03;  the model vs FP32: rel RMS 1.406e-02  worst 8.647e-02
+  fused vs FP32 reference: rel RMS 1.406e-02  worst row max rel 8.647e-02
+  fused output bits hash c78a8131115c4671
+Q5_K / Q6_K - timing part: 2048 tokens x top 8 over 256 experts, one layer: fused 12.822 ms (min 12.778); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.444e-02 worst 3.710e-02; fused vs the int8 model 2.684e-07 / 7.414e-07; the model vs FP32 1.444e-02 / 3.710e-02
+  fused output bits hash 6106f845beab0f99
+Q5_K / Q6_K - timing part: 8192 tokens x top 8 over 256 experts, one layer: fused 50.480 ms (min 50.421); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.448e-02 worst 4.228e-02; fused vs the int8 model 3.060e-07 / 6.664e-07; the model vs FP32 1.448e-02 / 4.228e-02
+Q5_K / Q5_K - reference part: 256 tokens, 64 experts, rows per expert: max 229, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 6.470e-06  worst 1.035e-03;  the model vs FP32: rel RMS 1.137e-02  worst 1.497e-01
+  fused vs FP32 reference: rel RMS 1.137e-02  worst row max rel 1.497e-01
+Q5_K / Q5_K - reference part: 33 tokens, 16 experts, rows per expert: max 33, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 5.225e-06  worst 2.038e-03;  the model vs FP32: rel RMS 1.003e-02  worst 1.193e-01
+  fused vs FP32 reference: rel RMS 1.003e-02  worst row max rel 1.193e-01
+Q5_K / Q5_K - reference part: 1 tokens, 16 experts, rows per expert: max 1, experts without rows 8
+  fused vs the int8-rounded model: rel RMS 1.505e-07  worst 3.170e-07;  the model vs FP32: rel RMS 1.780e-02  worst 2.612e-02
+  fused vs FP32 reference: rel RMS 1.780e-02  worst row max rel 2.612e-02
+Q5_K / Q5_K - reference part: 130 tokens, 32 experts, rows per expert: max 117, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 4.163e-05  worst 1.324e-03;  the model vs FP32: rel RMS 1.451e-02  worst 1.340e-01
+  fused vs FP32 reference: rel RMS 1.452e-02  worst row max rel 1.340e-01
+Q5_K / Q5_K - reference part: 517 tokens, 32 experts, rows per expert: max 469, experts without rows 4
+  fused vs the int8-rounded model: rel RMS 4.939e-06  worst 1.139e-03;  the model vs FP32: rel RMS 1.195e-02  worst 1.512e-01
+  fused vs FP32 reference: rel RMS 1.195e-02  worst row max rel 1.512e-01
+  fused output bits hash dec878ba9948d7a6
+Q5_K / Q5_K - timing part: 2048 tokens x top 8 over 256 experts, one layer: fused 12.699 ms (min 12.664); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 6.578e-03 worst 9.114e-02; fused vs the int8 model 1.513e-07 / 6.145e-07; the model vs FP32 6.578e-03 / 9.114e-02
+  fused output bits hash a50cd8e4efbe2acb
+Q5_K / Q5_K - timing part: 8192 tokens x top 8 over 256 experts, one layer: fused 46.578 ms (min 46.517); no MMQ for this pair
+  sample of 96 pairs vs FP32 reference: MMQ rel RMS 0.000e+00 worst 0.000e+00, fused rel RMS 1.092e-02 worst 9.209e-02; fused vs the int8 model 1.219e-07 / 7.316e-07; the model vs FP32 1.092e-02 / 9.209e-02
+prefill fused MoE (Qwen3.6 shape) parity passed

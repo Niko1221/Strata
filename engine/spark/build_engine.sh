@@ -1,22 +1,37 @@
 #!/bin/sh
-# Build the Strata CUDA engine for an NVIDIA DGX Spark (GB10, sm_121, arm64 Linux) into a ready-made engine folder.
+# Build the Strata CUDA engine for an arm64 NVIDIA Linux computer - an NVIDIA DGX Spark (GB10, sm_121) or a Jetson AGX
+# Thor (sm_110) - into a ready-made engine folder.
 #
-# Runs on arm64 Linux with a CUDA 13 toolkit (13.0 is the release toolkit), on the Spark itself.
+# Runs on arm64 Linux with a CUDA 13 toolkit (13.0 is the release toolkit), on the machine itself.
 #
 #   engine/spark/build_engine.sh                    # engine + picture reader -> ./out-spark/engine
 #   BUILD_VISION=0 engine/spark/build_engine.sh     # text only (faster)
 #   ARCHS="121" OUT=/tmp/eng JOBS=8 engine/spark/build_engine.sh
+#   ARCHS="121;110" engine/spark/build_engine.sh    # machine code for the Spark and the Thor in one binary (the release shape)
 #   SHAPE=q4_lite engine/spark/build_engine.sh      # the engine of a model shape (tools/packaging/shape_build.sh)
 #   STRATA_CMAKE_EXTRA="-DSTRATA_GEOMETRY_FILE=/abs/path/geometry.hpp"   more configure arguments for the engine build
 #
-# The result is the folder setup.py keeps a ready-made engine in: copy it to Strata/engine on the Spark and run
+# Without ARCHS the card in this computer is asked for (nvidia-smi's compute capability): a Spark answers 12.1 and gets
+# 121, a Jetson AGX Thor answers 11.0 and gets 110; with no answer 121 stays the default.  The last name in ARCHS also
+# carries the PTX (compute_XXX), as before.
+#
+# The result is the folder setup.py keeps a ready-made engine in: copy it to Strata/engine on the Spark or the Thor and run
 # ./setup.sh there (docs/DGX_SPARK_LINUX.md).  tools/packaging/build_cuda_linux_aarch64.sh runs this and then makes the engine
 # package for the signed feed.  The flags are tools/packaging/build_cuda_linux.sh's (the release build), for arm64:
 # STRATA_PORTABLE makes ggml-cpu a baseline Armv8.2 build (dotprod + fp16 + i8mm, what a Grace CPU has) instead of the build
 # host's, and both programs find the CUDA libraries beside themselves ($ORIGIN), never the toolkit they were built with.
 set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd -P)
-archs=${ARCHS:-121}
+archs=${ARCHS:-}
+if [ -z "$archs" ]; then
+  # the card in this computer: a DGX Spark answers 12.1 (sm_121), a Jetson AGX Thor 11.0 (sm_110); no answer keeps 121, the old default
+  cc=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader,nounits 2>/dev/null | head -1)
+  case "$cc" in
+    11.0) archs=110 ;;
+    12.1) archs=121 ;;
+    *)    archs=121 ;;
+  esac
+fi
 out=${OUT:-$repo/out-spark/engine}
 build=${BUILD:-$repo/build-spark}
 vision_dir=${BUILD_VISION_DIR:-$repo/build-vision-spark}
@@ -26,7 +41,7 @@ cmake=${CMAKE:-cmake}
 
 case "$(uname -s)-$(uname -m)" in
   Linux-aarch64|Linux-arm64) ;;
-  *) echo "build_engine.sh: this builds on arm64 Linux (the DGX Spark)" >&2; exit 2 ;;
+  *) echo "build_engine.sh: this builds on arm64 Linux (a DGX Spark or a Jetson AGX Thor)" >&2; exit 2 ;;
 esac
 # DGX OS keeps the toolkit outside PATH for a plain user; the release build's toolkit is 13.0
 if ! command -v nvcc >/dev/null 2>&1 && [ -x /usr/local/cuda/bin/nvcc ]; then
@@ -78,6 +93,15 @@ fi
 
 if [ "${BUILD_VISION:-1}" = 1 ]; then
   # strata-vision is Strata's own reader (terminal/tools/vision/own): no llama.cpp source
+  # The reader moved from tools/vision to terminal/tools/vision in the 0.2.16 layout move. A
+  # $vision_dir left behind by an older checkout carries a cache naming the old source, and cmake
+  # stops with "does not match the source used to generate cache" - which names no path the operator
+  # can guess at. Start that directory over instead of failing the whole engine package.
+  if [ -f "$vision_dir/CMakeCache.txt" ] &&
+     ! grep -qx "CMAKE_HOME_DIRECTORY:INTERNAL=$repo/terminal/tools/vision" "$vision_dir/CMakeCache.txt"; then
+    echo "build_engine.sh: $vision_dir holds a cache for a different source (the reader lives in terminal/tools/vision now); starting it over" >&2
+    rm -rf "$vision_dir"
+  fi
   "$cmake" -G Ninja -S terminal/tools/vision -B "$vision_dir" -DCMAKE_BUILD_TYPE=Release \
       -DSTRATA_VISION_CUDA=ON -DSTRATA_PORTABLE=ON \
       "-DCMAKE_CUDA_ARCHITECTURES=${real};${last}-virtual" $sym_cmake

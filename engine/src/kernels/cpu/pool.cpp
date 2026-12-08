@@ -117,6 +117,29 @@ HostCore host_core_setting() { return (HostCore) g_host_core.load(); }
 
 namespace {
 std::vector<int> g_pool_cores;   // --pool-cores: set once at start-up, before the pool exists
+
+#if defined(__linux__)
+// A CPU's physical core on Linux, as one number: the lowest CPU id in the core's own sibling list (`core_cpus_list`,
+// `thread_siblings_list` on older kernels).  `core_id` alone is NOT a physical-core key on SoCs that number cores by
+// cluster: on NVIDIA Thor every core of the package reports `core_id` 0 (each in its own `cluster_id`), so the
+// (package, core_id) key merged all 14 of them into one physical core and the pool started one worker.  The sibling
+// list is what names SMT siblings, on x86 and arm64 alike, and its first id is stable per core.  -1 when sysfs has
+// neither file, so the caller keeps the old `core_id`.  (The same fix as PR #7028 by @2b-rs, reported for DRIVE AGX
+// Thor; #4559 measured it on a Jetson AGX Thor developer kit, where all 14 cores read core_id=0.)
+long linux_core_key(int cpu) {
+    for (const char* what : {"core_cpus_list", "thread_siblings_list"}) {
+        char path[112];
+        std::snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/topology/%s", cpu, what);
+        if (std::FILE* f = std::fopen(path, "r")) {
+            long first = -1;
+            const int got = std::fscanf(f, "%ld", &first);
+            std::fclose(f);
+            if (got == 1 && first >= 0) return first;
+        }
+    }
+    return -1;
+}
+#endif
 }  // namespace
 void set_pool_cores(const std::vector<int>& cpus) { g_pool_cores = cpus; }
 const std::vector<int>& pool_cores_setting() { return g_pool_cores; }
@@ -160,7 +183,8 @@ std::vector<LogicalCpuInfo> logical_cpu_layout() {
         return v;
     };
     for (int cpu : allowed) {
-        const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
+        const long pkg = read(cpu, "physical_package_id");
+        const long sib = linux_core_key(cpu), core = sib >= 0 ? sib : read(cpu, "core_id");
         out.push_back({cpu, pkg >= 0 && core >= 0 ? pkg * 1000000 + core : -1});
     }
 #else
@@ -255,7 +279,8 @@ static void fill_plan_fields(CpuTopology& topo, bool skip_first) {
     };
     bool known = !topo.worker_cores.empty() || topo.host_core >= 0;
     auto pkg_of = [&](int cpu) {
-        const long pkg = read(cpu, "physical_package_id"), core = read(cpu, "core_id");
+        const long pkg = read(cpu, "physical_package_id"), sib = linux_core_key(cpu);
+        const long core = sib >= 0 ? sib : read(cpu, "core_id");
         if (pkg < 0 || core < 0) known = false;
         return (int) pkg;
     };
@@ -543,7 +568,8 @@ static CpuTopology detect_cpu_topology_impl(bool skip_first, PoolAffinity affini
         CoreLinux cl;
         cl.cpu = cpu;
         cl.pkg = topo_read(cpu, "physical_package_id");
-        cl.core = topo_read(cpu, "core_id");
+        cl.core = linux_core_key(cpu);                      // the core's first sibling: unique also where core_id repeats (Thor, #4559)
+        if (cl.core < 0) cl.core = topo_read(cpu, "core_id");
         cl.cap = cap_read(cpu);
         if (cl.cap > 0) {
             max_cap = (std::max)(max_cap, cl.cap);

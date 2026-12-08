@@ -1,0 +1,345 @@
+[
+ {
+  "arm_id": "q4_spec0",
+  "model": "qwen4-35B-A3B-Compact",
+  "spec": "--spec 0: the sidecar still loads, nothing is speculated",
+  "engine_args": [
+   "--model",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact.strata",
+   "--ple-gguf",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+   "--max-ctx",
+   "262144",
+   "--kv",
+   "int8",
+   "--vision",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Vision.strata",
+   "--spec",
+   "0"
+  ],
+  "env_extra": {},
+  "drafting": "off",
+  "qwen4_mtp_mode": null,
+  "free_gib_before": 68.1,
+  "suite": [
+   "--suite",
+   "serving-smoke",
+   "--concurrency",
+   "1",
+   "--request-timeout",
+   "300"
+  ],
+  "healthy_after_s": 15.0,
+  "bench_rc": 0,
+  "bench_tail": [
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "serial: 2/2 requests  p95 TTFT 0.4051 s  p95 latency 1.1283 s  output 29.02 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "mixed: 1/1 requests  p95 TTFT 0.4003 s  p95 latency 1.0894 s  output 29.321 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "Evidence: /home/sedanrobot2/strata-thor-work/docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/longprompt/arms/q4_spec0/results.json"
+  ],
+  "status": "ok",
+  "sweep_rc": 0,
+  "sweep_tail": [
+   "target=  4096 obs=  3565 ttft=   3.41s prompt=1045.6 tok/s decode=45.12 tok/s err=0",
+   "target= 32768 obs= 28532 ttft=  27.27s prompt=1046.4 tok/s decode=44.68 tok/s err=0",
+   "target=131072 obs=114089 ttft= 114.26s prompt= 998.5 tok/s decode=43.14 tok/s err=0",
+   "target=248000 obs=215851 ttft= 225.34s prompt= 957.9 tok/s decode=43.02 tok/s err=0"
+  ]
+ },
+ {
+  "arm_id": "q4_mtp2",
+  "model": "qwen4-35B-A3B-Compact",
+  "spec": "MTP sidecar, --spec 2 (the shipped default)",
+  "engine_args": [
+   "--model",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact.strata",
+   "--ple-gguf",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+   "--max-ctx",
+   "262144",
+   "--kv",
+   "int8",
+   "--vision",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Vision.strata"
+  ],
+  "env_extra": {},
+  "drafting": "off",
+  "qwen4_mtp_mode": "auto",
+  "free_gib_before": 76.9,
+  "suite": [
+   "--suite",
+   "serving-smoke",
+   "--concurrency",
+   "1",
+   "--request-timeout",
+   "300"
+  ],
+  "healthy_after_s": 15.0,
+  "bench_rc": 0,
+  "bench_tail": [
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "serial: 2/2 requests  p95 TTFT 0.413 s  p95 latency 1.1035 s  output 29.391 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "mixed: 1/1 requests  p95 TTFT 0.4012 s  p95 latency 1.0847 s  output 28.944 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "Evidence: /home/sedanrobot2/strata-thor-work/docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/longprompt/arms/q4_mtp2/results.json"
+  ],
+  "status": "ok",
+  "sweep_rc": 0,
+  "sweep_tail": [
+   "target=  4096 obs=  3565 ttft=   4.09s prompt= 871.7 tok/s decode=50.32 tok/s err=0",
+   "target= 32768 obs= 28532 ttft=  33.43s prompt= 853.5 tok/s decode=43.02 tok/s err=0",
+   "target=131072 obs=114089 ttft=  140.0s prompt= 814.9 tok/s decode=44.31 tok/s err=0",
+   "target=248000 obs=215851 ttft= 276.54s prompt= 780.5 tok/s decode=43.36 tok/s err=0"
+  ]
+ },
+ {
+  "arm_id": "q4_mtp4",
+  "model": "qwen4-35B-A3B-Compact",
+  "spec": "MTP sidecar, --spec 4",
+  "engine_args": [
+   "--model",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Compact.strata",
+   "--ple-gguf",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-PLE-Q8_0.gguf",
+   "--max-ctx",
+   "262144",
+   "--kv",
+   "int8",
+   "--vision",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/qwen4-35b-a3b/Qwen4-35B-A3B-Vision.strata",
+   "--spec",
+   "4"
+  ],
+  "env_extra": {},
+  "drafting": "off",
+  "qwen4_mtp_mode": "auto",
+  "free_gib_before": 80.6,
+  "suite": [
+   "--suite",
+   "serving-smoke",
+   "--concurrency",
+   "1",
+   "--request-timeout",
+   "300"
+  ],
+  "healthy_after_s": 10.0,
+  "bench_rc": 0,
+  "bench_tail": [
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "serial: 2/2 requests  p95 TTFT 0.4047 s  p95 latency 1.0998 s  output 29.301 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "mixed: 1/1 requests  p95 TTFT 0.4172 s  p95 latency 1.1039 s  output 28.941 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "Evidence: /home/sedanrobot2/strata-thor-work/docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/longprompt/arms/q4_mtp4/results.json"
+  ],
+  "status": "ok",
+  "sweep_rc": 0,
+  "sweep_tail": [
+   "target=  4096 obs=  3565 ttft=    4.1s prompt= 869.2 tok/s decode=48.93 tok/s err=0",
+   "target= 32768 obs= 28532 ttft=  33.48s prompt= 852.1 tok/s decode=44.43 tok/s err=0",
+   "target=131072 obs=114089 ttft= 140.46s prompt= 812.2 tok/s decode=44.85 tok/s err=0",
+   "target=248000 obs=215851 ttft= 277.09s prompt= 779.0 tok/s decode=45.54 tok/s err=0"
+  ]
+ },
+ {
+  "arm_id": "hy4_off",
+  "model": "hy4-flash-sq-64",
+  "spec": "no drafter",
+  "engine_args": [
+   "--native",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/hy4-flash-sq-64/Hy4-Flash-SQ-64.strata",
+   "--max-context",
+   "262144",
+   "--chunk",
+   "1024",
+   "--vram-experts-gb",
+   "40",
+   "--ram-experts-gb",
+   "48",
+   "--no-engram"
+  ],
+  "env_extra": {},
+  "drafting": null,
+  "qwen4_mtp_mode": null,
+  "free_gib_before": 81.4,
+  "suite": [
+   "--suite",
+   "serving-smoke",
+   "--concurrency",
+   "1",
+   "--request-timeout",
+   "300"
+  ],
+  "healthy_after_s": 100.0,
+  "bench_rc": 0,
+  "bench_tail": [
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "serial: 2/2 requests  p95 TTFT 0.6137 s  p95 latency 1.7472 s  output 18.324 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "mixed: 1/1 requests  p95 TTFT 0.6053 s  p95 latency 1.6834 s  output 18.993 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "Evidence: /home/sedanrobot2/strata-thor-work/docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/longprompt/arms/hy4_off/results.json"
+  ],
+  "status": "ok",
+  "sweep_rc": 0,
+  "sweep_tail": [
+   "target=  4096 obs=  3466 ttft=  11.33s prompt= 306.0 tok/s decode=22.55 tok/s err=0",
+   "target= 32768 obs= 27748 ttft=  92.05s prompt= 301.5 tok/s decode=20.32 tok/s err=0",
+   "target=131072 obs=110960 ttft= 395.59s prompt= 280.5 tok/s decode= 19.7 tok/s err=0",
+   "target=248000 obs=209934 ttft= 812.34s prompt= 258.4 tok/s decode=18.35 tok/s err=0"
+  ]
+ },
+ {
+  "arm_id": "hy4_dfly2",
+  "model": "hy4-flash-sq-64",
+  "spec": "dfly2 drafter (the shipped default)",
+  "engine_args": [
+   "--native",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/hy4-flash-sq-64/Hy4-Flash-SQ-64.strata",
+   "--max-context",
+   "262144",
+   "--chunk",
+   "1024",
+   "--vram-experts-gb",
+   "40",
+   "--ram-experts-gb",
+   "48",
+   "--no-engram",
+   "--draft",
+   "dfly2"
+  ],
+  "env_extra": {},
+  "drafting": null,
+  "qwen4_mtp_mode": null,
+  "free_gib_before": 71.4,
+  "suite": [
+   "--suite",
+   "serving-smoke",
+   "--concurrency",
+   "1",
+   "--request-timeout",
+   "300"
+  ],
+  "healthy_after_s": 25.0,
+  "bench_rc": 0,
+  "bench_tail": [
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "serial: 2/2 requests  p95 TTFT 0.624 s  p95 latency 1.9175 s  output 18.148 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "mixed: 1/1 requests  p95 TTFT 0.6001 s  p95 latency 1.6764 s  output 19.074 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "Evidence: /home/sedanrobot2/strata-thor-work/docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/longprompt/arms/hy4_dfly2/results.json"
+  ],
+  "status": "ok",
+  "sweep_rc": 0,
+  "sweep_tail": [
+   "target=  4096 obs=  3466 ttft=  10.82s prompt= 320.2 tok/s decode=19.63 tok/s err=0",
+   "target= 32768 obs= 27748 ttft=  86.33s prompt= 321.4 tok/s decode=20.33 tok/s err=0",
+   "target=131072 obs=110960 ttft= 370.17s prompt= 299.8 tok/s decode=19.02 tok/s err=0",
+   "target=248000 obs=209934 ttft= 757.35s prompt= 277.2 tok/s decode=19.77 tok/s err=0"
+  ]
+ },
+ {
+  "arm_id": "iq_mtp4",
+  "model": "qwen3.8-flash-next-iq3_s",
+  "spec": "MTP draft layer, --spec 4 (the shipped default; engine 0.1.61)",
+  "engine_args": [
+   "--pack",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/packs/iq3_s",
+   "--native",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+   "--ple-gguf",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+   "--expert-profile",
+   "/home/sedanrobot2/.local/share/strata/terminal/0.1.65/data/expert-profile.bin",
+   "--prefill",
+   "auto",
+   "--max-context",
+   "131072",
+   "--kv",
+   "int8",
+   "--vision",
+   "--vram-reserve-mib",
+   "700",
+   "--expert-cache",
+   "4096",
+   "--ple-io",
+   "direct"
+  ],
+  "env_extra": {},
+  "drafting": "mtp",
+  "qwen4_mtp_mode": null,
+  "free_gib_before": 67.9,
+  "suite": [
+   "--suite",
+   "serving-smoke",
+   "--concurrency",
+   "1",
+   "--request-timeout",
+   "300"
+  ],
+  "healthy_after_s": null,
+  "status": "engine_did_not_start",
+  "engine_tail": "on by default (STRATA_SM110_PERF=0 turns them off, as does STRATA_DEFAULTS=026; a switch you set is kept): SPEC_COST HC_Q8 PF_FUSED HC_UPMIX SIDE_MIXER\nstrata generate: NVIDIA: --prefill auto may take chunks up to 32768 (STRATA_NV_CHUNK=0 keeps 8192, =16 keeps 16384)\nstrata generate: memory guard: limit 122.8 GiB (source: meminfo), current 56.0 GiB, reclaimable cache credited 0.0 GiB; available 66.8 GiB (MemAvailable 66.8 GiB), floor 2560 MiB\nstrata generate: PCIe probe: 132.4 GB/s host->device (best of 132.4 132.3 132.3 132.3) -> pcie_frac 0.55 (default 0.55)\nstrata generate: CPU expert kernels: the Strata quant layer (NEON)\nstrata generate: /home/sedanrobot2/.local/share/strata/Strata-data/packs/iq3_s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) and --prefill CHUNK\n"
+ },
+ {
+  "arm_id": "iq_df2",
+  "model": "qwen3.8-flash-next-iq3_s",
+  "spec": "DFlash2 drafter, tuned pack (serve picks --spec 6 --draft-conf 0.35; engine 0.1.61)",
+  "engine_args": [
+   "--pack",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/packs/iq3_s",
+   "--native",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf",
+   "--ple-gguf",
+   "/home/sedanrobot2/.local/share/strata/Strata-data/models/IQ3_S/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
+   "--expert-profile",
+   "/home/sedanrobot2/.local/share/strata/terminal/0.1.65/data/expert-profile.bin",
+   "--prefill",
+   "auto",
+   "--max-context",
+   "131072",
+   "--kv",
+   "int8",
+   "--vision",
+   "--vram-reserve-mib",
+   "700",
+   "--expert-cache",
+   "4096",
+   "--ple-io",
+   "direct"
+  ],
+  "env_extra": {},
+  "drafting": "dflash2",
+  "qwen4_mtp_mode": null,
+  "free_gib_before": 67.9,
+  "suite": [
+   "--suite",
+   "serving-smoke",
+   "--concurrency",
+   "1",
+   "--request-timeout",
+   "300"
+  ],
+  "healthy_after_s": 90.0,
+  "bench_rc": 0,
+  "bench_tail": [
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "serial: 2/2 requests  p95 TTFT 0.3243 s  p95 latency 1.7675 s  output 19.817 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "mixed: 1/1 requests  p95 TTFT 0.2677 s  p95 latency 1.2328 s  output 25.939 tok/s",
+   "  peak active 1  occupied --  engine waiting --  queued 0  groups --",
+   "Evidence: /home/sedanrobot2/strata-thor-work/docs/bench-results/2026-12-08-community-jetson-thor-sm110-accel/longprompt/arms/iq_df2/results.json"
+  ],
+  "status": "ok",
+  "sweep_rc": 0,
+  "sweep_tail": [
+   "target=  4096 obs=  3595 ttft=   4.29s prompt= 838.0 tok/s decode=22.75 tok/s err=0",
+   "target= 32768 obs= 28562 ttft=  24.95s prompt=1144.9 tok/s decode=29.07 tok/s err=0",
+   "target=110000 obs= 95796 ttft=  83.28s prompt=1150.3 tok/s decode=28.98 tok/s err=0"
+  ]
+ }
+]
