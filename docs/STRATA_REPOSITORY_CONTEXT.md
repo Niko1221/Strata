@@ -178,3 +178,24 @@ A read-only probe against the current x1-370 trace index established:
 The provenance-cardinality case captures this distinction. These counts are
 a dated observation, not hard-coded expected output; future runs must derive
 them from the returned nodes and receipts.
+
+## Structured no-anchor behavior
+
+The x1 bridge now maps the specific Rust outcome
+"no native trace anchor available for automatic seed" into a typed
+repository-adaptive-context.v1 result with retrieval_status=no_native_trace_anchor.
+The result carries the requested literals, zero returned traversal nodes,
+unknown page counts, explicit archive/identity/causality limitations, and a
+note that absence of a seed is not proof of absent history. Unknown page
+counts remain null rather than being fabricated as zero.
+
+The MCP adapter and Strata graph-agent compact result preserve this status
+and note. Qwen4 can now distinguish an empty/held seed attempt from a broken
+bridge or an unavailable service. The positive docs/deployment_runbook.md
+retrieval remains unchanged: one page, eight nodes and six native trace
+anchors. The negative runtime_provider.py path now returns the typed
+no-anchor result instead of a generic tool failure.
+
+The x1 bridge's focused tests pass 2/2. The combined Strata graph-agent and
+benchmark suite passes 23/23. These are protocol and retrieval checks only;
+no live Qwen4 inference benchmark has been run while X-Wing is busy.

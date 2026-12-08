@@ -112,6 +112,9 @@ def compact_context(result: object) -> str:
                       "properties": selected, "path": path})
     summary = {
         "schema": "strata-repository-context-tool-result.v1",
+        "retrieval_status": result.get("retrieval_status", "retrieved"),
+        "requested_literals": result.get("requested_literals", []),
+        "retrieval_note": result.get("note"),
         "resolved_seed": result.get("resolved_seed"),
         "collection_provenance": {
             "independent_host_attestation_verified": (result.get("collection_provenance") or {}).get("independent_host_attestation_verified", False),
@@ -294,6 +297,7 @@ def run_agent(prompt: str, *, base_url: str = DEFAULT_BASE, model: str | None = 
                 nodes = traversal.get("nodes") or []
                 tool_events.append({
                     "tool": "repository_context",
+                    "retrieval_status": result.get("retrieval_status", "retrieved"),
                     "literals": validated["literals"],
                     "profile": validated["profile"],
                     "page_budget": validated["page_budget"],

@@ -32,6 +32,23 @@ def graph_result():
     }
 
 
+def no_anchor_result():
+    result = graph_result()
+    result["resolved_seed"] = None
+    result["retrieval_status"] = "no_native_trace_anchor"
+    result["requested_literals"] = ["hermes_cli/runtime_provider.py"]
+    result["note"] = "No native trace anchor was available; this does not prove the archive is empty."
+    result["retrieval"] = {
+        "pages": None, "pending_literal_queues": None, "projection_modes": [],
+        "retrieval_queue_exhausted": False, "prefix_sha256": None,
+        "previous_prefix_verified": False,
+    }
+    result["traversal"]["returned_nodes"] = 0
+    result["traversal"]["frontier_count"] = 0
+    result["traversal"]["nodes"] = []
+    return result
+
+
 class GraphAgentTests(unittest.TestCase):
     def test_tool_args_are_bounded_and_reject_traversal(self):
         self.assertEqual(A.validate_tool_args({"literals": ["src/main.rs"]})["page_budget"], 4)
@@ -94,6 +111,41 @@ class GraphAgentTests(unittest.TestCase):
         tool_messages = [m for m in requests[1]["messages"] if m.get("role") == "tool"]
         self.assertEqual(tool_messages[0]["tool_call_id"], "call-1")
         self.assertIn("strata-repository-context-tool-result.v1", tool_messages[0]["content"])
+
+    def test_no_native_trace_anchor_is_delivered_as_explicit_incomplete_evidence(self):
+        value = json.loads(A.compact_context(no_anchor_result()))
+        self.assertEqual(value["retrieval_status"], "no_native_trace_anchor")
+        self.assertEqual(value["requested_literals"], ["hermes_cli/runtime_provider.py"])
+        self.assertIsNone(value["resolved_seed"])
+        self.assertIsNone(value["retrieval"]["pages"])
+        self.assertEqual(value["traversal"]["returned_nodes"], 0)
+        self.assertIn("does not prove", value["retrieval_note"])
+        self.assertFalse(value["archive_complete"])
+        self.assertFalse(value["verification_claims_supported"])
+
+    def test_agent_records_no_anchor_status_in_tool_event(self):
+        replies = [
+            {"choices": [{"finish_reason": "tool_calls", "message": {
+                "role": "assistant", "content": None, "tool_calls": [{
+                    "id": "no-anchor-call", "type": "function",
+                    "function": {"name": "repository_context",
+                                 "arguments": json.dumps({"literals": ["hermes_cli/runtime_provider.py"]})}
+                }]
+            }}]},
+            {"choices": [{"finish_reason": "stop", "message": {
+                "role": "assistant", "content": "No native trace anchor was found."
+            }}]},
+        ]
+        result = A.run_agent(
+            "Investigate hermes_cli/runtime_provider.py",
+            enable_repository_context=True, model="strata/test",
+            model_call=lambda body: replies.pop(0),
+            bridge_call=lambda args: no_anchor_result(),
+        )
+        self.assertEqual(result["answer"], "No native trace anchor was found.")
+        self.assertEqual(result["tool_events"][0]["retrieval_status"], "no_native_trace_anchor")
+        self.assertEqual(result["tool_events"][0]["nodes"], 0)
+        self.assertFalse(result["tool_events"][0]["archive_complete"])
 
     def test_live_api_preflight_refuses_busy_or_unknown_activity(self):
         def status(*args, **kwargs):
