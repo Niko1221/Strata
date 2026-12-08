@@ -320,6 +320,29 @@ class Verification(Base):
         self.assertEqual(r["files"][0]["matched_by"], "name_only")
         self.assertEqual(r["builds"][0]["model"], "UD-Q4_K_XL")         # the build is still recognised, by its name
 
+    def test_alternate_published_shard1_hash_is_accepted(self):
+        # Every Unsloth Qwen4 build registers its Dec-7 revision 9bf1758 shard 1 SHA-256 in `also`.
+        real_reg = model_scan.Registry()
+        for build in ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL"):
+            name = q4.gguf_files(build)["shard1"][0]
+            pin = next(p for p in real_reg.pins if p["name"] == name)
+            self.assertEqual(pin["also"], q4.gguf_shard1_also(build), build)
+            self.assertTrue(pin["also"], build)
+        iq4_name = q4.gguf_files("UD-IQ4_XS")["shard1"][0]
+        dec7 = bytearray(self.data)
+        dec7[-1] ^= 0x55
+        dec7_bytes = bytes(dec7)
+        dec7_sha = hashlib.sha256(dec7_bytes).hexdigest()
+        reg = scaled_registry({iq4_name: self.data})
+        for p in reg.pins:
+            if p["name"] == iq4_name:
+                p["also"] = (dec7_sha,)
+        self.put(iq4_name, dec7_bytes)
+        r = model_scan.scan(self.folder, verify="sha", registry=reg)
+        self.assertEqual(r["files"][0]["verified"], "yes")
+        self.assertEqual(r["files"][0]["build"], "UD-IQ4_XS")
+        self.assertFalse(any("not the published file" in prob for prob in r["problems"]))
+
     def test_unknown_file_is_not_pinned(self):
         self.put("something.gguf", gguf_bytes(arch="llama", tensors=(("token_embd.weight", 0),), extra=b"?"))
         r = model_scan.scan(self.folder, registry=scaled_registry({}))

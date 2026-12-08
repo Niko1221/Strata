@@ -794,6 +794,41 @@ class GgufBuild(unittest.TestCase):
             a = qwen4_family.gguf_engine_args(f"/f/{b}.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536)
             self.assertEqual([x for x in a if x != f"/f/{b}.gguf"], [x for x in qwen4_family.gguf_engine_args("/f/x.gguf", "/f/s2.gguf", pack="/p", profile="/f/prof", ctx=65536) if x != "/f/x.gguf"])
 
+    def test_unsloth_dec7_shard1_hashes_are_accepted(self):
+        """All 6 Unsloth Qwen4 builds accept their Dec-7 (9bf1758) shard 1 SHA-256 in setup without changing the pinned Dec-4 download."""
+        unsloth = tuple(b for b in qwen4_family.GGUF_BUILDS if b not in qwen4_family.GSQ_BUILDS)
+        self.assertEqual(set(qwen4_family.GGUF_SHARD1_ALSO), set(unsloth))
+        for b in unsloth:
+            also = qwen4_family.gguf_shard1_also(b)
+            self.assertEqual(len(also), 1, b)
+            self.assertTrue(re.fullmatch(r"[0-9a-f]{64}", also[0]), b)
+            self.assertNotEqual(also[0], qwen4_family.GGUF_QUANTS[b]["shard1"][2], b)
+        for b in qwen4_family.GSQ_BUILDS:
+            self.assertEqual(qwen4_family.gguf_shard1_also(b), (), b)
+
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            name = qwen4_family.GGUF_QUANTS["UD-IQ4_XS"]["shard1"][0]
+            dec4 = b"GGUF" + b"\x00" * 60
+            dec7 = b"GGUF" + b"\x01" * 60
+            dec4_sha = hashlib.sha256(dec4).hexdigest()
+            dec7_sha = hashlib.sha256(dec7).hexdigest()
+            dst = folder / name
+            dst.write_bytes(dec7)
+            row = dict(qwen4_family.GGUF_QUANTS["UD-IQ4_XS"], shard1=(name, len(dec7), dec4_sha))
+            said, warned = [], []
+            args = mock.Mock(gguf_dir=str(folder), gguf_file=None)
+            with mock.patch.dict(qwen4_family.GGUF_QUANTS, {"UD-IQ4_XS": row}), \
+                 mock.patch.dict(qwen4_family.GGUF_SHARD1_ALSO, {"UD-IQ4_XS": (dec7_sha,)}), \
+                 mock.patch.object(setup, "say", said.append), \
+                 mock.patch.object(setup, "warn", warned.append):
+                got = setup.qwen4_gguf_fetch(args, "shard1", folder, own=True, build="UD-IQ4_XS")
+            self.assertEqual(got, dst)
+            self.assertEqual(warned, [])
+            self.assertTrue(any("2026-12-07" in s for s in said), said)
+            self.assertFalse(any("ISTA-DASLab" in s for s in said), said)
+            self.assertIn(f"sha256 {dec7_sha}", setup.mark_text(dst) or "")
+
     def test_the_ple_shard_is_per_quant(self):
         """Unsloth's shard 2 is NOT one file: IQ4_NL (Q2-Q4), Q5_1 (Q5_K_*), Q8_0 (Q6_K*, Q8*): name, size and sha256 pinned per quant, the fit counts the bigger table."""
         want = {"UD-Q4_K_XL": "IQ4_NL", "UD-IQ4_XS": "IQ4_NL", "UD-IQ3_XXS": "IQ4_NL", "UD-Q5_K_XL": "Q5_1", "UD-Q6_K_XL": "Q8_0", "UD-Q8_K_XL": "Q8_0"}
