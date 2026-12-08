@@ -51,6 +51,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
             if (::stat((c + "/ink_common.glsl").c_str(), &st) == 0) { sh = c; break; }
         }
     }
+    fprintf(stderr, "[ink_vk] shader dir: %s\n", sh.c_str());
     auto read_all = [](const std::string& p, std::string& out) -> bool {
         FILE* f = std::fopen(p.c_str(), "rb");
         if (!f) return false;

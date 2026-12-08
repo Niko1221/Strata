@@ -1881,7 +1881,9 @@ int Context::compile_try(const std::vector<std::string>& files, const std::strin
     for (auto& f : files) {
         std::string path = f;
         if (path.rfind('/', 0) != 0 && !kernel_dir.empty()) path = kernel_dir + "/" + f;
-        std::string src = prelude + read_file(path);
+        const std::string body = read_file(path);
+        if (body.empty()) { *why = path + ": cannot read shader source"; return -1; }
+        std::string src = prelude + body;
         auto res = cc.CompileGlslToSpv(src, shaderc_compute_shader, path.c_str(), opts);
         if (res.GetCompilationStatus() != shaderc_compilation_status_success) {
             *why = path + ": " + res.GetErrorMessage();
@@ -1949,7 +1951,9 @@ int Context::compile_cat(const std::vector<std::string>& files, const std::strin
     for (auto& f : files) {
         std::string path = f;
         if (path.rfind('/', 0) != 0 && !kernel_dir.empty()) path = kernel_dir + "/" + f;
-        src += read_file(path);
+        const std::string body = read_file(path);
+        if (body.empty()) fatal("compile_cat", path + ": cannot read shader source");
+        src += body;
         last = f;
     }
     auto res = cc.CompileGlslToSpv(src, shaderc_compute_shader, last.c_str(), opts);
