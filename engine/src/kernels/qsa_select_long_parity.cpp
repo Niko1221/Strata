@@ -7,9 +7,11 @@
 // the new kernels run on any card (on compute capability 6.x they are the default).  STRATA_TOPK_MULTI_N=<n> fixes the
 // CTAs per query (the ctest "n3" case), otherwise one per 2,048 blocks of capacity.
 //
-//   scores: random pooled keys, queries and a dead key; nq 1..8 queries with their own n_bid (a decode window's
+//   scores: random pooled keys, queries and a dead key; nq 1..8 and 16 queries with their own n_bid (a decode window's
 //           consecutive positions, so tail blocks of 0..3 cells), n_bid 0 / 1 / 31 / 32 / 33 / 1000 / 70001 ...; the
 //           scores of every block 0..n_bid of every query are compared by memcmp (the tail block n_bid included).
+//           nq 16 is block_scores_dx_kernel<16> (56.6 KB of dynamic shared memory: the opt-in) on compute capability 7+;
+//           below that the call forwards to the plain kernel and the case compares it with itself.
 //   top-k:  scores that are random, all equal, 7 distinct values (many ties across CTAs, so the "first eq_budget cells
 //           at the threshold" rule is exercised) and random with a boosted tail block; contexts 1,000 (width equals
 //           n_kv: the identity) up to 524,288 cells; nq 1, 2, 5, 8, 16; capacity max_blocks = the largest context / 4 + 2.
@@ -192,7 +194,7 @@ int main(int argc, char** argv) {
 
     const k::QsaShapes s = k::qsa_real_shapes();
     std::mt19937 rng(20261026u);
-    for (int nq : {1, 2, 3, 5, 8})
+    for (int nq : {1, 2, 3, 5, 8, 16})
         for (int64_t nb : {(int64_t) 8, (int64_t) 31, (int64_t) 32, (int64_t) 33, (int64_t) 1000, (int64_t) 70001, (int64_t) 131072})
             check_scores(s, nq, nb, rng);
 

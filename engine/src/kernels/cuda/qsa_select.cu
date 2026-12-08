@@ -4362,11 +4362,21 @@ static bool scores_dx_launch(const float* pooled, const float* q_idx, const int3
     cudaGetDevice(&dev);
     int& occ = per_sm[dev & 63][NQ];
     if (occ == 0) {
-        if (smem > 49152) {
-            int max_smem = 0;
-            if (cudaDeviceGetAttribute(&max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) != cudaSuccess ||
-                (size_t) max_smem < smem ||
-                cudaFuncSetAttribute(block_scores_dx_kernel<NQ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) != cudaSuccess) {
+        // The 48 KB launch limit counts the kernel's static shared memory (s_nbid) too.  Past it the launch needs the
+        // opt-in, which a pre-Volta card does not keep: an sm_60 answers 65536 and accepts the cudaFuncSetAttribute,
+        // then fails the LAUNCH with "invalid argument" (fused_gr.cu) - so below cc 7 such an NQ is refused (occ -1).
+        cudaFuncAttributes fa{};
+        const bool fa_ok = cudaFuncGetAttributes(&fa, block_scores_dx_kernel<NQ>) == cudaSuccess;
+        const size_t total = smem + (fa_ok ? fa.sharedSizeBytes : 0);
+        const bool big = !fa_ok || total > 48 * 1024;
+        if (big) {
+            int cc = 0, optin = 0;
+            const bool ok = fa_ok && cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                            strata::cc_major_of(cc) >= 7 &&
+                            cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
+                            (size_t) optin >= total &&
+                            cudaFuncSetAttribute(block_scores_dx_kernel<NQ>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem) == cudaSuccess;
+            if (!ok) {
                 cudaGetLastError();
                 occ = -1;
             }
@@ -4374,7 +4384,7 @@ static bool scores_dx_launch(const float* pooled, const float* q_idx, const int3
         if (occ == 0 && (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, block_scores_dx_kernel<NQ>, DX_T, smem) !=
                              cudaSuccess || occ < 1)) {
             cudaGetLastError();
-            occ = 2;
+            occ = big ? -1 : 2;   // an opt-in launch whose occupancy cannot be read is not risked
         }
     }
     if (occ < 0) return false;
