@@ -92,7 +92,7 @@ test('the setting: default "show" is one constant; the choice is saved only once
   assert.match(chat, /shownToolCard\(t, grouped, hideFailedTools\)/);
   const settings = await readFile(new URL('../src/screens/Settings.tsx', import.meta.url), 'utf8');
   assert.match(settings, /label: 'Hide failed steps'[^\n]*<HideFailedToolsSetting \/>/);
-  for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he']) {
+  for (const lang of ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'tr']) {
     const catalog = JSON.parse(await readFile(new URL(`../src/locales/${lang}.json`, import.meta.url), 'utf8'));
     assert.ok(catalog.hideFailedToolsLabel && catalog.hideFailedToolsHint, `${lang} has both strings`);
   }

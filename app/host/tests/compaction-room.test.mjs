@@ -10,7 +10,7 @@ const load = async name => {
   const { code } = await transform(src(name), { loader: 'ts', format: 'esm' });
   return import(`data:text/javascript;base64,${Buffer.from(code).toString('base64')}`);
 };
-const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he'];
+const LANGS = ['en', 'zh', 'ja', 'de', 'es', 'ru', 'pt', 'ko', 'fr', 'he', 'tr'];
 const LABEL = 'Room left before older messages are summarized';
 
 test('room left = the host\'s summarising point minus what the chat holds, only for the window the chat runs with', async () => {
@@ -37,7 +37,7 @@ test('the popover asks the host once per window and shows the row beside the spa
   assert.ok(hooks > 0 && early > hooks, 'the hooks run before the early return');
 });
 
-test('the label is in the catalog in all ten languages', () => {
+test('the label is in the catalog in all eleven languages', () => {
   const cat = Object.fromEntries(LANGS.map(l => [l, JSON.parse(readFileSync(new URL(`../src/locales/guic-${l}.json`, import.meta.url), 'utf8'))]));
   const key = Object.keys(cat.en).find(k => cat.en[k] === LABEL);
   assert.ok(key, `${LABEL} is in guic-en.json`);

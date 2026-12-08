@@ -14,7 +14,8 @@
 (function (root) {
   // [code, the language's own name].  A new language is a locales/<code>.json file plus one line here.
   const LANGUAGES = [["en", "English"], ["de", "Deutsch"], ["fr", "Français"], ["es", "Español"], ["ja", "日本語"], ["ko", "한국어"],
-                     ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"], ["he", "עברית"]];
+                     ["pt", "Português"], ["ru", "Русский"], ["zh", "中文"], ["he", "עברית"],
+                     ["tr", "Türkçe"]];
   const RTL = ["he"];                                   // the languages written right to left
   let lang = "en", catalog = null, rules = null;
 

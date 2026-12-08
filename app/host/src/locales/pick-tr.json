@@ -1,0 +1,18 @@
+{
+ "vp01": "{0} indirme",
+ "vp02": "{0} bellek gerektirir",
+ "vp04": "Sığar",
+ "vp05": "SSD akışıyla sığar",
+ "vp06": "Sığmaz",
+ "vp07": "Ayrıntıları göster",
+ "vp08": "Ayrıntıları gizle",
+ "vp09": "{0} RAM + VRAM",
+ "vp10": "Önizlemeyi kapat",
+ "vp11": "Şu anda boş",
+ "vp12": "{0} boş",
+ "vp13": "{0}: {2} içinden {1} boş",
+ "vp14": "Yaklaşık şu kadar sürer:",
+ "vp15": "Hiçbir şey. Belleğe sığıyor.",
+ "vp16": "Şu anda SSD'nizden okunan: {0}",
+ "vp17": "Bu sürüm yaklaşık {0} grafik belleği ve {1} RAM kullanır."
+}
