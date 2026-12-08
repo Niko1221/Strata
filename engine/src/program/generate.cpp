@@ -12359,6 +12359,7 @@ int main(int argc, char** argv) {
         int64_t step = 8192;              // the K/V grows in whole steps of cells
         int64_t cells = 0;                // what every K/V pool holds now
         std::vector<strata::core::VmmChunk> spare;   // out of the cache, not (yet) in the K/V
+        std::unordered_map<int64_t, int32_t> taken_from;   // slot in [lo, top) -> the expert that left VRAM for it
         int64_t grows = 0, trims = 0, fresh = 0, evicted = 0, refilled = 0;
     } kvg;
     // Pools made elastic at session init map only their first cells, so they grow whenever the session is elastic: a
@@ -12373,6 +12374,7 @@ int main(int argc, char** argv) {
         kvg.from_cache = s.from_cache;
         if (!kvg.on) return;
         kvg.top = kvg.lo = top;
+        kvg.taken_from.clear();
         kvg.cells = strata::core::qsa_kv_elastic_cells();
         if (const char* v = std::getenv("STRATA_KV_GROW_STEP"); v != nullptr && std::atoll(v) > 0) kvg.step = std::atoll(v);
         if (!kvg.from_cache) return;
@@ -12439,7 +12441,10 @@ int main(int argc, char** argv) {
                         vi = cold.back().second;
                         const int32_t vs = host_res[(size_t) vi];
                         nib::guard_raw(layer, "the elastic K/V's slot move (kvg_ensure)");
+                        // a move is a swap kvg_trim can undo: the cold expert must also fit the slot given up, or the
+                        // refill has a slot too small for the expert this grow pushed out of VRAM
                         if (xcache.slot_offset(vs + 1) - xcache.slot_offset(vs) < lay.blob_bytes(layer) ||
+                            xcache.slot_offset(kvg.lo + 1) - xcache.slot_offset(kvg.lo) < lay.blob_bytes(vi / g.n_expert) ||
                             cudaMemcpy(xcache.device_slot(vs), xcache.device_slot((int32_t) kvg.lo),
                                        (size_t) lay.blob_bytes(layer), cudaMemcpyDeviceToDevice) != cudaSuccess)
                             vi = -1;
@@ -12451,6 +12456,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     if (vi < 0) host_res[(size_t) oi] = strata::core::kNotResident;
+                    kvg.taken_from[kvg.lo] = vi >= 0 ? vi : oi;   // kvg_trim puts exactly this expert back here
                     ++kvg.evicted;
                 }
             }
@@ -12536,24 +12542,41 @@ int main(int argc, char** argv) {
             if (!all) break;
             ++kvg.lo;
         }
-        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert)
+        // the refills on one stream and one sync (a blocking copy each was a driver round trip per expert).  Each slot
+        // first gets back the expert that left VRAM for it, so a grow and its trim leave the cache as it was; then the
+        // hottest experts out of VRAM that fit (strata::core::kv_refill_plan: a single walk over the profile dropped an
+        // expert too big for one slot for good, and after a burst the cache stayed short of experts - the doorbell graph)
         const auto& lay = strata::kernels::cpu::expert_layout();
         std::vector<std::pair<size_t, int32_t>> filled;   // (residency index, slot), resident once the copies landed
-        size_t pi = 0;
-        for (int64_t s = lo0; s < kvg.lo; ++s) {
-            const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
-            for (; pi < profile.size(); ++pi) {
-                const int32_t l = profile[pi].first, e = profile[pi].second;
-                const size_t i = (size_t) l * (size_t) g.n_expert + (size_t) e;
-                if (host_res[i] >= 0 || lay.blob_bytes(l) > room) continue;
+        {
+            const size_t n = (size_t) (kvg.lo - lo0);
+            std::vector<int32_t> taken(n, -1), prof;
+            std::vector<uint64_t> room(n), bytes(host_res.size());
+            std::vector<char> resident(host_res.size());
+            for (size_t k = 0; k < n; ++k) {
+                const int64_t s = lo0 + (int64_t) k;
+                room[k] = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
+                if (const auto it = kvg.taken_from.find(s); it != kvg.taken_from.end()) {
+                    taken[k] = it->second;
+                    kvg.taken_from.erase(it);
+                }
+            }
+            for (size_t i = 0; i < host_res.size(); ++i) {
+                resident[i] = host_res[i] >= 0;
+                bytes[i] = lay.blob_bytes((int64_t) (i / (size_t) g.n_expert));
+            }
+            prof.reserve(profile.size());
+            for (const auto& [l, e] : profile) prof.push_back(l * (int32_t) g.n_expert + e);
+            const std::vector<int32_t> plan = strata::core::kv_refill_plan(taken, room, resident, bytes, prof);
+            for (size_t k = 0; k < n; ++k) {
+                if (plan[k] < 0) continue;
+                const int32_t l = plan[k] / (int32_t) g.n_expert, e = plan[k] % (int32_t) g.n_expert;
                 const uint8_t* b = srcp->blob_stable(l, e);
                 if (b == nullptr) continue;
                 nib::guard_raw(l, "the elastic K/V's refill (kvg_trim)");
-                cudaMemcpyAsync(xcache.device_slot((int32_t) s), b, (size_t) lay.blob_bytes(l), cudaMemcpyHostToDevice,
-                                nullptr);
-                filled.emplace_back(i, (int32_t) s);
-                ++pi;
-                break;
+                cudaMemcpyAsync(xcache.device_slot((int32_t) (lo0 + (int64_t) k)), b, (size_t) lay.blob_bytes(l),
+                                cudaMemcpyHostToDevice, nullptr);
+                filled.emplace_back((size_t) plan[k], (int32_t) (lo0 + (int64_t) k));
             }
         }
         if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -12567,8 +12590,8 @@ int main(int argc, char** argv) {
         for (const strata::core::VmmChunk h : kvg.spare) strata::core::vmm_chunk_free(h);   // new ones, if any
         kvg.spare.clear();
         ++kvg.trims;
-        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, refilled from "
-                             "the profile\n", (long long) kvg.cells, (long long) (kvg.lo - lo0));
+        std::fprintf(stderr, "strata: K/V trimmed to %lld cells; %lld slots back to the expert cache, %lld experts copied "
+                             "in\n", (long long) kvg.cells, (long long) (kvg.lo - lo0), (long long) filled.size());
         return true;
     };
     // ---- the resident RAM mode (--resident-experts / --resident-cpu-experts): the experts the GPU cache does not
