@@ -22,39 +22,44 @@ namespace jm = sycl::ext::oneapi::experimental::matrix;
 using half = sycl::half;
 using bf16 = sycl::ext::oneapi::bfloat16;
 
-#ifdef STRATA_XMX_SG16
-constexpr int kSgW = 16;
+#if defined(STRATA_NO_DG2_XMX)
+#define STRATA_HAVE_XMX_SG16 0
+#define STRATA_HAVE_XMX_SG8 0
+#elif defined(STRATA_XMX_SG16)
+#define STRATA_HAVE_XMX_SG16 1
+#define STRATA_HAVE_XMX_SG8 0
+#elif defined(STRATA_XMX_SG8_ONLY)
+#define STRATA_HAVE_XMX_SG16 0
+#define STRATA_HAVE_XMX_SG8 1
 #else
-constexpr int kSgW = 8;
+#define STRATA_HAVE_XMX_SG16 1
+#define STRATA_HAVE_XMX_SG8 1
 #endif
 
-template <int SGM_, int SGN_, int MT_, int NT_, int KS_>
+template <int SG_, int SGM_, int SGN_, int MT_, int NT_, int KS_>
 struct Cfg {
     static constexpr int SGM = SGM_, SGN = SGN_, MT = MT_, NT = NT_, KS = KS_;
-    static constexpr int SG = kSgW;
-    static constexpr int BM = SGM * MT * 8, BN = SGN * NT * kSgW, NSG = SGM * SGN, WG = NSG * SG;
+    static constexpr int SG = SG_;
+    static constexpr int BM = SGM * MT * 8, BN = SGN * NT * SG_, NSG = SGM * SGN, WG = NSG * SG;
 };
 
-#ifdef STRATA_XMX_SG16
-using Small = Cfg<2, 4, 4, 2, 32>;   // 64 x 128 tile
-using Big = Cfg<4, 2, 4, 4, 32>;     // 128 x 128 tile
-#else
-using Small = Cfg<2, 8, 4, 2, 32>;
-using Big = Cfg<4, 4, 4, 4, 32>;
-#endif
+using Small16 = Cfg<16, 2, 4, 4, 2, 32>;   // 64 x 128 tile (Xe2 SG16)
+using Big16   = Cfg<16, 4, 2, 4, 4, 32>;   // 128 x 128 tile (Xe2 SG16)
+using Small8  = Cfg<8,  2, 8, 4, 2, 32>;   // 64 x 128 tile (Alchemist SG8)
+using Big8    = Cfg<8,  4, 4, 4, 4, 32>;   // 128 x 128 tile (Alchemist SG8)
 
 template <class T, class C, class Name>
 void launch_xmx(sycl::queue& q, const T* W, int lda, const T* X, int ldx, float* Y, int ldy, int N, int Tn, int K, float alpha,
                 float beta) {
-#ifndef STRATA_NO_DG2_XMX
-    constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, SG = C::SG, TN = kSgW;
+#if STRATA_HAVE_XMX_SG16 || STRATA_HAVE_XMX_SG8
+    constexpr int BM = C::BM, BN = C::BN, KS = C::KS, WG = C::WG, SG = C::SG, TN = SG;
     constexpr int LDA = KS + 8, LDB = KS + 8;
     const int mt = (Tn + BM - 1) / BM, nb = (N + BN - 1) / BN;
     strata::kprof::kp(&q, __FILE__, __func__, __LINE__)->submit([&](sycl::handler& h) {
         sycl::local_accessor<T, 1> sa(BM * LDA, h), sb(BN * LDB, h);
         auto props = sycl::ext::oneapi::experimental::properties{sycl::ext::intel::experimental::grf_size<256>};
         h.parallel_for<Name>(sycl::nd_range<2>({(size_t) mt, (size_t) nb * WG}, {1, (size_t) WG}), props,
-                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(kSgW)]] {
+                             [=](sycl::nd_item<2> it) [[sycl::reqd_sub_group_size(SG)]] {
             auto sg = it.get_sub_group();
             const int m0 = (int) it.get_group(0) * BM;
             const int n0 = (int) it.get_group(1) * BN;
@@ -133,7 +138,7 @@ void launch_xmx(sycl::queue& q, const T* W, int lda, const T* X, int ldx, float*
 }
 
 
-#ifdef STRATA_XMX_SG16
+#if STRATA_HAVE_XMX_SG16
 // BM=128, BN=64, BK=32, 256 threads (16 sub-groups of 16): the weights go to SLM already in the VNNI-2 packed order the DPAS B operand wants
 // (a 32-bit word = two consecutive K values of one output column), so joint_matrix_load takes it with layout ext_intel_packed and no
 // repacking; the activation rows go to SLM as they are.  Each sub-group owns 16 rows x 32 columns (2 x 2 accumulator tiles of 8 x 16).
@@ -248,7 +253,7 @@ class k_pk_f16; class k_pk_bf16;
 #endif
 
 
-#ifdef STRATA_XMX_SG16
+#if STRATA_HAVE_XMX_SG16
 // ESIMD, no SLM, no barriers: one hardware thread computes a (ES_MT*8) x (ES_NT*16) tile of Y. The activation block (rows x 16 K) and the
 // weight blocks come straight from global memory with 2D block loads; the weights are loaded as 32-bit words TRANSPOSED, which is exactly
 // the VNNI-2 packed B operand (a dword = two consecutive K of one column), so there is no repacking at all. Out-of-range rows and columns
@@ -376,7 +381,9 @@ void launch_plain(sycl::queue& q, const T* W, int64_t lda, const T* X, int64_t l
     });
 }
 
-class k_x_f16_s; class k_x_f16_b; class k_x_bf16_s; class k_x_bf16_b; class k_p_f16; class k_p_bf16;
+class k_x_f16_s16; class k_x_f16_b16; class k_x_bf16_s16; class k_x_bf16_b16;
+class k_x_f16_s8;  class k_x_f16_b8;  class k_x_bf16_s8;  class k_x_bf16_b8;
+class k_p_f16; class k_p_bf16;
 
 bool aligned16(const void* p) { return (reinterpret_cast<uintptr_t>(p) & 15u) == 0; }
 }  // namespace
@@ -385,47 +392,72 @@ bool gemm_tn(sycl::queue& q, Elem e, const uint16_t* W, int64_t lda, const uint1
              int64_t N, int64_t T, int64_t K, float alpha, float beta) {
     if (N <= 0 || T <= 0 || K <= 0) return true;
     static const bool force_plain = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_PLAIN"); return v && v[0] == '1'; }();
-#ifndef STRATA_NO_DG2_XMX
-    const bool xmx_ok = !force_plain && K % 8 == 0 && lda % 8 == 0 && ldx % 8 == 0 && aligned16(W) && aligned16(X) &&
-                        N < (1 << 30) && T < (1 << 30) && K < (1 << 30) && lda < (1 << 30) && ldx < (1 << 30) && ldy < (1 << 30);
+    const auto gen = strata::intel_gpu_gen(q.get_device());
+    const bool is_bmg = (gen == strata::IntelGpuGen::Battlemage);
+    const bool is_alch = (gen == strata::IntelGpuGen::Alchemist);
+#if STRATA_HAVE_XMX_SG16 && STRATA_HAVE_XMX_SG8
+    const bool arch_has_xmx = is_bmg || is_alch;
+#elif STRATA_HAVE_XMX_SG16
+    const bool arch_has_xmx = is_bmg;
+#elif STRATA_HAVE_XMX_SG8
+    const bool arch_has_xmx = is_alch;
 #else
-    const bool xmx_ok = false;
+    const bool arch_has_xmx = false;
 #endif
-#ifdef STRATA_XMX_SG16
-    // the ESIMD kernel (about 70 TFLOP/s against 31 for the SLM one in the standalone bench); STRATA_DENSE_GEMM_ESIMD=0 turns it off
-    static const bool es_on = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_ESIMD"); return !(v && v[0] == '0'); }();
-    if (xmx_ok && es_on && T >= 32 && K % 16 == 0 && ldy % 4 == 0 && (reinterpret_cast<uintptr_t>(W) & 63u) == 0 &&
-        (reinterpret_cast<uintptr_t>(X) & 63u) == 0 && (reinterpret_cast<uintptr_t>(Y) & 63u) == 0 && N >= 16) {
-        if (e == Elem::f16) launch_esimd<false, k_es_f16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
-        else launch_esimd<true, k_es_bf16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
-        return true;
-    }
-    static const bool pk_off = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_PK"); return v && v[0] == '0'; }();
-    if (xmx_ok && !pk_off && T >= 128 && K % STRATA_PK_KS == 0 && lda % 2 == 0) {
-        if (e == Elem::f16)
-            launch_pk<half, k_pk_f16>(q, reinterpret_cast<const half*>(W), (int) lda, reinterpret_cast<const half*>(X), (int) ldx, Y, (int) ldy, (int) N,
-                                      (int) T, (int) K, alpha, beta);
-        else
-            launch_pk<bf16, k_pk_bf16>(q, reinterpret_cast<const bf16*>(W), (int) lda, reinterpret_cast<const bf16*>(X), (int) ldx, Y, (int) ldy, (int) N,
-                                       (int) T, (int) K, alpha, beta);
-        return true;
-    }
-#endif
-    if (xmx_ok) {
+    const bool xmx_ok = arch_has_xmx && !force_plain && K % 8 == 0 && lda % 8 == 0 && ldx % 8 == 0 && aligned16(W) && aligned16(X) &&
+                        N < (1 << 30) && T < (1 << 30) && K < (1 << 30) && lda < (1 << 30) && ldx < (1 << 30) && ldy < (1 << 30);
+#if STRATA_HAVE_XMX_SG16
+    if (xmx_ok && is_bmg) {
+        // the ESIMD kernel (about 70 TFLOP/s against 31 for the SLM one in the standalone bench); STRATA_DENSE_GEMM_ESIMD=0 turns it off
+        static const bool es_on = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_ESIMD"); return !(v && v[0] == '0'); }();
+        if (es_on && T >= 32 && K % 16 == 0 && ldy % 4 == 0 && (reinterpret_cast<uintptr_t>(W) & 63u) == 0 &&
+            (reinterpret_cast<uintptr_t>(X) & 63u) == 0 && (reinterpret_cast<uintptr_t>(Y) & 63u) == 0 && N >= 16) {
+            if (e == Elem::f16) launch_esimd<false, k_es_f16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            else launch_esimd<true, k_es_bf16>(q, W, (int) lda, X, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            return true;
+        }
+        static const bool pk_off = [] { const char* v = std::getenv("STRATA_DENSE_GEMM_PK"); return v && v[0] == '0'; }();
+        if (!pk_off && T >= 128 && K % STRATA_PK_KS == 0 && lda % 2 == 0) {
+            if (e == Elem::f16)
+                launch_pk<half, k_pk_f16>(q, reinterpret_cast<const half*>(W), (int) lda, reinterpret_cast<const half*>(X), (int) ldx, Y, (int) ldy, (int) N,
+                                          (int) T, (int) K, alpha, beta);
+            else
+                launch_pk<bf16, k_pk_bf16>(q, reinterpret_cast<const bf16*>(W), (int) lda, reinterpret_cast<const bf16*>(X), (int) ldx, Y, (int) ldy, (int) N,
+                                           (int) T, (int) K, alpha, beta);
+            return true;
+        }
         const bool few = T <= 64;
         if (e == Elem::f16) {
             auto w = reinterpret_cast<const half*>(W);
             auto x = reinterpret_cast<const half*>(X);
-            if (few) launch_xmx<half, Small, k_x_f16_s>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
-            else launch_xmx<half, Big, k_x_f16_b>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            if (few) launch_xmx<half, Small16, k_x_f16_s16>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            else launch_xmx<half, Big16, k_x_f16_b16>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
         } else {
             auto w = reinterpret_cast<const bf16*>(W);
             auto x = reinterpret_cast<const bf16*>(X);
-            if (few) launch_xmx<bf16, Small, k_x_bf16_s>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
-            else launch_xmx<bf16, Big, k_x_bf16_b>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            if (few) launch_xmx<bf16, Small16, k_x_bf16_s16>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            else launch_xmx<bf16, Big16, k_x_bf16_b16>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
         }
         return true;
     }
+#endif
+#if STRATA_HAVE_XMX_SG8
+    if (xmx_ok && is_alch) {
+        const bool few = T <= 64;
+        if (e == Elem::f16) {
+            auto w = reinterpret_cast<const half*>(W);
+            auto x = reinterpret_cast<const half*>(X);
+            if (few) launch_xmx<half, Small8, k_x_f16_s8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            else launch_xmx<half, Big8, k_x_f16_b8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+        } else {
+            auto w = reinterpret_cast<const bf16*>(W);
+            auto x = reinterpret_cast<const bf16*>(X);
+            if (few) launch_xmx<bf16, Small8, k_x_bf16_s8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+            else launch_xmx<bf16, Big8, k_x_bf16_b8>(q, w, (int) lda, x, (int) ldx, Y, (int) ldy, (int) N, (int) T, (int) K, alpha, beta);
+        }
+        return true;
+    }
+#endif
     if (e == Elem::f16)
         launch_plain<half, k_p_f16>(q, reinterpret_cast<const half*>(W), lda, reinterpret_cast<const half*>(X), ldx, Y, ldy, N, T, K, alpha, beta);
     else

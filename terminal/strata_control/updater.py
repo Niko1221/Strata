@@ -355,6 +355,12 @@ def detect_hardware(environ=None) -> dict:
         hw["gpu_names"] = _amd_card_names()
         if len(ec.hip_counted(hw["gfx"])) > 1:                 # several cards: the one the model runs on picks between builds (#6650)
             hw["gfx_main"] = ec.hip_main_arch(ec.hip_cards_present(), environ) if os.name != "nt" else ""
+    elif backend == "sycl" and hw["platform"].startswith("windows"):
+        from strata_control import intel_app                   # Control 0.1.78: the Windows SYCL packages are built for bmg-g31 only (feed.engine_fit_reasons reads this)
+        hw["intel_archs"] = intel_app.windows_intel_archs()
+    elif backend == "sycl" and hw["platform"].startswith("linux"):
+        from strata_control import intel_app                   # the Linux follow-up: the same PCI-id table from /sys/class/drm; [] = not readable (a package built ahead of time is then refused)
+        hw["intel_archs"] = intel_app.linux_intel_archs()
     return hw
 
 

@@ -11,6 +11,7 @@
 #include "strata/core/mtp.hpp"
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/on_device.hpp"
+#include "strata/core/uma.hpp"
 
 #include "strata/core/native_head.hpp"
 #include "strata/workload_trace.hpp"
@@ -201,6 +202,16 @@ bool file_size_bytes(const std::string& path, uint64_t& out_bytes) {
     return true;
 }
 
+bool mtp_shared_branch_enabled() {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    if (const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH"); v != nullptr && v[0] != '\0')
+        return std::atoi(v) != 0;
+    return !strata::core::device_unified_memory();
+#endif
+}
+
 }  // namespace
 
 int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
@@ -216,48 +227,56 @@ int64_t MtpDrafter::reserve_mib(const std::string& rt_dir, int64_t base_mib) {
     return base_mib + (int64_t) extra_mib;
 }
 
-MtpDrafter::~MtpDrafter() {
+void MtpDrafter::release() {
+    // Everything this object put on the device, given back in the order it was taken: the captures that read the
+    // buffers first, then the buffers.  Each pointer goes null as it is freed, so release() can run and the
+    // destructor can run afterwards without either one touching a buffer the other has already given back.
     if (cs_) cs_->wait();
-    for (auto &e : prefill_exec_) if (e) delete (e);
-    for (auto &e : prefill_dev_exec_) if (e) delete (e);
-    if (pf_dev_) sycl::free(pf_dev_, dpct::get_in_order_queue());
-    if (dense4_) sycl::free(dense4_, dpct::get_in_order_queue());
-    for (auto &e : round_exec_) if (e) delete (e);
-    for (auto &e : step_exec_) if (e) delete (e);
-    for (auto &e : round_exec_c_) if (e) delete (e);
-    for (auto &e : step_exec_c_) if (e) delete (e);
-    if (cparams_) sycl::free(cparams_, dpct::get_in_order_queue());
-    if (cring_) sycl::free(cring_, dpct::get_in_order_queue());
-    if (dinv_) sycl::free(dinv_, dpct::get_in_order_queue());
-    if (cscratch_) sycl::free(cscratch_, dpct::get_in_order_queue());
-    if (h_cparams_) sycl::free(h_cparams_, dpct::get_in_order_queue());
-    if (h_chist_) sycl::free(h_chist_, dpct::get_in_order_queue());
+    if (side_) side_->wait();
+    for (auto &e : prefill_exec_) if (e) { delete (e); e = nullptr; }
+    for (auto &e : prefill_dev_exec_) if (e) { delete (e); e = nullptr; }
+    if (pf_dev_) { sycl::free(pf_dev_, dpct::get_in_order_queue()); pf_dev_ = nullptr; }
+    if (dense4_) { sycl::free(dense4_, dpct::get_in_order_queue()); dense4_ = nullptr; }
+    for (auto &e : round_exec_) if (e) { delete (e); e = nullptr; }
+    for (auto &e : step_exec_) if (e) { delete (e); e = nullptr; }
+    for (auto &e : round_exec_c_) if (e) { delete (e); e = nullptr; }
+    for (auto &e : step_exec_c_) if (e) { delete (e); e = nullptr; }
+    if (cparams_) { sycl::free(cparams_, dpct::get_in_order_queue()); cparams_ = nullptr; }
+    if (cring_) { sycl::free(cring_, dpct::get_in_order_queue()); cring_ = nullptr; }
+    if (dinv_) { sycl::free(dinv_, dpct::get_in_order_queue()); dinv_ = nullptr; }
+    if (cscratch_) { sycl::free(cscratch_, dpct::get_in_order_queue()); cscratch_ = nullptr; }
+    if (h_cparams_) { sycl::free(h_cparams_, dpct::get_in_order_queue()); h_cparams_ = nullptr; }
+    if (h_chist_) { sycl::free(h_chist_, dpct::get_in_order_queue()); h_chist_ = nullptr; }
+    if (owns_weights_ && dense_) {
+        const strata::core::OnDevice on(device_);
+        for (const auto& t : tensors_)
+            if (strata::kernels::b60_has_mtp_q8_cache(dense_ + t.off))
+                strata::kernels::b60_release_mtp_q8_cache(dense_ + t.off, device_, &dpct::get_in_order_queue());
+        sycl::free(dense_, dpct::get_in_order_queue());
+        dense_ = nullptr;
+    }
+    if (owns_weights_ && experts_) { sycl::free(experts_, dpct::get_in_order_queue()); experts_ = nullptr; }
+    if (state_arena_) { sycl::free(state_arena_, dpct::get_in_order_queue()); state_arena_ = nullptr; }
+    if (arena_) { sycl::free(arena_, dpct::get_in_order_queue()); arena_ = nullptr; }
+    if (head_logits_) { sycl::free(head_logits_, dpct::get_in_order_queue()); head_logits_ = nullptr; }
+    if (owns_draft_head_ && dhead_) {
+        if (strata::kernels::b60_cached_weight(dhead_, 24)) {
+            const strata::core::OnDevice on(device_);
+            strata::kernels::b60_release_weight_cache(dhead_, 24, device_, &dpct::get_in_order_queue());
+        }
+        strata::kernels::native_q6_k_unpack(dhead_);
+        sycl::free(dhead_, dpct::get_in_order_queue());
+        dhead_ = nullptr;
+    }
+    if (owns_draft_head_ && dvocab_) { sycl::free(dvocab_, dpct::get_in_order_queue()); dvocab_ = nullptr; }
+}
+
+MtpDrafter::~MtpDrafter() {
+    release();
     if (cs_) dpct::get_current_device().destroy_queue(cs_);
     if (side_) dpct::get_current_device().destroy_queue(side_);
     if (sh_fork_) dpct::destroy_event(sh_fork_);
     if (sh_join_) dpct::destroy_event(sh_join_);
-    if(owns_weights_&&dense_){
-      const strata::core::OnDevice on(device_);
-      for(const auto&t:tensors_)if(strata::kernels::b60_has_mtp_q8_cache(dense_+t.off))
-        strata::kernels::b60_release_mtp_q8_cache(dense_+t.off,device_,&dpct::get_in_order_queue());
-    }
-    if (owns_weights_ && dense_) sycl::free(dense_, dpct::get_in_order_queue());
-    if (owns_weights_ && experts_)
-        sycl::free(experts_, dpct::get_in_order_queue());
-    if (state_arena_) sycl::free(state_arena_, dpct::get_in_order_queue());
-    if (arena_) sycl::free(arena_, dpct::get_in_order_queue());
-    if (head_logits_) sycl::free(head_logits_, dpct::get_in_order_queue());
-    if (owns_draft_head_ && dhead_) {
-      if(strata::kernels::b60_cached_weight(dhead_,24)){
-        const strata::core::OnDevice on(device_);
-        strata::kernels::b60_release_weight_cache(dhead_,24,device_,&dpct::get_in_order_queue());
-      }
-
-      strata::kernels::native_q6_k_unpack(dhead_);
-      sycl::free(dhead_, dpct::get_in_order_queue());
-    }
-    if (owns_draft_head_ && dvocab_)
-        sycl::free(dvocab_, dpct::get_in_order_queue());
     if (ev_chain_) dpct::destroy_event(ev_chain_);
     for (dpct::event_ptr e : ev_step_) if (e) dpct::destroy_event(e);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_row_, h_out_, h_prob_, h_force_};
@@ -701,10 +720,11 @@ bool MtpDrafter::load(const std::string &rt_dir, const ModelGeometry &g,
     DPCT1025: The SYCL queue is created ignoring the flag and priority
     options.
     */
-    if (DPCT_CHECK_ERROR(
+    if (mtp_shared_branch_enabled() &&
+        (DPCT_CHECK_ERROR(
             side_ = dpct::get_current_device().create_queue(true)) != 0 ||
         DPCT_CHECK_ERROR(sh_fork_ = new sycl::event()) != 0 ||
-        DPCT_CHECK_ERROR(sh_join_ = new sycl::event()) != 0) {
+        DPCT_CHECK_ERROR(sh_join_ = new sycl::event()) != 0)) {
         err = "mtp: streams";
         return false;
     }
@@ -959,6 +979,10 @@ bool MtpDrafter::bind(const WeightTable &wt, const NativeHead *head,
             dvocab_host_.resize((size_t) n_dvocab_);
             std::memcpy(dvocab_host_.data(), raw.data(), raw.size());
             bool planar_gathered = false;
+            if (q4_ && q4_head_ && head->type() == 14 && strata::kernels::native_q6_k_is_planar(head->weights())) {
+                std::fprintf(stderr, "strata mtp: --mtp-q4 all: keeping planar Q6_K draft head on SYCL (projections use Q4_0)\n");
+                q4_head_ = false;
+            }
             if (head->type() == 14 && strata::kernels::native_q6_k_is_planar(head->weights()) && !q4_head_) {
                 // STRATA_Q6_PLANAR: the LM head is stored as planes; the subset is gathered from them, planar
                 void* pd = strata::kernels::native_q6_k_planar_gather(head->weights(), (int) (row_bytes / 210) * 256, dvocab_,
@@ -1221,15 +1245,8 @@ bool MtpDrafter::record_rest(int step_row, dpct::queue_ptr cs,
 #endif
         }();
         // the shared expert only reads mixed_ / xq_ and writes shared_: a branch beside the router and the routed
-        // experts, joined before the combine (CUDA; HIP keeps one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
-        static const bool branch_on = [] {
-#if defined(STRATA_USE_HIP)
-            return false;
-#else
-            const char* v = std::getenv("STRATA_MTP_SHARED_BRANCH");
-            return v == nullptr || std::atoi(v) != 0;
-#endif
-        }();
+        // experts, joined before the combine (CUDA; HIP and unified-memory iGPUs keep one stream: STRATA_MTP_SHARED_BRANCH=0 does too)
+        const bool branch_on = mtp_shared_branch_enabled() && side_ != nullptr;
         dpct::queue_ptr sh_cs = cs;
         if (branch_on) {
             /*

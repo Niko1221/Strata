@@ -39,7 +39,7 @@ Comments are for this document only; actual feed files must be strict JSON.
     "version": "0.2.29", "notes": "...", "pub_date": "2026-10-20T10:00:00Z",
     "platforms": {"windows-x86_64": {"url": "app/Strata-0.2.29-windows-x64-setup.exe", "signature": "<minisign, base64>", "sha256": "...", "size": 71000000}}
   },
-  "control": {"version": "0.1.77", "packages": [{"platform": "linux-x86_64", "format": "tar.gz", "url": "control/...tar.gz",
+  "control": {"version": "0.1.78", "packages": [{"platform": "linux-x86_64", "format": "tar.gz", "url": "control/...tar.gz",
                                                   "size": 0, "sha256": "...", "installed_bytes": 0, "entry": "strata.py"}]},
   "engine": {"packages": [{
     "version": "0.1.74", "platform": "linux-x86_64", "backend": "cuda", "variant": "cuda13",
@@ -206,9 +206,9 @@ All signing happens on the release PC, on the finished files.
 
     python packaging/feed_tool.py sign-package <engine package folder> --key <feed-key.json>        # every engine package (the Mac app bundles its UNSIGNED copy)
     python packaging/feed_tool.py pack-engine  <engine package folder> --out RELEASE/engine --url-prefix=
-    python packaging/feed_tool.py pack-control <control folder> --version 0.1.77 --platform P --out RELEASE/control --url-prefix=   # --format zip for windows-x86_64
+    python packaging/feed_tool.py pack-control <control folder> --version 0.1.78 --platform P --out RELEASE/control --url-prefix=   # --format zip for windows-x86_64
     # --url-prefix= (not --url-prefix "") because PowerShell 5.1 drops an empty argument. The Control version is the VERSION file
-    # (0.1.77), not the app version: a Control package newer than the installed one is installed by `strata update`.
+    # (0.1.78), not the app version: a Control package newer than the installed one is installed by `strata update`.
     # Pack Linux and Mac packages on Linux / the Mac or on Windows with this tool: it sets the execute bit from the file header either way.
     cd app/desktop && npx tauri build --bundles nsis --config src-tauri/tauri.update.conf.json    # Windows installer (no engine inside)
     # Linux: tauri build --bundles appimage (no engine inside) is the AppImage
@@ -232,7 +232,7 @@ named like the package folder: `strata-engine-0.1.69-windows-x86_64-cuda-cuda13`
 * The build scripts do it: they configure with `-DSTRATA_KEEP_SYMBOLS=ON` (`engine/cmake/strata_symbols.cmake`: host code only, `-g`, or `/Z7` + `/DEBUG /OPT:REF /OPT:ICF` and no build path in the exe on
   Windows; nvcc `-G` and device debug are never used, so the machine code is the code of a build without it) and call `tools/packaging/keep_symbols.py` on the file that is about to be packaged.
   `STRATA_KEEP_SYMBOLS=0` builds without (a test build); a release build whose binary has no debug information stops. `SYMBOLS_DIR` names where the folders are written (default `<repo>/symbols`).
-  * Windows (`build_cuda_windows.py`, and the Windows scripts of a release for HIP and Inkling): `keep_symbols.py pe` copies `<exe>.pdb` after checking its GUID against the exe's CodeView record.
+  * Windows (`build_cuda_windows.py`, `build_sycl_windows.py` (icx: the host pass only, `/clang:-Xarch_host /clang:-g1`, never `/Z7`, which would reach the SYCL device compile), and the Windows scripts of a release for HIP and Inkling): `keep_symbols.py pe` copies `<exe>.pdb` after checking its GUID against the exe's CodeView record.
   * Linux (`build_cuda_linux.sh`, `build_cuda_linux_aarch64.sh`, `build_sycl_linux.sh`, `build_hip_linux.sh`): `keep_symbols.py elf` writes `<binary>.debug` (`objcopy --only-keep-debug`), strips the debug
     information from the stage copy (`--strip-debug`: the function symbols stay, as before) and links the two with `.gnu_debuglink`; it checks that `.text` and `.nv_fatbin` are byte-equal before and after.
   * Mac (`tools/packaging/mac/build_engine.sh`): `keep_symbols.py macho` makes `<binary>.dSYM` with `dsymutil`, then `strip -S` (before the owner signs).
