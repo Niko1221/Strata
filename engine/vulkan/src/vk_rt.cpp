@@ -405,6 +405,22 @@ static bool has_pure_device_local(const auto& i) {
     return false;
 }
 
+uint64_t Context::vram_free() const {
+    const Impl& i = *impl_;
+    if (!has_pure_device_local(i)) return 0;
+    uint64_t best = 0;
+    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
+        const VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
+        if (!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) || (f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+        const uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
+        const uint64_t b = (h < i.heap_budget.size() && i.heap_budget[h]) ? i.heap_budget[h] : i.mem_props.memoryHeaps[h].size;
+        const uint64_t u = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
+        const uint64_t r = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
+        if (b > u + r) best = std::max(best, b - u - r);
+    }
+    return best;
+}
+
 // A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
 // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
 // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus

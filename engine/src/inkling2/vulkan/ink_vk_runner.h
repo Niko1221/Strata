@@ -524,16 +524,30 @@ struct InkVulkanRunner {
         };
         swa_ring = compute_swa_ring(max_ctx, max_batch);
         {
+            // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
+            const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
+            const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
+            const size_t ws_b = 512ull << 20;
+            const size_t per_pos_glob = (8ul + (use_dspark ? 1ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim * 4ul;
             const uint64_t ws_lim = cx->recommended_working_set();
             const uint64_t cur_alloc = cx->allocated();
-            if (ws_lim > (4ull << 30)) {
+            const uint64_t vram_free = cx->device_name().find("NVIDIA") != std::string::npos ? cx->vram_free() : 0;
+            if (vram_free) {
+                // NVIDIA discrete GPU: the KV must fit the VRAM left after the weights. recommended_working_set() is the
+                // largest heap, which is host RAM on such cards, and the host-mirror fallback is refused once the model is
+                // loaded, so the default 128K context aborted on a 16 GB RTX 5060 Ti. RADV spills to the mirror instead.
+                const uint64_t later = (uint64_t)swa_kv_b + sc_b + ws_b;
+                const int fit_ctx = vram_free > later
+                    ? (int)std::min<uint64_t>((uint64_t)max_ctx, ((vram_free - later) / per_pos_glob) & ~63ull) : 0;
+                if (fit_ctx < max_ctx) {
+                    const int clamped = std::max(1024, fit_ctx);
+                    fprintf(stderr, "[ink_vk] VRAM-aware auto-ctx: %d -> %d (VRAM free=%.2f GiB)\n",
+                            max_ctx, clamped, vram_free / 1073741824.0);
+                    max_ctx = clamped;
+                }
+            } else if (ws_lim > (4ull << 30)) {
                 const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
-                // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
-                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
-                const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
-                const size_t ws_b = 512ull << 20;
                 const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
-                const size_t per_pos_glob = (8ul + (use_dspark ? 1ul : 0ul)) * (size_t)max_slots * c.n_kv * c.head_dim * 4ul;
                 if (ws_lim > fixed_need && per_pos_glob > 0) {
                     const int fit_ctx = (int)std::min<uint64_t>((uint64_t)max_ctx, ((ws_lim - fixed_need) / per_pos_glob) & ~63ull);
                     if (fit_ctx < max_ctx) {
