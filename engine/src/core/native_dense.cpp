@@ -173,7 +173,12 @@ std::vector<uint8_t> q8_0_of_bf16(const uint16_t* x, uint64_t n) {
     };
     const unsigned nt = (std::min)(8u, (std::max)(1u, std::thread::hardware_concurrency()));
     std::vector<std::thread> pool;
-    for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    try {   // if a later thread cannot be created, join the ones already started first: destroying a joinable std::thread calls std::terminate.
+        for (unsigned i = 0; i < nt; ++i) pool.emplace_back(work, nb * i / nt, nb * (i + 1) / nt);
+    } catch (...) {
+        for (auto& th : pool) if (th.joinable()) th.join();
+        throw;
+    }
     for (auto& th : pool) th.join();
     return out;
 }
