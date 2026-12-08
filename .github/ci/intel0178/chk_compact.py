@@ -8,7 +8,15 @@ import time
 from pathlib import Path
 from urllib.parse import quote
 
+import os
+
 from lib0178 import Engine, env_paths, first_diff, record, tokenizer
+
+PFX = os.environ.get("STRATA_ROW_PREFIX", "")
+
+
+def rec(res, name, status, **data):
+    record(res, PFX + name, status, **data)
 
 
 def run(cmd, timeout, log: Path):
@@ -20,8 +28,8 @@ def run(cmd, timeout, log: Path):
 
 def main() -> int:
     repo, cache, res, pkg = env_paths()
-    logs = res / "logs"
-    logs.mkdir(exist_ok=True)
+    logs = res / "logs" / (re.sub(r"[^A-Za-z0-9_-]+", "_", PFX).strip("_") or "main")
+    logs.mkdir(parents=True, exist_ok=True)
     exe = pkg / "strata-q4-lite"
     d = cache / "data" / "models" / "qwen4-35b-a3b" / "compact"
     M, PLE, MTP, VIS = (d / n for n in ("Qwen4-35B-A3B-Compact.strata", "Qwen4-35B-A3B-PLE-Q4.gguf", "Qwen4-35B-A3B-MTP.strata", "Qwen4-35B-A3B-Vision.strata"))
@@ -32,7 +40,7 @@ def main() -> int:
         rc, out, dt = run([exe, "--selfcheck", "--model", M, "--mtp", MTP], 1800, logs / "compact-selfcheck.log")
         worst = re.findall(r"worst_err=([0-9.eE+-]+)", out)
         fw = re.findall(r"fwht_diff=([0-9.eE+-]+)", out)
-        record(res, "compact selfcheck (pinned MTP sidecar)", "PASS" if rc == 0 and "FAIL" not in out else "FAIL", rc=rc, seconds=dt, worst_err=worst, fwht_diff=fw, tail=out.strip().splitlines()[-3:])
+        rec(res, "compact selfcheck (pinned MTP sidecar)", "PASS" if rc == 0 and "FAIL" not in out else "FAIL", rc=rc, seconds=dt, worst_err=worst, fwht_diff=fw, tail=out.strip().splitlines()[-3:])
 
     if "bench" in which:
         # a 1K bench first warms the JIT-compiled kernels (the package is SPIR-V JIT), the 4K line is the measured one; the whole thing twice (run 1 / run 2) to see whether a MISMATCH repeats
@@ -46,11 +54,11 @@ def main() -> int:
             m = ms[-1] if ms else None
             if rc == 0 and m:
                 g = m.groups()
-                record(res, f"compact 4K plain vs MTP [{arm}]", "PASS" if g[9] == "PASS" else "FAIL", prefill_tps=float(g[1]), plain_tps=float(g[3]), mtp_tps=float(g[4]), speedup=float(g[5]), acc1=float(g[6]), acc2=float(g[7]),
+                rec(res, f"compact 4K plain vs MTP [{arm}]", "PASS" if g[9] == "PASS" else "FAIL", prefill_tps=float(g[1]), plain_tps=float(g[3]), mtp_tps=float(g[4]), speedup=float(g[5]), acc1=float(g[6]), acc2=float(g[7]),
                        tok_per_verify=float(g[8]), lossless=g[9], vram_gib=float(g[10]), seconds=dt, all_lines=[l for l in out.splitlines() if l.startswith("BENCH")])
             else:
                 msg = out.strip().splitlines()[-1] if out.strip() else ""
-                record(res, f"compact 4K plain vs MTP [{arm}]", "NOT-APPLICABLE" if (extra and rc == 2) else "FAIL", rc=rc, seconds=dt, engine_said=msg[:300])
+                rec(res, f"compact 4K plain vs MTP [{arm}]", "NOT-APPLICABLE" if (extra and rc == 2) else "FAIL", rc=rc, seconds=dt, engine_said=msg[:300])
 
     if "picture" in which:
         from PIL import Image, ImageDraw
@@ -70,7 +78,7 @@ def main() -> int:
         text = tok.decode(r["tokens"])
         d_ = r["done"] or {}
         okp = bool(r["img"]) and len(r["tokens"]) >= 16 and "err" not in r
-        record(res, "compact picture prompt (--serve, Vision.strata)", "PASS" if okp else "FAIL", img_lines=r["img"], generated=len(r["tokens"]), prompt_tokens=d_.get("prompt_tokens"), prefill_tps=d_.get("prefill_tps"), decode_tps=d_.get("decode_tps"),
+        rec(res, "compact picture prompt (--serve, Vision.strata)", "PASS" if okp else "FAIL", img_lines=r["img"], generated=len(r["tokens"]), prompt_tokens=d_.get("prompt_tokens"), prefill_tps=d_.get("prefill_tps"), decode_tps=d_.get("decode_tps"),
                answer=text[:300], mentions_color=any(w in text.lower() for w in ("red", "blue", "circle", "square")), err=r.get("err"), rc=rc)
 
     if "serve" in which:
@@ -92,9 +100,9 @@ def main() -> int:
             rc = eng.close()
         resume_ok = t2["resume"] > 0 and t2["resume"] >= len(p1)
         cancel_ok = bool(t4["done"]) and t4["done"]["finish"] == "cancel" and len(t4["tokens"]) < 512
-        record(res, "compact --serve multi-turn resume", "PASS" if (resume_ok and t1["done"] and t2["done"]) else "FAIL", turn1=len(t1["tokens"]), turn2_resume=t2["resume"], turn2_prompt=len(p2), resume_ok=resume_ok, answer1=tok.decode(t1["tokens"])[:120], answer2=tok.decode(t2["tokens"])[:120])
-        record(res, "compact --serve sampled turn", "PASS" if (t3["done"] and len(t3["tokens"]) == 16) else "FAIL", sampled=len(t3["tokens"]), resume=t3["resume"])
-        record(res, "compact --serve STOP -> cancel", "PASS" if cancel_ok else "FAIL", turn4_tokens=len(t4["tokens"]), finish=(t4["done"] or {}).get("finish"), cancel_ok=cancel_ok, exit_rc=rc)
+        rec(res, "compact --serve multi-turn resume", "PASS" if (resume_ok and t1["done"] and t2["done"]) else "FAIL", turn1=len(t1["tokens"]), turn2_resume=t2["resume"], turn2_prompt=len(p2), resume_ok=resume_ok, answer1=tok.decode(t1["tokens"])[:120], answer2=tok.decode(t2["tokens"])[:120])
+        rec(res, "compact --serve sampled turn", "PASS" if (t3["done"] and len(t3["tokens"]) == 16) else "FAIL", sampled=len(t3["tokens"]), resume=t3["resume"])
+        rec(res, "compact --serve STOP -> cancel", "PASS" if cancel_ok else "FAIL", turn4_tokens=len(t4["tokens"]), finish=(t4["done"] or {}).get("finish"), cancel_ok=cancel_ok, exit_rc=rc)
     return 0
 
 

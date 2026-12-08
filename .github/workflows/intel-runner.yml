@@ -8,7 +8,7 @@ on:
         required: false
         default: "hy4"
         type: choice
-        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check]
+        options: [hy4, inkling, inkspeed, inkmix, probe0178, qwen4-0178, qwen4-0178-build, qwen4-0178-check, qwen4-0178-aot]
   push:
     branches: [ci/intel-runner]
 
@@ -181,6 +181,85 @@ jobs:
         if: always()
         run: |
           rm -rf "$RUNNER_TEMP/r0178c" || true
+
+  qwen4-0178-aot:
+    name: "Intel Linux: Compact MTP cell, JIT package against an AOT bmg-g31 build, and the Level Zero v2 switch"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.job == 'qwen4-0178-aot' }}
+    runs-on: [self-hosted, Linux, X64, Intel]
+    timeout-minutes: 180
+    env:
+      NODE_OPTIONS: --use-system-ca
+      SSL_CERT_FILE: /etc/ssl/certs/ca-certificates.crt
+      REQUESTS_CA_BUNDLE: /etc/ssl/certs/ca-certificates.crt
+      PYTHONDONTWRITEBYTECODE: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: 1. Image with ocloc (derived from the build image)
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
+          IMG3=strata-ci/sycl-u2204:oneapi2026.1-ocloc-v1
+          if ! docker image inspect "$IMG3" >/dev/null 2>&1; then
+            docker image inspect strata-ci/sycl-u2204:oneapi2026.1-v2 >/dev/null
+            docker rm -f strata-ci-img-ocloc >/dev/null 2>&1 || true
+            docker run --name strata-ci-img-ocloc --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e no_proxy -e NO_PROXY \
+              -v /etc/ssl/certs/ca-certificates.crt:/ci-ca.crt:ro -v "$PWD/.github/ci/intel0178/image_ocloc.sh":/image_ocloc.sh:ro strata-ci/sycl-u2204:oneapi2026.1-v2 bash /image_ocloc.sh 2>&1 | tee "$RUNNER_TEMP/r0178a/results/image-ocloc.log" | tail -n 30
+            rc=${PIPESTATUS[0]}
+            if [ "$rc" -ne 0 ]; then docker rm -f strata-ci-img-ocloc >/dev/null 2>&1; echo "OCLOC IMAGE FAILED rc=$rc"; exit 3; fi
+            docker commit strata-ci-img-ocloc "$IMG3" >/dev/null; docker rm strata-ci-img-ocloc >/dev/null
+          fi
+          docker image inspect "$IMG3" --format 'image {{.Id}}'
+
+      - name: 2. Build the package with AOT=bmg-g31,spir64 (the Windows packager's flag set)
+        run: |
+          IMG_OVERRIDE=strata-ci/sycl-u2204:oneapi2026.1-ocloc-v1 AOT=bmg-g31,spir64 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
+
+      - name: 3. Verify the AOT package and keep it on the runner
+        run: |
+          set -euo pipefail
+          CACHE="$HOME/strata-ci-cache"; NAME=$(cat "$RUNNER_TEMP/r0178a/results/package-name.txt")
+          bash .github/ci/intel0178/verify_pkg.sh "$PWD" "$RUNNER_TEMP/r0178a/pkg/$NAME" "$RUNNER_TEMP/r0178a/results" 0.1.78
+          rm -rf "$CACHE/pkg/aot"; mkdir -p "$CACHE/pkg/aot"; cp -a "$RUNNER_TEMP/r0178a/pkg/$NAME" "$CACHE/pkg/aot/$NAME"
+          grep -E '"sycl"' "$CACHE/pkg/aot/$NAME/BUILD.json"; ls -l "$CACHE/pkg/aot/$NAME/strata-q4-lite"
+
+      - name: 4. Compact selfcheck and plain vs MTP: JIT and AOT, Level Zero v2 on and off
+        run: |
+          set -uo pipefail
+          CACHE="$HOME/strata-ci-cache"; PY="$CACHE/venv/bin/python"; RES="$RUNNER_TEMP/r0178a/results"
+          NAME=$(cat "$RUNNER_TEMP/r0178a/results/package-name.txt"); JITNAME=$(cat "$CACHE/pkg/current/NAME")
+          export STRATA_SRC="$PWD" STRATA_CI_CACHE="$CACHE" STRATA_RESULTS="$RES" PYTHONPATH="$PWD/.github/ci/intel0178"
+          cd .github/ci/intel0178
+          cell() { # label package env...
+            local label="$1" pkg="$2"; shift 2
+            echo "== $label"
+            env "$@" STRATA_PKG="$pkg" STRATA_ROW_PREFIX="[$label] " timeout 3000 "$PY" chk_compact.py selfcheck bench 2>&1 | grep -E "^(RESULT|Traceback|\w*Error)" || true
+          }
+          cell "JIT default" "$CACHE/pkg/current/$JITNAME" A=1
+          cell "AOT bmg-g31 default" "$CACHE/pkg/aot/$NAME" A=1
+          cell "AOT L0v2=0" "$CACHE/pkg/aot/$NAME" SYCL_UR_USE_LEVEL_ZERO_V2=0 UR_LOADER_USE_LEVEL_ZERO_V2=0
+          cell "JIT L0v2=0" "$CACHE/pkg/current/$JITNAME" SYCL_UR_USE_LEVEL_ZERO_V2=0 UR_LOADER_USE_LEVEL_ZERO_V2=0
+
+      - name: 5. Summary and upload
+        if: always()
+        run: |
+          "$HOME/strata-ci-cache/venv/bin/python" .github/ci/intel0178/summarize.py "$RUNNER_TEMP/r0178a/results" | tee -a "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sycl-linux-aot-0.1.78
+          path: |
+            ${{ runner.temp }}/r0178a/results
+            ${{ runner.temp }}/r0178a/pkg/*.tar.gz
+            ${{ runner.temp }}/r0178a/pkg/*.sha256
+          retention-days: 14
+
+      - name: Cleanup (temp and build trees; caches stay)
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/r0178a" "$PWD/out-port-sycl-linux" "$PWD/engine/build-sycl-port-linux" || true
 
   b70-hy4-sycl-verify:
     name: Arc Pro B70 HY-4 Flash SYCL (#6572 Greedy + Unit + AB/BA)
