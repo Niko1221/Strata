@@ -270,6 +270,34 @@ __global__ void moe_merge_inject_n_kernel(const float* __restrict__ ye, const fl
         ht[static_cast<size_t>(c) * D + d] += yv * wgt;
     }
 }
+__global__ void moe_merge_inject_n_h16_kernel(const uint16_t* __restrict__ ye, const float* __restrict__ w, const float* __restrict__ sh, const float* __restrict__ sg,
+                                              const float* __restrict__ raw, int top_k, int D, int hc, float* __restrict__ h) {
+    const int d = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    const int t = blockIdx.y;
+    if (d >= D) return;
+    const float* wt = w + static_cast<size_t>(t) * top_k;
+    const uint16_t* yet = ye + static_cast<size_t>(t) * top_k * D + d;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
+    for (int k = 0; k < top_k; ++k) {
+        const float wk = wt[k];
+        const uint2 u = *reinterpret_cast<const uint2*>(yet + static_cast<size_t>(k) * D);
+        s0 += wk * __half2float(__ushort_as_half(static_cast<unsigned short>(u.x & 0xFFFFu)));
+        s1 += wk * __half2float(__ushort_as_half(static_cast<unsigned short>(u.x >> 16)));
+        s2 += wk * __half2float(__ushort_as_half(static_cast<unsigned short>(u.y & 0xFFFFu)));
+        s3 += wk * __half2float(__ushort_as_half(static_cast<unsigned short>(u.y >> 16)));
+    }
+    const float sgs = sigmoidf_(sg[t]);
+    const float4 shv = *reinterpret_cast<const float4*>(sh + static_cast<size_t>(t) * D + d);
+    const float y0 = s0 + sgs * shv.x, y1 = s1 + sgs * shv.y, y2 = s2 + sgs * shv.z, y3 = s3 + sgs * shv.w;
+    const float* rawt = raw + static_cast<size_t>(t) * hc;
+    float* ht = h + static_cast<size_t>(t) * hc * D + d;
+    for (int c = 0; c < hc; ++c) {
+        const float wgt = 2.0f * sigmoidf_(rawt[c] / static_cast<float>(hc));
+        float4 hv = *reinterpret_cast<const float4*>(ht + static_cast<size_t>(c) * D);
+        hv.x += y0 * wgt; hv.y += y1 * wgt; hv.z += y2 * wgt; hv.w += y3 * wgt;
+        *reinterpret_cast<float4*>(ht + static_cast<size_t>(c) * D) = hv;
+    }
+}
 }  // namespace
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int top_k, int D, int hc, float* h, cudaStream_t s) {
     moe_merge_inject_kernel<<<dim3((D + 255) / 256, 1), 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
@@ -277,6 +305,10 @@ void moe_merge_inject(const float* ye, const float* w, const float* sh, const fl
 void moe_merge_inject_n(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s) {
     if (N <= 1) { moe_merge_inject(ye, w, sh, sg, raw, top_k, D, hc, h, s); return; }
     moe_merge_inject_n_kernel<<<dim3((D + 255) / 256, static_cast<unsigned>(N)), 256, 0, s>>>(ye, w, sh, sg, raw, top_k, D, hc, h);
+}
+void moe_merge_inject_n_h16(const uint16_t* ye_h16, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s) {
+    const unsigned gx = static_cast<unsigned>(((D >> 2) + 255) / 256);
+    moe_merge_inject_n_h16_kernel<<<dim3(gx, static_cast<unsigned>(N)), 256, 0, s>>>(ye_h16, w, sh, sg, raw, top_k, D, hc, h);
 }
 
 // ---- multi-block argmax

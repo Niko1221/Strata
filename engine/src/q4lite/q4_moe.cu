@@ -1529,6 +1529,7 @@ struct TcArgs {
     float* out;
     unsigned mask;
     cudaStream_t s;
+    uint16_t* out_h16 = nullptr;
 };
 
 template <bool DN, int MODE, int TN, int C>
@@ -1619,13 +1620,14 @@ bool tc_split(GroupWork& w, const float* x, size_t n_rows, int K, int mode, cuda
 #include "q4_moe_i8_host.inc"   // tc8_go: the int8 tensor-core grouped experts
 
 bool tc_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int mode,
-           unsigned mask, cudaStream_t s, bool fwht_x = false, bool pre_split = false) {
+           unsigned mask, cudaStream_t s, bool fwht_x = false, bool pre_split = false, uint16_t* out_h16 = nullptr, bool* out_h16_used = nullptr) {
+    if (out_h16_used) *out_h16_used = false;
     if (w.tn == 0) return false;
     int dev = 0;
     cudaGetDevice(&dev);
     if (g_pf_i8_moe > 0 && tc8_available(dev)) {
         const int ns_moe = bw::pf_ns1_on(dev) ? 1 : tc8_ns(g_pf_i8_moe);
-        return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, s, fwht_x, pre_split);
+        return tc8_go(dn, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, x, out, ns_moe, mask, s, fwht_x, pre_split, out_h16, out_h16_used);
     }
     if (fwht_x || pre_split) return false;
     if (tc_is_volta(dev)) mode &= ~4;   // the WMMA group step uses both terms
@@ -2243,8 +2245,8 @@ bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, in
 }
 
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
-                   unsigned code_mask, cudaStream_t s, bool pre_split) {
-    return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s, false, pre_split);
+                   unsigned code_mask, cudaStream_t s, bool pre_split, uint16_t* ye_h16, bool* ye_h16_used) {
+    return tc_go(true, w, sec4, desc, layer_base, slab_ptrs, P, top_k, D, I, act, ye, mode, code_mask, s, false, pre_split, ye_h16, ye_h16_used);
 }
 
 bool moe_act_i8(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu,

@@ -119,7 +119,9 @@ bool tc_codes_ok(const GpuModel& m, MoeScratch& ms) {
     return mask != 0 && (mask & ~((1u << 1) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 7) | (1u << 8))) == 0;
 }
 void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, int N, const int* d_idx, const float* d_xr, float* d_gu, float* d_act, float* d_ye, cudaStream_t s,
-                const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false, bool fwht_x = false) {
+                const uint8_t* const* slab_override = nullptr, gpu::Q8Blk* d_xr_q8 = nullptr, gpu::Q8Blk* d_act_q8 = nullptr, bool xr_q8_ready = false, bool fwht_x = false,
+                unsigned gu_mask_in = 0, unsigned dn_mask_in = 0, bool* ye_h16_used = nullptr) {
+    if (ye_h16_used) *ye_h16_used = false;
     const Q4Cfg& c = m.cfg;
     const int lb = il * c.n_exp;
     const int P = N * c.top_k;
@@ -128,13 +130,21 @@ void moe_routed(const GpuModel& m, MoeScratch& ms, int grouped_min_n, int il, in
     if (!fwht_x && use_fused && N == 1 && gpu::moe_experts_fused_ok(c.top_k, c.D, c.I_moe)) {
         gpu::moe_experts_fused(m.d_sec4, m.d_experts, lb, d_idx, c.top_k, c.D, c.I_moe, d_xr, 0.0f, false, d_gu, d_ye, ms.ctr, slabs, s);
     } else if (grouped_min_n > 0 && ms.tc && N >= ms.tc_min_n && ms.gw.perm && tc_codes_ok(m, ms)) {
+        const unsigned gu_mask = gu_mask_in ? gu_mask_in : ms.tc_mask;
+        const unsigned dn_mask = dn_mask_in ? dn_mask_in : ms.tc_mask;
+#if defined(STRATA_USE_HIP)
+        if (c.n_exp <= 256 && !halo_q4_on()) gpu::grouped_tc_route_rdna23(ms.gw, d_idx, m.d_experts, lb, slabs, P, s);
+        else gpu::grouped_tc_route(ms.gw, d_idx, P, s);
+#else
         gpu::grouped_tc_route(ms.gw, d_idx, P, s);
-        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, ms.tc_mask, s, fwht_x);
+#endif
+        gpu::grouped_tc_gu(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_xr, d_gu, ms.tc_mode, gu_mask, s, fwht_x);
+        uint16_t* ye_h16 = (ye_h16_used && (c.D & 3) == 0) ? reinterpret_cast<uint16_t*>(d_ye) : nullptr;
         if (gpu::moe_act_i8(ms.gw, m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, s, slabs)) {
-            gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, nullptr, d_ye, ms.tc_mode, ms.tc_mask, s, true);
+            gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, nullptr, d_ye, ms.tc_mode, dn_mask, s, true, ye_h16, ye_h16_used);
         } else {
             gpu::moe_act(m.d_sec4, m.d_experts, lb, d_idx, d_gu, N, c.top_k, c.I_moe, 0.0f, false, d_act, false, s, slabs);
-            gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, ms.tc_mask, s);
+            gpu::grouped_tc_dn(ms.gw, m.d_sec4, m.d_experts, lb, slabs, P, c.top_k, c.D, c.I_moe, d_act, d_ye, ms.tc_mode, dn_mask, s, false, ye_h16, ye_h16_used);
         }
     } else if (grouped_min_n > 0 && N >= grouped_min_n && ms.gw.perm) {
         gpu::grouped_route(ms.gw, d_idx, P, s);
@@ -1502,7 +1512,17 @@ bool Q4Engine::forward(const int* ids, int N, int n_logits, std::vector<float>* 
 #endif
                 static const int halo_win_grp = halo_q4_env_sub_int("STRATA_HALO_Q4_WIN_GRP", 4);   // STRATA_HALO_Q4: verify windows take the grouped kernel from this many rows
                 if (I.halo && I.win_mode && halo_win_grp > 0) eff_grp_min = halo_win_grp;
-                moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, moe_fwht_fused ? I.x : I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready, moe_fwht_fused);
+                const unsigned gm = (il < 64) ? I.layer_gu_mask[il] : 0u;
+                const unsigned dm = (il < 64) ? I.layer_dn_mask[il] : 0u;
+                bool ye_is_h16 = false;
+                moe_routed(*m_, I.moe, eff_grp_min, il, N, I.ridx, moe_fwht_fused ? I.x : I.xr, I.gu, I.act, I.ye, st, eff_slabs, q8_in, q8_act, xr_q8_ready, moe_fwht_fused, gm, dm,
+                           (fuse_inject && N >= 64) ? &ye_is_h16 : nullptr);
+                if (ye_is_h16) {
+                    if (opt.profile) sec("moe_routed");
+                    if (two) cudaStreamWaitEvent(st, I.ev_join, 0);
+                    gpu::moe_merge_inject_n_h16(reinterpret_cast<const uint16_t*>(I.ye), I.rw, I.sh_y, I.sg, I.raw, N, c.top_k, D, c.hc, I.h, st);
+                    return;
+                }
             }
 #if !defined(STRATA_USE_HIP)
             if (pf_stage_active) {

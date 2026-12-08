@@ -40,6 +40,7 @@ void argmax_rows_q4(const float* logits, int N, int V, int* out, int slot, cudaS
 void moe_merge_inject(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int top_k, int D, int hc, float* h, cudaStream_t s);
 // multi-token N >= 1 form of moe_merge + hc_inject (used by verify windows and batched steps)
 void moe_merge_inject_n(const float* ye, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s);
+void moe_merge_inject_n_h16(const uint16_t* ye_h16, const float* w, const float* sh, const float* sg, const float* raw, int N, int top_k, int D, int hc, float* h, cudaStream_t s);
 
 // ---- PLE (Qwen4MoeTextPLELayer).  key_n / q_n: group-normed key projection / residual stream [N, hc*D]; value [N, D]
 // gv[t][c*D + d] = sigmoid(g) * value[t][d] with g = sqrt(max(|gate|, 1e-6)) * sign(gate), gate = sum_d key_n[t][c][d] * q_n[t][c][d] / sqrt(D)

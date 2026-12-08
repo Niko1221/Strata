@@ -363,6 +363,10 @@ void dir_s8_nq(int nq, const uint8_t* W, int rows, int K, int N, const GroupWork
 // One tile = one expert, up to NQ * 16 pairs; the A fragments are decoded straight from the slab's wire format into registers (unpack8 + i8_decode8: one 8-weight chunk is exactly one gfx12
 // fragment of the permuted k order), the B fragments are gathered from the int8 activation slices by the pair's row.  No LDS (except the 2 KiB table of codes 1 / 7), no barrier in the loop.
 // The group scale of an accumulator row is computed by the lane that holds that row as its A row and moved with a shuffle.
+typedef uint32_t dirx_u32_a2_t __attribute__((aligned(2)));
+typedef uint2 dirx_u64_a2_t __attribute__((aligned(2)));
+typedef uint4 dirx_u128_a2_t __attribute__((aligned(2)));
+
 template <int C>
 __device__ __forceinline__ iu8frag_t dirx_afrag(const uint8_t* blk, int g, int h, int j, const uint32_t* s_tab) {
     iu8frag_t f;
@@ -371,6 +375,53 @@ __device__ __forceinline__ iu8frag_t dirx_afrag(const uint8_t* blk, int g, int h
     unpack8<C>(blk, g * 8 + h * 4 + j, s_tab, w0, w1);
     const uint2 p = i8_decode8<C>(w0, w1);
     __builtin_memcpy(&f, &p, 8);
+#elif defined(__GFX11__)
+    (void) h;
+    if constexpr (C == 8) {
+        const uint4 v = *reinterpret_cast<const dirx_u128_a2_t*>(blk + 6 + g * 64 + j * 16);
+        __builtin_memcpy(&f, &v, 16);
+    } else if constexpr (C == 4) {
+        const uint2 p = *reinterpret_cast<const dirx_u64_a2_t*>(blk + 6 + g * 32 + j * 8);
+        auto unpack4 = [](uint32_t pk, uint32_t& o0, uint32_t& o1) {
+            const uint32_t b0 = pk & 0xFFu, b1 = (pk >> 8) & 0xFFu, b2 = (pk >> 16) & 0xFFu, b3 = (pk >> 24) & 0xFFu;
+            const uint32_t w0 = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
+            const uint32_t w1 = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
+            constexpr uint32_t Kc = (0x80u - 15u) * 0x01010101u;
+            o0 = ((w0 << 1) + Kc) ^ 0x80808080u;
+            o1 = ((w1 << 1) + Kc) ^ 0x80808080u;
+        };
+        uint32_t u[4];
+        unpack4(p.x, u[0], u[1]);
+        unpack4(p.y, u[2], u[3]);
+        __builtin_memcpy(&f, u, 16);
+    } else if constexpr (C == 6) {
+        const uint8_t* pl = blk + 6;
+        const int idx0 = g * 64 + j * 16;
+        const uint2 p = *reinterpret_cast<const dirx_u64_a2_t*>(pl + (idx0 >> 1));
+        const uint32_t ph = *reinterpret_cast<const dirx_u32_a2_t*>(pl + 128 + (idx0 >> 2));
+        auto unpack6 = [](uint32_t pk, uint32_t h16, uint32_t& o0, uint32_t& o1) {
+            const uint32_t b0 = pk & 0xFFu, b1 = (pk >> 8) & 0xFFu, b2 = (pk >> 16) & 0xFFu, b3 = (pk >> 24) & 0xFFu;
+            const uint32_t h0 = h16 & 0xFFu, h1 = (h16 >> 8) & 0xFFu;
+            uint32_t w0 = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
+            uint32_t w1 = (b2 & 0xFu) | ((b2 >> 4) << 8) | ((b3 & 0xFu) << 16) | ((b3 >> 4) << 24);
+            w0 |= ((h0 & 3u) << 4) | (((h0 >> 2) & 3u) << 12) | (((h0 >> 4) & 3u) << 20) | (((h0 >> 6) & 3u) << 28);
+            w1 |= ((h1 & 3u) << 4) | (((h1 >> 2) & 3u) << 12) | (((h1 >> 4) & 3u) << 20) | (((h1 >> 6) & 3u) << 28);
+            constexpr uint32_t Kc = (0x80u - 63u) * 0x01010101u;
+            o0 = ((w0 << 1) + Kc) ^ 0x80808080u;
+            o1 = ((w1 << 1) + Kc) ^ 0x80808080u;
+        };
+        uint32_t u[4];
+        unpack6(p.x, ph & 0xFFFFu, u[0], u[1]);
+        unpack6(p.y, ph >> 16, u[2], u[3]);
+        __builtin_memcpy(&f, u, 16);
+    } else {
+        uint32_t w0, w1, w2, w3;
+        unpack8<C>(blk, g * 8 + 2 * j, s_tab, w0, w1);
+        unpack8<C>(blk, g * 8 + 2 * j + 1, s_tab, w2, w3);
+        const uint2 p = i8_decode8<C>(w0, w1), q = i8_decode8<C>(w2, w3);
+        const uint4 u = make_uint4(p.x, p.y, q.x, q.y);
+        __builtin_memcpy(&f, &u, 16);
+    }
 #else
     (void) h;
     uint32_t w0, w1, w2, w3;
@@ -387,7 +438,7 @@ template <int C, bool DN, int NS, int NQ>
 __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                           const int* __restrict__ perm, int e, int jt, const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, int top_k, int rows, int K,
                                           int I, const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out,
-                                          const uint32_t* __restrict__ e8p) {
+                                          const uint32_t* __restrict__ e8p, uint16_t* __restrict__ out_h16 = nullptr) {
 #if defined(__GFX11__) || defined(__GFX12__)
     __shared__ __align__(16) uint32_t s_tab[(C == 1 || C == 7) ? 512 : 1];
     const ExpertDesc d = desc[layer_base + e];
@@ -412,30 +463,30 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
 #endif
     constexpr int SBB = sb_bytes(C);
     constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
-    const uint8_t* wrow[2];
+    const uint8_t* blk[2];
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
         const int r = row0 + 16 * t + l16;
-        wrow[t] = wbase + static_cast<size_t>(r < rows ? r : rows - 1) * nsb * SBB;
+        blk[t] = wbase + static_cast<size_t>(r < rows ? r : rows - 1) * nsb * SBB;
     }
+    const ptrdiff_t x2_delta = NS >= 2 ? (x2 - x1) : 0;
     const int* pairs = perm + first;
-    const int8_t* b1p[NQ];
-    const int8_t* b2p[NQ];
-    const float* xsr[NQ];
+    int trow[NQ];
     int opair[NQ];
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
         const int ix = 16 * q + l16;
         const int p = pairs[ix < nt ? ix : nt - 1];
         opair[q] = ix < nt ? p : -1;
-        const size_t tr = static_cast<size_t>(DN ? p : p / top_k);
-        b1p[q] = x1 + tr * K + boff;
-        b2p[q] = NS >= 2 ? x2 + tr * K + boff : nullptr;
-        xsr[q] = xs + tr * ngr;
+        trow[q] = DN ? p : p / top_k;
     }
+#if defined(__GFX11__)
+    const int r0_base = lane >> 4;
+#else
     int srow[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) srow[i] = dk::wmma_row_of(i, lane);
+#endif
     float tot[2][NQ][8];
 #pragma unroll
     for (int t = 0; t < 2; ++t)
@@ -444,72 +495,97 @@ __device__ __forceinline__ void dirx_body(const uint8_t* __restrict__ sec4, cons
 #pragma unroll
             for (int i = 0; i < 8; ++i) tot[t][q][i] = 0.0f;
 #pragma unroll 1
-    for (int sb = 0; sb < nsb; ++sb) {
-        const uint8_t* blk[2] = {wrow[0] + static_cast<size_t>(sb) * SBB, wrow[1] + static_cast<size_t>(sb) * SBB};
+    for (int sb = 0; sb < nsb; ++sb, blk[0] += SBB, blk[1] += SBB) {
         const float Dh[2] = {__half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk[0])))), __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk[1]))))};
 #pragma unroll 1
         for (int g = 0; g < 4; ++g) {
             const int gi = sb * 4 + g;
             const float eown[2] = {Dh[0] * div255(blk[0][2 + g]) * kHalfScale, Dh[1] * div255(blk[1][2 + g]) * kHalfScale};
+            float eff[2][8];
+#pragma unroll
+            for (int t = 0; t < 2; ++t)
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+#if defined(__GFX11__)
+                    eff[t][i] = __shfl(eown[t], 2 * i + r0_base);
+#else
+                    eff[t][i] = __shfl(eown[t], srow[i]);
+#endif
+                }
             iu8frag_t af[2][4];
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int j = 0; j < 4; ++j) af[t][j] = dirx_afrag<C>(blk[t], g, h, j, s_tab);
-            float is[NQ];
 #pragma unroll
-            for (int q = 0; q < NQ; ++q) is[q] = xsr[q][gi];
-            iacc_t cg[2][NQ];
-#pragma unroll
-            for (int t = 0; t < 2; ++t)
-#pragma unroll
-                for (int q = 0; q < NQ; ++q) cg[t][q] = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
-#pragma unroll
-            for (int sl = 0; sl < NS; ++sl) {
-                if (sl == 1) {
-#pragma unroll
-                    for (int t = 0; t < 2; ++t)
-#pragma unroll
-                        for (int q = 0; q < NQ; ++q) cg[t][q] = cg[t][q] * 254;
-                }
-#pragma unroll
-                for (int q = 0; q < NQ; ++q) {
-                    if (q < ntv) {
+            for (int q = 0; q < NQ; ++q) {
+                if (q < ntv) {
+                    const size_t tr = static_cast<size_t>(trow[q]);
+                    const float isq = xs[tr * ngr + gi];
+                    const int8_t* b1 = x1 + tr * K + gi * 64 + boff;
+                    iacc_t cg0 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    iacc_t cg1 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    {
                         uint4 vb[kDirNV];
-                        const int8_t* bp = (sl == 0 ? b1p[q] : b2p[q]) + gi * 64;
 #pragma unroll
-                        for (int v = 0; v < kDirNV; ++v) vb[v] = *reinterpret_cast<const uint4*>(bp + v * 16);
+                        for (int v = 0; v < kDirNV; ++v) vb[v] = *reinterpret_cast<const uint4*>(b1 + v * 16);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
                             const iu8frag_t b = dir_frag(vb, j);
-#pragma unroll
-                            for (int t = 0; t < 2; ++t) cg[t][q] = wmma_iu8(af[t][j], b, cg[t][q]);
+                            cg0 = wmma_iu8(af[0][j], b, cg0);
+                            cg1 = wmma_iu8(af[1][j], b, cg1);
                         }
+                    }
+                    if constexpr (NS >= 2) {
+                        cg0 = cg0 * 254;
+                        cg1 = cg1 * 254;
+                        uint4 vb[kDirNV];
+                        const int8_t* b2 = b1 + x2_delta;
+#pragma unroll
+                        for (int v = 0; v < kDirNV; ++v) vb[v] = *reinterpret_cast<const uint4*>(b2 + v * 16);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            const iu8frag_t b = dir_frag(vb, j);
+                            cg0 = wmma_iu8(af[0][j], b, cg0);
+                            cg1 = wmma_iu8(af[1][j], b, cg1);
+                        }
+                    }
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        tot[0][q][i] += (eff[0][i] * isq) * static_cast<float>(cg0[i]);
+                        tot[1][q][i] += (eff[1][i] * isq) * static_cast<float>(cg1[i]);
                     }
                 }
             }
-#pragma unroll
-            for (int t = 0; t < 2; ++t) {
-                float eff[8];
-#pragma unroll
-                for (int i = 0; i < 8; ++i) eff[i] = __shfl(eown[t], srow[i]);
-#pragma unroll
-                for (int q = 0; q < NQ; ++q)
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) tot[t][q][i] += (eff[i] * is[q]) * static_cast<float>(cg[t][q][i]);
-            }
         }
     }
+    // Coalesced epilogue store: transpose each 16-pair x 32-row tile through LDS (bank-conflict-free stride 33)
+    // so all 32 lanes write 32 contiguous rows (128 B cache line) per pair instead of 16 random-pair 4-byte scatters.
+    __shared__ float sout[4][16][33];
+    const int out_r = row0 + lane;
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
-        if (opair[q] >= 0) {
+        if (q < ntv) {
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int r = row0 + 16 * t + srow[i];
-                    if (r < rows) out[static_cast<size_t>(opair[q]) * rows + r] = tot[t][q][i];
+#if defined(__GFX11__)
+                    sout[warp][l16][16 * t + (2 * i + r0_base)] = tot[t][q][i];
+#else
+                    sout[warp][l16][16 * t + srow[i]] = tot[t][q][i];
+#endif
                 }
+            __builtin_amdgcn_wave_barrier();
+            const int t_end = min(16, nt - 16 * q);
+            for (int ti = 0; ti < t_end; ++ti) {
+                const int op = __shfl(opair[q], ti);
+                if (out_r < rows) {
+                    if (out_h16) out_h16[static_cast<size_t>(op) * rows + out_r] = __half_as_ushort(__float2half_rn(sout[warp][ti][lane]));
+                    else out[static_cast<size_t>(op) * rows + out_r] = sout[warp][ti][lane];
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
         }
     }
 #endif
@@ -519,10 +595,11 @@ template <int C, bool DN, int NS, int NQ>
 __global__ void __launch_bounds__(128) k_i8_dirx(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                  const int* __restrict__ perm, const int* __restrict__ tile_e, const int* __restrict__ tile_j, const int* __restrict__ exp_start,
                                                  const int* __restrict__ exp_cnt, const int* __restrict__ ntiles, int top_k, int rows, int K, int I, const int8_t* __restrict__ x1,
-                                                 const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+                                                 const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p,
+                                                 uint16_t* __restrict__ out_h16 = nullptr) {
     const int tile = blockIdx.y;
     if (tile >= ntiles[0]) return;
-    dirx_body<C, DN, NS, NQ>(sec4, desc, layer_base, slab_ptrs, perm, tile_e[tile], tile_j[tile], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
+    dirx_body<C, DN, NS, NQ>(sec4, desc, layer_base, slab_ptrs, perm, tile_e[tile], tile_j[tile], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p, out_h16);
 }
 
 // STRATA_RDNA23: compacted per-code tile launch (zero wasted empty blocks for non-matching codes)
@@ -530,9 +607,10 @@ template <int C, bool DN, int NS, int NQ>
 __global__ void __launch_bounds__(128) k_i8_dirx_c(const uint8_t* __restrict__ sec4, const ExpertDesc* __restrict__ desc, int layer_base, const uint8_t* const* __restrict__ slab_ptrs,
                                                    const int* __restrict__ perm, const int* __restrict__ code_tile_e, const int* __restrict__ code_tile_j, int code_stride,
                                                    const int* __restrict__ exp_start, const int* __restrict__ exp_cnt, const int* __restrict__ code_ntiles, int top_k, int rows, int K, int I,
-                                                   const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p) {
+                                                   const int8_t* __restrict__ x1, const int8_t* __restrict__ x2, const float* __restrict__ xs, float* __restrict__ out, const uint32_t* __restrict__ e8p,
+                                                   uint16_t* __restrict__ out_h16 = nullptr) {
     const int tile = blockIdx.y;
     if (tile >= code_ntiles[C]) return;
     const int off = C * code_stride + tile;
-    dirx_body<C, DN, NS, NQ>(sec4, desc, layer_base, slab_ptrs, perm, code_tile_e[off], code_tile_j[off], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p);
+    dirx_body<C, DN, NS, NQ>(sec4, desc, layer_base, slab_ptrs, perm, code_tile_e[off], code_tile_j[off], exp_start, exp_cnt, top_k, rows, K, I, x1, x2, xs, out, e8p, out_h16);
 }

@@ -57,7 +57,7 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
                     a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm,
                     wd.code_tile_e + c_off * wd.code_stride, wd.code_tile_j + c_off * wd.code_stride, wd.code_stride,
                     wd.exp_start, wd.exp_cnt, wd.code_ntiles + c_off, a.top_k, a.rows, a.K, a.I,
-                    reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
+                    reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev(), a.out_h16);
             }
             return;
         }
@@ -69,7 +69,7 @@ void tc8_run(const TcArgs& a, int min_nt = 0) {
                                                                         reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev(), min_nt);
         } else {
             k_i8_dirx<C, DN, NS, TN / 16><<<grid_d, 128, 0, a.s>>>(a.sec4, a.desc, a.layer_base, a.slab_ptrs, wd.perm, wd.tile_e, wd.tile_j, wd.exp_start, wd.exp_cnt, wd.ntiles, a.top_k, a.rows, a.K, a.I,
-                                                                   reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev());
+                                                                   reinterpret_cast<const int8_t*>(wd.xh), reinterpret_cast<const int8_t*>(wd.xl), wd.xs, a.out, e8p_dev(), a.out_h16);
         }
         return;
     }
@@ -129,7 +129,8 @@ void tc8_tn(const TcArgs& a) {
 }
 // ns: 1 or 2 int8 activation slices
 bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* out, int ns,
-            unsigned mask, cudaStream_t s, bool fwht_x = false, bool pre_split = false) {
+            unsigned mask, cudaStream_t s, bool fwht_x = false, bool pre_split = false, uint16_t* out_h16 = nullptr, bool* out_h16_used = nullptr) {
+    if (out_h16_used) *out_h16_used = false;
     const int K = dn ? I : D;
     const size_t n_rows = dn ? static_cast<size_t>(P) : static_cast<size_t>(P / top_k);
 #if defined(STRATA_USE_HIP)
@@ -162,7 +163,16 @@ bool tc8_go(bool dn, GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, 
     }
 #endif
     if (!pre_split && !tc8_split(w, x, n_rows, K, ns, s, fwht_x)) return false;
-    TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s};
+#if defined(STRATA_USE_HIP)
+    static const int use_dx_h16 = std::getenv("STRATA_Q4_PF_I8_DIRX") ? std::atoi(std::getenv("STRATA_Q4_PF_I8_DIRX")) : 1;
+    static const bool halo_dx_h16 = halo_q4_env_sub("STRATA_HALO_Q4_DIRX", true);
+    const bool use_h16 = dn && out_h16 != nullptr && use_dx_h16 != 0 && !(halo_dx_h16 && halo_q4_on());
+    if (out_h16_used) *out_h16_used = use_h16;
+    TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s, use_h16 ? out_h16 : nullptr};
+#else
+    (void) out_h16;
+    TcArgs a{&w, sec4, desc, layer_base, slab_ptrs, P, top_k, dn ? D : 2 * I, K, I, out, mask, s, nullptr};
+#endif
     if (dn) {
         if (ns >= 2) tc8_tn<true, 2>(a);
         else tc8_tn<true, 1>(a);

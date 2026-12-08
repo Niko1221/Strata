@@ -107,7 +107,7 @@ void grouped_tc_route(GroupWork& w, const int* idx, int P, cudaStream_t s);   //
 bool grouped_tc_gu(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* x, float* gu, int mode,
                    unsigned code_mask, cudaStream_t s, bool fwht_x = false);
 bool grouped_tc_dn(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const uint8_t* const* slab_ptrs, int P, int top_k, int D, int I, const float* act, float* ye, int mode,
-                   unsigned code_mask, cudaStream_t s, bool pre_split = false);
+                   unsigned code_mask, cudaStream_t s, bool pre_split = false, uint16_t* ye_h16 = nullptr, bool* ye_h16_used = nullptr);
 // Fused moe_act (SwiGLU + FWHT-128) + int8 activation split directly into GroupWork's xh/xl/xs buffers for grouped_tc_dn(..., pre_split=true). Returns false if int8 MoE is off/unavailable.
 bool moe_act_i8(GroupWork& w, const uint8_t* sec4, const ExpertDesc* desc, int layer_base, const int* idx, const float* gu, int N, int top_k, int I, float lim, bool post_silu,
                 cudaStream_t s, const uint8_t* const* slab_ptrs = nullptr);
