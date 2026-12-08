@@ -343,5 +343,270 @@ class Command(unittest.TestCase):
             self.assertTrue(lines[-1]["ok"] and lines[-1]["event"] == "result" and lines[-1]["fetched"])
 
 
+class Qwen4Gguf(unittest.TestCase):
+    """Qwen4-35B-A3B GGUF configs (official, custom quants, and bare family id) use strata-vision + mmproj-BF16.gguf, while .strata tiers keep Vision.strata."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.data = self.base / "data"
+        self.model_dir = self.base / "qwen4-gguf"
+        self.model_dir.mkdir(parents=True)
+        self.trunk = self.model_dir / "trunk40.gguf"
+        self.ple = self.model_dir / "shard2.gguf"
+        self.trunk.write_bytes(b"GGUF")
+        self.ple.write_bytes(b"GGUF")
+        self.pack = self.data / "packs" / "pack-UD-Q4_K_XL"
+        (self.pack / "tokenizer").mkdir(parents=True)
+        (self.pack / "native_experts.txt").write_text("x")
+        self.engine = self.base / "engine"
+        self.engine.mkdir()
+        exe = "strata-vision.exe" if os.name == "nt" else "strata-vision"
+        self.reader = self.engine / exe
+        self.reader.write_bytes(b"x")
+        self.mirror = self.base / "mirror"
+        served = self.mirror / "owner" / "repo" / "resolve" / "rev1"
+        served.mkdir(parents=True)
+        (served / NAME).write_bytes(BODY)
+        self.config = self.base / "install" / "strata-qwen4.json"
+        self.config.parent.mkdir()
+
+    def _write_cfg(self, model_name: str, *, exe: str = "component:strata-q4-lite", args: list[str] | None = None,
+                   vision: dict | None = None, backend: str | None = None, own_gguf_dir: Path | None = None) -> dict:
+        cfg: dict = {
+            "exe": exe,
+            "arch": "qwen4exp_q4_lite",
+            "model_name": model_name,
+            "args": args or ["--pack", str(self.pack), "--native", str(self.trunk), "--native-dense-gguf", str(self.trunk),
+                             "--ple-gguf", str(self.ple), "--vision", "--max-context", "32768"],
+        }
+        if backend is not None:
+            cfg["backend"] = backend
+        if own_gguf_dir is not None:
+            cfg["own_gguf_dir"] = str(own_gguf_dir)
+        if vision is not None:
+            cfg["vision"] = vision
+        self.config.write_text(json.dumps(cfg))
+        return cfg
+
+    def test_official_gguf_downloads_to_shared_data_models_dir_and_leaves_model_dir_untouched(self):
+        self._write_cfg("qwen4-35b-a3b-ud-q4_k_xl")
+        model_before = tree(self.model_dir)
+        expected_out = self.data / "models" / "qwen4-35b-a3b" / NAME
+        with mock.patch.object(pictures, "_qwen4_gguf_projector", return_value=TINY), mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}):
+            got = pictures.fetch(
+                self.config,
+                engine_dir=self.engine,
+                hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+                endpoint=self.mirror.as_uri(),
+                online=lambda url: True,
+            )
+        self.assertTrue(got["fetched"])
+        self.assertEqual(got["family"], "qwen4-35b-a3b")
+        self.assertEqual(Path(got["mmproj"]), expected_out)
+        self.assertEqual(expected_out.read_bytes(), BODY)
+        self.assertEqual(tree(self.model_dir), model_before)
+        self.assertIsInstance(got["vision"], dict)
+        self.assertEqual(got["vision"]["exe"], str(self.reader))
+        self.assertEqual(got["vision"]["mmproj"], str(expected_out))
+        self.assertEqual(got["vision"]["model"], str(self.trunk))
+
+    def test_custom_gguf_reuses_local_mmproj_without_network(self):
+        self._write_cfg("qwen4-35b-a3b-custom-q8_0")
+        existing = self.data / "models" / "qwen4-35b-a3b" / NAME
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_bytes(BODY)
+        pictures._mark(existing).write_text(f"sha256 {TINY.sha256}", encoding="utf-8")
+        with mock.patch.object(pictures, "_qwen4_gguf_projector", return_value=TINY):
+            got = pictures.fetch(
+                self.config,
+                engine_dir=self.engine,
+                hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+                online=lambda url: self.fail("verified local mmproj must be reused offline"),
+            )
+        self.assertFalse(got["fetched"])
+        self.assertEqual(got["family"], "qwen4-35b-a3b")
+        self.assertEqual(Path(got["mmproj"]), existing)
+        self.assertIsInstance(got["vision"], dict)
+        self.assertEqual(got["vision"]["mmproj"], str(existing))
+
+    def test_own_gguf_dir_is_reused_when_present_and_untouched_when_missing(self):
+        own_dir = self.base / "user-own-gguf"
+        own_dir.mkdir()
+        prepared = self.data / "models" / "qwen4-35b-a3b" / "prepared" / "UD-Q8_K_XL"
+        prepared.mkdir(parents=True)
+        prep_trunk = prepared / "trunk40-UD-Q8_K_XL.gguf"
+        prep_trunk.write_bytes(b"GGUF")
+        args = ["--pack", str(self.pack), "--native", str(prep_trunk), "--native-dense-gguf", str(prep_trunk),
+                "--ple-gguf", str(self.ple), "--vision", "--max-context", "32768"]
+        self._write_cfg("qwen4-35b-a3b-ud-q8_k_xl", args=args, own_gguf_dir=own_dir)
+        own_mm = own_dir / NAME
+        own_mm.write_bytes(BODY)
+        pictures._mark(own_mm).write_text(f"sha256 {TINY.sha256}", encoding="utf-8")
+        with mock.patch.object(pictures, "_qwen4_gguf_projector", return_value=TINY):
+            got = pictures.fetch(
+                self.config,
+                engine_dir=self.engine,
+                hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+                online=lambda url: self.fail("verified mmproj in own_gguf_dir must be reused offline"),
+            )
+        self.assertFalse(got["fetched"])
+        self.assertEqual(Path(got["mmproj"]), own_mm)
+
+        own_mm.unlink()
+        pictures._mark(own_mm).unlink()
+        own_before = tree(own_dir)
+        expected_out = self.data / "models" / "qwen4-35b-a3b" / NAME
+        with mock.patch.object(pictures, "_qwen4_gguf_projector", return_value=TINY), mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}):
+            got = pictures.fetch(
+                self.config,
+                engine_dir=self.engine,
+                hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+                endpoint=self.mirror.as_uri(),
+                online=lambda url: True,
+            )
+        self.assertTrue(got["fetched"])
+        self.assertEqual(Path(got["mmproj"]), expected_out)
+        self.assertEqual(tree(own_dir), own_before, "own_gguf_dir must stay untouched on download")
+
+    def test_bare_family_id_with_gguf_weights_routes_to_sidecar_not_vision_strata(self):
+        cfg = self._write_cfg("qwen4-35b-a3b")
+        self.assertTrue(pictures._is_qwen4_gguf(cfg, self.trunk))
+        with mock.patch.object(pictures, "_qwen4_gguf_projector", return_value=TINY), \
+                mock.patch.object(pictures, "_fetch_strata_vision", side_effect=AssertionError("GGUF bare id must not fetch Vision.strata")), \
+                mock.patch.dict(os.environ, {"STRATA_NO_ACQUIRE": ""}):
+            got = pictures.fetch(
+                self.config,
+                engine_dir=self.engine,
+                hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+                endpoint=self.mirror.as_uri(),
+                online=lambda url: True,
+            )
+        self.assertTrue(got["fetched"])
+        self.assertIsInstance(got["vision"], dict)
+        self.assertEqual(got["vision"]["exe"], str(self.reader))
+
+    def test_reader_dir_falls_back_from_flash_next_to_q4_lite(self):
+        exe_name = "strata-vision.exe" if os.name == "nt" else "strata-vision"
+        q4_dir = self.base / "components" / "shapes" / "q4_lite" / "engine" / "0.1.74"
+        q4_dir.mkdir(parents=True)
+        q4_exe = q4_dir / ("strata.exe" if os.name == "nt" else "strata")
+        q4_exe.write_bytes(b"e")
+        q4_reader = q4_dir / exe_name
+        q4_reader.write_bytes(b"v")
+        flash_dir = self.base / "components" / "engine" / "0.1.73"
+        flash_dir.mkdir(parents=True)
+
+        cfg_concrete = self._write_cfg("qwen4-35b-a3b-ud-q8_k_xl", exe=str(q4_exe))
+        existing = self.data / "models" / "qwen4-35b-a3b" / NAME
+        existing.parent.mkdir(parents=True, exist_ok=True)
+        existing.write_bytes(BODY)
+        pictures._mark(existing).write_text(f"sha256 {TINY.sha256}", encoding="utf-8")
+        with mock.patch.object(pictures, "_qwen4_gguf_projector", return_value=TINY):
+            got = pictures.fetch(
+                self.config,
+                engine_dir=flash_dir,
+                hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+                online=lambda url: self.fail("local mmproj must be reused"),
+            )
+        self.assertEqual(got["vision"]["exe"], str(q4_reader))
+        self.assertEqual(pictures._qwen4_reader_dir(self.engine, cfg_concrete), q4_dir)
+
+        self._write_cfg("qwen4-35b-a3b-ud-q8_k_xl", exe="component:strata-q4-lite")
+        fake_item = mock.Mock(root=q4_dir)
+        from strata_control import shape_engine
+        with mock.patch.object(pictures, "_qwen4_gguf_projector", return_value=TINY), \
+                mock.patch.object(shape_engine, "installed", return_value=[fake_item]) as inst_mock:
+            got = pictures.fetch(
+                self.config,
+                engine_dir=flash_dir,
+                hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+                online=lambda url: self.fail("local mmproj must be reused"),
+            )
+        inst_mock.assert_called_with("q4_lite", self.base / "components")
+        self.assertEqual(got["vision"]["exe"], str(q4_reader))
+
+    def test_existing_mmproj_fast_path_rebuilds_or_preserves_vision_section(self):
+        mm = self.model_dir / "mmproj-BF16.gguf"
+        mm.write_bytes(b"m")
+        old_section = {"exe": str(self.base / "old" / "strata-vision.exe"), "mmproj": str(mm), "model": str(self.trunk), "gpu": True, "max_tokens": 1024}
+        self._write_cfg("qwen4-35b-a3b-ud-q4_k_xl", vision=old_section)
+
+        got_cpu = pictures.fetch(
+            self.config,
+            engine_dir=self.engine,
+            asked="cpu",
+            hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+            online=lambda url: self.fail("fast path must not touch network"),
+        )
+        self.assertFalse(got_cpu["fetched"])
+        self.assertEqual(got_cpu["mmproj"], str(mm))
+        self.assertEqual(got_cpu["vision"]["exe"], str(self.reader))
+        self.assertFalse(got_cpu["vision"]["gpu"])
+
+        got_gpu = pictures.fetch(
+            self.config,
+            engine_dir=self.engine,
+            asked="gpu",
+            hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+            online=lambda url: self.fail("fast path must not touch network"),
+        )
+        self.assertFalse(got_gpu["fetched"])
+        self.assertEqual(got_gpu["vision"]["exe"], str(self.reader))
+        self.assertTrue(got_gpu["vision"]["gpu"])
+
+        empty_engine = self.base / "empty-engine"
+        empty_engine.mkdir()
+        got_empty = pictures.fetch(
+            self.config,
+            engine_dir=empty_engine,
+            asked="yes",
+            hardware={"vram_gb": 24, "make": "nvidia", "arch": 89},
+            online=lambda url: self.fail("fast path must not touch network"),
+        )
+        self.assertFalse(got_empty["fetched"])
+        self.assertEqual(got_empty["mmproj"], str(mm))
+        self.assertEqual(got_empty["vision"], old_section)
+
+    def test_strata_tiers_keep_vision_strata_path(self):
+        from strata_control import qwen4_family
+        strata_dir = self.base / "qwen4-strata"
+        strata_dir.mkdir()
+        for backend, build, fname in (("cuda", "Compact", "Qwen4-35B-A3B-Compact.strata"), ("metal", "Balanced", "Qwen4-35B-A3B-Balanced.strata")):
+            with self.subTest(backend=backend, build=build):
+                tier = strata_dir / fname
+                tier.write_bytes(b"STRATA")
+                vis = strata_dir / qwen4_family.VISION_FILE
+                vis.write_bytes(BODY)
+                pictures._mark(vis).write_text(f"sha256 {TINY.sha256}", encoding="utf-8")
+                exe = "component:strata-q4-lite/strata-q4-lite" if backend == "cuda" else "component:strata-q4-lite"
+                cfg = {
+                    "exe": exe,
+                    "arch": "qwen4exp_q4_lite",
+                    "model_name": qwen4_family.model_key(build),
+                    "backend": backend,
+                    "args": ["--model", str(tier), "--ple-gguf", str(self.ple), "--max-ctx", "32768"],
+                }
+                self.config.write_text(json.dumps(cfg))
+                self.assertFalse(pictures._is_qwen4_gguf(cfg, tier))
+                with mock.patch.dict(qwen4_family.FILES, {qwen4_family.VISION_FILE: (len(BODY), TINY.sha256)}):
+                    got = pictures.fetch(
+                        self.config,
+                        engine_dir=self.engine,
+                        online=lambda url: self.fail("local Vision.strata must be reused offline"),
+                    )
+                self.assertFalse(got["fetched"])
+                self.assertIsNone(got["vision"])
+                self.assertEqual(Path(got["mmproj"]), vis)
+
+    def test_qwen4_gguf_projector_pin_matches_qwen4_family(self):
+        from strata_control import qwen4_family
+        proj = pictures._qwen4_gguf_projector()
+        name, size, sha = qwen4_family.GGUF_FILES["mmproj"]
+        self.assertEqual((proj.name, proj.size, proj.sha256), (name, size, sha))
+        self.assertEqual((proj.repo, proj.revision), (qwen4_family.GGUF_REPO, qwen4_family.GGUF_REVISION))
+
+
 if __name__ == "__main__":
     unittest.main()
