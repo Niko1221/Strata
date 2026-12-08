@@ -318,12 +318,14 @@ public:
                 cudaMemset(pj_v_, 0, (size_t) max_ver_n_ * c.kv_dim() * 4);
                 cudaMemset(pj_ix_, 0, (size_t) max_ver_n_ * as_.ix_width() * 4);
                 // REVIEW-NV M6a: n = 2..4 as in 0.1.75.1 (the MTP K=2 / 3 windows); 8, 12, 16 (and 32 / 64) only when STRATA_NV_Q4 is on for this card
-                // (DFlash2, Tree16, the TC verify and the wide windows use them).  A failure above 4 turns off only the windows above 4.
+                // or when DFlash2 was explicitly selected (`opt.warm_df2_windows`).  A failure above 4 turns off only the windows above 4.
                 std::vector<int> warm_ns = {2, 3, 4};
-                if (bw::enabled(device_)) {
+                if (bw::enabled(device_) || opt.warm_df2_windows) {
                     for (int n : {8, 12, 16}) warm_ns.push_back(n);
-                    if (max_ver_n_ >= 32) warm_ns.push_back(32);
-                    if (max_ver_n_ >= 64) warm_ns.push_back(64);
+                    if (bw::enabled(device_)) {
+                        if (max_ver_n_ >= 32) warm_ns.push_back(32);
+                        if (max_ver_n_ >= 64) warm_ns.push_back(64);
+                    }
                 }
                 for (int n : warm_ns) {
                     if (!win_ok_ || (n > 4 && !win_wide_ok_)) break;

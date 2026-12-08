@@ -225,6 +225,11 @@ def build_sets(setup=None) -> list[dict]:
             quant = q4.GGUF_QUANTS[build]
             # a GSQ-RCO build also reads ISTA-DASLab's BF16 table (its model card's recommended one): a second pin of the same slot
             ple_pins = [gp("shard2")] + [_pin(n, size, sha, fam, build, "shard2", False, src) for n, size, sha in q4.gguf_ple_files_of(build)[1:]]
+            if build not in q4.GSQ_BUILDS:
+                # Unsloth publishes its per-layer table in three precisions (IQ4_NL, Q5_1, Q8_0) that go with any quant: a Q4_K_XL folder with the Q8_0 table
+                # is complete, and setup takes the table the scan found (--gguf-file shard2=...). Only the first pin is what a missing table is downloaded as.
+                have = {p["name"] for p in ple_pins}
+                ple_pins += [_pin(v[0], v[1], v[2], fam, build, "shard2", False, src) for v in q4.GGUF_PLE_SHARDS.values() if v[0] not in have]
             sets.append({"family": fam, "model": build, "title": f"Qwen4-35B-A3B {build}", "slots": [
                 {"role": "shard1", "pins": [gp("shard1")], "optional": False},
                 {"role": "shard2", "pins": ple_pins, "optional": False},
@@ -529,14 +534,15 @@ def scan(path, verify: str = "size", dest: str | None = None, *, setup=None, on_
         builds.append({"family": s["family"], "model": s["model"], "title": s["title"], "state": "complete" if not missing else "partial",
                        "can_start": not any(not m["optional"] for m in missing), "files": have, "missing": missing, "optional_missing": optional_missing,
                        "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": prepared})
+    # (before the "other" list below: a PLE file that is shard N of a split set is part of that set, not a stray companion)
+    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
+    builds += generic
     for r in rows:
         if r["path"] in used:
             continue
         if r["role"] in ("ple", "mtp", "mmproj", "vision", "loop"):
             r["note"] = r["note"] or f"A {ROLE_WORDS.get(r['role'], r['role'])} file, not a model."
         result["other"].append(r["path"])
-    generic = _generic_sets(rows, reg, write_to, used) if not builds else []
-    builds += generic
     if not builds:
         guess = _unpinned_models(rows)
         builds += guess
@@ -564,10 +570,22 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
         m = SHARD.match(r["name"])
         if m and r["role"] == "model":
             groups.setdefault(f"{m.group('base')}|{int(m.group('count'))}", []).append(r)
+    # A shard of a split set can hold only the per-layer table (Flash-Next, Qwen4: shard 2), so its role by content is "ple". Its name and its own header
+    # (split.count, split.no counted from 0) say it is shard N of this set; it then counts as that shard. A PLE file alone never makes a set.
+    for r in rows:
+        m = SHARD.match(r["name"])
+        if not m or r["role"] != "ple":
+            continue
+        count, no = int(m.group("count")), int(m.group("no"))
+        key = f"{m.group('base')}|{count}"
+        split = r.get("split") or {}
+        if key in groups and split.get("count") == count and split.get("no") == no - 1:
+            groups[key].append(r)
     out = []
     for key, members in groups.items():
         base, count = key.split("|")
         count = int(count)
+        members.sort(key=lambda r: int(SHARD.match(r["name"]).group("no")))
         have_no = {int(SHARD.match(r["name"]).group("no")) for r in members}
         pins = {p["name"].lower(): p for p in reg.generic}
         missing = []
@@ -579,9 +597,16 @@ def _generic_sets(rows: list[dict], reg: Registry, write_to: Path, used: set) ->
             missing.append({"name": name, "bytes": pin["size"] if pin else None, "role": "model", "optional": False,
                             "source": pin["source"] if pin else "", "to": str(write_to / name), "key": f"generic|{name}"})
         first = members[0]
-        out.append({"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
-                    "can_start": not missing, "files": [{"role": "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
-                    "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []})
+        # A set with a per-layer shard of the person's own is not a catalog build: Start would post an install with an empty family. It is a custom set
+        # (the app offers "Use as my own build", which opens Control's import plan, where these shards are accepted).
+        own_set = any(r["role"] == "ple" for r in members) or not first.get("family")          # (no family: Start would post an install with an empty family, "Family must be one of ... (got '')", #8363)
+        build = {"family": first.get("family") or "", "model": first.get("build") or base, "title": base, "state": "complete" if not missing else "partial",
+                 "can_start": not missing and not own_set,
+                 "files": [{"role": "ple" if r["role"] == "ple" else "model", "name": r["name"], "path": r["path"], "bytes": r["bytes"], "verified": r["verified"]} for r in members],
+                 "missing": missing, "optional_missing": [], "download_gb": _gb(sum(m["bytes"] or 0 for m in missing)), "prepared": []}
+        if own_set and not missing:
+            build["custom"] = True
+        out.append(build)
         used.update(r["path"] for r in members)
     return out
 

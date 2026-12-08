@@ -472,6 +472,61 @@ class EngineUpdate(UpdaterCase):
         self.assertEqual(done.stdout.strip(), "[]")
 
 
+class OneEngineDecisionPerRun(UpdaterCase):
+    """(#7614) A `strata update` with nothing to do asked for the same engine decision three times — once per pass — plus once for
+    the prune check, and every ask is a full SHA-256 of every installed engine copy (12.7 s of hashing for nine copies on the
+    issue's PC). The answer is remembered per disk state now: one run reads the bytes once, and a changed package, a pin or a
+    state write is never answered from before the change."""
+
+    def full_verifies(self):
+        """Count `ec.verify(full=True)` calls on packages under the components folder (the metric of the issue: 'verify calls 27
+        (full 27)'), keeping the real check. The packager's own check of a package it just built does not count."""
+        real, counted = ec.verify, []
+        def counting(component, **options):
+            if options.get("full") and not options.get("structure_only") and self.components in component.root.parents:
+                counted.append(component.root.name)
+            return real(component, **options)
+        patch = mock.patch.object(ec, "verify", counting)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return counted
+
+    def test_a_run_with_nothing_to_do_hashes_the_installed_copies_once(self):
+        self.install_current("0.1.44")
+        self.install_current("0.1.45")
+        self.publish(("0.1.45", fx.GOOD_ENGINE))            # the feed offers exactly what is installed
+        counted = self.full_verifies()
+        out = updater.run_update(self.ctx(), control=False)
+        self.assertEqual(out["results"][0]["status"], "current", out)
+        self.assertEqual(counted, [f"0.1.45-{self.platform}-{self.tag}"],
+                         "one full hash of the engine the run decides on (#7622: the other copies are only looked at), not one per decision pass")
+        self.assertEqual(len(counted), 1)
+
+    def test_a_second_command_hashes_again_and_a_changed_disk_is_never_answered_from_before(self):
+        self.install_current("0.1.45")
+        self.install_current("0.1.46")
+        counted = self.full_verifies()
+        hardware = {**self.hardware}
+        self.assertEqual(updater.installed_engine(self.components, hardware)[0].version, "0.1.46")
+        self.assertEqual(len(counted), 1)
+        updater.installed_engine(self.components, hardware)          # the same disk: answered, not re-hashed
+        self.assertEqual(len(counted), 1)
+        # a pin written by a switch (a State.save) drops the answer: the pinned package wins
+        state = updater.State(self.components)
+        state.section("engine")["pinned"] = f"0.1.45-{self.platform}-{self.tag}"
+        state.save()
+        self.assertEqual(updater.installed_engine(self.components, hardware)[0].version, "0.1.45")
+        # and taking the pin away again (the way a switch does) is seen too
+        state = updater.State(self.components)
+        state.section("engine").pop("pinned", None)
+        state.save()
+        self.assertEqual(updater.installed_engine(self.components, hardware)[0].version, "0.1.46")
+        # a package folder that appears (another process installed one) changes the answer with no save of ours
+        self.install_current("0.1.47")
+        self.assertEqual(updater.installed_engine(self.components, hardware)[0].version, "0.1.47")
+        self.assertEqual(len(counted), 1 + 1 + 1 + 1, "each change re-hashes the engine it picks: the first answer, the pin, the unpin, the new folder")
+
+
 class StartPathSignature(UpdaterCase):
     """A start verifies a signed package with the keys this build trusts, without anything registering a verifier first."""
 

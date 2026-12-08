@@ -86,7 +86,7 @@ def _profile_change_plan(profile: str, overrides: object, source_config: object)
         if source_revision != revision:
             raise ProfileError("profile changed during source preview; retry", 6)
         source = proposed_source["source_config"]
-    proposed = {**current, "source_config": source, "overrides": dict(overrides)}
+    proposed = profiles.with_hand_set(current, {**current, "source_config": source, "overrides": dict(overrides)})   # what the person changed is theirs: a launch keeps it (#8489)
     profiles.validate_profile(proposed, expected_name=profile)
     path = Path(source)
     try:

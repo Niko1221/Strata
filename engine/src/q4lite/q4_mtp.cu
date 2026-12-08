@@ -1548,6 +1548,34 @@ void make_dist(const float* lg_in, int V, const SpecSampling& q, const std::vect
 }
 }  // namespace
 
+void spec_accept_sampled_host(const float* win_lg, int N, int V, const int* win, const SpecSampling& sp,
+                              const std::vector<int>& seq, std::mt19937_64& rng,
+                              std::vector<float>& copy, std::vector<int>& scratch, std::vector<int>& hist,
+                              int& keep_out, int& next_tok_out) {
+    const int nd = N - 1;
+    int keep = 1, next_tok = -1;
+    Dist dist;
+    hist = seq;
+    for (int j = 0; j < nd; ++j) {
+        make_dist(win_lg + static_cast<size_t>(j) * V, V, sp, hist, copy, scratch, dist);
+        const int d = win[1 + j];
+        const double u = std::uniform_real_distribution<double>(0, 1)(rng);
+        if (u < dist.prob_of(d)) {
+            ++keep;
+            hist.push_back(d);
+            continue;
+        }
+        next_tok = dist.draw(rng, d);
+        break;
+    }
+    if (next_tok < 0) {
+        make_dist(win_lg + static_cast<size_t>(nd) * V, V, sp, hist, copy, scratch, dist);
+        next_tok = dist.draw(rng);
+    }
+    keep_out = keep;
+    next_tok_out = next_tok;
+}
+
 
 // ------------------------------------------------------------------------------------------------ the decoder (CLI and serve)
 SpecDecoder::SpecDecoder(Q4Engine& e, Q4Mtp& m, int K) : eng_(e), mtp_(m), K_(K) {
