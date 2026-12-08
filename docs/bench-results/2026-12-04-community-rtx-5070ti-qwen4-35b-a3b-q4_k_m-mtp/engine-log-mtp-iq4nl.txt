@@ -1,0 +1,6 @@
+[strata] Drafting: MTP (DFlash2 is for Qwen3.8-Flash-Next only)
+[strata] loading the experts into RAM (about 22 GB) and locking part of them for the GPU.
+         Please wait and don't close this window; the server says when it is ready.
+[strata] filling the GPU's expert cache (5520 experts, 9.79 GiB of VRAM) ...
+[strata] almost ready ...
+ready: http://127.0.0.1:8086/v1  (OpenAI: /v1/chat/completions, Anthropic: /v1/messages, context 131072 tokens)
