@@ -6560,6 +6560,68 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_DENSE_I8_TC_FUSE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2308,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2660,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "core",
+   "note": "Fuse multi-output Q8_0 INT8 TC projections (GDN QKV+Z, QSA Q+K+V) via dense_i8_tc_q8_multi_mmvq for T<=8 on sm_80+ when STRATA_DENSE_I8_TC_MIN_T<=8 and nv8211 is active (0 disables, 1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_DENSE_I8_TC_K512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/dense_i8_tc.cu",
+     "line": 2703,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "512-col double-buffered cp.async.cg Q8_0 INT8 TC decode kernel for T<=8, n_in%512==0 on sm_80+ when STRATA_DENSE_I8_TC_MIN_T<=8 and nv8211 is active (0-ULP bit-exact; 0 disables, 1 forces on).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_DENSE_I8_TC_L2ACT",
    "backends": [
     "cuda-hip"
@@ -6602,6 +6664,18 @@
      "file": "engine/src/kernels/cuda/native_mmvq.cu",
      "line": 3854,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2314,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2666,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -17673,6 +17747,12 @@
     "sycl"
    ],
    "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 5329,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
     {
      "file": "engine/src/prefill/prefill.cpp",
      "line": 5541,
@@ -52999,8 +53079,14 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 511,
+     "line": 677,
      "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1063,
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
@@ -53058,6 +53144,41 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_MXFP8_HCDOWN",
+   "backends": [
+    "cuda",
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm_mxfp8.cuh",
+     "line": 540,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1062,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Enable MXFP8 hc_down GEMM on sm_120 (requires STRATA_PF_MXFP8=1): fuses xn_fp8 quant into R16 HC write at T>=4096 when STRATA_PF_R16=1 and STRATA_PF_FUSE_INJECT=1, and allows unfused run_16 for N>=256, K>=8192 at T>=1024.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_MXFP8_MIN_N",
    "backends": [
     "cuda-hip"
@@ -53065,7 +53186,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 446,
+     "line": 530,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53086,7 +53207,7 @@
    "last_date": "2026-12-07",
    "status": "research",
    "owner": "prefill",
-   "note": "Minimum output width for opt-in MXFP8 dense prefill; 256 on the 2048/4/256 geometry, 1024 otherwise.",
+   "note": "Minimum output width for opt-in MXFP8 dense prefill (default 1024; set 512 to cover 512-wide projections).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53098,7 +53219,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/gemm_mxfp8.cuh",
-     "line": 452,
+     "line": 535,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53119,7 +53240,7 @@
    "last_date": "2026-11-22",
    "status": "opt-in",
    "owner": "prefill",
-   "note": "minimum prompt tokens for MXFP8 dense prefill (active with STRATA_PF_MXFP8=1) in engine/src/prefill/gemm_mxfp8.cuh:441",
+   "note": "Minimum prompt tokens for MXFP8 dense prefill (active with STRATA_PF_MXFP8=1, default 1024) in engine/src/prefill/gemm_mxfp8.cuh:535",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53153,6 +53274,34 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "code_default=0 in engine/src/prefill/moe_fp8_mxf_tc.cu:724; opt-in Blackwell MXFP8 MoE prefill tensor-core path",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_MXFP8_MOE_V2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fp8_mxf_tc.cu",
+     "line": 1352,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Fallback toggle (=1) to select the v2 WR=128xTR=128 MXFP8 MoE kernel instead of the v3 WR=256xTR=128 super-tile when STRATA_PF_MXFP8_MOE=1.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53946,6 +54095,34 @@
    "status": "research",
    "owner": "prefill",
    "note": "[auto] not documented for users; code default not readable from the call",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_R16",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/prefill.cpp",
+     "line": 1024,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Zero-VRAM scaled FP16 hyper-connection residual (R16 = fp16(R * 0.25)) during CUDA prefill, halving residual DRAM traffic.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -60011,6 +60188,40 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PROMPT_ATTN_P2",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4777,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4906,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "INT8-KV prompt attention v3 tensor-core variants on sm_80+: 1/2=2-pass P2, 3=i8v3_p2t hybrid (ldmatrix QK + tr4x4 u8xs8 PV + fused gate, STACK:0).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PROMPT_ATTN_Q4",
    "backends": [
     "cuda-hip",
@@ -64819,6 +65030,30 @@
    ],
    "reads": [
     {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4611,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 2865,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3300,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3331,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/src/core/mtp.cpp",
      "line": 1450,
      "backend": "cuda-hip",
@@ -64827,24 +65062,6 @@
     {
      "file": "engine/src/core/mtp.cpp",
      "line": 2634,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 2776,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 3208,
-     "backend": "cuda-hip",
-     "fn": "getenv"
-    },
-    {
-     "file": "engine/src/core/verify.cpp",
-     "line": 3238,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -64869,6 +65086,62 @@
    "status": "opt-in",
    "owner": "core",
    "note": "[auto] documented for users (docs/DETAILS.md:1114), 1 more",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_SPLIT_FUSE_Q8",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/verify.cpp",
+     "line": 3332,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "on",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "rollback",
+   "owner": "core",
+   "note": "Fuse QSA output gate + Q8_1 quantization directly into split decode attention merge when STRATA_QSA_SPLIT_ATTN>0 (default on under split attn; 0 disables).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_QSA_SPLIT_MAX_SP",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/qsa_prompt_attn.cu",
+     "line": 4615,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "32",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "Override maximum split-K partitions for split QSA decode attention (STRATA_QSA_SPLIT_ATTN=1|2; default auto up to 32).",
    "retire_after": "",
    "retired_in": ""
   },

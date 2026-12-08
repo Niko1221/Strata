@@ -66,6 +66,10 @@ public:
     void set_f16_io(bool on) { f16_io_ = on; }
     /// Disable MXFP8 weight-pointer caching for the next bf16() call when W points to a reused scratch buffer.
     void set_bf16_nocache(bool nocache) { mxfp8_nocache_ = nocache; }
+    /// Blackwell MXFP8 BF16-weight GEMM consuming pre-quantized (X_fp8, X_sf) from a fused producer (returns false if unavailable).
+    /// Contract: X_fp8 must be allocated and zero-padded to ((T + 15) & ~15) * K bytes; X_sf to ((T + 127) & ~127) * (((K/32)+3)&~3) bytes.
+    bool bf16_mxfp8_prequant(const uint8_t* X_fp8, const uint8_t* X_sf, const uint16_t* W, float* Y,
+                             int64_t T, int64_t N, int64_t K, int64_t ldy = 0, float beta = 0.0f);
 
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);

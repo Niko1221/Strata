@@ -34,6 +34,18 @@ bool dense_i8_tc_prefill_enabled();
 bool dense_i8_tc_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                       int n_in, int n_out, int T, void* stream);
 
+struct DenseI8TcQ8Out {
+    const void* weights;
+    float* y;
+    int n_out;
+};
+
+/// Multi-output Q8_0 INT8 TC GEMM (2 or 3 matrices sharing the same `x_q8_1`, T in [1..8], n_in % 512 == 0).
+/// Each output's `n_out` must be a positive multiple of 16 and `weights` 16-byte aligned.
+/// Returns true if launched; false if unsupported (caller falls back to separate calls).
+bool dense_i8_tc_q8_multi_mmvq(const void* x_q8_1, int n_in, int T, const DenseI8TcQ8Out* outs, int n_outs,
+                               void* stream);
+
 /// Required scratch bytes for `dense_i8_tc_prefill` (holds quantized `block_q8_1` rows for `T` tokens of width `K`).
 size_t dense_i8_tc_prefill_scratch_bytes(int64_t T, int64_t K);
 
