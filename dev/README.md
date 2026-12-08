@@ -1,0 +1,156 @@
+# xwing dev setup — Qwen4-35B-A3B on Strix Halo
+
+Fork: `scottjoyner/strata` (from `Niko1221/Strata`, v0.2.29 stamp), cloned to
+`/home/scott/git/strata` (a symlink into `/media/scott/data/git`).
+
+## Machine
+
+- Host `xwing`, Ubuntu 26.04, kernel 7.0, 24 CPU threads, 30 GiB RAM + 31 GiB swap.
+- AMD Ryzen AI Max / Strix Halo: Radeon 8060S iGPU (`gfx1151`, KFD GPU 0) and
+  XDNA2 NPU at `c4:00.1` (`/dev/accel/accel0`). Unified memory: GPU "VRAM" is RAM.
+- Engine in use: `strata-q4-lite` 0.1.75.1 (release `linux-x86_64-hip-halo`),
+  control 0.1.75.2. Model: `Qwen4-35B-A3B-Compact.strata` + `PLE-Q4.gguf`,
+  int8 KV, 64K context, `--parallel 4`, `--expert-frac 0.8`, `--ple-io direct`.
+  Files live in `~/.local/state/xwing-strata-qwen4-20261207/` (23 GiB; not copied).
+
+## What runs at boot, and what we did
+
+- **Kept running:** `xwing-strata-qwen4.service` (user unit, enabled) → API on
+  `127.0.0.1:1234`. It is the benchmark target. Hermes gateway's active config
+  (`~/.hermes/config.yaml`) points at that port, so stopping it breaks Hermes
+  model calls until a replacement server is up.
+- **Already inactive:** `npu-inference.service` is installed in
+  `/etc/systemd/system` but **disabled/stopped**; the LFM3 `@reboot` lines in
+  crontab are all commented out. Nothing is serving on port 1236.
+- **Left alone (low impact):** fleet agents, two ephemeral CI runner containers,
+  Neo4j, RustDesk, Tailscale.
+- To free the GPU for a second engine you must stop the qualified service:
+
+  ```sh
+  systemctl --user stop xwing-strata-qwen4.service
+  # restore later:
+  systemctl --user start xwing-strata-qwen4.service
+  ```
+
+  Do not run two instances of this 35B model: 30 GiB of unified memory is not
+  enough. Prior qualification showed 12 slots OOM (`cudaMalloc` expert pool),
+  while 4 slots fit (about 14.3 GiB VRAM, ~99% GPU).
+
+## Fork changes (all in this clone, uncommitted)
+
+1. `terminal/tools/strata_bench.py` previously always sent `"model": "strata"`.
+   This server runs `--strict-model`, so those requests were rejected. It now
+   discovers the serving id from `/v1/models` (or `--model ID`) for both chat
+   and burst requests.
+2. `terminal/strata_control/qwen4_family.py`: added `--expert-frac` and
+   `--ple-io` to `STRATA_SERVE_FLAGS` (and un-ignored `--ple-io`). This Control
+   build (0.1.77) otherwise strips both, so a dev server could not reproduce
+   the qualified service's settings.
+3. Same file: added 32 CUs to `STRIX_HALO_CARD_CUS`. This machine is a Ryzen AI
+   Max PRO 390 / Radeon **8050S** with 32 CUs; the stock guard only accepts 20
+   or 40 and silently dropped `--parallel`. `dev/serve-dev.sh` also exports
+   `STRATA_HALO_Q4=1` for the same reason.
+
+After these, `strata_engine_args()` produces exactly the qualified flags:
+`--model ... --ple-gguf ... --max-ctx 65536 --kv int8 --expert-frac 0.8
+--ple-io direct --parallel 4`.
+
+## Benchmark the live qualified server
+
+```sh
+dev/bench-live.sh                     # 1 run per test, 4 concurrent clients
+STRATA_RUNS=3 STRATA_LONG=1 dev/bench-live.sh
+STRATA_URL=http://127.0.0.1:19184 dev/bench-live.sh   # against a dev server
+```
+
+**Use `dev/bench-isolated.sh` for real numbers.** The first run with
+`bench-live.sh` measured 4 clients at only 5.3 tok/s. `/metrics` showed why:
+Hermes gateway (pid 2437) holds two live connections to port 1234 and keeps
+sending ~15K-token cached turns, so a "shared" benchmark measures both
+workloads and the batch slots queue behind the agent traffic. The fork's
+`benchmark_lease` only prevents two benchmark *runners* from overlapping; it
+does not quiet other clients. `bench-isolated.sh` pauses
+`hermes-gateway.service`, waits for in-flight requests to drain, runs the
+suite, and restores the service on exit via a trap. Expect up to
+`TimeoutStopSec=210` (about 3.5 min) for the pause: Hermes waits for child
+shell/SSH commands with 60–90 s timeouts before it exits.
+
+Reports land in `docs/bench-results/`. `results.json` holds every request;
+`README.md` is the shareable table. Live engine state is at
+`curl -s http://127.0.0.1:1234/metrics`.
+
+Prior local measurements (12-07): single-stream decode ~41 tok/s; 4 slots
+~82.5 aggregate tok/s (each ~20 tok/s); 21.9M prompt tokens with ~93.5% KV
+reuse over a sustained ~1h agent run.
+
+Clean isolated baseline on 12-08 (`docs/bench-results/2026-12-08-community-8050s-strata-qwen4-35b-a3b-compact-2/`):
+chat decode **40.4 tok/s** median (TTFT 0.30 s), 4K prompt **595.0 tok/s**,
+16K prompt **563.9 tok/s**, agent decode **39.3 tok/s** (71.3% cache hit),
+4 concurrent clients **66.7 tok/s** total. An earlier unisolated run on the
+same live service reported 22.0/17.3/5.3 for the same three numbers; it was
+sharing the batch slots with Hermes agent traffic and was discarded.
+
+Engine A/B (stop one engine, one isolation window, restore on exit):
+
+```sh
+dev/ab-sweep.sh baseline fast
+# optional arms: frac85 (--expert-frac 0.85), kv8v4, parallel2
+```
+
+Results go to `docs/bench-results/ab-<arm>/` and logs to `dev/ab-<arm>-*.log`.
+Extra engine flags go into a generated config's `args` list (not onto
+`server.py`'s argv, which rejects them).
+
+First A/B control arm (`baseline`, fresh dev engine, no new switches):
+chat **43.4 tok/s**, agent **42.5 tok/s**, 4K/16K prefill **662.8/619.9 tok/s**,
+4 clients **74.8 tok/s**. This is the number the `fast` arm must beat.
+
+`fast` arm (gfx1151 opt-in set): 4K/16K prefill **772.8/757.1 tok/s**
+(+16.6% / +22.1%), TTFT 5.21/21.23 s (−14% / −18%), chat decode **43.8**,
+agent decode **41.4**, 4 clients **75.5**. Clear prefill win, decode roughly
+flat (agent −2.6% on a single run, inside noise). Both arms left the services
+restored. For prompt-heavy agent work this set is worth keeping; decode needs
+more runs (prefer `STRATA_RUNS=3`) before a verdict.
+
+`frac85` arm (`--expert-frac 0.85`): chat **43.1**, agent **41.8**,
+4K/16K prefill **653.2/618.7**, 4 clients **74.8** — a wash against control.
+Keep the qualified 0.8.
+
+`kv8v4` arm: chat **41.9**, agent **41.3**, prefill **635.8/601.2**, 4 clients
+**73.0**. `fastkv` (fast set + k8v4): chat **41.6**, agent **40.7**, prefill
+**624.8/588.2**, 4 clients **72.3** — k8v4 is slower and wipes out the fast
+set's prefill gain. Keep `--kv int8`.
+
+## Verdict
+
+Adopt the gfx1151 opt-in switch set (`STRATA_FAST=1 dev/serve-dev.sh`), keep
+`--expert-frac 0.8`, `--kv int8`, `--parallel 4`. Net: prefill +17–22%,
+TTFT −14–18%, decode flat. The other three knobs tested were neutral or worse.
+All A/B arms left `hermes-gateway.service` and `xwing-strata-qwen4.service`
+restored and active.
+
+## Tuning plan (gfx1151, Linux)
+
+Defaults already on for gfx1151 are in `docs/STRIX_HALO.md` §4. Opt-in switches
+(§5) change numerics, so A/B them with the same prompts before adopting:
+
+```sh
+export STRATA_PF_FUSED=1 STRATA_PF_GEMM=1 STRATA_HC_UPMIX=1
+export STRATA_PA_FAST=1 STRATA_HIP_WMMA=1 STRATA_SELECT_WMMA=1
+export STRATA_PF_SWITCH_MIN_T=4096 STRATA_PREFILL_STREAM_MIN=128
+```
+
+Other knobs to A/B after stopping the qualified service:
+`--expert-frac` (0.8 → 0.85/0.9), `--kv int8` vs `k8v4`, `--parallel 2/4`,
+`--ple-io direct`, `STRATA_SH_STREAM=1`, `STRATA_PF_F16=1`,
+`STRATA_HIPBLASLT_TABLE=on|off`, and the packaged gfx1151 tuning table
+(`terminal/tools/hip/gfx1151-hipblaslt-1004xx.txt`).
+
+Build from source (only if changing engine code; system ROCm 7 is present):
+
+```sh
+cmake -S engine -B build-halo -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DSTRATA_ENABLE_HIP=ON -DSTRATA_ENABLE_CUDA=OFF \
+  -DCMAKE_HIP_ARCHITECTURES=gfx1151
+cmake --build build-halo --target strata -j 8
+```
