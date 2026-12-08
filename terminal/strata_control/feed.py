@@ -779,12 +779,25 @@ def select_engine(packages, hardware: dict) -> tuple[EnginePackage | None, list[
         exact = [p for p in fitting if p.backend == "hip" and p.variant.lower() == wanted_variant]
         if exact:
             fitting = exact
-    best = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0")),
+    cards = [str(a) for a in (hardware.get("cuda_archs") or []) if str(a).startswith("sm_")]
+
+    def every_card(p) -> bool:
+        """A CUDA build that holds code for EVERY NVIDIA card of this PC (#8520, #8209): a start on a card the build has no code for fails ("no kernel image is available"), a build that covers all of them
+        never does.  Only a tie-break after the version: the newest version still wins; among equal versions the build that runs on every card goes before the one that needs the newer driver."""
+        return p.backend != "cuda" or not cards or all(ec.arch_covers(p.archs, [card]) for card in cards)
+
+    best = max(fitting, key=lambda p: (version_key(p.version), every_card(p), ec._version_key(p.min_driver.get("nvidia", "0")),
                                        ec.hip_covers_main(p.archs, hardware.get("gfx_main") or "") if p.backend == "hip" else 1,
                                        ec.hip_preference(p.archs) if p.backend == "hip" else 1,
                                        ec.arch_native(p.archs, hardware.get("cuda_archs") or []) if p.backend == "cuda" else False))
     kept = str(hardware.get("installed_variant") or "")
-    cards = [str(a) for a in (hardware.get("cuda_archs") or []) if str(a).startswith("sm_")]
+    first = max(fitting, key=lambda p: (version_key(p.version), ec._version_key(p.min_driver.get("nvidia", "0"))))
+    if best.backend == "cuda" and first.backend == "cuda" and first.variant != best.variant and version_key(first.version) == version_key(best.version) and not every_card(first):
+        if kept and best.variant == kept:
+            reasons.append(f"the installed {kept} build is kept; {first.variant} would also fit another card in this PC")      # (the wording of #3835: the build that runs here is the one the PC has)
+        else:
+            missing = [card for card in cards if not ec.arch_covers(first.archs, [card])]
+            reasons.append(f"the {best.variant} build is chosen: the {first.variant} build has no code for {', '.join(missing)} ({'a card the model runs on' if hardware.get('cuda_devices') else 'a card in this PC'})")
     serves_every_card = bool(cards) and all(ec.arch_covers(best.archs, [card]) for card in cards)
     if best.backend == "cuda" and kept and best.variant != kept and serves_every_card:
         # The stickiness below protects a card the newer build has no code for. When the best build holds code for EVERY card of this PC the reason is gone: a PC that

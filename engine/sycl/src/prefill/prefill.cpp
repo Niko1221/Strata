@@ -1151,9 +1151,14 @@ Prefill::~Prefill() {
 }
 
 // DFlash2 prompt taps (single stage): staging for the completed output of each tapped layer for the last prompt rows; see include/strata/prefill/prefill.hpp
-bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err) {
+bool Prefill::reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input) {
+    if (block_input) {
+        err = "block-input DFlash2 prompt taps are not supported on SYCL";
+        return false;
+    }
     tap_layers_ = layers;
     tap_cap_ = cap_rows;
+    tap_block_ = false;
     if (tap_dev_ != nullptr) return true;
     tap_dev_ = sycl::malloc_device<float>((size_t) cap_rows * layers.size() * (size_t) n_embd, dpct::get_in_order_queue());
     if (tap_dev_ == nullptr) {
@@ -1168,6 +1173,7 @@ void Prefill::clear_taps() {
         try { sycl::free(tap_dev_, dpct::get_in_order_queue()); } catch (...) {}
         tap_dev_ = nullptr;
     }
+    tap_block_ = false;
     tap_layers_.clear();
     on_taps = nullptr;
 }
