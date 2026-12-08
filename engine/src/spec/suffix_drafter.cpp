@@ -113,21 +113,38 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
         };
         ColFit fits[8];
         bool fitted[8] = {false, false, false, false, false, false, false, false};
+        int pad_width[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         for (int c = 0; c < p; ++c) {
             std::vector<long long> v;
             int last = -1;
+            int col_w = -1;
+            bool same_w = true;
+            bool has_lz = false;
             for (int i = kn - 1; i >= 0 && static_cast<int>(v.size()) < 6; --i)
                 if (i % p == c) {
                     if (val[i] < 0) { v.clear(); break; }
                     if (last < 0) last = i;
+                    const Seg& g = segs[ns[i]];
+                    const int w = g.e - g.s;
+                    if (col_w < 0) col_w = w;
+                    else if (w != col_w) same_w = false;
+                    if (w > 1 && h[g.s] == d0) has_lz = true;
                     v.push_back(val[i]);
                 }
             std::reverse(v.begin(), v.end());
             if (last >= 0 && fit_column(v, fits[c])) {
                 fits[c].at = last;
                 fitted[c] = true;
+                if (same_w && has_lz && col_w >= 2) pad_width[c] = col_w;
             }
         }
+        auto fmt_num = [&](int c, long long x) -> std::string {
+            std::string d = std::to_string(x);
+            if (pad_width[c] > static_cast<int>(d.size())) {
+                d.insert(d.begin(), static_cast<size_t>(pad_width[c] - static_cast<int>(d.size())), '0');
+            }
+            return d;
+        };
         auto number_at = [&](int idx, long long& x) {   // the predicted value of number idx (idx >= kn), advancing its column's table
             const int c = idx % p;
             if (!fitted[c]) return false;
@@ -140,7 +157,7 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
         if (ends_num) {
             long long x = 0;
             if (!number_at(idx, x)) continue;
-            const std::string d = std::to_string(x);
+            const std::string d = fmt_num(idx % p, x);
             const Seg& g = segs.back();
             const int lp = g.e - g.s;
             if (static_cast<int>(d.size()) < lp) continue;
@@ -166,7 +183,7 @@ int numeric_progression_draft(const std::vector<int32_t>& h, int d0, int max_k, 
             ++idx;
             long long x = 0;
             if (!number_at(idx, x)) break;
-            const std::string d = std::to_string(x);
+            const std::string d = fmt_num(idx % p, x);
             for (char ch : d) toks.push_back(d0 + (ch - '0'));
             const int t = tsep(idx % p);
             if (t < 0) break;
@@ -401,6 +418,8 @@ struct SilenceTracker {
 
     void reset() { ring.fill(0); count = 0; pos = 0; silent_for = 0; }
 
+    bool is_silenced() const { return silent_for > 0; }
+
     bool check_and_tick() {
         if (silent_for > 0) {
             --silent_for;
@@ -496,7 +515,7 @@ struct JsonCueState {
         }
     }
 
-    // Feeds raw UTF-8 or GPT-2 byte-level piece (converting GPT-2 Ġ=\xC4\xA0 -> ' ', Ċ=\xC4\x8A -> '\n').
+    // Feeds raw UTF-8 or GPT-2 byte-level piece (converting GPT-2 Ġ=\xC4\xA0 -> ' ', Ċ=\xC4\x8A -> '\n', ĉ=\xC4\x89 -> '\t', č=\xC4\x8D -> '\r').
     void feed_piece(const char* data, size_t len, bool struct_only = false) {
         if (triggered || data == nullptr || len == 0) return;
         for (size_t i = 0; i < len && !triggered; ++i) {
@@ -505,6 +524,8 @@ struct JsonCueState {
                 const uint8_t b1 = (uint8_t) data[i + 1];
                 if (b1 == 0xA0u) { push_byte(' ', struct_only); ++i; continue; }
                 if (b1 == 0x8Au) { push_byte('\n', struct_only); ++i; continue; }
+                if (b1 == 0x89u) { push_byte('\t', struct_only); ++i; continue; }
+                if (b1 == 0x8Du) { push_byte('\r', struct_only); ++i; continue; }
             }
             push_byte((char) b0, struct_only);
         }
@@ -567,7 +588,7 @@ struct DiffCueState {
         }
     }
 
-    // Feeds raw UTF-8 or GPT-2 byte-level piece (converting GPT-2 Ġ=\xC4\xA0 -> ' ', Ċ=\xC4\x8A -> '\n').
+    // Feeds raw UTF-8 or GPT-2 byte-level piece (converting GPT-2 Ġ=\xC4\xA0 -> ' ', Ċ=\xC4\x8A -> '\n', ĉ=\xC4\x89 -> '\t', č=\xC4\x8D -> '\r').
     void feed_piece(const char* data, size_t len) {
         if (triggered || data == nullptr || len == 0) return;
         for (size_t i = 0; i < len && !triggered; ++i) {
@@ -576,6 +597,8 @@ struct DiffCueState {
                 const uint8_t b1 = (uint8_t) data[i + 1];
                 if (b1 == 0xA0u) { push_byte(' '); ++i; continue; }
                 if (b1 == 0x8Au) { push_byte('\n'); ++i; continue; }
+                if (b1 == 0x89u) { push_byte('\t'); ++i; continue; }
+                if (b1 == 0x8Du) { push_byte('\r'); ++i; continue; }
             }
             push_byte((char) b0);
         }
@@ -759,15 +782,16 @@ void SuffixDrafter::set_shadow_codec(ShadowCodec codec) {
 
 void SuffixDrafter::set_prompt_len(size_t prompt_len) {
     if (!shadow_) shadow_ = std::make_unique<ShadowState>();
+    shadow_->reset_session();
     shadow_->prompt_len = prompt_len;
-    if (shadow_->cue_scanned < prompt_len) shadow_->cue_scanned = prompt_len;
-    shadow_->prompt_tail_checked = false;
+    shadow_->cue_scanned = prompt_len;
 }
 
-void SuffixDrafter::observe(int proposed, int accepted) {
+void SuffixDrafter::observe(int proposed, int accepted, int source_override) {
     if (!shadow_ || proposed <= 0) return;
-    if (last_source_ == 3) shadow_->json_silence.observe(proposed, accepted);
-    else if (last_source_ == 4) shadow_->diff_silence.observe(proposed, accepted);
+    const int src = source_override >= 0 ? source_override : last_source_;
+    if (src == 3) shadow_->json_silence.observe(proposed, accepted);
+    else if (src == 4) shadow_->diff_silence.observe(proposed, accepted);
 }
 
 void SuffixDrafter::reset() {
@@ -882,43 +906,96 @@ int SuffixDrafter::propose_consensus(int max_k, int32_t* out) {
     const size_t n = hist_.size();
     if (n < 4 || max_k <= 0) return 0;
     const size_t cur = n - 1;
-    const Slot* s = find_slot(table_, key3_at(cur), false);
-    if (s == nullptr) return 0;
-    size_t ends[WAYS];
-    int lens[WAYS], m = 0;
-    for (int w = 0; w < s->n; ++w) {
-        const size_t p = s->pos[w];
-        if (p >= cur) continue;
+    static constexpr int kMaxCands = WAYS * 2 + 1;
+    size_t ends[kMaxCands];
+    int lens[kMaxCands];
+    int m = 0;
+
+    auto add_cand = [&](size_t p) {
+        if (p >= cur || m >= kMaxCands) return;
+        for (int i = 0; i < m; ++i) if (ends[i] == p) return;
         int len = 0;
-        while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
+        while (len < max_match_ && len <= (int) p && hist_[p - (size_t) len] == hist_[cur - (size_t) len]) ++len;
         if (len >= min_match_) { ends[m] = p; lens[m] = len; ++m; }
+    };
+
+    if (v2_ && has_cursor_ && cur > last_hit_cur_) {
+        const size_t adv = cur - last_hit_cur_;
+        if (adv <= 256 && last_hit_end_ + adv < cur) add_cand(last_hit_end_ + adv);
+    }
+    if (v2_ && cur >= 5) {
+        if (const Slot* s6 = find_slot(table6_, key6_at(cur), false)) {
+            for (int w = 0; w < s6->n; ++w) add_cand(s6->pos[w]);
+        }
+    }
+    if (const Slot* s = find_slot(table_, key3_at(cur), false)) {
+        for (int w = 0; w < s->n; ++w) add_cand(s->pos[w]);
     }
     if (m == 0) return 0;
-    int k = 0;
-    if (m >= 2) {
+
+    auto try_group = [&](const int* idxs, int ng) -> int {
+        if (ng < 2) return 0;
+        int k = 0;
         for (; k < max_k; ++k) {
-            const size_t a = ends[0] + 1 + k, b = ends[1] + 1 + k;
+            const size_t a = ends[idxs[0]] + 1 + (size_t) k;
+            const size_t b = ends[idxs[1]] + 1 + (size_t) k;
             if (a > cur || b > cur || hist_[a] != hist_[b]) break;
             bool ok = true;
-            for (int j = 2; j < m && ok; ++j) { const size_t c2 = ends[j] + 1 + k; ok = c2 <= cur && hist_[c2] == hist_[a]; }
+            for (int j = 2; j < ng && ok; ++j) {
+                const size_t c2 = ends[idxs[j]] + 1 + (size_t) k;
+                ok = c2 <= cur && hist_[c2] == hist_[a];
+            }
             if (!ok) break;
             out[k] = hist_[a];
         }
-        if (k > 0) { last_match_ = std::min(lens[0], lens[1]); return k; }
+        if (k > 0) {
+            last_match_ = std::min(lens[idxs[0]], lens[idxs[1]]);
+            last_hit_end_ = ends[idxs[0]];
+            last_hit_cur_ = cur;
+            has_cursor_ = true;
+        }
+        return k;
+    };
+
+    if (v2_) {
+        int idx6[kMaxCands], m6 = 0;
+        for (int j = 0; j < m; ++j) if (lens[j] >= 6) idx6[m6++] = j;
+        if (m6 >= 2) {
+            const int k6 = try_group(idx6, m6);
+            if (k6 > 0) return k6;
+        }
+    }
+    if (m >= 2) {
+        int all_idx[kMaxCands];
+        for (int j = 0; j < m; ++j) all_idx[j] = j;
+        const int ka = try_group(all_idx, m);
+        if (ka > 0) return ka;
     }
     int best = 0;
     for (int j = 1; j < m; ++j) if (lens[j] > lens[best]) best = j;
     if (lens[best] < cons_single_) return 0;
+    int k = 0;
     for (size_t q = ends[best] + 1; q <= cur && k < max_k; ++q) out[k++] = hist_[q];
     last_match_ = lens[best];
+    last_hit_end_ = ends[best];
+    last_hit_cur_ = cur;
+    has_cursor_ = true;
     return k;
 }
 
-int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out) {
+int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence) {
     last_source_ = 0;
     int nn = 0;
-    int32_t nb[16];
-    if (digit0_ >= 0) nn = numeric_progression_draft(hist_, digit0_, std::min(max_k, 16), nb);
+    int32_t nb_stack[64];
+    std::vector<int32_t> nb_dyn;
+    int32_t* nb = nb_stack;
+    if (digit0_ >= 0 && max_k > 0) {
+        if (max_k > 64) {
+            nb_dyn.resize((size_t) max_k);
+            nb = nb_dyn.data();
+        }
+        nn = numeric_progression_draft(hist_, digit0_, max_k, nb);
+    }
     const int nl = cons_single_ > 0 ? propose_consensus(max_k, out) : propose_plain(max_k, out);
     if (nn > 0 && nn >= nl) {
         std::copy(nb, nb + nn, out);
@@ -966,12 +1043,14 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out) {
 
     int best_src = 0;
     ShadowSam::Match best_m{};
-    if (want_json && !shadow_->json_silence.check_and_tick()) {
+    const bool json_silenced = want_json && (tick_silence ? shadow_->json_silence.check_and_tick() : shadow_->json_silence.is_silenced());
+    if (want_json && !json_silenced) {
         shadow_->ensure_json_built(hist_);
         const ShadowSam::Match m = shadow_->json_sam.match(hist_, min_match_, max_match_);
         if (m.len > best_m.len) { best_m = m; best_src = 3; }
     }
-    if (want_diff && !shadow_->diff_silence.check_and_tick()) {
+    const bool diff_silenced = want_diff && (tick_silence ? shadow_->diff_silence.check_and_tick() : shadow_->diff_silence.is_silenced());
+    if (want_diff && !diff_silenced) {
         shadow_->ensure_diff_built(hist_);
         const ShadowSam::Match m = shadow_->diff_sam.match(hist_, min_match_, max_match_);
         if (m.len > best_m.len) { best_m = m; best_src = 4; }
@@ -991,20 +1070,25 @@ int SuffixDrafter::propose_impl(size_t committed_len, int max_k, int32_t* out) {
 }
 
 int SuffixDrafter::propose(int max_k, int32_t* out) {
-    return propose_impl(hist_.size(), max_k, out);
+    return propose_impl(hist_.size(), max_k, out, /*tick_silence=*/true);
 }
 
-int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out) {
-    if (n_extra <= 0) return propose(max_k, out);
+int SuffixDrafter::propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
+                                 int* match_out, int* src_out) {
     const size_t n0 = hist_.size();
     const bool prev_has = has_cursor_;
     const size_t prev_end = last_hit_end_, prev_cur = last_hit_cur_;
-    hist_.insert(hist_.end(), extra, extra + n_extra);
-    const int k = propose_impl(n0, max_k, out);
+    const int prev_match = last_match_, prev_source = last_source_;
+    if (n_extra > 0 && extra != nullptr) hist_.insert(hist_.end(), extra, extra + n_extra);
+    const int k = propose_impl(n0, max_k, out, /*tick_silence=*/false);
+    if (match_out != nullptr) *match_out = last_match_;
+    if (src_out != nullptr) *src_out = last_source_;
     hist_.resize(n0);
     has_cursor_ = prev_has;
     last_hit_end_ = prev_end;
     last_hit_cur_ = prev_cur;
+    last_match_ = prev_match;
+    last_source_ = prev_source;
     return k;
 }
 

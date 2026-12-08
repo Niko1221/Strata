@@ -121,9 +121,11 @@ void unit_tests() {
         d.append(hist, sizeof(hist) / sizeof(hist[0]));
         const int32_t drafts[] = {3, 4};
         int32_t out[8] = {};
-        const int k = d.propose_after(drafts, 2, 3, out);
+        int pa_match = 0, pa_src = 0;
+        const int k = d.propose_after(drafts, 2, 3, out, &pa_match, &pa_src);
         check(k == 3 && out[0] == 5 && out[1] == 6 && out[2] == 7, "propose_after continues after the drafts");
-        check(d.last_match() >= 4, "propose_after match length counts the drafts");
+        check(pa_match >= 4 && pa_src == 1, "propose_after match_out counts the drafts and reports source");
+        check(d.last_match() == 0 && d.last_source() == 0, "propose_after preserves committed last_match/last_source");
         check(d.size() == sizeof(hist) / sizeof(hist[0]), "propose_after leaves the history unchanged");
         const int32_t miss[] = {99, 98, 97};
         check(d.propose_after(miss, 3, 3, out) == 0, "propose_after without a match proposes nothing");
@@ -154,13 +156,20 @@ void unit_tests() {
                 int32_t extra[3] = {};
                 const int n_extra = (int) (next() % 4);
                 for (int e = 0; e < n_extra; ++e) extra[e] = (int32_t) (next() % (uint64_t) vocab);
-                const int k = n_extra > 0 && (next() % 2) ? d.propose_after(extra, n_extra, max_k, out) : d.propose(max_k, out);
+                const bool do_after = n_extra > 0 && (next() % 2);
+                const int prev_lm = d.last_match(), prev_ls = d.last_source();
+                int pa_m = 0;
+                const int k = do_after ? d.propose_after(extra, n_extra, max_k, out, &pa_m) : d.propose(max_k, out);
+                if (do_after && (d.last_match() != prev_lm || d.last_source() != prev_ls)) { ++bad; continue; }
                 if (k < 0 || k > max_k) { ++bad; continue; }
                 if (d.size() != hist.size()) { ++bad; continue; }
                 if (k == 0) continue;
                 ++proposals;
-                const int m = d.last_match();
+                const int m = do_after ? pa_m : d.last_match();
                 if (m < min_m) { ++bad; continue; }
+                bool oob = false;
+                for (int t = 0; t < k; ++t) if (out[t] < 0 || out[t] >= vocab) oob = true;
+                if (oob) { ++bad; continue; }
                 // the same query through propose() on the history (no extra tokens) must agree with the invariant too
                 bool found = false;
                 for (size_t p = 0; p + 1 < hist.size() + (size_t) n_extra && !found; ++p) {
@@ -459,6 +468,171 @@ void unit_tests() {
             (void) d2.propose(8, out);
             check(tc2.decode_calls == 1 && tc2.encode_calls == 1,
                   "JSON continuation prompt ending with '\"content\": \"' triggers JsonShadow immediately on first \\n");
+        }
+
+        // 11h. B4: Multi-turn set_prompt_len() invalidates cached prompt/shadow state, and propose_after()
+        //      does NOT clobber last_source_/last_match_ or tick SilenceTracker.
+        {
+            ToyCodec tc;
+            const std::string turn1_p = "int alpha_one = 10;\nint alpha_two = 20;\n";
+            const std::string turn1_r = "{\"content\": \"int alpha_one = 10;\\nint alpha_two = 20;\\n\"}\n";
+            const std::string turn2_p = "int beta_new_fn(int z) {\n  return z * 42;\n}\n";
+            const std::string turn2_r = "{\"content\": \"int beta_new_fn(int z) {\\n";
+            std::vector<int32_t> t1p, t1r, t2p, t2r;
+            tc.encode_str(turn1_p, t1p);
+            tc.encode_str(turn1_r, t1r);
+            tc.encode_str(turn2_p, t2p);
+            tc.encode_str(turn2_r, t2r);
+
+            SuffixDrafter d(3, 32, 4096);
+            d.set_shadow_codec(tc.api());
+            d.append(t1p.data(), t1p.size());
+            d.set_prompt_len(t1p.size());
+            d.append(t1r.data(), t1r.size());
+            int32_t out[64];
+            (void) d.propose(8, out);
+            check(tc.decode_calls == 1 && tc.encode_calls == 1, "B4 multi-turn: Turn 1 built JsonShadow once");
+
+            // Turn 2 appends new prompt tokens onto the SAME slot drafter without reset(), then sets new prompt_len!
+            d.append(t2p.data(), t2p.size());
+            const size_t t2_plen = d.size();
+            d.set_prompt_len(t2_plen);
+            // Plain prose token in Turn 2 must NOT reuse Turn 1's triggered json_cue!
+            d.append(tc.intern("plain_prose"));
+            (void) d.propose(8, out);
+            check(tc.decode_calls == 1 && tc.encode_calls == 1,
+                  "B4 multi-turn: set_prompt_len resets Turn 1 cues (0 extra shadow builds on Turn 2 prose)");
+
+            // Now Turn 2 enters JSON tool call referencing turn2_p -> MUST rebuild JsonShadow with turn2_p!
+            d.append(t2r.data(), t2r.size());
+            const int k2 = d.propose(16, out);
+            check(tc.decode_calls == 2 && tc.encode_calls == 2,
+                  "B4 multi-turn: set_prompt_len invalidated prompt_decoded/json_built for Turn 2");
+            check(k2 >= 3 && d.last_source() == 3,
+                  "B4 multi-turn: Turn 2 JsonShadow matches Turn 2 prompt content");
+
+            // Silence JsonShadow (8 misses -> silenced for 16 rounds), then call propose_after() 10 times:
+            // SilenceTracker must NOT tick during propose_after(), and last_source_/last_match_ must be preserved!
+            for (int r = 0; r < 8; ++r) {
+                const int kr = d.propose(4, out);
+                check(kr > 0 && d.last_source() == 3, "B4 silence setup active");
+                d.observe(kr, 0);
+            }
+            const int saved_m = d.last_match(), saved_s = d.last_source();
+            const int32_t extra_tok[1] = {tc.intern("x")};
+            for (int r = 0; r < 10; ++r) {
+                int pm = -1, ps = -1;
+                (void) d.propose_after(extra_tok, 1, 4, out, &pm, &ps);
+                check(d.last_match() == saved_m && d.last_source() == saved_s,
+                      "B4 propose_after preserves last_match and last_source");
+            }
+            int silenced = 0;
+            for (int r = 0; r < 16; ++r) {
+                (void) d.propose(4, out);
+                if (d.last_source() != 3) ++silenced;
+            }
+            check(silenced == 16, "B4 propose_after did not burn SilenceTracker countdown");
+            const int k_after = d.propose(4, out);
+            check(k_after > 0 && d.last_source() == 3, "B4 JsonShadow recovers after exactly 16 propose() rounds");
+
+            // observe() with explicit source_override attributes to that source even after another source proposed
+            d.observe(4, 0, 3);
+            check(d.last_source() == 3, "B4 observe source_override accepted cleanly");
+        }
+
+        // 11i. B5: GPT-2 byte-level \t (ĉ=\xC4\x89) and \r (č=\xC4\x8D) in JsonCueState and DiffCueState
+        {
+            ToyCodec tc;
+            std::vector<int32_t> p;
+            tc.encode_str("int a = 1;\nint b = 2;\n", p);
+            SuffixDrafter d(3, 32, 1024);
+            d.set_shadow_codec(tc.api());
+            d.append(p.data(), p.size());
+            d.set_prompt_len(p.size());
+            // JSON framing with GPT-2 tab piece "\":\xC4\x89\"" followed by "\\n" (note no space after :, only GPT-2 ĉ!)
+            d.append(tc.intern("\":\xC4\x89\""));
+            d.append(tc.intern("\\n"));
+            int32_t out[16];
+            (void) d.propose(8, out);
+            check(tc.decode_calls == 1 && tc.encode_calls == 1,
+                  "B5 JsonCueState decodes GPT-2 tab (ĉ=\\xC4\\x89) in \":\\t\" framing");
+
+            // DiffCueState with GPT-2 \r (č=\xC4\x8D) + \n (Ċ=\xC4\x8A) + '-' / '+'
+            ToyCodec tc2;
+            std::vector<int32_t> p2;
+            tc2.encode_str("line_one();\nline_two();\n", p2);
+            SuffixDrafter d2(3, 32, 1024);
+            d2.set_shadow_codec(tc2.api());
+            d2.append(p2.data(), p2.size());
+            d2.set_prompt_len(p2.size());
+            d2.append(tc2.intern("hdr\xC4\x8D\xC4\x8A-old_line\xC4\x8D\xC4\x8A+new_line\xC4\x8D\xC4\x8A"));
+            (void) d2.propose(8, out);
+            check(tc2.decode_calls == 1 && tc2.encode_calls >= 1,
+                  "B5 DiffCueState decodes GPT-2 CRLF (čĊ=\\xC4\\x8D\\xC4\\x8A)");
+        }
+
+        // 11j. B5: propose_consensus uses v2 6-gram table6_ + cursor (survives 3-gram collisions and way eviction)
+        {
+            SuffixDrafter::set_v2_default(true);
+            SuffixDrafter d(3, 32, 4096);
+            d.set_consensus(12);
+            // Two occurrences of a 6-token record key [100, 101, 102, 103, 104, 105] followed by shared template [200, 201, 202]
+            const int32_t rec1[] = {100, 101, 102, 103, 104, 105, 200, 201, 202, 901};
+            const int32_t rec2[] = {100, 101, 102, 103, 104, 105, 200, 201, 202, 902};
+            d.append(rec1, 10);
+            d.append(rec2, 10);
+            // Flood the 3-gram [103, 104, 105] with 12 unrelated occurrences (evicting rec1/rec2 from 8-way table_!)
+            for (int i = 0; i < 12; ++i) {
+                const int32_t noise[] = {500 + i, 510 + i, 520 + i, 103, 104, 105, 700 + i, 710 + i};
+                d.append(noise, 8);
+            }
+            // Now query with the 6-token prefix [100..105]: v2 table6_ MUST recover consensus [200, 201, 202]!
+            const int32_t qry[] = {100, 101, 102, 103, 104, 105};
+            d.append(qry, 6);
+            int32_t out[16] = {};
+            const int k = d.propose(8, out);
+            check(k == 3 && out[0] == 200 && out[1] == 201 && out[2] == 202 && d.last_match() >= 6,
+                  "B5 propose_consensus uses v2 6-gram table6_ despite 3-gram way eviction");
+        }
+
+        // 11k. B5: numeric_progression_draft lifts cap to 63 and preserves zero-padded IDs (ORD-000101)
+        {
+            const int D0 = 15, ORD = 500, DASH = 501, COMMA = 502, SP = 503;
+            auto put_z = [&](std::vector<int32_t>& h, int v, int width) {
+                std::string s = std::to_string(v);
+                while ((int) s.size() < width) s.insert(s.begin(), '0');
+                for (char c : s) h.push_back(D0 + (c - '0'));
+            };
+            std::vector<int32_t> h;
+            for (int v = 97; v <= 101; ++v) {
+                if (v > 97) { h.push_back(COMMA); h.push_back(SP); }
+                h.push_back(ORD); h.push_back(DASH); put_z(h, v, 6);
+            }
+            SuffixDrafter d(3, 64, 4096);
+            d.set_numeric(D0);
+            d.append(h.data(), h.size());
+            int32_t out[64] = {};
+            const int k = d.propose(63, out);
+            check(k == 63 && d.last_source() == 2, "B5 numeric_progression_draft proposes full 63 tokens (lifted from 16)");
+            // Expected continuation: ", ORD-000102, ORD-000103, ..."
+            std::vector<int32_t> expect;
+            for (int v = 102; (int) expect.size() < 63; ++v) {
+                expect.push_back(COMMA); expect.push_back(SP);
+                expect.push_back(ORD); expect.push_back(DASH); put_z(expect, v, 6);
+            }
+            bool exact = (k == 63);
+            for (int i = 0; i < 63 && exact; ++i) if (out[i] != expect[(size_t) i]) exact = false;
+            check(exact, "B5 numeric_progression_draft preserves zero-padded IDs (ORD-000102..)");
+
+            // Partial zero-padded ID mid-number: ", ORD-00010" -> predicts "2, ORD-000103..."
+            h.push_back(COMMA); h.push_back(SP); h.push_back(ORD); h.push_back(DASH);
+            h.push_back(D0 + 0); h.push_back(D0 + 0); h.push_back(D0 + 0); h.push_back(D0 + 1); h.push_back(D0 + 0);
+            int32_t pout[16] = {};
+            const int pk = strata::spec::numeric_progression_draft(h, D0, 12, pout);
+            check(pk == 12 && pout[0] == D0 + 2 && pout[1] == COMMA && pout[2] == SP && pout[3] == ORD &&
+                  pout[4] == DASH && pout[5] == D0 + 0 && pout[6] == D0 + 0 && pout[7] == D0 + 0 &&
+                  pout[8] == D0 + 1 && pout[9] == D0 + 0 && pout[10] == D0 + 3,
+                  "B5 numeric_progression_draft handles mid-number zero-padded IDs");
         }
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");

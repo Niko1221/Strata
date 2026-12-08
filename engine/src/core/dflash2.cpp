@@ -881,14 +881,21 @@ bool Dflash2Drafter::catch_up(int64_t upto, std::string& err) {
     int64_t from = std::max<int64_t>(dpend_lo_, upto - (window_ - 1));
     upto = std::min<int64_t>(upto, dpend_hi_);
     int64_t replayed = 0;
+    const int chunk_cap = std::max<int>(kRows, std::min<int>(strata::kernels::kVerifyLongT, CtxBatch::kB));
     while (from < upto) {
-        const int m = (int) std::min<int64_t>(kRows, upto - from);
+        const int m = (int) std::min<int64_t>(chunk_cap, upto - from);
         if (!context_wait(err)) return false;
-        for (int i = 0; i < m; ++i)   // (the held run wraps at 2048 positions: row by row)
-            if (cudaMemcpyAsync(landing_ + (size_t) i * row, dpend_ + (size_t) ((from + i) % kRing2048) * row, row * 4, cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
-                err = "dflash2: the deferred rows' upload";
-                return false;
-            }
+        const int64_t off0 = from % kRing2048;
+        const int n1 = (int) std::min<int64_t>(m, kRing2048 - off0);
+        if (cudaMemcpyAsync(landing_, dpend_ + (size_t) off0 * row, (size_t) n1 * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "dflash2: the deferred rows' upload";
+            return false;
+        }
+        if (n1 < m &&
+            cudaMemcpyAsync(landing_ + (size_t) n1 * row, dpend_, (size_t) (m - n1) * row * sizeof(float), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
+            err = "dflash2: the deferred rows' upload";
+            return false;
+        }
         if (!context(landing_, m, from, err)) return false;   // (waits for the stream, so the next chunk may reuse the landing)
         from += m;
         replayed += m;
