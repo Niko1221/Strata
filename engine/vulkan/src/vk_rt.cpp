@@ -465,8 +465,9 @@ static uint32_t pick_dl_mem_type(auto& i, uint32_t type_bits, VkDeviceSize need)
 // fresh GTT BOs once the weights stream is underway (VK_ERROR_UNKNOWN), so
 // the alloc_device host mirror sub-allocates from this pool instead of
 // allocating mid-stream. STRATA_VK_SPILL_POOL_MIB sizes it (default 4000,
-// capped to half the smallest host-visible heap, 0 disables); discrete GPUs
-// only (UMA stacks have no pure DEVICE_LOCAL heap and never spill).
+// capped to half the smallest host-visible heap, 0 on the NVIDIA proprietary
+// driver, 0 disables); discrete GPUs only (UMA stacks have no pure
+// DEVICE_LOCAL heap and never spill).
 static void init_spill_pool(auto& i) {
     i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
     unsigned long long pool_mib = 4000;  // under the 4 GiB maxStorageBufferRange
@@ -474,6 +475,15 @@ static void init_spill_pool(auto& i) {
     if (pool_env) {
         const char* e = std::getenv("STRATA_VK_SPILL_POOL_MIB");
         pool_mib = std::strtoull(e, nullptr, 10);
+    } else {
+        // NVIDIA: once host-visible allocations reach the driver's refusal, every
+        // later allocation in the process fails, VRAM included, even after the
+        // pool is freed (RTX 5060 Ti, 615.78.08). The mirror allocates on demand.
+        VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        VkPhysicalDeviceProperties2 dp2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        dp2.pNext = &drv;
+        vkGetPhysicalDeviceProperties2(i.phys, &dp2);
+        if (drv.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY) pool_mib = 0;
     }
     const bool has_pure_dl = has_pure_device_local(i);
     std::fprintf(stderr, "strata-vk: spill pool init mib=%llu pure_dl=%d maxbuf=%llu\n",
