@@ -83,14 +83,23 @@
 #endif
 
 namespace strata::prefill {
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+// External linkage keeps HIP 5.7 Clang/PAL from dropping device globals before hipMemcpyToSymbol/FromSymbol.
+__device__ int g_f16_range_on_g = 0;
+__device__ unsigned g_f16_range_max_g[2] = {0, 0};
+__device__ unsigned long long g_f16_range_over_g[2] = {0, 0};
+__device__ unsigned long long g_f16_nonfinite = 0;
+#endif
 namespace {
 #if defined(__HIPCC__)
 // STRATA_F16_RANGE (gemm_set_f16_range): the largest |value| and the count beyond 65504 / non-finite, for the BF16
 // weights converted to FP16 (slot 0, bf16_to_f16_rows) and the FP16 GEMM outputs widened (slot 1, widen_rows_f16 -
 // an output rocBLAS wrote as FP16 is Inf there, not saturated).  As the activation counter in kernels.cu.
+#if !defined(HIP_VERSION_MAJOR) || HIP_VERSION_MAJOR >= 6
 __device__ int g_f16_range_on_g = 0;
 __device__ unsigned g_f16_range_max_g[2] = {0, 0};
 __device__ unsigned long long g_f16_range_over_g[2] = {0, 0};
+#endif
 __device__ __forceinline__ void f16_range_note_g(int k, float f) {
     const float a = fabsf(f);
     const unsigned bits = __float_as_uint(a);
@@ -101,7 +110,9 @@ __device__ __forceinline__ void f16_range_note_g(int k, float f) {
 // Float c overwrites halves 2c and 2c+1, so a row is walked from its end in blocks: a block's halves are read into
 // registers, the block syncs, then writes its floats - which only cover halves of blocks already read.
 // STRATA_DBG_NAN: the FP16 outputs that are not finite (an FP32-accumulated sum past 65504 becomes inf in FP16).
+#if !defined(HIP_VERSION_MAJOR) || HIP_VERSION_MAJOR >= 6
 __device__ unsigned long long g_f16_nonfinite = 0;
+#endif
 __global__ void widen_rows_f16(float* __restrict__ Y, int64_t n, int64_t ldy, int count_nonfinite) {
     float* y = Y + (int64_t) blockIdx.x * ldy;
     const __half* h = reinterpret_cast<const __half*>(y);
@@ -539,6 +550,144 @@ bool try_hipblaslt(void* opaque_state, strata::prefill::hipblaslt::InputType typ
 }
 #endif
 
+#if defined(__HIPCC__) && ((defined(hipblasVersionMajor) && hipblasVersionMajor < 2) || (defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6))
+#define STRATA_HIP57_HETERO_GEMM_WORKAROUND 1
+// Windows HIP 5.7 rocBLAS/hipBLAS silently corrupts global Tensile/BLIS state when two distinct GCN architectures
+// (e.g., gfx906 + gfx1030) invoke rocBLAS GEMMs in the same process (second architecture / later request returns zeros
+// or leaves hipErrorNotFound). On heterogeneous HIP 5.7 rigs, keep primary non-RDNA2 card on rocBLAS and route the
+// secondary/RDNA2 device through a native FP32-accumulating tiled HIP GEMM kernel without creating a rocBLAS handle.
+bool hip57_avoid_rocblas() {
+    static std::atomic<int> cached[64] = {};   // 0 unknown, 1 use rocBLAS, 2 avoid rocBLAS
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= 64) {
+        (void) hipGetLastError();
+        return false;
+    }
+    if (const int c = cached[dev].load(std::memory_order_relaxed)) return c == 2;
+    int ndev = 0;
+    if (hipGetDeviceCount(&ndev) != hipSuccess || ndev <= 1) {
+        (void) hipGetLastError();
+        cached[dev].store(1, std::memory_order_relaxed);
+        return false;
+    }
+    if (ndev > 64) ndev = 64;
+    char arches[64][64] = {};
+    bool valid[64] = {};
+    int first_idx = -1;
+    bool hetero = false;
+    bool has_non_rdna2 = false;
+    for (int i = 0; i < ndev; ++i) {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, i) != hipSuccess) {
+            (void) hipGetLastError();
+            continue;
+        }
+        int len = 0;
+        while (len < 63 && prop.gcnArchName[len] != '\0' && prop.gcnArchName[len] != ':') {
+            arches[i][len] = prop.gcnArchName[len];
+            ++len;
+        }
+        arches[i][len] = '\0';
+        if (len == 0) continue;
+        valid[i] = true;
+        if (first_idx < 0) first_idx = i;
+        else if (std::strcmp(arches[i], arches[first_idx]) != 0) hetero = true;
+        if (std::strncmp(arches[i], "gfx103", 6) != 0) has_non_rdna2 = true;
+    }
+    bool avoid = false;
+    if (hetero && first_idx >= 0 && valid[dev]) {
+        if (has_non_rdna2) {
+            avoid = (std::strncmp(arches[dev], "gfx103", 6) == 0) ||
+                    (std::strncmp(arches[first_idx], "gfx103", 6) != 0 &&
+                     std::strcmp(arches[dev], arches[first_idx]) != 0);
+        } else {
+            avoid = (std::strcmp(arches[dev], arches[first_idx]) != 0);
+        }
+    }
+    cached[dev].store(avoid ? 2 : 1, std::memory_order_relaxed);
+    return avoid;
+}
+
+template <bool IS_BF16>
+__device__ __forceinline__ float hip57_to_f32(uint16_t v) {
+    if constexpr (IS_BF16) {
+        return __uint_as_float((uint32_t) v << 16);
+    } else {
+        return __half2float(__ushort_as_half(v));
+    }
+}
+
+template <bool X_BF16, bool W_BF16>
+__global__ void hip57_tiled_gemm_kernel(const uint16_t* __restrict__ X, const uint16_t* __restrict__ W,
+                                        float* __restrict__ Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                                        float beta, int64_t ldx) {
+    __shared__ float x_tile[16][65];
+    __shared__ float w_tile[16][65];
+    const int tx = threadIdx.x;
+    const int ty = threadIdx.y;
+    const int64_t xs = ldx > 0 ? ldx : K;
+    const int64_t t0 = (int64_t) blockIdx.y * 64;
+    const int64_t n0 = (int64_t) blockIdx.x * 64;
+    float acc[4][4] = {};
+    for (int64_t k0 = 0; k0 < K; k0 += 16) {
+        const int64_t k = k0 + tx;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = ty * 4 + r;
+            const int64_t t = t0 + row;
+            const int64_t n = n0 + row;
+            x_tile[tx][row] = (t < T && k < K) ? hip57_to_f32<X_BF16>(X[t * xs + k]) : 0.0f;
+            w_tile[tx][row] = (n < N && k < K) ? hip57_to_f32<W_BF16>(W[n * K + k]) : 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            const float xv[4] = {x_tile[j][ty * 4 + 0], x_tile[j][ty * 4 + 1], x_tile[j][ty * 4 + 2],
+                                 x_tile[j][ty * 4 + 3]};
+            const float wv[4] = {w_tile[j][tx * 4 + 0], w_tile[j][tx * 4 + 1], w_tile[j][tx * 4 + 2],
+                                 w_tile[j][tx * 4 + 3]};
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+#pragma unroll
+                for (int c = 0; c < 4; ++c) acc[r][c] = fmaf(xv[r], wv[c], acc[r][c]);
+            }
+        }
+        __syncthreads();
+    }
+    const int64_t wt0 = t0 + ty * 4;
+    const int64_t wn0 = n0 + tx * 4;
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const int64_t t = wt0 + r;
+        if (t >= T) break;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const int64_t n = wn0 + c;
+            if (n < N) Y[t * ldy + n] = (beta == 0.0f) ? acc[r][c] : fmaf(beta, Y[t * ldy + n], acc[r][c]);
+        }
+    }
+}
+
+void launch_hip57_tiled_gemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K,
+                             int64_t ldy, float beta, int64_t ldx, bool x_bf16, bool w_bf16, cudaStream_t st) {
+    const dim3 grid((unsigned) ((N + 63) / 64), (unsigned) ((T + 63) / 64));
+    const dim3 block(16, 16);
+    if (x_bf16 && w_bf16)
+        hip57_tiled_gemm_kernel<true, true><<<grid, block, 0, st>>>(X, W, Y, T, N, K, ldy, beta, ldx);
+    else if (x_bf16 && !w_bf16)
+        hip57_tiled_gemm_kernel<true, false><<<grid, block, 0, st>>>(X, W, Y, T, N, K, ldy, beta, ldx);
+    else if (!x_bf16 && w_bf16)
+        hip57_tiled_gemm_kernel<false, true><<<grid, block, 0, st>>>(X, W, Y, T, N, K, ldy, beta, ldx);
+    else
+        hip57_tiled_gemm_kernel<false, false><<<grid, block, 0, st>>>(X, W, Y, T, N, K, ldy, beta, ldx);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "prefill gemm: hip57 tiled GEMM launch failed: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+#endif
+
 #if defined(__HIPCC__) && defined(STRATA_ROCBLAS_AVAILABLE)
 // The rocBLAS solution table of f16_inplace (STRATA_ROCBLAS_TUNING: a table file, or a directory holding
 // <arch>-rocblas-<version>.txt for this card and rocBLAS build; src/prefill/rocblas_tuning.hpp).  rocBLAS's own
@@ -561,6 +710,9 @@ struct RocBlasState {
 };
 
 std::unique_ptr<RocBlasState> create_rocblas_state(void* stream) {
+#if defined(STRATA_HIP57_HETERO_GEMM_WORKAROUND)
+    if (hip57_avoid_rocblas()) return nullptr;
+#endif
     const char* path = std::getenv("STRATA_ROCBLAS_TUNING");
     if (!path || !*path) return nullptr;
     auto state = std::make_unique<RocBlasState>();
@@ -775,6 +927,18 @@ Gemm::~Gemm() {
 
 bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes,
                          std::string& err) {
+#if defined(STRATA_HIP57_HETERO_GEMM_WORKAROUND)
+    if (hip57_avoid_rocblas()) {
+        handle_ = nullptr;
+        stream_ = stream;
+        external_ = true;
+        workspace_ = workspace;
+        ws_bytes_ = ws_bytes;
+        scratch_ = scratch;
+        scratch_elems_ = scratch_elems;
+        return true;
+    }
+#endif
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
         err = "prefill gemm: cublasCreate: cuBLAS status " + std::to_string((int) s);
@@ -804,7 +968,7 @@ void Gemm::rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, siz
     scratch_elems_ = scratch_elems;
     workspace_ = workspace;
     ws_bytes_ = ws_bytes;
-    cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
+    if (handle_) cublasSetWorkspace((cublasHandle_t) handle_, workspace_, ws_bytes);
 #if defined(__HIPCC__) && defined(STRATA_HIPBLASLT_AVAILABLE)
     if (hipblaslt_state_) {
         auto* state = static_cast<HipLtState*>(hipblaslt_state_);
@@ -852,6 +1016,21 @@ bool Gemm::set_dequant_side(uint16_t* scratch2, std::string& err) {
 }
 
 bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
+#if defined(STRATA_HIP57_HETERO_GEMM_WORKAROUND)
+    if (hip57_avoid_rocblas()) {
+        handle_ = nullptr;
+        stream_ = stream;
+        if (scratch_elems > 0) {
+            if (const cudaError_t e = cudaMalloc((void**) &scratch_, (size_t) scratch_elems * 2); e != cudaSuccess) {
+                err = "prefill gemm: dequant scratch of " + std::to_string(scratch_elems * 2 >> 20) + " MiB: " +
+                      cudaGetErrorString(e);
+                return false;
+            }
+        }
+        scratch_elems_ = scratch_elems;
+        return true;
+    }
+#endif
     // #240: every failure names the call and the real status, so "no VRAM" can be told from a broken install
     cublasHandle_t h = nullptr;
     if (const cublasStatus_t s = cublasCreate(&h); s != CUBLAS_STATUS_SUCCESS) {
@@ -1081,6 +1260,9 @@ void rdna2_widen(const uint16_t* in, float* out, int64_t n, bool bf16, cudaStrea
 }
 // whether this GEMM runs as an SGEMM (see above)
 bool rdna2_sgemm_on(int64_t N) {
+#if defined(STRATA_HIP57_HETERO_GEMM_WORKAROUND)
+    if (hip57_avoid_rocblas()) return false;
+#endif
     static const int mode = [] {   // 0 off (unset), 1 gfx103x devices, 2 every AMD device
         const char* v = std::getenv("STRATA_RDNA2_SGEMM");
         if (v == nullptr || v[0] == '\0') return 0;
@@ -1132,9 +1314,9 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
         const int64_t n = std::min<int64_t>(rows, T - t0);
         rdna2_widen(X + t0 * K, xf, n * K, bf16, (cudaStream_t) stream_);
         // every slice is a disjoint block of Y, so each gets the caller's beta
-        ck(hipblasSgemm((hipblasHandle_t) handle_, HIPBLAS_OP_T, HIPBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
-                        (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
-           "hipblasSgemm (RDNA2)");
+        ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) n, (int) K, &alpha, wf,
+                       (int) K, xf, (int) K, &beta, Y + t0 * ldy, (int) ldy),
+           "cublasSgemm (RDNA2)");
     }
     return true;
 }
@@ -1167,6 +1349,12 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     }
 #endif
 #if defined(__HIPCC__)
+#if defined(STRATA_HIP57_HETERO_GEMM_WORKAROUND)
+    if (hip57_avoid_rocblas()) {
+        launch_hip57_tiled_gemm(X, W, Y, T, N, K, ldy, beta, ldx, !(f16_io_ || x_f16), true, (cudaStream_t) stream_);
+        return;
+    }
+#endif
     if (f16_io_) {   // X is the FP16 image (set_act_f16); W goes through the dequantization scratch as FP16
         // the only accumulating BF16 product is the BF16X2 low part, which bf16x2_mode() turns off with this path
         if (beta != 0.0f) { std::fprintf(stderr, "prefill gemm: an accumulating BF16 GEMM on the FP16 prompt path\n"); std::exit(1); }
@@ -1317,6 +1505,12 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
     }
 #endif
 #if defined(__HIPCC__)
+#if defined(STRATA_HIP57_HETERO_GEMM_WORKAROUND)
+    if (hip57_avoid_rocblas()) {
+        launch_hip57_tiled_gemm(X, W, Y, T, N, K, ldy, beta, 0, false, false, (cudaStream_t) stream_);
+        return;
+    }
+#endif
     if (f16_io_ && beta == 0.0f) { f16_inplace(X, W, Y, T, N, K, ldy); return; }
 #endif
     const float alpha = 1.0f;

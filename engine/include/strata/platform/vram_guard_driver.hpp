@@ -71,11 +71,13 @@ inline VramGuardConfig make_hip_config(int dev) {
         c.driver_ctx = &devs[dev];
         c.driver_mem = &vram_hip_mem;
     }
+#if !defined(HIP_VERSION_MAJOR) || HIP_VERSION_MAJOR >= 6
     hipDeviceProp_t p;
     if (hipGetDeviceProperties(&p, dev) == hipSuccess) {
         std::memcpy(c.luid, p.luid, 8);
         c.has_luid = true;
     }
+#endif
     return c;
 }
 

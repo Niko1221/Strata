@@ -3173,8 +3173,16 @@ __global__ void copy_i32_unless_kernel(int32_t* __restrict__ dst, const volatile
 __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile float4* src, long long n4,
                                     const uint32_t* skip, uint32_t value) {
     const bool zero = *skip == value;
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+    const long long n = n4 * 4;
+    const volatile float* __restrict__ s = reinterpret_cast<const volatile float*>(src);
+    float* __restrict__ d = reinterpret_cast<float*>(dst);
+    for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (long long) gridDim.x * blockDim.x)
+        d[i] = zero ? 0.f : s[i];
+#else
     for (long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (long long) gridDim.x * blockDim.x)
         dst[i] = zero ? make_float4(0.f, 0.f, 0.f, 0.f) : const_cast<const float4*>(src)[i];
+#endif
 }
 }  // namespace
 

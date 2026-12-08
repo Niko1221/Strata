@@ -24,6 +24,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <stdexcept>
+#include <vector>
 
 namespace strata::core {
 namespace {
@@ -533,9 +534,31 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
-        const cudaError_t pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
+        bool copied = false;
+        cudaError_t pe = cudaSuccess;
+        int can_peer = 0;
+        if (cudaDeviceCanAccessPeer(&can_peer, device_, head_device) == cudaSuccess && can_peer != 0) {
+            pe = cudaMemcpyPeer(dhead_, device_, tmp, head_device, bytes);
+            if (pe == cudaSuccess) copied = true;
+            else (void) cudaGetLastError();
+        } else {
+            (void) cudaGetLastError();
+        }
+        if (!copied) {
+            std::vector<uint8_t> hb(bytes);
+            {
+                const OnDevice on_head(head_device);
+                pe = cudaMemcpy(hb.data(), tmp, bytes, cudaMemcpyDeviceToHost);
+            }
+            if (pe == cudaSuccess) pe = cudaMemcpy(dhead_, hb.data(), bytes, cudaMemcpyHostToDevice);
+        }
         { const OnDevice on_head(head_device); cudaFree(tmp); }
-        if (pe != cudaSuccess) { err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe); return false; }
+        if (!copied && pe != cudaSuccess) {
+            cudaFree(dhead_);
+            dhead_ = nullptr;
+            err = std::string("dflash2: the head rows' copy to the drafter's card: ") + cudaGetErrorString(pe);
+            return false;
+        }
         vram_ += bytes;
         hw = dhead_;
         head_rows = (int64_t) vocab.size();

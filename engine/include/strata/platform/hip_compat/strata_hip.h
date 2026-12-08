@@ -1,6 +1,6 @@
 // strata_hip.h - the CUDA runtime/cuBLAS names Strata uses, mapped onto HIP/hipBLAS for AMD GPUs (gfx906).
 //
-// This directory is put FIRST on the include path of a STRATA_ENABLE_HIP build only; its `cuda_runtime.h`,
+// This directory is put FIRST on the include path of a STRATA_HIP_GFX906 build only; its `cuda_runtime.h`,
 // `cuda_fp16.h` and `cublas_v2.h` include this header instead of the NVIDIA ones, so the engine's sources stay
 // one tree.  The mapping list follows llama.cpp's ggml-cuda/vendors/hip.h (MIT) where the two overlap.
 //
@@ -14,6 +14,11 @@
 
 #ifndef HIP_DISABLE_WARP_SYNC_BUILTINS
 #define HIP_DISABLE_WARP_SYNC_BUILTINS 1
+#endif
+#if defined(_WIN32) && !defined(__AMDGCN_WAVEFRONT_SIZE)
+// Legacy Windows HIP headers also read this macro in the host pass. This header
+// belongs exclusively to the gfx906 wave64 build.
+#define __AMDGCN_WAVEFRONT_SIZE 64
 #endif
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
@@ -248,29 +253,29 @@ static __device__ __forceinline__ unsigned int strata_dp4a(unsigned int a, unsig
 }
 #define __dp4a strata_dp4a
 
-// SIMD-in-a-word byte ops (CUDA semantics: __vsub4 wraps per byte, __vsubss4 saturates, __vcmp*4 give 0xff)
-typedef int8_t strata_i8x4 __attribute__((ext_vector_type(4)));
-typedef uint8_t strata_u8x4 __attribute__((ext_vector_type(4)));
+// SIMD-in-a-word byte ops (SWAR Hacker's Delight 2-18: avoids slow scalar ext_vector_type/SDWA expansion)
+static constexpr unsigned int kStrataByteHighBit = 0x80808080u;
 static __device__ __forceinline__ unsigned int strata_vsub4(unsigned int a, unsigned int b) {
-    const strata_u8x4 va = __builtin_bit_cast(strata_u8x4, a);
-    const strata_u8x4 vb = __builtin_bit_cast(strata_u8x4, b);
-    return __builtin_bit_cast(unsigned int, (strata_u8x4) (va - vb));
+    return ((a | kStrataByteHighBit) - (b & ~kStrataByteHighBit)) ^ ((a ^ ~b) & kStrataByteHighBit);
 }
 static __device__ __forceinline__ int strata_vsubss4(int a, int b) {
-    const strata_i8x4 va = __builtin_bit_cast(strata_i8x4, a);
-    const strata_i8x4 vb = __builtin_bit_cast(strata_i8x4, b);
-    return __builtin_bit_cast(int, (strata_i8x4) __builtin_elementwise_sub_sat(va, vb));
-}
-static __device__ __forceinline__ unsigned int strata_vcmpeq4(unsigned int a, unsigned int b) {
-    const strata_u8x4 va = __builtin_bit_cast(strata_u8x4, a);
-    const strata_u8x4 vb = __builtin_bit_cast(strata_u8x4, b);
-    strata_u8x4 c;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) c[i] = va[i] == vb[i] ? 0xff : 0x00;
-    return __builtin_bit_cast(unsigned int, c);
+    const unsigned int ua = static_cast<unsigned int>(a);
+    const unsigned int ub = static_cast<unsigned int>(b);
+    const unsigned int d = strata_vsub4(ua, ub);
+    const unsigned int overflow = (ua ^ ub) & (ua ^ d) & kStrataByteHighBit;
+    const unsigned int bit = overflow >> 7;
+    const unsigned int mask = (bit << 8) - bit;
+    const unsigned int bound = 0x7f7f7f7fu + ((ua & kStrataByteHighBit) >> 7);
+    return static_cast<int>((d & ~mask) | (bound & mask));
 }
 static __device__ __forceinline__ unsigned int strata_vcmpne4(unsigned int a, unsigned int b) {
-    return ~strata_vcmpeq4(a, b);
+    const unsigned int t = a ^ b;
+    const unsigned int nonzero = (((t & ~kStrataByteHighBit) + ~kStrataByteHighBit) | t) & kStrataByteHighBit;
+    const unsigned int bit = nonzero >> 7;
+    return (bit << 8) - bit;
+}
+static __device__ __forceinline__ unsigned int strata_vcmpeq4(unsigned int a, unsigned int b) {
+    return ~strata_vcmpne4(a, b);
 }
 #define __vsub4(a, b) ((int) strata_vsub4((unsigned int) (a), (unsigned int) (b)))
 #define __vsubss4(a, b) strata_vsubss4((int) (a), (int) (b))

@@ -68,8 +68,12 @@ int main(int argc, char** argv) {
     try {
         const strata::core::DeviceInfo d = strata::core::device_info(0);
         std::printf("device %d: %s\n", d.ordinal, d.name.c_str());
-#if defined(STRATA_USE_HIP)
-        std::printf("  HIP arch            %s wave32 (compiled for %s)\n", d.arch.c_str(),
+#if defined(STRATA_HIP_GFX906)
+        std::printf("  HIP arch            %s wave64 (compiled for %s)\n", d.arch.c_str(),
+                    strata::core::compiled_gpu_archs());
+#elif defined(STRATA_USE_HIP)
+        std::printf("  HIP arch            %s %s (compiled for %s)\n", d.arch.c_str(),
+                    d.arch == "gfx906" ? "wave64" : "wave32",
                     strata::core::compiled_gpu_archs());
 #else
         std::printf("  compute capability  %d.%d   (sm_%d%d)\n", d.cc_major, d.cc_minor, d.cc_major, d.cc_minor);
@@ -77,11 +81,16 @@ int main(int argc, char** argv) {
         std::printf("  multiprocessors     %d\n", d.multi_processor_count);
         std::printf("  VRAM total / free   %s / %s\n", human(d.total_bytes).c_str(), human(d.free_bytes).c_str());
         std::printf("  driver / runtime    %d / %d\n", d.driver_version, d.runtime_version);
-#if defined(STRATA_USE_HIP) && defined(_WIN32)
+#if (defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906)) && defined(_WIN32)
         // #468 #461: which HIP runtime this process loaded - the one beside the exe, or an AMD driver's System32 copy
-        if (HMODULE h = GetModuleHandleA("amdhip64_7.dll")) {
-            char path[MAX_PATH] = {};
-            if (GetModuleFileNameA(h, path, MAX_PATH) > 0) std::printf("  HIP runtime         %s\n", path);
+        for (const char* dll : {"amdhip64_7.dll", "amdhip64.dll"}) {
+            if (HMODULE h = GetModuleHandleA(dll)) {
+                char path[MAX_PATH] = {};
+                if (GetModuleFileNameA(h, path, MAX_PATH) > 0) {
+                    std::printf("  HIP runtime         %s\n", path);
+                    break;
+                }
+            }
         }
 #endif
 

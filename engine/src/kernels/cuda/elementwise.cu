@@ -227,10 +227,19 @@ void doorbell_wait(const uint32_t* d_flag, const uint32_t* d_seq, void* stream) 
 }
 
 __global__ void copy_from_mapped_kernel(float4* __restrict__ dst, const volatile float4* src, int64_t n4) {
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+    const int64_t n = n4 * 4;
+    const volatile float* __restrict__ s = reinterpret_cast<const volatile float*>(src);
+    volatile float* __restrict__ d = reinterpret_cast<volatile float*>(dst);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        d[i] = s[i];
+    __threadfence_system();
+#else
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
         const float4 v = const_cast<const float4*>(src)[i];
         dst[i] = v;
     }
+#endif
 }
 
 // the CPU rows of a verify window, skipping the rows the GPU plan computes itself (the
@@ -255,8 +264,15 @@ __global__ void copy_rows_from_mapped_kernel(float4* __restrict__ dst, const vol
     if (hit) {
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
     } else {
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+        const int64_t row_f = row4 * 4;
+        const volatile float* sr = reinterpret_cast<const volatile float*>(src + (int64_t) row * row4);
+        float* dr = reinterpret_cast<float*>(d);
+        for (int64_t i = threadIdx.x; i < row_f; i += blockDim.x) dr[i] = sr[i];
+#else
         const volatile float4* sr = src + (int64_t) row * row4;
         for (int64_t i = threadIdx.x; i < row4; i += blockDim.x) d[i] = const_cast<const float4*>(sr)[i];
+#endif
     }
 }
 namespace {
@@ -610,6 +626,10 @@ struct MappedCopies {
 __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
     const MappedCopy c = a.c[blockIdx.y];
     const int64_t i0 = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, st = (int64_t) gridDim.x * blockDim.x;
+#if defined(__HIPCC__) && defined(HIP_VERSION_MAJOR) && HIP_VERSION_MAJOR < 6
+    const volatile int32_t* s = (const volatile int32_t*) c.src;
+    for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];
+#else
     if ((c.words & 3) == 0 && ((uintptr_t) c.dst & 15) == 0 && ((uintptr_t) c.src & 15) == 0) {
         const volatile float4* s = (const volatile float4*) c.src;
         for (int64_t i = i0; i < c.words / 4; i += st) ((float4*) c.dst)[i] = const_cast<const float4*>(s)[i];
@@ -617,6 +637,7 @@ __global__ void copy_from_mapped_multi_kernel(MappedCopies a) {
         const volatile int32_t* s = (const volatile int32_t*) c.src;
         for (int64_t i = i0; i < c.words; i += st) ((int32_t*) c.dst)[i] = s[i];
     }
+#endif
 }
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
