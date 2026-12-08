@@ -1,6 +1,8 @@
 """tools/test_qwen4_mtp_rt.py - unit tests for Qwen4-35B-A3B MTP runtime packing."""
 from __future__ import annotations
 
+import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -103,6 +105,73 @@ def write_synthetic_qwen4_mtp(path: Path) -> dict[str, np.ndarray]:
     return refs
 
 
+
+
+def _write_synthetic_qwen4_safetensors(path: Path) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(123)
+    tensors: dict[str, np.ndarray] = {}
+
+    def bf16_round(arr: np.ndarray) -> np.ndarray:
+        f32 = np.ascontiguousarray(arr, dtype=np.float32)
+        u16 = (f32.view(np.uint32) >> 16).astype(np.uint16)
+        return (u16.astype(np.uint32) << 16).view(np.float32)
+
+    def add(name: str, arr: np.ndarray) -> None:
+        tensors[name] = bf16_round(arr)
+
+    L0 = "mtp.layers.0."
+    # Zero-centered HF norms (converter must add +1.0)
+    add("mtp.pre_fc_norm_embedding.weight", np.linspace(-0.8, 0.8, N))
+    add("mtp.pre_fc_norm_hidden.weight", np.linspace(-0.5, 1.5, HC_DIM))
+    add(L0 + "attn_hyper_connection.hc_norm.weight", np.linspace(-0.2, 0.9, HC_DIM))
+    add(L0 + "mlp_hyper_connection.hc_norm.weight", np.linspace(-0.1, 1.1, HC_DIM))
+    add(L0 + "self_attn.q_norm.weight", np.linspace(0.1, 1.2, HD))
+    add(L0 + "self_attn.k_norm.weight", np.linspace(0.2, 1.3, HD))
+    add("mtp.hyper_connection_mixer.hc_norm.weight", np.linspace(0.5, 3.0, HC_DIM))
+    add(L0 + "self_attn.indexer.q_layernorm.weight", np.linspace(-0.2, 0.4, 32))
+    add(L0 + "self_attn.indexer.k_layernorm.weight", np.linspace(-0.3, 0.5, 32))
+
+    add("mtp.fc_embedding.weight", rng.standard_normal((N, N)) * 0.1)
+    add("mtp.fc_hidden.weight", rng.standard_normal((N, N)) * 0.1)
+    add(L0 + "attn_hyper_connection.input_mix_weight_down.weight", rng.standard_normal((LR, HC_DIM)) * 0.1)
+    add(L0 + "attn_hyper_connection.block_inject_weight.weight", rng.standard_normal((HC, HC_DIM)) * 0.1)
+    add(L0 + "attn_hyper_connection.input_mix_weight_up.weight", rng.standard_normal((HC_DIM, LR)) * 0.1)
+    add(L0 + "mlp_hyper_connection.input_mix_weight_down.weight", rng.standard_normal((LR, HC_DIM)) * 0.1)
+    add(L0 + "mlp_hyper_connection.block_inject_weight.weight", rng.standard_normal((HC, HC_DIM)) * 0.1)
+    add(L0 + "mlp_hyper_connection.input_mix_weight_up.weight", rng.standard_normal((HC_DIM, LR)) * 0.1)
+    add("mtp.hyper_connection_mixer.input_mix_weight_down.weight", rng.standard_normal((LR, HC_DIM)) * 0.1)
+    add("mtp.hyper_connection_mixer.input_mix_weight_up.weight", rng.standard_normal((HC_DIM, LR)) * 0.1)
+
+    add(L0 + "self_attn.q_proj.weight", rng.standard_normal((NH * 2 * HD, N)) * 0.1)
+    add(L0 + "self_attn.k_proj.weight", rng.standard_normal((NKV * HD, N)) * 0.1)
+    add(L0 + "self_attn.v_proj.weight", rng.standard_normal((NKV * HD, N)) * 0.1)
+    add(L0 + "self_attn.o_proj.weight", rng.standard_normal((N, NH * HD)) * 0.1)
+    add(L0 + "self_attn.indexer.index_qk_proj.weight", rng.standard_normal((64, N)) * 0.1)
+
+    add(L0 + "mlp.gate.weight", rng.standard_normal((NE, N)) * 0.1)
+    add(L0 + "mlp.shared_expert_gate.weight", rng.standard_normal((1, N)) * 0.1)
+    add(L0 + "mlp.shared_expert.gate_proj.weight", rng.standard_normal((FF, N)) * 0.1)
+    add(L0 + "mlp.shared_expert.up_proj.weight", rng.standard_normal((FF, N)) * 0.1)
+    add(L0 + "mlp.shared_expert.down_proj.weight", rng.standard_normal((N, FF)) * 0.1)
+
+    add(L0 + "mlp.experts.gate_up_proj", rng.standard_normal((NE, 2 * FF, N)) * 0.1)
+    add(L0 + "mlp.experts.down_proj", rng.standard_normal((NE, N, FF)) * 0.1)
+
+    header = {"__metadata__": {"format": "pt"}}
+    payload = bytearray()
+    for name in sorted(tensors):
+        arr = tensors[name]
+        u16 = (arr.view(np.uint32) >> 16).astype(np.uint16).tobytes()
+        o0 = len(payload)
+        payload.extend(u16)
+        header[name] = {"dtype": "BF16", "shape": list(arr.shape), "data_offsets": [o0, len(payload)]}
+    hdr_bytes = json.dumps(header, separators=(",", ":")).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(hdr_bytes)))
+        f.write(hdr_bytes)
+        f.write(payload)
+    return tensors
+
 class Qwen4MtpRtTest(unittest.TestCase):
     def _parse_dense_txt(self, path: Path) -> dict[str, tuple[str, int, int, int, int]]:
         out = {}
@@ -189,6 +258,51 @@ class Qwen4MtpRtTest(unittest.TestCase):
             self.assertIn(f"n_embd {N}\n", meta_txt)
             self.assertIn(f"n_ff {FF}\n", meta_txt)
             self.assertIn(f"blob_bytes {expected_blob}\n", meta_txt)
+
+
+    def test_safetensors_codemtp_norms_indexer_and_experts(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "mtp.safetensors"
+            out = Path(td) / "rt-sf-q8"
+            refs = _write_synthetic_qwen4_safetensors(src)
+
+            with self.assertRaises(ValueError):
+                MTP_RT.build_mtp_rt_from_safetensors(src, out, experts_fmt="native")
+
+            info = MTP_RT.build_mtp_rt_from_safetensors(src, out, experts_fmt="q8_0")
+            self.assertEqual(info["dense_tensors"], 29)
+            self.assertEqual(info["gu_type"], MTP_RT.Q8_0_ID)
+            self.assertEqual(info["d_type"], MTP_RT.Q8_0_ID)
+
+            idx = self._parse_dense_txt(out / "dense.txt")
+            blob = (out / "dense.bin").read_bytes()
+
+            # Gemma +1.0 RMSNorm offset applied to every 1-D norm (including indexer norms)
+            for dst_name, sf_key in [
+                ("pre_fc_norm_embedding.weight", "mtp.pre_fc_norm_embedding.weight"),
+                ("self_attn.q_norm.weight", "mtp.layers.0.self_attn.q_norm.weight"),
+                ("self_attn.indexer.q_layernorm.weight", "mtp.layers.0.self_attn.indexer.q_layernorm.weight"),
+            ]:
+                kind, rows, cols, off, nb = idx[dst_name]
+                self.assertEqual(kind, "f32")
+                self.assertEqual(off % 256, 0)
+                got = np.frombuffer(blob[off:off + nb], dtype=np.float32)
+                np.testing.assert_allclose(got, refs[sf_key] + 1.0, rtol=0, atol=1e-6)
+
+            # Routed experts split from [NE, 2*FF, N] gate_up_proj + [NE, N, FF] down_proj
+            exp_bin = (out / "experts.bin").read_bytes()
+            gu_bytes = FF * (N // 32) * 34
+            dn_bytes = N * (FF // 32) * 34
+            blob_sz = 2 * gu_bytes + dn_bytes
+            self.assertEqual(len(exp_bin), NE * blob_sz)
+            for e in range(NE):
+                chunk = exp_bin[e * blob_sz:(e + 1) * blob_sz]
+                g_got = quants.dequantize(np.frombuffer(chunk[:gu_bytes], dtype=np.uint8), "Q8_0").reshape(FF, N)
+                u_got = quants.dequantize(np.frombuffer(chunk[gu_bytes:2 * gu_bytes], dtype=np.uint8), "Q8_0").reshape(FF, N)
+                d_got = quants.dequantize(np.frombuffer(chunk[2 * gu_bytes:], dtype=np.uint8), "Q8_0").reshape(N, FF)
+                np.testing.assert_allclose(g_got, refs["mtp.layers.0.mlp.experts.gate_up_proj"][e, :FF], rtol=2e-2, atol=5e-3)
+                np.testing.assert_allclose(u_got, refs["mtp.layers.0.mlp.experts.gate_up_proj"][e, FF:], rtol=2e-2, atol=5e-3)
+                np.testing.assert_allclose(d_got, refs["mtp.layers.0.mlp.experts.down_proj"][e], rtol=2e-2, atol=5e-3)
 
 
 if __name__ == "__main__":

@@ -573,7 +573,7 @@ def check_qwen4(s: LaunchSettings, *, vram_gb: float | None, ram_gb: float | Non
 
 
 def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, unified=False, vendor=None, cards=None) -> list[Notice]:
-    """Qwen4-35B-A3B's Unsloth GGUF builds (UD-Q4_K_XL, UD-IQ4_XS, UD-IQ3_XXS; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
+    """Qwen4-35B-A3B's GGUF builds (Unsloth's UD-* and ISTA-DASLab's GSQ-RCO-*; community-supported; the same engine, one rule for all three): the card's engine row (no memory paragraph: the owner's rule), the K/V word,
     the --ple word that does not apply, and the Loop help."""
     out: list[Notice] = []
     try:
@@ -587,6 +587,9 @@ def _check_qwen4_gguf(s: LaunchSettings, *, vram_gb, ram_gb, disk_free_gb=None, 
     except Exception:                                         # noqa: BLE001 - a plan that cannot be worked out stays silent rather than wrong
         return out
     v = str(vendor or "").lower()
+    why_hidden = qwen4_family.gsq_hidden(build, gbe)          # a GSQ-RCO build (ISTA-DASLab's GGUFs): only where the engine has the kernels for its expert types (NVIDIA / AMD, engine 0.1.76 or newer)
+    if why_hidden:
+        out.append(Notice("warn", why_hidden + ".", "Choose another build."))
     if s.kv:                                                  # the K/V word: one plain line when this build / card does not take it (on a Mac: int8 is the only format)
         _, kv_note = qwen4_family.kv_word(s.kv, build, gbe)
         if kv_note:

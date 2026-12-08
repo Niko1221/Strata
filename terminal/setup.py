@@ -8040,6 +8040,12 @@ def carry_over(old: dict, cfg: dict, explicit: list[str] | None = None) -> list[
     if env:
         cfg["env"] = {**(cfg.get("env") or {}), **env}
         kept += [f"env {k}" for k in env]
+    # a GSQ-RCO build's own env entries (qwen4_family.gguf_run_env) are written on every run, but the person's own value of one (STRATA_SPEC_COST=0) is kept over the one this run generated
+    if isinstance(old.get("env"), dict) and isinstance(cfg.get("env"), dict):
+        for k in qwen4_family.RUN_ENV_KEYS:
+            if k in old["env"] and k in cfg["env"] and str(old["env"][k]) != str(cfg["env"][k]):
+                cfg["env"][k] = old["env"][k]
+                kept.append(f"env {k}")
     # 0.2.17: the tail skip is Off by default (setup writes STRATA_ROUTE_TAIL_SKIP=0 for Unsloth's files), and On is a value the person chose (7, or a
     # rank 1-9): a setup run again must not turn it back to the 0.  Only a value other than 0 is kept; an old 0 is Off, the same as the new one.
     old_skip = str((old.get("env") or {}).get("STRATA_ROUTE_TAIL_SKIP", "")).strip() if isinstance(old.get("env"), dict) else ""
@@ -11682,16 +11688,16 @@ def qwen4_drafter_deferred_line(gb: float) -> None:
 
 def qwen4_gguf_bytes(role: str, build: str | None = None) -> int:
     """The size of one file of a GGUF build (default UD-Q4_K_XL): the pinned size when qwen4_family.gguf_files(build) has one, else the estimate of qwen4_fit (a file with no pin yet)."""
-    if role == "mtp":                                       # the drafter is the runtime built at install (923 MiB), not Unsloth's 1.95 GB sidecar file
-        return int(qwen4_fit.GGUF_MTP_BYTES)
+    if role == "mtp":                                       # the drafter is the runtime built at install (923 MiB; a GSQ-RCO build's: 576 MiB, qwen4_fit.gguf_mtp_bytes), not Unsloth's 1.95 GB sidecar file
+        return int(qwen4_fit.gguf_mtp_bytes(build))
     pinned = qwen4_family.gguf_files(build)[role][1]
     if pinned:
         return int(pinned)
-    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.gguf_ple_bytes(build), "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.GGUF_MTP_BYTES}[role]
+    return {"shard1": qwen4_fit.gguf_trunk_bytes(build), "shard2": qwen4_fit.gguf_ple_bytes(build), "mmproj": qwen4_fit.GGUF_MMPROJ_BYTES, "mtp": qwen4_fit.gguf_mtp_bytes(build)}[role]
 
 
 def qwen4_gguf_download_gb(vision: bool = True, mtp: bool = True, loop: bool = False, build: str | None = None) -> float:
-    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + qwen4_gguf_bytes("mmproj", build) + (qwen4_fit.GGUF_MTP_DOWNLOAD_BYTES if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
+    n = qwen4_gguf_bytes("shard1", build) + qwen4_gguf_bytes("shard2", build) + qwen4_gguf_bytes("mmproj", build) + (qwen4_fit.gguf_mtp_fetch_bytes(build) if mtp else 0) + (qwen4_fit.LOOP_BYTES if loop else 0)
     return n / 1e9
 
 
@@ -11716,6 +11722,11 @@ def qwen4_gguf_advise(vram_gib, ram_gib, *, unified: bool = False, ctx=None, vis
             "download_gb": round(dl, 2), "files": qwen4_family.gguf_files_of(vision, build=build), "warnings": warnings, "recommended": F.recommend(vram_gib, ram_gib, unified=unified, ctx=ctx), "backend": None}
 
 
+def qwen4_gguf_on_modelscope(build: str | None = None, role: str = "shard1") -> bool:
+    """Is this file also on ModelScope's copy of Unsloth's repo (--source modelscope)?  Not ISTA-DASLab's files: they come from Hugging Face only.  Install side only (the runtime names no model host)."""
+    return qwen4_family.gguf_source(build, role)[0] == qwen4_family.GGUF_REPO
+
+
 def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
     """Where one file of a GGUF build comes from: a source the person or the feed lists it under (qwen4_family.sources files map), then Unsloth's Hugging Face repo."""
     name = qwen4_family.gguf_files(build)[role][0]
@@ -11725,9 +11736,10 @@ def qwen4_gguf_urls(role: str, build: str | None = None) -> list:
         listed = (src.get("files") or {}).get(name)
         if listed:
             out += [listed] if isinstance(listed, str) else list(listed)
-    if model_source() == "modelscope":                 # --source modelscope: ModelScope's copy first (its files are the same bytes: size and SHA-256 are the pinned ones, checked after the download), Hugging Face after it
-        out.append(ms_url(qwen4_family.GGUF_REPO, remote))
-    out.append(f"{hf_endpoint()}/{qwen4_family.GGUF_REPO}/resolve/{qwen4_family.GGUF_REVISION or 'main'}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
+    repo, revision = qwen4_family.gguf_source(build, role)               # Unsloth's repo, except shard 1 of a GSQ-RCO build (ISTA-DASLab's repo, Hugging Face only)
+    if model_source() == "modelscope" and qwen4_gguf_on_modelscope(build, role):                 # --source modelscope: ModelScope's copy first (its files are the same bytes: size and SHA-256 are the pinned ones, checked after the download), Hugging Face after it
+        out.append(ms_url(repo, remote))
+    out.append(f"{hf_endpoint()}/{repo}/resolve/{revision or 'main'}/{remote}")      # (HF_ENDPOINT: a mirror chosen on purpose)
     return out
 
 
@@ -11753,7 +11765,7 @@ def qwen4_pick_source(hf_url: str, ms_url_: str, size: int | None) -> dict:
 
 def qwen4_ms_url(role: str, build: str | None = None) -> str:
     name = qwen4_family.gguf_files(build)[role][0]
-    return ms_url(qwen4_family.GGUF_REPO, qwen4_family.gguf_remote(build).get(role, name))
+    return ms_url(qwen4_family.gguf_source(build, role)[0], qwen4_family.gguf_remote(build).get(role, name))
 
 
 def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) -> tuple[list, tuple, float | None]:
@@ -11761,8 +11773,8 @@ def qwen4_auto_plan(urls: list, role: str, build: str | None, size: int | None) 
     Qwen4 GGUF file.  Only under Automatic with no HF_ENDPOINT mirror chosen on purpose (#495); any other setting is what qwen4_gguf_urls already says."""
     choice, _where = source_setting()
     hf = urls[-1]
-    if choice != "auto" or (os.environ.get("HF_ENDPOINT") or "").strip() or not hf.startswith("https://huggingface.co/"):
-        return urls, (), None
+    if choice != "auto" or (os.environ.get("HF_ENDPOINT") or "").strip() or not hf.startswith("https://huggingface.co/") or not qwen4_gguf_on_modelscope(build, role):
+        return urls, (), None                                    # (a file that is not on ModelScope, ISTA-DASLab's, has no second source to measure)
     ms = qwen4_ms_url(role, build)
     pick = qwen4_pick_source(hf, ms, size)
     head = urls[:-1]
@@ -11788,6 +11800,10 @@ def qwen4_gguf_own_file(role: str, folder: Path, build: str | None = None) -> Pa
         if role == "shard2":
             found = sorted(p for p in Path(folder).glob("Qwen4-35B-A3B-UD-*-00002-of-00002.gguf") if p.is_file())
             own_first = [p for p in found if f"-{build}-" in p.name]
+            if not own_first and build in qwen4_family.GSQ_BUILDS:       # ISTA-DASLab's files: the table is linked beside the model as ...-GSQ-RCO-<ID>-00002-of-00002.gguf (its model card), or sits in ngram/ as it is in the repo
+                names = [f"Qwen4-35B-A3B-GSQ-RCO-{build[len('GSQ-RCO-'):]}-00002-of-00002.gguf", "Qwen4-35B-A3B-ngram-Q8_0.gguf"] + [n for n, _b, _s in qwen4_family.gguf_ple_files_of(build)]          # the Q8_0 table first: the one Strata pins, and half the RAM of the BF16 one
+                gsq = [p for n in names for d in (Path(folder), Path(folder) / "ngram") for p in [d / n] if p.is_file()]
+                return (gsq or found or [None])[0]
             return (own_first or found or [None])[0]
         if role == "mmproj":
             found = sorted(p for p in Path(folder).glob("mmproj-*.gguf") if p.is_file())
@@ -11897,14 +11913,22 @@ def qwen4_gguf_prepare(folder: Path, shard1: Path, pack: Path, build: str | None
     as the GGUF stores them, and the tokenizer).  Each is skipped when it is already there.  Returns the trunk file."""
     trunk = folder / qwen4_family.gguf_trunk_view(build)
     prepared_again(trunk, "qwen4_split_gguf")             # made by an older output of the tool than this Strata accepts (strata_control/prepared_files.py): made again
-    if not (trunk.is_file() and trunk.stat().st_size > 0 and trunk.stat().st_mtime >= shard1.stat().st_mtime):
+    split_args = qwen4_family.gguf_split_args(build)       # the row's extra split arguments are part of the stamp: other arguments, another trunk (made again)
+    split = False
+    if not prepared_files.current(trunk, shard1, "qwen4_split_gguf", args=split_args):        # by what the trunk was made from (size and a digest of the shard's ends), not by two file times (#8476)
         say("  Preparing the trunk view of the model for the engine (a few minutes, one time) ...")
-        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk)])
-        prepared_files.stamp(trunk, "qwen4_split_gguf")
+        run([sys.executable, str(qwen4_gguf_tool(qwen4_family.GGUF_SPLIT_TOOL, "prepares the " + (build or qwen4_family.GGUF_BUILD) + " file for the engine", build)), "--gguf", str(shard1), "--out", str(trunk), *split_args])
+        prepared_files.stamp(trunk, "qwen4_split_gguf", source=prepared_files.source_identity(shard1, split_args))
+        split = True
     prepared_again(pack, "iq_pack")
-    if not (pack / "native_experts.txt").exists() or not (pack / "tokenizer" / "vocab.json").exists():
+    # the pack is cut from the trunk (native_experts.txt holds its tensor types and offsets): a trunk split again, or one the pack's stamp says it was not cut from, is cut again
+    pack_there = (pack / "native_experts.txt").exists() and (pack / "tokenizer" / "vocab.json").exists()
+    pack_from = prepared_files.source_state(pack, trunk) if pack_there else "unknown"
+    if not pack_there or split or pack_from == "changed":
         run([sys.executable, str(ROOT / "tools" / "iq_pack.py"), "--gguf", str(trunk), "--out", str(pack), "--compat-bf16"])
-        prepared_files.stamp(pack, "iq_pack")
+        prepared_files.stamp(pack, "iq_pack", source=prepared_files.source_identity(trunk))
+    elif pack_from == "unknown":                           # a pack stamped before it named its trunk: it was cut from this one (no split ran here), so it is named now, once
+        prepared_files.stamp(pack, "iq_pack", version=prepared_files.version_of(pack), source=prepared_files.source_identity(trunk))
     return trunk
 
 
@@ -11989,6 +12013,35 @@ def qwen4_gguf_mtp_rt(folder: Path) -> Path | None:
     return rt
 
 
+def qwen4_gguf_file_mtp_rt(folder: Path, build: str, shard1: Path) -> Path | None:
+    """The drafter of a GSQ-RCO build (ISTA-DASLab's files): the MTP block blk.40 is inside shard 1 (Q4_K), so there is nothing to download: tools/qwen4_mtp_rt.py packs it as it is (`--experts native`, 576 MiB on
+    the card) into <folder>/mtp-rt-blk40, and the draft vocabulary is put beside it (refresh_draft_vocab, as for every other draft layer).  An existing runtime is reused.  Any step that fails or whose tool this
+    Strata does not have gives one warning and None: MTP is off for this build, the install goes on (MTP is optional and never stops it)."""
+    rt = folder / qwen4_family.gguf_mtp_rt_name(build)
+    prepared_again(rt, "qwen4_mtp_rt")
+    if not (rt / "dense.bin").is_file():
+        tool = ROOT / qwen4_family.GGUF_MTP_FILE_TOOL
+        if not tool.is_file():
+            warn(f"the tool that prepares the draft layer ({qwen4_family.GGUF_MTP_FILE_TOOL}) is not in this Strata yet: MTP is off for this build")
+            return None
+        if not Path(shard1).is_file():
+            warn("the draft layer is read from the model file, which is not there: MTP is off for this build")
+            return None
+        try:
+            say("  making the draft layer's runtime from the model file (it is inside it, nothing to download) ...")
+            run([sys.executable, str(tool), "--gguf", str(shard1), "--out", str(rt), "--experts", "native"])
+        except (SystemExit, subprocess.SubprocessError, OSError) as e:      # the optional drafter never stops an install
+            warn(f"the draft layer could not be prepared ({e}): MTP is off for this build")
+            shutil.rmtree(rt, ignore_errors=True)                           # what a stopped run left (our own output folder)
+            return None
+        if not (rt / "dense.bin").is_file():
+            warn("the draft layer's runtime was not written: MTP is off for this build")
+            return None
+        prepared_files.stamp(rt, "qwen4_mtp_rt")
+    refresh_draft_vocab(rt)
+    return rt
+
+
 def qwen4_gguf_metal_mtp(a, prep: Path, folder: Path, own: bool, trunk, extra_dirs, defer: bool) -> Path | None:
     """The draft layer of a UD build on a Mac (Q4-METAL2, M5 Max, released engine 0.1.74: greedy-identical to no drafting, 1.45-1.8x faster): the .strata tiers' Metal layout.  MTP.strata (0.38 GB, fetched with
     a fresh download or when the person names the layer; an installed model with Auto only uses one that is already there) -> qwen4_mtp_strata_to_gguf.py -> <prep>/mtp/mtp-q2_0.gguf, and <prep>/mtp/rt holding the
@@ -12050,7 +12103,7 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             p = qwen4_gguf_own_file(r, folder, model) or p
         main_here = main_here and qwen4_gguf_have(a, p, files[r][1])
     mac_gguf = str(backend or "").lower() == "metal"                                # the Metal engine reads the draft layer as mtp-q2_0.gguf beside a runtime folder, not the CUDA-style mtp-rt: qwen4_gguf_metal_mtp
-    defer_mtp = mtp_mode != "off" and qwen4_defer_drafter(a, mtp_mode, main_here)
+    defer_mtp = mtp_mode != "off" and not qwen4_family.gguf_mtp_in_file(model) and qwen4_defer_drafter(a, mtp_mode, main_here)          # (a draft layer that is in the model file is never fetched, so never deferred)
     for r in roles:
         base = files[r][0].rsplit("/", 1)[-1]
         p = folder / base
@@ -12061,12 +12114,13 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
             left += (qwen4_gguf_bytes(r, model) - (part.stat().st_size if part.is_file() else 0)) / 1e9
     data0, _ = data_folder_for(a)
     prep = qwen4_prepared_folder(a, folder, own, data0, model)       # the files the install makes: not in the person's own folder unless asked
-    rt_home = folder if (folder / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file() else prep
+    rt_home = folder if (folder / qwen4_family.gguf_mtp_rt_name(model) / "dense.bin").is_file() else prep
+    mtp_rt_name = qwen4_family.gguf_mtp_rt_name(model)                # mtp-rt (the BF16 route), mtp-rt-blk40 for a build whose draft layer is in its file
     prep_need = 0.0                                                  # what lands in `prep` (a folder of Strata's own when the person's files stay untouched)
     if mtp_mode != "off" and not defer_mtp and mac_gguf:
         prep_need += 0.2                                             # the Metal draft layer: the converted GGUF (0.1 GB) and the vocab; MTP.strata (0.38 GB) is fetched with the model files
-    elif mtp_mode != "off" and not defer_mtp and not (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
-        prep_need += (qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9      # the draft layer is built at install: the fetched tensors (temporary) and the runtime
+    elif mtp_mode != "off" and not defer_mtp and not (rt_home / mtp_rt_name / "dense.bin").is_file():
+        prep_need += (qwen4_fit.gguf_mtp_fetch_bytes(model) + qwen4_fit.gguf_mtp_bytes(model)) / 1e9      # the draft layer is built at install: the fetched tensors (temporary; none for a build with its draft layer in its file) and the runtime
     extra_gb = qwen4_fit.gguf_quant(model)["extra_gb"]
     if not (prep / qwen4_family.gguf_trunk_view(model)).is_file():
         prep_need += extra_gb                                        # the trunk view (24.1 GB for UD-Q4_K_XL), the pack and the MTP runtime are written at install
@@ -12125,11 +12179,16 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
     if mac_gguf:
         mtp_rt = qwen4_gguf_metal_mtp(a, prep, folder, own, trunk, [data / "models" / qwen4_family.FAMILY], defer_mtp) if mtp_mode != "off" else None
     else:
-        if defer_mtp and (rt_home / qwen4_family.GGUF_MTP_RT / "dense.bin").is_file():
+        if defer_mtp and (rt_home / mtp_rt_name / "dense.bin").is_file():
             defer_mtp = False                                                       # the runtime is already here: nothing to fetch, it is used
         if defer_mtp:
-            qwen4_drafter_deferred_line((qwen4_fit.GGUF_MTP_FETCH_BYTES + qwen4_fit.GGUF_MTP_BYTES) / 1e9)
-        mtp_rt = qwen4_gguf_mtp_rt(rt_home) if mtp_mode != "off" and not defer_mtp else None
+            qwen4_drafter_deferred_line((qwen4_fit.gguf_mtp_fetch_bytes(model) + qwen4_fit.gguf_mtp_bytes(model)) / 1e9)
+        if mtp_mode == "off" or defer_mtp:
+            mtp_rt = None
+        elif qwen4_family.gguf_mtp_in_file(model):
+            mtp_rt = qwen4_gguf_file_mtp_rt(rt_home, model, shard1)
+        else:
+            mtp_rt = qwen4_gguf_mtp_rt(rt_home)
     ok(f"MTP: {'on' if mtp_mode == 'on' else 'auto (the engine decides at start whether it pays here)'} ({mtp_rt.name})" if mtp_rt is not None else "MTP: off")
     if mtp_rt is not None and qwen4_family.loop_drops_mtp(model, backend, loop_path):
         say("  " + qwen4_family.LOOP_MTP_NOTE + " Turn Loop off to get it back.")
@@ -12148,6 +12207,9 @@ def install_qwen4_gguf(a, family, fam, gpu, hip, amd, cuda_tk, port, adopted, *,
            **qwen4_family.effort_keys(effort)}
     if backend != "cuda":
         cfg["backend"] = backend
+    run_env = qwen4_family.gguf_run_env(model)                         # a GSQ-RCO build's own env (STRATA_SPEC_COST=1); {} for the Unsloth builds
+    if run_env:
+        cfg["env"] = {**(cfg.get("env") or {}), **run_env}
     if own:                                                            # the person's own folder: remembered, so a later load or a setting change uses the same files again (the model view is in Strata's folder now)
         cfg["own_gguf_dir"] = str(folder)
         mapped_files = own_file_map(a)
@@ -12515,6 +12577,8 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     model = a.model
     if model and model not in qwen4_family.ALL_BUILDS:
         fail(f"{fam['title']} has no {a.model} model file", "choose: " + ", ".join(qwen4_family.ALL_BUILDS))
+    if model in qwen4_family.GSQ_BUILDS and qwen4_family.gsq_hidden(model, backend):
+        fail(qwen4_family.gsq_hidden(model, backend), "choose another build")
     if not model:                                      # the build: asked (the recommended one is the default), or the recommended one with --yes
         if a.yes or getattr(a, "gguf_dir", None):
             model = rec["build"] if not getattr(a, "gguf_dir", None) else (qwen4_family.build_of_file(a.gguf_dir) or qwen4_family.build_of_gguf_file(a.gguf_dir) or rec["build"])
@@ -12526,9 +12590,10 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
             for i, r in enumerate(menu_rows, 1):
                 say(f"  {i}) {r['build']:9s} {qwen4_family.BUILD_ABOUT[r['build']]}; download {r['download_gb']:.0f} GB   <- {qwen4_fit.MODE_WORDS[r['mode']]}"
                     + ("   (recommended)" if r["recommended"] else ""))
-            for i, g in enumerate(qwen4_family.GGUF_BUILDS, len(menu) + 1):          # Unsloth's quants are offered, never recommended
+            ggufs = [g for g in qwen4_family.GGUF_BUILDS if not qwen4_family.gsq_hidden(g, backend)]          # (a GSQ-RCO build only where the engine holds its types)
+            for i, g in enumerate(ggufs, len(menu) + 1):          # Unsloth's and ISTA-DASLab's quants are offered, never recommended
                 say(f"  {i}) {g:9s} {qwen4_family.BUILD_ABOUT[g]}; download about {qwen4_gguf_download_gb(build=g):.0f} GB")
-            menu = menu + list(qwen4_family.GGUF_BUILDS)
+            menu = menu + ggufs
             model = menu[int(ask("Which build?", [str(i) for i in range(1, len(menu) + 1)], str(menu.index(rec["build"]) + 1), a.yes)) - 1]
     ok(f"size: {model}")
     loop_on = qwen4_loop_wanted(a, model, backend)       # Loop counts only where the engine supports it for this build and backend (qwen4_family.LOOP_READY)
@@ -12573,7 +12638,9 @@ def install_qwen4(a, family, gpu, hip, amd, cuda_tk, multi, port, ram, adopted):
     if adv["kv_stepped"]:
         say("  " + qwen4_fit.kv_step_note(model, kv, adv["kv"], ctx))
     kv = adv["kv"]
-    ple = ple_asked or adv["ple"]
+    ple, ple_note = qwen4_family.ple_on_disk(adv["ple"], ple_asked, lambda n: qwen4_have(a, folder / n))      # a table already on the disk is not replaced by a download of the other one (#8196)
+    if ple_note:
+        say("  " + ple_note)
     say()
     for w in adv["warnings"]:
         warn(w)
