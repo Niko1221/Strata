@@ -63,6 +63,7 @@ private:
         nj.blob = blob;
         nj.nt = 0;
         nj.fmt = nullptr;
+        nj.q4s = nullptr;
         return j;
     }
     std::vector<int16_t>& job_of_;
