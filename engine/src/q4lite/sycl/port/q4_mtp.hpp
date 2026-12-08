@@ -8,6 +8,8 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <functional>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -68,6 +70,15 @@ struct MtpStats {
     double verify_ms = 0.0;
 };
 
+struct MtpSampleParams {
+    float temperature = 0.0f, top_p = 1.0f, min_p = 0.0f;
+    int top_k = 64;
+    float pen_repeat = 1.0f, pen_freq = 0.0f, pen_present = 0.0f;
+    int pen_last_n = 64, pen_from = -1;
+    bool has_penalty() const { return pen_repeat != 1.0f || pen_freq != 0.0f || pen_present != 0.0f; }
+    bool is_greedy_plain() const { return temperature <= 0.0f && !has_penalty(); }
+};
+
 class MtpEngine {
 public:
     MtpEngine();
@@ -75,17 +86,29 @@ public:
     MtpEngine(const MtpEngine&) = delete;
     MtpEngine& operator=(const MtpEngine&) = delete;
 
-    bool init(const GpuModel& main_model, const MtpModel& mtp_model, int max_tokens, int max_ctx, int device, std::string& err);
+    bool init(const GpuModel& main_model, const MtpModel& mtp_model, int max_tokens, int max_ctx, int device, std::string& err, int mtp_vocab = 65536);
+    void set_mtp_vocab(int v);
+    int mtp_vocab() const;
+    static size_t estimate_vram_bytes(const Q4Cfg& cfg, int max_tokens, int max_ctx);
     void destroy();
     void reset();
 
     int pos() const { return pos_; }
+    const float* device_last_r39() const;
 
     bool prefill_kv(const float* d_R_prev, const int* next_ids, int N, std::string& err);
 
     bool generate_greedy(Q4Engine& main_eng, int first_tok, const float* d_last_r39, int gen_tokens, int draft_k,
                          std::vector<int>& out_tokens, MtpStats& stats, std::string& err,
                          const int* prompt_ids = nullptr, int prompt_len = 0);
+
+    // Streaming speculative generation for `--serve` (supports both greedy and sampled/penalized requests + STOP + EOS)
+    bool generate_serve(Q4Engine& main_eng, int first_tok, const float* d_last_r39,
+                        int max_more_tokens, int draft_k, const MtpSampleParams& sp, std::mt19937_64& rng,
+                        std::vector<int>& seq_tokens,
+                        const std::function<bool(int)>& on_token,
+                        const std::function<bool()>& should_stop,
+                        bool& hit_nonfinite, MtpStats& stats, std::string& err);
 
 private:
     struct Impl;

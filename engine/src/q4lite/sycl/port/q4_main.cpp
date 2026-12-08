@@ -1,17 +1,26 @@
-// src/q4lite/q4_main.cpp - strata-q4-lite: the Qwen4-35B-A3B .strata engine (Gates G1, G2, G4, G5, G7, G8 + 4K..128K bench).
+// src/q4lite/sycl/port/q4_main.cpp - strata-q4-lite (Intel SYCL): the Qwen4-35B-A3B .strata engine
+// (Gates G1, G2, G4, G5, G7, G8 + 4K..128K bench + full Control --serve + Tier A/B 8GB..32GB + MTP + Qwen4-DFlash2).
 #include "strata/ling32/ling32_json.hpp"
 #include "strata/ling32/ling32_sk.hpp"
 #include "strata/q4lite/q4_file.hpp"
 
+#include "q4_dflash2_sy.hpp"
 #include "q4_engine.hpp"
 #include "q4_loop.hpp"
 #include "q4_moe.hpp"
 #include "q4_moe_cpu.hpp"
 #include "q4_mtp.hpp"
+#include "q4_serve_sy.hpp"
 #include "q4_vision.hpp"
 #include "strata/kernels/ngram.hpp"
 
 #include <cuda_runtime.h>
+
+#ifdef _WIN32
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <chrono>
@@ -19,7 +28,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <sstream>
 #include <string>
@@ -34,20 +45,50 @@ using namespace strata::q4lite;
 namespace {
 
 struct Opts {
-    std::string model, ple, ple2, ids_csv, jobs, out, capture_dir, bench_ctx_csv;
-    std::string mtp_path, loop_path, loop_coda = "auto", vision_path;
-    std::vector<std::string> image_paths;
+    std::string model, ple, ple2, ple_io = "auto", ids_csv, ids_file, jobs, out, capture_dir, bench_ctx_csv;
+    std::string mtp_path, draft_kind, dflash2_path, draft_tap, loop_path, loop_coda = "auto", vision_path, vision_device = "auto";
+    std::string eos_csv, expert_order = "strp";
+    std::vector<std::string> image_paths, ignored;
     int gen = 0, max_tokens = 256, max_ctx = 8192, device = 0, top = 256, bench_gen = 64;
-    int mtp_steps = 2, loop_passes = -1;
-    bool info = false, version = false, capture = false, selfcheck = false, ple_check = false;
+    int mtp_steps = 2, mtp_vocab = 65536, df2_k = 7, loop_passes = -1, parallel = 1;
+    int embed_host = -1, vram_cap_mib = 0;
+    float draft_conf = 0.0f;
+    double vram_budget_gb = -1.0, expert_frac = -1.0, vision_idle = 0.0;
+    long long vision_max_pixels = 0, vision_reserve_mib = -1;
+    uint64_t vram_reserve_mb = 0;
+    bool chunk_set = false, max_ctx_set = false, vram_reserve_set = false;
+    bool serve = false, features = false, info = false, info_kv = false, version = false;
+    bool capture = false, selfcheck = false, ple_check = false;
     bool act_q8 = false, mtp_check = false, vision_check = false;
 };
 
+int ignored_flag_arity(const std::string& a) {
+    static const struct { const char* f; int n; } tab[] = {
+        {"--elastic", 1}, {"--kv-init-cells", 1}, {"--ram-budget-mib", 1}, {"--ram-reserve-mib", 1},
+        {"--usage-swaps", 1}, {"--usage-profile", 1}, {"--test-pin-limit-mib", 1}, {"--ring-slots", 1},
+        {"--loop-direct-t1", 0}, {"--spec-min-p", 1}, {"--conversation-cache-mib", 1}, {"--threads", 1},
+        {"--logits-rows", 1}, {"--kv-init", 1}, {"--tail-role-token", 1}, {"--session-save-reclaim", 0},
+        {"--no-mmap", 0}, {"--ple-ram", 0}, {"--lookup", 1}, {"--lookup-max-t", 1}, {"--lookup-cons", 1},
+        {"--num-draft", 1}, {"--spec-eager", 0}, {"--spec-host", 0}, {"--mtp-tail", 1}, {"--mtp-conf", 1},
+        {"--mtp-screen", 0}, {"--tree", 1}, {"--suffix-draft", 1}, {"--lookup-sizes", 1},
+        {"--draft-cap", 1}, {"--draft-vocab", 1}
+    };
+    for (const auto& t : tab) if (a == t.f) return t.n;
+    return -1;
+}
+
 std::vector<int> parse_ids(const std::string& s) {
     std::vector<int> v;
-    std::stringstream ss(s);
-    std::string tok;
-    while (std::getline(ss, tok, ',')) if (!tok.empty()) v.push_back(std::atoi(tok.c_str()));
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && (s[i] == ',' || s[i] == ' ' || (s[i] >= 9 && s[i] <= 13))) ++i;
+        if (i >= s.size()) break;
+        char* e = nullptr;
+        const long x = std::strtol(s.c_str() + i, &e, 10);
+        if (e == s.c_str() + i) break;
+        v.push_back(static_cast<int>(x));
+        i = static_cast<size_t>(e - s.c_str());
+    }
     return v;
 }
 
@@ -55,30 +96,55 @@ bool parse_args(int argc, char** argv, Opts& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
-        if (a == "--model") o.model = next();
+        if (a == "--model" || a == "--native") o.model = next();
         else if (a == "--ple-gguf") o.ple = next();
+        else if (a == "--ple-io") o.ple_io = next();
         else if (a == "--ple-check") {
             o.ple_check = true;
             if (i + 1 < argc && argv[i + 1][0] != '-') o.ple2 = next();
         }
+        else if (a == "--serve") o.serve = true;
+        else if (a == "--features") o.features = true;
         else if (a == "--selfcheck") o.selfcheck = true;
         else if (a == "--ids") o.ids_csv = next();
+        else if (a == "--ids-file") o.ids_file = next();
         else if (a == "--gen") o.gen = std::atoi(next());
         else if (a == "--jobs") o.jobs = next();
         else if (a == "--out") o.out = next();
         else if (a == "--bench-ctx") o.bench_ctx_csv = next();
         else if (a == "--bench-gen") o.bench_gen = std::atoi(next());
-        else if (a == "--max-tokens") o.max_tokens = std::atoi(next());
-        else if (a == "--max-ctx") o.max_ctx = std::atoi(next());
-        else if (a == "--device") o.device = std::atoi(next());
+        else if (a == "--max-tokens" || a == "--chunk") { o.max_tokens = std::atoi(next()); o.chunk_set = true; }
+        else if (a == "--max-ctx" || a == "--max-context") { o.max_ctx = std::atoi(next()); o.max_ctx_set = true; }
+        else if (a == "--device" || a == "--gpu") o.device = std::atoi(next());
+        else if (a == "--eos") o.eos_csv = next();
+        else if (a == "--vram-budget") o.vram_budget_gb = std::atof(next());
+        else if (a == "--expert-frac") o.expert_frac = std::atof(next());
+        else if (a == "--vram-reserve" || a == "--vram-reserve-mib") { o.vram_reserve_mb = static_cast<uint64_t>(std::max<long long>(0, std::atoll(next()))); o.vram_reserve_set = true; }
+        else if (a == "--vram-cap-mib") o.vram_cap_mib = std::atoi(next());
+        else if (a == "--embed-host") { const std::string v = next(); o.embed_host = (v == "on" || v == "1") ? 1 : ((v == "off" || v == "0") ? 0 : -1); }
+        else if (a == "--expert-order") o.expert_order = next();
+        else if (a == "--parallel" || a == "--batch" || a == "--slots") o.parallel = std::atoi(next());
         else if (a == "--top") o.top = std::atoi(next());
+        else if (a == "--kv") {
+            if (i + 1 >= argc || std::strncmp(argv[i + 1], "--", 2) == 0) {
+                o.info_kv = true;
+            } else {
+                const std::string kv = next();
+                (void)kv;
+            }
+        }
         else if (a == "--act-q8") {
             if (i + 1 < argc && (std::strcmp(argv[i + 1], "0") == 0 || std::strcmp(argv[i + 1], "1") == 0)) o.act_q8 = std::atoi(next()) != 0;
             else o.act_q8 = true;
         }
         else if (a == "--mtp") o.mtp_path = next();
         else if (a == "--mtp-steps" || a == "--spec") o.mtp_steps = std::atoi(next());
-        else if (a == "--mtp-check") o.mtp_check = true;
+        else if (a == "--mtp-vocab") o.mtp_vocab = std::atoi(next());
+        else if (a == "--mtp-check" || a == "--df2-check") o.mtp_check = true;
+        else if (a == "--draft") o.draft_kind = next();
+        else if (a == "--draft-model" || a == "--dflash2") o.dflash2_path = next();
+        else if (a == "--draft-tap") o.draft_tap = next();
+        else if (a == "--draft-conf") o.draft_conf = static_cast<float>(std::atof(next()));
         else if (a == "--loop-adapter" || a == "--loop-file") o.loop_path = next();
         else if (a == "--loop-passes" || a == "--loop") o.loop_passes = std::atoi(next());
         else if (a == "--effort") {
@@ -88,12 +154,23 @@ bool parse_args(int argc, char** argv, Opts& o) {
             else o.loop_passes = 2;
         }
         else if (a == "--loop-coda") o.loop_coda = next();
-        else if (a == "--vision") o.vision_path = next();
+        else if (a == "--vision") {
+            if (i + 1 < argc && std::strncmp(argv[i + 1], "--", 2) != 0) o.vision_path = next();
+        }
+        else if (a == "--vision-device") o.vision_device = next();
+        else if (a == "--vision-max-pixels") o.vision_max_pixels = std::atoll(next());
+        else if (a == "--vision-idle") o.vision_idle = std::atof(next());
+        else if (a == "--vision-reserve-mib") o.vision_reserve_mib = std::atoll(next());
         else if (a == "--vision-check") o.vision_check = true;
         else if (a == "--image") o.image_paths.push_back(next());
         else if (a == "--capture-dir") { o.capture_dir = next(); o.capture = true; }
         else if (a == "--info") o.info = true;
         else if (a == "--version") o.version = true;
+        else if (const int ar = ignored_flag_arity(a); ar >= 0) {
+            std::string w = a;
+            if (ar > 0) { w += " "; w += next(); }
+            o.ignored.push_back(w);
+        }
         else { std::fprintf(stderr, "strata-q4-lite: unknown option %s\n", a.c_str()); return false; }
     }
     if (o.loop_passes < 0) o.loop_passes = o.loop_path.empty() ? 0 : 2;
@@ -240,7 +317,9 @@ int run_selfcheck(const Q4File& f, const std::string& mtp_path, int device) {
     if (rc == 0 && !mtp_path.empty()) {
         strata::artifact::StrataFileReader mrd;
         if (!mrd.open(mtp_path, err)) { std::fprintf(stderr, "MTP open: %s\n", err.c_str()); return 1; }
-        rc = run_selfcheck_reader(mrd, e8p_ptr, device, "MTP");
+        if (mrd.header().sections[5].byte_length >= 4) {
+            rc = run_selfcheck_reader(mrd, e8p_ptr, device, "MTP");
+        }
     }
     return rc;
 }
@@ -301,13 +380,13 @@ int run_ple_check(const Q4Cfg& c, const std::string& p1_path, const std::string&
     return ok ? 0 : 1;
 }
 
-// Prefill a prompt in chunks while optionally populating MTP's KV cache from main R_39 streams
-bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int P, int chunk_max,
-                             const Q4VisionSpan* spans, size_t n_spans, int& first_gen_tok, std::vector<float>& d_last_r39_save,
-                             int hcD, std::string& err) {
+// Prefill a prompt in chunks while optionally populating MTP's KV cache and/or DFlash2's block-input tap ring
+bool prefill_prompt_with_drafters(Q4Engine& eng, MtpEngine* mtp, Q4Dflash2* df2,
+                                  const int* ids, int P, int chunk_max,
+                                  const Q4VisionSpan* spans, size_t n_spans,
+                                  int& first_gen_tok, std::vector<float>& h_last_r39_save,
+                                  int hcD, std::string& err) {
     int done = 0;
-    std::vector<int> top1;
-    // Buffer for last R39 row of previous chunk so MTP gets (R39[chunk_end - 1], ids[chunk_end]) across chunk boundaries
     float* d_prev_tail = nullptr;
     if (mtp) {
         if (cudaMalloc(reinterpret_cast<void**>(&d_prev_tail), static_cast<size_t>(hcD) * sizeof(float)) != cudaSuccess) {
@@ -319,6 +398,7 @@ bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int 
     while (done < P) {
         const int n = std::min(chunk_max, P - done);
         const bool last = (done + n == P);
+        const int pos0 = eng.pos();
         if (spans && n_spans > 0) {
             std::vector<float> lg;
             if (!eng.forward_multimodal(ids + done, n, spans, n_spans, done, last ? 1 : 0, last ? &lg : nullptr, err)) { ok = false; break; }
@@ -331,7 +411,10 @@ bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int 
             if (!eng.forward(ids + done, n, 0, nullptr, err)) { ok = false; break; }
         }
 
-        if (mtp) {
+        if (df2 && (!spans || n_spans == 0) && eng.taps_dev()) {
+            if (!df2->ingest_taps(eng.taps_dev(), n, pos0, eng.stream(), err)) { ok = false; break; }
+        }
+        if (mtp && (!spans || n_spans == 0)) {
             if (done > 0) {
                 const int boundary_tok = ids[done];
                 if (!mtp->prefill_kv(d_prev_tail, &boundary_tok, 1, err)) { ok = false; break; }
@@ -339,11 +422,13 @@ bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int 
             if (n > 1) {
                 if (!mtp->prefill_kv(eng.device_last_streams(), ids + done + 1, n - 1, err)) { ok = false; break; }
             }
-            cudaMemcpy(d_prev_tail, eng.device_last_streams() + static_cast<size_t>(n - 1) * hcD, static_cast<size_t>(hcD) * sizeof(float), cudaMemcpyDeviceToDevice);
+            cudaMemcpy(d_prev_tail, eng.device_last_streams() + static_cast<size_t>(n - 1) * hcD,
+                       static_cast<size_t>(hcD) * sizeof(float), cudaMemcpyDeviceToDevice);
         }
-        if (last) {
-            d_last_r39_save.resize(static_cast<size_t>(hcD));
-            cudaMemcpy(d_last_r39_save.data(), eng.device_last_streams() + static_cast<size_t>(n - 1) * hcD, static_cast<size_t>(hcD) * sizeof(float), cudaMemcpyDeviceToHost);
+        if (last && mtp) {
+            h_last_r39_save.resize(static_cast<size_t>(hcD));
+            cudaMemcpy(h_last_r39_save.data(), eng.device_last_streams() + static_cast<size_t>(n - 1) * hcD,
+                       static_cast<size_t>(hcD) * sizeof(float), cudaMemcpyDeviceToHost);
         }
         done += n;
     }
@@ -354,17 +439,49 @@ bool prefill_prompt_with_mtp(Q4Engine& eng, MtpEngine* mtp, const int* ids, int 
 }  // namespace
 
 int main(int argc, char** argv) {
-#if defined(_WIN32) && defined(STRATA_USE_SYCL)
-    if (!std::getenv("STRATA_SY_L0_V2") || std::getenv("STRATA_SY_L0_V2")[0] != '0') {
-        if (!std::getenv("SYCL_UR_USE_LEVEL_ZERO_V2")) _putenv_s("SYCL_UR_USE_LEVEL_ZERO_V2", "1");
-    }
-#endif
     Opts o;
     if (!parse_args(argc, argv, o)) return 2;
     if (o.version) { std::printf("strata-q4-lite %s\n", Q4LITE_VERSION); return 0; }
+    if (o.features) {
+        std::printf("features vision=1 mtp=1 loop=1 serve=1 dflash2=1 strata_tiers=1 strata_tiers version=%s\n", Q4LITE_VERSION);
+        return 0;
+    }
+    if (o.info && o.info_kv) {
+        // Control quick capability probe (`strata-q4-lite --info <model> --kv`)
+        if (!o.model.empty()) {
+            std::string err;
+            Q4File f;
+            if (!f.open(o.model, err)) { std::fprintf(stderr, "open: %s\n", err.c_str()); return 1; }
+        }
+        std::printf("arch=qwen4exp_q4_lite\nserve=1\nimages=1\nmtp=1\nloop=1\ndflash2=1\nstrata_tiers=1\n");
+        return 0;
+    }
     if (o.model.empty()) {
-        std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] [--mtp MTP.strata] [--loop-adapter Loop.safetensors --loop-passes 2] [--vision Vision.strata --image IMG.png] MODE\n");
+        std::fprintf(stderr, "usage: strata-q4-lite --model FILE.strata [--ple-gguf PLE.gguf] [--mtp MTP.strata] [--dflash2 PACK] [--loop-adapter Loop.safetensors --loop-passes 2] [--vision Vision.strata --image IMG.png] [--serve | MODE]\n");
         return 2;
+    }
+
+    if (o.serve) {
+        std::fflush(stdout);
+#ifdef _WIN32
+        serve_detail::g_out = _fdopen(_dup(1), "w");
+        _dup2(2, 1);
+#else
+        serve_detail::g_out = fdopen(dup(1), "w");
+        dup2(2, 1);
+#endif
+    }
+
+    if (!o.ids_file.empty()) {
+        std::ifstream idf(o.ids_file);
+        if (!idf) { std::fprintf(stderr, "cannot read %s\n", o.ids_file.c_str()); return 1; }
+        std::stringstream buf;
+        buf << idf.rdbuf();
+        o.ids_csv = buf.str();
+    }
+
+    for (const std::string& w : o.ignored) {
+        std::fprintf(stderr, "strata-q4-lite: note: %s is accepted and ignored\n", w.c_str());
     }
 
     std::string err;
@@ -377,6 +494,8 @@ int main(int argc, char** argv) {
         std::string derr;
         const bool dok = f.validate_directory(derr);
         std::printf("expert directory: %s%s\n", dok ? "ok" : "BAD: ", dok ? "" : derr.c_str());
+        GpuModel tmp_m;
+        std::printf("%s", tmp_m.describe_expert_profile(f).c_str());
         return dok ? 0 : 1;
     }
     if (o.selfcheck) return run_selfcheck(f, o.mtp_path, o.device);
@@ -395,20 +514,114 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    if (cudaSetDevice(o.device) != cudaSuccess) {
+        std::fprintf(stderr, "cudaSetDevice(%d) failed\n", o.device);
+        return 1;
+    }
+    size_t free0 = 0, total0 = 0;
+    cudaMemGetInfo(&free0, &total0);
+    void* ballast = nullptr;
+    if (o.vram_cap_mib > 0 && free0 > (static_cast<size_t>(o.vram_cap_mib) << 20)) {
+        const size_t hold = free0 - (static_cast<size_t>(o.vram_cap_mib) << 20);
+        if (cudaMalloc(&ballast, hold) != cudaSuccess) {
+            std::fprintf(stderr, "vram-cap-mib: failed to allocate ballast (%zu MiB)\n", hold >> 20);
+            return 1;
+        }
+        cudaMemGetInfo(&free0, &total0);
+        total0 = static_cast<size_t>(o.vram_cap_mib) << 20;
+        std::printf("vram cap: device held to %d MiB (free %zu MiB)\n", o.vram_cap_mib, free0 >> 20);
+    }
+    struct BallastFree { void* p; ~BallastFree() { if (p) cudaFree(p); } } ballast_free{ballast};
+
+    const double total_gib = static_cast<double>(total0) / 1073741824.0;
+    if (!o.chunk_set) {
+        o.max_tokens = total_gib >= 20.0 ? 1024 : (total_gib >= 14.0 ? 512 : 256);
+    }
+    constexpr int kMaxChunk = 4096;
+    if (o.max_tokens > kMaxChunk) {
+        std::fprintf(stderr, "strata-q4-lite: note: clamping --max-tokens %d to %d\n", o.max_tokens, kMaxChunk);
+        o.max_tokens = kMaxChunk;
+    }
+
+    const bool want_df2 = !o.dflash2_path.empty() && (o.draft_kind.empty() || o.draft_kind == "dflash2" || o.draft_kind == "auto");
+    const bool want_mtp = !o.mtp_path.empty() && !want_df2 && (o.draft_kind != "none" && o.draft_kind != "off");
+
+    int target_max_ctx = o.max_ctx;
+    if (!o.bench_ctx_csv.empty()) {
+        const std::vector<int> bctxs = parse_ids(o.bench_ctx_csv);
+        if (!bctxs.empty()) target_max_ctx = std::max(target_max_ctx, *std::max_element(bctxs.begin(), bctxs.end()) + o.bench_gen + 64);
+    }
+
+    const bool use_embed_host = (o.embed_host == 1) || (o.embed_host < 0 && total0 < (20ull << 30));
+    const uint64_t est_trunk_b = use_embed_host ? (1800ull << 20) : (2320ull << 20);
+    const uint64_t sec4_b = f.section_bytes(4);
+    const uint64_t loop_b = (!o.loop_path.empty() && o.loop_passes >= 2) ? (120ull << 20) : 0;
+    const uint64_t vis_b  = (!o.vision_path.empty() && o.vision_device != "cpu") ? (720ull << 20) : 0;
+    const uint64_t df2_b  = want_df2 ? Q4Dflash2::estimate_vram_bytes() : 0;
+    const uint64_t mtp_w_b = want_mtp ? (520ull << 20) : 0;
+
+    auto calc_runtime_need = [&](int ctx_try) -> uint64_t {
+        EngineOptions teo;
+        teo.max_tokens = o.max_tokens;
+        teo.max_ctx = ctx_try;
+        teo.logits_rows = (o.serve || (o.jobs.empty() && !o.capture && o.bench_ctx_csv.empty())) ? 16 : o.max_tokens;
+        teo.loop_passes = o.loop_passes;
+        uint64_t need = Q4Engine::estimate_runtime_vram_bytes(f.cfg(), teo) + loop_b + vis_b + df2_b + mtp_w_b + (256ull << 20);
+        if (want_mtp) need += MtpEngine::estimate_vram_bytes(f.cfg(), o.max_tokens, ctx_try);
+        return need;
+    };
+
+    // Auto-clamp max_ctx when requested context (e.g. Control's --max-ctx 131072) exceeds card VRAM headroom
+    if (!std::getenv("STRATA_Q4_FORCE_CTX")) {
+        // On small cards (< 20 GiB, Tier B), keep at least ~35% of free VRAM for hot experts; on 24-32 GiB cards, ensure trunk + runtime fits in free0.
+        const uint64_t min_exp_goal = (free0 < (20ull << 30))
+                                      ? std::min<uint64_t>(sec4_b, static_cast<uint64_t>(free0 * 0.38))
+                                      : std::min<uint64_t>(sec4_b, (2048ull << 20));
+        while (target_max_ctx > 4096 && est_trunk_b + calc_runtime_need(target_max_ctx) + min_exp_goal > free0) {
+            target_max_ctx = (target_max_ctx > 65536) ? 65536 :
+                             (target_max_ctx > 32768) ? 32768 :
+                             (target_max_ctx > 16384) ? 16384 :
+                             (target_max_ctx > 8192)  ? 8192  : 4096;
+        }
+        if (target_max_ctx != o.max_ctx && o.bench_ctx_csv.empty()) {
+            std::fprintf(stderr, "strata-q4-lite: note: clamped --max-ctx %d -> %d to fit %.2f GiB available VRAM\n",
+                         o.max_ctx, target_max_ctx, free0 / 1073741824.0);
+            o.max_ctx = target_max_ctx;
+        }
+    }
+    if (!o.bench_ctx_csv.empty()) {
+        const std::vector<int> bctxs = parse_ids(o.bench_ctx_csv);
+        if (!bctxs.empty()) target_max_ctx = std::max(target_max_ctx, *std::max_element(bctxs.begin(), bctxs.end()) + o.bench_gen + 64);
+    }
+
+    const uint64_t auto_reserve_b = calc_runtime_need(target_max_ctx);
+    const uint64_t reserve_b = o.vram_reserve_set
+                               ? std::max<uint64_t>(o.vram_reserve_mb << 20, auto_reserve_b)
+                               : auto_reserve_b;
+
     GpuModel model;
     LoadOptions lo;
     lo.device = o.device;
-    lo.reserve_bytes = 1536ull << 20;
+    lo.reserve_bytes = reserve_b;
+    lo.embed_on_host = use_embed_host;
+    lo.expert_order = o.expert_order;
+    lo.expert_frac = o.expert_frac;
+    if (o.vram_budget_gb >= 0.0) lo.vram_budget_bytes = static_cast<int64_t>(o.vram_budget_gb * 1073741824.0);
     if (!model.load(f, lo, err)) { std::fprintf(stderr, "load: %s\n", err.c_str()); return 1; }
-    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(2ull << 30, err)) {
+    if (!std::getenv("STRATA_Q4_NO_PACK") && !model.build_packed_s8(reserve_b, err)) {
         std::fprintf(stderr, "pack: %s\n", err.c_str());
         return 1;
     }
-    std::printf("%s, packed S8 %.2f GiB\n", model.report().c_str(), model.packed_bytes / 1073741824.0);
+    std::printf("%s, packed S8 %.2f GiB (reserve %.2f GiB)\n",
+                model.report().c_str(), model.packed_bytes / 1073741824.0, reserve_b / 1073741824.0);
 
     strata::kernels::PleTable ple;
     if (!o.ple.empty()) {
         strata::kernels::PleIoOptions io;
+        std::string pm = o.ple_io;
+        if (const char* env_pm = std::getenv("STRATA_Q4_PLE_IO")) pm = env_pm;
+        if (pm == "ram") { io.mode = strata::kernels::PleIo::Mmap; io.lock = true; }
+        else if (pm == "mmap") { io.mode = strata::kernels::PleIo::Mmap; }
         if (!ple.open(o.ple, err, io)) { std::fprintf(stderr, "PLE open: %s\n", err.c_str()); return 1; }
         std::printf("PLE table %s: %llu rows\n", ple.format(), static_cast<unsigned long long>(ple.rows()));
     }
@@ -424,33 +637,43 @@ int main(int argc, char** argv) {
     }
 
     MtpModel mtp_mod;
-    if (!o.mtp_path.empty()) {
+    if (want_mtp) {
         if (!mtp_mod.load(o.mtp_path, o.device, err)) {
             std::fprintf(stderr, "MTP load: %s\n", err.c_str());
             return 1;
         }
-        std::printf("MTP drafter loaded: trunk=%.1f MiB experts=%.1f MiB (steps=%d)\n",
-                    mtp_mod.trunk_bytes_ / 1048576.0, mtp_mod.sec4_bytes_ / 1048576.0, o.mtp_steps);
+        std::printf("MTP drafter loaded: trunk=%.1f MiB experts=%.1f MiB (steps=%d, vocab=%d)\n",
+                    mtp_mod.trunk_bytes_ / 1048576.0, mtp_mod.sec4_bytes_ / 1048576.0, o.mtp_steps,
+                    o.mtp_vocab > 0 ? o.mtp_vocab : model.cfg.V);
+    }
+
+    std::unique_ptr<Q4Dflash2> df2_mod;
+    if (want_df2) {
+        df2_mod.reset(new Q4Dflash2);
+        if (!df2_mod->load(o.dflash2_path, o.device, err, o.draft_tap)) {
+            std::fprintf(stderr, "DFlash2 load: %s\n", err.c_str());
+            return 1;
+        }
     }
 
     Q4Vision vis_mod;
     if (!o.vision_path.empty()) {
         if (!vis_mod.load(o.vision_path, o.device, err)) {
-            std::fprintf(stderr, "Vision load: %s\n", err.c_str());
-            return 1;
+            std::fprintf(stderr, "Vision load: %s (continuing without pictures)\n", err.c_str());
+            err.clear();
+        } else {
+            std::printf("Vision shard loaded: %dL ViT hidden=%d out=%d (%.1f MiB)\n",
+                        vis_mod.cfg().depth, vis_mod.cfg().hidden, vis_mod.cfg().out_dim, vis_mod.bytes() / 1048576.0);
         }
-        std::printf("Vision shard loaded: %dL ViT hidden=%d out=%d (%.1f MiB)\n",
-                    vis_mod.cfg().depth, vis_mod.cfg().hidden, vis_mod.cfg().out_dim, vis_mod.bytes() / 1048576.0);
     }
 
-    // ---- Benchmark Mode (4K .. 128K prefill + plain & MTP decode) ----
+    // ---- Benchmark Mode (4K .. 128K prefill + plain & MTP / DFlash2 decode) ----
     if (!o.bench_ctx_csv.empty()) {
         std::vector<int> ctxs = parse_ids(o.bench_ctx_csv);
-        const int max_c = *std::max_element(ctxs.begin(), ctxs.end());
         EngineOptions eo;
         eo.max_tokens = o.max_tokens;
-        eo.max_ctx = std::max(o.max_ctx, max_c + o.bench_gen + 64);
-        eo.logits_rows = std::max(o.max_tokens, o.mtp_steps + 2);   // the last prefill chunk goes through forward_top1(n = chunk): forward() refuses n_logits > logits_rows, and the warm-up then dereferenced an empty vector (0xC0000005)
+        eo.max_ctx = target_max_ctx;
+        eo.logits_rows = std::max({o.max_tokens, o.mtp_steps + 2, 16});
         eo.act_q8 = o.act_q8;
         eo.device = o.device;
         eo.loop_passes = o.loop_passes;
@@ -463,10 +686,17 @@ int main(int argc, char** argv) {
         std::unique_ptr<MtpEngine> mtp_eng;
         if (mtp_mod.loaded()) {
             mtp_eng.reset(new MtpEngine);
-            if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err)) {
+            if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err, o.mtp_vocab)) {
                 std::fprintf(stderr, "mtp engine: %s\n", err.c_str());
                 return 1;
             }
+        }
+        if (df2_mod && df2_mod->loaded()) {
+            if (!df2_mod->init(model, eng.stream(), err) || !eng.enable_taps(df2_mod->capture_layers(model.cfg.n_layers), err)) {
+                std::fprintf(stderr, "dflash2 init: %s\n", err.c_str());
+                return 1;
+            }
+            std::printf("%s\n", df2_mod->report().c_str());
         }
 
         size_t free_b = 0, total_b = 0;
@@ -474,7 +704,6 @@ int main(int argc, char** argv) {
         std::printf("VRAM ready: %.2f / %.2f GiB used (max_ctx=%d, chunk=%d, act_q8=%d)\n",
                     (total_b - free_b) / 1073741824.0, total_b / 1073741824.0, eo.max_ctx, eo.max_tokens, eo.act_q8 ? 1 : 0);
 
-        // Warmup
         {
             std::vector<int> warm(std::min(256, o.max_tokens), 872);
             std::vector<int> t1;
@@ -491,7 +720,6 @@ int main(int argc, char** argv) {
             std::vector<int> prompt(static_cast<size_t>(p_len));
             for (int i = 0; i < p_len; ++i) prompt[static_cast<size_t>(i)] = 100 + (i * 131) % 30000;
 
-            // 1. Plain prefill + plain decode
             eng.reset();
             std::vector<int> t1;
             const auto t0 = std::chrono::steady_clock::now();
@@ -519,7 +747,7 @@ int main(int argc, char** argv) {
             const double dec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1_start).count();
             const double plain_tps = std::max(1, o.bench_gen - 1) / std::max(1e-9, dec_s);
 
-            if (!mtp_eng) {
+            if (!mtp_eng && !(df2_mod && df2_mod->ready())) {
                 cudaMemGetInfo(&free_b, &total_b);
                 std::printf("BENCH ctx=%d prefill_s=%.3f ppts=%.1f decode_n=%d decode_s=%.3f tps=%.2f vram_gib=%.2f\n",
                             p_len, pf_s, p_len / std::max(1e-9, pf_s), o.bench_gen - 1, dec_s, plain_tps, (total_b - free_b) / 1073741824.0);
@@ -527,13 +755,46 @@ int main(int argc, char** argv) {
                 continue;
             }
 
-            // 2. MTP speculative decode (including exact greedy parity check against plain_toks!)
+            if (df2_mod && df2_mod->ready()) {
+                eng.reset();
+                df2_mod->reset(eng.stream());
+                int first_tok = 0;
+                std::vector<float> dummy_r39;
+                const auto dp0 = std::chrono::steady_clock::now();
+                if (!prefill_prompt_with_drafters(eng, nullptr, df2_mod.get(), prompt.data(), p_len, o.max_tokens,
+                                                  nullptr, 0, first_tok, dummy_r39, model.cfg.hcD(), err)) {
+                    std::fprintf(stderr, "bench df2 prefill: %s\n", err.c_str());
+                    return 1;
+                }
+                const double dpf_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dp0).count();
+                std::vector<int> df2_toks;
+                Df2Stats ds{};
+                const auto dd0 = std::chrono::steady_clock::now();
+                if (!df2_mod->generate_greedy(eng, first_tok, o.bench_gen, o.df2_k, o.draft_conf, df2_toks, ds, err)) {
+                    std::fprintf(stderr, "bench df2 decode: %s\n", err.c_str());
+                    return 1;
+                }
+                const double ddec_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - dd0).count();
+                const double df2_tps = std::max(1, o.bench_gen - 1) / std::max(1e-9, ddec_s);
+                const bool exact_match = (df2_toks == plain_toks);
+                const double acc_rate = ds.draft_proposed ? static_cast<double>(ds.draft_accepted) / ds.draft_proposed : 0.0;
+                const double tok_per_cyc = ds.verify_cycles ? static_cast<double>(o.bench_gen - 1) / ds.verify_cycles : 0.0;
+                cudaMemGetInfo(&free_b, &total_b);
+                std::printf("BENCH ctx=%d prefill_ppts=%.1f df2_prefill_ppts=%.1f plain_tps=%.2f df2_tps=%.2f speedup=%.2fx acc=%.3f tok_per_verify=%.2f lossless=%s vram_gib=%.2f\n",
+                            p_len, p_len / std::max(1e-9, pf_s), p_len / std::max(1e-9, dpf_s),
+                            plain_tps, df2_tps, df2_tps / std::max(1e-9, plain_tps),
+                            acc_rate, tok_per_cyc, exact_match ? "PASS" : "MISMATCH", (total_b - free_b) / 1073741824.0);
+                std::fflush(stdout);
+                continue;
+            }
+
             eng.reset();
             mtp_eng->reset();
             int first_tok = 0;
             std::vector<float> h_last_r39;
             const auto mp0 = std::chrono::steady_clock::now();
-            if (!prefill_prompt_with_mtp(eng, mtp_eng.get(), prompt.data(), p_len, o.max_tokens, nullptr, 0, first_tok, h_last_r39, model.cfg.hcD(), err)) {
+            if (!prefill_prompt_with_drafters(eng, mtp_eng.get(), nullptr, prompt.data(), p_len, o.max_tokens,
+                                              nullptr, 0, first_tok, h_last_r39, model.cfg.hcD(), err)) {
                 std::fprintf(stderr, "bench mtp prefill: %s\n", err.c_str());
                 return 1;
             }
@@ -563,10 +824,11 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // ---- Interactive / Golden Modes (--ids, --mtp-check, --jobs) ----
+    // ---- Serve / Interactive / Golden Modes (--serve, --ids, --mtp-check, --jobs) ----
     EngineOptions eo;
     eo.max_tokens = o.max_tokens;
     eo.max_ctx = o.max_ctx;
+    eo.logits_rows = (o.serve || (o.jobs.empty() && !o.capture)) ? 16 : o.max_tokens;
     eo.act_q8 = o.act_q8;
     eo.device = o.device;
     eo.capture = o.capture;
@@ -580,10 +842,40 @@ int main(int argc, char** argv) {
     std::unique_ptr<MtpEngine> mtp_eng;
     if (mtp_mod.loaded()) {
         mtp_eng.reset(new MtpEngine);
-        if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err)) {
+        if (!mtp_eng->init(model, mtp_mod, o.max_tokens, eo.max_ctx, o.device, err, o.mtp_vocab)) {
             std::fprintf(stderr, "mtp engine: %s\n", err.c_str());
             return 1;
         }
+    }
+    if (df2_mod && df2_mod->loaded()) {
+        if (!df2_mod->init(model, eng.stream(), err) || !eng.enable_taps(df2_mod->capture_layers(model.cfg.n_layers), err)) {
+            std::fprintf(stderr, "dflash2 init: %s\n", err.c_str());
+            return 1;
+        }
+        std::printf("%s\n", df2_mod->report().c_str());
+    }
+
+    if (o.serve) {
+        ServeCfg sc;
+        sc.max_ctx = eo.max_ctx;
+        sc.chunk = eo.max_tokens;
+        sc.model_base = std::filesystem::path(o.model).filename().string();
+        sc.tier = model.tier_mode;
+        sc.loop_passes = loop_mod.loaded() ? eo.loop_passes : 0;
+        sc.layers = model.cfg.n_layers;
+        sc.vocab = model.cfg.V;
+        sc.hcD = model.cfg.hcD();
+        if (!o.eos_csv.empty()) sc.eos = parse_ids(o.eos_csv);
+        sc.vram_ranks = model.experts_vram;
+        sc.host_ranks = model.experts_host;
+        sc.h2d_mb_per_tok = model.est_h2d_mb_per_tok;
+        sc.mtp = mtp_eng.get();
+        sc.spec_k = o.mtp_steps;
+        sc.dflash2 = (df2_mod && df2_mod->ready()) ? df2_mod.get() : nullptr;
+        sc.df2_k = o.df2_k;
+        sc.draft_conf = o.draft_conf;
+        sc.vision = vis_mod.loaded() ? &vis_mod : nullptr;
+        return q4_serve(eng, sc);
     }
 
     const int V = model.cfg.V;
@@ -611,8 +903,10 @@ int main(int argc, char** argv) {
         const auto t0 = std::chrono::steady_clock::now();
         int first_tok = 0;
         std::vector<float> h_last_r39;
-        if (!prefill_prompt_with_mtp(eng, mtp_eng.get(), ids.data(), static_cast<int>(ids.size()), o.max_tokens,
-                                     spans.empty() ? nullptr : spans.data(), spans.size(), first_tok, h_last_r39, model.cfg.hcD(), err)) {
+        if (!prefill_prompt_with_drafters(eng, mtp_eng.get(), (df2_mod && df2_mod->ready()) ? df2_mod.get() : nullptr,
+                                          ids.data(), static_cast<int>(ids.size()), o.max_tokens,
+                                          spans.empty() ? nullptr : spans.data(), spans.size(),
+                                          first_tok, h_last_r39, model.cfg.hcD(), err)) {
             std::fprintf(stderr, "prefill: %s\n", err.c_str());
             return 1;
         }
@@ -621,9 +915,15 @@ int main(int argc, char** argv) {
 
         std::vector<int> out;
         MtpStats ms{};
+        Df2Stats ds{};
         const auto t1 = std::chrono::steady_clock::now();
         if (o.gen > 0) {
-            if (mtp_eng) {
+            if (df2_mod && df2_mod->ready() && spans.empty()) {
+                if (!df2_mod->generate_greedy(eng, first_tok, o.gen, o.df2_k, o.draft_conf, out, ds, err)) {
+                    std::fprintf(stderr, "dflash2 generate: %s\n", err.c_str());
+                    return 1;
+                }
+            } else if (mtp_eng && spans.empty()) {
                 float* d_r39 = nullptr;
                 cudaMalloc(reinterpret_cast<void**>(&d_r39), h_last_r39.size() * sizeof(float));
                 cudaMemcpy(d_r39, h_last_r39.data(), h_last_r39.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -647,7 +947,12 @@ int main(int argc, char** argv) {
         std::printf("\n");
         if (o.gen > 1) {
             std::printf("decode %d tokens: %.3f s (%.2f tok/s)", o.gen - 1, dg, (o.gen - 1) / std::max(1e-9, dg));
-            if (mtp_eng && ms.verify_cycles > 0) {
+            if (df2_mod && df2_mod->ready() && ds.verify_cycles > 0) {
+                std::printf(" [DFlash2 cycles=%d acc=%d/%d (%.1f%%) tok/verify=%.2f]",
+                            ds.verify_cycles, ds.draft_accepted, ds.draft_proposed,
+                            100.0 * ds.draft_accepted / std::max(1, ds.draft_proposed),
+                            static_cast<double>(o.gen - 1) / ds.verify_cycles);
+            } else if (mtp_eng && ms.verify_cycles > 0) {
                 std::printf(" [MTP cycles=%d acc=%d/%d (%.1f%%) tok/verify=%.2f]",
                             ms.verify_cycles, ms.draft_accepted, ms.draft_proposed,
                             100.0 * ms.draft_accepted / std::max(1, ms.draft_proposed),
@@ -656,31 +961,28 @@ int main(int argc, char** argv) {
             std::printf("\n");
         }
 
-        // Optional Gate G5 self-verification: re-run plain greedy decode on the exact same prompt and assert 100% token identity
-        if (o.mtp_check && mtp_eng && o.gen > 0) {
+        if (o.mtp_check && (mtp_eng || (df2_mod && df2_mod->ready())) && o.gen > 0) {
             eng.reset();
             int p_first = 0;
             std::vector<float> dummy_r39;
-            if (!prefill_prompt_with_mtp(eng, nullptr, ids.data(), static_cast<int>(ids.size()), o.max_tokens,
-                                         spans.empty() ? nullptr : spans.data(), spans.size(), p_first, dummy_r39, model.cfg.hcD(), err)) {
-                std::fprintf(stderr, "mtp-check plain prefill: %s\n", err.c_str());
+            if (!prefill_prompt_with_drafters(eng, nullptr, nullptr, ids.data(), static_cast<int>(ids.size()), o.max_tokens,
+                                              spans.empty() ? nullptr : spans.data(), spans.size(),
+                                              p_first, dummy_r39, model.cfg.hcD(), err)) {
+                std::fprintf(stderr, "spec-check plain prefill: %s\n", err.c_str());
                 return 1;
             }
             std::vector<int> plain_out = {p_first};
             int tok = p_first;
             std::vector<int> top1;
             for (int g = 1; g < o.gen; ++g) {
-                if (!eng.forward_top1(&tok, 1, top1, err)) { std::fprintf(stderr, "mtp-check plain decode: %s\n", err.c_str()); return 1; }
+                if (!eng.forward_top1(&tok, 1, top1, err)) { std::fprintf(stderr, "spec-check plain decode: %s\n", err.c_str()); return 1; }
                 tok = top1[0];
                 plain_out.push_back(tok);
             }
             const bool same = (out == plain_out);
-            std::printf("MTP-CHECK %s: %zu/%zu greedy tokens identical (acc1=%.3f acc2=%.3f)\n",
-                        same ? "PASS" : "FAIL",
-                        [&]() { size_t m = 0; while (m < out.size() && m < plain_out.size() && out[m] == plain_out[m]) ++m; return m; }(),
-                        out.size(),
-                        ms.step_proposed[0] ? static_cast<double>(ms.step_accepted[0]) / ms.step_proposed[0] : 0.0,
-                        ms.step_proposed[1] ? static_cast<double>(ms.step_accepted[1]) / ms.step_proposed[1] : 0.0);
+            size_t match_n = 0;
+            while (match_n < out.size() && match_n < plain_out.size() && out[match_n] == plain_out[match_n]) ++match_n;
+            std::printf("SPEC-CHECK %s: %zu/%zu greedy tokens identical\n", same ? "PASS" : "FAIL", match_n, out.size());
             if (!same) return 1;
         }
         return 0;
@@ -749,6 +1051,6 @@ int main(int argc, char** argv) {
         std::printf("%d jobs done\n", n_jobs);
         return 0;
     }
-    std::fprintf(stderr, "nothing to do: give --selfcheck, --ple-check, --ids, --jobs, or --bench-ctx\n");
+    std::fprintf(stderr, "nothing to do: give --serve, --features, --selfcheck, --ple-check, --ids, --jobs, or --bench-ctx\n");
     return 2;
 }

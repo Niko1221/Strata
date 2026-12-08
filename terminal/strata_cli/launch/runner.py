@@ -535,6 +535,8 @@ def fit_parallel_for(catalog, s: S.LaunchSettings, vram_gb: float | None, backen
     never more than the table's number."""
     table = S.fit_parallel(vram_gb)
     if s.family == "qwen4-35b-a3b":
+        if str(backend or "").lower() == "sycl":
+            return 1                                         # Intel Arc (both .strata and GGUF): single-slot decode avoids multi-slot KV/GDN VRAM pressure on 8..32 GB cards
         from strata_control import qwen4_family
         build = str(s.model) if str(s.model) in qwen4_family.BUILDS else None
         if build is not None:                                # a .strata build: the Qwen4 table (placeholders: 1), 1 with Loop on; the GGUF build keeps the generic rule
@@ -2236,7 +2238,7 @@ class Runner:
             from strata_control import intel_app
             s = self.s
             fd = self.catalog.tables()[1].get(s.family or "", {})
-            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4()} if self.is_native_strata_family() else fd)
+            kind = intel_app.family_kind({"ling32": self.is_ling32(), "inkling": self.is_inkling(), "hy4": self.is_hy4(), "qwen4": self.is_qwen4()} if self.is_native_strata_family() else fd)
             return bool(intel_app.route_here(kind, model=str(s.model) if kind == "qwen" else None, family=str(s.family) if kind == "qwen" else None))
         except Exception:                                    # noqa: BLE001
             return False
@@ -3880,15 +3882,36 @@ class Runner:
         except Exception:                                    # noqa: BLE001 - an unreadable file keeps the launch as it was
             return
 
+    def intel_qwen4_plan_line(self) -> str:
+        """Show the Intel Arc decision when the launch uses SYCL."""
+        try:
+            from strata_control import drafting
+            _, cfg = self.installed_state()
+            want = self.drafting_inputs(cfg or {})
+            if str(want.get("backend") or "").strip().lower() != "sycl":
+                return ""
+            if self.s.mtp in ("on", "auto"):
+                want["mode"] = "mtp" if self.s.mtp == "on" else "auto"
+            sig = self.drafting_signals(cfg or {}, want)
+            decision = drafting.decide(**want, **sig)
+            if decision.drafter == "off":
+                return drafting.summary_line(decision)
+            return "Drafting: MTP sidecar (on; --mtp off turns it off)"
+        except Exception:                                    # noqa: BLE001
+            return ""
+
     def drafting_plan_line(self) -> str:
         """The drafting line of --plan: what drafts, or why not what was asked for. Nothing is changed or downloaded."""
         from strata_control import drafting
-        if self.is_qwen4() and drafting.normalize(self.s.drafting) != "dflash2":
-            # Qwen4's sidecar is optional and Auto does not fetch it for a model already on disk.
-            # The plan does not prepare files or know whether an optional preparation will succeed.
-            choice = self.s.mtp or {"off": "off", "mtp": "on"}.get(self.s.drafting)
+        mode = drafting.normalize(self.s.drafting)
+        if self.is_qwen4() and mode != "dflash2":
+            choice = self.s.mtp or {"off": "off", "mtp": "on"}.get(mode)
             if choice == "off":
                 return "Drafting: off"
+            intel_line = self.intel_qwen4_plan_line()
+            if intel_line:
+                return intel_line
+            # The plan does not prepare files or know whether an optional preparation will succeed.
             if choice == "on":
                 return "Drafting: MTP sidecar requested (available only if the draft layer is prepared)"
             return "Drafting: MTP sidecar (auto: off if the draft layer is unavailable; --mtp on requests it)"

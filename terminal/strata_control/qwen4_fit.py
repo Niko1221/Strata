@@ -29,7 +29,7 @@ ORDER = ("Compact", "Balanced", "Ultra")          # smallest first: the builds t
 #: the fourth build, Unsloth's UD-Q4_K_XL GGUF (owner, 2026-12-04): NEVER recommended by the rule, offered next to the three; ESTIMATE until Q4-GGUF sends the real sizes.  Its trunk is read
 #: from the card like a build; shard 2 holds the PLE table (11.5 GB IQ4_NL), which the engine reads with --ple-gguf, so no separate PLE file is downloaded for it.
 GGUF_BUILD = "UD-Q4_K_XL"
-GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
+GGUF_QUANT_NAMES = ("UD-Q4_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-Q5_K_XL", "UD-Q6_K_XL", "UD-Q8_K_XL", "GSQ-RCO-IQ2_S", "GSQ-RCO-Q2_K_XL", "GSQ-RCO-IQ3_XXS", "GSQ-RCO-IQ3_S")      # the same as qwen4_family.GGUF_BUILDS (a test pins it); the per-quant numbers are qwen4_family.GGUF_QUANTS
 GGUF_TRUNK_BYTES = 24_719_106_144          # shard 1 of the DEFAULT build (the model without the PLE table), the real size; gguf_trunk_bytes(build) for each quant
 GGUF_PLE_BYTES = 11_520_258_240            # shard 2: the per_layer_token_embd (IQ4_NL), the real size
 GGUF_PLE_BYTES_BY_KIND = {"IQ4_NL": GGUF_PLE_BYTES, "Q5_1": 15_360_344_256, "Q8_0": 21_760_487_616}      # the PLE table of each type (qwen4_family.GGUF_PLE_SHARDS pins the same numbers)
@@ -439,7 +439,7 @@ def advise(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx
     if disk_free_gb is not None and disk_free_gb < dl + DISK_MARGIN_GB:
         warnings.append(f"The download is {dl:.1f} GB and the disk has {disk_free_gb:.1f} GB free; free some space first.")
     return {"build": b, "ple": p, "mode": mode, "mode_words": MODE_WORDS[mode], "vram_need_gib": round(need, 2), "ram_need_gib": round(ram_need, 2), "download_gb": round(dl, 2),
-            "files": files, "warnings": warnings, "recommended": rec, "backend": backend, "kv": kv, "kv_stepped": kv_stepped}
+            "files": files, "warnings": warnings, "recommended": ({**rec, "build": qwen4_family_gguf_build()} if backend == "sycl" else rec), "backend": backend, "kv": kv, "kv_stepped": kv_stepped}
 
 
 def file_bytes(name: str) -> int:
@@ -455,6 +455,12 @@ def file_bytes(name: str) -> int:
 
 def model_file_of(build: str) -> str:
     return f"Qwen4-35B-A3B-{build}.strata"
+
+
+def qwen4_family_gguf_build() -> str:
+    """The UD build Intel Arc recommends (qwen4_family.GGUF_BUILD)."""
+    from strata_control import qwen4_family
+    return qwen4_family.GGUF_BUILD
 
 
 def ple_file_of(ple: str) -> str:
@@ -475,7 +481,7 @@ def rows(vram_gib: float | None, ram_gib: float, *, unified: bool = False, ctx: 
                                                          gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
         kv = kv_step_down(b, ctx, vram_gib, ram_gib, unified=unified, ple=p, ready=qwen4_family.kv_choices(b, backend))[0] if kv_auto else None
         m = mode_of(b, vram_gib, ram_gib, p, unified=unified, ctx=ctx, kv=kv, metal=metal, backend=backend, gpu_cap_gib=gpu_cap_gib, ple_on_ssd=strix_ssd)
-        out.append({"build": b, "ple": p, "mode": m, "fits": True, "recommended": b == rec["build"],
+        out.append({"build": b, "ple": p, "mode": m, "fits": True, "recommended": b == rec["build"] and backend != "sycl",         # Intel Arc: the UD build is the recommendation, never a tier
                     "download_gb": round(disk_gb(b, p) + (METAL_STRATA_DISK_EXTRA_GB[b] if metal else 0.0), 2), **({"kv": kv} if kv_auto else {})})
     return out
 
@@ -573,8 +579,61 @@ MTP_AUTO_OFF_CARDS: dict = {}
 MTP_AUTO_OFF_BUILDS: dict = {"Ultra": "its experts do not all fit this card, and plain decoding is the faster start there"}
 
 
+#: Intel Arc (sycl) has its own Auto rule (REVIEW-INTEL B1, coordinator 2026-12-08).  The measured numbers (HANDOFF 5.3 / 5.4): UD-Q4_K_XL on a B70 with the Dec-7 head 86.7 tok/s against 216.6 plain (acceptance 33%),
+#: Compact on an 8 GB A750 3.12 against 9.45, Ultra on a B70 at 16K a lossless MISMATCH; the GSQ-RCO builds (the draft layer sits in the file, acceptance 88-93%) and Compact / Balanced on a card that holds the whole
+#: build WITH the drafter are the cases that gain.  So on Intel Auto = the draft layer only for a GSQ-RCO build or Compact / Balanced AND a discrete card of at least the whole build's fit number
+#: (vram_need_gib(build, DEFAULT_CONTEXT, mtp=True) for a tier; the quant's vram_min_gib for a GSQ-RCO build); everything else (every UD build, Ultra, a card that does not hold it, a shared-memory iGPU, a card
+#: that cannot be read) is plain + lookup (`--spec 2`).  `--mtp on` / Drafting MTP / DFlash2 by name always start the drafter.
+SYCL_AUTO_PLAIN_WHY = "plain decoding with lookup is the faster start for this build on this Intel Arc card"
+SYCL_AUTO_MTP_TIERS = ("Compact", "Balanced")
+
+
+def sycl_auto_mtp_need_gib(build) -> float | None:
+    """The video memory (GiB) an Intel Arc card must have for Auto to start the draft layer for this build, None when Auto never does (UD builds, Ultra, unknown names)."""
+    if build in SYCL_AUTO_MTP_TIERS and build in BUILD_BYTES:
+        return vram_need_gib(build, DEFAULT_CONTEXT, mtp=True, kv="int8")
+    if str(build or "").startswith("GSQ-RCO-"):
+        try:
+            return gguf_vram_min_gib(build)
+        except Exception:                                  # noqa: BLE001 - a name the table does not know is not a GSQ build
+            return None
+    return None
+
+
+#: Intel Arc: a drafter picked BY NAME (MTP or DFlash2) is not started when the build does not fit the card with that drafter (GATE-INTEL, Arc Pro B70 Windows, 4K, 64 greedy tokens: UD-Q6_K_XL, partial VRAM, no
+#: drafter 64.3 tok/s, `--spec 2` lookup 139.0 and 64/64 identical, MTP 136.1 and 1/64; UD-Q4_K_XL, resident, MTP 163.0 and 64/64; the owner's table: DFlash2 1/64 at 16K on the same builds).  On Intel Arc the verify
+#: with a drafter is not lossless where the build spills out of video memory, so the start is plain + lookup (`--spec 2`), as Auto.  The fit is the B1 number with the drafter's own bytes: vram_need_gib (tiers),
+#: gguf_plan (GGUF builds), both at the default context with an int8 K/V cache.  An unknown card (no video memory read) keeps what it did before.
+QWEN4_DFLASH2_BYTES = 1_610_612_736       # the DFlash2 drafter on the card: its pack (0.4 GB, drafting.QWEN4_PACK_BYTES) + the tap and window buffers of the verify (1.1 GB, an ESTIMATE kept on the safe side: UD-Q6_K_XL on a 32 GB card must come out as "does not fit")
+SYCL_NOFIT_NOTE = "The draft layer is off for this build on this card: it does not fit in video memory, and on Intel Arc that changes the answers."
+
+
+def sycl_drafter_need_gib(build, drafter: str = "mtp") -> float | None:
+    """Video memory (GiB) the whole `build` needs on an Intel Arc card WITH the named drafter (`mtp` or `dflash2`), at the default context; None for a name that is not a Qwen4 build."""
+    extra = (QWEN4_DFLASH2_BYTES if drafter == "dflash2" else 0) / GIB
+    if build in BUILD_BYTES:
+        return vram_need_gib(build, DEFAULT_CONTEXT, mtp=drafter != "dflash2", kv="int8") + extra
+    if build in GGUF_QUANT_NAMES:
+        return gguf_plan(None, None, ctx=DEFAULT_CONTEXT, mtp=drafter != "dflash2", kv="int8", build=build)[0] + extra
+    return None
+
+
+def sycl_drafter_unfit(build, vram_gib, drafter: str = "mtp") -> bool:
+    """Intel Arc: True when a drafter named by the person must not start for `build` on a card of `vram_gib` (it does not fit with that drafter).  Unknown video memory or build: False."""
+    if not vram_gib:
+        return False
+    need = sycl_drafter_need_gib(build, drafter)
+    return need is not None and float(vram_gib) < need
+
+
 def mtp_auto_off_build(build, vram_gib, backend=None) -> str | None:
-    """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None."""
+    """Why Auto leaves the draft layer off for this build on this CUDA card (the build's experts do not all fit the card's video memory: vram_need_gib at 128K with the drafter), or None.
+    On Intel Arc (sycl): see SYCL_AUTO_PLAIN_WHY above (a card that cannot be read is treated as one that does not hold the build)."""
+    if str(backend or "").lower() == "sycl":
+        need = sycl_auto_mtp_need_gib(build)
+        if need is None or not vram_gib or float(vram_gib) < need:
+            return SYCL_AUTO_PLAIN_WHY
+        return None
     why = MTP_AUTO_OFF_BUILDS.get(build or "")
     if not why or str(backend or "").lower() != "cuda" or not vram_gib:
         return None
@@ -630,6 +689,8 @@ def strata_install_names(build: str, *, backend: str | None = None, vram_gib: fl
 def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> bool:
     """What `--mtp auto` (the default) comes to: True for a unified pool and for a discrete card of MTP_AUTO_MIN_VRAM_GIB or more, False below that and for a card in MTP_AUTO_OFF_CARDS.  (`build` is
     for a future per-build row: the .strata builds' sidecar is 0.35 GB and the GGUF build's 1.95 GB drafter follow the same rule today.)"""
+    if str(backend or "").lower() == "sycl":                  # Intel Arc: its own rule (mtp_auto_off_build); a shared-memory iGPU is never "fits"
+        return not unified and mtp_auto_off_card(card_name) is None and mtp_auto_off_build(build, vram_gib, backend) is None
     if unified:
         return True
     if mtp_auto_off_card(card_name) is not None or mtp_auto_off_build(build, vram_gib, backend) is not None:
@@ -640,6 +701,8 @@ def mtp_auto_on(vram_gib: float | None, unified: bool = False, build: str | None
 def mtp_mode_resolved(word: str | None, vram_gib: float | None, unified: bool = False, build: str | None = None, card_name: str | None = None, backend: str | None = None) -> str:
     """The draft-layer mode of a start: an explicit "on" or "off" wins; "auto" (or nothing said) is "auto" (the engine decides at start) where mtp_auto_on, else "off"."""
     w = str(word or "auto").lower()
+    if w == "on" and str(backend or "").lower() == "sycl" and not unified and sycl_drafter_unfit(build, vram_gib, "mtp"):          # Intel Arc: an On that does not fit the card is plain (SYCL_NOFIT_NOTE)
+        return "off"
     if w in ("on", "off"):
         return w
     return "auto" if mtp_auto_on(vram_gib, unified, build, card_name, backend) else "off"
