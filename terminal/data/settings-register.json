@@ -11861,7 +11861,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 2026,
+     "line": 2029,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -11882,7 +11882,7 @@
    "last_date": "2026-12-07",
    "status": "default",
    "owner": "core",
-   "note": "On sm_120 desktop (W64): 1-warp BV=8 (512-CTA, 0-barrier, PDL) GDN verify recurrence for T >= value (default 2; 0 disables).",
+   "note": "On sm_120 desktop (W64, kVerifyMaxT >= 16): 1-warp BV=8 (512-CTA, 0-barrier, PDL) GDN verify recurrence for T >= value (default 2; 0 disables). On 8-row CUDA builds (kVerifyMaxT == 8): strictly opt-in (default 0; set >= 2 to enable).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -13141,7 +13141,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/verify_kernels.cu",
-     "line": 1966,
+     "line": 1967,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -13164,7 +13164,7 @@
    "last_date": "2026-12-07",
    "status": "opt-in",
    "owner": "kernels/cuda",
-   "note": "Pipelined W64 GDN step for windows of 16+ rows (1 / 2 / 4 / 8 warp layouts, 0 off). Unset: off unless a sm_120 card takes the #8211 parts (engine/include/strata/core/nv8211.hpp; then 1). REVIEW-NV 2026-12-07.",
+   "note": "0-ULP bit-exact pipelined cp.async.cg GDN step + 128-thread PDL output norm (0 off; 1/2/4 = WARPS=1/2/4 for T>=16; 8 = WARPS=1 for T>=2; 9/10/12 = WARPS=1/2/4 for T>=1 on 8-row+ CUDA builds). Unset: off on 8-row builds (kVerifyMaxT < 16), or 1 on W64 builds when a sm_120 card takes #8211 parts.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -14268,6 +14268,39 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_GR_DOWN_NOSPILL",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/fused_gr.cu",
+     "line": 4911,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "first_commit": null,
+   "first_date": "2026-12-08",
+   "since": null,
+   "last_commit": null,
+   "last_date": "2026-12-08",
+   "status": "opt-in",
+   "owner": "kernels/cuda",
+   "note": "CUDA opt-in (default 0) zero-spill 0-ULP per-T schedule for Q8_0 hyper-connection down (gr_down_q8_nospill_kernel / gr_down_q8_fast_kernel) when STRATA_GR_DOWN_RPW is unset: T=1 orig rpw=1, T=2 nospill rpw=1 prefetch, T=3..7 orig rpw=2, T=8 nospill rpw=2 streaming (STACK:0 LOCAL:0 on sm_86 and sm_120; eliminates sm_120 T=6..8 register spills).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_GR_DOWN_RPW",
    "backends": [
     "cuda-hip"
@@ -14275,7 +14308,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/fused_gr.cu",
-     "line": 4761,
+     "line": 4904,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

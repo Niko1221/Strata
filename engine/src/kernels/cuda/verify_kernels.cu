@@ -768,7 +768,7 @@ __global__ void __launch_bounds__(S * RG) gdn_out_norm_kernel(const float* __res
     }
 }
 
-#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 16
+#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 8
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 900)
 #define STRATA_GDN_PDL_RESTRICT
 #else
@@ -1950,11 +1950,12 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
-#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 16
+#if !defined(__HIPCC__) && STRATA_VERIFY_MAX_T >= 8
     {
         // STRATA_GDN_W64_PIPE: 0-ULP bit-exact double-buffered cp.async.cg GDN recurrence + 128-thread norm.
-        // Default 1 on desktop sm_120 (sm_121 Spark excluded) for T>=16 (WARPS=1, 512 CTAs, 0 __syncthreads());
-        // =0 disables; =2 (256 CTAs) / =4 (128 CTAs) warp ablations for T>=16; =8 applies WARPS=1 to T>=2.
+        // Default 1 on desktop sm_120 (sm_121 Spark excluded) for W64 (kVerifyMaxT>=16) builds at T>=16;
+        // default 0 (opt-in) on 8-row builds (kVerifyMaxT<16) so unset defaults stay bitwise identical.
+        // =0 disables; =1/2/4 (WARPS=1/2/4) for T>=16; =8 (WARPS=1) for T>=2; =9/10/12 (WARPS=1/2/4) for T>=1.
         static const int w64_pipe_mode = [] {
             cudaFuncAttributes fa{};
             const bool bin_ok = cudaFuncGetAttributes(&fa, gdn_step_w64_pipe_kernel<1, 4, true, true>) == cudaSuccess &&
@@ -1966,21 +1967,23 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
             if (const char* v = std::getenv("STRATA_GDN_W64_PIPE")) {
                 if (v[0] == '\0' || v[0] == '0') return 0;
                 const int m = std::atoi(v);
-                return (m == 1 || m == 2 || m == 4 || m == 8) ? m : 1;
+                return (m == 1 || m == 2 || m == 4 || m == 8 || m == 9 || m == 10 || m == 12) ? m : 1;
             }
-            if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
-                int dev = 0, maj = 0, mnr = 0;
-                if (cudaGetDevice(&dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
-                    return 1;
+            if constexpr (kVerifyMaxT >= 16) {
+                if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
+                    int dev = 0, maj = 0, mnr = 0;
+                    if (cudaGetDevice(&dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
+                        return 1;
+                    }
+                    (void) cudaGetLastError();
                 }
-                (void) cudaGetLastError();
             }
             return 0;
         }();
-        const int pipe_min_t = (w64_pipe_mode == 8) ? 2 : 16;
+        const int pipe_min_t = (w64_pipe_mode >= 9) ? 1 : ((w64_pipe_mode == 8) ? 2 : 16);
         const bool pipe_align = (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0);
         if (w64_pipe_mode > 0 && pipe_align && n_tok >= pipe_min_t && n_tok <= kVerifyMaxT) {
             cudaStream_t st = (cudaStream_t) stream;
@@ -2002,8 +2005,8 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                     launch_pdl(gdn_step_w64_pipe_kernel<W, 4, false, false>, gridw, blockw, 0, st,
                                state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             };
-            if (w64_pipe_mode == 2) launch_pipe(std::integral_constant<int, 2>{});
-            else if (w64_pipe_mode == 4) launch_pipe(std::integral_constant<int, 4>{});
+            if (w64_pipe_mode == 2 || w64_pipe_mode == 10) launch_pipe(std::integral_constant<int, 2>{});
+            else if (w64_pipe_mode == 4 || w64_pipe_mode == 12) launch_pipe(std::integral_constant<int, 4>{});
             else launch_pipe(std::integral_constant<int, 1>{});
             if (want_out) {
                 const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
@@ -2028,15 +2031,17 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                 const int n = std::atoi(v);
                 return n > 1 ? n : 2;
             }
-            if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
-                int dev = 0, maj = 0, mnr = 0;
-                if (cudaGetDevice(&dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                    cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
-                    strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
-                    return 2;
+            if constexpr (kVerifyMaxT >= 16) {
+                if (!strata::qwen_defaults_026() && strata::sm120_series() && fa.binaryVersion >= 90) {
+                    int dev = 0, maj = 0, mnr = 0;
+                    if (cudaGetDevice(&dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, dev) == cudaSuccess &&
+                        strata::is_sm120(maj, mnr) && strata::nv8211_device(dev)) {
+                        return 2;
+                    }
+                    (void) cudaGetLastError();
                 }
-                (void) cudaGetLastError();
             }
             return 0;
         }();
