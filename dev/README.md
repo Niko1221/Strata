@@ -36,7 +36,10 @@ Fork: `scottjoyner/strata` (from `Niko1221/Strata`, v0.2.29 stamp), cloned to
   enough. Prior qualification showed 12 slots OOM (`cudaMalloc` expert pool),
   while 4 slots fit (about 14.3 GiB VRAM, ~99% GPU).
 
-## Fork changes (all in this clone, uncommitted)
+## Fork changes (committed and pushed to origin/main)
+
+- `aae33471c` `[Benchmark] track literal resolution in graph agent and benchmark suite`
+- `175de2e76` `[Benchmark] record dev engine 0.1.77 Qwen4 results on xwing`
 
 1. `terminal/tools/strata_bench.py` previously always sent `"model": "strata"`.
    This server runs `--strict-model`, so those requests were rejected. It now
@@ -142,6 +145,33 @@ chat decode 38.7 vs 38.6, agent 37.9 vs 38.4, 4 clients 68.8 vs 67.8.
 chat 39.8/40.9, agent 39.7/40.0, prefill 576/547 and 702/691 — no clear gain,
 so keep the default priority that protects the desktop. MTP was rejected from
 existing logs (0.86x at K=2, 0.66x at K=3).
+
+## Checkpoint: live baseline vs built dev engine 0.1.77 (12-08)
+
+Head-to-head on the same Qwen4-35B-A3B-Compact model / same flags, isolated on
+port 1234 (live qualified service) vs port 19184 (dev engine built from
+`scottjoyner/strata` source):
+
+| metric | live 0.1.75.1 (port 1234) | dev 0.1.77 (port 19184) | delta |
+|---|---:|---:|---:|
+| chat decode tok/s | 38.40 | 42.90 | **+11.7%** |
+| chat TTFT (s) | 0.30 | 0.27 | faster |
+| 4K prefill tok/s | 598.7 | 765.2 | **+27.8%** |
+| 4K TTFT (s) | 6.72 | 5.26 | faster |
+| 16K prefill tok/s | 558.7 | 731.4 | **+30.9%** |
+| 16K TTFT (s) | 28.77 | 21.98 | faster |
+| agent cache hit % | 71.28 | 71.29 | flat |
+| agent decode tok/s | 37.50 | 37.90 | flat |
+| 4 clients total tok/s | 63.41 | 68.74 | **+8.4%** |
+
+Reports: `dev/bench-live-1234/` (live) and `dev/bench-dev-0177/` (dev engine),
+each with `results.json` and a shareable `README.md`.
+
+**Verdict:** the source-built 0.1.77 engine is a clear win on prefill (+28–31%)
+and chat decode (+12%), with agent decode flat and concurrency +8%. Adopt it as
+the dev engine baseline; the next tunable knob after prefill is agent/decode
+throughput (candidate: re-test `--expert-frac` sweep on the 0.1.77 baseline,
+and the packaged gfx1151 HIPBLASLT tuning table).
 
 ## Tuning plan (gfx1151, Linux)
 
