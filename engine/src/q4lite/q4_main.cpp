@@ -71,7 +71,7 @@ struct Opts {
     int suffix_draft = 4;               // --suffix-draft N
     int draft_cap = 16;                 // --draft-cap N
     bool draft_cap_set = false, spec_set = false;
-    float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; bool mtp_screen = false;
+    float temp = 0.0f, top_p = 1.0f; int top_k = 64; uint64_t seed = 0; int mtp_screen = -1;   // -1 = auto when STRATA_Q4_ARCH=1/STRATA_Q4_SCREEN_AUTO=1, 0 = off, 1 = forced on
     int mtp_vocab = 65536;
     int lookup_cons = 0;                // --lookup-cons N: consensus lookup (needs --lookup), a single occurrence needs an N-token match
     float mtp_conf = 0.0f;              // --mtp-conf TAU: windows keep the MTP drafts while the product of the head's top-1 probabilities is >= TAU
@@ -212,7 +212,8 @@ bool parse_args(int argc, char** argv, Opts& o) {
         else if (a == "--lookup-max-t") o.lookup_max_t = std::atoi(next());
         else if (a == "--num-draft") o.num_digit0 = std::atoi(next());
         else if (a == "--rdna23-selftest") o.rdna23_selftest = true;
-        else if (a == "--mtp-screen") o.mtp_screen = true;
+        else if (a == "--mtp-screen") o.mtp_screen = 1;
+        else if (a == "--no-mtp-screen") o.mtp_screen = 0;
         else if (a == "--temp") o.temp = static_cast<float>(std::atof(next()));
         else if (a == "--top-p") o.top_p = static_cast<float>(std::atof(next()));
         else if (a == "--top-k") o.top_k = std::atoi(next());
@@ -734,9 +735,13 @@ int main(int argc, char** argv) {
         mtp.set_head_rows(o.mtp_vocab);
         if (o.mtp_tail > 0 && !mtp.set_tail(o.mtp_tail, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
         else if (halo && o.mtp_tail == 0 && halo_q4_env_sub("STRATA_HALO_Q4_MTP_TAIL", true) && !mtp.set_tail(4, err)) { std::fprintf(stderr, "MTP tail: %s\n", err.c_str()); return 1; }
-        if (o.mtp_screen) {
+        const bool has_screen = f.man().find2("top64k_screen_ids_i32") != nullptr && f.man().find2("dfly_screen_head_s4k") != nullptr;
+        const bool no_screen_env = std::getenv("STRATA_Q4_NO_SCREEN") && std::getenv("STRATA_Q4_NO_SCREEN")[0] == '1';
+        const bool auto_screen = strata::core::q4_arch_flag("STRATA_Q4_SCREEN_AUTO") && !no_screen_env;
+        const bool want_screen = (o.mtp_screen == 1) || (o.mtp_screen < 0 && has_screen && auto_screen);
+        if (want_screen) {
             if (!mtp.load_screen(f, err)) { std::fprintf(stderr, "MTP screen: %s\n", err.c_str()); return 1; }
-        } else if (halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
+        } else if (o.mtp_screen != 0 && halo && halo_q4_env_sub("STRATA_HALO_Q4_SCREEN", false)) {
             std::string serr;
             if (!mtp.load_screen(f, serr)) std::fprintf(stderr, "MTP screen: %s (using sub-row file-form head)\n", serr.c_str());
         }
@@ -1001,7 +1006,7 @@ int main(int argc, char** argv) {
             if (sampled) {
                 SpecSampling sp;
                 sp.temperature = o.temp; sp.top_p = o.top_p; sp.top_k = o.top_k; sp.seed = o.seed;
-                if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
+                if (!spec_generate_sampled(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sp, sout, st, err, o.spec_host)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
             } else if (!spec_generate_greedy(eng, mtp, ids.data(), static_cast<int>(ids.size()), o.gen, o.spec, sout, st, err, !o.spec_eager)) { std::fprintf(stderr, "spec: %s\n", err.c_str()); return 1; }
             const double sp = std::chrono::duration<double>(std::chrono::steady_clock::now() - t2).count() - st.total_ms / 1000.0;
             size_t first_diff = 0;

@@ -119,6 +119,10 @@ public:
     bool spec_launch(const int* ids, int N, std::string& err, bool sample = false);
     bool spec_logits(float* host, int N, std::string& err);                  // blocking: the N x V logits of the sampling window
     bool spec_commit_keep(int keep, int next_tok, std::string& err);       // commit graph with the host's accepted count (keep in 1..N, next_tok: the token that follows the kept rows)
+    bool spec_commit_dev(std::string& err);                                // commit graph when d_keep and d_argmax[keep - 1] were already written on device
+    const float* logits_dev() const;                                       // device [N][V] logits of the open window
+    int* keep_dev();
+    int* argmax_dev();
     void spec_finish(int keep);
     struct SpecDev { const int* ids; const int* am; const int* keep; const int* p0; const float* R; };
     SpecDev spec_dev() const;

@@ -2370,12 +2370,19 @@ bool Q4Engine::spec_logits(float* host, int N, std::string& err) {
 bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     Impl& I = *p_;
     const int N = I.win_n;
-    const Q4Cfg& c = m_->cfg;
     if (keep < 1 || keep > N) { err = "spec_commit_keep: keep out of range"; return false; }
     cudaStream_t s = I.s;
     if (!cu_ok(cudaMemcpyAsync(I.d_keep, &keep, sizeof(int), cudaMemcpyHostToDevice, s), "keep H2D", err) ||
         !cu_ok(cudaMemcpyAsync(I.d_argmax + (keep - 1), &next_tok, sizeof(int), cudaMemcpyHostToDevice, s), "next token H2D", err))
         return false;
+    return spec_commit_dev(err);
+}
+
+bool Q4Engine::spec_commit_dev(std::string& err) {
+    Impl& I = *p_;
+    const int N = I.win_n;
+    const Q4Cfg& c = m_->cfg;
+    cudaStream_t s = I.s;
     auto body = [&](cudaStream_t st) -> bool {
         if (!I.mix->commit_window(N, I.d_keep, st, err)) return false;
         if (I.ple && I.has_ple) gpu::ple_hist_commit(I.ple_gvn, I.ple_hist, I.ple_tmp, I.d_keep, c.hcD(), c.ple_conv_k, c.ngram, st);
@@ -2399,6 +2406,10 @@ bool Q4Engine::spec_commit_keep(int keep, int next_tok, std::string& err) {
     }
     return cu_ok(cudaGraphLaunch(I.gcomS[N], s), "commit graph launch", err);
 }
+
+const float* Q4Engine::logits_dev() const { return p_->lg; }
+int* Q4Engine::keep_dev() { return p_->d_keep; }
+int* Q4Engine::argmax_dev() { return p_->d_argmax; }
 
 void Q4Engine::spec_finish(int keep) {
     Impl& I = *p_;
