@@ -1,0 +1,231 @@
+{
+  "measured_strata_revision": "209be8e612f987e3f1ccb76f74e2dd16368106eb",
+  "corpus_revision": "4bc3f3ca67bcd492c9884b03675e7900c267cb2c",
+  "taskset_sha256": "c3f475be474ef820eb32e52fbf63a551fa7e51e62a9d2ca3cfb86e15166d991b",
+  "hardware": {
+    "cpu": "AMD Ryzen 9 9950X 16-Core Processor",
+    "visible_logical_cpus": 32,
+    "wsl_memory_bytes": 32402788352,
+    "kernel": "6.18.33.2-microsoft-standard-WSL2",
+    "gpu_query": "NVIDIA GeForce RTX 5090, 610.88, 32607",
+    "windows_memory_bytes": 66187808768
+  },
+  "models": {
+    "strata": {
+      "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "revision": "85a51187d937d87d799be9a10fa30732ee31432c",
+      "weight_files": [
+        {
+          "file": "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf",
+          "local_bytes": 24719106144,
+          "published_bytes": 24719106144,
+          "published_sha256": "c70ce391c1a6bb464837e52c5c5648292cb48b7ab38fb01b2238ed0676b97cb8"
+        },
+        {
+          "file": "Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf",
+          "local_bytes": 11520258240,
+          "published_bytes": 11520258240,
+          "published_sha256": "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"
+        }
+      ],
+      "trunk_bytes": 24125226112,
+      "pack_dense_bytes": 809652736,
+      "profile_bytes": 81944,
+      "templates": {
+        "tokenizer.json": {
+          "local_bytes": 13305274,
+          "local_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e",
+          "published_sha256": "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+        },
+        "tokenizer_config.json": {
+          "local_bytes": 8645,
+          "local_sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9",
+          "published_sha256": "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+        },
+        "chat_template.jinja": {
+          "local_bytes": 11897,
+          "local_sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0",
+          "published_sha256": "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+        },
+        "generation_config.json": {
+          "local_bytes": 201,
+          "local_sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc",
+          "published_sha256": "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+        }
+      },
+      "tokenizer_source_revision": "e41f3637798568c4e0f7844bf14c217bbbe0f69e",
+      "mtp": {
+        "repo": "Qwen/Qwen4-35B-A3B",
+        "revision": "849378c8db0d4537b7c6731738147378729d8920",
+        "runtime": {
+          "dense.bin": 69106688,
+          "experts.txt": 86,
+          "experts.bin": 855638016,
+          "dense.txt": 1831
+        }
+      },
+      "tokenizer_repo": "strata-engine/Qwen4-35B-A3B-Strata"
+    },
+    "nvidia": {
+      "repo": "nvidia/Qwen3.8-27B-NVFP4",
+      "revision": "482ca0f3832238542f8f5295dde86b5f22711d80",
+      "modelopt_quantization": "MIXED_PRECISION",
+      "listed_module_recipes": {
+        "FP8": 208,
+        "NVFP4": 193
+      },
+      "weight_files": [
+        {
+          "file": "model-00001-of-00003.safetensors",
+          "local_bytes": 9965652544,
+          "published_bytes": 9965652544,
+          "published_sha256": "7d0fd155118901373eb0fd13ed3aae68f95be747bc205be72ebc41739c25ee80",
+          "header_tensors": 1043,
+          "index_tensors": 1043
+        },
+        {
+          "file": "model-00002-of-00003.safetensors",
+          "local_bytes": 9985757064,
+          "published_bytes": 9985757064,
+          "published_sha256": "98a7e9486baa860c792c9463a770cb9d017696bdd17606300a5b9334149f4c27",
+          "header_tensors": 1089,
+          "index_tensors": 1089
+        },
+        {
+          "file": "model-00003-of-00003.safetensors",
+          "local_bytes": 1970287672,
+          "published_bytes": 1970287672,
+          "published_sha256": "0506ad35dc21469708e7813bd76c592cef08bd0317b4a1fe899745ebe2435271",
+          "header_tensors": 62,
+          "index_tensors": 62
+        }
+      ],
+      "index_tensors": 2194
+    }
+  },
+  "arms": {
+    "A1": {
+      "request": {
+        "max_tokens": 16384,
+        "model": "qwen4-35b-a3b-ud-q4_k_xl",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "temperature": 0
+      },
+      "observed_after_warmup": {
+        "engine": "0.1.75.2",
+        "version": "0.1.75.2",
+        "model": "qwen4-35b-a3b-ud-q4_k_xl",
+        "context": 32768,
+        "kv": "int8",
+        "kv_resident": 0,
+        "spec": 2,
+        "mtp_max": 0,
+        "lookup": 0,
+        "spec_min_p": "0.00",
+        "drafting": "off",
+        "effort": null,
+        "thinking_budget": null,
+        "expert_slots": 10240,
+        "expert_cache_mib": 20400,
+        "prefill_cap": 4096,
+        "prefill_stages": 1,
+        "pool_workers": 15,
+        "conversation_cache_mib": 1280,
+        "conversation_cache_slots": 4,
+        "parallel": null
+      },
+      "served_template_sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+      "server_config": "config/A1.json",
+      "engine_sha256": "7ff66900bfff879f87bf04289fdf7f51f86594d045acceae68d89417ecbb2610",
+      "cuda_image": "nvidia/cuda:13.0.2-devel-ubuntu24.04 linux/amd64 sha256:0eee3094c71518ad31d011a594ae6ed6de72959ee07e318cb31cffe71690e90c"
+    },
+    "A2": {
+      "request": {
+        "max_tokens": 16384,
+        "model": "qwen4-35b-a3b-ud-q4_k_xl",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "temperature": 0
+      },
+      "observed_after_warmup": {
+        "engine": "0.1.75.2",
+        "version": "0.1.75.2",
+        "model": "qwen4-35b-a3b-ud-q4_k_xl",
+        "context": 32768,
+        "kv": "int8",
+        "kv_resident": 0,
+        "spec": 3,
+        "mtp_max": 0,
+        "lookup": 0,
+        "spec_min_p": "0.50",
+        "drafting": "mtp",
+        "effort": null,
+        "thinking_budget": null,
+        "expert_slots": 10240,
+        "expert_cache_mib": 20400,
+        "prefill_cap": 4096,
+        "prefill_stages": 1,
+        "pool_workers": 15,
+        "conversation_cache_mib": 1536,
+        "conversation_cache_slots": 4,
+        "parallel": null
+      },
+      "served_template_sha256": "fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f",
+      "server_config": "config/A2.json",
+      "engine_sha256": "7ff66900bfff879f87bf04289fdf7f51f86594d045acceae68d89417ecbb2610",
+      "cuda_image": "nvidia/cuda:13.0.2-devel-ubuntu24.04 linux/amd64 sha256:0eee3094c71518ad31d011a594ae6ed6de72959ee07e318cb31cffe71690e90c"
+    },
+    "A3": {
+      "request": {
+        "max_tokens": 16384,
+        "model": "nvfp4-quality",
+        "stream": true,
+        "stream_options": {
+          "include_usage": true
+        },
+        "temperature": 0
+      },
+      "observed_after_warmup": {
+        "version": {
+          "version": "0.34.0"
+        },
+        "models": [
+          "nvfp4-quality"
+        ]
+      },
+      "served_template_sha256": "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041",
+      "argv": [
+        "vllm",
+        "serve",
+        "$NV_MODEL",
+        "--served-model-name",
+        "nvfp4-quality",
+        "--reasoning-parser",
+        "qwen3",
+        "--max-model-len",
+        "32768",
+        "--max-num-seqs",
+        "1",
+        "--generation-config",
+        "vllm",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8080"
+      ],
+      "version": "0.34.0",
+      "torch": "2.14.0+cu130",
+      "reasoning_budget": "backend default"
+    }
+  },
+  "measurement_source_sha256": {
+    "quality_stream.py": "03acbeb82ac629fe35cbd790fff6406bea09c7f52db81c269460b7c74b06dd91",
+    "quality_report.py": "8339663f989a4c380a6687227dd6905fe3609063b874985173aecf6b11f07721",
+    "rubric.py": "8aad645ad1f6215b334174b4bd2a472ff4f8057179ace891d97948e4850acf4a"
+  }
+}
