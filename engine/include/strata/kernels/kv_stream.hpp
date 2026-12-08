@@ -36,8 +36,9 @@ struct KvHostPools {
     int8_t* v_q = nullptr;
     uint16_t* k_scale = nullptr;  ///< int8 mode: fp16 scale per 64 values
     uint16_t* v_scale = nullptr;
-    uint8_t* k_q4 = nullptr;      ///< q4_0 mode (kv_q4.hpp): block_q4_0 codes, 144 B per cell and head
+    uint8_t* k_q4 = nullptr;      ///< q4_0 or nvfp4 mode: 144 B per cell and head (HD=256)
     uint8_t* v_q4 = nullptr;
+    bool kv_nvfp4 = false;        ///< true: k_q4/v_q4 store NVFP4-G16 (kv_nvfp4.hpp)
     bool present() const { return k_pool != nullptr || k_q != nullptr || k_q4 != nullptr; }
 };
 
@@ -45,7 +46,7 @@ struct KvHostPools {
 /// K8V4 (`--kv k8v4`: K as int8 codes + scales, V as rotated q4_0 - three runs, `k_q`, `k_scale`, `v_q4`).
 /// (A bool `int8` argument still reads as kKvF16 / kKvInt8.)  kKvHybrid is 3, the number conversation snapshots
 /// already give K8V4.
-enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3 };
+enum KvFormat : int { kKvF16 = 0, kKvInt8 = 1, kKvQ4 = 2, kKvHybrid = 3, kKvNvfp4 = 4 };
 
 /// K8V4's halves as the single-format append kernels see them, so a hybrid layer's host copy (and the prompt path's
 /// staging pool) is written by the same calls that write its VRAM pools: K is "int8 whose V is K", V is "q4_0 whose

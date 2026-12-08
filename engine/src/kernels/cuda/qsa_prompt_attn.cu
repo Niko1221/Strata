@@ -13,6 +13,7 @@
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/kernels/kv_q4.hpp"
+#include "strata/kernels/kv_nvfp4.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -105,6 +106,8 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
 // output (kv_q4.hpp).
 // KV_MODE 5 (`--kv fp8`, kv_fp8.hpp; lane Q4-KV): mode 0's shared-memory layout (fp16 K and V rows, scales 1) filled at the gather
 // from E4M3 bytes x the group's fp16 scale; everything after the gather is mode 0's.
+// KV_MODE 6 (NVFP4-G16 K and V, `--kv nvfp4`): dequantized straight into exact __half rows in Smem (every finite
+// E2M1 x UE4M3 product is exact in IEEE FP16), then runs the mode-0 FP16 Tensor Core MMA loop with unit scales.
 __device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_t* scale, long long r, int pc) {
     const uint2 raw = __ldg(reinterpret_cast<const uint2*>(codes + r * HD) + pc);
     const float sc = __half2float(__ushort_as_half(__ldg(scale + r * (HD / KV_Q8_GROUP) + (pc * 8) / KV_Q8_GROUP)));
@@ -118,9 +121,9 @@ __device__ __forceinline__ uint4 fp8_piece_h8(const int8_t* codes, const uint16_
 
 template <int KV_MODE, bool PF = false>
 struct Smem {
-    using KElem = typename std::conditional<KV_MODE == 0 || KV_MODE == 5, __half, int8_t>::type;
+    using KElem = typename std::conditional<KV_MODE == 0 || KV_MODE == 5 || KV_MODE == 6, __half, int8_t>::type;
     using VElem = typename std::conditional<KV_MODE == 1 || KV_MODE == 4, int8_t, __half>::type;
-    static constexpr int KROW = (KV_MODE == 0 || KV_MODE == 5) ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
+    static constexpr int KROW = (KV_MODE == 0 || KV_MODE == 5 || KV_MODE == 6) ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
     static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
     __half qh[16][QS];
@@ -239,7 +242,44 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
         __syncthreads();   // rows ready; the previous chunk's p.v is done with k, v, s
         // gather the chunk's K and V rows (16-byte pieces; K8V4's V as q4_0 blocks dequantized to fp16)
         // and their scales
-        if constexpr (KV_MODE == 4) {
+        if constexpr (KV_MODE == 6) {
+            // NVFP4-G16 K and V: decode 16-element sub-blocks straight into exact __half rows in Smem (unit scales).
+            constexpr int SUBS = HD / QK_KV_NVFP4;
+            constexpr int PACKED = HD / 2;
+            constexpr int BYTES = PACKED + SUBS;
+            for (int i = t; i < 2 * CH * SUBS; i += THREADS) {
+                const int kv = i / (CH * SUBS), rem = i % (CH * SUBS), c = rem / SUBS, sb = rem % SUBS;
+                const long long r = S.row[c];
+                __half* dst = kv == 0 ? &S.kv.k[c][sb * QK_KV_NVFP4] : &S.kv.v[c][sb * QK_KV_NVFP4];
+                if (r >= 0) {
+                    const uint8_t* base = (kv == 0 ? p.k_q4 : p.v_q4) + r * (long long) BYTES;
+                    const float sf = kv_nvfp4_ue4m3_to_f32(__ldg(base + PACKED + sb));
+                    const uint2 raw = __ldg(reinterpret_cast<const uint2*>(base + sb * 8));
+                    __half2* dst2 = reinterpret_cast<__half2*>(dst);
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float v0 = kv_nvfp4_e2m1_to_f32((raw.x >> (8 * k)) & 0xFu) * sf;
+                        const float v1 = kv_nvfp4_e2m1_to_f32((raw.x >> (8 * k + 4)) & 0xFu) * sf;
+                        dst2[k] = __floats2half2_rn(v0, v1);
+                    }
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const float v0 = kv_nvfp4_e2m1_to_f32((raw.y >> (8 * k)) & 0xFu) * sf;
+                        const float v1 = kv_nvfp4_e2m1_to_f32((raw.y >> (8 * k + 4)) & 0xFu) * sf;
+                        dst2[4 + k] = __floats2half2_rn(v0, v1);
+                    }
+                } else {
+                    reinterpret_cast<uint4*>(dst)[0] = make_uint4(0, 0, 0, 0);
+                    reinterpret_cast<uint4*>(dst)[1] = make_uint4(0, 0, 0, 0);
+                }
+            }
+            for (int i = t; i < CH * 4; i += THREADS) {
+                const int c = i / 4, g = i % 4;
+                const float one = S.row[c] >= 0 ? 1.0f : 0.0f;
+                S.ks[c][g] = one;
+                S.vs[c][g] = one;
+            }
+        } else if constexpr (KV_MODE == 4) {
             // q4_0 K and V: one (K or V, cell, block) per item - the block's 16 code bytes (2-byte aligned: eight
             // 16-bit loads) become 32 exact int8 codes (element j in the low nibble of byte j, j + 16 in the high
             // one), its fp16 scale goes to ks/vs
@@ -365,7 +405,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
-                    if constexpr (KV_MODE != 0 && KV_MODE != 5) {   // modes 1 and 3: the K side is INT8 codes
+                    if constexpr (KV_MODE != 0 && KV_MODE != 5 && KV_MODE != 6) {   // modes 1, 3, 4: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
                     } else {
@@ -3776,6 +3816,14 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !ids || !steps || !pools.page_table)
         return false;
     cudaStream_t st = (cudaStream_t) stream;
+    if (pools.kv_nvfp4 && pools.k_q4 != nullptr) {   // NVFP4-G16 K and V (--kv nvfp4): mode 6. STRATA_PROMPT_ATTN_NVFP4=0 disables (A/B)
+        static const bool nvfp4_off = [] {
+            const char* v = std::getenv("STRATA_PROMPT_ATTN_NVFP4");
+            return v != nullptr && v[0] == '0';
+        }();
+        if (nvfp4_off || volta || turing || pools.v_q4 == nullptr) return false;
+        return launch<6>(q, pools, ids, steps, cap, s, attn, n_q, st);
+    }
     if (pools.k_q4 != nullptr) {   // Q4_0 K and V (--kv q4_0): mode 4.  STRATA_PROMPT_ATTN_Q4=0: the old kernel (A/B)
         static const bool q4_off = [] {
             const char* v = std::getenv("STRATA_PROMPT_ATTN_Q4");

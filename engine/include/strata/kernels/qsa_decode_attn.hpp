@@ -29,7 +29,7 @@ struct QsaAttnPools {
     const int8_t* v_q = nullptr;
     const uint16_t* k_scale = nullptr;  ///< fp16 [page][kv_head][page_size][head_dim / 64]
     const uint16_t* v_scale = nullptr;
-    const uint8_t* k_q4 = nullptr;      ///< q4_0 block_q4_0 [page][kv_head][page_size][head_dim / 32 * 18]
+    const uint8_t* k_q4 = nullptr;      ///< q4_0 or nvfp4 [page][kv_head][page_size][144 B for HD=256]
     const uint8_t* v_q4 = nullptr;
     const int32_t* page_table = nullptr;
     /// `--kv fp8` (kv_fp8.hpp): k_q / v_q hold E4M3 bytes instead of int8 codes (same layout and scales).  Takes the process-wide
@@ -37,6 +37,7 @@ struct QsaAttnPools {
 #if defined(STRATA_KV_FP8)
     bool fp8 = kv_fp8_enabled();
 #endif
+    bool kv_nvfp4 = false;              ///< true: k_q4/v_q4 store NVFP4-G16 (kv_nvfp4.hpp) instead of q4_0
 };
 /// True when the pools hold E4M3 bytes (--kv fp8); constant false in a build without STRATA_KV_FP8.
 STRATA_KVF8_HD bool qsa_pools_fp8(const QsaAttnPools& p) {
