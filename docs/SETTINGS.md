@@ -10,7 +10,7 @@ debugging and are kept in `terminal/data/settings-register.json`.
 A number or a word is set like any environment variable, for example `STRATA_KVA=1`. In the Terminal, `strata launch --set NAME=value`
 puts it in the model's run configuration.
 
-## Switches you can turn on (726)
+## Switches you can turn on (727)
 
 Off unless you set them. The last column says where each one is described.
 
@@ -80,6 +80,7 @@ Off unless you set them. The last column says where each one is described.
 | `STRATA_DF2_GEMM_TC` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_KV_FUSE` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_MAX_ACTIVE_SLOTS` | text | NVIDIA and AMD | - |
+| `STRATA_DF2_MAX_DRAFTS` | number | NVIDIA and AMD | - |
 | `STRATA_DF2_OVERLAP_CTX` | on / off | NVIDIA and AMD | - |
 | `STRATA_DF2_SM120_GEMM` | on / off | NVIDIA and AMD | - |
 | `STRATA_DISJOINT_ADAPT` | number | NVIDIA and AMD, Intel Arc | [DISJOINT_EXPERT_CACHE.md](DISJOINT_EXPERT_CACHE.md), [README.md](bench-results/2026-10-09-community-rtx-5080-4060ti-0.1.41/README.md) |
