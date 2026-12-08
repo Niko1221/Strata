@@ -131,5 +131,7 @@
  "q472": "Unload when idle",
  "q473": "Prompt cache",
  "q474": "Reasoning level",
- "q475": "Graphics memory kept free"
+ "q475": "Graphics memory kept free",
+ "q476": "Use main strata engine",
+ "q477": "Opt-in: converts the dense half of Compact/Balanced/Ultra once and runs routed experts in place on the main strata engine with CPU pool offload (sets STRATA_QWEN4_ON_MAIN=1)."
 }
