@@ -70,16 +70,23 @@ inline bool skip_draft_for_shadow_lookup(bool df2_active, int global_min_match, 
     return false;
 }
 
+/// Parses an opt-in MTP cumulative confidence threshold in (0, 1]; returns 0 for null, empty,
+/// non-finite, out-of-range, or malformed strings.
+inline float parse_mtp_tau(const char* e) {
+    if (e == nullptr || e[0] == '\0') return 0.0f;
+    char* end = nullptr;
+    const float x = std::strtof(e, &end);
+    if (end == e) return 0.0f;
+    while (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n') ++end;
+    if (*end != '\0') return 0.0f;
+    return (std::isfinite(x) && x > 0.0f && x <= 1.0f) ? x : 0.0f;
+}
+
 /// STRATA_MTP_CONF_TAU=x (opt-in, default 0 = off): cumulative MTP draft confidence threshold.
 /// Stops further draft steps once prod_{i<=j} p_i < x, keeping all already-computed drafts
 /// (minimum 1 draft verified when cap >= 2 and dprob[0] > 0).
 inline float mtp_conf_tau_env() {
-    static const float v = [] {
-        const char* e = std::getenv("STRATA_MTP_CONF_TAU");
-        if (e == nullptr || e[0] == '\0') return 0.0f;
-        const float x = (float) std::atof(e);
-        return (std::isfinite(x) && x > 0.0f && x <= 1.0f) ? x : 0.0f;
-    }();
+    static const float v = parse_mtp_tau(std::getenv("STRATA_MTP_CONF_TAU"));
     return v;
 }
 
@@ -88,12 +95,7 @@ inline float mtp_conf_tau_env() {
 /// Stopping further draft steps on prod_{i<=j} p_top1(i) < x depends only on q_j, not the drawn
 /// token d_j, preserving the exact target distribution.
 inline float mtp_stoch_tau_env() {
-    static const float v = [] {
-        const char* e = std::getenv("STRATA_MTP_STOCH_TAU");
-        if (e == nullptr || e[0] == '\0') return 0.0f;
-        const float x = (float) std::atof(e);
-        return (std::isfinite(x) && x > 0.0f && x <= 1.0f) ? x : 0.0f;
-    }();
+    static const float v = parse_mtp_tau(std::getenv("STRATA_MTP_STOCH_TAU"));
     return v;
 }
 

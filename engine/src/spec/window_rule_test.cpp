@@ -7,11 +7,15 @@
 //   2. the DEFAULT PATH IS UNCHANGED: for every input the old inline code handled correctly (MTP as the source, any flags;
 //      DFlash2 with --draft-conf > 0 or with the cost rule off) a copy of the old code returns the same window;
 //   3. the q rule.
+#include "strata/core/mtp_head_rule.hpp"
 #include "strata/spec/window_rule.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
+#include <vector>
 
 using namespace strata::spec;
 
@@ -184,6 +188,128 @@ int main() {
             if (T_cons != n_prod + 1) ++mismatch;
         }
         check(mismatch == 0, "cum_tau producer/consumer exact agreement across 2000 random chains");
+    }
+
+    // 6. Edge-case coverage: extreme/invalid tau parsing, K=1 (cap=2), min_p=0 + CONF_TAU>0, NaN guards,
+    //    and T=0 <-> T>0 mtp_round_cum_tau mode switching.
+    std::printf("6. cum_tau edge cases and mode switching\n");
+    {
+        check(parse_mtp_tau(nullptr) == 0.0f && parse_mtp_tau("") == 0.0f,
+              "parse_mtp_tau rejects null and empty");
+        check(parse_mtp_tau("0") == 0.0f && parse_mtp_tau("-0.2") == 0.0f && parse_mtp_tau("1.0001") == 0.0f,
+              "parse_mtp_tau rejects <=0 and >1");
+        check(parse_mtp_tau("nan") == 0.0f && parse_mtp_tau("inf") == 0.0f && parse_mtp_tau("-inf") == 0.0f,
+              "parse_mtp_tau rejects nan/inf");
+        check(parse_mtp_tau("abc") == 0.0f && parse_mtp_tau("0.25xyz") == 0.0f && parse_mtp_tau("0.2 0.3") == 0.0f,
+              "parse_mtp_tau rejects malformed and trailing-garbage strings");
+        check(parse_mtp_tau("1.0") == 1.0f && parse_mtp_tau(" 0.25 ") == 0.25f && parse_mtp_tau("1e-6") > 0.0f,
+              "parse_mtp_tau accepts valid (0, 1] values with whitespace");
+
+        // K = 1 (cap = 2): single draft step is always kept even when p0 < tau (never drops draft 0).
+        float dp1[4] = {0.02f, 0.0f, 0.0f, 0.0f};
+        WindowRuleIn in1;
+        in1.use_mtp = true; in1.draft_on = true; in1.cap = 2; in1.start = 2; in1.spec_min_p = 0.0; in1.dprob = dp1;
+        check(choose_window_with_cum_tau(in1, 0.50f) == 2,
+              "K=1 (cap=2) with min_p=0 and tau=0.50: keeps single draft (T=2)");
+        in1.cap = 1; in1.start = 1;
+        check(choose_window_with_cum_tau(in1, 0.50f) == 1,
+              "cap=1 with tau>0: stays T=1");
+
+        // min_p = 0 + CONF_TAU > 0 stops strictly by cumulative product.
+        float dp2[4] = {0.60f, 0.50f, 0.90f, 0.90f};   // cum: 0.60, 0.30 (<0.40 -> stops after 2 drafts -> T=3)
+        WindowRuleIn in2;
+        in2.use_mtp = true; in2.draft_on = true; in2.cap = 5; in2.start = 5; in2.spec_min_p = 0.0; in2.dprob = dp2;
+        check(choose_window_with_cum_tau(in2, 0.40f) == 3,
+              "min_p=0 + tau=0.40 [0.60, 0.50, 0.90]: stops at cum 0.30 -> T=3");
+
+        // NaN probabilities fail safe (never continue, never verify past NaN).
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        float cum = 1.0f;
+        check(!mtp_continue_draft(qnan, 0.0f, 0.25f, cum),
+              "mtp_continue_draft stops on NaN under cum_tau > 0");
+        cum = 1.0f;
+        check(!mtp_continue_draft(qnan, 0.5f, 0.0f, cum),
+              "mtp_continue_draft stops on NaN under min_p > 0");
+        float dp_nan[4] = {qnan, 0.9f, 0.9f, 0.9f};
+        in2.dprob = dp_nan;
+        check(choose_window_with_cum_tau(in2, 0.25f) == 1,
+              "choose_window_with_cum_tau fails safe to T=1 when dprob[0] is NaN");
+        float dp_nan1[4] = {0.9f, qnan, 0.9f, 0.9f};
+        in2.dprob = dp_nan1;
+        check(choose_window_with_cum_tau(in2, 0.25f) == 2,
+              "choose_window_with_cum_tau stops before NaN dprob[1] -> T=2");
+
+        // T=0 <-> T>0 per-thread mtp_round_cum_tau reset check.
+        const float saved_tau = mtp_round_cum_tau();
+        mtp_round_cum_tau() = 0.15f;
+        check(mtp_round_cum_tau() == 0.15f, "mtp_round_cum_tau publishes stochastic tau");
+        mtp_round_cum_tau() = 0.0f;
+        check(mtp_round_cum_tau() == 0.0f, "mtp_round_cum_tau resets cleanly to 0 on mode switch");
+        mtp_round_cum_tau() = saved_tau;
+    }
+
+    // 7. STRATA_MTP_2TIER_VOCAB=1 pure tier detection, 32-round hysteresis, prefill, and multi-slot isolation.
+    std::printf("7. 2-tier draft vocabulary controller (mtp_head_rule.hpp)\n");
+    {
+        using strata::core::MtpVocabTierState;
+        using strata::core::mtp_draft_vocab_tier1_count;
+        const int32_t mono[5] = {1, 5, 10, 42, 100};
+        check(mtp_draft_vocab_tier1_count(mono, 5) == 5,
+              "monotonic draft vocab has single tier (no descent)");
+        check(mtp_draft_vocab_tier1_count(nullptr, 5) == 0 && mtp_draft_vocab_tier1_count(mono, 0) == 0,
+              "null/empty draft vocab returns 0");
+
+        // Multi-tier: Tier-0 [10, 50, 100, 200] + Tier-1 [30, 50 (dup), 150, 250] (descent 200 -> 30 at idx 4).
+        const int32_t two_tier[8] = {10, 50, 100, 200, 30, 50, 150, 250};
+        check(mtp_draft_vocab_tier1_count(two_tier, 8) == 4,
+              "2-tier draft vocab detects exact descent boundary");
+
+        MtpVocabTierState st;
+        st.init(mono, 5, 300);
+        check(!st.enabled() && st.rows_for_tier(0) == 5 && st.step_round(mono, 1) == 0,
+              "monotonic draft vocab disables 2-tier cleanly");
+
+        st.init(two_tier, 8, 300);
+        check(st.enabled() && st.n_tier1 == 4 && st.n_total == 8 && st.rows_for_tier(0) == 4 && st.rows_for_tier(1) == 8,
+              "2-tier initializes tier counts and row spans");
+        // Duplicate token 50 already exists in Tier-0 -> must NOT promote to Tier-1.
+        const int32_t dup_tok = 50;
+        check(st.step_round(&dup_tok, 1) == 0,
+              "token present in both Tier-0 and Tier-1 stays on Tier-0");
+        // Tier-1-only token 150 promotes immediately for exactly kHoldRounds (32) rounds, then returns to Tier-0.
+        const int32_t cjk_tok = 150;
+        const int32_t en_tok = 10;
+        check(st.step_round(&cjk_tok, 1) == 1,
+              "Tier-1 token promotes immediately to Tier-1");
+        bool held_all = true;
+        for (int r = 1; r < MtpVocabTierState::kHoldRounds; ++r) {
+            if (st.step_round(&en_tok, 1) != 1) held_all = false;
+        }
+        check(held_all, "Tier-1 stays active for all 32 hysteresis rounds");
+        check(st.step_round(&en_tok, 1) == 0,
+              "Tier-1 demotes back to Tier-0 on round 33 without Tier-1 tokens");
+
+        // Prefill with Tier-1 token promotes immediately; new request at cell0==0 with English resets to Tier-0.
+        const int32_t prompt_cjk[3] = {10, 250, 100};
+        st.note_prefill(prompt_cjk, 3, 0);
+        check(st.active_tier == 1 && st.hold_rounds == MtpVocabTierState::kHoldRounds,
+              "note_prefill promotes on Tier-1 prompt token");
+        const int32_t prompt_en[2] = {10, 200};
+        st.note_prefill(prompt_en, 2, 16);   // continuation chunk: preserves active hold
+        check(st.active_tier == 1,
+              "note_prefill continuation (cell0>0) preserves active Tier-1 hold");
+        st.note_prefill(prompt_en, 2, 0);    // new request: resets to Tier-0
+        check(st.active_tier == 0 && st.hold_rounds == 0,
+              "note_prefill new request (cell0==0) resets cleanly to Tier-0");
+
+        // Multi-slot isolation: shared init copies mask only, keeping hold_rounds/active_tier independent per slot.
+        st.step_round(&cjk_tok, 1);
+        MtpVocabTierState slot2;
+        slot2.init_shared_from(st);
+        check(slot2.enabled() && slot2.active_tier == 0 && slot2.hold_rounds == 0 && st.active_tier == 1,
+              "init_shared_from isolates per-slot hysteresis state");
+        check(slot2.step_round(&en_tok, 1) == 0 && st.step_round(&en_tok, 1) == 1,
+              "slot 1 (Tier-1) and slot 2 (Tier-0) step independently");
     }
     std::printf("%s\n", g_fail == 0 ? "window_rule_test: ok" : "window_rule_test: FAILED");
     return g_fail == 0 ? 0 : 1;
