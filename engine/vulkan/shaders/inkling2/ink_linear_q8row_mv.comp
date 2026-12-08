@@ -83,6 +83,30 @@ void main() {
         }
         return;
     }
+#ifdef INK_Q8ROW_VEC
+    // RADV-only (lib_q8vec binding): 16 tokens per weight pass, 4x fewer
+    // re-reads of the weight matrix. Measured -3% on Borealis mm16, so the
+    // scalar lib_codecs build keeps the 4-token block.
+    for (int m0 = 0; m0 < pc.M; m0 += 16) {
+        const int mm = min(16, pc.M - m0);
+        float a0[16] = float[16](0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.);
+        float a1[16] = float[16](0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.,0.);
+        for (int k = int(lane); k < K4; k += 32) {
+            const vec4 w0 = q4_at(b0 + uint(k)*4);
+            const vec4 w1 = has1 ? q4_at(b1 + uint(k)*4) : vec4(0.0);
+            for (int i = 0; i < mm; ++i) {
+                const vec4 xv = x4_at(uint(m0 + i), uint(k));
+                a0[i] += dot(w0, xv);
+                if (has1) a1[i] += dot(w1, xv);
+            }
+        }
+        for (int i = 0; i < mm; ++i) {
+            const float v0 = simd_sum(a0[i]) * sc0;
+            if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0)] = v0;
+            if (has1) { const float v1 = simd_sum(a1[i]) * sc1; if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0) + 1] = v1; }
+        }
+    }
+#else
     for (int m0 = 0; m0 < pc.M; m0 += 4) {
         const int mm = min(4, pc.M - m0);
         float a0[4] = float[4](0.,0.,0.,0.);
@@ -102,4 +126,5 @@ void main() {
             if (has1) { const float v1 = simd_sum(a1[i]) * sc1; if (lane == 0) y[uint(m0 + i) * uint(pc.N) + uint(row0) + 1] = v1; }
         }
     }
+#endif
 }
