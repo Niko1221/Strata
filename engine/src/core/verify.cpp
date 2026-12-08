@@ -142,7 +142,7 @@ const float* window_logits(void* w, int t);   // row t of the last window's head
 bool window_sample_slot_row(void* w, int row, const strata::kernels::SamplerParams& sp, const int32_t* hist, int hist_len, int32_t* tok, std::string& err);
 bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& slots, std::string& err);
 bool window_run_slots(void* w, const int* rows, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
-bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err);   // dflash2.inc
+bool window_taps(void* w, const std::vector<int>& layers, const float** tap_dev, std::string& err, bool block_input = false);   // dflash2.inc
 }  // namespace strata::metal_engine
 #endif
 
@@ -1074,7 +1074,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!strata::metal_engine::window_init(metal_, g, ss, max_t, ss.qsa_states[ss.qsa_primary()].max_cells, &n_vocab_, err)) return false;
     if (!tap_req_.empty()) {   // DFlash2: the Metal window writes the taps itself (metal/src/engine/dflash2.inc); tap_dev() is its unified-memory buffer
         const float* tp = nullptr;
-        if (!strata::metal_engine::window_taps(metal_, tap_req_, &tp, err)) return false;
+        if (!strata::metal_engine::window_taps(metal_, tap_req_, &tp, err, tap_block_)) return false;
         tap_layers_ = tap_req_;
         tap_dev_ = const_cast<float*>(tp);
         tap_on_ = true;

@@ -4365,18 +4365,11 @@ int main(int argc, char** argv) {
         else if (a == "--draft-model") o.draft_model = next("--draft-model");
         else if (a == "--draft-tap") {
             const std::string v = next("--draft-tap");
-#if defined(STRATA_GPU_METAL)
-            if (v != "output") {   // the Metal window writes each layer's completed output itself (metal/src/engine/window.cpp); nothing there takes the block input
-                std::fprintf(stderr, "strata generate: --draft-tap block-input is not implemented on the Metal engine (its taps are the layer's completed output)\n");
-                return 2;
-            }
-#else
             if (v == "block-input" || v == "block_input" || v == "block") o.draft_tap_block = true;
             else if (v != "output") {
                 std::fprintf(stderr, "strata generate: --draft-tap takes output or block-input\n");
                 return 2;
             }
-#endif
         }
         else if (a == "--draft-fallback") {
             o.draft_fallback = next("--draft-fallback");
