@@ -3823,7 +3823,7 @@ bool gu_covered(int t) {
 bool d_covered(int t) {
     return t == T_Q2_0 || t == T_IQ4_NL
 #if defined(__HIPCC__)
-           || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
+           || ((t == T_Q5_1 || t == T_Q8_0 || ((t == T_Q4_K || t == T_Q5_K || t == T_Q6_K) && D_ROWS_K % 256 == 0)) && kq_on())
 #endif
         ;
 }
@@ -4440,7 +4440,7 @@ bool h11p_takes_pair(int gu_type, int d_type) {
                        gu_type == T_IQ3_XXS || gu_type == T_IQ3_S || gu_type == T_IQ4_XS ||
                        gu_type == T_Q2_0 || gu_type == T_Q4_K || gu_type == T_Q5_K;
     const bool d_ok = d_type == T_Q2_0 || d_type == T_IQ4_NL || d_type == T_Q5_0 || d_type == T_Q5_1 || d_type == T_Q8_0 ||
-                      ((d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
+                      ((d_type == T_Q4_K || d_type == T_Q5_K || d_type == T_Q6_K) && D_ROWS_K % 256 == 0);
     return gu_ok && d_ok;
 #else
     (void) gu_type; (void) d_type;
@@ -4549,7 +4549,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else if (g.d_type == T_Q8_0) STRATA_NH_D(T_Q8_0);
             else if (g.d_type == T_NVFP4) STRATA_NH_D(T_NVFP4);
             else if constexpr (D_ROWS_K % 256 == 0) {
-                if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
+                if (g.d_type == T_Q4_K) STRATA_NH_D(T_Q4_K);
+                else if (g.d_type == T_Q5_K) STRATA_NH_D(T_Q5_K);
                 else if (g.d_type == T_Q6_K) STRATA_NH_D(T_Q6_K);
                 else STRATA_NH_D(T_IQ4_NL);
             }
@@ -4685,7 +4686,8 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
         else if constexpr (D_ROWS_K % 256 == 0) {
-            if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            if (g.d_type == T_Q4_K) native_w11_kernel<T_Q4_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
+            else if (g.d_type == T_Q5_K) native_w11_kernel<T_Q5_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
             else if (g.d_type == T_Q6_K) native_w11_kernel<T_Q6_K, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
             else STRATA_NW_D(T_IQ4_NL);
         }
