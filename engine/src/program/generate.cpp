@@ -1011,6 +1011,7 @@ struct Options {
     /// must not fall back to 2048 ("reserved buffers, keep them small") - the gfx1151 rule above has already chosen a
     /// chunk that fits this box's carve-out.
     bool prefill_own_keep_chunk = false;
+    bool prefill_own_from_auto = false;   ///< true when --prefill auto fell back to 2048 because no lending is active (STRATA_PF_OWN_CHUNK)
     /// #1630's warning for a chunk the user named (8192 or more on a Windows HIP build), held until the device is known: it was printed at argument
     /// parsing, so it also appeared on the Strix Halo (gfx1151), where 8192 and 16384 are the measured default and a bare auto no longer stops at 6144.
     std::string prefill_cap_warn;
@@ -5403,6 +5404,7 @@ int main(int argc, char** argv) {
     }
 #endif
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
+        o.prefill_own_from_auto = !o.prefill_own_keep_chunk;
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         // 0.2.8 Strix Halo: the gfx1151 rule above chose a chunk that fits this box; the "keep them small" 2048 would throw
         // the whole 8K prompt back into 4 chunks (measured: 2048 against 8192 costs ~26% of an 8K prompt on this box).
@@ -9840,6 +9842,7 @@ int main(int argc, char** argv) {
     bool wddm_discrete = false;
     int64_t post_cache_extra_b = 0;   // prefill_mib + mtp_bind + late_alloc_b (added to reserve + pipe_first)
     int64_t post_cache_late_b = 0;    // the late_alloc_b part of it (0 when it was not priced)
+    int64_t post_cache_non_pf_b = 0;  // mtp_bind + late_alloc_b (non-prefill post-cache needs)
     if (o.expert_cache < 0) {
         // Ensure background GEMM library warm-up finished before measuring free VRAM (avoids racing cuBLAS/hipBLAS init).
         if (g_warm_thr.joinable()) g_warm_thr.join();
@@ -10004,7 +10007,8 @@ int main(int argc, char** argv) {
         strata::core::AutoCacheSlots auto_slots = strata::core::auto_cache_slots(
             (int64_t) free_b, reserve, blob, min_slots, late_mib);
         post_cache_late_b = auto_slots.late_priced ? (late_mib << 20) : 0;
-        post_cache_extra_b = (prefill_mib << 20) + mtp_bind + post_cache_late_b;
+        post_cache_non_pf_b = mtp_bind + post_cache_late_b;
+        post_cache_extra_b = (prefill_mib << 20) + post_cache_non_pf_b;
         int64_t slots = auto_slots.slots;
         if (!profile.empty()) slots = std::min<int64_t>(slots, (int64_t) profile.size());
 #if defined(STRATA_GPU_METAL)
@@ -10338,6 +10342,64 @@ int main(int argc, char** argv) {
         }
 #endif
     }
+#if !defined(STRATA_GPU_METAL)
+    // STRATA_PF_OWN_CHUNK (opt-in, default off): when --prefill auto fell back to 2048 because no --expert-profile
+    // (or --no-prefill-borrow) disabled slot lending, check free VRAM left after the expert cache and reserve.
+    // If idle VRAM comfortably holds a larger owned chunk (leaving >= 4 GiB free for MXFP8 slab + verify + KV),
+    // raise o.prefill_chunk without lending a single cache slot. Set =1 for auto (up to o.prefill_auto_max), or
+    // =N (>= 2048) to cap the chunk size.
+    if (o.prefill_own_from_auto && !pf_borrow && !multi_gpu && stages.empty() && o.peer_device < 1 &&
+        std::none_of(o.expert_cache_remote.begin(), o.expert_cache_remote.end(), [](int n) { return n > 0; })) {
+        const char* env_own = std::getenv("STRATA_PF_OWN_CHUNK");
+        const int64_t env_val = (env_own != nullptr && env_own[0] != '\0') ? std::atoll(env_own) : 0;
+        if (env_val > 0) {
+            constexpr int64_t kOwnChunkKeepMib = 4096;
+            uint64_t cache_b = 0;
+            if (!sized_slots.empty()) {
+                for (const int64_t sb : sized_slots)
+                    cache_b += (uint64_t) strata::core::ExpertCache::slot_stride(sb, slot_guard);
+            } else {
+                cache_b = (uint64_t) std::max(o.expert_cache, 0) *
+                          (uint64_t) strata::core::ExpertCache::slot_stride((int64_t) nibble_max_slot_bytes(), slot_guard);
+            }
+            const size_t fb = strata::core::device_free_bytes();
+            const int64_t room_mib =
+                fb > cache_b ? (int64_t) ((fb - cache_b) >> 20) - o.vram_reserve_mib - (int64_t) (pipe_first >> 20) -
+                                   (int64_t) (post_cache_non_pf_b >> 20)
+                             : 0;
+            int64_t ctx_cap = o.max_context > 0 ? std::min<int64_t>(o.prefill_auto_max, o.max_context) : o.prefill_auto_max;
+            if (o.prefill_auto_cap > 0) ctx_cap = std::min<int64_t>(ctx_cap, o.prefill_auto_cap);
+            int64_t top_c = (env_val == 1) ? ctx_cap : std::min<int64_t>(ctx_cap, env_val);
+            if (!o.serve && o.tokens.size() > 1) {
+                const int64_t prompt_need = (((int64_t) o.tokens.size() + 255) / 256) * 256;
+                top_c = std::min<int64_t>(top_c, std::max<int64_t>(o.prefill_chunk, prompt_need));
+            }
+            const int64_t cands[] = {top_c, 16384, 8192, 4096};
+            int64_t picked = o.prefill_chunk;
+            int64_t picked_mib = 0;
+            for (int64_t c : cands) {
+                if (c > top_c || c <= picked) continue;
+                const int64_t own_mib =
+                    ((int64_t) strata::prefill::Prefill::bytes_needed_owned(g, ss, c, srcp != nullptr) >> 20) + 64;
+                if (room_mib >= own_mib + kOwnChunkKeepMib) {
+                    picked = c;
+                    picked_mib = own_mib;
+                    break;
+                }
+            }
+            if (picked > o.prefill_chunk) {
+                std::fprintf(stderr,
+                             "strata generate: STRATA_PF_OWN_CHUNK: raising owned prefill chunk %lld -> %lld "
+                             "(%lld MiB buffers, %lld MiB free after cache + %d MiB reserve, %lld MiB kept free)\n",
+                             (long long) o.prefill_chunk, (long long) picked, (long long) picked_mib,
+                             (long long) room_mib, o.vram_reserve_mib, (long long) kOwnChunkKeepMib);
+                o.prefill_chunk = picked;
+                o.no_prefill_borrow = true;
+                if (auto_cache) post_cache_extra_b = (picked_mib << 20) + post_cache_non_pf_b;
+            }
+        }
+    }
+#endif
 #if defined(STRATA_USE_HIP) && defined(__linux__)
     // LEND (kfd_quiet.hpp), integrated gfx11 under Linux: the prompt path keeps its own buffers instead of lending cache slots, the
     // rule of the Strix Halo on Windows (0.2.8, above) for this class.  Every lent slot is copied back from the host arena after each

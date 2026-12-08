@@ -53179,6 +53179,34 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PF_MXFP8_IQD",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/moe_fp8_mxf_tc.cu",
+     "line": 1646,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "code_default=0 in engine/src/prefill/moe_fp8_mxf_tc.cu:1646; opt-in (=1) Blackwell sm_120a/sm_121a MXFP8 v3 MoE prefill coverage for i-quant downs (IQ3_S, IQ3_XXS, IQ2_S, IQ4_XS) and extra i-quant GUs (IQ2_XXS, IQ2_XS, IQ1_M).",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PF_MXFP8_MIN_N",
    "backends": [
     "cuda-hip"
@@ -53285,7 +53313,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/moe_fp8_mxf_tc.cu",
-     "line": 1352,
+     "line": 1638,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -53302,6 +53330,34 @@
    "status": "opt-in",
    "owner": "prefill",
    "note": "Fallback toggle (=1) to select the v2 WR=128xTR=128 MXFP8 MoE kernel instead of the v3 WR=256xTR=128 super-tile when STRATA_PF_MXFP8_MOE=1.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_MXFP8_N512",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm_mxfp8.cuh",
+     "line": 545,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "prefill",
+   "note": "Opt-in (=1, active with STRATA_PF_MXFP8=1) lowers MXFP8 dense prefill min_n from 1024 to 512 for direct Q8_0 and Q6_K projections (attn_k/v, sh_gate/up).",
    "retire_after": "",
    "retired_in": ""
   },
@@ -53407,6 +53463,34 @@
    "status": "research",
    "owner": "program",
    "note": "[auto] off unless set, not documented for users",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PF_OWN_CHUNK",
+   "backends": [
+    "cuda-hip"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 10353,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [],
+   "status": "opt-in",
+   "owner": "program",
+   "note": "code_default=0 in engine/src/program/generate.cpp:10353; opt-in (=1 auto up to prefill_auto_max, or =N cap) raises owned prefill chunk above 2048 using idle VRAM after expert cache sizing (keeping >= 4 GiB free, zero cache slot lending).",
    "retire_after": "",
    "retired_in": ""
   },
