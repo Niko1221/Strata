@@ -56,6 +56,7 @@ int main(int argc, char** argv) {
         else if (a == "--policy") use_policy = true;
         else if (a == "--lookup-sizes" && i + 1 < argc) lookup_sizes = argv[++i];
         else if (a == "--v2" && i + 1 < argc) strata::spec::SuffixDrafter::set_v2_default(std::atoi(argv[++i]) != 0);
+        else if (a == "--v3" && i + 1 < argc) strata::spec::SuffixDrafter::set_v3_default(std::atoi(argv[++i]) != 0);
         else if (a == "--cost" && i + 1 < argc) {
             cost.clear();
             std::stringstream ss(argv[++i]);
@@ -165,10 +166,10 @@ int main(int argc, char** argv) {
                 for (int j = 0; j < k_emit && made < out.size(); ++j) seq.push_back(out[made++]);
             }
         }
-        std::printf("%-14s out %5zu  rounds %5ld  tok/round %.2f  width %.1f  host %.0f%%  w16+ %.0f%%  src[lk %ld/%ld num %ld/%ld json %ld/%ld diff %ld/%ld]  cpu %.1fus  pred %.0f tok/s\n",
+        std::printf("%-14s out %5zu  rounds %5ld  tok/round %.2f  width %.1f  host %.0f%%  w16+ %.0f%%  src[lk %ld/%ld num %ld/%ld json %ld/%ld diff %ld/%ld line %ld/%ld]  cpu %.1fus  pred %.0f tok/s\n",
                     name.c_str(), out.size(), rounds, tokens / (double) std::max(1L, rounds), width_sum / (double) std::max(1L, rounds),
                     100.0 * host_rounds / std::max(1L, rounds), 100.0 * w64_rounds / std::max(1L, rounds),
-                    acc_src[1], dr_src[1], acc_src[2], dr_src[2], acc_src[3], dr_src[3], acc_src[4], dr_src[4],
+                    acc_src[1], dr_src[1], acc_src[2], dr_src[2], acc_src[3], dr_src[3], acc_src[4], dr_src[4], acc_src[5], dr_src[5],
                     cpu_us_sum / (double) std::max(1L, rounds),
                     1000.0 * (out.size() - 1) / std::max(1e-9, ms));
     }

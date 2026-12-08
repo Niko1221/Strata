@@ -4705,6 +4705,7 @@ int main(int argc, char** argv) {
                              "#1630); 7500 and below were stable. Kept as asked; a bare --prefill auto stops at %lld\n",
                      o.prefill_cap_warn.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
     strata::spec::SuffixDrafter::set_v2_default(false);   // REVIEW-NV M3: the released suffix index unless the main card takes the #8211 defaults (below)
+    strata::spec::SuffixDrafter::set_v3_default(false);
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
     // the start-up line about K-quant experts: the default is set here (before any engine code reads its switches), the line is printed once the expert layout is
     // loaded and only when the loaded set has K-quant experts (strata::core::nv_kq_line_wanted), so a model without them says nothing untrue
@@ -4778,6 +4779,7 @@ int main(int argc, char** argv) {
                 const int pd = pv != nullptr ? std::atoi(pv) : 0;
                 g_nv8211_main = strata::nv8211_device(pd > 0 && pd < nd ? pd : 0);
                 strata::spec::SuffixDrafter::set_v2_default(g_nv8211_main);
+                strata::spec::SuffixDrafter::set_v3_default(g_nv8211_main);
             }
 #endif
             {   // round 0212: the K-quant MMQ prompt kernels, on by default for compute capability 8.0+ (STRATA_MMQ_KQ=0 or STRATA_NV_KQ_DEFAULT=0 turns them off); the lowest compute capability decides

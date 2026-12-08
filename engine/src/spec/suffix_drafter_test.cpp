@@ -139,58 +139,68 @@ void unit_tests() {
     }
     {   // randomized soundness (run under ASan/UBSan in CI-like builds): small vocabularies repeat a lot, tiny tables fill up,
         // propose_after is interleaved; every proposal must be a real earlier continuation of the matched suffix
-        uint64_t rng = 0x243F6A8885A308D3ull;
-        auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
-        long proposals = 0, bad = 0;
-        for (int round = 0; round < 300; ++round) {
-            const int vocab = 2 + (int) (next() % 6), min_m = 3 + (int) (next() % 3);
-            const size_t cap = 8 + (size_t) (next() % 200);   // often far below the history: the table fills
-            SuffixDrafter d(min_m, 4 + (int) (next() % 40), cap);
-            std::vector<int32_t> hist;
-            for (int step = 0; step < 400; ++step) {
-                const int burst = 1 + (int) (next() % 3);
-                for (int b = 0; b < burst; ++b) {
-                    const int32_t t = hist.size() > 8 && (next() % 3) == 0 ? hist[hist.size() - 1 - (size_t) (next() % 8)]
-                                                                           : (int32_t) (next() % (uint64_t) vocab);
-                    hist.push_back(t);
-                    d.append(t);
-                }
-                const int max_k = 1 + (int) (next() % 8);
-                int32_t out[16] = {};
-                int32_t extra[3] = {};
-                const int n_extra = (int) (next() % 4);
-                for (int e = 0; e < n_extra; ++e) extra[e] = (int32_t) (next() % (uint64_t) vocab);
-                const bool do_after = n_extra > 0 && (next() % 2);
-                const int prev_lm = d.last_match(), prev_ls = d.last_source();
-                int pa_m = 0;
-                const int k = do_after ? d.propose_after(extra, n_extra, max_k, out, &pa_m) : d.propose(max_k, out);
-                if (do_after && (d.last_match() != prev_lm || d.last_source() != prev_ls)) { ++bad; continue; }
-                if (k < 0 || k > max_k) { ++bad; continue; }
-                if (d.size() != hist.size()) { ++bad; continue; }
-                if (k == 0) continue;
-                ++proposals;
-                const int m = do_after ? pa_m : d.last_match();
-                if (m < min_m) { ++bad; continue; }
-                bool oob = false;
-                for (int t = 0; t < k; ++t) if (out[t] < 0 || out[t] >= vocab) oob = true;
-                if (oob) { ++bad; continue; }
-                // the same query through propose() on the history (no extra tokens) must agree with the invariant too
-                bool found = false;
-                for (size_t p = 0; p + 1 < hist.size() + (size_t) n_extra && !found; ++p) {
-                    // candidate continuation hist[p+1 ..] after a suffix of length m that ends at p
-                    bool match = true;
-                    for (int t = 0; t < k && match; ++t) {
-                        const size_t at = p + 1 + (size_t) t;
-                        const int32_t v = at < hist.size() ? hist[at] : (at - hist.size() < (size_t) n_extra ? extra[at - hist.size()] : -1);
-                        match = v == out[t];
+        // 134: randomized soundness under BOTH v3=false and v3=true
+        for (int v3_mode = 0; v3_mode < 2; ++v3_mode) {
+            uint64_t rng = 0x243F6A8885A308D3ull ^ (uint64_t) v3_mode * 0x9E3779B97F4A7C15ull;
+            auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+            long proposals = 0, bad = 0;
+            for (int round = 0; round < 200; ++round) {
+                const int vocab = 2 + (int) (next() % 6), min_m = 3 + (int) (next() % 3);
+                const size_t cap = 8 + (size_t) (next() % 200);   // often far below the history: the table fills
+                SuffixDrafter d(min_m, 4 + (int) (next() % 40), cap);
+                d.set_v3(v3_mode != 0);
+                std::vector<int32_t> hist;
+                for (int step = 0; step < 300; ++step) {
+                    if (step == 150 && (next() % 4) == 0) {
+                        d.reset();
+                        hist.clear();
                     }
-                    found = match;
+                    const int burst = 1 + (int) (next() % 3);
+                    for (int b = 0; b < burst; ++b) {
+                        const int32_t t = hist.size() > 8 && (next() % 3) == 0 ? hist[hist.size() - 1 - (size_t) (next() % 8)]
+                                                                               : (int32_t) (next() % (uint64_t) vocab);
+                        hist.push_back(t);
+                        d.append(t);
+                    }
+                    const int max_k = 1 + (int) (next() % 8);
+                    int32_t out[16] = {};
+                    int32_t extra[3] = {};
+                    const int n_extra = (int) (next() % 4);
+                    for (int e = 0; e < n_extra; ++e) extra[e] = (int32_t) (next() % (uint64_t) vocab);
+                    const bool do_after = n_extra > 0 && (next() % 2);
+                    const int prev_lm = d.last_match(), prev_ls = d.last_source();
+                    int pa_m = 0;
+                    const int k = do_after ? d.propose_after(extra, n_extra, max_k, out, &pa_m) : d.propose(max_k, out);
+                    if (do_after && (d.last_match() != prev_lm || d.last_source() != prev_ls)) { ++bad; continue; }
+                    if (k < 0 || k > max_k) { ++bad; continue; }
+                    if (d.size() != hist.size()) { ++bad; continue; }
+                    if (k == 0) continue;
+                    ++proposals;
+                    const int m = do_after ? pa_m : d.last_match();
+                    if (m < min_m) { ++bad; continue; }
+                    bool oob = false;
+                    for (int t = 0; t < k; ++t) if (out[t] < 0 || out[t] >= vocab) oob = true;
+                    if (oob) { ++bad; continue; }
+                    if (!do_after) d.observe(k, (int) (next() % (uint64_t) (k + 1)));
+                    // the same query through propose() on the history (no extra tokens) must agree with the invariant too
+                    bool found = false;
+                    for (size_t p = 0; p + 1 < hist.size() + (size_t) n_extra && !found; ++p) {
+                        bool match = true;
+                        for (int t = 0; t < k && match; ++t) {
+                            const size_t at = p + 1 + (size_t) t;
+                            const int32_t v = at < hist.size() ? hist[at] : (at - hist.size() < (size_t) n_extra ? extra[at - hist.size()] : -1);
+                            match = v == out[t];
+                        }
+                        found = match;
+                    }
+                    if (!found) ++bad;
                 }
-                if (!found) ++bad;
             }
+            check(bad == 0, v3_mode ? "randomized v3 proposals are real continuations within bounds"
+                                    : "randomized proposals are real continuations within bounds");
+            check(proposals > 1000, v3_mode ? "randomized v3 test exercised proposals"
+                                            : "randomized test exercised proposals");
         }
-        check(bad == 0, "randomized proposals are real continuations within bounds");
-        check(proposals > 1000, "randomized test exercised proposals");
     }
     {   // 10. shadow_json_escape exactness
         const std::string raw = std::string("a\"b\\c\nd\re\tf") + std::string(1, '\x01') + std::string(1, '\x1f');
@@ -638,6 +648,242 @@ void unit_tests() {
                   pout[8] == D0 + 1 && pout[9] == D0 + 0 && pout[10] == D0 + 3,
                   "B5 numeric_progression_draft handles mid-number zero-padded IDs");
         }
+
+        // 12. Stage 3A (opt-in v3) unit & adversarial tests
+        {
+            // 12a. Forward-cursor proximity re-lock (+16 bonus, nearest tie-break, true last_match, partial-accept retention)
+            SuffixDrafter d(3, 32, 4096);
+            d.set_v3(true);
+            std::vector<int32_t> doc;
+            // Anchor stretch [10..17], edit hunk gap [900..904], then local resume [100,101,102,103] -> [777,778,779]
+            for (int i = 0; i < 8; ++i) doc.push_back(10 + i);
+            for (int i = 0; i < 5; ++i) doc.push_back(900 + i);
+            doc.insert(doc.end(), {100, 101, 102, 103, 777, 778, 779});
+            // Padding > 600 tokens away so distant decoy sits outside [cursor, cursor+512]
+            for (int i = 0; i < 650; ++i) doc.push_back(2000 + i);
+            // Distant decoy with LONGER 6-token match [98,99,100,101,102,103] -> [888,889,890]
+            doc.insert(doc.end(), {98, 99, 100, 101, 102, 103, 888, 889, 890});
+            d.append(doc.data(), doc.size());
+            // Establish confirmed cursor at [10..17] (8-token match)
+            const int32_t anchor[] = {10, 11, 12, 13, 14, 15, 16, 17};
+            d.append(anchor, 8);
+            int32_t out[16] = {};
+            const int k0 = d.propose(8, out);
+            check(k0 >= 4 && out[0] == 900, "Stage 3A cursor establishes on anchor");
+            d.observe(k0, 2);   // partial accept of 2 tokens (cooldown=0 retention)
+            d.append(900); d.append(901);
+            // Now emit new edited tokens ending with [98,99,100,101,102,103]: local resume [100..103] has len=4 (+16=20)
+            // vs distant decoy len=6 -> Stage 3A MUST re-lock onto local [777,778,779] and report TRUE last_match==4!
+            const int32_t edited[] = {98, 99, 100, 101, 102, 103};
+            d.append(edited, 6);
+            const int k1 = d.propose(3, out);
+            check(k1 == 3 && out[0] == 777 && out[1] == 778 && out[2] == 779,
+                  "Stage 3A proximity re-lock prefers [cursor, cursor+512] over distant longer decoy");
+            check(d.last_match() == 4, "Stage 3A reports true match length (4), never inflated by +16 bonus");
+        }
+        {
+            // 12b. Yield-based SilenceTracker closes 1-token boilerplate loophole when v3=true (unchanged when v3=false)
+            auto run_loophole = [&](bool v3_on, int prop_k, int acc_k) -> bool {
+                ToyCodec tc;
+                const std::string code = "int compute_val(int x) {\n  int y = x + 1;\n  return y;\n}\n";
+                std::vector<int32_t> prompt, esc_toks;
+                tc.encode_str(code, prompt);
+                tc.encode_str("{\"content\": \"" + strata::spec::shadow_json_escape(code), esc_toks);
+                SuffixDrafter d(3, 32, 1024);
+                d.set_v3(v3_on);
+                d.set_shadow_codec(tc.api());
+                d.append(prompt.data(), prompt.size());
+                d.set_prompt_len(prompt.size());
+                for (int32_t t : esc_toks) {
+                    d.append(t);
+                    if (tc.vocab[(size_t) t] == "\\n") break;
+                }
+                int32_t out[64];
+                for (int r = 0; r < 8; ++r) {
+                    const int k = d.propose(8, out);
+                    if (k <= 0 || d.last_source() != 3) return false;
+                    d.observe(prop_k, acc_k);
+                }
+                (void) d.propose(8, out);
+                return d.last_source() != 3;   // true iff silenced after 8 rounds
+            };
+            check(!run_loophole(false, 63, 1), "v2 baseline: 1/63 accept does not silence (unchanged default)");
+            check(run_loophole(true, 63, 1), "Stage 3A yield SilenceTracker silences 1/63 boilerplate loophole");
+            check(!run_loophole(true, 2, 1), "Stage 3A yield SilenceTracker keeps 1/2 (50% yield >= 25%) active");
+            check(!run_loophole(true, 63, 3), "Stage 3A yield SilenceTracker keeps 3/63 (mean 3.0 >= 2.0) active");
+        }
+        {
+            // 12c. ShadowSam longest-continuation endpos vs rightmost EOF occurrence
+            ToyCodec tc;
+            // "alpha\nbeta\ngamma" appears early with long continuation AND near EOF with only 1 token left
+            const std::string src = "hdr\nalpha\nbeta\ngamma c1 c2 c3 c4 c5 c6 c7 c8\nfiller\nalpha\nbeta\ngamma z";
+            std::vector<int32_t> p, rep;
+            tc.encode_str(src, p);
+            tc.encode_str("{\"content\": \"X alpha\\nbeta\\ngamma", rep);
+            SuffixDrafter d_v2(3, 32, 1024), d_v3(3, 32, 1024);
+            d_v2.set_v3(false); d_v3.set_v3(true);
+            d_v2.set_shadow_codec(tc.api()); d_v3.set_shadow_codec(tc.api());
+            d_v2.append(p.data(), p.size()); d_v2.set_prompt_len(p.size()); d_v2.append(rep.data(), rep.size());
+            d_v3.append(p.data(), p.size()); d_v3.set_prompt_len(p.size()); d_v3.append(rep.data(), rep.size());
+            int32_t o2[32] = {}, o3[32] = {};
+            const int k2 = d_v2.propose(16, o2);
+            const int k3 = d_v3.propose(16, o3);
+            check(k2 == 2 && k3 >= 10 && d_v3.last_source() == 3,
+                  "Stage 3A ShadowSam longest-continuation endpos avoids truncated EOF occurrence");
+        }
+        {
+            // 12d. Monotonic line-number stripping: positive formats + adversarial negative controls
+            std::string stripped;
+            check(strata::spec::shadow_strip_line_numbers("1: int a = 1;\n2: int b = 2;\n3: int c = 3;\n4: int d = 4;\n5: return a;\n", stripped) &&
+                  stripped == "int a = 1;\nint b = 2;\nint c = 3;\nint d = 4;\nreturn a;\n",
+                  "Stage 3A strips >=5 contiguous monotonic ':' line numbers");
+            check(strata::spec::shadow_strip_line_numbers("   10\xE2\x86\x92  fn a()\n   11\xE2\x86\x92  fn b()\n   12\xE2\x86\x92  fn c()\n   13\xE2\x86\x92  fn d()\n   14\xE2\x86\x92  fn e()\n", stripped) &&
+                  stripped == "  fn a()\n  fn b()\n  fn c()\n  fn d()\n  fn e()\n",
+                  "Stage 3A strips '→' line numbers while preserving code indentation");
+            check(!strata::spec::shadow_strip_line_numbers("1: a\n2: b\n3: c\n4: d\n", stripped),
+                  "Stage 3A rejects <5 consecutive lines");
+            check(!strata::spec::shadow_strip_line_numbers("  8080: 80\n  8081: 81\n  8082: 82\n  8083: 83\n  8084: 84\n  8085: 85\n", stripped),
+                  "Stage 3A NEVER strips YAML port maps (8080: 80..8085: 85)");
+            check(!strata::spec::shadow_strip_line_numbers("12:34\n13:34\n14:34\n15:34\n16:34\n", stripped),
+                  "Stage 3A NEVER strips timestamps (12:34..16:34)");
+            check(!strata::spec::shadow_strip_line_numbers("case 10: break;\ncase 11: break;\ncase 12: break;\ncase 13: break;\ncase 14: break;\n", stripped),
+                  "Stage 3A NEVER strips C switch cases");
+            check(!strata::spec::shadow_strip_line_numbers("1. first item\n2. second item\n3. third item\n4. fourth item\n5. fifth item\n", stripped),
+                  "Stage 3A NEVER strips numbered Markdown lists");
+        }
+        {
+            // 12e. <think> reply shadow recovers brand-new code drafted in <think> into JSON tool call
+            ToyCodec tc;
+            std::vector<int32_t> p, rep;
+            tc.encode_str("Write helper_fn in Python.", p);
+            const std::string body = "def helper_fn(x):\n  total = x + 10\n  return total\n";
+            tc.encode_str("<think>\n" + body + "</think>\n{\"content\": \"def helper_fn(x):\\n  ", rep);
+            SuffixDrafter d(3, 32, 2048);
+            d.set_v3(true);
+            d.set_shadow_codec(tc.api());
+            d.append(p.data(), p.size());
+            d.set_prompt_len(p.size());
+            d.append(rep.data(), rep.size());
+            int32_t out[32] = {};
+            const int k = d.propose(16, out);
+            check(k >= 4 && d.last_source() == 3,
+                  "Stage 3A <think> reply shadow recovers brand-new code into JSON tool call");
+
+            // Also verify code drafted AFTER </think> before a later JSON tool call is captured (std::max end)
+            std::vector<int32_t> rep2;
+            const std::string after_think = "def post_think_helper(v):\n  scaled = v * 42\n  return scaled\n";
+            tc.encode_str("<think>\nQuick plan: write helper.\n</think>\nDraft:\n" + after_think +
+                          "{\"content\": \"def post_think_helper(v):\\n  ", rep2);
+            SuffixDrafter d2(3, 32, 2048);
+            d2.set_v3(true);
+            d2.set_shadow_codec(tc.api());
+            d2.append(p.data(), p.size());
+            d2.set_prompt_len(p.size());
+            d2.append(rep2.data(), rep2.size());
+            int32_t out2[32] = {};
+            const int k2 = d2.propose(16, out2);
+            check(k2 >= 4 && d2.last_source() == 3,
+                  "Stage 3A reply shadow captures post-</think> code before later JSON tool call");
+        }
+        {
+            // 12f. Full GPT-2 byte-level BPE piece decoding for '→' (âĨĴ = \xC3\xA2\xC4\xA8\xC4\xB4) in LineNumPieceScanner
+            struct Gpt2ArrowCodec {
+                std::vector<std::string> id_to_raw;
+                std::vector<std::string> id_to_bpe;
+                std::unordered_map<std::string, int32_t> raw_to_id;
+                static std::string bpe_of(const std::string& raw) {
+                    bool kept[256]{};
+                    uint32_t cp_of[256]{};
+                    for (int b = 0x21; b <= 0x7E; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+                    for (int b = 0xA1; b <= 0xAC; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+                    for (int b = 0xAE; b <= 0xFF; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+                    int extra = 0;
+                    for (int b = 0; b < 256; ++b) if (!kept[b]) cp_of[b] = (uint32_t) (256 + extra++);
+                    std::string s;
+                    for (unsigned char c : raw) {
+                        const uint32_t cp = cp_of[c];
+                        if (cp < 0x80u) s.push_back((char) cp);
+                        else {
+                            s.push_back((char) (0xC0u | (cp >> 6)));
+                            s.push_back((char) (0x80u | (cp & 0x3Fu)));
+                        }
+                    }
+                    return s;
+                }
+                int32_t intern(const std::string& raw) {
+                    auto it = raw_to_id.find(raw);
+                    if (it != raw_to_id.end()) return it->second;
+                    const int32_t id = (int32_t) id_to_raw.size();
+                    id_to_raw.push_back(raw);
+                    id_to_bpe.push_back(bpe_of(raw));
+                    raw_to_id.emplace(raw, id);
+                    return id;
+                }
+                void encode_str(const std::string& s, std::vector<int32_t>& out) {
+                    out.clear();
+                    for (size_t i = 0; i < s.size();) {
+                        if (i + 3 <= s.size() && (uint8_t) s[i] == 0xE2u && (uint8_t) s[i + 1] == 0x86u && (uint8_t) s[i + 2] == 0x92u) {
+                            // Split UTF-8 '→' across two GPT-2 tokens (\xC3\xA2 and \xC4\xA8\xC4\xB4) to test cross-token reassembly too
+                            out.push_back(intern(s.substr(i, 1)));
+                            out.push_back(intern(s.substr(i + 1, 2)));
+                            i += 3;
+                        } else {
+                            out.push_back(intern(s.substr(i, 1)));
+                            ++i;
+                        }
+                    }
+                }
+                strata::spec::ShadowCodec api() {
+                    strata::spec::ShadowCodec c;
+                    c.ctx = this;
+                    c.piece = [](void* ctx, int32_t id, const char** d, size_t* l) -> bool {
+                        auto* g = static_cast<Gpt2ArrowCodec*>(ctx);
+                        if (id < 0 || (size_t) id >= g->id_to_bpe.size()) return false;
+                        *d = g->id_to_bpe[(size_t) id].data();
+                        *l = g->id_to_bpe[(size_t) id].size();
+                        return true;
+                    };
+                    c.decode = [](void* ctx, const int32_t* ids, size_t n, std::string& out) -> bool {
+                        auto* g = static_cast<Gpt2ArrowCodec*>(ctx);
+                        out.clear();
+                        for (size_t i = 0; i < n; ++i) out.append(g->id_to_raw[(size_t) ids[i]]);
+                        return true;
+                    };
+                    c.encode = [](void* ctx, const char* data, size_t len, std::vector<int32_t>& out) -> bool {
+                        static_cast<Gpt2ArrowCodec*>(ctx)->encode_str(std::string(data, len), out);
+                        return true;
+                    };
+                    return c;
+                }
+            } gc;
+            check(Gpt2ArrowCodec::bpe_of("\xE2\x86\x92") == "\xC3\xA2\xC4\xA8\xC4\xB4",
+                  "GPT-2 bytes_to_unicode encodes UTF-8 arrow as exact âĨĴ sequence");
+            const std::string prompt_arrow =
+                "   1\xE2\x86\x92""def compute_alpha(x):\n"
+                "   2\xE2\x86\x92""    val = x + 1\n"
+                "   3\xE2\x86\x92""    out = val * 3\n"
+                "   4\xE2\x86\x92""    res = out - 2\n"
+                "   5\xE2\x86\x92""    return res\n";
+            const std::string reply_prefix = "def compute_alpha(x):\n    val = x + 1\n    out = ";
+            const std::string expect_cont  = "val * 3\n    res = out - 2\n    return res\n";
+            std::vector<int32_t> p_ids, r_ids, e_ids;
+            gc.encode_str(prompt_arrow, p_ids);
+            gc.encode_str(reply_prefix, r_ids);
+            gc.encode_str(expect_cont, e_ids);
+            SuffixDrafter d(3, 64, 2048);
+            d.set_v3(true);
+            d.set_shadow_codec(gc.api());
+            d.append(p_ids.data(), p_ids.size());
+            d.set_prompt_len(p_ids.size());
+            d.append(r_ids.data(), r_ids.size());
+            int32_t out[64] = {};
+            const int k = d.propose(32, out);
+            bool exact = (k >= 16 && d.last_source() == 5);
+            for (int i = 0; exact && i < std::min<int>(k, (int) e_ids.size()); ++i) {
+                if (out[i] != e_ids[(size_t) i]) exact = false;
+            }
+            check(exact, "Stage 3A LineNumPieceScanner decodes GPT-2 âĨĴ arrow pieces and triggers line_sam");
+        }
     }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
@@ -653,14 +899,29 @@ struct EvalBpeCodec {
     int64_t encode_calls = 0;
 
     static std::string to_gpt2_piece(const std::string& raw) {
+        static uint32_t cp_of[256]{};
+        static bool init = false;
+        if (!init) {
+            bool kept[256]{};
+            for (int b = 0x21; b <= 0x7E; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+            for (int b = 0xA1; b <= 0xAC; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+            for (int b = 0xAE; b <= 0xFF; ++b) { kept[b] = true; cp_of[b] = (uint32_t) b; }
+            int extra = 0;
+            for (int b = 0; b < 256; ++b) {
+                if (!kept[b]) cp_of[b] = (uint32_t) (256 + extra++);
+            }
+            init = true;
+        }
         std::string out;
         out.reserve(raw.size() * 2);
         for (unsigned char c : raw) {
-            if (c == ' ') { out.push_back('\xC4'); out.push_back('\xA0'); }
-            else if (c == '\n') { out.push_back('\xC4'); out.push_back('\x8A'); }
-            else if (c == '\t') { out.push_back('\xC4'); out.push_back('\x89'); }
-            else if (c == '\r') { out.push_back('\xC4'); out.push_back('\x8D'); }
-            else { out.push_back((char) c); }
+            const uint32_t cp = cp_of[c];
+            if (cp < 0x80u) {
+                out.push_back((char) cp);
+            } else {
+                out.push_back((char) (0xC0u | (cp >> 6)));
+                out.push_back((char) (0x80u | (cp & 0x3Fu)));
+            }
         }
         return out;
     }
