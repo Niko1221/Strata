@@ -4884,6 +4884,120 @@ static bool hc_q8_sm80_fast() {
 #endif
 }
 
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+// Opt-in 0-ULP decoupled Q8_0 HC up path (STRATA_HC_Q8_UP_FAST=1 with 4-CTA DSM cluster, =2 without cluster).
+// Pairs exact-FP32 launch_down_fast_pfs<T> (stacks automatically with STRATA_GR_DOWN_NOSPILL=1) with
+// gr_up_q8_tc_q4_fast_kernel (FROM_MID=false at T=1, gr_mid + FROM_MID=true at T>=2).
+static int hc_q8_up_fast_mode() {
+    if constexpr (N != 2048 || HC != 4 || LR != 256) return 0;
+    if (!strata::core::q4_opt_enabled()) return 0;
+    const char* v = std::getenv("STRATA_HC_Q8_UP_FAST");
+    if (v == nullptr || v[0] == '\0') return 0;
+    const int x = std::atoi(v);
+    return x > 0 ? x : 0;
+}
+
+static bool hc_q8_up_fast_sm80_ok() {
+    static std::atomic<int> bin_ok[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cur = bin_ok[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        cudaFuncAttributes fa{};
+        const bool ok = cudaFuncGetAttributes(&fa, gr_up_q8_tc_q4_fast_kernel<1, false, false>) == cudaSuccess &&
+                        fa.binaryVersion >= 80 && fa.ptxVersion >= 80;
+        if (!ok) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+        cur = ok ? 1 : -1;
+        bin_ok[dev].store(cur, std::memory_order_release);
+    }
+    return cur > 0;
+}
+
+template <int T, bool FROM_MID>
+static bool hc_q8_up_fast_cluster_ok() {
+    static std::atomic<int> ok[64]{};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    int cur = ok[dev].load(std::memory_order_acquire);
+    if (cur == 0) {
+        cudaStreamCaptureMode prev_mode = cudaStreamCaptureModeRelaxed;
+        const bool swapped = (cudaThreadExchangeStreamCaptureMode(&prev_mode) == cudaSuccess);
+        int major = 0, clusters = 0;
+        cudaFuncAttributes fa{};
+        cudaLaunchConfig_t probe{};
+        cudaLaunchAttribute pat[1];
+        pat[0].id = cudaLaunchAttributeClusterDimension;
+        pat[0].val.clusterDim.x = 4;
+        pat[0].val.clusterDim.y = 1;
+        pat[0].val.clusterDim.z = 1;
+        probe.gridDim = dim3(UP8_BLOCKS, 1, 1);
+        probe.blockDim = dim3(THREADS, 1, 1);
+        probe.dynamicSmemBytes = 0;
+        probe.attrs = pat;
+        probe.numAttrs = 1;
+        const bool good = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          strata::cc_major_of(major) >= 9 &&
+                          cudaFuncGetAttributes(&fa, gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>) == cudaSuccess &&
+                          fa.ptxVersion >= 90 && fa.binaryVersion >= 90 &&
+                          cudaOccupancyMaxActiveClusters(&clusters, gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>,
+                                                         &probe) == cudaSuccess &&
+                          clusters >= 1;
+        if (!good) (void) cudaGetLastError();
+        if (swapped) (void) cudaThreadExchangeStreamCaptureMode(&prev_mode);
+        cur = good ? 1 : -1;
+        ok[dev].store(cur, std::memory_order_release);
+    }
+    return cur > 0;
+}
+
+template <int T, bool FROM_MID>
+static void launch_hc_q8_up_fast(const GrMulti& m, const float* part, const float* ssg, cudaStream_t st,
+                                 bool use_cluster) {
+    if (use_cluster && m.a[0].q8_mixed != nullptr && (UP8_BLOCKS % 4 == 0) &&
+        hc_q8_up_fast_cluster_ok<T, FROM_MID>()) {
+        cudaLaunchConfig_t cfg{};
+        cudaLaunchAttribute at[2];
+        int n_attr = 0;
+        at[n_attr].id = cudaLaunchAttributeClusterDimension;
+        at[n_attr].val.clusterDim.x = 4;
+        at[n_attr].val.clusterDim.y = 1;
+        at[n_attr].val.clusterDim.z = 1;
+        ++n_attr;
+        if constexpr (FROM_MID) {
+            if (pdl_scope() && pdl_launch_ok((const void*) gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>, st)) {
+                at[n_attr].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+                at[n_attr].val.programmaticStreamSerializationAllowed = 1;
+                ++n_attr;
+            }
+        }
+        cfg.gridDim = dim3(UP8_BLOCKS, 1, 1);
+        cfg.blockDim = dim3(THREADS, 1, 1);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = st;
+        cfg.attrs = at;
+        cfg.numAttrs = n_attr;
+        if (cudaLaunchKernelEx(&cfg, gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, true>, m, part, ssg) == cudaSuccess) {
+            return;
+        }
+        (void) cudaGetLastError();
+    }
+    if constexpr (FROM_MID) {
+        launch_pdl(gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, false>, dim3(UP8_BLOCKS), dim3(THREADS), 0, st, m, part, ssg);
+    } else {
+        gr_up_q8_tc_q4_fast_kernel<T, FROM_MID, false><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
+    }
+}
+#endif
+
 static int hc_q8_bf16tc_mode() {
 #if defined(__HIPCC__)
     return 0;
@@ -5013,6 +5127,23 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
             launch_down_fast_pfs<T>(m, part, ssg, st);
         }
         if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+#if defined(STRATA_Q4_OPT) && !defined(__HIPCC__)
+        if constexpr (N == 2048 && HC == 4 && LR == 256) {
+            const int up_fast = hc_q8_up_fast_mode();
+            if (up_fast > 0 && hc_q8_up_fast_sm80_ok() &&
+                (reinterpret_cast<uintptr_t>(ssg) & 15u) == 0 &&
+                (reinterpret_cast<uintptr_t>(m.a[0].q8_up) & 15u) == 0) {
+                const bool use_cl = (up_fast == 1);
+                if constexpr (T == 1) {
+                    launch_hc_q8_up_fast<1, false>(m, part, ssg, st, use_cl);
+                } else {
+                    gr_mid_q8_tc_q4_fast_kernel<T><<<T, THREADS, 0, st>>>(m, part, ssg);
+                    launch_hc_q8_up_fast<T, true>(m, part, ssg, st, use_cl);
+                }
+                return;
+            }
+        }
+#endif
         gr_up_q8_tc_kernel<T><<<UP8_BLOCKS, THREADS, 0, st>>>(m, part, ssg);
         return;
     }

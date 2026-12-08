@@ -3550,6 +3550,30 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 #endif
             try {
+#ifdef STRATA_Q4_OPT
+                bool router_fused_done = false;
+                if (NE == 256 && K == 8 && N == 2048 && (n == 1 || (n >= 5 && n <= 8)) &&
+                    router_gemv_and_plan_256x8_enabled()) {
+                    const bool want_plan = ar_on() && !rs_on_ && hits_.d_res != nullptr && route_and_plan_256x8_supported();
+                    const uint16_t* w_aux_ptr = (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
+                                                    ? (const uint16_t*) w_sgi->data
+                                                    : nullptr;
+                    int32_t* pl_slot = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+                    uint32_t* rf_ctr = reinterpret_cast<uint32_t*>(pl_slot + plan_i32_);
+                    router_fused_done = router_gemv_and_plan_256x8(
+                        mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE,
+                        w_aux_ptr, w_aux_ptr ? (sh_g_ + tb) : nullptr, 1,
+                        ids_ + tb * K, w_ + tb * K, n, want_plan,
+                        want_plan ? (hits_.d_res + l * g.n_expert) : nullptr,
+                        hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                        pl_slot, (long long) max_t_ * K, m_plan_err_, rf_ctr, cs);
+                    if (router_fused_done) {
+                        sg_ready = (w_aux_ptr != nullptr);
+                        plan_fused = want_plan;
+                    }
+                }
+                if (!router_fused_done) {
+#endif
                 if (w_sgi != nullptr && w_sgi->kind == WeightKind::Bf16InF32 && w_sgi->data != nullptr)
                     sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
                                                              logits_ + tb * NE, NE, N, NE, n,
@@ -3576,6 +3600,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else
 #endif
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+#ifdef STRATA_Q4_OPT
+                }
+#endif
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else if (dec_batch && route_window_on()) {
             // a router the native one does not take (it is 512 x 10 only: the Coder's 256 experts) for the whole
