@@ -81,14 +81,17 @@ public:
     /// Mark where the prompt ends and the reply begins (cue scanning inspects only indices >= prompt_len).
     void set_prompt_len(size_t prompt_len);
     /// Feed verification outcome for the last proposal into per-shadow silence trackers.
-    void observe(int proposed, int accepted);
+    /// `source_override >= 0` attributes to that specific source (useful for pipelined windows).
+    void observe(int proposed, int accepted, int source_override = -1);
 
     /// Write up to `max_k` proposed next tokens to `out`; returns how many (0 = no match of at least min_match).
     int propose(int max_k, int32_t* out);
 
     /// --lookup-chain: as propose(), for the history followed by `extra` (the draft head's proposal for the next
-    /// tokens), so the lookup continues where those drafts end.
-    int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out);
+    /// tokens), so the lookup continues where those drafts end. Preserves committed cursor, last_match/last_source,
+    /// cue scanners and silence trackers; pass `match_out` / `src_out` to read this probe's match length / source.
+    int propose_after(const int32_t* extra, int n_extra, int max_k, int32_t* out,
+                      int* match_out = nullptr, int* src_out = nullptr);
 
     /// Length of the match behind the last proposal (0 if none); a numeric proposal reports max_match.
     int last_match() const { return last_match_; }
@@ -110,7 +113,7 @@ private:
     uint64_t key6_at(size_t end) const;
     int propose_plain(int max_k, int32_t* out);
     int propose_consensus(int max_k, int32_t* out);
-    int propose_impl(size_t committed_len, int max_k, int32_t* out);
+    int propose_impl(size_t committed_len, int max_k, int32_t* out, bool tick_silence);
 
     int min_match_, max_match_;
     bool v2_ = true;                  // the #8211 index (v2_default() when made)
