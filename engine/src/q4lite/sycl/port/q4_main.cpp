@@ -589,6 +589,10 @@ int main(int argc, char** argv) {
             o.max_ctx = target_max_ctx;
         }
     }
+    if (!o.bench_ctx_csv.empty()) {
+        const std::vector<int> bctxs = parse_ids(o.bench_ctx_csv);
+        if (!bctxs.empty()) target_max_ctx = std::max(target_max_ctx, *std::max_element(bctxs.begin(), bctxs.end()) + o.bench_gen + 64);
+    }
 
     const uint64_t auto_reserve_b = calc_runtime_need(target_max_ctx);
     const uint64_t reserve_b = o.vram_reserve_set

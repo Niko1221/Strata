@@ -425,7 +425,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
                 }
-            } else if (last && greedy_plain) {
+            } else if (last && greedy_plain && n <= 16) {
                 if (!E.forward_top1(q.ids.data() + done, n, top1_buf, err)) {
                     proto("ERR forward: %s", err.c_str());
                     return 1;
@@ -487,7 +487,7 @@ inline int q4_serve(Q4Engine& E, const ServeCfg& cfg) {
 
         if (limit > 0) {
             int first_tok = -1;
-            if (greedy_plain && !mm_req) {
+            if (greedy_plain && !mm_req && first_greedy_tok >= 0) {
                 first_tok = first_greedy_tok;
             } else {
                 if (lg.size() < static_cast<size_t>(V) || !finite_row(lg.data(), V)) {

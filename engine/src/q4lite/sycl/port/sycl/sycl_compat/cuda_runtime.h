@@ -262,12 +262,15 @@ inline cudaError_t cudaMemGetInfo(size_t* free_b, size_t* total_b) {
     return strata::sy::guard([&] {
         auto& ds = strata::sy::dev_state();
         const size_t total = ds.dev.get_info<sycl::info::device::global_mem_size>();
-        size_t fr = 0;
-        bool ok = false;
+        const size_t used = ds.allocated.load();
+        const size_t ledger_free = total > used ? total - used : 0;
+        size_t fr = ledger_free;
         if (ds.dev.has(sycl::aspect::ext_intel_free_memory)) {
-            try { fr = ds.dev.get_info<sycl::ext::intel::info::device::free_memory>(); ok = fr > 0; } catch (...) {}
+            try {
+                const size_t drv_fr = ds.dev.get_info<sycl::ext::intel::info::device::free_memory>();
+                if (drv_fr > 0) fr = std::min(drv_fr, ledger_free);
+            } catch (...) {}
         }
-        if (!ok) { const size_t used = ds.allocated.load(); fr = total > used ? total - used : 0; }
         if (free_b) *free_b = fr;
         if (total_b) *total_b = total;
     });

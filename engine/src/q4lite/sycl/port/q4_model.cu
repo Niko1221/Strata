@@ -513,6 +513,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
 
         std::vector<uint8_t*> host_dst(n, nullptr);
         std::vector<uint8_t*> dev_dst(n, nullptr);
+        std::vector<int> vram_chunk_id(n, -1);
         for (size_t idx = 0; idx < n; ++idx) {
             const uint32_t k = by_file[idx];
             const size_t eb = align_up(static_cast<size_t>(experts[k].body_bytes), 64);
@@ -532,6 +533,7 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                 }
                 if (in_vram[k]) {
                     dev_dst[k] = cur_vchunk + cur_voff;
+                    vram_chunk_id[k] = static_cast<int>(sec4_chunks_.size()) - 1;
                     slabs[k] = dev_dst[k];
                     cur_voff += eb;
                     expert_vram_bytes += experts[k].body_bytes;
@@ -588,10 +590,11 @@ bool GpuModel::load(const Q4File& f, const LoadOptions& opt, std::string& err) {
                     uint8_t* dst0 = dev_dst[k];
                     uint8_t* expected_next = dst0 + align_up(len0, 64);
                     if (align_up(len0, 64) == len0) {
+                        const int cid0 = vram_chunk_id[k];
                         while (b < i1) {
                             const uint32_t kb = by_file[b];
                             const size_t lb = static_cast<size_t>(experts[kb].body_bytes);
-                            if (!in_vram[kb] || dev_dst[kb] != expected_next || align_up(lb, 64) != lb) break;
+                            if (!in_vram[kb] || vram_chunk_id[kb] != cid0 || dev_dst[kb] != expected_next || align_up(lb, 64) != lb) break;
                             run_src += lb;
                             expected_next += lb;
                             ++b;
