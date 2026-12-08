@@ -202,25 +202,17 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
-      - name: 1. Image with ocloc (derived from the build image)
+      - name: 1. ocloc of the runner host inside the build container (smoke test for bmg-g31)
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
-          IMG3=strata-ci/sycl-u2204:oneapi2026.1-ocloc-v1
-          if ! docker image inspect "$IMG3" >/dev/null 2>&1; then
-            docker image inspect strata-ci/sycl-u2204:oneapi2026.1-v2 >/dev/null
-            docker rm -f strata-ci-img-ocloc >/dev/null 2>&1 || true
-            docker run --name strata-ci-img-ocloc --network host -e http_proxy -e https_proxy -e HTTP_PROXY -e HTTPS_PROXY -e no_proxy -e NO_PROXY \
-              -v /etc/ssl/certs/ca-certificates.crt:/ci-ca.crt:ro -v "$PWD/.github/ci/intel0178/image_ocloc.sh":/image_ocloc.sh:ro strata-ci/sycl-u2204:oneapi2026.1-v2 bash /image_ocloc.sh 2>&1 | tee "$RUNNER_TEMP/r0178a/results/image-ocloc.log" | tail -n 30
-            rc=${PIPESTATUS[0]}
-            if [ "$rc" -ne 0 ]; then docker rm -f strata-ci-img-ocloc >/dev/null 2>&1; echo "OCLOC IMAGE FAILED rc=$rc"; exit 3; fi
-            docker commit strata-ci-img-ocloc "$IMG3" >/dev/null; docker rm strata-ci-img-ocloc >/dev/null
-          fi
-          docker image inspect "$IMG3" --format 'image {{.Id}}'
+          OC=$(readlink -f "$(command -v ocloc)"); echo "host ocloc: $OC"
+          docker run --rm --user "$(id -u):$(id -g)" -v /usr/lib/x86_64-linux-gnu:/host-lib:ro -v "$OC":/host-bin/ocloc:ro -v "$PWD/.github/ci/intel0178/ocloc_wrap.sh":/usr/bin/ocloc:ro strata-ci/sycl-u2204:oneapi2026.1-v2 \
+            bash -c 'printf "__kernel void k(__global int* a){a[get_global_id(0)] = 1;}\n" > /tmp/t.cl; ocloc compile -file /tmp/t.cl -device bmg-g31 -out_dir /tmp/o 2>&1 | tail -n 5; ls /tmp/o | head -3' 2>&1 | tee "$RUNNER_TEMP/r0178a/results/ocloc-smoke.log"
 
       - name: 2. Build the package with AOT=bmg-g31,spir64 (the Windows packager's flag set)
         run: |
-          IMG_OVERRIDE=strata-ci/sycl-u2204:oneapi2026.1-ocloc-v1 AOT=bmg-g31,spir64 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
+          OCLOC_HOST=1 AOT=bmg-g31,spir64 bash .github/ci/intel0178/build_pkg.sh "$PWD" "$RUNNER_TEMP/r0178a/results" "$RUNNER_TEMP/r0178a/pkg"
 
       - name: 3. Verify the AOT package and keep it on the runner
         run: |
