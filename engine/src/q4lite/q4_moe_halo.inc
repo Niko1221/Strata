@@ -9,28 +9,31 @@
 // Included by q4_moe.cu inside its anonymous namespace under #if defined(STRATA_USE_HIP), right after q4_moe_i8_direct.inc.
 
 typedef uint32_t halo_u32_a2_t __attribute__((aligned(2)));
+typedef uint2 halo_u64_a2_t __attribute__((aligned(2)));
+typedef uint4 halo_u128_a2_t __attribute__((aligned(2)));
 
 __device__ __forceinline__ uint32_t halo_ld32_a2(const uint8_t* p) {
     return *reinterpret_cast<const halo_u32_a2_t*>(p);
 }
+__device__ __forceinline__ uint2 halo_ld64_a2(const uint8_t* p) {
+    return *reinterpret_cast<const halo_u64_a2_t*>(p);
+}
+__device__ __forceinline__ uint4 halo_ld128_a2(const uint8_t* p) {
+    return *reinterpret_cast<const halo_u128_a2_t*>(p);
+}
 
 // 16 wire weights of group g (0..3), k-slice j (0..3) directly into a gfx11 Wave32 iu8frag_t.
-// Bit-identical to unpack8<C> + i8_decode8<C>; uses single 32-bit aligned(2) loads for S8_K / S4_K / S6_K.
+// Bit-identical to unpack8<C> + i8_decode8<C>; uses aligned(2) vector loads for S8_K / S4_K / S6_K.
 template <int C>
 __device__ __forceinline__ iu8frag_t halo_wire_afrag(const uint8_t* blk, int g, int j, const uint32_t* s_tab) {
 #if defined(__GFX11__)
     if constexpr (C == 8) {
-        const uint8_t* pl = blk + 6 + g * 64 + j * 16;
-        uint32_t u[4];
-#pragma unroll
-        for (int w = 0; w < 4; ++w) u[w] = halo_ld32_a2(pl + w * 4);
+        const uint4 v = halo_ld128_a2(blk + 6 + g * 64 + j * 16);
         iu8frag_t f;
-        __builtin_memcpy(&f, u, 16);
+        __builtin_memcpy(&f, &v, 16);
         return f;
     } else if constexpr (C == 4) {
-        const uint8_t* pl = blk + 6 + g * 32 + j * 8;
-        const uint32_t p0 = halo_ld32_a2(pl);
-        const uint32_t p1 = halo_ld32_a2(pl + 4);
+        const uint2 p = halo_ld64_a2(blk + 6 + g * 32 + j * 8);
         auto unpack4 = [](uint32_t pk, uint32_t& o0, uint32_t& o1) {
             const uint32_t b0 = pk & 0xFFu, b1 = (pk >> 8) & 0xFFu, b2 = (pk >> 16) & 0xFFu, b3 = (pk >> 24) & 0xFFu;
             const uint32_t w0 = (b0 & 0xFu) | ((b0 >> 4) << 8) | ((b1 & 0xFu) << 16) | ((b1 >> 4) << 24);
@@ -40,16 +43,15 @@ __device__ __forceinline__ iu8frag_t halo_wire_afrag(const uint8_t* blk, int g, 
             o1 = ((w1 << 1) + Kc) ^ 0x80808080u;
         };
         uint32_t u[4];
-        unpack4(p0, u[0], u[1]);
-        unpack4(p1, u[2], u[3]);
+        unpack4(p.x, u[0], u[1]);
+        unpack4(p.y, u[2], u[3]);
         iu8frag_t f;
         __builtin_memcpy(&f, u, 16);
         return f;
     } else if constexpr (C == 6) {
         const uint8_t* pl = blk + 6;
         const int idx0 = g * 64 + j * 16;
-        const uint32_t p0 = halo_ld32_a2(pl + (idx0 >> 1));
-        const uint32_t p1 = halo_ld32_a2(pl + (idx0 >> 1) + 4);
+        const uint2 p = halo_ld64_a2(pl + (idx0 >> 1));
         const uint32_t ph = halo_ld32_a2(pl + 128 + (idx0 >> 2));
         auto unpack6 = [](uint32_t pk, uint32_t h16, uint32_t& o0, uint32_t& o1) {
             const uint32_t b0 = pk & 0xFFu, b1 = (pk >> 8) & 0xFFu, b2 = (pk >> 16) & 0xFFu, b3 = (pk >> 24) & 0xFFu;
@@ -63,8 +65,8 @@ __device__ __forceinline__ iu8frag_t halo_wire_afrag(const uint8_t* blk, int g, 
             o1 = ((w1 << 1) + Kc) ^ 0x80808080u;
         };
         uint32_t u[4];
-        unpack6(p0, ph & 0xFFFFu, u[0], u[1]);
-        unpack6(p1, ph >> 16, u[2], u[3]);
+        unpack6(p.x, ph & 0xFFFFu, u[0], u[1]);
+        unpack6(p.y, ph >> 16, u[2], u[3]);
         iu8frag_t f;
         __builtin_memcpy(&f, u, 16);
         return f;
@@ -80,12 +82,21 @@ template <int C, int NQ, int NS>
 __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restrict__ W, int rows, int K, int N,
                                                           const int8_t* __restrict__ x1, const int8_t* __restrict__ x2,
                                                           const float* __restrict__ xs, float* __restrict__ out,
-                                                          int out_stride, size_t zstride) {
+                                                          int out_stride, size_t zstride, uint16_t* __restrict__ out_h16 = nullptr) {
 #if defined(__GFX11__)
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int row0 = (static_cast<int>(blockIdx.x) * 4 + warp) * 32;
+    // L2 block swizzle (same as k_i8_dir): group kSwizM M-tiles across N so CUs share x1/x2 in L2.
+    constexpr int kSwizM = 4;
+    const int nmb = static_cast<int>(gridDim.x), nnb = static_cast<int>(gridDim.y);
+    const int bid = static_cast<int>(blockIdx.y) * nmb + static_cast<int>(blockIdx.x);
+    const int grp_sz = kSwizM * nnb;
+    const int grp = bid / grp_sz, rem = bid - grp * grp_sz;
+    const int m_in_grp = min(kSwizM, nmb - grp * kSwizM);
+    const int bx = grp * kSwizM + (rem % m_in_grp);
+    const int by = rem / m_in_grp;
+    const int row0 = (bx * 4 + warp) * 32;
     if (row0 >= rows) return;
-    const int tok0 = static_cast<int>(blockIdx.y) * (NQ * 16);
+    const int tok0 = by * (NQ * 16);
     const int ntv = min(NQ, (N - tok0 + 15) >> 4);
     const int nsb = K >> 8, ngr = K >> 6;
     const int per = nsb / static_cast<int>(gridDim.z);
@@ -94,19 +105,14 @@ __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restr
     constexpr int SBB = sb_bytes(C);
     constexpr float kHalfScale = code_signed(C) ? 1.0f : 0.5f;
 
-    const uint8_t* wrow[2];
+    const uint8_t* blk[2];
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
         const int r = row0 + 16 * t + l16;
-        wrow[t] = W + static_cast<size_t>(r < rows ? r : rows - 1) * nsb * SBB;
-    }
-    int trow[NQ];
-#pragma unroll
-    for (int q = 0; q < NQ; ++q) {
-        const int tk = tok0 + 16 * q + l16;
-        trow[q] = tk < N ? tk : N - 1;
+        blk[t] = W + (static_cast<size_t>(r < rows ? r : rows - 1) * nsb + static_cast<size_t>(sb0)) * SBB;
     }
     const int r0_base = lane >> 4;   // gfx11 wmma_row_of(i, lane) == 2 * i + (lane >> 4) (saves 7 VGPRs)
+    const ptrdiff_t x2_delta = NS >= 2 ? (x2 - x1) : 0;
 
     float tot[2][NQ][8];
 #pragma unroll
@@ -117,8 +123,7 @@ __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restr
             for (int i = 0; i < 8; ++i) tot[t][q][i] = 0.0f;
 
 #pragma unroll 1
-    for (int sb = sb0; sb < sb1; ++sb) {
-        const uint8_t* blk[2] = {wrow[0] + static_cast<size_t>(sb) * SBB, wrow[1] + static_cast<size_t>(sb) * SBB};
+    for (int sb = sb0; sb < sb1; ++sb, blk[0] += SBB, blk[1] += SBB) {
         const float Dh[2] = {__half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk[0])))),
                              __half2float(__ushort_as_half(static_cast<unsigned short>(ld16(blk[1]))))};
 #pragma unroll 1
@@ -141,22 +146,36 @@ __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restr
 #pragma unroll
             for (int q = 0; q < NQ; ++q) {
                 if (q < ntv) {
-                    const size_t tr = static_cast<size_t>(trow[q]);
+                    int tk = tok0 + 16 * q + l16;
+                    tk = tk < N ? tk : N - 1;
+                    const size_t tr = static_cast<size_t>(tk);
                     const float isq = xs[tr * ngr + gi];
+                    const int8_t* b1 = x1 + tr * K + gi * 64;
                     iacc_t cg0 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
                     iacc_t cg1 = iacc_t{0, 0, 0, 0, 0, 0, 0, 0};
+                    {
+                        uint4 vb[4];
 #pragma unroll
-                    for (int sl = 0; sl < NS; ++sl) {
-                        if (sl == 1) {
-                            cg0 = cg0 * 254;
-                            cg1 = cg1 * 254;
-                        }
-                        const uint4* bp = reinterpret_cast<const uint4*>((sl == 0 ? x1 : x2) + tr * K + gi * 64);
+                        for (int j = 0; j < 4; ++j) vb[j] = *reinterpret_cast<const uint4*>(b1 + j * 16);
 #pragma unroll
                         for (int j = 0; j < 4; ++j) {
-                            const uint4 vj = bp[j];
                             iu8frag_t bf;
-                            __builtin_memcpy(&bf, &vj, 16);
+                            __builtin_memcpy(&bf, &vb[j], 16);
+                            cg0 = wmma_iu8(af[0][j], bf, cg0);
+                            cg1 = wmma_iu8(af[1][j], bf, cg1);
+                        }
+                    }
+                    if constexpr (NS >= 2) {
+                        cg0 = cg0 * 254;
+                        cg1 = cg1 * 254;
+                        uint4 vb[4];
+                        const int8_t* b2 = b1 + x2_delta;
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) vb[j] = *reinterpret_cast<const uint4*>(b2 + j * 16);
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) {
+                            iu8frag_t bf;
+                            __builtin_memcpy(&bf, &vb[j], 16);
                             cg0 = wmma_iu8(af[0][j], bf, cg0);
                             cg1 = wmma_iu8(af[1][j], bf, cg1);
                         }
@@ -172,34 +191,45 @@ __global__ void __launch_bounds__(128) k_i8_dir_wire_halo(const uint8_t* __restr
     }
 
     out += static_cast<size_t>(blockIdx.z) * zstride;
+    // Coalesced epilogue store: transpose each 16-token x 32-row tile through LDS (bank-conflict-free stride 33)
+    // so lanes 0..31 write 32 contiguous rows (128 B cache line) per token instead of 16 strided 4-byte scatters.
+    __shared__ float sout[4][16][33];
+    const int out_r = row0 + lane;
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
-        const int tk = tok0 + 16 * q + l16;
-        if (q < ntv && tk < N) {
+        if (q < ntv) {
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int r = row0 + 16 * t + (2 * i + r0_base);
-                    if (r < rows) out[static_cast<size_t>(tk) * out_stride + r] = tot[t][q][i];
+                    sout[warp][l16][16 * t + (2 * i + r0_base)] = tot[t][q][i];
                 }
+            __builtin_amdgcn_wave_barrier();
+            if (out_r < rows) {
+                const int t_end = min(16, N - (tok0 + 16 * q));
+                for (int ti = 0; ti < t_end; ++ti) {
+                    if (out_h16) out_h16[static_cast<size_t>(tok0 + 16 * q + ti) * out_stride + out_r] = __half_as_ushort(__float2half_rn(sout[warp][ti][lane]));
+                    else out[static_cast<size_t>(tok0 + 16 * q + ti) * out_stride + out_r] = sout[warp][ti][lane];
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
         }
     }
 #endif
 }
 
 template <int C, int NQ, int NS>
-void halo_dir_wire_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
+void halo_dir_wire_run(const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s, uint16_t* out_h16 = nullptr) {
     const dim3 grid(static_cast<unsigned>((rows + 127) / 128), static_cast<unsigned>((N + NQ * 16 - 1) / (NQ * 16)), static_cast<unsigned>(nz));
-    k_i8_dir_wire_halo<C, NQ, NS><<<grid, 128, 0, s>>>(W, rows, K, N, reinterpret_cast<const int8_t*>(g.xh), reinterpret_cast<const int8_t*>(g.xl), g.xs, out, out_stride, zstride);
+    k_i8_dir_wire_halo<C, NQ, NS><<<grid, 128, 0, s>>>(W, rows, K, N, reinterpret_cast<const int8_t*>(g.xh), reinterpret_cast<const int8_t*>(g.xl), g.xs, out, out_stride, zstride, out_h16);
 }
 template <int NS>
-void halo_dir_wire_code(int code, int nq, const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s) {
+void halo_dir_wire_code(int code, int nq, const uint8_t* W, int rows, int K, int N, const GroupWork& g, float* out, int out_stride, size_t zstride, int nz, cudaStream_t s, uint16_t* out_h16 = nullptr) {
     auto go = [&](auto cc) {
         constexpr int C = decltype(cc)::value;
-        if (nq == 4) halo_dir_wire_run<C, 4, NS>(W, rows, K, N, g, out, out_stride, zstride, nz, s);
-        else if (nq == 2) halo_dir_wire_run<C, 2, NS>(W, rows, K, N, g, out, out_stride, zstride, nz, s);
-        else halo_dir_wire_run<C, 1, NS>(W, rows, K, N, g, out, out_stride, zstride, nz, s);
+        if (nq == 4) halo_dir_wire_run<C, 4, NS>(W, rows, K, N, g, out, out_stride, zstride, nz, s, out_h16);
+        else if (nq == 2) halo_dir_wire_run<C, 2, NS>(W, rows, K, N, g, out, out_stride, zstride, nz, s, out_h16);
+        else halo_dir_wire_run<C, 1, NS>(W, rows, K, N, g, out, out_stride, zstride, nz, s, out_h16);
     };
     switch (code) {
     case 4: go(std::integral_constant<int, 4>()); break;

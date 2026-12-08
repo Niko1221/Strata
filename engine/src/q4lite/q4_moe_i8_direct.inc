@@ -60,11 +60,17 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
     const int boff = 0;
 #endif
     const int8_t* ap[2];
+    const float* ep_r[2];
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
         const int r = row0 + 16 * t + l16;
-        ap[t] = qp + static_cast<size_t>(r < rows ? r : rows - 1) * K + boff;
+        const int rc = r < rows ? r : rows - 1;
+        ap[t] = qp + static_cast<size_t>(rc) * K + boff;
+        ep_r[t] = ep + static_cast<size_t>(rc) * ngr;
     }
+#if defined(__GFX11__)
+    const int r0_base = lane >> 4;
+#endif
     const ptrdiff_t x2_delta = NS >= 2 ? (x2 - x1) : 0;
     float tot[2][NQ][8];
 #pragma unroll
@@ -80,13 +86,17 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
         for (int t = 0; t < 2; ++t)
 #pragma unroll
             for (int v = 0; v < kDirNV; ++v) va[t][v] = *reinterpret_cast<const uint4*>(ap[t] + g * 64 + v * 16);
+        const float eown[2] = {ep_r[0][g], ep_r[1][g]};
         float eff[2][8];
 #pragma unroll
         for (int t = 0; t < 2; ++t)
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const int r = min(row0 + 16 * t + dk::wmma_row_of(i, lane), rows - 1);
-                eff[t][i] = ep[static_cast<size_t>(r) * ngr + g];
+#if defined(__GFX11__)
+                eff[t][i] = __shfl(eown[t], 2 * i + r0_base);
+#else
+                eff[t][i] = __shfl(eown[t], dk::wmma_row_of(i, lane));
+#endif
             }
 #pragma unroll
         for (int q = 0; q < NQ; ++q) {
@@ -131,17 +141,31 @@ __global__ void __launch_bounds__(128) k_i8_dir(const int8_t* __restrict__ qp, c
         }
     }
     out += static_cast<size_t>(blockIdx.z) * zstride;
+    // Coalesced epilogue store: transpose each 16-token x 32-row tile through LDS (bank-conflict-free stride 33)
+    // so lanes 0..31 write 32 contiguous rows (128 B cache line) per token instead of 16 strided 4-byte scatters.
+    __shared__ float sout[4][16][33];
+    const int out_r = row0 + lane;
 #pragma unroll
     for (int q = 0; q < NQ; ++q) {
-        const int tk = tok0 + 16 * q + l16;
-        if (q < ntv && tk < N) {
+        if (q < ntv) {
 #pragma unroll
             for (int t = 0; t < 2; ++t)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int r = row0 + 16 * t + dk::wmma_row_of(i, lane);
-                    if (r < rows) out[static_cast<size_t>(tk) * out_stride + r] = tot[t][q][i];
+#if defined(__GFX11__)
+                    sout[warp][l16][16 * t + (2 * i + r0_base)] = tot[t][q][i];
+#else
+                    sout[warp][l16][16 * t + dk::wmma_row_of(i, lane)] = tot[t][q][i];
+#endif
                 }
+            __builtin_amdgcn_wave_barrier();
+            if (out_r < rows) {
+                const int t_end = min(16, N - (tok0 + 16 * q));
+                for (int ti = 0; ti < t_end; ++ti) {
+                    out[static_cast<size_t>(tok0 + 16 * q + ti) * out_stride + out_r] = sout[warp][ti][lane];
+                }
+            }
+            __builtin_amdgcn_wave_barrier();
         }
     }
 #endif
